@@ -170,7 +170,7 @@ async fn encode_inputs(
         [text] => utils::encode_blocking(tokenizer.clone(), text, true)
             .await
             .map(|encoding| vec![encoding]),
-        _ => utils::encode_texts_blocking(tokenizer.clone(), &texts, true).await,
+        batch => utils::encode_texts_blocking(tokenizer.clone(), batch, true).await,
     };
     let encodings = encodings.map_err(|e| {
         error!(

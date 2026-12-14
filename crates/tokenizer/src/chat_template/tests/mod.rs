@@ -410,6 +410,42 @@ fn a_parts_list_a_template_prints_comes_out_as_the_engine_writes_it() {
     );
 }
 
+/// A template of the openai content format gets a tool result of text parts
+/// alone as one text, its parts joined by a newline, as the engine hands it;
+/// a tool result with a part of another kind keeps its parts.
+#[test]
+fn a_tool_result_of_text_parts_reaches_a_parts_template_as_one_text() {
+    let template = "{%- for m in messages %}<|{{ m.role }}|>\
+                    {%- if m.content is string %}{{ m.content }}\
+                    {%- else %}{%- for part in m.content %}[{{ part.type }}]\
+                    {%- if part.type == 'text' %}{{ part.text }}{%- endif %}{%- endfor %}\
+                    {%- endif %}{%- endfor %}";
+    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+    assert_eq!(state.content_format(), ChatTemplateContentFormat::OpenAI);
+    let render = |content: JsonValue| {
+        state
+            .apply(
+                &[serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": content})],
+                ChatTemplateParams::default(),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        render(serde_json::json!([
+            {"type": "text", "text": "Sunny, "},
+            {"type": "text", "text": "21 C"}
+        ])),
+        "<|tool|>Sunny, \n21 C"
+    );
+    assert_eq!(
+        render(serde_json::json!([
+            {"type": "text", "text": "chart"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        ])),
+        "<|tool|>[text]chart[image_url]"
+    );
+}
+
 /// A configuration that ships its templates as a named list is read as
 /// transformers reads it: `default` renders a plain request, `tool_use`
 /// one that declares tools; a string stays the one template; a replacement
@@ -1079,6 +1115,51 @@ fn dict_builds_a_map_from_pairs_as_python_does() {
     assert!(error.contains("2 is required"), "{error}");
 }
 
+/// `tojson` spells a float of a message as Python's `json.dumps` does:
+/// an exponent with a sign and two digits at least from 1e16 up and under
+/// 1e-4, positional between.
+#[test]
+fn tojson_spells_a_float_as_python_does() {
+    let messages = [serde_json::json!({
+        "role": "user",
+        "spec": {"maximum": 1e16, "minimum": 1e-5, "step": 1.5e-7, "unit": 0.25},
+    })];
+    let processor =
+        ChatTemplateProcessor::new("{{ messages[0].spec | tojson }}".to_string()).unwrap();
+    let rendered = processor
+        .apply_chat_template(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(
+        rendered,
+        r#"{"maximum": 1e+16, "minimum": 1e-05, "step": 1.5e-07, "unit": 0.25}"#
+    );
+}
+
+/// A float that lies halfway between the two shortest spellings that read
+/// back to it takes the even last digit, in `tojson` and in a printed list
+/// alike: the strings `python3 -c 'print(repr([...]))'` writes.
+#[test]
+fn a_float_halfway_between_two_spellings_takes_the_even_digit() {
+    let messages = [serde_json::json!({
+        "role": "user",
+        // Exactly 1658206780088562.25, 1658206780088562.75,
+        // -1052730259603333.25 and 233115890514796.125.
+        "spec": [1658206780088562.2, 1658206780088562.8, -1052730259603333.2, 233115890514796.12],
+    })];
+    let processor = ChatTemplateProcessor::new(
+        "{{ messages[0].spec | tojson }}|{{ messages[0].spec }}".to_string(),
+    )
+    .unwrap();
+    let rendered = processor
+        .apply_chat_template(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(
+        rendered,
+        "[1658206780088562.2, 1658206780088562.8, -1052730259603333.2, 233115890514796.12]|\
+         [1658206780088562.2, 1658206780088562.8, -1052730259603333.2, 233115890514796.12]"
+    );
+}
+
 /// `tojson` writes the template value straight into its text; the text is
 /// Python's `json.dumps` of the value under each option, and the same as
 /// a `serde_json::Value` built from the template value would serialize
@@ -1262,6 +1343,24 @@ fn test_chat_template_state_set() {
     let mut state = ChatTemplateState::new(None).unwrap();
     state.set("{{ messages }}".to_string()).unwrap();
     assert_eq!(state.content_format(), ChatTemplateContentFormat::String);
+}
+
+/// The root and developer steps find a message's role wherever it stands
+/// among the message's entries, not only first.
+#[test]
+fn a_role_after_the_content_still_renders_as_the_system_message() {
+    let template = "{% for m in messages %}{% if m.role == 'system' %}<sys>{{ m.content }}</sys>\
+                    {% elif m.role == 'user' %}<usr>{{ m.content }}</usr>{% endif %}{% endfor %}";
+    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+    let messages = vec![
+        serde_json::json!({"content": "Rules.", "role": "root"}),
+        serde_json::json!({"content": "Be terse.", "role": "developer"}),
+        serde_json::json!({"content": "hi", "role": "user"}),
+    ];
+    let rendered = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(rendered, "<sys>Rules.\n\nBe terse.</sys><usr>hi</usr>");
 }
 
 #[test]
@@ -2907,6 +3006,45 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     .unwrap();
     assert_eq!(owned, converted);
     assert_eq!(converted.0, "ny");
+}
+
+/// An entry of a message that owns its JSON converts at its first read, by a
+/// key or by a walk of the pairs, to the value the serializer makes of it,
+/// whatever its kind: the same value, kind, safe flag and text.
+#[test]
+fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
+    let message = serde_json::json!({
+        "short": "Be brief.",
+        "empty": "",
+        "long": "lorem ipsum ".repeat(40),
+        "wide": "\u{4f60}\u{597d} \u{1f600}",
+        "negative": -3,
+        "positive": 7,
+        "float": 1.5,
+        "flag": true,
+        "none": null,
+        "list": ["a", 1],
+        "map": {"key": "value"},
+    });
+    let fields = message.as_object().unwrap();
+    let read = OwnedMessage::value(message.clone());
+    let walked: Vec<(Value, Value)> = OwnedMessage::value(message.clone())
+        .as_object()
+        .unwrap()
+        .try_iter_pairs()
+        .unwrap()
+        .collect();
+    assert_eq!(walked.len(), fields.len());
+    for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
+        assert_eq!(walked_key.as_str(), Some(key.as_str()));
+        let expected = Value::from_serialize(json);
+        for value in [read.get_attr(key).unwrap(), walked_value] {
+            assert_eq!(value, expected, "{key}");
+            assert_eq!(value.kind(), expected.kind(), "{key}");
+            assert_eq!(value.is_safe(), expected.is_safe(), "{key}");
+            assert_eq!(value.to_string(), expected.to_string(), "{key}");
+        }
+    }
 }
 
 /// Messages handed over render the prompt of the borrowed slice whichever

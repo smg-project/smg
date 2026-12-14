@@ -1144,10 +1144,11 @@ impl std::str::FromStr for TransportMode {
 ///   advertises worker-side processing; otherwise preprocess on the router.
 /// - `Router`: always preprocess on the router (kill switch).
 /// - `Worker`: forward references; a request carrying per-item hints
-///   forwards them when every media-processing worker of the model applies
-///   them and the request sets no image detail, carries no audio and is not
-///   pinned to SGLang, and is preprocessed on the router, which applies them,
-///   otherwise; fail when no capable worker exists.
+///   (`max_long_side_pixel`, `fps`, or non-default `detail`) forwards them
+///   when every media-processing worker of the model applies the required
+///   hints (`mm_item_hints` / `mm_item_detail`) and the request carries no
+///   audio and is not pinned to SGLang, and is preprocessed on the router,
+///   which applies them, otherwise; fail when no capable worker exists.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -1869,7 +1870,9 @@ pub struct SchedulerLoadSnapshot {
     /// laid the row is dated at. A report of several ranks is dated by its
     /// last record of any rank, so a reader that dates one rank's values
     /// takes this instant. `None`: the entry is as old as its report, as
-    /// every entry of a polled answer is. Not serialized: it is meaningful
+    /// the entries of a polled answer are, unless the poll carries a push's
+    /// instant: then each entry the poll laid states the poll's read. Not
+    /// serialized: it is meaningful
     /// only in the process that set it.
     #[serde(skip)]
     #[schemars(skip)]

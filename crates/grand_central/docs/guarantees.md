@@ -179,6 +179,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
 
 - `unspecified` also answers every request of a leader that holds a watch for its unproven worker list: see [`WatchWorkers`](service.md#what-each-call-does).
+  Ahead of that watch it answers a request for which that list holds no worker.
 
 - `unspecified` also answers a side issued on a worker whose slot neither the decision's world nor the store's own lookup names.
   The side gets no lease.
@@ -192,6 +193,10 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range.
   A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
+
+- For the count of gateways that a controller's frames state, either order of an upgrade is safe.
+  A gateway older than the field reads past it.
+  A controller older than the field writes none on its `Welcome`, and its gateway is one host alone from there, whatever it held.
 
 - A gateway can keep one current session.
 
@@ -256,18 +261,20 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
 
-- It refuses a slice this build does not serve as `UNIMPLEMENTED`.
-  It serves the workers, their health, their loads, the sessions a call asks, the leases, the spec, the cache index's summary and the gateways.
-  An empty list asks for every slice, and is refused the same way.
+- It serves every slice: the workers, their health, their loads, the sessions a call asks, the leases, the spec, the plugins, the cache index's summary and the gateways.
+
+- An empty list asks for every slice.
+  The sessions slice is then told by the keys the call states, and no session row where it states none.
 
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
 
 - It refuses identifiers in clear as `UNIMPLEMENTED`.
 
-- It refuses the sessions slice asked with no session key as `INVALID_ARGUMENT`, and session keys stated with that slice not asked.
+- It refuses the sessions slice named with no session key as `INVALID_ARGUMENT`, and session keys stated beside other slices' names.
   It refuses a list over 128 keys, and a key of 0.
 
 - It refuses the spec slice as `UNIMPLEMENTED` where the controller has no spec source and holds no spec.
+  An empty list asks the spec slice, so it is refused there too.
   These checks run in the order of these points, and the first refusal answers.
 
 - The sessions slice of `GetSnapshot` tells where the keys asked are pinned, and never the whole table.
@@ -303,6 +310,18 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   A decision that meets a hold waits for it.
   A stream can also wait for the slice at its open, and at its first request under a new term.
 
+- The plugins slice of `GetSnapshot` tells each plugin the replica's catalog was handed, in the order of the hand-over, under the cap and 128 KiB.
+  It tells every plugin whatever models are asked.
+
+- A plugin's row holds its name, the digest of the bytes it was loaded from, its instances, traps, budget hits and declines, and whether its breaker is open.
+
+- A plugin row's `state` is empty: a plugin can be asked for no dump yet.
+  A gRPC plugin's digest is empty and its traps are 0.
+  A stock program loads no plugin, so the stock controller's slice is empty.
+
+- A call that asks the plugins takes no lock, and no decision waits for it.
+  Each replica tells its own plugins, a standby too, with the counts of the decisions it made itself.
+
 - The cache index's summary of `GetSnapshot` is five counts, whatever cap is asked, and never sets `truncated`.
   With models named it sums their indexes alone, each row under its first model.
   The counts are read a row at a time: they are not one instant's.
@@ -321,6 +340,68 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - History gaps require a snapshot.
 
 - The leader can release a stalled restore after 60 seconds.
+
+- At default lease settings, a synced standby leads within 4 s of the leader's death and an unsynced standby within 6 s.
+  These bounds assume the lease stops changing, the standby checks on time and the lease store responds without delay.
+
+- The first check can take up to 1 s to see the last renewal.
+  The standby waits 3 s from that check, plus two renew periods (2 s) if unsynced.
+  It measures the wait between the ends of lease reads.
+
+- A stream that breaks when the leader dies keeps the standby's last frame, so the 4 s bound holds while that frame is within the sync bound.
+  Losing sync during the wait keeps the same first check as its starting point.
+  Regaining sync restores eligibility for the shorter wait.
+
+- A standby loses sync immediately when its leader requests a restore, an event is rejected, a message cannot be decoded or read, or the lease names another take.
+  So does a new stream whose first batch shows the standby behind the head.
+
+- A stream that only ends or times out keeps the last frame until the sync bound lapses.
+
+- After a restore request the standby regains sync once it applies a complete snapshot and catches up to the head the leader reports.
+  A new stream after a plain break resumes from the standby's place.
+
+- The last frame at the head must be younger than the load poll interval, with a minimum bound of 2 s.
+  Reads and readiness check its age now.
+  The election checks the current frame against the first sight of the unchanged lease record.
+
+- Each frame identifies the leader by holder, acquire stamp and term.
+  A partial identity or a change on the stream ends it.
+  A frame may arrive before the lease read that confirms it.
+
+- An older leader sends none of those fields.
+  The standby uses the holder and term it dialed.
+  Seeing that holder take the lease again invalidates the old stream too.
+
+- Older leaders can also omit the log head.
+  With no reported head outstanding, an applied batch or a completed restore counts as caught up.
+
+- A release records the original holder, term and acquire stamp, even when the leader raises the term on release.
+  All three must match the last acquisition the standby saw held for its frame to count.
+
+- An older release omits the original holder and term.
+  The standby loses sync on that release but can still honor a matching successor nomination.
+
+- A failed lease read, a holder under a regressed term or an unmatched release invalidates the match.
+  A release or missing record cannot establish it again.
+  A failed read keeps the stream and its place.
+
+- A missing record or an empty record at term zero leaves the last known holder as the reference.
+  A standby can still miss an acquisition if its record disappears between checks.
+
+- A synced standby can take an ordinary release at its first check.
+  An unsynced standby waits two extra renew periods, including on a restart with no running leader.
+  A release that states a remaining wait adds it to both times.
+
+- A matching `StepDown` nomination lets the named successor take the release immediately, even unsynced.
+  Other standbys that read the name check again after one renew period.
+  If unsynced, they wait two renew periods from their first sight of the release.
+
+- The name must match the acquisition the standby last saw held and its release.
+  An older leader names no acquisition, so the standby checks the dialed holder and term.
+  An older standby binds the name by the dialed term.
+
+- A first start with no lease record incurs no extra wait for sync.
+  With replication off, the election never adds a wait for sync.
 
 ### Statuses
 
@@ -484,10 +565,24 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   One that waits for its dispatch is left to its five seconds.
 
 - Where a page lists a side of a pair, each dispatched side of the gateway's pairs that no page lists is released so too, the side alone.
-  Where no page lists one, a pair's lease stays.
+
+- So it is where the `Hello` says that it states all its gateway holds (`resume`): a gateway that says the word lists each pair it holds.
+  Where neither is so, a pair's lease stays.
+
+- On protocol 3, a `Hello` with no page that says it states all its gateway holds (`resume`) releases each dispatched side of that gateway as expired, a pair's sides too.
+  One that waits for its dispatch is left to its five seconds.
+  Without the word, no side is released.
+
+- At that word the controller first drops each ticket that it holds of that gateway, so the capacity that a release frees goes to a request that waits.
+
+- A session that a newer one replaced drops no ticket and releases nothing more by the word.
+  It asks ahead of the drop and of each release, so it ends no ticket and no lease of the newer one.
 
 - That read takes each deciding thread's file in holds of 4,096 leases, and lets the file go between two.
   A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
+  The word's release reads so too.
+
+- A session that a newer one replaced releases nothing more that its pages omit: it asks ahead of each release, so it ends no lease of the newer one.
 
 **How a pair's lease returns.**
 
@@ -520,8 +615,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - An id listed as a single's lease and as a pair's side ends the stream with `INVALID_ARGUMENT` at the last page.
   So does a pair whose two sides state two kinds.
 
-- A page states no canary.
-  A decode decided again on a restored pair runs under its binding's own profiles.
+- A page states no canary, and no revision of a prefill worker's row.
+  So a pair that the controller neither holds nor remembers takes no second decode.
+  Its decode call is shed `NoEndpoints` under `prefill-gone`, and the gateway sends the decode from the first answer.
 
 **What a restored lease carries.**
 
@@ -554,13 +650,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The key then holds that one worker, read last where its page says: `idle_ms` before the controller read the last page.
 
-- The pin ends as a key of the shortest idle time among the spec's sessions rules does.
+- The pin ends as a key of the shortest idle time among the sessions rules that the spec's bindings name does.
   That is the rule's next sweep once the time has run out, counted from that read.
 
 - A pin past that end is not restored, and a key of a longer rule can be forgotten early.
 
 - Where no rule states an idle time the pin has no end.
-  Under a spec with no sessions rule no pin is restored.
+  Under a spec whose bindings name no sessions rule no pin is restored.
 
 - The first decision that reads the key renews it under its own rule.
 
@@ -595,8 +691,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A side whose end still waits for a session stays listed.
   Its controller holds it when the report comes behind the `Welcome`.
 
-- A link that holds no such lease and no pin sends no page, so its controller releases nothing.
-  A link that holds more than 65,536 sides lists none, and no pin.
+- A link that holds no such lease and no pin sends no page.
+  Where no request of its host waits on a ticket either, its `Hello` says that it states all it holds (`resume`).
+  No `Hello` to a replica without protocol 3 says so.
+
+- At that word its controller drops each ticket that it holds of that gateway, as `client`, and releases each dispatched side, as expired.
+
+- A link that holds a ticket says no word: said over a held request, the word would cost that request its place.
+  It holds a ticket from the read of the answer that names it.
+
+- A link that holds more than 65,536 sides lists none, and no pin.
+  Its `Hello` does not say that it states all it holds, so its controller releases nothing.
 
 - A side no dispatch was reported of leaves the list 120 seconds past its dispatch deadline.
   A pair's decode leaves so only once its prefill is listed no more, counted from its prefill's end where one was reported.
@@ -605,7 +710,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A controller that refuses the pages names the page: `UNIMPLEMENTED` or `INVALID_ARGUMENT` in words that begin `HelloPage`.
   One that reads no page says so behind its `Welcome`.
-  The next `Hello` then sends no page, and the one after it pages again.
+  The next `Hello` then sends no page and does not say that it states all, and the one after it pages again.
 
 - A replica that answers that it does not lead changes nothing here.
   Neither does a refusal behind the pages that names none, nor a dial that reads no `Welcome` in time.
@@ -667,14 +772,23 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The controller checks the file at startup.
 
-- The watch polls after one second and reads a changed identity after two matching looks.
+- The watch reads a changed identity after two matching looks, one second apart.
+
+- A controller is woken by the file system's change notices, and looks every 30 seconds besides.
+  Under a shared lease it also looks when it starts to lead.
+  Where the file's directory cannot be watched, it looks every second.
 
 - A rejected update leaves the running generation in place.
   It is logged and counted once per settled file state for each take of the lead.
 
+- A read that fails on a file that stands, as when no file descriptor is left, is no state of the file.
+  A leader counts the same error on one state once per lead; a standby counts none.
+  Both read the file again each second until a read works.
+
 - Unchanged specs count as neither apply nor rejection.
 
 - A fast same-size edit can escape detection if the file identity does not move.
+  The limit is the identity's, with change notices or without: a notice wakes a look and adds no word of its own.
   An update that stays unstable can be rejected.
 
 ### From a spec store
@@ -682,8 +796,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - `--spec-store` uses an existing directory with a lock and support for hard links.
   It runs with a process-local lease.
 
-- Startup loads the newest file, or starts with no spec in an empty store.
-  An empty store can report ready and shed requests until the first apply.
+- Startup loads the newest file that runs, or starts with no spec in an empty store.
+  An empty store can report ready.
+  Until the first apply its controller answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
 
 - Enforce persists before publishing, and retains the newest eight files normally.
 
@@ -691,7 +806,34 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - As a rule startup runs the newest file under the number in its name.
   It does so also where the host's store already runs that spec under a lower number.
-  Where the newest file does not run, the spec store is not bound, and no older file is tried.
+
+- Where newer files do not run, startup runs the newest one that does: so a spec an older build stored under a looser rule stops no start.
+  A file does not run where this build cannot parse it, or its validator refuses it.
+
+- Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
+
+- `smg_grand_central_spec_store_refused` counts the refused files above the running spec, until an apply runs above them.
+  It is the series to alert on: the start counts its refusals before the first scrape, so the counter's rate shows none.
+
+- A file that cannot be read refuses the start, and no older file is tried: a fault of the storage never starts an older spec.
+  A link under a file's name is not followed, and only a regular file is read.
+
+- After the start, the running spec is the file it applied: its number, digest and bytes.
+  Where the host's store runs a higher number already, the start is refused.
+
+- A refused file stays on file, and the read call answers its bytes as stored.
+  Where this build cannot parse them, as for an unknown key, the answer has no digest and no mode.
+
+- The read call refuses a file over the size bound, by that bound.
+
+- The next apply takes a number above a refused file, and a rollback to it is refused with its reason.
+
+- Where no file runs, the spec store is not bound, and the refusal names the newest file and its reason.
+
+- Where a refused file holds the largest number a `u64` holds, no number is left: each change is refused as `no number is left`, its dry run too.
+  The running spec applied again is no change, and is answered, as is an audit that composes it again.
+
+- To go on from there, stop the controller and move that file out of the store: the next start numbers above the files left.
 
 **A generation the store refuses behind its write.**
 
@@ -699,13 +841,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The store tries to remove that file again before its next write.
 
-- A process that starts before that write reads it as a generation on file, and runs it if it is the newest.
+- A process that starts before that write reads it as a generation on file, and runs it if it is the newest that runs.
 
 ### Generation numbers
 
 - A zero or omitted number starts at 1 and increments on change.
   A file can claim a higher number.
-  Behind the largest number a `u64` holds, a change that states none is refused.
+  Behind the largest number a `u64` holds, a change that states none is refused as `no number is left`.
 
 - Enforce through the store takes the next number.
 
@@ -762,7 +904,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A spec that writes no binding is read as one binding of its one profile, as the validator reads it.
 
-- The two specs state every other block alike: `view`, `index`, `signals`, `admissions`, `plans`, `explain`, and each `plugins` entry both name.
+- The two specs agree on `view`, `index`, `signals`, `sessions`, `admissions`, [`tenants`](policy-spec.md#tenants), `plans`, `explain` and every `plugins` entry both name.
   A `plugins` entry is added where a copied profile names it.
 
 - A binding takes a shadow where its audited profile states something else than its standing one.
@@ -854,13 +996,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A standby follows the audit's generation and says `AUDIT`, one that starts beside it too.
 
 - A standby holds its own file as stood where the file is the audit's base, under no number or a lower one.
-  Its take then reads no file.
+  Its take then reads no file, and it reads no difference from its leader.
 
 - The base is the file with its bindings as written.
   A file of one profile is the base with its one binding written out, and with none.
-
-- A standby says nothing of its file while an audit stands, as at any time.
-  No status line, count or readiness word reads it.
 
 - A restart of every replica ends an audit: each starts from its file, and the audit is on no file.
 
@@ -923,11 +1062,25 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - It validates its own file at startup, and watches without applying it while following.
 
+- While its standby is synced it runs the leader's generation, and compares its file with it.
+  It compares at each file change, entered generation, start of its sync, and end of a restore's loss (below).
+  A difference warns once per generation, and again at the first sync after a lead.
+
+- `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
+  A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
+
+- A restore from a snapshot with no generation keeps the replica's own, which may not be its leader's.
+  It compares nothing until a leader's document lands, the leader confirms its bytes, or its own take starts a term above the snapshot's.
+  Following a newer leader's place ends nothing.
+
 - On promotion it may apply its file after it settles.
   A file already observed running since the last change is skipped.
 
 - An unnumbered spec the standby never saw run can take effect on promotion even if its file is older.
   An explicit generation keeps a stale number from taking over.
+
+- A standby sees a file change when the file system tells it, and otherwise at its 30-second look.
+  A change that the file system does not tell, replaced within that time, is one the standby never saw run.
 
 - A controller that holds no spec decides nothing.
   It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
@@ -939,6 +1092,12 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - A file lease's renewal is a synced write: the file is synced and renamed, and the directory's sync is best effort.
   With the default timings, a slow renewal can stop decisions, close sessions or lose the lease.
+
+- While each write of the lease takes longer than `--lease-renew-deadline-ms` and less than `--lease-duration-ms`, the controller that holds the lease keeps it, and no controller leads.
+  Each gateway then decides by itself, under the spec it holds.
+
+- Keep the lease file on a quiet local volume.
+  On a volume that other work writes, a sync can take over a second.
 
 - For slower storage the lease flags can give more time.
 
@@ -978,6 +1137,26 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - So a changed `sent_ttl_ms` applies from the next read.
 
+- One tally is the exception, where both specs state an admission's load limit: a load limit's tally under another `sent_report_delay_ms`.
+  Under no `sent_ttl_ms` it goes on with a standing tally: the one its load limit read, or one that the push leaves behind.
+
+- That standing tally has no time limit and no `spill.uncached_credit`.
+  The load limit's tally shares its entries and reads them by its own delay ([the admission step](admission.md)).
+
+- It takes the one its load limit read where the push leaves that tally behind.
+
+- It takes it too where another tally keeps the old settings and no load limit reads that tally.
+  That tally then takes a copy, and each profile that reads it is built anew though nothing of its own changed.
+
+- Where a second load limit's tally holds the one its load limit read, the load limit's tally takes a copy of it.
+  The standing tally hands that copy each later send and end that a request decided under the spec before tells it, so the load limit reads on.
+
+- The tally that an admission's load limit of `sent.uncached_tokens` reads is no such tally: it credits a send's remainder.
+  Under settings that no standing tally has it is built new and takes a copy.
+
+- Under no `sent_ttl_ms` that load limit reads the copy as ended: the term starts with no send.
+  Under `sent_ttl_ms` it reads each send of the copy to that limit, at the size the copied tally gave it: whole, where that tally counts whole.
+
 - A send that every standing tally has released is in no copy.
   A tally starts empty where no tally stands.
 
@@ -1015,7 +1194,18 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - `InProcess::place` can give a single request no lease where tallies of sends alone take that word: its placement owes its send.
   Every tally of sends in force counts that send once, a tally built since too.
 
+- `InProcess::place` can give a single request with a session key no lease where the session table alone takes that word.
+  It follows its key's pin, and its placement owes the table its send.
+  The table hears it once, as a lease's dispatch, whatever spec is in force then.
+
 - A tally that credits a remainder counts what is left of an owed send, by what the send's decision said the worker holds.
+
+- Where an admission with a load limit is on and no stage of the spec reads a tally, sends are counted for those load limits alone.
+  The place one pick decides then owes its send only over a list that shares a worker with a load limit's pool.
+
+- A worker that enters such a pool is read without the sends placed on it earlier.
+  The load limit reads it low by each until its request ends or a later load report covers the send.
+  A stage that a later spec brings reads its tally without those sends too.
 
 - A pair whose request states a later decode holds its lease under either spec.
   A tally that a later spec brings does not count a decision with no lease and no send owed.
@@ -1025,7 +1215,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - No profile's tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
 
-- Where an admission with a line is on, the admissions count that dispatch in a tally of their own, which their lines alone read.
+- Where an admission with a load limit is on, the admissions count that dispatch in a tally of their own, which their load limits alone read.
+  Each reads that tally less each pick whose request has ended, where its host tells that end and its profile sets no `sent_ttl_ms`.
 
 - The session table can still hear that dispatch.
 
@@ -1047,8 +1238,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A profile keeps its stages where its name and its block are the same in both specs, and so are the spec's `signals` and its `view`.
 
-- One difference of the `view` keeps them too: another header list.
-  No stage is built from that list.
+- Changes confined to `view.headers` and `view.routing_key` keep the stages too.
+  The host reads both for the request.
 
 - A stage that reads a header by a place its host wrote is kept as it stands: it reads that place of the new list.
 
@@ -1071,6 +1262,9 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - A factory of the host's own may build such a stage: build the same stage from the same text.
 
 - A stage built again under another name is refused: validation holds every build to the name the stage is registered under.
+
+- A profile is built anew too where a load limit's tally goes on with the tally that the profile read ([Sends across specs](#sends-across-specs)).
+  Such a push changes the `sent_report_delay_ms` of a profile under a load limit, and this profile shared that profile's tally.
 
 **A plugin's stage built anew.**
 
@@ -1095,10 +1289,13 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 **The tally of sends.**
 
-- A tally of sends stands where a profile that reads it is kept.
-  A profile built new beside it reads the same tally, and a send is counted once.
+- A tally of sends stands where the standing spec holds one under the same settings, whether a profile that reads it is kept or not.
+  A profile built new reads that tally, and a send is counted once, whichever of the two specs it is told under.
 
-- A tally none of whose readers is kept is built new, and carries over as [Sends across specs](#sends-across-specs) says.
+- A tally under settings that no standing tally has is built new, and takes a copy as [Sends across specs](#sends-across-specs) says.
+  That section names one exception: a load limit's tally under another `sent_report_delay_ms` can go on with a standing tally.
+
+- Where a load limit's tally goes on so with the tally that another profile read, that profile's tally is built new too and takes a copy.
 
 - Profiles under the same `sent_ttl_ms` and `sent_report_delay_ms` read one tally.
   A spec that states neither puts them all under one.
@@ -1108,7 +1305,7 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - The keep stands between two specs validated over the stock stage table.
   It also stands over one `StageRegistry` of the host's own as it stood at both validations.
 
-- A host that builds its table anew for each spec keeps nothing.
+- A host that builds its table anew for each spec keeps no stage: its tallies of sends go on.
 
 - A host's judge on a table (`StageRegistry::judged_by`) builds no stage.
   The keep stands over a judged table as over the same table with no judge.
@@ -1156,10 +1353,11 @@ The validator refuses these, among others.
 
 - A binding's range with neither `min` nor `max`, or with `min` above `max`.
 
-- A binding that names no profile or an unknown one, or states its single profile both as `profile` and under `profiles`, and a plan's side left unnamed.
+- A binding that names no profile or an unknown one, or leaves a side unnamed.
+  The validator also refuses a map under `single` or one name under a plan with several sides.
 
 - No bindings at all in a spec of more than one profile.
-  A spec of one profile and no binding binds it to everything.
+  A spec of one profile and no binding binds it to every request that takes one worker, and to no other.
   Two bindings may match one request: the first then wins.
 
 - Unsafe headers, unknown stages, unsupported active fields and stage factory errors.
@@ -1188,6 +1386,8 @@ apiVersion: smg.policy/v1
 profiles:
   default:
     pick: random
+tenants:
+  acme: {}
 bindings:
   - match: { model: "*", tenant: acme }
     profile: default

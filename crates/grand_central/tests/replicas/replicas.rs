@@ -1,4 +1,4 @@
-//! The controller's replicas end to end (design 5.3): three controllers,
+//! The controller's replicas end to end (design 10.1): three controllers,
 //! each this package's binary in its own process, on ephemeral ports over
 //! one lease file, asked who leads by the generated client. One leads and
 //! the others name it by its id and its dialable address; the leader is
@@ -445,7 +445,7 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     writeln!(out, "LEADER_ANSWERS_RECORDED {}", record.len()).expect("stdout");
 }
 
-/// A gateway's term floor above the leader's term (design 5.3), over two
+/// A gateway's term floor above the leader's term (design 10.1), over two
 /// replicas and one lease file. The gateway holds a term the lease does not:
 /// its `Hello` under that floor is refused, the leader gives the lease up,
 /// and the take after it is above the floor, where the gateway's next

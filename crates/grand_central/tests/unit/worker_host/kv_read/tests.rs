@@ -153,6 +153,7 @@ impl List {
                     emptied_by: "a case",
                     retry_after_secs: 0,
                     wait_allowed: false,
+                    amount: None,
                     side: None,
                     trace: Trace::default(),
                 })

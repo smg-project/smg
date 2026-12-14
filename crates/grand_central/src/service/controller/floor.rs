@@ -1,6 +1,6 @@
-//! A gateway's term floor above the term this replica leads under
-//! (design 5.3). Gateways learn terms from every replica's `Leader` answer
-//! and raise their floor. A leader shown a floor above its own term has not
+//! A gateway's term floor above the term this replica leads under.
+//! Gateways learn terms from every replica's `Leader` answer and raise
+//! their floor. A leader shown a floor above its own term has not
 //! noticed that it lost, or leads under a lease that was wiped beside a
 //! gateway that remembers. Its session refuses the frame, as before, and
 //! says the floor to the election: the leader gives the lease up and the
@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 
-use super::election::ElectionNotifier;
+use super::replication::election::ElectionNotifier;
 use crate::service::elector::{term_said, TERM_CEILING};
 
 /// How far above the term a gateway's floor is believed. A floor counts the

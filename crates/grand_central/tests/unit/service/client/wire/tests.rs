@@ -339,7 +339,7 @@ fn the_controller_reads_an_encode_requests_items_as_the_host_stated_them() {
         ..EncodeItems::default()
     };
     let asked = at_prefill(Identity::NONE);
-    let (sent, left_out) = encode_request(&asked, items);
+    let (sent, left_out) = encode_request(&asked, items, None);
     assert_eq!(left_out, 0);
     let stated = sent.facts.as_ref().map(|facts| facts.phase);
     assert_eq!(stated, Some(proto::Phase::Encode.into()));
@@ -358,13 +358,13 @@ fn the_controller_reads_an_encode_requests_items_as_the_host_stated_them() {
         one: Some(Identity::NONE),
         ..items
     };
-    let (sent, _) = encode_request(&asked, formless);
+    let (sent, _) = encode_request(&asked, formless, None);
     let one = sent.encode.as_ref().and_then(|stated| stated.one.as_ref());
     assert_eq!(one.map(|one| one.form.is_none()), Some(true));
     let checked = Checked::new(sent).expect("the controller reads the request");
     let read = checked.item_keys(Vec::new());
     assert!(checked.items(&read).one.is_some_and(|one| one.is_none()));
-    let (sent, _) = encode_request(&asked, EncodeItems { one: None, ..items });
+    let (sent, _) = encode_request(&asked, EncodeItems { one: None, ..items }, None);
     assert!(sent
         .encode
         .as_ref()
@@ -373,7 +373,7 @@ fn the_controller_reads_an_encode_requests_items_as_the_host_stated_them() {
     let read = checked.item_keys(Vec::new());
     assert!(checked.items(&read).one.is_none());
 
-    let (sent, _) = encode_request(&asked, EncodeItems::default());
+    let (sent, _) = encode_request(&asked, EncodeItems::default(), None);
     let checked = Checked::new(sent).expect("the controller reads the request");
     assert!(checked.carries_items() && checked.item_keys(Vec::new()).is_empty());
     let read = checked.items(&[]);
@@ -403,7 +403,7 @@ fn an_encode_frame_and_a_pairs_frame_of_one_key_name_one_session() {
                 (facts.session(), facts.session_key.hash)
             })
         };
-        let (encode, _) = encode_request(&asked, EncodeItems::default());
+        let (encode, _) = encode_request(&asked, EncodeItems::default(), None);
         let stated = encode.facts.as_ref().and_then(|facts| {
             let key = facts.session_key.as_ref();
             key.and_then(|key| key.form.clone())
@@ -500,6 +500,33 @@ fn a_frame_states_the_size_of_its_body_apart_from_its_facts_count() {
     assert!(numbered.encode_to_vec().ends_with(&[12 << 3, 1]));
 }
 
+/// An encode request that names its worker states the number on its frame
+/// as a pair's request does, beside its items, and the controller reads
+/// both off the one frame. A text that is no number crosses as the widest
+/// number, and a request that names no worker states none.
+#[test]
+fn an_encode_request_that_names_its_worker_states_its_number_on_its_frame() {
+    let keys = [Identity::plain("image-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let asked = at_prefill(Identity::NONE);
+    let read = |named: Option<Option<u32>>| {
+        let (sent, _) = encode_request(&asked, items, named);
+        let stated = sent.named_worker;
+        let checked = Checked::new(sent).expect("the controller reads the request");
+        assert!(checked.carries_items(), "an encode request's frame");
+        assert_eq!(checked.item_keys(Vec::new()).len(), 1, "its one item");
+        (stated, checked.named_worker())
+    };
+    assert_eq!(read(Some(Some(0))), (Some(0), Some(0)));
+    assert_eq!(read(Some(Some(7))), (Some(7), Some(7)));
+    let widest = Some(u32::MAX);
+    assert_eq!(read(Some(None)), (widest, widest), "no number");
+    assert_eq!(read(None), (None, None), "names no worker");
+}
+
 /// A request that states a hard demand states each part on its frame
 /// (`DecideRequest.demands`), and the controller makes its request with
 /// the same demand. A request that demands nothing states no message,
@@ -536,6 +563,12 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         output_window: 512,
         decoding: 255,
         realtime: true,
+        cache_salt: true,
+        extra_key: true,
+        prefill_vision: true,
+        references_unless_stripped: References::Worker,
+        media_hints: true,
+        media_detail: true,
     };
     let stated = proto::Demands {
         runtime: 7,
@@ -545,6 +578,12 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         output_window: 512,
         decoding: 255,
         realtime: true,
+        cache_salt: true,
+        extra_key: true,
+        prefill_vision: true,
+        references_unless_stripped: proto::demands::References::Worker.into(),
+        media_hints: true,
+        media_detail: true,
     };
     assert_eq!(read(whole), (Some(stated), whole));
     // One part alone is a demand: it is stated, and comes back alone.
@@ -556,7 +595,25 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
             ..none
         },
         Demands {
+            prefill_vision: true,
+            ..none
+        },
+        Demands {
             references: References::Any,
+            ..none
+        },
+        Demands {
+            references_unless_stripped: References::Any,
+            ..none
+        },
+        Demands {
+            references: References::Any,
+            media_hints: true,
+            ..none
+        },
+        Demands {
+            references: References::Any,
+            media_detail: true,
             ..none
         },
         Demands {
@@ -577,6 +634,14 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         },
         Demands {
             realtime: true,
+            ..none
+        },
+        Demands {
+            cache_salt: true,
+            ..none
+        },
+        Demands {
+            extra_key: true,
             ..none
         },
     ];
@@ -632,6 +697,7 @@ fn told(decision: Decision, lease: Option<Leased>) -> proto::Decision {
         lease,
         encode: None,
         minted: None,
+        would_refuse: None,
     }
     .frame();
     let Some(Answer::Decision(told)) = answer.answer else {
@@ -712,6 +778,7 @@ fn a_shed_keeps_its_reason_and_pacing_and_a_queue_keeps_its_ticket() {
         emptied_by: "not-overloaded",
         retry_after_secs: 3,
         wait_allowed: true,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     };
@@ -746,6 +813,81 @@ fn a_shed_keeps_its_reason_and_pacing_and_a_queue_keeps_its_ticket() {
     assert!(read.lease.is_none());
 }
 
+/// The amount that a rate limit under `count-only` had no room for crosses
+/// the wire beside the decision, a pick, a shed or a queue, and is read as
+/// its controller said it. The decision beside it reads as it does beside
+/// none. An answer that states none carries no byte for the field: such is
+/// each answer of a controller older than the field, and a gateway reads
+/// it as none. An answer that states one carries the field's two bytes,
+/// which a gateway older than the field passes over. An amount that this
+/// build does not know reads as none too.
+#[test]
+fn the_amount_a_counted_limit_lacked_crosses_beside_each_outcome() {
+    use prost::Message as _;
+
+    use super::limit_amount;
+    use crate::engine::decision::LimitAmount;
+
+    let now = Instant::now();
+    let shed = Shed {
+        reason: ShedReason::FlowLimit,
+        emptied_by: "admission",
+        retry_after_secs: 3,
+        wait_allowed: false,
+        amount: None,
+        side: None,
+        trace: trace(Survivors::counted(0)),
+    };
+    let queue = Queue {
+        ticket: 75,
+        max_wait_micros: 15_000,
+        trace: Trace::default(),
+    };
+    let outcomes = [
+        pick(1, false, Survivors::counted(1)),
+        Decision::Shed(shed),
+        Decision::Queue(queue),
+    ];
+    let amounts = [
+        LimitAmount::Requests,
+        LimitAmount::Tokens,
+        LimitAmount::OutputTokens,
+        LimitAmount::UncachedTokens,
+        LimitAmount::CachedTokens,
+        LimitAmount::InputTokens,
+    ];
+    for decision in outcomes {
+        let said = |lacked: Option<LimitAmount>| {
+            let answer = Decided::Decision {
+                id: vec![7],
+                term: 3,
+                decision,
+                lease: None,
+                encode: None,
+                minted: None,
+                would_refuse: lacked,
+            }
+            .frame();
+            let Some(Answer::Decision(told)) = answer.answer else {
+                panic!("expected a decision, got {answer:?}");
+            };
+            told
+        };
+        let none = said(None);
+        assert_eq!(limit_amount(none.would_refuse), None, "{decision:?}");
+        let plain = decided(&none, now).expect("the decision").decision;
+        for amount in amounts {
+            let told = said(Some(amount));
+            let read = limit_amount(told.would_refuse);
+            assert_eq!(read, Some(amount), "{decision:?}");
+            assert_eq!(told.encoded_len(), none.encoded_len() + 2, "{amount:?}");
+            let read = decided(&told, now).expect("the decision");
+            assert_eq!(read.decision, plain, "{amount:?}");
+        }
+    }
+    assert_eq!(limit_amount(99), None, "an amount of a newer build");
+}
+
 /// A shed keeps the stage a demand sheds its pool under, each by its name:
 /// a host answers by it, as it does in process. A stage of the
 /// controller's own document reads `controller`. So does a text that only
@@ -761,6 +903,7 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
         emptied_by: "",
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     };
@@ -776,6 +919,7 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
         UnmetDemand::Vision,
         UnmetDemand::References,
         UnmetDemand::Pipeline,
+        UnmetDemand::CachePartition,
         UnmetDemand::Window,
         UnmetDemand::Decoding,
         UnmetDemand::Realtime,
@@ -814,6 +958,7 @@ fn a_shed_keeps_the_engines_decline_of_an_unbound_request() {
         emptied_by: decision::BINDING,
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     };
@@ -842,6 +987,7 @@ fn a_shed_keeps_the_name_a_named_worker_is_shed_under() {
             emptied_by: decision::TARGET_WORKER,
             retry_after_secs: 0,
             wait_allowed: false,
+            amount: None,
             side: None,
             trace: trace(Survivors::counted(0)),
         };
@@ -869,6 +1015,7 @@ fn a_shed_keeps_the_name_a_named_profile_is_declined_under() {
         emptied_by: decision::PROFILE_OVERRIDE,
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     };
@@ -887,25 +1034,72 @@ fn a_shed_keeps_the_name_a_named_profile_is_declined_under() {
 /// admission refuses it ([`decision::ADMISSION_LIMIT`]), with the reason
 /// and the retry hint its controller's engine gave. A host answers that
 /// its caller is over a rate limit, as it does in process, and no stage
-/// of a document bears the name.
+/// of a document bears the name. The amount that the controller's engine
+/// named crosses with it, each amount as itself, and a shed that names
+/// none reads none.
 #[test]
 fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
+    for amount in [
+        None,
+        Some(decision::LimitAmount::Requests),
+        Some(decision::LimitAmount::Tokens),
+        Some(decision::LimitAmount::OutputTokens),
+        Some(decision::LimitAmount::UncachedTokens),
+        Some(decision::LimitAmount::CachedTokens),
+        Some(decision::LimitAmount::InputTokens),
+    ] {
+        let limited = Shed {
+            reason: ShedReason::FlowLimit,
+            emptied_by: decision::ADMISSION_LIMIT,
+            retry_after_secs: 7,
+            wait_allowed: false,
+            amount,
+            side: None,
+            trace: trace(Survivors::counted(0)),
+        };
+        let wire = told(Decision::Shed(limited), None);
+        let read = match decided(&wire, Instant::now()).expect("a shed").decision {
+            Decision::Shed(shed) => shed,
+            other => panic!("a shed, got {other:?}"),
+        };
+        assert_eq!(
+            (read.reason, read.emptied_by, read.retry_after_secs),
+            (ShedReason::FlowLimit, decision::ADMISSION_LIMIT, 7)
+        );
+        assert_eq!(read.amount, amount, "the amount crosses as itself");
+    }
+}
+
+/// A shed whose amount this build does not know is read, with no amount.
+/// A newer controller's word for a budget costs an older host that word
+/// alone: the limit's answer stands. The number is the one past this
+/// build's newest amount, as an older build meets the newest.
+#[test]
+fn a_shed_whose_amount_this_build_does_not_know_reads_none() {
     let limited = Shed {
         reason: ShedReason::FlowLimit,
         emptied_by: decision::ADMISSION_LIMIT,
         retry_after_secs: 7,
         wait_allowed: false,
+        amount: Some(decision::LimitAmount::Tokens),
         side: None,
         trace: trace(Survivors::counted(0)),
     };
-    let wire = told(Decision::Shed(limited), None);
+    let mut wire = told(Decision::Shed(limited), None);
+    let Some(Outcome::Shed(sent)) = &mut wire.outcome else {
+        panic!("a shed");
+    };
+    let known = |number: &i32| proto::LimitAmount::try_from(*number).is_ok();
+    sent.amount = (0..)
+        .find(|number| !known(number))
+        .expect("a number past them");
     let read = match decided(&wire, Instant::now()).expect("a shed").decision {
         Decision::Shed(shed) => shed,
         other => panic!("a shed, got {other:?}"),
     };
     assert_eq!(
-        (read.reason, read.emptied_by, read.retry_after_secs),
-        (ShedReason::FlowLimit, decision::ADMISSION_LIMIT, 7)
+        (read.emptied_by, read.retry_after_secs, read.amount),
+        (decision::ADMISSION_LIMIT, 7, None)
     );
 }
 
@@ -928,6 +1122,7 @@ fn a_shed_made_ahead_of_every_profile_names_none_over_a_link() {
         emptied_by: "not-overloaded",
         retry_after_secs: 3,
         wait_allowed: true,
+        amount: None,
         side: None,
         trace: Trace {
             profile: 0,
@@ -1171,6 +1366,7 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
         emptied_by: "controller",
         retry_after_secs: 0,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: trace(Survivors::counted(0)),
     });
@@ -1397,6 +1593,7 @@ fn reports_preserve_each_side_class_and_release_reason() {
             tokens_in: 8,
             tokens_out: 9,
             duration_micros: 38,
+            tokens_cached: 6,
         };
         let report = frame(lease, Side::Prefill, Said::Completed(outcome));
         assert_eq!(
@@ -1410,7 +1607,8 @@ fn reports_preserve_each_side_class_and_release_reason() {
                 ttft_micros: 15,
                 tokens_in: 8,
                 tokens_out: 9,
-                duration_micros: 38
+                duration_micros: 38,
+                tokens_cached: 6
             })
         );
     }
@@ -1421,6 +1619,7 @@ fn reports_preserve_each_side_class_and_release_reason() {
         (ReleaseReason::CommitFailed, Reason::CommitFailed),
         (ReleaseReason::Expired, Reason::Expired),
         (ReleaseReason::WorkerRemoved, Reason::WorkerRemoved),
+        (ReleaseReason::Preempted, Reason::Preempted),
     ] {
         for side in [Some(Side::Prefill), Some(Side::Decode), None] {
             let report = frame(lease, Side::Prefill, Said::Released(side, reason));

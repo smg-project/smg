@@ -2,7 +2,7 @@
 
 use std::{
     fmt::{self, Write as _},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, LazyLock},
 };
 
@@ -33,6 +33,7 @@ impl TenantIdentity {
         match self {
             Self::Authenticated(id) => prefixed_key("auth:", &id),
             Self::Header(id) => prefixed_key("header:", &id),
+            Self::IpAddress(IpAddr::V4(addr)) => ipv4_key(addr),
             Self::IpAddress(addr) => prefixed_key("ip:", &addr),
             Self::Anonymous => ANONYMOUS_TENANT_KEY.clone(),
             Self::Explicit(key) => TenantKey::from(key),
@@ -54,6 +55,38 @@ fn prefixed_key(prefix: &str, id: &dyn fmt::Display) -> TenantKey {
         }
     }
     TenantKey::from(format!("{prefix}{id}"))
+}
+
+/// The longest key of an IPv4 caller: `ip:` and four three-digit octets.
+const IPV4_KEY_LEN: usize = "ip:255.255.255.255".len();
+
+/// `ip:<a.b.c.d>`, the text [`prefixed_key`] writes for the address, with
+/// the octets laid out as digits by hand: every request that names no tenant
+/// takes this key, and the format machinery cost about twice the rest of it.
+fn ipv4_key(addr: Ipv4Addr) -> TenantKey {
+    let mut text = [0u8; IPV4_KEY_LEN];
+    text[..3].copy_from_slice(b"ip:");
+    let mut len = 3;
+    for (i, octet) in addr.octets().into_iter().enumerate() {
+        if i > 0 {
+            text[len] = b'.';
+            len += 1;
+        }
+        if octet >= 100 {
+            text[len] = b'0' + octet / 100;
+            len += 1;
+        }
+        if octet >= 10 {
+            text[len] = b'0' + octet / 10 % 10;
+            len += 1;
+        }
+        text[len] = b'0' + octet % 10;
+        len += 1;
+    }
+    match std::str::from_utf8(&text[..len]) {
+        Ok(text) => TenantKey::new(text),
+        Err(_) => prefixed_key("ip:", &addr),
+    }
 }
 
 /// A fixed-capacity text buffer on the stack, written through [`fmt::Write`];
@@ -164,33 +197,23 @@ pub fn canonical_tenant_key(identity: TenantIdentity) -> TenantKey {
     identity.into_key()
 }
 
-/// Whether `key` is a form [`TenantIdentity::into_key`] can actually
-/// produce for a *serving-path* request — i.e. one of `auth:<non-empty>`,
-/// `header:<non-empty>`, `ip:<valid address>`, or exactly `anonymous`.
-///
-/// Deliberately excludes [`TenantIdentity::Explicit`]'s raw, unprefixed
-/// form: that variant is only ever constructed by
-/// [`resolve_admin_target_tenant_key`] for admin routes, never by
-/// [`middleware::tenant_resolution`](crate::middleware::tenant_resolution)'s
-/// serving-path resolver. Any consumer that only ever looks keys up
-/// against serving-path-resolved tenants (e.g. rate-limit policy) can use
-/// this to catch a key that can never match a real request instead of
-/// silently never applying.
+/// Whether `key` has a serving request's form (`auth:<id>`, `header:<value>`,
+/// `ip:<address>` or `anonymous`). Only admin routes take explicit keys.
+/// Callers must check header trust separately.
 #[must_use]
 pub fn is_canonical_serving_tenant_key(key: &str) -> bool {
     if key == "anonymous" {
         return true;
     }
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= MAX_TENANT_ID_LEN && id.trim() == id;
     if let Some(id) = key.strip_prefix("auth:") {
-        return !id.is_empty();
+        return valid_id(id);
     }
     if let Some(id) = key.strip_prefix("header:") {
         // Must match what a real header can decode to: trimmed, and
         // within HeaderValue::to_str()'s alphabet (HTAB or 0x20..=0x7E --
         // verified empirically; non-ASCII always fails to_str()).
-        return !id.is_empty()
-            && id.trim() == id
-            && id.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b));
+        return valid_id(id) && id.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b));
     }
     if let Some(addr) = key.strip_prefix("ip:") {
         // Must round-trip: parse() accepts non-canonical forms (e.g.

@@ -6,7 +6,7 @@
 use std::sync::{atomic::AtomicBool, Mutex, PoisonError};
 
 use smg_grand_central::{
-    document::{DecodePick, PolicySpec},
+    document::{CanarySpec, DecodePick, PolicySpec, ProfileNames},
     engine::{Candidate, Decision, RequestFacts, Scorer, Target, TieBand, WorkerId},
     stages::{Lifecycle, StageRegistry},
     tracking::{EventSet, Lease, Outcome, ReleaseReason, Side},
@@ -16,7 +16,6 @@ use super::*;
 use crate::{
     app_context::AppContextBuilder,
     config::{RouterConfig, RoutingMode},
-    middleware::scheduler::{Class, StaticTenantPolicyResolver},
     routers::common::{
         place_request::callers::{asking, OWN_TENANT},
         placement::hold::{limited_spec, until},
@@ -78,8 +77,11 @@ fn pair_document(
     let ranked = canary.as_ref().map_or("decode", |(name, _)| *name);
     document.profiles.insert(ranked.into(), side);
     if let Some((name, mut canary)) = canary {
-        canary["profiles"] = json!({"decode": name});
-        let canary = serde_json::from_value(canary).expect("a canary");
+        canary["profile"] = json!({"decode": name});
+        let canary: CanarySpec = serde_json::from_value(canary).expect("a canary");
+        for tenant in &canary.tenants {
+            document.tenants.entry(tenant.clone()).or_default();
+        }
         document.bindings[0].canary = Some(canary);
     }
     if beside_a_match {
@@ -759,8 +761,37 @@ async fn a_pairs_canary_beside_two_decode_profiles_is_the_canarys_at_both_decisi
         let mut document = pair_document(DecodePick::AfterPrefill, canary, true);
         let twin = document.profiles["decode"].clone();
         document.profiles.insert("long-d".into(), twin);
-        let long = &mut document.bindings[0].profiles;
+        let Some(ProfileNames::Sides(long)) = &mut document.bindings[0].profile else {
+            panic!("a pair binding names its profiles by side");
+        };
         long.insert("decode".to_owned(), "long-d".to_owned());
+        pair_router_started(&pair_config(document, false), &stages)
+    };
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
+}
+
+/// A canary's pair is asked for its decode again by the canary of its own
+/// binding, where a fact of the request chooses the canary's decode
+/// profile. A binding of the long prompts stands ahead of the chat's own,
+/// and each names a canary of every pair. The long prompts' canary names a
+/// twin of the stock decode profile, and the chat's own names the profile
+/// the case's scorer ranks. The chat's pair is its own binding's canary's
+/// at both of its decisions: the scorer is asked at the pair's first
+/// decision, and again behind the prefill's answer.
+#[tokio::test]
+async fn a_canarys_pair_is_asked_again_by_the_canary_of_its_own_binding() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        let every = json!({"percent": 100});
+        let canary = Some((NEXT, every));
+        let mut document = pair_document(DecodePick::AfterPrefill, canary, true);
+        let twin = document.profiles["decode"].clone();
+        document.profiles.insert("long-next".into(), twin);
+        let long = document.bindings[0].canary.as_mut();
+        let ProfileNames::Sides(long) = &mut long.expect("the long prompts' canary").profile else {
+            panic!("a pair's canary names its profiles by side");
+        };
+        long.insert("decode".to_owned(), "long-next".to_owned());
         pair_router_started(&pair_config(document, false), &stages)
     };
     assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
@@ -1138,13 +1169,19 @@ impl Scorer for SaysProfile {
 /// profile: the pairs of [`OWN_TENANT`] go to `own`, every other pair in
 /// the band of `interactive` or over it to `high`, and the rest to `rest`.
 /// Each profile's scorer says its name into `said`. The table is this
-/// gateway's own with its priority scheduler on, which says it states a
-/// request's tenant and its band, and every tenant's highest class is
-/// `system`. Each prefill says `the prefill answers`.
+/// gateway's own with its priority scheduler on. The spec allows every
+/// tenant to ask for a band up to 200. Each prefill says
+/// `the prefill answers`.
 async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
+    document.tenants.entry(OWN_TENANT.to_owned()).or_default();
+    document
+        .tenants
+        .entry("*".to_owned())
+        .or_default()
+        .max_priority = Some(200);
     let prefill = document.profiles.remove("prefill");
     let prefill = prefill.expect("the prefill side's profile");
     let plain = serde_json::to_value(&document.bindings[0]).expect("a binding");
@@ -1164,7 +1201,7 @@ async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter 
         profile.pick = "best".into();
         document.profiles.insert(word.into(), profile);
         let mut binding = plain.clone();
-        binding["profiles"]["prefill"] = json!(word);
+        binding["profile"]["prefill"] = json!(word);
         for (field, value) in matcher.as_object().expect("a matcher's fields") {
             binding["match"][field] = value.clone();
         }
@@ -1174,8 +1211,6 @@ async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter 
     let config = pair_config(document, true);
     let stages = config.stage_table(Some(own));
     let (router, _monitor) = pair_router_started(&config, &stages);
-    let classes = StaticTenantPolicyResolver::with_default(Class::System);
-    router.policy_registry.callers().set_classes(classes);
 
     let handoff = r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#;
     for _ in 0..2 {

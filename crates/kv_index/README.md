@@ -78,7 +78,7 @@ quarter of its words to its class.
 **Lanes.** Events of one worker apply in the order the engine sent them, so the unit of
 scheduling is the worker. Each event lane keeps, for the workers it owns, a lane map
 (`src/lane_map.rs`): an open-addressing table from engine hash to (run, offset) with 16-byte slots
-and a tag byte per slot, Fibonacci home slot, linear probing over the tags, backward-shift deletion
+and a tag byte per slot, a keyed home slot, linear probing over the tags, backward-shift deletion
 so steady churn never accumulates tombstones, and the home slots of the next keys prefetched a few
 keys ahead so one event's cache misses overlap. The lane pool (`src/lane_pool.rs`) gives every
 worker a bounded FIFO queue, puts a worker with queued events on exactly one lane's ready list, and
@@ -226,7 +226,8 @@ a hybrid engine's prefix entries at its hash granularity, left out of the index)
 `smg_kv_index_arena_free_bytes`, `smg_kv_index_arena_chunk_bytes` (what the arena holds from the
 allocator: whole 8 MiB chunks, kept once taken), `smg_kv_index_slab_bytes`, `smg_kv_index_moved_hashes`,
 `smg_kv_index_engine_conflicts`, `smg_kv_index_cap_refusals` (stores declined because a run's
-child table or hash array would outgrow an arena chunk);
+child table or hash array would outgrow an arena chunk, or the arena or the run slab is at its
+end);
 `smg_kv_event_batches_total{disposition}`, `smg_kv_event_gaps_total{outcome}`,
 `smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds`, `smg_kv_event_degraded_ranks`,
 `smg_kv_event_subscriptions_total`; `smg_worker_stalled{reason}`,

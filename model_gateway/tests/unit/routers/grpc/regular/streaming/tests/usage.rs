@@ -221,13 +221,17 @@ async fn streamed_chat_usage(
     reservation: Option<Arc<SharedReservationHandle>>,
 ) -> Value {
     let (tx, rx) = sse_channel();
-    let result = processor(false)
+    let result = processor()
         .process_streaming_chunks(
             stream,
             dispatch(),
             tokenizer(),
             (None, None, false, false, false),
-            ChatResponseSpec::from(request),
+            assigned(
+                ChatResponseSpec::from(request),
+                qwen3(CallSyntax::Json),
+                "<|im_start|>assistant\n",
+            ),
             &tx,
             reservation,
         )
@@ -244,7 +248,16 @@ async fn non_streamed_chat(
     scripted: Scripted,
     request: &ChatCompletionRequest,
 ) -> (ChatCompletionResponse, TokenCounts) {
-    non_streamed_chat_of(scripted, ChatResponseSpec::from(request), tokenizer()).await
+    non_streamed_chat_of(
+        scripted,
+        assigned(
+            ChatResponseSpec::from(request),
+            qwen3(CallSyntax::Json),
+            "<|im_start|>assistant\n",
+        ),
+        tokenizer(),
+    )
+    .await
 }
 
 /// [`non_streamed_chat`] under `spec`, decoded by `tokenizer`.
@@ -294,7 +307,7 @@ async fn streamed_completion_events(
 ) -> Vec<Value> {
     let dispatch = dispatch();
     let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_COMPLETIONS);
-    let response = Arc::new(processor(false))
+    let response = Arc::new(processor())
         .process_completion_streaming_response(
             context::ExecutionResult::Single {
                 stream,
@@ -430,7 +443,7 @@ async fn streamed_messages(
     reservation: Option<Arc<SharedReservationHandle>>,
 ) -> Vec<Value> {
     let (tx, rx) = sse_channel();
-    let result = processor(false)
+    let result = processor()
         .process_messages_streaming_chunks(
             stream,
             dispatch(),
@@ -463,7 +476,6 @@ async fn non_streamed_messages(
             },
             spec,
             dispatch(),
-            tokenizer,
             &mut decoder,
         )
         .await
@@ -582,7 +594,7 @@ async fn chat_usage_reports_the_image_tokens_streamed_and_not() {
         spec.image_tokens = image_tokens;
         let (stream, server) = engine_stream(frames(&["hi"], 1, counters)).await;
         let (tx, rx) = sse_channel();
-        let result = processor(false)
+        let result = processor()
             .process_streaming_chunks(
                 stream,
                 dispatch(),
@@ -1842,7 +1854,7 @@ async fn a_chat_stream_whose_client_left_before_the_terminal_sends_settles_the_e
     let (stream, server) = gated_stream(frames, gate, vec![complete], "0").await;
     let (tx, mut rx) = sse_channel();
     let (handle, backend) = RecordingBackend::reservation();
-    let processor = processor(false);
+    let processor = processor();
     let streamed = processor.process_streaming_chunks(
         stream,
         dispatch(),
@@ -1887,7 +1899,7 @@ async fn a_messages_stream_whose_client_left_before_the_terminal_sends_settles_t
     let (stream, server) = gated_stream(frames, gate, vec![complete], "0").await;
     let (tx, mut rx) = sse_channel();
     let (handle, backend) = RecordingBackend::reservation();
-    let processor = processor(false);
+    let processor = processor();
     let streamed = processor.process_messages_streaming_chunks(
         stream,
         dispatch(),
@@ -1945,7 +1957,7 @@ async fn a_watched_stream_whose_client_leaves_sends_nothing_more_and_closes_its_
         let (tx, mut rx) = sse_channel();
         let stream = stream.until_client_gone(&tx, "chatcmpl-eof");
         let (handle, backend) = RecordingBackend::reservation();
-        let processor = processor(false);
+        let processor = processor();
         let streamed = async {
             if messages {
                 processor
@@ -2015,7 +2027,7 @@ async fn a_watched_stream_whose_client_leaves_with_held_text_ends_its_read_at_th
         let (tx, mut rx) = sse_channel();
         let stream = stream.until_client_gone(&tx, "chatcmpl-eof");
         let (handle, backend) = RecordingBackend::reservation();
-        let processor = processor(false);
+        let processor = processor();
         let stop = Some(StringOrArray::Array(vec!["hiya".to_string()]));
         let streamed = async {
             if messages {
@@ -2092,7 +2104,7 @@ async fn a_watched_completion_stream_whose_client_leaves_with_held_text_ends_at_
     let (stream, server) = gated_stream(frames, gate, vec![complete], "0").await;
     let (tx, mut rx) = sse_channel();
     let stream = stream.until_client_gone(&tx, "cmpl-eof");
-    let processor = processor(false);
+    let processor = processor();
     let stop = Some(StringOrArray::Array(vec!["hiya".to_string()]));
     let spec = CompletionResponseSpec::new(&request, Vec::new());
     let streamed = processor.process_completion_streaming_chunks(
@@ -2363,7 +2375,7 @@ async fn continuous_spec_usage_waits_for_unseen_choice() {
     .unwrap();
     let (stream, server) = engine_stream(data).await;
     let (tx, rx) = sse_channel();
-    let result = processor(false)
+    let result = processor()
         .process_streaming_chunks(
             stream,
             dispatch(),

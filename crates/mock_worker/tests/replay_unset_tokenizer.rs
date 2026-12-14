@@ -12,8 +12,8 @@ use mock_worker::{
 };
 use prost::Message as _;
 use smg_grpc_client::{
-    sglang_proto, tokenspeed_proto, vllm_proto, SglangSchedulerClient, TokenSpeedSchedulerClient,
-    VllmEngineClient,
+    sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto, SglangSchedulerClient,
+    TokenSpeedSchedulerClient, VllmEngineClient,
 };
 use tokio::net::TcpListener;
 
@@ -56,6 +56,9 @@ fn model_info(wire: SchedulerWire) -> Vec<u8> {
             ..Default::default()
         }
         .encode_to_vec(),
+        // The model info of this wire states no tokenizer path: no case here
+        // records it.
+        SchedulerWire::Trtllm => trtllm_proto::GetModelInfoResponse::default().encode_to_vec(),
     }
 }
 
@@ -96,6 +99,9 @@ async fn stated(wire: SchedulerWire, address: &str) -> anyhow::Result<String> {
         SchedulerWire::Vllm => stated!(VllmEngineClient, address),
         SchedulerWire::TokenSpeed => stated!(TokenSpeedSchedulerClient, address),
         SchedulerWire::Sglang => stated!(SglangSchedulerClient, address),
+        SchedulerWire::Trtllm => {
+            anyhow::bail!("the model info of the trtllm wire states no tokenizer path")
+        }
     })
 }
 

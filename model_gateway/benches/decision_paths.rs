@@ -132,9 +132,31 @@
 //! request's rule. Only a single request's cell on the gRPC route takes
 //! it, with token ids and no `--end`.
 //!
+//! `--retried true` makes every request a retry, as the gRPC stage selects
+//! again for one. Its first attempt went to the fleet's first worker, and
+//! the request names that worker's engine as tried. It is pinned to the
+//! wire of its retained plan, which every worker of the fleet is on, and
+//! it states a rule of its stage, which here takes every worker. The
+//! classic path narrows its list to the wire and by the rule, and places
+//! among the workers the request did not try. The engine is told the tried
+//! worker, the wire as a demand and the rule. Only a single request's cell
+//! on the gRPC route takes it, with token ids, no routing key, no
+//! `--ruled` and no `--end`.
+//!
+//! `--refused true` makes a retried cell's rule refuse one worker: the
+//! fleet's second, the first in the fleet's order that the retry did not
+//! try. Under `passthrough` every retry would be placed on that worker, so
+//! the rule refuses each of them its first place. Only a retried cell takes
+//! it.
+//!
 //! `--keys N` gives each request one of `N` routing keys in turn, in the
 //! header `x-smg-routing-key`: a policy that places by a key places by it.
 //! `0`, the default, sends no key.
+//!
+//! `--override true` turns the sticky routing-key override on, so a request
+//! with a key is placed by the override's rule under every policy that does
+//! not read the key itself. `false`, the default, builds each path as
+//! before.
 //!
 //! `--prompts N` gives each request one of `N` prompts in turn, each of
 //! 1,024 tokens: the first 32 are the same in every prompt, as a chat
@@ -187,7 +209,10 @@
 //! whether the stream is scanned for its usage: an empty handle asks for no
 //! scan, and under a full one a spec that limits no tokens asks for none.
 //! It is counted against `passed`, which shows the guard to an opaque
-//! reader and reports nothing. `answer` is an answer read whole: the route
+//! reader and reports nothing. Where it wrote the stream's body the route
+//! also asked whether the spec limits tokens, for then the worker is asked
+//! for its usage frame and the stream is scanned whoever reads it: `passed`
+//! asks nothing there. `answer` is an answer read whole: the route
 //! reports through the answer it keeps past its guard. Behind that guard it
 //! asks the guard's handle, in the same two steps, whether the answer's
 //! usage is read for the request's end. It is counted against `kept`, which
@@ -198,7 +223,9 @@
 //! route asks that handle the same question of its answer's usage. Both are
 //! counted against `passed`. A pair route keeps no answer, so a pair cell
 //! takes no `kept`, and none of the forms below, which are a single
-//! request's.
+//! request's. `answer` and `kept` make the test of the stream word that a
+//! request pays where its body is written, and a pair's two forms make each
+//! of these tests as a single request's do.
 //!
 //! `told` is a single request of the gRPC execution stage, behind a
 //! dispatch that answered: the stage asks its selection whether the request
@@ -241,7 +268,7 @@
 //! binary counts instructions under callgrind (two counts, one difference).
 //!
 //! ```text
-//! cargo bench -p smg --bench decision_paths -- \
+//! cargo bench -p smg --features test-util --bench decision_paths -- \
 //!     --path classic --route grpc --policy round_robin --workers 64 --callers 1 --decisions 2000000
 //! ```
 #![expect(
@@ -280,8 +307,8 @@ use smg::{
         common::{
             bench_support::{
                 attach_loads, route_classic, route_classic_ended, route_pair, route_pair_asked,
-                route_pair_ended, route_ruled, set_pair_sides, thread_allocated_bytes, Ended,
-                Route,
+                route_pair_ended, route_retried, route_retried_refused, route_ruled,
+                set_pair_sides, thread_allocated_bytes, Ended, RetainedWire, Route,
             },
             snapshot::WorkerRegistry,
         },
@@ -352,8 +379,16 @@ struct Cell {
     /// Every request states a rule of its route that refuses the fleet's
     /// first worker and takes every other.
     ruled: bool,
+    /// Every request is a retry: it names the fleet's first worker as the
+    /// engine its first attempt tried.
+    retried: bool,
+    /// A retry's rule refuses the fleet's second worker and takes every
+    /// other.
+    refused: bool,
     /// The routing keys the requests carry in turn; `0` for none.
     keys: usize,
+    /// The sticky routing-key override is on.
+    sticky: bool,
     /// The prompts the requests carry in turn.
     prompts: usize,
     /// The requests hold their prompt as text and no token ids.
@@ -403,7 +438,10 @@ fn cell() -> Cell {
         doubted: false,
         admitted: false,
         ruled: false,
+        retried: false,
+        refused: false,
         keys: 0,
+        sticky: false,
         prompts: 1,
         text: false,
         publish_ms: 0,
@@ -449,7 +487,10 @@ fn cell() -> Cell {
             "--doubted" => cell.doubted = value.parse().unwrap(),
             "--admitted" => cell.admitted = value.parse().unwrap(),
             "--ruled" => cell.ruled = value.parse().unwrap(),
+            "--retried" => cell.retried = value.parse().unwrap(),
+            "--refused" => cell.refused = value.parse().unwrap(),
             "--keys" => cell.keys = value.parse().unwrap(),
+            "--override" => cell.sticky = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
             "--text" => cell.text = value.parse().unwrap(),
             "--publish-ms" => cell.publish_ms = value.parse().unwrap(),
@@ -511,6 +552,27 @@ fn cell() -> Cell {
     assert!(
         !cell.ruled || (!cell.text && cell.end.is_none()),
         "a ruled cell sends token ids and takes no --end"
+    );
+    // A retried cell's request names its fleet's first worker. The gRPC
+    // stage alone selects again for a retry, and the route that states one
+    // takes token ids, sends no routing key and tells no end. Its rule is
+    // the retry's own: the bench's rule of a first attempt stands apart.
+    assert!(
+        !cell.retried || (cell.route == Route::Grpc && !cell.pair && !cell.encode),
+        "a retried cell is a single request's on the gRPC route"
+    );
+    assert!(
+        !cell.retried || !cell.ruled,
+        "a retried cell states its own rule, and takes no --ruled"
+    );
+    assert!(
+        !cell.retried || (!cell.text && cell.end.is_none() && cell.keys == 0),
+        "a retried cell sends token ids and no routing key, and takes no --end"
+    );
+    // The rule that refuses the fleet's second worker is a retry's.
+    assert!(
+        !cell.refused || cell.retried,
+        "only a retried cell takes --refused"
     );
     cell
 }
@@ -1017,7 +1079,8 @@ fn under_controller(cell: &Cell) -> Built {
         cell.route == Route::Http && cell.policy == "round_robin" && !cell.reports,
         "a cell under a controller takes --route http, --policy round_robin and --reports false"
     );
-    let single = !(cell.pair || cell.encode || cell.text || cell.ruled) && cell.end.is_none();
+    let plain = !(cell.pair || cell.encode || cell.text || cell.ruled || cell.retried);
+    let single = plain && cell.end.is_none();
     let all_ready = cell.not_ready == 0 && cell.ready == 0 && !cell.overloaded;
     assert!(
         single && all_ready && cell.keys == 0 && cell.grow == 0 && cell.publish_ms == 0,
@@ -1103,6 +1166,7 @@ fn build(cell: &Cell) -> Built {
         policy: policy_config(&cell.policy, cell),
         ..RouterConfig::default()
     };
+    config.routing_key_override.enabled = cell.sticky;
     assert!(
         !cell.encode_side || (cell.pair && cell.path == "engine"),
         "an encode side is planned for a pair cell on the engine's path"
@@ -1147,7 +1211,13 @@ fn build(cell: &Cell) -> Built {
     }
     let policies = match cell.path.as_str() {
         "classic" => {
-            let policies = PolicyRegistry::new(policy_config(&cell.policy, cell));
+            let policies = if cell.sticky {
+                // The registry a gateway builds with the override on.
+                let sticky = config.routing_key_override.clone();
+                PolicyRegistry::with_override(policy_config(&cell.policy, cell), sticky)
+            } else {
+                PolicyRegistry::new(policy_config(&cell.policy, cell))
+            };
             if cell.pair || cell.encode {
                 set_pair_sides(&policies, &config);
             }
@@ -1350,6 +1420,59 @@ fn build(cell: &Cell) -> Built {
             routing: Box::new(move |tokens, turn| {
                 let model = &models[(turn % models.len() as u64) as usize];
                 route_ruled(&registry, &policies, model, route, Some(tokens), None)
+            }),
+            feed,
+            runtime,
+        };
+    }
+    if cell.retried {
+        // What each model's retries hold of their first attempt, read once,
+        // ahead of the first request: the engine it went to, its fleet's
+        // first worker, and the wire of the plan built for that worker.
+        let kept: Vec<([String; 1], RetainedWire)> = models
+            .iter()
+            .map(|model| {
+                let fleet = registry.get_by_model(model);
+                let first = fleet.iter().find(|worker| worker.url().contains("-0000:"));
+                let first = first.unwrap();
+                let wire = RetainedWire::of(first.as_ref());
+                ([first.base_url().to_owned()], wire)
+            })
+            .collect();
+        // A closure of its own for the rule that refuses a worker: a retry
+        // whose rule takes every worker runs the code it ran before it.
+        if cell.refused {
+            return Built {
+                routing: Box::new(move |tokens, turn| {
+                    let at = (turn % models.len() as u64) as usize;
+                    let (model, (tried, wire)) = (&models[at], &kept[at]);
+                    route_retried_refused(
+                        &registry,
+                        &policies,
+                        model,
+                        route,
+                        Some(tokens),
+                        tried,
+                        *wire,
+                    )
+                }),
+                feed,
+                runtime,
+            };
+        }
+        return Built {
+            routing: Box::new(move |tokens, turn| {
+                let at = (turn % models.len() as u64) as usize;
+                let (model, (tried, wire)) = (&models[at], &kept[at]);
+                route_retried(
+                    &registry,
+                    &policies,
+                    model,
+                    route,
+                    Some(tokens),
+                    tried,
+                    *wire,
+                )
             }),
             feed,
             runtime,
@@ -1580,12 +1703,24 @@ fn main() {
         // The route's rule on a line of its own too.
         println!("rule=first-refused");
     }
+    if cell.retried {
+        // The retry on a line of its own too.
+        println!("attempt=retry");
+    }
+    if cell.refused {
+        // The retry's rule on a line of its own too.
+        println!("rule=second-refused");
+    }
     if cell.path == "controller" {
         // What the controller's answer placed, of every decision the cell
         // made, the untimed ones too, on a line of its own.
         let untimed = ahead + warm + CALLER_WARM * cell.models.max(1) as u64 * cell.callers as u64;
         let by_controller = controller_placed(&recorder.render());
         println!("controller_placed={by_controller} of={}", untimed + total);
+    }
+    if cell.sticky {
+        // The override where the cell turns it on, on a line of its own too.
+        println!("override=true");
     }
     println!(
         "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={:.2} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",

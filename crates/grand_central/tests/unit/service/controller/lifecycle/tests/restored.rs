@@ -5,6 +5,7 @@
 //! and reads the file, the stages' words and the counts.
 
 use std::{
+    cell::Cell,
     sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
@@ -26,7 +27,7 @@ use crate::{
         controller::{
             gateways::tests::lease,
             hello_pages::{
-                release_unlisted, restore,
+                release_held, release_unlisted, restore,
                 tests::{counted, page, single},
                 Pages,
             },
@@ -58,11 +59,24 @@ pub(super) fn listed(leases: Vec<proto::LeaseAssertion>) -> Pages {
     pages
 }
 
-/// Restores `pages` whole for [`GATEWAY`] at `now`, as its session does:
+/// Restores `pages` whole for [`GATEWAY`] at `now`, as its session does
+/// behind a `Hello` that does not say it states all its gateway holds:
 /// the inverse rule, then each step. How many leases stand.
 pub(super) fn restored(store: &MemoryStore, pages: &Pages, now: Instant) -> u32 {
+    restored_behind(store, pages, false, now)
+}
+
+/// Restores `pages` whole for [`GATEWAY`] at `now`, as its session does
+/// behind a `Hello` whose word `states_all` is: the inverse rule, then
+/// each step. How many leases stand.
+pub(super) fn restored_behind(
+    store: &MemoryStore,
+    pages: &Pages,
+    states_all: bool,
+    now: Instant,
+) -> u32 {
     let hand = open(store, GATEWAY);
-    release_unlisted(store, &hand, pages);
+    release_unlisted(store, &hand, pages, states_all, || false);
     let steps = pages.steps();
     steps
         .map(|step| restore(store, &hand, |_, _| true, step, now))
@@ -407,7 +421,7 @@ fn a_dispatched_lease_outlasts_every_lay_behind_it_while_another_thread_works() 
 /// list, the single that stands dispatched is released as expired and its
 /// stages hear it. The single that waits for its dispatch stays: its
 /// deadline ends it. The pair's lease stays, with both its sides: no page
-/// of this build lists one.
+/// lists a pair's side, and the `Hello` does not say that it states all.
 #[test]
 fn of_the_leases_no_page_lists_the_dispatched_single_alone_is_released() {
     let bed = Bed::new();
@@ -460,6 +474,106 @@ fn of_the_leases_no_page_lists_the_dispatched_single_alone_is_released() {
         [2, 4].map(|id| sides(&bed.store, id)),
         [before[0], before[2]]
     );
+}
+
+/// The inverse rule of a session that a newer one replaced. The session's
+/// place is asked behind the file's read and ahead of each release. A
+/// session replaced by then releases nothing: a lease that the newer
+/// session dispatched stands in that read, no page of the older one lists
+/// it, and it stays. A session replaced behind its first release releases
+/// that one lease alone.
+#[test]
+fn a_replaced_sessions_pages_release_nothing_more() {
+    for (releases, stand) in [(0_u32, 2_usize), (1, 1)] {
+        let bed = Bed::new();
+        let hand = open(&bed.store, GATEWAY);
+        for id in [1, 2] {
+            on_file(&bed, id);
+            dispatched(&bed.store, &hand, &a_dispatched(id), bed.now).expect("the frame reads");
+        }
+        // The pages list a third lease alone, and the newer session takes
+        // the place behind this many releases.
+        let pages = listed(vec![sent(3)]);
+        let asked = Cell::new(0_u32);
+        let replaced = || asked.replace(asked.get() + 1) >= releases;
+        release_unlisted(&bed.store, &hand, &pages, false, replaced);
+        let left = [1, 2].map(|id| state(&bed.store, id));
+        let standing = left.iter().filter(|found| found.is_some()).count();
+        assert_eq!(standing, stand, "replaced behind {releases} release(s)");
+    }
+}
+
+/// The word of a hello with no page: its gateway states all it holds, and
+/// holds nothing. Each dispatched side of the gateway's on file is released
+/// as expired and its stages hear it: the single's, and a pair's prefill
+/// too, the side alone. A lease that waits for its dispatch stays, and so
+/// does that pair's decode: the deadline ends each.
+#[test]
+fn a_gateway_that_states_it_holds_nothing_is_released_each_dispatched_side() {
+    let bed = Bed::new();
+    let hand = open(&bed.store, GATEWAY);
+    for id in [1, 2] {
+        on_file(&bed, id);
+    }
+    dispatched(&bed.store, &hand, &a_dispatched(1), bed.now).expect("the frame reads");
+    let places = (WorkerId(7), WorkerId(9));
+    issued_pair(
+        &bed.store,
+        (3, GENERATION),
+        places,
+        LeaseState::ISSUED,
+        bed.now,
+    );
+    let prefill = proto::Dispatched {
+        side: proto::Side::Prefill.into(),
+        ..a_dispatched(3)
+    };
+    dispatched(&bed.store, &hand, &prefill, bed.now).expect("the frame reads");
+    let waits = sides(&bed.store, 2);
+    let _ = bed.told();
+
+    release_held(&bed.store, &hand, || false);
+    assert_eq!(state(&bed.store, 1), None, "the single that was sent");
+    assert_eq!(sides(&bed.store, 2), waits, "no side of it was sent");
+    let pair = sides(&bed.store, 3).expect("the pair on file");
+    let expired = LeaseState::Released(ReleaseReason::Expired);
+    let decode = pair.decode.map(|side| side.state);
+    assert_eq!(
+        (pair.record.state, decode),
+        (expired, Some(LeaseState::ISSUED))
+    );
+    let released = |event: &Event| match event {
+        Event::Released(lease, ReleaseReason::Expired) => (lease.id.0, lease.side),
+        other => panic!("a word that is no release as expired: {other:?}"),
+    };
+    let mut told: Vec<_> = bed.told().iter().map(released).collect();
+    told.sort_unstable_by_key(|(id, _)| *id);
+    assert_eq!(told, [(1, Side::Single), (3, Side::Prefill)]);
+}
+
+/// The word of a session that a newer one replaced. The seat is asked
+/// behind the file's read and ahead of each release. A session replaced by
+/// then releases nothing: a lease that the newer session dispatched stands
+/// in that read, and it stays. A session replaced behind its first release
+/// releases that one lease alone.
+#[test]
+fn a_replaced_sessions_word_releases_nothing_more() {
+    for (releases, stand) in [(0_u32, 2_usize), (1, 1)] {
+        let bed = Bed::new();
+        let hand = open(&bed.store, GATEWAY);
+        for id in [1, 2] {
+            on_file(&bed, id);
+            dispatched(&bed.store, &hand, &a_dispatched(id), bed.now).expect("the frame reads");
+        }
+        // The newer session takes the place behind this many releases.
+        // The seat's first ask is the tickets', ahead of every release.
+        let asked = Cell::new(0_u32);
+        let replaced = || asked.replace(asked.get() + 1) > releases;
+        release_held(&bed.store, &hand, replaced);
+        let left = [1, 2].map(|id| state(&bed.store, id));
+        let standing = left.iter().filter(|found| found.is_some()).count();
+        assert_eq!(standing, stand, "replaced behind {releases} release(s)");
+    }
 }
 
 /// A file remembers its last 4,096 ends, and a gateway's pages list more

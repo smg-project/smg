@@ -340,3 +340,81 @@ fn the_lent_ring_is_asked_once_a_key_and_only_under_a_profile_that_reads_one() {
     assert_eq!(asked("power_of_two", &keys), [0, 0, 0]);
     assert_eq!(asked("consistent_hashing", &[]), [0, 0, 0]);
 }
+
+/// What a key's run stated of its key to a stage: the key's fingerprint,
+/// its seed, whether a ring was lent it and the places it stated there.
+type KeyNote = (u64, u64, bool, usize);
+
+/// A soft filter that keeps every row and notes the key each run states,
+/// once a run: a key's run alone asks a soft filter of the encode profile.
+#[derive(Debug)]
+struct NotesItsKeys(Arc<parking_lot::Mutex<Vec<KeyNote>>>);
+
+impl framework::Filter for NotesItsKeys {
+    fn name(&self) -> &'static str {
+        "notes-its-keys"
+    }
+
+    fn keep(&self, facts: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        let note = (
+            facts.session_key.hash,
+            facts.seed,
+            facts.ring.is_some(),
+            facts.ring_positions.len(),
+        );
+        let mut notes = self.0.lock();
+        if notes.last() != Some(&note) {
+            notes.push(note);
+        }
+        true
+    }
+
+    fn soft(&self) -> bool {
+        true
+    }
+}
+
+/// Each key's run states the key's own facts, whatever the key before it
+/// stated: its own key and its own seed of the request's sequence, and its
+/// place on the lent ring where it carries its text. A key with no text
+/// behind one the ring placed states no ring and no place, and the key
+/// behind it states its own place again.
+#[test]
+fn a_key_states_its_own_key_seed_and_place_whatever_the_key_before_stated() {
+    let mut engine = encoding_by("consistent_hashing");
+    let mut bed = Bed::new();
+    bed.encoders = addressed(4);
+    bed.facts = vec![pushing(1); 4];
+    let keys = [
+        Identity::plain(TEXTS[0]),
+        Identity::hashed(77),
+        Identity::plain(TEXTS[1]),
+    ];
+    bed.keys = keys.to_vec();
+    bed.ring = Some(Box::new(reaches(&[1, 3, 0, 2])));
+    let (facts, _) = bed.asked();
+    let plan = engine
+        .prefill_entry_of(&facts)
+        .map(|entry| entry.binding.plan);
+    let Some(Plan::Epd { encode }) = plan else {
+        panic!("the epd plan, not {plan:?}");
+    };
+    let at = usize::from(encode);
+    let notes = Arc::<parking_lot::Mutex<Vec<KeyNote>>>::default();
+    let filter = NotesItsKeys(Arc::clone(&notes));
+    own(&mut engine.profiles[at]).filters.push(Box::new(filter));
+    engine.marks[at] = framework::Marks::of(&engine.profiles[at], engine.orders[at]);
+    refold(&mut engine);
+    let (decision, placed) = bed.decide_with(&engine);
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(placed.encoders().len(), keys.len());
+    let mut seeds = Draw::new(Draw::new(facts.seed).next_u64());
+    let stated: Vec<KeyNote> = keys
+        .iter()
+        .map(|key| {
+            let text = key.plain.is_some();
+            (key.hash, seeds.next_u64(), text, usize::from(text))
+        })
+        .collect();
+    assert_eq!(*notes.lock(), stated);
+}

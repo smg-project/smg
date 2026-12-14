@@ -1,5 +1,5 @@
 //! `--labels N`: the cell's binding holds its workers to a label
-//! (`match.labels`), which the first worker of each `N` of the list
+//! (`labels`), which the first worker of each `N` of the list
 //! carries. Each request of the cell is then held to those workers. Under
 //! the rotation one pick among them answers a plain request of the placing
 //! call, as one pick answers it under no label. Under any other picker,
@@ -35,16 +35,16 @@ use super::{address, MODEL};
 
 /// The label such a run's binding lists, as a worker's registration
 /// carries it: its key and its value.
-const LABEL: (&str, &str) = ("bench", "held");
+pub(super) const LABEL: (&str, &str) = ("bench", "held");
 
-/// The list's worker at `at` with the label in its registration: ready,
+/// The list's worker at `at` with `label` in its registration: ready,
 /// and else as the bench makes every worker of a single request's list.
-pub(super) fn worker(at: usize) -> Arc<dyn Worker> {
+pub(super) fn worker(at: usize, label: (&str, &str)) -> Arc<dyn Worker> {
     let worker = <BasicWorkerBuilder>::new(address(at))
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Http)
         .model(ModelCard::new(MODEL))
-        .label(LABEL.0, LABEL.1)
+        .label(label.0, label.1)
         .health_config(no_health_check())
         .build();
     worker.set_status(WorkerStatus::Ready);
@@ -72,7 +72,7 @@ pub(super) fn typed(url: String, worker_type: WorkerType) -> Arc<dyn Worker> {
 pub(super) fn held(document: &mut PolicySpec, at: usize) {
     let label = format!("{}={}", LABEL.0, LABEL.1);
     document.view.labels.push(label.clone());
-    document.bindings[at].matcher.labels.push(label);
+    document.bindings[at].labels.push(label);
 }
 
 /// `document` as a host that holds a binding's labels applies it: its
@@ -84,5 +84,5 @@ pub(super) fn held(document: &mut PolicySpec, at: usize) {
 pub(super) fn applied(document: &PolicySpec) -> AppliedSpec {
     let catalog = StageRegistry::builtin().holding_labels();
     let catalog = catalog.following_first_decisions();
-    AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
+    super::priority::applied(document, catalog)
 }

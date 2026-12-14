@@ -216,25 +216,27 @@ fn honest(frame: &proto::PluginDecide) -> proto::PluginDecision {
             .copied()
             .min_by_key(|i| frame.candidates[*i as usize].in_flight)
     };
-    proto::PluginDecision {
-        decision_id: frame.decision_id,
-        survivors: (asked & FILTER != 0).then_some(proto::Survivors {
-            positions: survivors,
-        }),
-        scores: if asked & SCORE != 0 {
-            frame
-                .candidates
-                .iter()
-                .map(|c| 1.0 / (1.0 + c.in_flight as f32))
-                .collect()
-        } else {
-            Vec::new()
-        },
-        pick: if asked & PICK != 0 { pick } else { None },
-        decline: None,
-        counters: Vec::new(),
-        tie_band: None,
-    }
+    let mut plugin_decision = proto::PluginDecision::default();
+    plugin_decision.decision_id = frame.decision_id;
+    plugin_decision.survivors = (asked & FILTER != 0).then_some({
+        let mut built = proto::Survivors::default();
+        built.positions = survivors;
+        built
+    });
+    plugin_decision.scores = if asked & SCORE != 0 {
+        frame
+            .candidates
+            .iter()
+            .map(|c| 1.0 / (1.0 + c.in_flight as f32))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    plugin_decision.pick = if asked & PICK != 0 { pick } else { None };
+    plugin_decision.decline = None;
+    plugin_decision.counters = Vec::new();
+    plugin_decision.tie_band = None;
+    plugin_decision
 }
 
 /// The scripted answer to `frame`; `None` for no answer at all.
@@ -245,7 +247,11 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
         Behaviour::Honest => {}
         Behaviour::KeepFirst => {
             if out.survivors.is_some() {
-                out.survivors = Some(proto::Survivors { positions: vec![0] });
+                out.survivors = Some({
+                    let mut survivors = proto::Survivors::default();
+                    survivors.positions = vec![0];
+                    survivors
+                });
             }
             if out.pick.is_some() {
                 out.pick = Some(0);
@@ -274,10 +280,12 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
             if stages & PICK != 0 {
                 out.pick = None;
             }
-            out.decline = Some(proto::Decline {
-                stage: stages,
-                reason,
-                detail: "scripted".to_owned(),
+            out.decline = Some({
+                let mut decline = proto::Decline::default();
+                decline.stage = stages;
+                decline.reason = reason;
+                "scripted".clone_into(&mut decline.detail);
+                decline
             });
         }
         Behaviour::Unanswered => {
@@ -287,14 +295,18 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
         }
         Behaviour::Silent | Behaviour::EndStream => return None,
         Behaviour::SurvivorOutOfRange => {
-            out.survivors = Some(proto::Survivors {
-                positions: vec![count],
+            out.survivors = Some({
+                let mut survivors = proto::Survivors::default();
+                survivors.positions = vec![count];
+                survivors
             });
             out.pick = None;
         }
         Behaviour::SurvivorTwice => {
-            out.survivors = Some(proto::Survivors {
-                positions: vec![0, 0],
+            out.survivors = Some({
+                let mut survivors = proto::Survivors::default();
+                survivors.positions = vec![0, 0];
+                survivors
             });
             out.pick = None;
         }
@@ -312,10 +324,12 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
         Behaviour::BandWithScoreDecline => {
             out.scores.clear();
             out.tie_band = Some(0.0625);
-            out.decline = Some(proto::Decline {
-                stage: SCORE,
-                reason: Reason::NotApplicable as i32,
-                detail: String::new(),
+            out.decline = Some({
+                let mut decline = proto::Decline::default();
+                decline.stage = SCORE;
+                decline.reason = Reason::NotApplicable as i32;
+                decline.detail = String::new();
+                decline
             });
         }
         Behaviour::BandWithoutScores => {
@@ -323,7 +337,11 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
             out.tie_band = Some(0.8125);
         }
         Behaviour::PickOutsideOwnSurvivors => {
-            out.survivors = Some(proto::Survivors { positions: vec![0] });
+            out.survivors = Some({
+                let mut survivors = proto::Survivors::default();
+                survivors.positions = vec![0];
+                survivors
+            });
             out.pick = Some(1);
         }
         Behaviour::PickDroppedRow => {
@@ -337,17 +355,24 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
             out.pick = Some(0);
         }
         Behaviour::DeclinedAndAnswered => {
-            out.decline = Some(proto::Decline {
-                stage: FILTER,
-                reason: Reason::NotApplicable as i32,
-                detail: String::new(),
+            out.decline = Some({
+                let mut decline = proto::Decline::default();
+                decline.stage = FILTER;
+                decline.reason = Reason::NotApplicable as i32;
+                decline.detail = String::new();
+                decline
             });
         }
     }
     out.counters = script
         .counters
         .iter()
-        .map(|(id, by)| proto::CounterDelta { id: *id, by: *by })
+        .map(|(id, by)| {
+            let mut counter_delta = proto::CounterDelta::default();
+            counter_delta.id = *id;
+            counter_delta.by = *by;
+            counter_delta
+        })
         .collect();
     Some(out)
 }
@@ -382,14 +407,15 @@ impl PolicyPlugin for Shared {
                         if let Some(gate) = &script.hello_gate {
                             gate.opened().await;
                         }
-                        let ack = proto::PluginHelloAck {
-                            protocol: script.ack_protocol,
-                            ok: script.ack_ok,
-                            error: script.ack_error.clone(),
-                            stages: script.implements,
-                        };
-                        let response = proto::PluginResponse {
-                            response: Some(proto::plugin_response::Response::Hello(ack)),
+                        let mut ack = proto::PluginHelloAck::default();
+                        ack.protocol = script.ack_protocol;
+                        ack.ok = script.ack_ok;
+                        ack.error = script.ack_error.clone();
+                        ack.stages = script.implements;
+                        let response = {
+                            let mut built = proto::PluginResponse::default();
+                            built.response = Some(proto::plugin_response::Response::Hello(ack));
+                            built
                         };
                         if tx.send(Ok(response)).await.is_err() {
                             break;
@@ -415,14 +441,17 @@ impl PolicyPlugin for Shared {
                             continue;
                         };
                         pause(script.delay).await;
-                        let response = proto::PluginResponse {
-                            response: Some(proto::plugin_response::Response::Decision(decision)),
+                        let response = {
+                            let mut built = proto::PluginResponse::default();
+                            built.response =
+                                Some(proto::plugin_response::Response::Decision(decision));
+                            built
                         };
                         if tx.send(Ok(response)).await.is_err() {
                             break;
                         }
                     }
-                    None => {}
+                    _ => {}
                 }
             }
             lock(&shared.seen).ended_streams += 1;
@@ -447,22 +476,26 @@ impl PolicyPlugin for Shared {
                 {
                     lock(&self.seen).events.push(event);
                 }
-                Some(proto::observe_request::Request::Event(_)) | None => {}
+                _ => {}
             }
             let words = lock(&self.script).observe_ack.clone();
             if !words.is_empty() {
-                return Ok(Response::new(proto::Ack {
-                    frames,
-                    accepted: frames,
-                    error: words,
+                return Ok(Response::new({
+                    let mut ack = proto::Ack::default();
+                    ack.frames = frames;
+                    ack.accepted = frames;
+                    ack.error = words;
+                    ack
                 }));
             }
         }
         lock(&self.seen).acked_observes += 1;
-        Ok(Response::new(proto::Ack {
-            frames,
-            accepted: frames,
-            error: String::new(),
+        Ok(Response::new({
+            let mut ack = proto::Ack::default();
+            ack.frames = frames;
+            ack.accepted = frames;
+            ack.error = String::new();
+            ack
         }))
     }
 }

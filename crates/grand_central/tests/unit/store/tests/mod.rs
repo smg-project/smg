@@ -99,7 +99,7 @@ fn manual_ruled(generation: u64, ttl_s: u32, sweep_s: u32) -> spec::AppliedSpec 
 
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = generation;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     (rule.ttl_s, rule.sweep_s) = (ttl_s, sweep_s);
     AppliedSpec::validate(&document).expect("the document validates")
@@ -188,6 +188,7 @@ fn done(side: Side) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
@@ -375,20 +376,4 @@ fn told_ids() -> Vec<(u64, Said)> {
     let told = told().into_iter();
     told.map(|(record, said)| (record.lease.id.0 & 0xffff_ffff, said))
         .collect()
-}
-
-thread_local! {
-    static LEASE_HASHES: Cell<usize> = const { Cell::new(0) };
-}
-
-#[derive(Default)]
-pub(super) struct LeaseHashes;
-
-impl std::hash::BuildHasher for LeaseHashes {
-    type Hasher = rustc_hash::FxHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        LEASE_HASHES.set(LEASE_HASHES.get() + 1);
-        Self::Hasher::default()
-    }
 }

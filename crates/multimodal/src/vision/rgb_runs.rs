@@ -13,6 +13,9 @@
 //! leaves it through a `bytemuck` cast of an exact-size byte array.
 #![cfg_attr(target_arch = "aarch64", allow(unsafe_code))]
 
+#[cfg(test)]
+use std::cell::Cell;
+
 /// The run splitter for this machine: the vector path where the vector unit
 /// was detected, the scalar one otherwise. Only [`detect`](Self::detect)
 /// builds one (and the test-only `scalar`), so the vector
@@ -42,6 +45,12 @@ impl RgbSplitter {
         Self { vector: false }
     }
 
+    /// Whether this splitter takes the vector path.
+    #[cfg(test)]
+    pub(crate) fn is_vector(self) -> bool {
+        self.vector
+    }
+
     /// `pixels` (`3 * n` bytes, interleaved) into `r`, `g` and `b` (`n` bytes
     /// each).
     #[inline]
@@ -63,6 +72,144 @@ impl RgbSplitter {
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let _ = self.vector;
         split_scalar(pixels, r, g, b);
+    }
+
+    /// Runs of `run` pixels that lie `stride` pixels apart in `pixels`, run
+    /// `k` from pixel `k * stride`, into `r`, `g` and `b`, where they lie
+    /// back to back (`run` bytes each, one run per `run` bytes of `r`): the
+    /// rows of a patch in one call, so the vector path is entered once for
+    /// all of them rather than once a row.
+    #[inline]
+    pub(crate) fn split_rows(
+        self,
+        pixels: &[u8],
+        stride: usize,
+        r: &mut [u8],
+        g: &mut [u8],
+        b: &mut [u8],
+        run: usize,
+    ) {
+        debug_assert!(run > 0 && r.len().is_multiple_of(run));
+        debug_assert_eq!(r.len(), g.len());
+        debug_assert_eq!(r.len(), b.len());
+        #[cfg(test)]
+        WHOLE_CALLS.set(WHOLE_CALLS.get() + 1);
+        #[cfg(target_arch = "x86_64")]
+        if self.vector {
+            avx2::split_rows(pixels, stride, r, g, b, run);
+            return;
+        }
+        split_rows_with(pixels, stride, r, g, b, run, |pixels, r, g, b| {
+            self.split(pixels, r, g, b);
+        });
+    }
+
+    /// [`split_rows`](Self::split_rows) for runs of eight to fifteen pixels
+    /// (the rows of a fourteen-pixel patch): on the vector path each row is
+    /// the one or two eight-pixel steps the run's own split takes, in place,
+    /// with no call a row. Every other path splits each row as `split_rows`
+    /// does.
+    #[inline]
+    pub(crate) fn split_rows_short(
+        self,
+        pixels: &[u8],
+        stride: usize,
+        r: &mut [u8],
+        g: &mut [u8],
+        b: &mut [u8],
+        run: usize,
+    ) {
+        debug_assert!(
+            (SHORT_RUN..WHOLE_RUN).contains(&run),
+            "a run of {run} pixels: the in-place steps cover eight to fifteen"
+        );
+        debug_assert!(r.len().is_multiple_of(run));
+        debug_assert_eq!(r.len(), g.len());
+        debug_assert_eq!(r.len(), b.len());
+        #[cfg(test)]
+        SHORT_CALLS.set(SHORT_CALLS.get() + 1);
+        #[cfg(target_arch = "x86_64")]
+        if self.vector {
+            avx2::split_rows_short(pixels, stride, r, g, b, run);
+            return;
+        }
+        split_rows_with(pixels, stride, r, g, b, run, |pixels, r, g, b| {
+            self.split(pixels, r, g, b);
+        });
+    }
+}
+
+/// The shortest run [`RgbSplitter::split_rows_short`] takes: one
+/// eight-pixel step of the vector path fits in a row of it. A sub-patch
+/// whose rows are shorter has no step to take in place, so the image
+/// layouts keep a splitter call a row for it.
+pub(crate) const SHORT_RUN: usize = 8;
+
+/// The shortest run a sub-patch's rows go to [`RgbSplitter::split_rows`]
+/// with in the image layouts: a row of it holds one sixteen-pixel step of
+/// the vector path, which `split_rows` takes in place at a run of exactly
+/// sixteen. Runs from [`SHORT_RUN`] up to it go to `split_rows_short`.
+pub(crate) const WHOLE_RUN: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`RgbSplitter::split_rows_short`] on this thread: what a test
+    /// of the form a caller chose counts.
+    static SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
+    /// Calls of [`RgbSplitter::split_rows`] on this thread.
+    static WHOLE_CALLS: Cell<usize> = const { Cell::new(0) };
+    /// Eight-pixel steps of the vector path on this thread, from whichever
+    /// split took them.
+    static EIGHT_STEPS: Cell<usize> = const { Cell::new(0) };
+    /// Entries of the x86-64 split of one run on this thread: one for
+    /// every [`RgbSplitter::split`] the vector path takes, so a split of
+    /// rows that went back to a call a row shows here.
+    static ONE_RUN_ENTRIES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// What the calling thread has split so far, as counts.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SplitCounts {
+    /// Calls of [`RgbSplitter::split_rows`].
+    pub(crate) whole: usize,
+    /// Calls of [`RgbSplitter::split_rows_short`].
+    pub(crate) short: usize,
+    /// Eight-pixel steps of the vector path.
+    pub(crate) eight_steps: usize,
+    /// Entries of the x86-64 split of one run.
+    pub(crate) one_run_entries: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn split_counts() -> SplitCounts {
+    SplitCounts {
+        whole: WHOLE_CALLS.get(),
+        short: SHORT_CALLS.get(),
+        eight_steps: EIGHT_STEPS.get(),
+        one_run_entries: ONE_RUN_ENTRIES.get(),
+    }
+}
+
+/// The loop of [`RgbSplitter::split_rows`], each run split by `split`.
+#[inline]
+fn split_rows_with(
+    pixels: &[u8],
+    stride: usize,
+    r: &mut [u8],
+    g: &mut [u8],
+    b: &mut [u8],
+    run: usize,
+    mut split: impl FnMut(&[u8], &mut [u8], &mut [u8], &mut [u8]),
+) {
+    for (k, ((r, g), b)) in r
+        .chunks_exact_mut(run)
+        .zip(g.chunks_exact_mut(run))
+        .zip(b.chunks_exact_mut(run))
+        .enumerate()
+    {
+        let at = 3 * k * stride;
+        split(&pixels[at..at + 3 * run], r, g, b);
     }
 }
 
@@ -185,10 +332,116 @@ pub(crate) mod avx2 {
     /// bytes each).
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn split(pixels: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
+        #[cfg(test)]
+        super::ONE_RUN_ENTRIES.set(super::ONE_RUN_ENTRIES.get() + 1);
         kernel_or_plain!(
             split_avx2(pixels, r, g, b),
             super::split_scalar(pixels, r, g, b)
         );
+    }
+
+    /// [`split`] for runs `stride` pixels apart, as
+    /// [`RgbSplitter::split_rows`](super::RgbSplitter::split_rows) lays
+    /// them out: one entry for every run.
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn split_rows(
+        pixels: &[u8],
+        stride: usize,
+        r: &mut [u8],
+        g: &mut [u8],
+        b: &mut [u8],
+        run: usize,
+    ) {
+        kernel_or_plain!(
+            split_rows_avx2(pixels, stride, r, g, b, run),
+            super::split_rows_with(pixels, stride, r, g, b, run, super::split_scalar)
+        );
+    }
+
+    /// The vector path of
+    /// [`RgbSplitter::split_rows_short`](super::RgbSplitter::split_rows_short),
+    /// or the portable split a row where the CPU has no AVX2.
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn split_rows_short(
+        pixels: &[u8],
+        stride: usize,
+        r: &mut [u8],
+        g: &mut [u8],
+        b: &mut [u8],
+        run: usize,
+    ) {
+        kernel_or_plain!(
+            split_rows_short_avx2(pixels, stride, r, g, b, run),
+            super::split_rows_with(pixels, stride, r, g, b, run, super::split_scalar)
+        );
+    }
+
+    /// Each run of eight to fifteen pixels as the eight-pixel steps
+    /// [`split_avx2`] takes for it: one at its start and, past eight pixels,
+    /// one ending at its end, which rewrites the pixels the two share with
+    /// the same bytes.
+    #[target_feature(enable = "avx2")]
+    fn split_rows_short_avx2(
+        pixels: &[u8],
+        stride: usize,
+        r: &mut [u8],
+        g: &mut [u8],
+        b: &mut [u8],
+        run: usize,
+    ) {
+        for (k, ((r, g), b)) in r
+            .chunks_exact_mut(run)
+            .zip(g.chunks_exact_mut(run))
+            .zip(b.chunks_exact_mut(run))
+            .enumerate()
+        {
+            let at = 3 * k * stride;
+            let pixels = &pixels[at..at + 3 * run];
+            split8_at(pixels, r, g, b, 0);
+            if run > 8 {
+                split8_at(pixels, r, g, b, run - 8);
+            }
+        }
+    }
+
+    /// The loop of [`split_rows`] with each run split in this clone. A run of
+    /// one step (sixteen pixels: the rows of a sixteen-pixel patch) is that
+    /// step in place, with no call to [`split_avx2`] and no test of the run
+    /// length a row.
+    #[target_feature(enable = "avx2")]
+    fn split_rows_avx2(
+        pixels: &[u8],
+        stride: usize,
+        r: &mut [u8],
+        g: &mut [u8],
+        b: &mut [u8],
+        run: usize,
+    ) {
+        if run == 16 {
+            for (k, ((r, g), b)) in r
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(g.as_chunks_mut::<16>().0)
+                .zip(b.as_chunks_mut::<16>().0)
+                .enumerate()
+            {
+                let at = 3 * k * stride;
+                if let Some(pixels) = pixels[at..at + 48].first_chunk::<48>() {
+                    [*r, *g, *b] = deinterleave16(*pixels);
+                }
+            }
+            return;
+        }
+        for (k, ((r, g), b)) in r
+            .chunks_exact_mut(run)
+            .zip(g.chunks_exact_mut(run))
+            .zip(b.chunks_exact_mut(run))
+            .enumerate()
+        {
+            let at = 3 * k * stride;
+            split_avx2(&pixels[at..at + 3 * run], r, g, b);
+        }
     }
 
     /// The shuffle-mask byte that takes source byte `src` of a run when it
@@ -310,6 +563,8 @@ pub(crate) mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     fn split8_at(pixels: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8], at: usize) {
+        #[cfg(test)]
+        super::EIGHT_STEPS.set(super::EIGHT_STEPS.get() + 1);
         if let (Some(pixels), Some(r), Some(g), Some(b)) = (
             pixels[3 * at..].first_chunk::<24>(),
             r[at..].first_chunk_mut::<8>(),
@@ -386,6 +641,36 @@ mod tests {
                         (pixels[3 * i], pixels[3 * i + 1], pixels[3 * i + 2]),
                         "n {n} {splitter:?} pixel {i}"
                     );
+                }
+            }
+        }
+    }
+
+    /// Five runs of every length from 1 to 40 pixels (whole sixteens, eights
+    /// and remainders), back to back and a stride wider than the run apart,
+    /// the input ending where the last run ends: each channel holds the
+    /// pixels' bytes run by run, on the vector path and the scalar one alike.
+    #[test]
+    fn rows_a_stride_apart_split_into_runs_back_to_back() {
+        let rows = 5;
+        for run in 1..=40 {
+            for stride in [run, run + 13] {
+                let len = 3 * ((rows - 1) * stride + run);
+                let pixels: Vec<u8> = (0..len).map(|i| (i * 37 % 251) as u8).collect();
+                for splitter in [RgbSplitter::detect(), RgbSplitter::scalar()] {
+                    let n = rows * run;
+                    let (mut r, mut g, mut b) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+                    splitter.split_rows(&pixels, stride, &mut r, &mut g, &mut b, run);
+                    for k in 0..rows {
+                        for i in 0..run {
+                            let p = 3 * (k * stride + i);
+                            assert_eq!(
+                                (r[k * run + i], g[k * run + i], b[k * run + i]),
+                                (pixels[p], pixels[p + 1], pixels[p + 2]),
+                                "run {run} stride {stride} {splitter:?} row {k} pixel {i}"
+                            );
+                        }
+                    }
                 }
             }
         }

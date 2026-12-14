@@ -106,6 +106,7 @@ use merge::{ByteTokens, MergeTable};
 use nfc::NfcQuick;
 use pattern::Pattern;
 use sentencepiece::{CharSymbols, Marker, WORD_MARKER};
+pub(crate) use short_pieces::ShortVocab;
 use short_pieces::{
     Entry, ShortPieceKey, ShortPieceTable, Vacancy, INLINE_IDS, MIN_SLOTS, SHORT_PIECE_MAX_BYTES,
     THREAD_BACKING_SLOTS,
@@ -240,6 +241,81 @@ const PIECE_CACHE_CAPACITY: usize = 262_144;
 /// Packed entries a thread at the full share holds before its tiers are
 /// cleared: the fill bound of the slots that share takes.
 const FULL_SHARE_PACKED: usize = ShortPieceTable::slots_for(PIECE_CACHE_CAPACITY) / 4 * 3;
+/// The slots a probe of the packed or the wide table reads at the most. A
+/// probe ends on its key or on the empty slot after a run of taken slots,
+/// so an insert that would make a run of this many taken slots refuses the
+/// piece, as at the fill bound ([`run_fits`]); both tables are caches, so a
+/// refused piece is merged again to the same ids. A grow places every entry
+/// again inside the run it stood in, so no run grows there. Ordinary pieces
+/// make runs well under it at the fill bound (counted): they stay cached.
+const PROBE_SLOTS: usize = 1_024;
+
+/// Whether a store at the empty `slot` of a table of these `tags` (zero is
+/// an empty slot's tag in both tables) and `mask`, which holds `len`
+/// entries, leaves the run of taken slots it makes shorter than
+/// [`PROBE_SLOTS`]. Every taken slot holds an entry, so a table of fewer
+/// than `PROBE_SLOTS - 1` entries fits with no walk; else a walk out of the
+/// slot both ways, eight tags a step, which ends at the count.
+fn run_fits(tags: &[u8], mask: usize, slot: usize, len: usize) -> bool {
+    if len + 1 < PROBE_SLOTS {
+        return true;
+    }
+    let behind = taken_behind(tags, mask, slot, PROBE_SLOTS - 1);
+    behind + 1 < PROBE_SLOTS
+        && behind + 1 + taken_ahead(tags, mask, slot, PROBE_SLOTS - 1 - behind) < PROBE_SLOTS
+}
+
+/// The high bit of each zero byte of `word`, and no other bit.
+const fn zero_bytes(word: u64) -> u64 {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !(((word & LOW) + LOW) | word | LOW)
+}
+
+/// The taken slots in a row before `slot` of a table of these `tags` and
+/// `mask`, up to the first empty one, or a count of at least `most`.
+fn taken_behind(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
+    let mut taken = 0;
+    let mut at = slot.wrapping_sub(1) & mask;
+    while taken < most {
+        if let Some(eight) = tags[..=at].last_chunk::<8>() {
+            let empty = zero_bytes(u64::from_le_bytes(*eight));
+            if empty != 0 {
+                return taken + (empty.leading_zeros() / 8) as usize;
+            }
+            taken += 8;
+            at = at.wrapping_sub(8) & mask;
+        } else if tags[at] == 0 {
+            return taken;
+        } else {
+            taken += 1;
+            at = at.wrapping_sub(1) & mask;
+        }
+    }
+    taken
+}
+
+/// The taken slots in a row after `slot` of a table of these `tags` and
+/// `mask`, up to the first empty one, or a count of at least `most`.
+fn taken_ahead(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
+    let mut taken = 0;
+    let mut at = (slot + 1) & mask;
+    while taken < most {
+        if let Some(eight) = tags[at..].first_chunk::<8>() {
+            let empty = zero_bytes(u64::from_le_bytes(*eight));
+            if empty != 0 {
+                return taken + (empty.trailing_zeros() / 8) as usize;
+            }
+            taken += 8;
+            at = (at + 8) & mask;
+        } else if tags[at] == 0 {
+            return taken;
+        } else {
+            taken += 1;
+            at = (at + 1) & mask;
+        }
+    }
+    taken
+}
 /// Entries all threads together hold for one encoder once more than sixteen
 /// have encoded with it: a thread's own cap is
 /// this divided by the number of threads that have encoded with the encoder
@@ -1839,7 +1915,8 @@ pub(crate) struct NativeEncoder {
     /// entries when it was read. Then a short piece the seed misses is no
     /// entry, and the whole-piece lookup `ignore_merges` asks for is spared
     /// (see [`Self::tokenize_piece`]). A vocabulary with gaps in its ids has
-    /// entries past that range the seed did not read, and keeps the lookup.
+    /// entries past that range the seed did not read, and keeps the lookup;
+    /// so does one with a short entry the seed refused ([`PROBE_SLOTS`]).
     seed_covers_short_entries: bool,
     /// Whether a young thread's misses wait for their answers
     /// ([`Self::waits`]). The waiting pieces are answered with no model at
@@ -2598,6 +2675,9 @@ impl NativeEncoder {
         let mut slots: Vec<Option<Option<Seeded>>> =
             Vec::with_capacity(SEED_WINDOW.min(vocab_size));
         let mut entries = 0usize;
+        // Whether the table took every short entry: an insert refuses one
+        // that would make a run of `PROBE_SLOTS` taken slots.
+        let mut took_every_short = true;
         let mut long_entries: Vec<Box<[u8]>> = Vec::new();
         let mut again = SeedScratch::default();
         // An id that was an entry has a slot that is `Some`; the seeded
@@ -2611,13 +2691,13 @@ impl NativeEncoder {
                 match seeded {
                     Some(Seeded::Short(key, ids)) => {
                         if let Some(ids) = ids.inline() {
-                            table.insert(key, ids, vocab_size);
+                            took_every_short &= table.insert(key, ids, vocab_size);
                         } else if let Some(Some(Seeded::Short(..))) = read(id, &mut again) {
-                            table.insert(key, &again.ids, vocab_size);
+                            took_every_short &= table.insert(key, &again.ids, vocab_size);
                         }
                     }
                     Some(Seeded::Asked(key, ids)) => {
-                        table.insert(key, &ids, vocab_size);
+                        took_every_short &= table.insert(key, &ids, vocab_size);
                     }
                     Some(Seeded::Long(bytes)) => long_entries.push(bytes),
                     None => {}
@@ -2695,7 +2775,11 @@ impl NativeEncoder {
         };
         let covers = entries == vocab_size;
         let long = long_entries.len();
+        let held = table.len();
         let table = table.fitted();
+        // A short piece the seed misses is no entry only where the seed
+        // holds every short entry the pass read.
+        let covers_short = covers && took_every_short && table.len() == held;
         let mut filter = LongEntryFilter::for_entries(long);
         for bytes in &long_entries {
             filter.insert(bytes);
@@ -2706,12 +2790,12 @@ impl NativeEncoder {
             slots = table.slots(),
             long_entries = long,
             long_entry_bytes = filter.as_ref().map_or(0, LongEntryFilter::bytes),
-            covers_short_entries = covers,
+            covers_short_entries = covers_short,
             threads,
             ms = started.elapsed().as_millis() as u64,
             "the native encoder's vocabulary pieces"
         );
-        (table, covers, filter)
+        (table, covers_short, filter)
     }
 
     /// This path's encoder for a tiktoken vocabulary, `ranks` as the file
@@ -3967,12 +4051,20 @@ impl NativeEncoder {
                 // line it costs 16.5 to 18.2 of a token's 155 to 177
                 // instructions. Only its hit is compiled in; a miss is a call
                 // (`tokenize_piece_in_place`): with the whole probe there the
-                // walk kept less of its state in registers around a hit.
+                // walk kept less of its state in registers around a hit. The
+                // closure is `move` for `model`, an `Option<&ModelWrapper>`:
+                // without `move` it would hold a pointer to that option,
+                // while `self`, `text` and the reborrowed buffers are held
+                // as the references they are either way. `fallback` goes in
+                // as a `&mut` to the local: the option is `Copy`, and a moved
+                // copy would lose the result read behind the match.
+                let (mapped, ids, cache) = (&mut *mapped, &mut *ids, &mut *cache);
+                let fallback = &mut fallback;
                 chain.pieces(
                     text,
                     words,
                     #[inline(always)]
-                    |start, end| {
+                    move |start, end| {
                         if let Err(declined) = self.tokenize_piece_in_place(
                             model,
                             text,
@@ -3981,7 +4073,7 @@ impl NativeEncoder {
                             ids,
                             cache,
                         ) {
-                            fallback = Some(declined);
+                            *fallback = Some(declined);
                         }
                     },
                 );

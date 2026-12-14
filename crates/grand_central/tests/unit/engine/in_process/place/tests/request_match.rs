@@ -5,14 +5,22 @@
 //! its match is not made: its cases stand with the draw's
 //! (`drawn::by_request`).
 
-use super::*;
-use crate::engine::{framework::InTheWay, view::fingerprint};
+use kv_index::ChainIndex;
 
+use super::*;
+use crate::{
+    document::spec::ProfileNames,
+    engine::{framework::InTheWay, view::fingerprint},
+};
+
+mod by_name;
+mod held;
 mod keys;
 mod rings;
 mod second_ring;
 mod sessions;
 mod shadows;
+mod targets;
 
 /// Prompts of eight tokens or more under `long`, every other request
 /// under `short`, with every decision kept as a sample.
@@ -75,16 +83,228 @@ fn a_request_is_placed_by_the_binding_its_prompt_size_names() {
     assert_eq!(placed_by(Prompt::NONE, "none"), ("short", Some(1)));
 }
 
+/// A host that hands its index of cache events and lends nothing else.
+pub(super) struct Hands(pub(super) Arc<ChainIndex>);
+
+impl CacheIndexes for Hands {
+    fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+        Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+}
+
+/// A request's headers that carry none and store a prompt at the second
+/// read of `x-tier`. The index learns the prompt between the lookup of a
+/// name's binding and the placing behind it.
+pub(super) struct StoresAtItsSecondRead<'a> {
+    pub(super) engine: &'static InProcess,
+    pub(super) index: &'a ChainIndex,
+    pub(super) holder: &'a dyn Worker,
+    pub(super) tokens: &'a [u32],
+    pub(super) reads: Cell<u32>,
+}
+
+impl StoresAtItsSecondRead<'_> {
+    /// Counts a read of the header the case watches.
+    fn read(&self) {
+        let read = self.reads.get();
+        self.reads.set(read + 1);
+        if read == 1 {
+            prompt_entry::stores(self.engine, self.index, self.holder, self.tokens);
+        }
+    }
+}
+
+impl HeaderRead for StoresAtItsSecondRead<'_> {
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        if name == "x-tier" {
+            self.read();
+        }
+        None
+    }
+}
+
+/// Requests of 512 estimated uncached tokens or more under `cold`, every
+/// other request under `warm`, with every decision kept as a sample: the
+/// engine of the document as a host of the placing calls validates it,
+/// over an index of cache events its host hands.
+fn by_estimate() -> (&'static InProcess, Arc<ChainIndex>) {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
+        "profiles":{
+          "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
+          "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","uncached_tokens":{"min":512}},"profile":"cold"},
+          {"match":{"model":"*"},"profile":"warm"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = InProcess::new(applied.expect("the document validates"));
+    let index = Arc::new(ChainIndex::new());
+    let host = Hands(Arc::clone(&index));
+    engine.affinity.set_indexes(Arc::new(host));
+    (hosted(engine), index)
+}
+
+/// A request is placed by the binding its estimated uncached tokens name:
+/// its prompt's size less the deepest prefix that a worker of its list
+/// holds by the model's index of cache events, in whole blocks. While the
+/// index holds no block a prompt is uncached whole. Once a worker's events
+/// store a prompt, that prompt reads as held, and a longer one that begins
+/// with it is estimated at its tail alone. A prompt of text asks no index
+/// and is estimated whole, at its bytes over four, and a request that
+/// states no prompt at zero. The record kept of a decision names the
+/// binding the request resolved to.
+#[test]
+fn a_request_is_placed_by_the_binding_its_estimate_names() {
+    let (engine, index) = by_estimate();
+    assert_eq!(
+        engine.spec().place_for(MODEL, Phase::Single),
+        Place::NotAlone {
+            profile: "cold",
+            in_the_way: InTheWay::RequestMatch
+        }
+    );
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let placed_by = |prompt: Prompt<'_>, id: &str| {
+        let request = PlaceRequest {
+            prompt,
+            request_id: Some(id),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let profile = engine.place(&request).expect("a placement").profile;
+        let record = engine
+            .explained(id.as_bytes())
+            .expect("the decision is kept");
+        (profile, record.binding)
+    };
+    let tokens = |tokens| Prompt {
+        tokens: Some(tokens),
+        ..Prompt::NONE
+    };
+    let (cold, warm) = (("cold", Some(0)), ("warm", Some(1)));
+    // No worker holds a block: a prompt is uncached whole.
+    let long: Vec<u32> = (0..1_600).collect();
+    assert_eq!(placed_by(tokens(&long), "whole"), cold);
+    assert_eq!(placed_by(tokens(&long[..512]), "at-the-bound"), cold);
+    assert_eq!(placed_by(tokens(&long[..511]), "under-the-bound"), warm);
+    // A worker's events store the long prompt whole: the prompt reads as
+    // held, whichever worker of the list holds it.
+    prompt_entry::stores(engine, &index, list[2].as_ref(), &long);
+    assert_eq!(placed_by(tokens(&long), "held"), warm);
+    // A longer prompt that begins with it is estimated at its tail: 512
+    // tokens past the 1,600 held are the bound, and 496 are under it.
+    let grown: Vec<u32> = (0..2_112).collect();
+    assert_eq!(placed_by(tokens(&grown), "a-tail-at-the-bound"), cold);
+    assert_eq!(placed_by(tokens(&grown[..2_096]), "a-shorter-tail"), warm);
+    // Another prompt of the same length shares no block with it.
+    let other: Vec<u32> = (10_000..11_600).collect();
+    assert_eq!(placed_by(tokens(&other), "another-prompt"), cold);
+    // A prompt of text asks no index: it is estimated whole.
+    let text = |text| Prompt {
+        text: Some(text),
+        ..Prompt::NONE
+    };
+    let (under, at) = ("x".repeat(2_047), "x".repeat(2_048));
+    assert_eq!(placed_by(text(&under), "text-under"), warm);
+    assert_eq!(placed_by(text(&at), "text-at"), cold);
+    assert_eq!(placed_by(Prompt::NONE, "none"), warm);
+}
+
+/// One estimate stands for a call's request, taken at its first statement:
+/// the facts stated with no request made and every making of the call read
+/// that number, whatever the index learns meanwhile. A second call takes
+/// an estimate of its own. A list no worker of which the index holds a
+/// block for is asked the same way: another list's request reads whole.
+#[test]
+fn one_estimate_stands_for_a_calls_request() {
+    let (engine, index) = by_estimate();
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let long: Vec<u32> = (0..1_600).collect();
+    let prompt = Prompt {
+        tokens: Some(&long),
+        ..Prompt::NONE
+    };
+    let request = PlaceRequest {
+        prompt,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let spec = engine.standing_spec();
+    let call = Call::default();
+    let made = Made::asked(engine.loaded(), &request, &call);
+    assert_eq!(made.matched(spec).uncached_tokens(), 1_600);
+    // The index learns the prompt behind the call's first statement.
+    prompt_entry::stores(engine, &index, list[1].as_ref(), &long);
+    assert_eq!(made.make(spec).facts.uncached_tokens(), 1_600);
+    assert_eq!(made.matched(spec).uncached_tokens(), 1_600);
+    // A later ask of the call makes its request anew, and reads the call's
+    // one number.
+    let again = Made::asked(engine.loaded(), &request, &call);
+    assert_eq!(again.make(spec).facts.uncached_tokens(), 1_600);
+    // A second call takes its own.
+    let next = Call::default();
+    let made = Made::asked(engine.loaded(), &request, &next);
+    assert_eq!(made.make(spec).facts.uncached_tokens(), 0);
+    assert_eq!(made.matched(spec).uncached_tokens(), 0);
+    // The holder is no worker of another list: its request reads whole.
+    let elsewhere: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|at| ready_worker(&format!("http://elsewhere-{at}:8000"), MODEL))
+        .collect();
+    let apart = PublishedList::new(elsewhere);
+    let request = PlaceRequest {
+        prompt,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(apart.lent()))
+    };
+    let call = Call::default();
+    let made = Made::asked(engine.loaded(), &request, &call);
+    assert_eq!(made.make(spec).facts.uncached_tokens(), 1_600);
+}
+
+/// Under a document that matches by the estimate no request is picked or
+/// drawn ahead of its making: the estimate is taken of a request's hashed
+/// prompt. The same document that matches by the prompt's size picks each
+/// plain request by its binding with none made.
+#[test]
+fn a_match_by_the_estimate_makes_every_request() {
+    let picked = |field: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{
+                  "long":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+                  "short":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}}}},
+                "bindings":[
+                  {{"match":{{"model":"*","{field}":{{"min":8}}}},"profile":"long"}},
+                  {{"match":{{"model":"*"}},"profile":"short"}}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        let catalog = StageRegistry::builtin().asking_by_placing_calls();
+        let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+        let engine = hosted(InProcess::new(applied.expect("the document validates")));
+        let document = engine.loaded().document;
+        (
+            document.first_ask.picked_by_request,
+            document.first_ask.drawn_by_request,
+        )
+    };
+    assert_eq!(picked("prompt_tokens"), (true, false));
+    assert_eq!(picked("uncached_tokens"), (false, false));
+}
+
 /// A request is placed by the binding its tenant, its priority band or a
-/// header of it names, as its host states each one: the tenant by its
-/// text, or by its fingerprint where the host holds that alone, the band
-/// by its number, and the header among the request's own. A request that
-/// states none of the three falls to the last binding. The host is one
-/// that states a tenant and a band.
+/// header of it names. The tenant is matched by its text or its fingerprint,
+/// the band by its number, and the header among the request's own.
+/// A request that states none of the three falls to the last binding.
+/// Every tenant's cap is 10 so a request can reach the band's binding.
 #[test]
 fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"headers":["x-tier"]},
+        "tenants":{"acme":{},"*":{"max_priority":10}},
         "profiles":{
           "reserved":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "shared":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
@@ -95,11 +315,8 @@ fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
           {"match":{"model":"*","priority":{"min":10}},"profile":"reserved"},
           {"match":{"model":"*"},"profile":"shared"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    // The host states each request's tenant and its band, and its catalog
-    // says so: the two fields validate over no other.
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    // The tenant matcher needs a host that states each request's tenant.
+    let catalog = StageRegistry::builtin().stating_tenants();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(applied.expect("the document validates")));
     let list = pool(4);
@@ -167,11 +384,13 @@ fn a_request_is_named_its_holders_under_the_binding_whose_profile_reads_them() {
     let plain = serde_json::from_str(plain).expect("a profile");
     document.profiles.insert("plain".to_owned(), plain);
     let aware = document.bindings[0].clone();
-    let held = aware.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = aware.profile.clone() else {
+        panic!("expected one profile");
+    };
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(aware);
-    document.bindings[1].profile = Some("plain".to_owned());
+    document.bindings[1].profile = Some("plain".into());
     let engine = hosted(engine_of(&document));
 
     let list = pool(4);
@@ -252,14 +471,16 @@ fn two_profiles_named_alike_read_and_write_one_table_of_a_models_holders() {
     document.generation = 1;
     let mut document = keyed_by_block(document);
     let rest = document.bindings[0].clone();
-    let held = rest.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = rest.profile.clone() else {
+        panic!("expected one profile");
+    };
     let mut alike = document.profiles[&held].clone();
     assert!(alike.score.pop().is_some());
     document.profiles.insert("alike".to_owned(), alike);
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("alike".to_owned());
+    document.bindings[1].profile = Some("alike".into());
     let two_models = document.clone();
     let with_canary = document.clone();
     let engine = hosted(engine_of(&document));
@@ -340,7 +561,7 @@ fn two_profiles_named_alike_read_and_write_one_table_of_a_models_holders() {
     document.profiles.insert("apart".to_owned(), apart);
     document.bindings[0].matcher.model = MODEL.to_owned();
     document.bindings[1].matcher.model = other.to_owned();
-    document.bindings[1].profile = Some("apart".to_owned());
+    document.bindings[1].profile = Some("apart".into());
     let engine = hosted(engine_of(&document));
     for (model, decides) in [(MODEL, held.as_str()), (other, "apart")] {
         let serving = |at: usize| ready_worker(&format!("http://{model}-{at}:8000"), model);
@@ -413,47 +634,350 @@ fn a_canary_beside_a_request_match_takes_a_share_of_its_bindings_requests() {
     );
 }
 
-/// A limit of record. A request that states a route's rule, of a model
-/// whose first binding asks a fact of the request, is not held ahead of
-/// its first decision. The picker's word of its turns is read by the
-/// model alone, and no one profile is such a model's. So its rule is
-/// asked of its decision's targets in their order, under the binding
-/// whose picker takes turns too, and the fault the hold cures stands for
-/// it. This case holds the fault as it stands: over three workers with
-/// the first refused, 600 such requests go 0, 400 and 200, where a
-/// document that states no request field sends them 300 and 300. The
-/// worker behind the refused one takes that worker's turns too. The rule
-/// is asked of the workers the decisions name and of no other: once for a
-/// turn of a worker it takes, and twice for a turn of the refused one.
-///
-/// The cure finds the request's own binding ahead of the hold, by facts
-/// of the request made once. The piece that brings it turns this case.
-#[test]
-fn a_ruled_request_of_a_model_bound_by_a_request_fact_is_not_held_ahead() {
-    let engine = by_size();
-    let list = pool(3);
-    let members = PublishedList::new(Arc::clone(&list));
+/// Where 600 requests that state a route's rule go over `list`, three
+/// workers the first of which the rule refuses, the first six of them in
+/// their order, and how often the rule was asked. Each request states
+/// `prompt`, and `profile` decides each.
+fn ruled_600(
+    engine: &'static InProcess,
+    list: &Arc<[Arc<dyn Worker>]>,
+    prompt: Prompt<'_>,
+    profile: &str,
+) -> ([u32; 3], Vec<usize>, u32) {
+    let members = PublishedList::new(Arc::clone(list));
     let refused = worker_id(list[0].as_ref());
     let asked = Cell::new(0_u32);
     let admits = |worker: &dyn Worker| {
         asked.set(asked.get() + 1);
         worker_id(worker) != refused
     };
-    // A request with no prompt is the second binding's, whose picker
-    // takes turns.
     let request = PlaceRequest {
+        prompt,
         admits: Some(&admits),
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
     };
     let mut shares = [0; 3];
-    for _ in 0..600 {
+    let mut six = Vec::new();
+    for at in 0..600 {
         let placement = engine.place(&request).expect("a placement");
-        assert_eq!(placement.profile, "short");
+        assert_eq!(placement.profile, profile, "request {at}");
         let placed = |worker| Arc::ptr_eq(worker, &placement.worker);
-        shares[list.iter().position(placed).expect("a worker of the list")] += 1;
+        let place = list.iter().position(placed).expect("a worker of the list");
+        shares[place] += 1;
+        if at < 6 {
+            six.push(place);
+        }
     }
-    assert_eq!(shares, [0, 400, 200]);
-    assert_eq!(asked.get(), 800, "the list is never asked");
+    (shares, six, asked.get())
+}
+
+/// A request that states a route's rule, of a model whose first binding
+/// asks a fact of the request, is held to the workers its rule takes ahead
+/// of its first decision, by the word of its own binding's profile. No
+/// one profile is such a model's, so the call finds the request's binding
+/// by the facts a binding's match reads, stated once for the hold. Over
+/// three workers with the first refused, 600 requests of the second
+/// binding, whose picker takes turns, go 300 and 300, turn about, as they
+/// do under a document that states no request field. The rule is asked of
+/// the list once a request and then of the pick: four asks a request.
+#[test]
+fn a_ruled_request_of_a_model_bound_by_a_request_fact_is_held_ahead() {
+    // A request with no prompt is the second binding's.
+    let (shares, six, asked) = ruled_600(by_size(), &pool(3), Prompt::NONE, "short");
+    assert_eq!(shares, [0, 300, 300]);
+    let turn_about = six.windows(2).all(|pair| pair[0] != pair[1]);
+    assert!(turn_about, "the first six: {six:?}");
+    assert_eq!(asked, 2_400, "the list once a request, then the pick");
+}
+
+/// The hold reads the profile of the request's own binding, and of no
+/// other binding of its model. Here prompts of eight tokens or more are a
+/// binding's whose picker takes turns, and every other request is one's
+/// whose picker draws and holds no request. A ruled request of eight
+/// tokens is held: 600 go 300 and 300 over three workers with the first
+/// refused, and the rule is asked of the list once a request. A ruled
+/// request with no prompt is not held: its rule is asked of its
+/// decision's targets in their order and never of the list whole, and the
+/// refused worker takes none.
+#[test]
+fn a_ruled_request_is_held_by_the_profile_of_its_own_binding() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "turns":{"filter":["healthy","not-tried"],"pick":"round-robin"},
+          "draws":{"filter":["healthy","not-tried"],"pick":"random"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns"},
+          {"match":{"model":"*"},"profile":"draws"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = hosted(engine_of(&document));
+    let eight = [7_u32; 8];
+    let long = Prompt {
+        tokens: Some(&eight[..]),
+        ..Prompt::NONE
+    };
+    let (shares, six, asked) = ruled_600(engine, &pool(3), long, "turns");
+    assert_eq!(shares, [0, 300, 300]);
+    let turn_about = six.windows(2).all(|pair| pair[0] != pair[1]);
+    assert!(turn_about, "the first six: {six:?}");
+    assert_eq!(asked, 2_400, "the list once a request, then the pick");
+    let (shares, _, asked) = ruled_600(engine, &pool(3), Prompt::NONE, "draws");
+    assert_eq!(shares[0], 0, "the refused worker");
+    assert_eq!(shares[1] + shares[2], 600);
+    assert!(asked < 1_800, "the list is never asked whole: {asked}");
+}
+
+/// A binding's canary decides the requests it takes, and the hold is
+/// asked ahead of the key and the seed that say which of the binding's
+/// two profiles decides a request. So a ruled request is held where
+/// either profile holds one: by its model where one binding takes the
+/// model's every request, and by its own facts where a binding asks one.
+/// Here a canary takes every request of its binding. Under an own
+/// profile that draws beside a canary whose picker takes turns, 600 ruled
+/// requests go 300 and 300 over three workers with the first refused,
+/// turn about. Under an own profile that takes turns beside a canary
+/// that draws, the request is held all the same: the canary's draw is
+/// made among the rule's workers, and the rule is asked of the list once
+/// a request.
+#[test]
+fn a_ruled_request_is_held_where_its_bindings_canary_may_decide_it() {
+    let engine_of_bindings = |bindings: String| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{
+              "turns":{{"filter":["healthy","not-tried"],"pick":"round-robin"}},
+              "draws":{{"filter":["healthy","not-tried"],"pick":"random"}}}},
+            "bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+        hosted(engine_of(&document))
+    };
+    let names = |own: &str, next: &str| {
+        format!(r#""profile":"{own}","canary":{{"profile":"{next}","percent":100}}"#)
+    };
+    // One binding takes the model's every request: the model answers.
+    let by_model = |own: &str, next: &str| {
+        let names = names(own, next);
+        engine_of_bindings(format!(r#"{{"match":{{"model":"*"}},{names}}}"#))
+    };
+    // Prompts of eight tokens or more are the first binding's: the
+    // request answers.
+    let by_request = |own: &str, next: &str| {
+        let names = names(own, next);
+        engine_of_bindings(format!(
+            r#"{{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},{names}}},
+            {{"match":{{"model":"*"}},"profile":"draws"}}"#
+        ))
+    };
+    let eight = [7_u32; 8];
+    let long = || Prompt {
+        tokens: Some(&eight[..]),
+        ..Prompt::NONE
+    };
+    let turned = [
+        (by_model("draws", "turns"), Prompt::NONE),
+        (by_request("draws", "turns"), long()),
+    ];
+    for (engine, prompt) in turned {
+        let (shares, six, asked) = ruled_600(engine, &pool(3), prompt, "turns");
+        assert_eq!(shares, [0, 300, 300]);
+        let turn_about = six.windows(2).all(|pair| pair[0] != pair[1]);
+        assert!(turn_about, "the first six: {six:?}");
+        assert_eq!(asked, 2_400, "the list once a request, then the pick");
+    }
+    let drawn = [
+        (by_model("turns", "draws"), Prompt::NONE),
+        (by_request("turns", "draws"), long()),
+    ];
+    for (engine, prompt) in drawn {
+        let (shares, _, asked) = ruled_600(engine, &pool(3), prompt, "draws");
+        assert_eq!(shares[0], 0, "the refused worker");
+        assert_eq!(shares[1] + shares[2], 600);
+        assert_eq!(asked, 2_400, "the list once a request, then the pick");
+    }
+}
+
+/// The header the view of [`shows_a_header`]'s spec shows.
+const SHOWN: &str = "x-tier";
+
+/// Prompts of eight tokens or more under `long`, every other request
+/// under `short`, whose picker takes turns, as [`by_size`] binds them. The
+/// spec's view shows a stage one header: the facts that find a request's
+/// binding read it by the request's reader, as a match may ask it.
+fn shows_a_header() -> &'static InProcess {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{
+          "long":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
+          "short":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
+          {"match":{"model":"*"},"profile":"short"}]}"#;
+    let mut document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    document.view.headers = vec![SHOWN.to_owned()];
+    hosted(engine_of(&document))
+}
+
+/// A header reader that panics while the call states the facts that find
+/// a ruled request's binding costs that request alone. The facts are
+/// stated under the engine's catch, as a decision is made: the call
+/// answers a fault, the engine counts it as a decision's, and the next
+/// request is held and placed.
+#[test]
+fn a_header_reader_that_panics_at_the_hold_costs_its_request_alone() {
+    /// Headers whose read of the shown header panics.
+    struct Panics;
+
+    impl HeaderRead for Panics {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            assert_ne!(name, SHOWN, "the case's reader panics here");
+            None
+        }
+    }
+
+    let engine = shows_a_header();
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let refused = worker_id(list[0].as_ref());
+    let admits = |worker: &dyn Worker| worker_id(worker) != refused;
+    let request = PlaceRequest {
+        headers: &Panics,
+        admits: Some(&admits),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let faults = engine.faults();
+    let answer = engine.place(&request).err();
+    let faulted = Unplaced::Refused(DecisionRefused::Faulted);
+    assert_eq!(answer, Some(faulted), "the reader's panic is caught");
+    assert_eq!(engine.faults(), faults + 1, "counted as a decision's");
+    let (shares, _, _) = ruled_600(engine, &list, Prompt::NONE, "short");
+    assert_eq!(shares, [0, 300, 300], "the next are held and placed");
+}
+
+/// The time the facts that find a ruled request's binding take is the
+/// request's, as the hold's behind them is: its budget is counted from
+/// ahead of the facts. A header reader whose first read, the hold's, takes
+/// two milliseconds spends a budget of one millisecond ahead of a
+/// decision: the request is shed under `budget`. So is a request whose
+/// reader takes no time and whose rule takes two milliseconds a worker.
+/// Each is placed, behind the same wait, under the widest budget a request
+/// states.
+#[test]
+fn the_facts_at_a_hold_spend_the_requests_budget() {
+    /// Headers whose first read of the shown header takes `takes`.
+    struct Slow {
+        takes: Duration,
+        read: Cell<bool>,
+    }
+
+    impl HeaderRead for Slow {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == SHOWN && !self.read.replace(true) {
+                thread::sleep(self.takes);
+            }
+            None
+        }
+    }
+
+    let engine = shows_a_header();
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let refused = worker_id(list[0].as_ref());
+    let spent = Unplaced::Shed {
+        reason: ShedReason::Deadline,
+        emptied_by: "budget",
+        retry_after_secs: 1,
+        side: None,
+    };
+    let slow = Duration::from_millis(2);
+    for (at_facts, at_rule) in [(slow, Duration::ZERO), (Duration::ZERO, slow)] {
+        let headers = Slow {
+            takes: at_facts,
+            read: Cell::new(false),
+        };
+        let admits = |worker: &dyn Worker| {
+            thread::sleep(at_rule);
+            worker_id(worker) != refused
+        };
+        let request = PlaceRequest {
+            headers: &headers,
+            budget_micros: 1_000,
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let said = format!("the facts take {at_facts:?}, the rule {at_rule:?}");
+        let answer = engine.place(&request).err();
+        assert_eq!(answer.as_ref(), Some(&spent), "{said}");
+        // Over seventy minutes: no run of the case lasts so long. The
+        // reader's next read is its slow one again.
+        headers.read.set(false);
+        let roomy = PlaceRequest {
+            budget_micros: u32::MAX,
+            ..request
+        };
+        let placement = engine.place(&roomy).expect("a placement");
+        assert_eq!(placement.profile, "short", "{said}");
+    }
+}
+
+/// A ruled request of such a model takes no turn of the whole list: the
+/// requests with no rule keep the list's turns to themselves. Over three
+/// workers with the first refused, 600 times two requests with no rule
+/// and one ruled request, all of the binding whose picker takes turns:
+/// the first go 400, 400 and 400, and the ruled ones 300 and 300, as
+/// under a document that states no request field.
+#[test]
+fn a_ruled_request_bound_by_a_request_fact_takes_no_turn_of_the_whole_list() {
+    let engine = by_size();
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let refused = worker_id(list[0].as_ref());
+    let admits = |worker: &dyn Worker| worker_id(worker) != refused;
+    let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let ruled = PlaceRequest {
+        admits: Some(&admits),
+        made: Default::default(),
+        ..plain
+    };
+    let placed = |request: &PlaceRequest<'_>| {
+        let placement = engine.place(request).expect("a placement");
+        assert_eq!(placement.profile, "short");
+        let at = |worker| Arc::ptr_eq(worker, &placement.worker);
+        list.iter().position(at).expect("a worker of the list")
+    };
+    let (mut unruled, mut held) = ([0; 3], [0; 3]);
+    for _ in 0..600 {
+        unruled[placed(&plain)] += 1;
+        unruled[placed(&plain)] += 1;
+        held[placed(&ruled)] += 1;
+    }
+    assert_eq!(unruled, [400; 3], "the requests with no rule");
+    assert_eq!(held, [0, 300, 300], "the ruled ones");
+}
+
+/// Under a document a binding of which matches by a request's estimated
+/// uncached tokens, the hold finds the request's binding by the estimate,
+/// as the decision behind it does, and not by the prompt's whole size.
+/// Here a worker of the list holds a prompt of 1,600 token ids whole, by
+/// the model's index of cache events: a request of that prompt is
+/// estimated at nothing, and is the second binding's, whose picker takes
+/// turns. Its whole size would name the first binding, which holds no
+/// request. Ruled, 600 such requests go 300 and 300 over three workers
+/// with the first refused, and the rule is asked of the list once a
+/// request: the hold read the binding that decides them.
+#[test]
+fn a_ruled_request_bound_by_its_estimate_is_held_ahead() {
+    let (engine, index) = by_estimate();
+    let list = pool(3);
+    let long: Vec<u32> = (0..1_600).collect();
+    prompt_entry::stores(engine, &index, list[2].as_ref(), &long);
+    let prompt = Prompt {
+        tokens: Some(&long),
+        ..Prompt::NONE
+    };
+    let (shares, six, asked) = ruled_600(engine, &list, prompt, "warm");
+    assert_eq!(shares, [0, 300, 300]);
+    let turn_about = six.windows(2).all(|pair| pair[0] != pair[1]);
+    assert!(turn_about, "the first six: {six:?}");
+    assert_eq!(asked, 2_400, "the list once a request, then the pick");
 }
 
 /// Two profiles that read who holds a prompt by rows of their own decide
@@ -489,7 +1013,9 @@ fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     let mut document = keyed_by_block(document);
     document.view.headers = vec!["x-talk".to_owned()];
     let rest = document.bindings[0].clone();
-    let held = rest.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = rest.profile.clone() else {
+        panic!("expected one profile");
+    };
     let mut indexed = document.profiles[&held].clone();
     for stage in &mut indexed.score {
         if let ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) = stage {
@@ -510,8 +1036,8 @@ fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     // the placing calls holds it.
     let bound = |long: &str, short: &str| {
         let mut document = document.clone();
-        document.bindings[0].profile = Some(long.to_owned());
-        document.bindings[1].profile = Some(short.to_owned());
+        document.bindings[0].profile = Some(long.into());
+        document.bindings[1].profile = Some(short.into());
         document
     };
     let sum = StageRegistry::builtin().asking_by_placing_calls();
@@ -587,7 +1113,7 @@ fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     // another prompt, which its pin places and its profile records.
     let mut document = bound("indexed", &held);
     let rule = r#"{"sticky_header":"x-talk"}"#;
-    document.bindings[1].sessions = serde_json::from_str(rule).ok();
+    document.set_rule(1, serde_json::from_str(rule).ok());
     assert!(document.bindings[1].sessions.is_some());
     let engine = taken(&document);
     let members = PublishedList::new(pool(4));

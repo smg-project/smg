@@ -3,7 +3,9 @@
 
 use std::{collections::HashMap, time::Instant};
 
-use llm_multimodal::{EncoderDtype, EncoderInput, EncoderInputView, ModelSpecificValue, WireBytes};
+use llm_multimodal::{
+    EncoderDtype, EncoderInput, EncoderInputView, FirstDimSpan, ModelSpecificValue, WireBytes,
+};
 use tracing::{info, warn};
 
 use super::log_mm_timing_enabled;
@@ -217,37 +219,74 @@ pub(super) fn serialize_model_specific(
 
 /// Convert a model-specific value to backend-agnostic TensorBytes.
 pub(super) fn model_specific_to_tensor_bytes(value: &ModelSpecificValue) -> Option<TensorBytes> {
+    model_specific_rows_to_tensor_bytes(value, None)
+}
+
+/// Convert the rows `span` of a model-specific value to backend-agnostic
+/// TensorBytes, read in place: the whole value where `span` is `None`.
+pub(super) fn model_specific_rows_to_tensor_bytes(
+    value: &ModelSpecificValue,
+    span: Option<&FirstDimSpan>,
+) -> Option<TensorBytes> {
+    fn rows<'a, T>(
+        data: &'a [T],
+        shape: &'a [usize],
+        span: Option<&'a FirstDimSpan>,
+    ) -> (&'a [T], &'a [usize]) {
+        match span {
+            Some(span) => (&data[span.elements.clone()], &span.shape),
+            None => (data, shape),
+        }
+    }
     match value {
-        ModelSpecificValue::Tensor { data, shape } => Some(TensorBytes {
-            data: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            shape: shape.iter().map(|&d| d as u32).collect(),
-            dtype: "float32".to_string(),
-        }),
-        ModelSpecificValue::IntTensor { data, shape } => Some(TensorBytes {
-            data: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            shape: shape.iter().map(|&d| d as u32).collect(),
-            dtype: "int64".to_string(),
-        }),
-        ModelSpecificValue::UintTensor { data, shape } => Some(TensorBytes {
-            data: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            shape: shape.iter().map(|&d| d as u32).collect(),
-            dtype: "uint32".to_string(),
-        }),
-        ModelSpecificValue::UintVec(v) => Some(TensorBytes {
-            data: v.iter().flat_map(|val| val.to_le_bytes()).collect(),
-            shape: vec![v.len() as u32],
-            dtype: "uint32".to_string(),
-        }),
-        ModelSpecificValue::IntVec(v) => Some(TensorBytes {
-            data: v.iter().flat_map(|val| val.to_le_bytes()).collect(),
-            shape: vec![v.len() as u32],
-            dtype: "int64".to_string(),
-        }),
-        ModelSpecificValue::FloatVec(v) => Some(TensorBytes {
-            data: v.iter().flat_map(|val| val.to_le_bytes()).collect(),
-            shape: vec![v.len() as u32],
-            dtype: "float32".to_string(),
-        }),
+        ModelSpecificValue::Tensor { data, shape } => {
+            let (data, shape) = rows(data, shape, span);
+            Some(TensorBytes {
+                data: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                shape: shape.iter().map(|&d| d as u32).collect(),
+                dtype: "float32".to_string(),
+            })
+        }
+        ModelSpecificValue::IntTensor { data, shape } => {
+            let (data, shape) = rows(data, shape, span);
+            Some(TensorBytes {
+                data: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                shape: shape.iter().map(|&d| d as u32).collect(),
+                dtype: "int64".to_string(),
+            })
+        }
+        ModelSpecificValue::UintTensor { data, shape } => {
+            let (data, shape) = rows(data, shape, span);
+            Some(TensorBytes {
+                data: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                shape: shape.iter().map(|&d| d as u32).collect(),
+                dtype: "uint32".to_string(),
+            })
+        }
+        ModelSpecificValue::UintVec(v) => {
+            let (v, _) = rows(v, &[], span);
+            Some(TensorBytes {
+                data: v.iter().flat_map(|val| val.to_le_bytes()).collect(),
+                shape: vec![v.len() as u32],
+                dtype: "uint32".to_string(),
+            })
+        }
+        ModelSpecificValue::IntVec(v) => {
+            let (v, _) = rows(v, &[], span);
+            Some(TensorBytes {
+                data: v.iter().flat_map(|val| val.to_le_bytes()).collect(),
+                shape: vec![v.len() as u32],
+                dtype: "int64".to_string(),
+            })
+        }
+        ModelSpecificValue::FloatVec(v) => {
+            let (v, _) = rows(v, &[], span);
+            Some(TensorBytes {
+                data: v.iter().flat_map(|val| val.to_le_bytes()).collect(),
+                shape: vec![v.len() as u32],
+                dtype: "float32".to_string(),
+            })
+        }
         _ => None,
     }
 }

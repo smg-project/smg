@@ -19,7 +19,7 @@
 //! placement counts its selection as a serving process does. The cells of the first two
 //! drain it between their timed stretches, as that process's upkeep does.
 //!
-//! Run with: cargo bench --bench policy_selection
+//! Run with: cargo bench -p smg --features test-util --bench policy_selection
 #![expect(
     clippy::unwrap_used,
     clippy::print_stderr,

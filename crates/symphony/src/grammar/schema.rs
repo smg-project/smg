@@ -38,13 +38,14 @@ pub(super) fn arguments(
         .and_then(Value::as_array)
         .map(|names| names.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let required = Required::from(required);
     let definitions = Definitions::of(parameters);
     Grammar::Sequence(
         properties
             .iter()
             .map(|(key, schema)| {
                 let argument = each(key, schema, definitions);
-                if required.contains(&key.as_str()) {
+                if required.holds(key) {
                     argument
                 } else {
                     Grammar::Optional(Box::new(argument))
@@ -169,6 +170,38 @@ pub(super) fn keyword<'a>(
     schema
         .get(name)
         .or_else(|| target.and_then(|target| target.get(name)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The required names compared to tell whether a property is required, for a test to count.
+    pub(super) static REQUIRED_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The names an object schema's `required` list holds, each once and sorted, so whether a
+/// property is required is one search of those names: a list that names a property many times is
+/// read once, not once for every property.
+pub(super) struct Required<'a>(Vec<&'a str>);
+
+impl<'a> From<Vec<&'a str>> for Required<'a> {
+    fn from(mut names: Vec<&'a str>) -> Self {
+        names.sort_unstable();
+        names.dedup();
+        Self(names)
+    }
+}
+
+impl Required<'_> {
+    /// Whether the list names `key`.
+    pub(super) fn holds(&self, key: &str) -> bool {
+        self.0
+            .binary_search_by(|name| {
+                #[cfg(test)]
+                REQUIRED_COMPARED.with(|compared| compared.set(compared.get() + 1));
+                name.cmp(&key)
+            })
+            .is_ok()
+    }
 }
 
 /// The type a property's schema pins, by the name the templates write (`integer` as `number`), a
@@ -296,33 +329,25 @@ impl<'a> Definitions<'a> {
     /// Whether every local pointer in `schema` names something, and every pointer in what it
     /// names, as far as the pointers reach: the definitions travel with the property, so a pointer
     /// at nothing inside one of them reaches the engine too. A definition that names itself is
-    /// followed once.
+    /// followed once. The pointers are followed from a pending list, as [`Self::reached_from`]
+    /// follows them, so a long chain of definitions takes no deeper stack than one of them.
     pub(super) fn pointers_resolve(self, schema: &Value) -> bool {
-        self.whole || self.pointers_resolve_from(schema, &mut HashSet::new())
-    }
-
-    fn pointers_resolve_from<'s>(self, schema: &'s Value, followed: &mut HashSet<&'s str>) -> bool
-    where
-        'a: 's,
-    {
-        match schema {
-            Value::Object(map) => map.iter().all(|(key, value)| {
-                let local = value
-                    .as_str()
-                    .filter(|pointer| is_reference(key) && pointer.starts_with('#'));
-                let named_resolves = local.is_none_or(|pointer| match self.resolve(pointer) {
-                    None => false,
-                    Some(target) => {
-                        !followed.insert(pointer) || self.pointers_resolve_from(target, followed)
-                    }
-                });
-                named_resolves && self.pointers_resolve_from(value, followed)
-            }),
-            Value::Array(items) => items
-                .iter()
-                .all(|item| self.pointers_resolve_from(item, followed)),
-            _ => true,
+        if self.whole {
+            return true;
         }
+        let mut followed: HashSet<&str> = HashSet::new();
+        let mut pending: Vec<&Value> = vec![schema];
+        while let Some(node) = pending.pop() {
+            for pointer in local_pointers(node) {
+                let Some(target) = self.resolve(pointer) else {
+                    return false;
+                };
+                if followed.insert(pointer) {
+                    pending.push(target);
+                }
+            }
+        }
+        true
     }
 
     /// The property's schema as the engine gets it: its annotations dropped, and the root's
@@ -724,5 +749,37 @@ mod tests {
             definitions.attached_to(&value!({"type": "integer", "description": "d"})),
             value!({"type": "integer"})
         );
+    }
+
+    #[test]
+    fn a_repeated_required_name_is_compared_once_a_property() {
+        let schema = |required: Vec<&str>| {
+            value!({
+                "type": "object", "properties": {"a": {}, "b": {}, "c": {}}, "required": required,
+            })
+        };
+        let built = |parameters: &Value| {
+            arguments(
+                parameters,
+                |key, _, _| Grammar::ConstString(key.to_owned()),
+                || Grammar::Sequence(Vec::new()),
+            )
+        };
+        let comparisons = || REQUIRED_COMPARED.with(|compared| compared.replace(0));
+
+        comparisons();
+        let repeated = built(&schema(vec!["a"; 64]));
+        assert_eq!(comparisons(), 3, "one comparison a property");
+        let optional =
+            |key: &str| Grammar::Optional(Box::new(Grammar::ConstString(key.to_owned())));
+        assert_eq!(
+            repeated,
+            Grammar::Sequence(vec![
+                Grammar::ConstString("a".to_owned()),
+                optional("b"),
+                optional("c"),
+            ])
+        );
+        assert_eq!(repeated, built(&schema(vec!["a"])));
     }
 }

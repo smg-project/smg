@@ -282,7 +282,7 @@ pub fn component(world: &str, wat_text: &str) -> Vec<u8> {
     component_in(&resolve, package, world, wat_text)
 }
 
-/// A guest of `world` built against the world as `smg:policy@1.1.0` named
+/// A guest of `world` built against the world as `smg:policy@1.2.0` named
 /// it. Its shapes are today's, so nothing but the version sets it apart from
 /// today's guest of that world: a host that loads it reads no floor.
 pub fn older_minor_guest(world: &str) -> Vec<u8> {
@@ -290,14 +290,14 @@ pub fn older_minor_guest(world: &str) -> Vec<u8> {
     let text = std::fs::read_to_string(committed).expect("the committed WIT reads");
     let mut resolve = Resolve::new();
     let package = resolve
-        .push_str("smg-policy.wit", &text.replace("@1.2.0", "@1.1.0"))
+        .push_str("smg-policy.wit", &text.replace("@1.3.0", "@1.2.0"))
         .expect("the older package parses");
     let guest = if world == "policy-packed" {
         Guest::Packed
     } else {
         Guest::Record
     };
-    let wat_text = guest_wat(guest).replace("@1.2.0", "@1.1.0");
+    let wat_text = guest_wat(guest).replace("@1.3.0", "@1.2.0");
     component_in(&resolve, package, world, &wat_text)
 }
 
@@ -393,7 +393,7 @@ pub fn wasi_importing_guest() -> Vec<u8> {
     let wasi = resolve
         .push_str("wasi-clocks.wit", wasi_text)
         .expect("the wasi package parses");
-    let extra_text = "package test:extra;\nworld with-wasi { include smg:policy/policy@1.2.0; import wasi:clocks/monotonic-clock@0.2.0; }";
+    let extra_text = "package test:extra;\nworld with-wasi { include smg:policy/policy@1.3.0; import wasi:clocks/monotonic-clock@0.2.0; }";
     let _ = (package, wasi);
     let extra = resolve
         .push_str("with-wasi.wit", extra_text)
@@ -427,12 +427,12 @@ fn guest_wat(guest: Guest) -> String {
 fn guest_wat_with_band(guest: Guest, band: f32) -> String {
     let (iface, row, in_flight, constructor) = match guest {
         Guest::Record => (
-            "smg:policy/plugin@1.2.0",
+            "smg:policy/plugin@1.3.0",
             canonical::CANDIDATE_SIZE,
             canonical::CANDIDATE_IN_FLIGHT,
             // One pointer to the arguments record: the list sits at +136.
             format!(
-                r#"(func (export "smg:policy/plugin@1.2.0#[constructor]decision") (param $args i32) (result i32)
+                r#"(func (export "smg:policy/plugin@1.3.0#[constructor]decision") (param $args i32) (result i32)
     (local $rep i32)
     (local.set $rep (call $alloc (i32.const 8) (i32.const 4)))
     (i32.store (local.get $rep) (i32.load offset={ptr} (local.get $args)))
@@ -444,12 +444,12 @@ fn guest_wat_with_band(guest: Guest, band: f32) -> String {
             ),
         ),
         Guest::Packed => (
-            "smg:policy/plugin-packed@1.2.0",
+            "smg:policy/plugin-packed@1.3.0",
             104,
             8,
             // Seven flat params: request (ptr, len), candidates (ptr, len),
             // count, pool (ptr, len).
-            r#"(func (export "smg:policy/plugin-packed@1.2.0#[constructor]decision") (param $rptr i32) (param $rlen i32) (param $cptr i32) (param $cand_len i32) (param $count i32) (param $pptr i32) (param $plen i32) (result i32)
+            r#"(func (export "smg:policy/plugin-packed@1.3.0#[constructor]decision") (param $rptr i32) (param $rlen i32) (param $cptr i32) (param $cand_len i32) (param $count i32) (param $pptr i32) (param $plen i32) (result i32)
     (local $rep i32)
     (local.set $rep (call $alloc (i32.const 8) (i32.const 4)))
     (i32.store (local.get $rep) (local.get $cptr))
@@ -461,10 +461,10 @@ fn guest_wat_with_band(guest: Guest, band: f32) -> String {
     };
     format!(
         r#"(module
-  (import "smg:policy/host@1.2.0" "counter" (func $counter (param i32 i64)))
-  (import "smg:policy/host@1.2.0" "now-micros" (func $now (result i64)))
-  (import "smg:policy/host@1.2.0" "random-u64" (func $random (result i64)))
-  (import "smg:policy/host@1.2.0" "log" (func $log (param i32 i32 i32)))
+  (import "smg:policy/host@1.3.0" "counter" (func $counter (param i32 i64)))
+  (import "smg:policy/host@1.3.0" "now-micros" (func $now (result i64)))
+  (import "smg:policy/host@1.3.0" "random-u64" (func $random (result i64)))
+  (import "smg:policy/host@1.3.0" "log" (func $log (param i32 i32 i32)))
   (import "[export]{iface}" "[resource-new]decision" (func $new (param i32) (result i32)))
   (memory (export "memory") 4)
   (table $t 1 funcref)

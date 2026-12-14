@@ -1,6 +1,6 @@
 //! The cases of a pair's booking across its decode call: a call that
 //! takes no decode leaves the pair as it stood before the call, and the
-//! part it booked on the decodes' lines with it.
+//! part it booked on the decodes' load limits with it.
 
 use std::{
     cell::Cell,
@@ -13,24 +13,24 @@ use tokio::time::{sleep, Duration};
 
 use super::*;
 use crate::engine::{
-    framework::admission::booked::tests::records,
+    framework::admission::booked::{tests::records, DECODES, FIRST},
     in_process::task::tests::{monitor, settle, spawned},
 };
 
-/// The lines of a pair's cases: a line a side that counts the side's
-/// sends, four of them a prefill and `decodes` a decode.
-fn lines(decodes: u32) -> Value {
-    json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": decodes },
-    ])
+/// The load limits of a pair's cases: a load limit a side that counts the
+/// side's sends, four of them a prefill and `decodes` a decode.
+fn load_limits(decodes: u32) -> Value {
+    json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": decodes, "metrics": [{ "name": "sent.requests" }] }],
+    })
 }
 
 /// A pair's document under `enforce` whose decode is decided behind its
 /// prefill, with four sends a decode.
 fn later() -> PolicySpec {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut document = holding(presets, 1, lines(4), 8);
+    let mut document = holding(presets, 1, load_limits(4), 8);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document
 }
@@ -60,9 +60,9 @@ fn kept_records(engine: &InProcess) -> usize {
 
 /// A decode call that can send to none of its decodes leaves the pair as
 /// it stood before the call, its decode chosen again. The part the pair
-/// booked stands on the decodes' lines again, with no test of room. A
+/// booked stands on the decodes' load limits again, with no test of room. A
 /// count of sends took the side the call issued, and a report of that
-/// decode sampled behind the issue ends that count: the line then reads
+/// decode sampled behind the issue ends that count: the load limit then reads
 /// the pair by its part, until the pair's next word. The send of the
 /// chosen decode ends the part and is counted once, a later call that
 /// takes its decode ends it at its issue, and the prefill's end takes it.
@@ -102,7 +102,7 @@ async fn a_decode_call_that_takes_no_decode_books_the_pairs_part_again() {
     assert_eq!(
         held(engine),
         (vec![0.0, 1.0], 1),
-        "the decodes' line reads the pair by its part"
+        "the decodes' load limit reads the pair by its part"
     );
     // The host sends the decode that stands chosen.
     sent.sent(Side::Decode);
@@ -131,15 +131,17 @@ async fn a_decode_call_that_takes_no_decode_books_the_pairs_part_again() {
     task.abort();
 }
 
-/// Under `log-only` at a `share` under 1 the admission keeps a booking
+/// Under `count-only` at a `share` under 1 the admission keeps a booking
 /// too, and holds no request. The part that stands again behind such a
-/// call fills this host's share of the decodes' room: the next pair is
-/// counted `would-hold`, and placed at once with no part booked.
+/// call fills this host's share of the decodes' room. One pair more
+/// passes beside it, as beside any part of the host's own, and the pair
+/// behind that one is counted `would-hold`, and placed at once with no
+/// part booked.
 #[tokio::test(start_paused = true)]
-async fn under_log_only_at_a_share_under_one_the_part_booked_again_is_counted() {
+async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted() {
     // Two decodes of one send each: this host's half of their room is one.
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut document = logging(presets, 1, lines(1), 0.5);
+    let mut document = logging(presets, 1, load_limits(1), 0.5);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let engine = log_hosted(&document);
     let sides = Sides::two();
@@ -163,15 +165,21 @@ async fn under_log_only_at_a_share_under_one_the_part_booked_again_is_counted() 
     settle().await;
     assert_eq!(held(engine), (vec![0.0, 1.0], 1), "its part stands again");
 
+    // The part that stands again is this host's half of the decodes' room:
+    // one pair more passes beside it, and books its own.
     let second = engine.place(&request).expect("placed at once");
-    assert_eq!(counted(engine, AdmissionResult::Passed), 1);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
+    assert_eq!(held(engine), (vec![1.0, 2.0], 2), "the second's part");
+    let third = engine.place(&request).expect("placed at once");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
     assert_eq!(
         counted(engine, AdmissionResult::WouldHold),
         1,
-        "the part fills this host's share of the decodes' room"
+        "the part that stands again counts among this host's parts"
     );
-    assert_eq!(held(engine), (vec![0.0, 1.0], 1), "it books none");
-    drop((pair, second));
+    assert_eq!(held(engine), (vec![1.0, 2.0], 2), "it books none");
+    drop((pair, second, third));
     assert_eq!(kept_records(engine), 0);
     task.abort();
 }
@@ -187,7 +195,7 @@ fn a_kept_decode_whose_call_takes_no_decode_books_its_part_again() {
     let mut document = later();
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let sides = Sides::two();
     let talks = [("x-talk", "talk-1")];
@@ -266,4 +274,31 @@ fn a_rule_that_panics_in_a_decode_calls_walk_leaves_the_part_booked() {
     drop(pair);
     assert_eq!(held(engine).1, 0, "the prefill's end takes the part");
     assert_eq!(kept_records(engine), 0);
+}
+
+/// A prefill's end that takes its chosen decode's part off a decode wakes a waiting pair there.
+#[test]
+fn a_prefills_end_that_takes_its_chosen_decodes_part_wakes_the_pair_that_waits() {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = holding(presets, 1, load_limits(1), 8);
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = hosted(&document);
+    let sides = Sides::two();
+    let request = sides.request(true);
+    // Each decode holds one pair's part: both stand at their limit of one.
+    let mut first = engine.place(&request).expect("room on both pools");
+    first.sent(Side::Prefill);
+    let second = engine.place(&request).expect("room on both pools");
+    assert_eq!(stood(engine).0[1], [1.0, 1.0], "a chosen decode a worker");
+    let waits = engine.place(&request).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("no decode has room: {waits:?}");
+    };
+    let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST | DECODES);
+    assert!(!turned(), "it waits for a decode");
+
+    drop(first);
+    assert_eq!(stood(engine).0[1].iter().sum::<f64>(), 1.0, "the part left");
+    assert!(turned(), "the prefill's end is the call that wakes it");
+    drop(second);
 }

@@ -16,7 +16,8 @@ fn non_canonical_forms_rejected() {
     // Empty id after a valid prefix.
     assert!(!is_canonical_serving_tenant_key("auth:"));
     assert!(!is_canonical_serving_tenant_key("header:"));
-    // Padded id -- the header value is always trimmed first.
+    assert!(!is_canonical_serving_tenant_key("auth: team-red"));
+    assert!(!is_canonical_serving_tenant_key("auth:team-red "));
     assert!(!is_canonical_serving_tenant_key("header: team-red"));
     assert!(!is_canonical_serving_tenant_key("header:team-red "));
     // Outside to_str()'s alphabet.
@@ -63,9 +64,31 @@ fn a_key_past_the_stack_buffer_keeps_its_form() {
     let long = "x".repeat(300);
     let key = TenantIdentity::Header(Arc::from(long.as_str())).into_key();
     assert_eq!(key.as_str(), format!("header:{long}"));
-    assert!(is_canonical_serving_tenant_key(key.as_str()));
+    assert!(!is_canonical_serving_tenant_key(key.as_str()));
     let short = TenantIdentity::Header(Arc::from("team-red")).into_key();
     assert_eq!(short.as_str(), "header:team-red");
+    assert!(is_canonical_serving_tenant_key(short.as_str()));
+}
+
+/// An IPv4 caller's key, laid out by hand, reads as the formatted address:
+/// every first octet, and one, two and three digits in each place.
+#[test]
+fn an_ipv4_callers_key_is_the_formatted_address() {
+    let mut addrs: Vec<Ipv4Addr> = ["0.0.0.0", "255.255.255.255", "127.0.0.1", "10.1.20.255"]
+        .iter()
+        .map(|addr| addr.parse().unwrap())
+        .collect();
+    for first in 0..=u8::MAX {
+        addrs.push(Ipv4Addr::new(first, 9, 99, 100));
+        addrs.push(Ipv4Addr::new(100, first, 9, first));
+    }
+    for addr in addrs {
+        let key = TenantIdentity::IpAddress(IpAddr::V4(addr)).into_key();
+        assert_eq!(key.as_str(), format!("ip:{addr}"));
+        assert!(is_canonical_serving_tenant_key(key.as_str()));
+    }
+    let v6 = TenantIdentity::IpAddress("2001:db8::1".parse().unwrap()).into_key();
+    assert_eq!(v6.as_str(), "ip:2001:db8::1");
 }
 
 #[test]

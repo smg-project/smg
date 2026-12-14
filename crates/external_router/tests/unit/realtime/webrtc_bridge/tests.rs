@@ -186,6 +186,94 @@ async fn a_packet_buffered_before_the_far_channel_opens_keeps_its_bytes() {
     }
 }
 
+/// A datagram the peer state does not accept is not read as activity of
+/// the call, on either side.
+#[tokio::test]
+async fn a_datagram_the_peer_state_does_not_accept_is_no_activity() {
+    let now = Instant::now();
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let bind = || UdpSocket::bind(SocketAddr::new(loopback, 0));
+    let mut bridge = WebRtcBridge {
+        client_rtc: RtcConfig::new().build(now),
+        client_socket: bind().await.expect("a loopback socket"),
+        client_candidate_addr: SocketAddr::new(loopback, 1),
+        upstream_rtc: RtcConfig::new().build(now),
+        upstream_socket: bind().await.expect("a loopback socket"),
+        upstream_candidate_addr: SocketAddr::new(loopback, 2),
+        client_channel: None,
+        upstream_channel: None,
+        upstream_channel_ready: false,
+        upstream_audio_mid: None,
+        client_audio_mid: None,
+        pending_to_client: Vec::new(),
+        pending_to_upstream: Vec::new(),
+        call_id: "call".to_string(),
+        cancel_token: CancellationToken::new(),
+    };
+    let source = SocketAddr::new(loopback, 9);
+    let datagram = [0x80, 0x00, 0x00];
+    for side in [Side::Client, Side::Upstream] {
+        let label = WebRtcBridge::side_label(side);
+        assert!(
+            !bridge.handle_udp_recv(Ok((datagram.len(), source)), &datagram, side),
+            "{label}"
+        );
+    }
+}
+
+/// A datagram the peer state accepts is still activity of the call, on
+/// either side: the first connectivity check of a peer that holds the ICE
+/// credentials of that side.
+#[tokio::test]
+async fn a_datagram_the_peer_state_accepts_is_activity() {
+    let now = Instant::now();
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let bind = || UdpSocket::bind(SocketAddr::new(loopback, 0));
+    let mut bridge = WebRtcBridge {
+        client_rtc: RtcConfig::new().build(now),
+        client_socket: bind().await.expect("a loopback socket"),
+        client_candidate_addr: SocketAddr::new(loopback, 1),
+        upstream_rtc: RtcConfig::new().build(now),
+        upstream_socket: bind().await.expect("a loopback socket"),
+        upstream_candidate_addr: SocketAddr::new(loopback, 2),
+        client_channel: None,
+        upstream_channel: None,
+        upstream_channel_ready: false,
+        upstream_audio_mid: None,
+        client_audio_mid: None,
+        pending_to_client: Vec::new(),
+        pending_to_upstream: Vec::new(),
+        call_id: "call".to_string(),
+        cancel_token: CancellationToken::new(),
+    };
+    for side in [Side::Client, Side::Upstream] {
+        let label = WebRtcBridge::side_label(side);
+        let addr = bridge.candidate_addr(side);
+        let host = Candidate::host(addr, Protocol::Udp).expect("a candidate");
+        let rtc = bridge.rtc(side);
+        rtc.add_local_candidate(host.clone());
+        let credentials = rtc.direct_api().local_ice_credentials();
+        let mut peer = a_loopback_peer(9);
+        peer.direct_api().set_remote_ice_credentials(credentials);
+        peer.add_remote_candidate(host);
+        let check = (0..100)
+            .find_map(|_| match peer.poll_output().expect("an output") {
+                Output::Transmit(transmit) => Some(transmit),
+                Output::Timeout(at) => {
+                    peer.handle_input(Input::Timeout(at)).expect("a timeout");
+                    None
+                }
+                Output::Event(_) => None,
+            })
+            .expect("a connectivity check");
+        let datagram = &check.contents[..];
+        assert!(
+            bridge.handle_udp_recv(Ok((datagram.len(), check.source)), datagram, side),
+            "{label}"
+        );
+    }
+}
+
 /// An offer nothing answers fails without the request URL in its text,
 /// which the setup's failure line writes. The HTTP client's own error
 /// text ends with the URL, its query kept.

@@ -1,4 +1,4 @@
-//! The two-process lease-file cell (design 10; the step's gate for the lease
+//! The two-process lease-file cell (design 10.1; the step's gate for the lease
 //! file): two controllers on one host, each in its own process, over one
 //! lease file. The holder takes the lease where no record stood and renews
 //! it four times: its fence opens at the third renewal, one renew deadline

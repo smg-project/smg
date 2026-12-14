@@ -45,7 +45,7 @@ impl<S: Send + Sync> FromRequest<S> for AudioTranscriptionMultipart {
         let mut timestamp_granularities: Vec<String> = Vec::new();
 
         loop {
-            let field = match multipart.next_field().await {
+            let mut field = match multipart.next_field().await {
                 Ok(Some(f)) => f,
                 Ok(None) => break,
                 Err(e) => {
@@ -135,8 +135,8 @@ impl<S: Send + Sync> FromRequest<S> for AudioTranscriptionMultipart {
                 }
                 _ if name.is_empty() || field.file_name().is_some() => {
                     // A part without a name, or a file under another name:
-                    // drained to free resources, but otherwise ignored.
-                    let _ = field.bytes().await;
+                    // drained one chunk at a time, but otherwise ignored.
+                    while let Ok(Some(_)) = field.chunk().await {}
                 }
                 _ => {
                     // A text part the type does not model rides to the worker

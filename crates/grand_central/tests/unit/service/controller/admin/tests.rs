@@ -243,10 +243,18 @@ async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
     let (_, _, scrape) = get(app.clone(), "/metrics").await;
     assert!(!scrape.contains("smg_policy_admission_"), "{scrape}");
 
-    let line = r#"{ "used": { "sent.requests": 1 }, "capacity": 4 }"#;
-    let spec = admitting(line, r#"{ "profile": "p", "admission": "batch" }"#);
+    let load_limit = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
+    let spec = admitting(
+        "single",
+        load_limit,
+        r#"{ "profile": "p", "admission": "batch" }"#,
+    );
     store.apply(spec).expect("above the unbound start");
     let (_, _, scrape) = get(app, "/metrics").await;
+    // The spec's two names are the recorder's on a controller's page, of
+    // the spec its source keeps: the store's engine appends neither. No
+    // source is bound here, so the page holds neither name.
+    assert!(!scrape.contains("smg_policy_spec_"), "{scrape}");
     for row in [
         "# TYPE smg_policy_admission_requests_total counter",
         r#"smg_policy_admission_requests_total{admission="batch",band="0",result="passed"} 0"#,
@@ -260,7 +268,7 @@ async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
 /// The scrape appends what the store's engine keeps of its admissions, by
 /// the text a gateway's endpoint shows it under. Under a document whose
 /// admission states a limit the endpoint shows the limit's two families
-/// from the first scrape. A document with no admission adds no row.
+/// from the first scrape. A document with no admission adds no such row.
 #[tokio::test]
 async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
     let (_elector, _phase, _steps, reader) = fenced();
@@ -273,7 +281,7 @@ async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
         store: Arc::clone(&store),
         outside: Arc::new(|| [0; 2]),
     });
-    let family = "smg_policy_admission_limit_requests_total";
+    let family = "smg_policy_admission_rate_limit_requests_total";
     let (_, _, scrape) = get(app.clone(), "/metrics").await;
     assert!(!scrape.contains(family), "no admission, no row: {scrape}");
 
@@ -282,8 +290,7 @@ async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
         "generation": 1,
         "profiles": { "turns": { "filter": ["healthy"], "pick": "round-robin" } },
         "admissions": { "batch": {
-            "enabled": true,
-            "limits": [{ "by": "admission", "requests_per_minute": 600 }]
+            "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }]
         } },
         "bindings": [{ "match": { "model": "*" }, "profile": "turns", "admission": "batch" }]
     }"#;
@@ -296,8 +303,9 @@ async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
     let (_, _, scrape) = get(app, "/metrics").await;
     let kind = format!("# TYPE {family} counter\n");
     assert!(scrape.contains(&kind), "{scrape}");
-    let passed = format!("{family}{{admission=\"batch\",limit=\"0\",result=\"passed\"}} 0\n");
+    let passed = format!("{family}{{admission=\"batch\",rate_limit=\"0\",result=\"passed\"}} 0\n");
     assert!(scrape.contains(&passed), "{scrape}");
-    let counters = "smg_policy_admission_limit_counters{admission=\"batch\",limit=\"0\"} 1\n";
+    let counters =
+        "smg_policy_admission_rate_limit_counters{admission=\"batch\",rate_limit=\"0\"} 1\n";
     assert!(scrape.contains(counters), "{scrape}");
 }

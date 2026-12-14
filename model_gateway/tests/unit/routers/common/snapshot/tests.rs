@@ -143,17 +143,14 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
 
     assert!(registry.refresh_models(
         &worker,
-        vec![ModelCard::new("qwen").with_reasoning_parser("deepseek_r1")],
+        vec![ModelCard::new("qwen").with_reasoning_parser("olmo3")],
     ));
     // The snapshot drawn before the refresh keeps what it answered; the one
     // a request draws now reads the cards again, once.
     assert_eq!(parser(&model, "qwen"), Some(Some("qwen3".to_string())));
     let model = registry.model_routing_snapshot("qwen").unwrap();
     for _request in 0..3 {
-        assert_eq!(
-            parser(&model, "qwen"),
-            Some(Some("deepseek_r1".to_string()))
-        );
+        assert_eq!(parser(&model, "qwen"), Some(Some("olmo3".to_string())));
     }
     assert_eq!(readings.load(Ordering::Relaxed), 2);
 }

@@ -1,6 +1,6 @@
 //! The word that says whether a leader's list is proven: which take
-//! starts it unproven, what each reader reads of it, where the bound ends
-//! it, and that it goes one way.
+//! starts it unproven, which opening dates its bound, what each reader
+//! reads of it, where the bound ends it, and that it goes one way.
 
 use std::time::{Duration, Instant};
 
@@ -17,8 +17,8 @@ const MICRO: Duration = Duration::from_micros(1);
 
 /// What a case of another module reads of the word, which no entry tells.
 impl MemoryStore {
-    /// How long a list stays unproven at most, from the take that began
-    /// it.
+    /// How long a list stays unproven at most, from where its replica's
+    /// lead first opens.
     pub(crate) const UNPROVEN_FOR: Duration = UNPROVEN_FOR;
 }
 
@@ -54,35 +54,68 @@ fn read(store: &MemoryStore, at: Instant) -> [bool; 3] {
 
 /// A store whose replica took no lead holds no watch and decides, and a
 /// watch that asked left the word as it was: the first take still starts
-/// it.
+/// it. An opening bears no word: the take alone does.
 #[test]
 fn a_store_that_took_no_lead_holds_no_watch_and_its_first_take_still_starts_the_word() {
     let store = MemoryStore::new();
     let now = Instant::now();
     assert_eq!(read(&store, now), [false; 3]);
-    store.lead_taken(now);
+    store.lead_opened(now);
+    assert_eq!(read(&store, now), [false; 3]);
+    store.lead_taken();
     assert!(store.list_unproven(now));
 }
 
-/// The first take over no row starts the list unproven, and the bound
-/// ends it at every reader: none waits for a task to turn the word.
+/// The first take over no row starts the list unproven, and the first
+/// opening of its lead dates the bound. The bound ends the word at every
+/// reader: none waits for a task to turn it.
 #[test]
-fn a_first_take_over_no_row_starts_the_list_unproven_until_the_bound() {
+fn a_first_take_over_no_row_starts_the_list_unproven_until_the_bound_from_its_opening() {
     let store = MemoryStore::new();
     let taken = Instant::now();
-    store.lead_taken(taken);
-    let last = taken + UNPROVEN_FOR - MICRO;
+    store.lead_taken();
+    // The lead opens ten seconds behind the take: the bound counts from
+    // there, and the take's ten seconds are none of it.
+    let opened = taken + 10 * SECOND;
+    store.lead_opened(opened);
+    let last = opened + UNPROVEN_FOR - MICRO;
     assert!(store.list_unproven(taken));
     assert!(store.list_unproven(last));
-    assert_eq!(read(&store, taken + UNPROVEN_FOR), [false; 3]);
-    // The word itself stands as the take left it: a read inside the bound
-    // is still answered by it.
+    assert_eq!(read(&store, opened + UNPROVEN_FOR), [false; 3]);
+    // The word itself stands as the opening left it: a read inside the
+    // bound is still answered by it.
     assert!(store.list_unproven(last));
+}
+
+/// A take whose lead has not opened bears the word with no bound: no row
+/// is written there, so nothing can prove the list and no clock ends it.
+/// A watch held there stays held across the date, to the bound. A proof
+/// ends an undated word for good, and no opening behind it dates one.
+#[test]
+fn a_take_whose_lead_has_not_opened_bears_the_word_with_no_bound() {
+    let store = MemoryStore::new();
+    let taken = Instant::now();
+    store.lead_taken();
+    let far = taken + 1_000 * UNPROVEN_FOR;
+    assert_eq!(read(&store, far), [true, false, true]);
+    assert_eq!(read(&store, far), [true; 3]);
+    let opened = taken + 10 * SECOND;
+    store.lead_opened(opened);
+    assert_eq!(read(&store, opened + UNPROVEN_FOR - MICRO), [true; 3]);
+    assert_eq!(read(&store, opened + UNPROVEN_FOR), [false; 3]);
+
+    let proven = MemoryStore::new();
+    proven.lead_taken();
+    assert!(proven.list_owes_a_look());
+    proven.list_proven();
+    proven.lead_opened(taken);
+    assert_eq!(read(&proven, taken), [false; 3]);
+    assert!(!proven.list_owes_a_look());
 }
 
 /// A take over a store that holds a row leaves the list proven, whatever
 /// the row's status: a standby holds its leader's rows, and a pending one
-/// is told as it stands.
+/// is told as it stands. Its lead's opening dates nothing.
 #[test]
 fn a_take_over_a_row_leaves_the_list_proven() {
     let standby = MemoryStore::new();
@@ -90,49 +123,58 @@ fn a_take_over_a_row_leaves_the_list_proven() {
     let row = standby.row(id).expect("the row the case registered");
     assert_eq!(row.status, WorkerStatus::Pending);
     let taken = Instant::now();
-    standby.lead_taken(taken);
+    standby.lead_taken();
+    assert_eq!(read(&standby, taken), [false; 3]);
+    standby.lead_opened(taken);
     assert_eq!(read(&standby, taken), [false; 3]);
 }
 
-/// The word goes one way, and a later take turns nothing. A lead given up
-/// and taken again proved no row: the word stays unproven under its first
-/// bound, a held watch and all, over no row and over a row the replica
-/// registered itself meanwhile. A proven list stays proven at every take.
+/// The word goes one way: a later take turns nothing, and neither does a
+/// later opening. A lead given up and taken again proved no row: the word
+/// stays unproven under its first bound, a held watch and all, over no
+/// row and over a row the replica registered itself meanwhile. A proven
+/// list stays proven at every take and at every opening.
 #[test]
-fn a_later_take_keeps_the_word_and_its_first_bound() {
+fn a_later_take_and_a_later_opening_keep_the_word_and_its_first_bound() {
     let store = MemoryStore::new();
-    let taken = Instant::now();
-    store.lead_taken(taken);
-    assert!(store.holds_watch(taken));
-    store.lead_taken(taken + SECOND);
-    assert_eq!(read(&store, taken + SECOND), [true; 3]);
+    let opened = Instant::now();
+    store.lead_taken();
+    store.lead_opened(opened);
+    assert!(store.holds_watch(opened));
+    store.lead_taken();
+    store.lead_opened(opened + SECOND);
+    assert_eq!(read(&store, opened + SECOND), [true; 3]);
     store.upsert(member("http://w0:8000"));
-    store.lead_taken(taken + 2 * SECOND);
-    assert_eq!(read(&store, taken + UNPROVEN_FOR - MICRO), [true; 3]);
-    assert_eq!(read(&store, taken + UNPROVEN_FOR), [false; 3]);
+    store.lead_taken();
+    store.lead_opened(opened + 2 * SECOND);
+    assert_eq!(read(&store, opened + UNPROVEN_FOR - MICRO), [true; 3]);
+    assert_eq!(read(&store, opened + UNPROVEN_FOR), [false; 3]);
     store.list_proven();
-    store.lead_taken(taken + 3 * SECOND);
-    assert_eq!(read(&store, taken + 3 * SECOND), [false; 3]);
+    store.lead_taken();
+    store.lead_opened(opened + 3 * SECOND);
+    assert_eq!(read(&store, opened + 3 * SECOND), [false; 3]);
 }
 
-/// An unproven word owes a look until a look turns it, past its bound
-/// too: the feed's task asks no clock for whether it looks, so the look
-/// that finds the bound passed is always made.
+/// An unproven word owes a look until a look turns it, ahead of its date
+/// and past its bound too: the feed's task asks no clock for whether it
+/// looks, so the look that finds the bound passed is always made.
 #[test]
 fn an_unproven_word_owes_a_look_until_one_turns_it_and_past_its_bound_too() {
     let store = MemoryStore::new();
     assert!(!store.list_owes_a_look(), "no take yet");
-    let taken = Instant::now();
-    store.lead_taken(taken);
+    let opened = Instant::now();
+    store.lead_taken();
+    assert!(store.list_owes_a_look(), "ahead of the opening");
+    store.lead_opened(opened);
     assert!(store.list_owes_a_look());
-    assert!(!store.list_unproven(taken + UNPROVEN_FOR), "the bound");
+    assert!(!store.list_unproven(opened + UNPROVEN_FOR), "the bound");
     assert!(store.list_owes_a_look(), "no look said so yet");
     store.list_proven();
     assert!(!store.list_owes_a_look());
     // A list proven at its first take owes none.
     let standby = MemoryStore::new();
     standby.upsert(member("http://w0:8000"));
-    standby.lead_taken(taken);
+    standby.lead_taken();
     assert!(!standby.list_owes_a_look());
 }
 
@@ -143,17 +185,18 @@ fn an_unproven_word_owes_a_look_until_one_turns_it_and_past_its_bound_too() {
 #[test]
 fn the_first_held_watch_turns_the_word_and_the_leader_decides_nothing_until_it_is_proven() {
     let store = MemoryStore::new();
-    let taken = Instant::now();
-    store.lead_taken(taken);
-    assert!(!store.decides_nothing(taken));
-    assert!(store.holds_watch(taken + SECOND));
-    let last = taken + UNPROVEN_FOR - MICRO;
-    assert_eq!(read(&store, taken + SECOND), [true; 3]);
+    let opened = Instant::now();
+    store.lead_taken();
+    store.lead_opened(opened);
+    assert!(!store.decides_nothing(opened));
+    assert!(store.holds_watch(opened + SECOND));
+    let last = opened + UNPROVEN_FOR - MICRO;
+    assert_eq!(read(&store, opened + SECOND), [true; 3]);
     assert_eq!(read(&store, last), [true; 3]);
-    assert_eq!(read(&store, taken + UNPROVEN_FOR), [false; 3]);
+    assert_eq!(read(&store, opened + UNPROVEN_FOR), [false; 3]);
     // The proof ends it inside the bound, for good.
     store.list_proven();
-    assert_eq!(read(&store, taken + SECOND), [false; 3]);
+    assert_eq!(read(&store, opened + SECOND), [false; 3]);
     assert_eq!(read(&store, last), [false; 3]);
 }
 

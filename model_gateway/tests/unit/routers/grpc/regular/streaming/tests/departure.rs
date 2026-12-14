@@ -124,7 +124,7 @@ async fn respond(
         dispatch_start: Instant::now(),
     };
     let dispatch = dispatch();
-    let processor = Arc::new(processor(false));
+    let processor = Arc::new(processor());
     let tokenizer = Arc::new(CharacterTokenizer::default());
     match shape {
         Shape::Chat => {

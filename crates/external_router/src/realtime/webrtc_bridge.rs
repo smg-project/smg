@@ -200,6 +200,39 @@ impl WebRtcBridge {
         stun_server: Option<SocketAddr>,
         model: &str,
     ) -> Result<(Self, String), BridgeSetupError> {
+        Self::setup_on_send(
+            client_sdp_offer_str,
+            upstream_url,
+            auth_header,
+            session_config,
+            call_id,
+            http_client,
+            bind_addr,
+            stun_server,
+            model,
+            || {},
+        )
+        .await
+    }
+
+    /// [`Self::setup`] calling `on_send` on the line that sends the offer
+    /// upstream.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "setup requires all connection parameters"
+    )]
+    pub async fn setup_on_send(
+        client_sdp_offer_str: &str,
+        upstream_url: &str,
+        auth_header: &str,
+        session_config: Option<serde_json::Value>,
+        call_id: String,
+        http_client: &reqwest::Client,
+        bind_addr: IpAddr,
+        stun_server: Option<SocketAddr>,
+        model: &str,
+        on_send: impl FnOnce(),
+    ) -> Result<(Self, String), BridgeSetupError> {
         // The client's certificate is checked by a sha-256 digest alone, as
         // the upstream's is: an offer that names none fails ahead of any
         // socket or upstream request.
@@ -276,6 +309,7 @@ impl WebRtcBridge {
             .ok_or_else(|| anyhow::anyhow!("SDP apply produced no offer"))?;
 
         // -- 3. Send offer to OpenAI, get answer ----------------------------
+        on_send();
         let upstream_answer = send_sdp_to_upstream(
             http_client,
             upstream_url,
@@ -529,8 +563,9 @@ impl WebRtcBridge {
 impl WebRtcBridge {
     /// Feed a received datagram into the peer's `Rtc`. Returns `true` only when a
     /// valid datagram was accepted by str0m, so the caller counts it as liveness
-    /// activity — a recv error or a rejected/garbage datagram must not refresh
-    /// the idle timeout (otherwise a peer could be kept "alive" by junk traffic).
+    /// activity — a recv error, a datagram `Rtc::accepts` turns down, or a
+    /// rejected/garbage datagram must not refresh the idle timeout (otherwise a
+    /// peer could be kept "alive" by junk traffic).
     fn handle_udp_recv(
         &mut self,
         result: std::io::Result<(usize, SocketAddr)>,
@@ -549,16 +584,20 @@ impl WebRtcBridge {
         trace!(call_id = self.call_id, %source, n, "{label} UDP packet");
         let dest = self.candidate_addr(side);
         match Receive::new(Protocol::Udp, source, dest, &buf[..n]) {
-            Ok(recv) => match self
-                .rtc(side)
-                .handle_input(Input::Receive(Instant::now(), recv))
-            {
-                Ok(()) => true,
-                Err(e) => {
-                    warn!(call_id = self.call_id, error = %e, %source, "{label}_rtc rejected input");
-                    false
+            Ok(recv) => {
+                let input = Input::Receive(Instant::now(), recv);
+                if !self.rtc(side).accepts(&input) {
+                    debug!(call_id = self.call_id, %source, n, "{label}_rtc does not accept the datagram");
+                    return false;
                 }
-            },
+                match self.rtc(side).handle_input(input) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(call_id = self.call_id, error = %e, %source, "{label}_rtc rejected input");
+                        false
+                    }
+                }
+            }
             Err(e) => {
                 debug!(call_id = self.call_id, error = %e, %source, n, "{label} Receive::new failed");
                 false

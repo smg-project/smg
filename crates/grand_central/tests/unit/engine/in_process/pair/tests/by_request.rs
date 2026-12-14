@@ -9,10 +9,14 @@
 use std::collections::BTreeMap;
 
 use super::{
+    affinity::{column_lengths, index_decodes},
     side_shadows::{decode_again, shadowing, Seen},
     *,
 };
-use crate::{document::spec::Bounds, engine::in_process::with_shadow::tests::Rule};
+use crate::{
+    document::spec::{Bounds, ProfileNames},
+    engine::{decision::Overlap, in_process::with_shadow::tests::Rule},
+};
 
 /// The fewest token ids of a prompt the document's first binding takes.
 const LONG: u32 = 4_096;
@@ -36,19 +40,29 @@ const UNMASKED: [[&[u32]; 2]; 2] = [[&[], &[]], [&[], &[]]];
 /// preset's, and every other request under `prefill`. Both bindings name
 /// the one decode profile.
 fn by_size(prefill: &str, decode: &str, prefills: usize, decodes: usize) -> Host {
-    let mut document = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
-    let long = document.profiles["prefill"].clone();
+    host_of(
+        pairs_by_size(prefill, prefill, decode, LONG),
+        prefills,
+        decodes,
+    )
+}
+
+pub(super) fn pairs_by_size(long: &str, short: &str, decode: &str, least: u32) -> PolicySpec {
+    let pair = |prefill| PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
+    let mut document = pair(short);
+    let long = pair(long).profiles["prefill"].clone();
     document.profiles.insert("long".to_owned(), long);
     let mut first = document.bindings[0].clone();
     first.matcher.prompt_tokens = Some(Bounds {
-        min: Some(LONG),
+        min: Some(least),
         max: None,
     });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, first);
-    host_of(document, prefills, decodes)
+    document
 }
 
 /// The host's request of `tokens` token ids for a pair over its lists,
@@ -66,6 +80,140 @@ fn sized<'a>(host: &'a Host, classes: &'a PartnerClasses, tokens: u32, later: bo
 /// names it.
 fn ran(decision: &Decision) -> u16 {
     decision.pick().expect("a pick").trace.profile
+}
+
+// Both sizes have the same four complete blocks. The extra token changes the binding.
+const SHORT_PROMPT: u32 = 64;
+const LONG_PROMPT: u32 = SHORT_PROMPT + 1;
+
+fn decide_hashed(
+    host: &Host,
+    hashes: &PromptHashes,
+    tokens: u32,
+    seed: u64,
+    held: Option<&Target>,
+) -> Decision {
+    let mut stated = RequestFacts {
+        prompt_tokens: tokens,
+        seed,
+        ..facts()
+    };
+    hashes.write_to(&mut stated);
+    let free = Constraints::default();
+    host.decide_stated(&OPEN, (stated, held), free, [None, None], UNMASKED)
+}
+
+#[test]
+fn a_pairs_request_is_named_its_prefills_holders_by_its_own_binding() {
+    for (long, short, reads, skips) in [
+        ("cache_aware", "round_robin", LONG_PROMPT, SHORT_PROMPT),
+        ("round_robin", "cache_aware", SHORT_PROMPT, LONG_PROMPT),
+    ] {
+        let spec = pairs_by_size(long, short, "round_robin", LONG_PROMPT);
+        let host = host_of(spec, 4, 4);
+        let sent = prompt(&host, 1_000);
+        let first = decide_hashed(&host, &sent, reads, 1, None);
+        let miss = first.pick().expect("a pair").overlap();
+        assert_eq!((miss.blocks, miss.of), (0, 4));
+        assert_eq!(column_lengths(), [4, 0]);
+        let again = decide_hashed(&host, &sent, reads, 2, None);
+        assert_eq!(host.picked(&again).0, host.picked(&first).0);
+        assert_eq!(again.pick().expect("a pair").overlap().blocks, 4);
+
+        let fresh = prompt(&host, 50_000);
+        let mut prefills = BTreeSet::new();
+        for seed in 0..8 {
+            let plain = decide_hashed(&host, &fresh, skips, seed, None);
+            assert_eq!(plain.pick().expect("a pair").overlap(), Overlap::NONE);
+            assert_eq!(column_lengths(), [0, 0]);
+            prefills.insert(host.picked(&plain).0);
+        }
+        assert_eq!(prefills.len(), 4);
+        let next = decide_hashed(&host, &fresh, reads, 9, None);
+        assert_eq!(
+            next.pick().expect("a pair").overlap(),
+            miss,
+            "no send was kept"
+        );
+    }
+}
+
+#[test]
+fn a_prefill_canary_that_reads_no_holders_leaves_no_send_for_its_binding() {
+    use crate::engine::view::Header;
+
+    let mut spec = pairs_by_size("cache_aware", "round_robin", "round_robin", LONG_PROMPT);
+    spec.view.headers = vec!["x-canary".to_owned()];
+    let canary = r#"{"profile":{"prefill":"prefill"},"header":{"name":"x-canary"}}"#;
+    spec.bindings[0].canary = Some(serde_json::from_str(canary).expect("a prefill canary"));
+    let catalog = StageRegistry::builtin().following_first_decisions();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("a valid pair");
+    let host = Host::under((applied, Arc::default()), 4, 4);
+    let hashes = prompt(&host, 1_000);
+    let mut stated = RequestFacts {
+        prompt_tokens: LONG_PROMPT,
+        headers: &[Header {
+            name: 0,
+            value: "on",
+        }],
+        ..facts()
+    };
+    hashes.write_to(&mut stated);
+    let free = Constraints::default();
+    let plain = host.decide_stated(&OPEN, (stated, None), free, [None, None], UNMASKED);
+    assert_eq!(ran(&plain), PREFILL);
+    assert_eq!(column_lengths(), [0, 0]);
+    assert_eq!(plain.pick().expect("a pair").overlap(), Overlap::NONE);
+
+    let first = decide_hashed(&host, &hashes, LONG_PROMPT, 1, None);
+    assert_eq!(ran(&first), LONG_PREFILL);
+    let miss = first.pick().expect("a pair").overlap();
+    assert_eq!((miss.blocks, miss.of), (0, 4));
+    let next = decide_hashed(&host, &hashes, LONG_PROMPT, 2, None);
+    assert_eq!(next.pick().expect("a pair").overlap().blocks, 4);
+}
+
+#[test]
+fn two_prefill_profiles_named_alike_read_one_record_of_a_pairs_prompts() {
+    let mut spec = pairs_by_size("cache_aware", "cache_aware", "round_robin", LONG_PROMPT);
+    let long = spec.profiles.get_mut("long").expect("long prefill");
+    long.score.pop().expect("the last scorer reads no holders");
+    let host = host_of(spec, 4, 4);
+    let sent = prompt(&host, 1_000);
+    let first = decide_hashed(&host, &sent, LONG_PROMPT, 1, None);
+    assert_eq!(ran(&first), LONG_PREFILL);
+    let (prefill, _) = host.picked(&first);
+    let sizes = [(SHORT_PROMPT, PREFILL), (LONG_PROMPT, LONG_PREFILL)];
+    for (seed, (tokens, profile)) in (2..18).zip(sizes.into_iter().cycle()) {
+        let again = decide_hashed(&host, &sent, tokens, seed, None);
+        assert_eq!(ran(&again), profile);
+        assert_eq!(host.picked(&again).0, prefill, "seed {seed}");
+        let hit = again.pick().expect("a pair").overlap();
+        assert_eq!((hit.blocks, hit.of), (4, 4));
+    }
+}
+
+#[test]
+fn a_pairs_decode_side_reads_its_holders_whatever_binding_its_request_takes() {
+    let mut spec = pairs_by_size("cache_aware", "round_robin", "round_robin", LONG_PROMPT);
+    let sent = r#"{"score":[{"prefix-affinity":{"source":"predictor"}}],"pick":"best"}"#;
+    let profile = serde_json::from_str(sent).expect("a profile");
+    spec.profiles.insert("decode".to_owned(), profile);
+    let host = host_of(spec, 4, 4);
+    index_decodes(&host);
+    let hashes = prompt(&host, 1_000);
+    let first = decide_hashed(&host, &hashes, LONG_PROMPT, 1, None);
+    let (prefill, decode) = host.picked(&first);
+    let held = prefill_alone(worker_id(host.prefills[prefill].as_ref()));
+    for (seed, tokens) in (2..18).zip([SHORT_PROMPT, LONG_PROMPT].into_iter().cycle()) {
+        let next = decide_hashed(&host, &hashes, tokens, seed, None);
+        assert_eq!(host.picked(&next).1, decode, "seed {seed}");
+        let prefills = if tokens == LONG_PROMPT { 4 } else { 0 };
+        assert_eq!(column_lengths(), [prefills, 4]);
+        let again = decide_hashed(&host, &hashes, tokens, seed, Some(&held));
+        assert_eq!(host.picked(&again), (prefill, decode), "seed {seed}");
+        assert_eq!(column_lengths(), [0, 4]);
+    }
 }
 
 /// A host's pair is decided under the binding its request takes, by the
@@ -162,20 +310,9 @@ fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
 /// by their load, and its second runs the round-robin profile on both
 /// sides.
 fn rests_by_size() -> [PolicySpec; 2] {
-    let pair = |prefill| PolicySpec::pair_presets(prefill, "round_robin").expect("the presets");
-    let mut sized = pair("round_robin");
-    let scored = pair("least_load").profiles["prefill"].clone();
-    sized.profiles.insert("long".to_owned(), scored);
-    let mut first = sized.bindings[0].clone();
-    first.matcher.prompt_tokens = Some(Bounds {
-        min: Some(LONG),
-        max: None,
-    });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
-    sized.bindings.insert(0, first);
-    [pair("round_robin"), sized]
+    let stock = PolicySpec::pair_presets("round_robin", "round_robin").expect("the presets");
+    let sized = pairs_by_size("least_load", "round_robin", "round_robin", LONG);
+    [stock, sized]
 }
 
 /// A pair's rows rest by the word of the binding its request takes. The

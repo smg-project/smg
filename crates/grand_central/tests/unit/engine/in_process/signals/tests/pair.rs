@@ -115,7 +115,7 @@ fn pair(signals: &str, prefill: &str, decode: &str) -> String {
             "signals":{{{signals}}},
             "profiles":{{"prefill":{prefill},"decode":{decode}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
-                          "profiles":{{"prefill":"prefill","decode":"decode"}}}}]}}"#
+                          "profile":{{"prefill":"prefill","decode":"decode"}}}}]}}"#
     )
 }
 
@@ -579,4 +579,57 @@ fn a_lists_word_is_of_the_phase_it_was_first_asked_for() {
             assert_eq!(reads, phase == Phase::Decode, "{phase:?} of {order:?}");
         }
     }
+}
+
+/// [`pair`]'s document whose one binding names the admission `batch`: on,
+/// under one rate limit of its own.
+fn admitted_pair(signals: &str, prefill: &str, decode: &str) -> String {
+    let named = r#""admissions":{"batch":{"rate_limits":[
+            {"by":"admission","requests_per_minute":600}]}},
+            "bindings":[{"admission":"batch","#;
+    pair(signals, prefill, decode).replacen(r#""bindings":[{"#, named, 1)
+}
+
+/// Whether the list at `side` of `lists`, the prefills' at 0 and the
+/// decodes' at 1, has kept its words of a model ahead of a decision, as it
+/// stands now. A list that a decision asks for its signal cells keeps them
+/// at that first asking.
+fn kept_ahead(engine: &InProcess, lists: &Lists, side: usize) -> bool {
+    let members = engine.members_of(lists.members[side].lent());
+    members.ahead.get().is_some()
+}
+
+/// A pair under a document that names an admission that is on asks its
+/// lists for their signal cells where a stage of the document reads a named
+/// signal, and under no other document. Where no stage reads one, neither
+/// list keeps a word ahead behind the pair's decision, and no side's stage
+/// sees a cell. Where the decode side reads one, each list keeps its word
+/// and the decode side reads its own list's values, as under no admission.
+#[test]
+fn a_pair_under_an_admission_asks_its_lists_for_cells_under_a_signal_alone() {
+    let unread = sides(&admitted_pair("", SEES, SEES));
+    let lists = Lists::of(2, 2);
+    let loads = lists.stepped([10.0, 100.0]);
+    let asks = lists.asks(7, Some(&loads));
+    let decision = pair_decided(&unread.engine, &asks, Instant::now());
+    assert!(decision.pick().is_some(), "no pick: {decision:?}");
+    for side in [0, 1] {
+        let kept = kept_ahead(&unread.engine, &lists, side);
+        assert!(!kept, "the list at {side} was asked a word");
+    }
+    let seen = mem::take(&mut *unread.seen.lock());
+    let no_cells = |&(_, cells): &(Phase, bool)| !cells;
+    assert!(!seen.is_empty() && seen.iter().all(no_cells), "{seen:?}");
+
+    let read = sides(&admitted_pair(HELD, SEES, READS));
+    let lists = Lists::of(2, 2);
+    let loads = lists.stepped([10.0, 100.0]);
+    let asks = lists.asks(7, Some(&loads));
+    let decision = pair_decided(&read.engine, &asks, Instant::now());
+    assert!(decision.pick().is_some(), "no pick: {decision:?}");
+    for side in [0, 1] {
+        let kept = kept_ahead(&read.engine, &lists, side);
+        assert!(kept, "the list at {side} was asked no word");
+    }
+    assert_eq!(read_of(&read), stepped_side(Phase::Decode, 2, 100.0));
 }

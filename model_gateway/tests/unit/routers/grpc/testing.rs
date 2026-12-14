@@ -3,8 +3,7 @@
 //! factories always; an initialized MCP orchestrator, which the Responses
 //! contexts of the regular and the disaggregated modes read), and the
 //! labelled worker selection the stages' tests read a decode worker's
-//! labels from, and the forced call a thinking prompt takes under a parser,
-//! which the restamp and the parser-utility tests shape a constraint from,
+//! labels from, the format a processor's tests assign to a response,
 //! and the model directory a media test registers its tokenizer from, so
 //! that the model's config is not looked up on the model hub.
 
@@ -18,8 +17,6 @@ use llm_tokenizer::{
     traits::{Decoder, Encoder, Encoding, SpecialTokens, Tokenizer},
     MockTokenizer,
 };
-use openai_protocol::common::{Tool, ToolChoice, ToolChoiceValue};
-use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use serde_json::{json, Value};
 use smg_data_connector::{
     ConversationItemStorage, ConversationStorage, MemoryConversationItemStorage,
@@ -27,15 +24,18 @@ use smg_data_connector::{
 };
 use smg_mcp::{McpConfig, McpOrchestrator};
 use smg_worker::identity::basic::WorkerType;
-use tool_parser::{ParserFactory as ToolParserFactory, ToolConstraint};
 
 use crate::{
     app_context::AppContext,
-    config::{ParserChoice, PolicyConfig, RouterConfig, RouterConfigBuilder, RoutingMode},
+    config::{PolicyConfig, RouterConfig, RouterConfigBuilder, RoutingMode},
     policies::PolicyRegistry,
     routers::{
         common::snapshot::WorkerRegistry,
-        grpc::{backend_client::BasicWorkerBuilder, context::WorkerSelection},
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            context::WorkerSelection,
+            regular::symphony::{Asks, Assignment},
+        },
     },
     server::http_client,
 };
@@ -43,19 +43,16 @@ use crate::{
 /// Minimal `AppContext` for constructing a gRPC router in `mode`. Regular and
 /// PD both serve /v1/responses, so the MCP orchestrator must be initialized.
 pub(crate) async fn grpc_ctx(mode: RoutingMode) -> Arc<AppContext> {
-    grpc_ctx_with_parsers(mode, ParserChoice::default(), None).await
+    grpc_ctx_with_tool_parser(mode, None).await
 }
 
-/// [`grpc_ctx`] with the gateway's `--parser` choice and its
-/// `--tool-call-parser` name, which under Symphony pins the table that
-/// answers to it for every model whose workers label no parser.
-pub(crate) async fn grpc_ctx_with_parsers(
+/// [`grpc_ctx`] with a tool-call format for models without worker overrides.
+pub(crate) async fn grpc_ctx_with_tool_parser(
     mode: RoutingMode,
-    parser: ParserChoice,
     tool_parser: Option<&str>,
 ) -> Arc<AppContext> {
     let mcp_orchestrator = mcp_orchestrator().await;
-    let mut builder = grpc_config(mode).parser(parser);
+    let mut builder = grpc_config(mode);
     if let Some(name) = tool_parser {
         builder = builder.tool_call_parser(name);
     }
@@ -123,8 +120,6 @@ pub(crate) fn grpc_ctx_over_stores(
             .router_config(config.clone())
             .client(http_client())
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-            .reasoning_parser_factory(Some(ReasoningParserFactory::new()))
-            .tool_parser_factory(Some(ToolParserFactory::new()))
             .worker_registry(Arc::new(WorkerRegistry::new()))
             .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
             .response_storage(response_storage)
@@ -151,27 +146,33 @@ pub(crate) fn worker(labels: &[(&str, &str)]) -> WorkerSelection {
     }
 }
 
-/// The forced call a thinking prompt takes under `parser`: the constraint's
-/// kind and the structural tag the registry builds for one `get_weather` tool
-/// under `tool_choice: required`, with the reasoning prefix armed.
-pub(crate) fn forced_call_on_a_thinking_prompt(
-    factory: &ToolParserFactory,
-    parser: &str,
-) -> (String, String) {
-    let tools: Vec<Tool> = serde_json::from_value(serde_json::json!([{
-        "type": "function",
-        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
-    }]))
-    .unwrap();
-    let required = ToolChoice::Value(ToolChoiceValue::Required);
-    match factory
-        .registry()
-        .generate_tool_constraint(Some(parser), &tools, &required, true)
-        .unwrap()
-    {
-        Some(ToolConstraint::StructuralTag(tag)) => ("structural_tag".to_string(), tag),
-        other => panic!("expected a structural tag, got {other:?}"),
-    }
+/// Assign the format and replayed prompt to a response in tests that call
+/// the response processor directly, bypassing request preparation.
+pub(crate) fn output_assignment(
+    asks: Asks<'_>,
+    tool: Option<&str>,
+    reasoning: Option<&str>,
+    prompt: &str,
+    forced_json: bool,
+) -> Assignment {
+    use crate::routers::grpc::{
+        regular::symphony::{assign, template::Templates},
+        utils::{ModelNames, Names},
+    };
+    let names = Names {
+        table: None,
+        tool: tool.map(str::to_owned),
+        reasoning: reasoning.map(str::to_owned),
+    };
+    let schema = forced_json.then(|| ("json_schema".to_string(), "{}".to_string()));
+    assign(
+        &ModelNames::flagged(&names),
+        asks,
+        schema.as_ref(),
+        prompt,
+        &Templates::new(Arc::new(TokenizerRegistry::new())),
+    )
+    .expect("known response format")
 }
 
 /// A chat tool declaration named `name`, with an empty object schema: what

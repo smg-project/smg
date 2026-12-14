@@ -35,6 +35,7 @@ use crate::{
     tracking::lease::{Lease, Side},
 };
 
+mod from_flags;
 mod keyed_sessions;
 mod liveness;
 mod overload;
@@ -175,7 +176,6 @@ fn pairs_side_shed(
         vec![prefill_side, decode_side],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -318,7 +318,6 @@ fn pair_engine_shadowed(
         ],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -411,7 +410,6 @@ fn counted_among(
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -478,11 +476,7 @@ fn ring_under_a_ttl(ttl_s: u32) -> Engine {
 fn ring_under(assignment: Assignment, cap: Option<u16>, ttl_s: Option<u32>) -> Engine {
     let mut spec = PolicySpec::preset("consistent_hashing").expect("the preset's form");
     let manual = PolicySpec::preset("manual").expect("the preset's form");
-    let mut rule = manual
-        .bindings
-        .first()
-        .and_then(|binding| binding.sessions.clone())
-        .expect("the manual preset's rule");
+    let mut rule = manual.rule(0).cloned().expect("the manual preset's rule");
     rule.assignment = assignment;
     if let Some(cap) = cap {
         rule.inflight_cap = cap;
@@ -491,11 +485,9 @@ fn ring_under(assignment: Assignment, cap: Option<u16>, ttl_s: Option<u32>) -> E
         rule.ttl_s = ttl_s;
     }
     spec.view.headers = manual.view.headers.clone();
-    let binding = spec.bindings.first_mut().expect("the preset's binding");
-    // The rule names the key's header, so the ring's own sources go: a
-    // binding names them once.
-    binding.routing_key = None;
-    binding.sessions = Some(rule);
+    // The rule names the key's header, so the view leaves out the ring's block.
+    spec.view.routing_key = None;
+    spec.set_rule(0, Some(rule));
     spec.validate().expect("the document builds")
 }
 
@@ -591,7 +583,6 @@ fn ring_behind(last: Box<dyn Filter>, rule: Option<SessionRule>) -> Engine {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -809,7 +800,6 @@ fn plain_ring_with_a_gap(rule: SessionRule) -> (Arc<Engine>, Arc<Gap>) {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,

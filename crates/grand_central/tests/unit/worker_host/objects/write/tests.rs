@@ -77,6 +77,7 @@ impl Journal for Told {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        _: bool,
         models: Arc<[String]>,
     ) -> bool {
         self.0.lock().push(Word::Status((id, from, to, models)));
@@ -94,6 +95,11 @@ impl Journal for Told {
     }
 
     fn followed(&self) -> Option<u64> {
+        None
+    }
+
+    fn led(&self) -> Option<u64> {
+        // It keeps no log, so it tracks no take.
         None
     }
 
@@ -258,7 +264,15 @@ impl Replica {
                 Word::Member(member) => (member.0, member.1.clone()),
                 Word::Status(status) => {
                     let &(id, from, to, _) = status;
-                    (MembershipChange::StatusChanged { id, from, to }, None)
+                    (
+                        MembershipChange::StatusChanged {
+                            id,
+                            from,
+                            to,
+                            overloaded: false,
+                        },
+                        None,
+                    )
                 }
             });
             events.collect()
@@ -381,7 +395,8 @@ pub(crate) fn lay_standing<G: Generation>(objects: &Objects<G>, store: &MemorySt
     let stated = stated.into_iter();
     rows.extend(stated.filter(|row| !kept.contains(&row.id)));
     let _turn = objects.turn.lock();
-    objects.reconcile(&rows, objects.dropped_by(&rows));
+    let ends = OldLife::Ends;
+    objects.reconcile(&rows, objects.dropped_by(&rows), ends);
 }
 
 /// Have `store` keep each row its holder wrote, as a store written with
@@ -480,8 +495,8 @@ fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
 /// when the write returns, and the journal, the table
 /// and the object state one row. A row changed in place keeps its
 /// object's id in the registry, a patch moves the facts it names alone,
-/// a key's next life takes another id, and a removal takes the object
-/// out.
+/// a key's next life takes its row another id and keeps its object's
+/// place in the registry, and a removal takes the object out.
 #[test]
 fn a_write_of_a_row_leaves_its_object_standing_and_one_row_in_three_places() {
     let replica = Replica::new();
@@ -517,7 +532,8 @@ fn a_write_of_a_row_leaves_its_object_standing_and_one_row_in_three_places() {
     };
     assert_eq!((patched.revision, &patched.facts), (3, &moved));
     assert_eq!(patched.admitted_at, row.admitted_at, "the row's own life");
-    // Another incarnation: the key's next life, under another id.
+    // Another incarnation: the key's next life. Its row takes another id,
+    // and its object the old life's place in the registry.
     let second = identity(A, 2);
     let change = replica.upsert(facts(2, "iron"));
     let replaced = MembershipChange::Replaced {
@@ -532,8 +548,8 @@ fn a_write_of_a_row_leaves_its_object_standing_and_one_row_in_three_places() {
         Some(patched),
         "the row the write took out"
     );
-    assert_ne!(replica.object(A), object, "another object, another id");
-    assert_eq!(objects.len(), 1, "the old life's object left");
+    assert_eq!(replica.object(A), object, "the old life's place");
+    assert_eq!(objects.len(), 1, "the old life's entry left");
     // A removal: the object is out when the write returns.
     let change = objects.remove(store, second, 1);
     assert_eq!(change, Some(MembershipChange::Removed { id: second }));
@@ -793,7 +809,9 @@ fn a_patch_behind_a_refresh_tells_the_stages_the_model_its_worker_left() {
     catalog
         .scorer("heard", move || Box::new(Heard(Arc::clone(&heard))))
         .expect("a free name");
-    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{"score":["heard"],"pick":"best"}},"bindings":[{"match":{"model":"*"},"profiles":{"single":"p"}}]}"#;
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"score":["heard"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy document");
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a generation");
     store.apply(spec).expect("above the unbound start");

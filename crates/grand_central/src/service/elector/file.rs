@@ -1,4 +1,4 @@
-//! The lease file (design 10): one JSON line at a path on a local
+//! The lease file (design 10.1): one JSON line at a path on a local
 //! filesystem, rewritten whole at every renewal. The compare-and-swap is a
 //! read under an exclusive advisory lock on the lock file beside it
 //! (`<path>.lock`, held for one write), a write of `<path>.tmp` synced to

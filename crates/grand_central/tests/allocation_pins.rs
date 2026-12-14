@@ -19,7 +19,10 @@
 //! holder the map newly writes. A keeper of worker
 //! objects is pinned in a build with the `worker-host` feature: a status
 //! tell copies each id of its worker's models once, and only for a store
-//! that tells a journal. A read of a row copies no model card. A separate
+//! that tells a journal. A read of a row copies no model card. With the
+//! `in-process` feature beside it, the keeper's first ask for a model's pair
+//! classes copies the prepared-input contract of each worker whose row
+//! states no descriptor, once. A separate
 //! executable, so it can declare the counting allocator the pins need.
 //!
 //! Two pins read frees: a decision that spans a write frees nothing on its
@@ -254,7 +257,7 @@ fn a_least_cost_decision_after_the_first_allocates_nothing() {
 fn a_decision_under_a_has_room_rule_allocates_nothing_after_the_first() {
     for picker in ["round-robin", "random"] {
         let profile = serde_yaml::from_str(&format!(
-            "filter: [healthy, {{has-room: {{used: {{load.running: 1, load.queued: 1, request.prompt_tokens: 1, sent.tokens: 1}}, capacity: 2000, headroom: 0.05}}}}]\npick: {picker}",
+            "filter: [healthy, {{has-room: {{used: {{load.running: 1, load.queued: 1, request.prompt_tokens: 1, sent.tokens: 1}}, capacity_per_worker: 2000, headroom: 0.05}}}}]\npick: {picker}",
         ))
         .expect("a profile with the rule");
         let engine = PolicySpec::new([("p".to_string(), profile)].into())
@@ -327,6 +330,7 @@ fn a_decision_by_rank_after_the_first_allocates_nothing() {
     {
         let mut view = fleet(n);
         for (step, row) in (0u32..).zip(view.iter_mut().step_by(8)) {
+            row.role = smg_grand_central::engine::Role::Prefill;
             row.in_flight = 0;
             if let Some(load) = row.load.as_mut() {
                 load.running = 1;
@@ -653,6 +657,7 @@ fn row_of(facts: WorkerFacts) -> WorkerRow {
         id: identity(&facts.key, facts.incarnation),
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::Control,
@@ -681,6 +686,7 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
             id,
             from: WorkerStatus::Pending,
             to: WorkerStatus::Ready,
+            overloaded: false,
         };
         store.follow(Position::default(), epoch + 1, ready, None);
         let landed = MemoryStore::epoch(&store);
@@ -1112,6 +1118,54 @@ mod in_process {
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         let spec = spec.expect("the stages hold the scorer");
         Box::leak(Box::new(InProcess::new(spec)))
+    }
+
+    /// What an answer allocates from its parts to its send, beside what its
+    /// guard allocates: a count adds nothing to an answer that keeps a box
+    /// already. A request its host placed in its controller's stead that
+    /// keeps nothing else allocates one box for the count, and only such a
+    /// request does.
+    #[cfg(feature = "follower")]
+    #[test]
+    fn an_answer_allocates_a_box_for_a_count_only_where_it_keeps_nothing_else() {
+        use smg_grand_central::{engine::ByHost, tracking::Placed};
+
+        let engine = engine_of(None);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://w0:8000", MODEL)]);
+        let cell = ListCell::default();
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&list, &cell)));
+        request.without_controller = Some(ByHost::Late);
+        let placement = engine.place(&request).expect("a worker of the list");
+        let owed = placement.without_controller();
+        assert!(owed.is_some(), "the placement owes its count");
+        let worker = Arc::clone(&placement.worker);
+        // From the answer's parts to its guard and its count, all let go.
+        let sent = |key: Option<&str>, owed| {
+            let made = || Placed::by_engine(Arc::clone(&worker), None, key).counting(owed);
+            let send = || {
+                let answer = made();
+                answer.take_count().count();
+                drop(answer.guard(None));
+            };
+            allocations_during(send).1
+        };
+        let rows = || {
+            [
+                sent(None, None),
+                sent(None, owed),
+                sent(Some("k"), None),
+                sent(Some("k"), owed),
+            ]
+        };
+        // A key's first send allocates two more once; the second pass counts.
+        rows();
+        let rows = rows();
+        assert_eq!(
+            rows[1],
+            rows[0] + 1,
+            "a classic pick owing its count: one box"
+        );
+        assert_eq!(rows[3], rows[2], "a count adds nothing to a box");
     }
 
     /// What a request a host in process holds from its decision to its
@@ -1772,5 +1826,88 @@ mod row_reads {
     fn a_row_read_copies_a_models_id_and_no_card() {
         let (built, filled) = (a_row_read(false), a_row_read(true));
         assert_eq!(filled, built, "ids alone against filled cards");
+    }
+}
+
+/// What a first ask for a model's pair classes copies of the prepared-input
+/// contracts of workers whose rows state no descriptor, through a host's
+/// call on the keeper of its worker objects.
+#[cfg(all(feature = "in-process", feature = "worker-host"))]
+mod pair_derivations {
+    use std::sync::Arc;
+
+    use smg_grand_central::{
+        document::Pairing,
+        engine::Role,
+        store::{MemoryStore, Registrant, WorkerFacts},
+        worker_host::{Members, Objects},
+    };
+    use smg_worker::registry::WorkerRegistry;
+
+    use super::allocations_during;
+
+    /// The allocation calls of the first ask for the pair classes of one
+    /// prefill and one decode whose rows state no descriptor, and of the
+    /// ask behind it. Each worker's labels report the transport `transport`
+    /// and state the prepared-input contract `contract`, each where one is
+    /// given. The two workers pair.
+    fn two_asks(transport: Option<&str>, contract: Option<&str>) -> [usize; 2] {
+        let store = MemoryStore::new();
+        let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        for (name, role) in [("p", Role::Prefill), ("d", Role::Decode)] {
+            let key = format!("http://{name}:8000");
+            let label = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+            let transport = transport.map(|name| label("disaggregation_transfer_backend", name));
+            let contract = contract.map(|contract| label("sglang_prepared_key", contract));
+            let facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role,
+                engine_kind: "sglang".to_owned(),
+                models: vec!["m".to_owned()],
+                dp_size: 1,
+                labels: transport.into_iter().chain(contract).collect(),
+                ..WorkerFacts::default()
+            };
+            let laid = objects.upsert(&store, facts, Registrant::Control);
+            laid.expect("a registration");
+        }
+        let registry = objects.registry();
+        let generation = registry
+            .model_generation("m")
+            .expect("the model's generation");
+        let ask = || {
+            objects
+                .pair_classes(&generation, Pairing::Lenient)
+                .pairs(0, 0)
+        };
+        [(); 2].map(|()| {
+            let (pairs, allocations) = allocations_during(ask);
+            assert!(pairs, "one contract on both sides, or none");
+            allocations
+        })
+    }
+
+    /// Over rows that state no descriptor, the first ask for the pair
+    /// classes copies the contract of each worker that states one, once,
+    /// into the descriptor the rule reads of it: one allocation a worker. A
+    /// worker whose one pairing fact is its contract takes that descriptor
+    /// too: two a worker. The ask behind it reads the classes that stand
+    /// and allocates nothing.
+    ///
+    /// A row that states a descriptor is not counted here. Where descriptor
+    /// and worker state one contract, or neither states any, nothing is
+    /// copied. Where the two differ, the descriptor is copied whole.
+    #[test]
+    fn a_first_ask_for_the_pair_classes_copies_each_contract_once() {
+        let [bare, again] = two_asks(Some("nixl"), None);
+        let [stating, later] = two_asks(Some("nixl"), Some("c1"));
+        assert_eq!(stating, bare + 2, "a contract beside a transport");
+        let [silent, quiet] = two_asks(None, None);
+        let [alone, still] = two_asks(None, Some("c1"));
+        assert_eq!(alone, silent + 4, "a contract alone");
+        let behind = [again, later, quiet, still];
+        assert_eq!(behind, [0; 4], "an ask behind the first");
     }
 }

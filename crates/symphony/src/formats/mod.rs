@@ -13,6 +13,7 @@
 
 use crate::shape::{Layout, Message};
 
+pub mod beam;
 pub mod command;
 pub mod deepseek_v3;
 pub mod deepseek_v3_1;
@@ -60,6 +61,7 @@ pub mod steptml;
 pub mod xlam;
 pub mod zaya;
 
+pub use beam::beam;
 pub use command::command;
 pub use deepseek_v3::deepseek_v3;
 pub use deepseek_v3_1::deepseek_v3_1;

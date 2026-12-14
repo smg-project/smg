@@ -347,7 +347,6 @@ mod tests {
         let mut context = AppContext::clone(&app_context_for_tests(
             config,
             Arc::new(WorkerRegistry::new()),
-            None,
         ));
         let monitor = Arc::new(KvEventMonitor::new());
         context
@@ -430,7 +429,6 @@ mod tests {
             let mut context = AppContext::clone(&app_context_for_tests(
                 config.clone(),
                 Arc::new(WorkerRegistry::new()),
-                None,
             ));
             context.policy_registry = Arc::new(PolicyRegistry::of_config(&config));
             let (policies, workers) = (&context.policy_registry, &context.worker_registry);
@@ -484,7 +482,6 @@ mod tests {
             let mut context = AppContext::clone(&app_context_for_tests(
                 config.clone(),
                 Arc::new(WorkerRegistry::new()),
-                None,
             ));
             let policies = PolicyRegistry::of_config(&config);
             let document = PolicySpec::preset(preset).expect("a stock preset");

@@ -7,7 +7,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     is_default, Admission, BindingSpec, ExplainSpec, IndexSpec, NamedPlugin, PlansSpec, PolicySpec,
-    ProfileSpec, SignalSpec, SpecError, ViewSpec,
+    PrioritySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, SignalSpec, SpecError, TenantSpec,
+    ViewSpec,
 };
 
 impl PolicySpec {
@@ -36,7 +37,9 @@ impl PolicySpec {
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
+            tenants,
             plans,
             bindings,
             explain,
@@ -44,12 +47,14 @@ impl PolicySpec {
         Lineless {
             api_version,
             generation: 0,
-            view,
+            view: ViewHashed::of(view),
             index,
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
+            tenants,
             plans,
             bindings,
             explain,
@@ -60,14 +65,15 @@ impl PolicySpec {
 /// A document's canonical form ([`Digest`]) by reference: [`PolicySpec`]'s
 /// fields in its order and under its attributes, the `generation` line
 /// zeroed and no `kind` line. It serializes as the document itself does
-/// under a zeroed line, byte for byte.
+/// under a zeroed line, byte for byte, but for one key of its view
+/// ([`ViewHashed`]).
 #[derive(Serialize)]
 struct Lineless<'a> {
     #[serde(rename = "apiVersion")]
     api_version: &'a str,
     generation: u64,
-    #[serde(skip_serializing_if = "is_default::<ViewSpec>")]
-    view: &'a ViewSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<ViewHashed<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     index: &'a BTreeMap<String, IndexSpec>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -76,7 +82,11 @@ struct Lineless<'a> {
     plugins: &'a BTreeMap<String, NamedPlugin>,
     profiles: &'a BTreeMap<String, ProfileSpec>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    sessions: &'a BTreeMap<String, SessionsSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     admissions: &'a BTreeMap<String, Admission>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    tenants: &'a BTreeMap<String, TenantSpec>,
     #[serde(skip_serializing_if = "is_default::<PlansSpec>")]
     plans: &'a PlansSpec,
     bindings: &'a [BindingSpec],
@@ -84,9 +94,68 @@ struct Lineless<'a> {
     explain: &'a ExplainSpec,
 }
 
+/// A view's canonical form by reference: [`ViewSpec`]'s fields in its order
+/// and under its attributes, but for the runtime list's key, which is its
+/// first name, `engines`. So a document that lists runtimes keeps the
+/// digest it had under that name, whichever key it writes the list under.
+#[derive(Serialize)]
+struct ViewHashed<'a> {
+    headers: &'a [String],
+    #[serde(skip_serializing_if = "is_default::<PrioritySpec>")]
+    priority: &'a PrioritySpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_size: Option<u32>,
+    boundaries: &'a [u32],
+    max_block_hashes: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_report_age_ms: Option<u64>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    labels: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    zones: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    engines: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_key: Option<&'a RoutingKeySpec>,
+}
+
+impl<'a> ViewHashed<'a> {
+    /// The canonical form of `view`, or none where the view states nothing:
+    /// the document itself then writes no view. Every field is named here,
+    /// so a field the view gains does not compile until this form takes it.
+    fn of(view: &'a ViewSpec) -> Option<Self> {
+        let ViewSpec {
+            headers,
+            priority,
+            block_size,
+            boundaries,
+            max_block_hashes,
+            max_report_age_ms,
+            labels,
+            zones,
+            engines,
+            routing_key,
+        } = view;
+        (!is_default(view)).then_some(Self {
+            headers,
+            priority,
+            block_size: *block_size,
+            boundaries,
+            max_block_hashes: *max_block_hashes,
+            max_report_age_ms: *max_report_age_ms,
+            labels,
+            zones,
+            engines,
+            routing_key: routing_key.as_ref(),
+        })
+    }
+}
+
 /// A document's digest: SHA-256 over its canonical bytes, which are the
 /// document's JSON as [`PolicySpec`] serializes (its maps ordered, its fields
-/// in the type's order) with the `generation` line zeroed. Two files that
+/// in the type's order) with the `generation` line zeroed. One key differs:
+/// the view's runtime list is hashed under the key's first name, `engines`,
+/// so a document keeps the digest it had under that name. Two files that
 /// parse into one document share it whatever their form (YAML or JSON, the
 /// order of their keys, their comments), and a document applied again under
 /// a higher number keeps it. It is written `sha256:` and 64 hex digits.
@@ -106,6 +175,17 @@ impl fmt::Display for Digest {
 impl fmt::Debug for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+impl Digest {
+    /// SHA-256 over `bytes` as they stand, written as a document's digest
+    /// is: what an operator reads of the component a plugin was loaded
+    /// from. Built where a controller's snapshot can tell it: with the
+    /// WebAssembly kind, and for the snapshot's own cases.
+    #[cfg(all(feature = "controller", any(test, feature = "wasm")))]
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
     }
 }
 

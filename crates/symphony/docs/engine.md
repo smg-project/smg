@@ -262,8 +262,9 @@ loop {
   the engine fills one buffer of its own for the assembler's piece and keeps it between pieces;
   a fragment that reaches back into an earlier delta (bytes the judge held, a word being spelled),
   and the JSON a syntax writes for values given as text between tags, stay owned. The assembler's
-  own copy of the call's bytes still grows by doubling as the value lengthens: the one allocation
-  an arguments delta can still cost, now and then, with nothing per fragment.
+  own copy of the call's bytes takes room for a call object of a usual length once its first short
+  delta leaves it open, and grows by doubling past that: the one allocation an arguments delta can
+  still cost, now and then, with nothing per fragment.
 - The buffer's lifetime is the step's: `Events<'d>` cannot outlive the delta it borrows, so a
   delta's text lives with the caller, next to the buffer, and a caller that keeps events past the
   step takes them with `Event::into_owned` (or the whole buffer with `Events::into_owned`). A

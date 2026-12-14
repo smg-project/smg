@@ -426,6 +426,49 @@ fn split_prepared_leaves_a_pair_of_another_wire_as_it_stands() {
     }
 }
 
+/// The decode side of a prepared pair is cloned without the prompt its split
+/// clears: the ids and the text stay on the prefill side alone, and the split
+/// pair puts the bytes of a pair cloned whole on its wire. A request without
+/// a control, or of another wire, is cloned as `clone_without_mm_pixels`
+/// clones it.
+#[test]
+fn a_prepared_decode_side_is_cloned_without_the_prompt_its_split_clears() {
+    let prompted = |mut request: sglang::GenerateRequest| {
+        request.tokenized = Some(sglang::TokenizedInput {
+            original_text: "Hello world".into(),
+            input_ids: vec![1, 2, 3],
+        });
+        ProtoGenerateRequest::Sglang(Box::new(request))
+    };
+    let tokens = |request: &ProtoGenerateRequest| sglang_of(request).tokenized.clone();
+
+    let mut prefill = prompted(prepared_request(90_000));
+    let mut whole = prefill.clone_without_mm_pixels();
+    let mut decode = prefill.clone_without_mm_pixels_or_prepared_prompt();
+    assert_eq!(tokens(&decode), Some(sglang::TokenizedInput::default()));
+    assert_eq!(tokens(&prefill), tokens(&whole));
+    let mut prefill_of_whole = prefill.clone();
+    ProtoGenerateRequest::split_prepared(&mut prefill, &mut decode).unwrap();
+    ProtoGenerateRequest::split_prepared(&mut prefill_of_whole, &mut whole).unwrap();
+    assert_eq!(
+        (wire_bytes(&prefill), wire_bytes(&decode)),
+        (wire_bytes(&prefill_of_whole), wire_bytes(&whole))
+    );
+
+    let mut plain = prompted(sglang::GenerateRequest::default());
+    assert_eq!(
+        wire_bytes(&plain.clone_without_mm_pixels_or_prepared_prompt()),
+        wire_bytes(&plain.clone_without_mm_pixels())
+    );
+    assert_eq!(tokens(&plain).unwrap().input_ids, [1, 2, 3]);
+    for mut other in requests_of_the_other_wires() {
+        assert_eq!(
+            wire_bytes(&other.clone_without_mm_pixels_or_prepared_prompt()),
+            wire_bytes(&other.clone_without_mm_pixels())
+        );
+    }
+}
+
 /// A request of another wire carries no prepared control: the attach lays
 /// nothing on it and refuses nothing, where the SGLang wire refuses the same
 /// call for a deadline that has passed.

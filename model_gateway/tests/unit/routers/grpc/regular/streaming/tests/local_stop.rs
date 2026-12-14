@@ -46,7 +46,10 @@ use super::{
 };
 use crate::routers::{
     common::{placement::tests::heard_request, sse::sse_channel},
-    grpc::zmq_client::{EosTokenIds, ZmqEngineClient},
+    grpc::{
+        regular::symphony::Assignment,
+        zmq_client::{EosTokenIds, ZmqEngineClient},
+    },
 };
 
 /// A chunk of `text` (one token per character) that carries the prompt count
@@ -69,7 +72,7 @@ fn counted_chunk(index: u32, text: &str, prompt_tokens: u32) -> vllm::GenerateRe
 /// A single-choice chat spec that asks for the usage chunk.
 fn single_choice_spec() -> ChatResponseSpec {
     let mut spec = chat_spec(false);
-    spec.separate_reasoning = false;
+    spec.symphony = Assignment::plain();
     spec.expected_choices = 1;
     spec.stream_options =
         Some(serde_json::from_value(json!({"include_usage": true})).expect("stream options"));
@@ -110,15 +113,19 @@ fn usage(events: &[Value]) -> Value {
 /// A single-choice stream that streams on past the local stop (`ab`, `cSTOPd`,
 /// then `zzzz`: a stop the engine did not see); the rest of its tail and its
 /// Complete wait behind the returned gate, and a read past the tail's first
-/// chunk would wait with them.
+/// chunk would wait with them. Each chunk ahead of the gate states four of
+/// its seven prompt tokens as its engine's cache hit.
 async fn stream_past_a_local_stop() -> (oneshot::Sender<()>, ProtoStream, JoinHandle<()>) {
     let (gate_tx, gate) = oneshot::channel::<()>();
+    let ahead = ["ab", "cSTOPd", "zzzz"].map(|text| {
+        let mut frame = counted_chunk(0, text, 7);
+        if let Some(vllm::generate_response::Response::Chunk(chunk)) = &mut frame.response {
+            chunk.cached_tokens = 4;
+        }
+        frame
+    });
     let (stream, server) = gated_stream(
-        vec![
-            counted_chunk(0, "ab", 7),
-            counted_chunk(0, "cSTOPd", 7),
-            counted_chunk(0, "zzzz", 7),
-        ],
+        ahead.into(),
         gate,
         vec![counted_chunk(0, "more", 7), complete(0, "length")],
         "0",
@@ -133,7 +140,7 @@ async fn a_local_stop_ends_the_chat_read_and_the_engine_request() {
     let (tx, rx) = sse_channel();
     let result = timeout(
         Duration::from_secs(5),
-        processor(false).process_streaming_chunks(
+        processor().process_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -166,13 +173,105 @@ async fn a_local_stop_ends_the_chat_read_and_the_engine_request() {
     assert_eq!(usage["completion_tokens"], 8, "{usage}");
 }
 
+/// The gateway's entry copies nothing of a request's stop rules: the stream
+/// reads them from the spec it borrows when it opens, and builds them there
+/// once. So the entry allocates the same for a request with stop strings and
+/// stop ids as for one with none, and the stream still stops at the string.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn the_chat_entry_copies_no_stop_rule_and_the_stream_stops_by_the_spec() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let processor = Arc::new(processor());
+    // The bytes the entry allocates for one request, its body not yet polled.
+    let entry = |spec: ChatResponseSpec| {
+        let (gate_tx, stream, server) = runtime.block_on(stream_past_a_local_stop());
+        let dispatch = dispatch();
+        let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
+        let mut response = None;
+        let bytes = bytes_allocated_during(|| {
+            response = Some(
+                runtime.block_on(Arc::clone(&processor).process_streaming_response(
+                    context::ExecutionResult::Single {
+                        stream,
+                        dispatch_start: Instant::now(),
+                    },
+                    spec,
+                    dispatch,
+                    tokenizer,
+                    false,
+                    None,
+                    None,
+                    source,
+                )),
+            );
+        });
+        (bytes, response.expect("a response"), gate_tx, server)
+    };
+    let mut with_rules = single_choice_spec();
+    with_rules.stop = Some(StringOrArray::Array(vec![
+        "STOP".to_string(),
+        "\u{2042}".to_string(),
+    ]));
+    with_rules.stop_token_ids = Some(vec![900_001]);
+
+    // The first request pays for what is built lazily.
+    let (_, warm, warm_gate, warm_server) = entry(single_choice_spec());
+    drop((warm, warm_gate));
+    warm_server.abort();
+    let (plain, plain_response, plain_gate, plain_server) = entry(single_choice_spec());
+    drop((plain_response, plain_gate));
+    plain_server.abort();
+    let (ruled, response, gate_tx, server) = entry(with_rules);
+    assert_eq!(
+        ruled, plain,
+        "the entry allocates nothing for the request's stop rules"
+    );
+
+    let body = runtime
+        .block_on(async {
+            timeout(
+                Duration::from_secs(5),
+                axum::body::to_bytes(response.into_body(), usize::MAX),
+            )
+            .await
+        })
+        .expect("the stream ends at the stop, without the engine's tail")
+        .expect("the body");
+    server.abort();
+    drop(gate_tx);
+    let events: Vec<Value> = std::str::from_utf8(&body)
+        .expect("UTF-8 frames")
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).expect("a JSON event"))
+        .collect();
+    assert_eq!(chat_text(&events, 0, "content"), "abc");
+    assert_eq!(
+        finish_reasons(&events),
+        [(0, "stop".to_string())],
+        "{events:?}"
+    );
+}
+
 /// A stop the gateway hits with the engine streaming on leaves a whole
 /// answer. The reader lets the engine go there, and Grand Central hears
 /// one good end, the worker's 200, though the stream is dropped before its
 /// own end. That end states this reader's two counts: the output of the
 /// usage its client is told, and the prompt whole, which is that usage's
 /// own where its provider bills every prompt token. The tail chunk that
-/// passed ahead of the abort is in neither.
+/// passed ahead of the abort is in neither. Behind the two it states the
+/// cached part of that prompt, as the chunk the stop matched in states it.
 #[tokio::test]
 async fn a_local_stop_is_heard_as_the_workers_good_end() {
     let (heard, guard, end) = heard_request();
@@ -181,7 +280,7 @@ async fn a_local_stop_is_heard_as_the_workers_good_end() {
     let (tx, rx) = sse_channel();
     let result = timeout(
         Duration::from_secs(5),
-        processor(false).process_streaming_chunks(
+        processor().process_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -207,13 +306,13 @@ async fn a_local_stop_is_heard_as_the_workers_good_end() {
     drop(guard);
     assert_eq!(
         *heard.lock().expect("the stage heard"),
-        ["issued", "dispatched Single", told.as_str()]
+        ["issued", "dispatched Single", &format!("{told} cached 4")]
     );
 }
 
 /// The completion read lets the engine go at the gateway's stop as the chat
 /// read does, and Grand Central hears the same good end, behind the two
-/// counts of the unit's outcome.
+/// counts of the unit's outcome and the cached part its chunks state.
 #[tokio::test]
 async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
     let request: openai_protocol::completion::CompletionRequest = serde_json::from_value(json!({
@@ -228,7 +327,7 @@ async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
     let (tx, rx) = sse_channel();
     let outcome = timeout(
         Duration::from_secs(5),
-        processor(false).process_completion_streaming_chunks(
+        processor().process_completion_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -255,7 +354,7 @@ async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
     drop(guard);
     assert_eq!(
         *heard.lock().expect("the stage heard"),
-        ["issued", "dispatched Single", told.as_str()]
+        ["issued", "dispatched Single", &format!("{told} cached 4")]
     );
 }
 
@@ -263,6 +362,7 @@ async fn a_completions_local_stop_is_heard_as_the_workers_good_end() {
 /// Grand Central hears the same good end, behind this reader's two
 /// counts: the output of the message's final usage, and the prompt whole,
 /// which that usage states as its input tokens with its cache hit apart.
+/// The end states that hit as the prompt's cached part.
 #[tokio::test]
 async fn a_messages_local_stop_is_heard_as_the_workers_good_end() {
     let (heard, guard, end) = heard_request();
@@ -273,7 +373,7 @@ async fn a_messages_local_stop_is_heard_as_the_workers_good_end() {
     spec.prompt_tokens = 7;
     let result = timeout(
         Duration::from_secs(5),
-        processor(false).process_messages_streaming_chunks(
+        processor().process_messages_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -304,7 +404,7 @@ async fn a_messages_local_stop_is_heard_as_the_workers_good_end() {
     drop(guard);
     assert_eq!(
         *heard.lock().expect("the stage heard"),
-        ["issued", "dispatched Single", told.as_str()]
+        ["issued", "dispatched Single", &format!("{told} cached 4")]
     );
 }
 
@@ -337,7 +437,7 @@ async fn a_batched_request_is_aborted_only_when_every_choice_has_closed() {
     spec.expected_choices = 2;
     let result = timeout(
         Duration::from_secs(5),
-        processor(false).process_streaming_chunks(
+        processor().process_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -385,7 +485,7 @@ async fn a_choice_index_past_the_expected_choices_is_a_decoding_failure() {
     let (tx, rx) = sse_channel();
     let result = timeout(
         Duration::from_secs(5),
-        processor(false).process_streaming_chunks(
+        processor().process_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -419,7 +519,7 @@ async fn a_local_stop_ends_the_completion_read_and_the_engine_request() {
     let (tx, rx) = sse_channel();
     let outcome = timeout(
         Duration::from_secs(5),
-        processor(false).process_completion_streaming_chunks(
+        processor().process_completion_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -464,7 +564,7 @@ async fn a_local_stop_ends_the_messages_read_and_the_engine_request() {
     spec.prompt_tokens = 7;
     let result = timeout(
         Duration::from_secs(5),
-        processor(false).process_messages_streaming_chunks(
+        processor().process_messages_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -500,8 +600,10 @@ async fn a_local_stop_ends_the_messages_read_and_the_engine_request() {
         .expect("message_delta");
     assert_eq!(final_delta["delta"]["stop_reason"], "stop_sequence");
     assert_eq!(final_delta["delta"]["stop_sequence"], "STOP");
-    // The input count is the chunk's, as settled as a Complete's.
-    assert_eq!(final_delta["usage"]["input_tokens"], 7, "{final_delta}");
+    // The input count is the chunk's, as settled as a Complete's, less the
+    // chunk's cache hit, which the usage states apart.
+    assert_eq!(final_delta["usage"]["input_tokens"], 3, "{final_delta}");
+    assert_eq!(final_delta["usage"]["cache_read_input_tokens"], 4);
     assert_eq!(final_delta["usage"]["output_tokens"], 8, "{final_delta}");
 }
 
@@ -606,7 +708,7 @@ async fn the_engine_is_aborted_at_the_local_stop_over_grpc() {
     let started = Instant::now();
     let result = timeout(
         Duration::from_secs(30),
-        processor(false).process_streaming_chunks(
+        processor().process_streaming_chunks(
             ProtoStream::TokenSpeed(stream),
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -765,7 +867,7 @@ async fn the_engine_is_aborted_at_the_local_stop_over_the_zmq_link() {
     let (tx, rx) = sse_channel();
     let result = timeout(
         Duration::from_secs(10),
-        processor(false).process_streaming_chunks(
+        processor().process_streaming_chunks(
             ProtoStream::Zmq(stream),
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -825,7 +927,7 @@ async fn a_stop_the_engine_ends_the_chat_choice_on_is_read_to_the_engines_end() 
     let (tx, rx) = sse_channel();
     let result = timeout(
         Duration::from_secs(5),
-        processor(false).process_streaming_chunks(
+        processor().process_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::with_eos(vec![u32::from('$')])),
@@ -865,7 +967,7 @@ async fn a_stop_the_engine_ends_the_completion_choice_on_is_read_to_the_engines_
     let (tx, rx) = sse_channel();
     let outcome = timeout(
         Duration::from_secs(5),
-        processor(false).process_completion_streaming_chunks(
+        processor().process_completion_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::with_eos(vec![u32::from('$')])),
@@ -906,7 +1008,7 @@ async fn a_stop_the_engine_ends_the_message_on_is_read_to_the_engines_end() {
     let (tx, rx) = sse_channel();
     let result = timeout(
         Duration::from_secs(5),
-        processor(false).process_messages_streaming_chunks(
+        processor().process_messages_streaming_chunks(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::with_eos(vec![u32::from('$')])),
@@ -1016,7 +1118,7 @@ async fn the_zmq_link_sends_no_abort_for_a_stop_the_engine_ends_the_request_on()
     let (tx, rx) = sse_channel();
     let result = timeout(
         Duration::from_secs(10),
-        processor(false).process_streaming_chunks(
+        processor().process_streaming_chunks(
             ProtoStream::Zmq(stream),
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
@@ -1116,7 +1218,7 @@ async fn a_long_stream_over_the_zmq_link_arrives_whole_and_in_order() {
         async move {
             let result = timeout(
                 Duration::from_secs(60),
-                processor(false).process_streaming_chunks(
+                processor().process_streaming_chunks(
                     ProtoStream::Zmq(stream),
                     dispatch(),
                     Arc::new(CharacterTokenizer::default()),

@@ -15,7 +15,7 @@ use serde::{
 };
 
 use super::{
-    keyed_once, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
+    keyed_once, PolicySpec, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
     SIGNAL_NAME_PATTERN, TYPED_PICKERS,
 };
 use crate::stages::{
@@ -185,6 +185,14 @@ pub struct PrefixAffinityParams {
     /// The spill gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill: Option<SpillParams>,
+    /// Score runner-up prefix holders proportionally between `0.5` and `1.0`
+    /// (`0.5 + 0.5 * matched / best`) instead of collapsing all non-deepest
+    /// holders to `0.5` (default `false`). Under a `decay`, scores by decayed
+    /// standing over the leading standing (`0.5 + 0.5 * stands / lead`), so a
+    /// deepest holder with more backlog also scores in `(0.5, 1.0)`. Cannot be
+    /// enabled with `temperature` above zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proportional: Option<bool>,
 }
 
 impl Default for PrefixAffinityParams {
@@ -197,6 +205,7 @@ impl Default for PrefixAffinityParams {
             source: None,
             accounting_ttl_ms: None,
             spill: None,
+            proportional: None,
         }
     }
 }
@@ -406,6 +415,27 @@ pub struct ConsistentHashParams {
     /// The bounded-load rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounded_load: Option<BoundedLoadParams>,
+    /// While a `single` binding steers (`shed_when_all_vetoed: false`) among regular
+    /// workers, let a session key bypass `not-overloaded` for the whole ring walk.
+    /// The owner is the first worker the key maps to. It can take the request even
+    /// after reaching a load threshold. If it is down, an overloaded successor can
+    /// win ahead of a free worker. Session keys come from a configured header,
+    /// request ID (`rid`) or issued session ID. Client keys do not qualify.
+    /// Only a lone ring without `prefix_tokens` or `bounded_load` under bare
+    /// `best` accepts `true`. In `smg.policy/v1` that ring defaults to `true`.
+    /// All others default to `false`, which keeps the overload filter in effect.
+    // An audit must preserve an explicit false so older readers reject the document.
+    #[serde(
+        default,
+        deserialize_with = "bool_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub session_key_keeps_overloaded_owner: Option<bool>,
+}
+
+fn bool_if_present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
 }
 
 impl Default for ConsistentHashParams {
@@ -414,6 +444,64 @@ impl Default for ConsistentHashParams {
             weight: 1.0,
             prefix_tokens: None,
             bounded_load: None,
+            session_key_keeps_overloaded_owner: None,
+        }
+    }
+}
+
+impl ConsistentHashParams {
+    /// An omitted v1 setting must give the same pick on either side of a failover.
+    pub(super) fn keeps_overloaded_owner(
+        &self,
+        scorers: usize,
+        pick: &PickSpec,
+    ) -> Result<bool, &'static str> {
+        let reason = if self.prefix_tokens.is_some() {
+            "valid with prefix_tokens"
+        } else if self.bounded_load.is_some() {
+            "valid with bounded_load"
+        } else if scorers != 1 {
+            "valid alongside another scorer"
+        } else if pick.name() != "best" {
+            "valid under a picker other than best"
+        } else if !matches!(pick, PickSpec::Name(_)) {
+            "valid with parameters on best"
+        } else {
+            return Ok(self.session_key_keeps_overloaded_owner.unwrap_or(true));
+        };
+        match self.session_key_keeps_overloaded_owner {
+            Some(true) => Err(reason),
+            Some(false) | None => Ok(false),
+        }
+    }
+}
+
+impl PolicySpec {
+    /// Compare settings in the saved ring's spelling so the supplied policy keeps its digest.
+    pub(in crate::document) fn match_saved_ring_defaults(&mut self, given: &Self) {
+        for (name, profile) in &mut self.profiles {
+            let Some(saved) = given.profiles.get(name) else {
+                continue;
+            };
+            let ([printed], [written]) = (&mut profile.score[..], &saved.score[..]) else {
+                continue;
+            };
+            let mut ring = match written {
+                ScoreSpec::Name(name) if name == "consistent-hash" => {
+                    ConsistentHashParams::default()
+                }
+                ScoreSpec::Params(ScoreStage::ConsistentHash(params)) => params.clone(),
+                _ => continue,
+            };
+            if ring.session_key_keeps_overloaded_owner.is_some()
+                || ring.keeps_overloaded_owner(1, &saved.pick) != Ok(true)
+            {
+                continue;
+            }
+            ring.session_key_keeps_overloaded_owner = Some(true);
+            if *printed == ScoreSpec::Params(ScoreStage::ConsistentHash(ring)) {
+                printed.clone_from(written);
+            }
         }
     }
 }
@@ -747,7 +835,7 @@ impl From<FilterStage> for FilterSpec {
 }
 
 /// A built-in filter with its parameters, keyed by the filter's name:
-/// `{ has-room: { used, capacity } }`. One key per entry.
+/// `{ has-room: { used, capacity_per_worker } }`. One key per entry.
 #[derive(Clone, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -765,14 +853,15 @@ impl FilterStage {
 }
 
 /// `has-room` by a rule: a worker has room where what it holds is at most
-/// its capacity less the headroom, `used <= (1 - headroom) * capacity`.
+/// its capacity less the headroom,
+/// `used <= (1 - headroom) * capacity_per_worker`.
 /// The filter stays soft: where no worker has room, every worker stands.
 /// Written bare, `has-room` reads the bit its host sets. A null under the
 /// name, the slip of a bare name written with a colon, is refused with
 /// both forms named, whichever reader takes the document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[serde(expecting = "a rule with `used` and `capacity`, or the bare name `has-room`")]
+#[serde(expecting = "a rule with `used` and `capacity_per_worker`, or the bare name `has-room`")]
 #[non_exhaustive]
 pub struct HasRoomParams {
     /// What a worker holds: field names and their coefficients, summed. At
@@ -802,14 +891,23 @@ pub struct HasRoomParams {
         }
     ))]
     pub used: BTreeMap<String, f64>,
-    /// What a worker can hold, in the units of `used`: a number, or a
-    /// signal the document declares. A worker whose capacity reads zero or
-    /// less has no room.
-    pub capacity: Capacity,
+    /// What one worker can hold, in the units of `used`: a number above
+    /// zero, or a signal the document declares, written `signal.<name>`. A
+    /// worker whose capacity reads zero or less has no room. A rule that
+    /// leaves the word out is refused. An admission's load limit writes
+    /// the same two forms in its `limit`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Capacity")]
+    pub capacity_per_worker: Option<Capacity>,
     /// The share of the capacity kept free: from 0 to under 1.
     #[serde(default)]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub headroom: f64,
+    /// The word left the rule: it is written `capacity_per_worker`. A rule
+    /// that still writes it is refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) capacity: Option<super::Written>,
 }
 
 /// The schema's pattern of a signal's name as a sum writes it: the
@@ -833,13 +931,16 @@ fn room_fields() -> Vec<&'static str> {
 }
 
 /// What a worker can hold: a number above zero in the units of `used`, or
-/// the name of a signal that holds one, written `signal.<name>`. No field
-/// of this build holds a capacity, so any other name is read and refused.
+/// the name of a value that holds one. A declared signal is such a value,
+/// written `signal.<name>`. So is the worker's own running window,
+/// `load.max_running`, as the `limit` of an admission's load limit and
+/// nowhere else. Any other name is read and refused.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Capacity {
     Fixed(f64),
-    /// A name as the document writes it: a declared signal's.
+    /// A name as the document writes it: a declared signal's, or
+    /// `load.max_running` under an admission's load limit.
     Field(String),
 }
 
@@ -860,7 +961,10 @@ impl<'de> Deserialize<'de> for Capacity {
             type Value = Capacity;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a number, or a declared signal written signal.<name>")
+                f.write_str(
+                    "a number, a declared signal written signal.<name>, or load.max_running \
+                     under a load limit",
+                )
             }
 
             fn visit_f64<E: de::Error>(self, capacity: f64) -> Result<Capacity, E> {
@@ -1134,6 +1238,33 @@ impl<'de> Deserialize<'de> for Written {
     }
 }
 
+/// The parts of a rule written as a list, in their order: `used`,
+/// `capacity_per_worker`, `headroom`.
+const LISTED_PARTS: usize = 3;
+
+/// A list read up to its first `left` entries. What stands behind them is
+/// left to the reader that hands the list over: it refuses a longer list
+/// in its own words.
+struct Listed<A> {
+    list: A,
+    left: usize,
+}
+
+impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Listed<A> {
+    type Error = A::Error;
+
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, A::Error> {
+        let Some(left) = self.left.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.left = left;
+        self.list.next_element_seed(seed)
+    }
+}
+
 /// What a document wrote under `has-room`: the rule. A null there is the
 /// slip of a bare name written with a colon, and it is refused here with
 /// both forms named, ahead of the rule's own read: a reader that takes a
@@ -1150,7 +1281,9 @@ impl<'de> Deserialize<'de> for RoomRule {
             type Value = RoomRule;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a rule with `used` and `capacity`, or the bare name `has-room`")
+                f.write_str(
+                    "a rule with `used` and `capacity_per_worker`, or the bare name `has-room`",
+                )
             }
 
             // A null, in the words of a reader that hands the rule one.
@@ -1166,9 +1299,15 @@ impl<'de> Deserialize<'de> for RoomRule {
                     .map(RoomRule)
             }
 
-            // The rule's own read takes its parts as a list too.
+            // The rule's own read takes its parts as a list too, and no
+            // entry behind them: the record's last field is the word that
+            // left the rule, and a list never wrote it.
             fn visit_seq<A: SeqAccess<'de>>(self, rule: A) -> Result<RoomRule, A::Error> {
-                HasRoomParams::deserialize(de::value::SeqAccessDeserializer::new(rule))
+                let parts = Listed {
+                    list: rule,
+                    left: LISTED_PARTS,
+                };
+                HasRoomParams::deserialize(de::value::SeqAccessDeserializer::new(parts))
                     .map(RoomRule)
             }
         }

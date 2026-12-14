@@ -110,11 +110,13 @@ impl PipelineStage for CompletionPreparationStage {
 
 /// The text prompts encoded (without special tokens: a completion's text is
 /// sent as written), one item per prompt.
+/// Each prompt is copied once, ahead of the encode, and lent to it.
 async fn encode_prompts(
     tokenizer: &Arc<dyn Tokenizer>,
     prompts: &[String],
 ) -> Result<Vec<CompletionItem>, Response> {
-    let encodings = utils::encode_texts_blocking(tokenizer.clone(), prompts, false)
+    let mut texts = prompts.to_vec();
+    let encodings = utils::encode_texts_blocking(tokenizer.clone(), &mut texts, false)
         .await
         .map_err(|e| {
             error!(
@@ -125,11 +127,11 @@ async fn encode_prompts(
             error::bad_request("tokenization_failed", format!("Tokenization failed: {e}"))
         })?;
 
-    Ok(prompts
-        .iter()
+    Ok(texts
+        .into_iter()
         .zip(encodings)
         .map(|(text, encoding)| CompletionItem {
-            text: text.clone(),
+            text,
             token_ids: encoding.into_token_ids(),
         })
         .collect())

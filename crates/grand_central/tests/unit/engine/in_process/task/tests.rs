@@ -1,8 +1,12 @@
-//! The cases of the engine's own task: each spawns it as a host does, on a
-//! paused clock, with the worker crate's test feed as the load monitor.
+//! The cases of the engine's own task, on a paused clock: each spawns the
+//! task as a host does, or the task's loop with a step of its own in the
+//! upkeep's place. Two cases beside them spawn nothing: a host's own call
+//! of the upkeep, which stands in a build with debug assertions, and a
+//! step of the case's own under the task's catch. A case that hands the
+//! engine a load channel takes it from the worker crate's test feed
+//! ([`monitor`]).
 
 use std::{
-    cell::Cell,
     collections::HashMap,
     future::Future,
     sync::{
@@ -36,12 +40,15 @@ use crate::{
         view::{Constraints, Identity, RequestFacts, WorkerId},
         PlaceRequest,
     },
+    load::SignalCells,
     store::GatewayId,
     tracking::{
         lease::{Outcome, Side, TransportClass},
         DecisionGuard,
     },
 };
+
+mod publication_order;
 
 pub(in crate::engine::in_process) const MODEL: &str = "model-a";
 
@@ -93,6 +100,14 @@ pub(in crate::engine::in_process) fn monitor(
     let mut channel = channel.expect("the feed's channel");
     channel.mark_unchanged();
     (feed, channel)
+}
+
+pub(in crate::engine::in_process) fn publish_reports(
+    engine: &InProcess,
+    reports: &HashMap<String, WorkerLoadResponse>,
+) {
+    let (_feed, mut channel) = monitor(reports);
+    engine.keep_loads(&mut None, &mut SignalCells::default(), Some(&mut channel));
 }
 
 /// A request stated ahead over one list, with the snapshot its host gives
@@ -338,19 +353,22 @@ async fn a_requests_own_snapshot_is_read_ahead_of_the_engines() {
 }
 
 /// An engine whose document reads no load report and no named signal, and
-/// none of whose stages keeps a report, keeps its host's channel and no
-/// snapshot of it: its draws look no report up, so its list never converts
-/// one.
+/// none of whose stages keeps a report, keeps its host's channel and the
+/// channel's newest snapshot, which nothing reads: its draws look no
+/// report up, so its list never converts one.
 #[tokio::test(start_paused = true)]
-async fn an_engine_whose_document_reads_no_report_keeps_no_snapshot() {
+async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
     let engine = preset("random");
     let list = pool(32);
     let members = PublishedList::new(Arc::clone(&list));
     let (_feed, channel) = monitor(&reports(32, 2));
+    let newest = Arc::clone(&channel.borrow());
     engine.set_loads(channel);
     let task = running(&engine).await;
     assert!(engine.loads.feed.lock().1.is_some(), "the channel is kept");
-    assert!(engine.loads.newest().is_none(), "and no snapshot of it");
+    let kept = engine.loads.newest.load_full();
+    let kept = kept.expect("and its newest snapshot");
+    assert!(Arc::ptr_eq(&kept, &newest), "the one its host published");
     for seed in 0..256 {
         let _ = picked(&engine, &asks(seed, &members, None));
     }
@@ -360,34 +378,70 @@ async fn an_engine_whose_document_reads_no_report_keeps_no_snapshot() {
 }
 
 /// The channel a host handed once serves each document put in force
-/// later. Under a document that reads no report the task keeps no
-/// snapshot of it. Under a document that reads reports, put in force with
-/// no second hand-over, the task keeps the newest from its next upkeep on,
-/// and a decision picks by it. A document that reads none again lets the
-/// snapshot go.
+/// later. Under a document that reads no report the task keeps the
+/// channel's newest snapshot all the same, at the hand-over and at each
+/// publication, and nothing reads it. A document that reads reports, put
+/// in force with no second hand-over, finds the last of them at hand: a
+/// decision picks by it at once, with no upkeep between the document and
+/// the decision. A publication that the task has not told yet is read by
+/// no decision: the task tells it at its next step, and the decisions
+/// behind that read it. A document that reads none again leaves the task
+/// its snapshot.
 #[tokio::test(start_paused = true)]
 async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
     let engine = preset("random");
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    let (_feed, channel) = monitor(&reports(4, 2));
+    let (feed, channel) = monitor(&reports(4, 2));
     engine.set_loads(channel);
     let task = running(&engine).await;
-    assert!(engine.loads.newest().is_none(), "none under the first");
+    assert!(engine.loads.newest().is_some(), "kept under the first");
 
+    // A publication under the document that reads none: the task takes it
+    // and keeps it, told to nobody.
+    feed.publish(&reports(4, 3));
+    settle().await;
+
+    // A publication that the task has not told yet, and then the document.
+    feed.publish(&reports(4, 1));
     let applied = engine.apply(stock("least_load", 2));
     applied.expect("a number above the standing one");
-    sleep(Duration::from_secs(1)).await;
     for seed in 0..32 {
         let place = picked(&engine, &asks(seed, &members, None));
-        assert_eq!(place, 2, "seed {seed}: the shortest queue handed once");
+        assert_eq!(place, 3, "seed {seed}: the snapshot the task kept last");
+    }
+    settle().await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 1, "seed {seed}: the next one, behind its telling");
     }
 
     let applied = engine.apply(stock("random", 3));
     applied.expect("a number above the standing one");
     sleep(Duration::from_secs(1)).await;
-    assert!(engine.loads.newest().is_none(), "none under the third");
+    assert!(engine.loads.newest().is_some(), "kept under the third");
     task.abort();
+}
+
+/// An engine whose task was never spawned reads no report behind a
+/// document that starts to read them: nothing follows the channel its
+/// host handed, so no snapshot is kept at hand.
+#[tokio::test(start_paused = true)]
+async fn an_engine_with_no_task_reads_no_report_behind_a_document_that_reads_them() {
+    let engine = preset("random");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (_feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    assert!(engine.loads.newest().is_none(), "no snapshot is kept");
+    let mut unread = [0_u32; 4];
+    for seed in 0..64 {
+        unread[picked(&engine, &asks(seed, &members, None)) as usize] += 1;
+    }
+    assert!(unread.iter().all(|&picks| picks > 0), "{unread:?}");
 }
 
 /// The engine of a document that reads two named signals and no load
@@ -400,7 +454,7 @@ fn by_signals_alone() -> Arc<InProcess> {
                        "kv_tokens_used":{"unit":"tokens"}},
             "profiles":{"p":{"filter":["healthy",{"has-room":{
                 "used":{"signal.kv_tokens_used":1},
-                "capacity":"signal.kv_tokens_capacity"}}],"pick":"random"}}}"#,
+                "capacity_per_worker":"signal.kv_tokens_capacity"}}],"pick":"random"}}}"#,
     )
     .expect("a well-formed document");
     let spec = AppliedSpec::validate(&document).expect("the document validates");
@@ -489,6 +543,7 @@ fn served(worker: WorkerId) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
@@ -548,50 +603,67 @@ async fn a_panic_in_the_upkeep_is_counted_and_the_task_goes_on() {
     task.abort();
 }
 
-thread_local! {
-    /// Armed by a case: the next upkeep a host runs on this thread panics.
-    static UPKEEP_FAULT: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Raises the fault a case armed, once. [`InProcess::upkeep`] calls it
-/// ahead of the engine's own sweep, which no case can make panic, and
-/// [`InProcess::reported`] ahead of the lines' read of a snapshot.
-pub(super) fn raise_the_armed_fault() {
-    let armed = UPKEEP_FAULT.with(|armed| armed.replace(false));
-    assert!(!armed, "the upkeep's sweep");
-}
-
 /// A host that spawns no task of the engine runs the upkeep at a tick of
 /// its own. A panic in it is held and counted with the task's: the call
 /// returns to the host, and the host's next call sweeps.
+///
+/// The panic is the sweep's own, and the case stands on a ground of the
+/// build. Two records leave the map whose counts sum past the count's
+/// bound ([`Affinity::lone_records_past_the_bound`]): the sweep adds the
+/// two, and a build that checks that sum panics there. A build with
+/// debug assertions checks it unless its profile or a flag of the
+/// compiler says otherwise. The case asks the build first, by a sum of
+/// its own, and fails with one sentence where the build checks none.
+///
+/// A cure of the sweep's sum fails this case, which has no other ground.
+/// The case is then to be turned: it hands [`InProcess::held`] a step of
+/// its own that panics, and the line of [`InProcess::upkeep`] is read by
+/// eye.
+///
+/// [`Affinity::lone_records_past_the_bound`]: crate::engine::Affinity::lone_records_past_the_bound
+#[cfg(debug_assertions)]
 #[test]
 fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
+    use std::{hint::black_box, panic::catch_unwind};
+
+    let sum = catch_unwind(|| black_box(u64::MAX) + black_box(1));
+    assert!(
+        sum.is_err(),
+        "this build checks no sum, and the case stands on one"
+    );
     let engine = preset("least_load");
     let now = Instant::now();
     engine.upkeep(now);
     assert_eq!(engine.upkeep_faults(), 0, "a sweep with no fault");
-    UPKEEP_FAULT.with(|armed| armed.set(true));
+    engine.affinity().lone_records_past_the_bound();
     engine.upkeep(now);
-    assert_eq!(engine.upkeep_faults(), 1, "held and counted");
+    assert_eq!(
+        engine.upkeep_faults(),
+        1,
+        "held and counted: the sweep's sum of two counts overflows, and this build checks a sum"
+    );
     engine.upkeep(now);
     assert_eq!(engine.upkeep_faults(), 1, "the fault was one call's");
     assert_eq!(engine.faults(), 0, "no decision panicked");
 }
 
-/// A host that spawns no task of the engine tells it each load snapshot
-/// itself. A panic in that read is held and counted with the task's: the
-/// call returns to the host, and the host's next call reads.
+/// A step that panics under the task's catch is held and counted with the
+/// task's, and its caller goes on: the catch answers nothing for that
+/// step, and the next read of a load snapshot that a host tells runs
+/// whole. The step is the case's own: no case can make the read of a
+/// snapshot panic. So that a host's read runs under this catch
+/// ([`InProcess::reported`]) is read by eye.
 #[test]
-fn a_panic_at_a_hosts_load_snapshot_is_counted_and_the_call_returns() {
+fn a_panic_under_the_tasks_catch_is_counted_and_its_caller_goes_on() {
     let engine = preset("least_load");
-    let (loads, now) = (LoadSnapshot::default(), Instant::now());
+    let (loads, now) = (Arc::new(LoadSnapshot::default()), Instant::now());
     engine.reported(&loads, now);
     assert_eq!(engine.upkeep_faults(), 0, "a read with no fault");
-    UPKEEP_FAULT.with(|armed| armed.set(true));
-    engine.reported(&loads, now);
+    let answered: Option<()> = engine.held(|| panic!("a step of the case's own"));
+    assert!(answered.is_none(), "the step answered nothing");
     assert_eq!(engine.upkeep_faults(), 1, "held and counted");
     engine.reported(&loads, now);
-    assert_eq!(engine.upkeep_faults(), 1, "the fault was one call's");
+    assert_eq!(engine.upkeep_faults(), 1, "the fault was one step's");
     assert_eq!(engine.faults(), 0, "no decision panicked");
 }
 

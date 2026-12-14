@@ -66,7 +66,7 @@ pub(super) fn decided_for(engine: &InProcess, says: &Says<'_>) -> DecideOutcome 
 fn manual(assignment: Assignment, rule_placed: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the stock rule");
     rule.assignment = assignment;
     rule.rule_placed = rule_placed;
@@ -271,7 +271,7 @@ fn a_request_that_states_a_key_stays_its_rules() {
 fn no_other_place_of_such_a_picker_asks_the_maker() {
     let told = RulePlaced::Told;
     let mut unruled = manual(Assignment::Random, told);
-    unruled.bindings[0].sessions = None;
+    unruled.set_rule(0, None);
     let mut shadowed = manual(Assignment::Random, told);
     let twin = PolicySpec::preset("random").expect("a built-in preset");
     let twin = twin.profiles.into_values().next().expect("its profile");

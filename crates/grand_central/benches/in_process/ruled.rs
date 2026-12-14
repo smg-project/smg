@@ -1,10 +1,19 @@
 //! `--entry place_ruled`: the one call ([`super::place`]) asked with a
 //! route's own rule stated, one that admits every worker. What stating a
 //! rule costs a request is this entry's count less the `place` entry's.
+//! A single request under a picker that takes turns, or under a scorer
+//! that orders by its rows, has its rule asked of every worker of its
+//! list ahead of its first decision, and of its pick behind that.
+//! Under a picker that draws two workers, over sixteen workers or more,
+//! such a request's place is drawn among the workers its rule takes: the
+//! rule is asked of the workers drawn, and of the list only where the
+//! draws name no place.
 //! In a pair's cell under `--refused limit` every call waits for a
 //! prefill's room: the rule is asked of both lists before the call waits.
-//! Where a picker that may decide a side of the pair takes turns it is asked
-//! ahead of the first decision, whose wait stands. Under any other it is
+//! Where a profile that may decide a side of the pair holds it, it is asked
+//! ahead of the first decision, whose wait stands: by a picker that takes
+//! turns, or by a scorer that orders the side by its rows where the picker
+//! draws no two rows. Under any other it is
 //! asked behind that decision, and one decision more says the wait. What
 //! that costs a waiting call is this entry's count less the `place`
 //! entry's there.
@@ -15,13 +24,14 @@
 //! decides again among the workers it takes. What that costs a request is
 //! this entry's count less the `place` entry's. A first decision that
 //! names the rule's workers is taken at once, and asks the rule of no
-//! list. A single request under a picker that takes turns is the
+//! list. A single request under a picker that takes turns, or under a
+//! scorer that orders by its rows, is the
 //! exception: its rule is asked of its list ahead of its first decision.
 //! So is one under `passthrough`: the rule is asked on of the list in its
 //! order behind the pick it refused, as far as the last worker, which is
 //! the request's place, and no decision is made again.
-//! So is a pair or an encode request where a picker that may decide a
-//! side of its pair takes turns. Its rule is asked of both of the pair's
+//! So is a pair or an encode request where a profile that may decide a
+//! side of its pair holds it. Its rule is asked of both of the pair's
 //! lists ahead of its first decision, under every entry that states one,
 //! and that decision is made among the workers the rule takes.
 //!
@@ -30,8 +40,12 @@
 //! turns a single request's rule is asked of its list ahead of its first
 //! ask, and the request is picked among the workers the rule takes: each
 //! of them is read once. What a rule that refuses one worker costs such a
-//! request is this entry's count less the `place` entry's. Under a picker
-//! that keeps no order the rule is asked of the pick, and of the list
+//! request is this entry's count less the `place` entry's. Under a scorer
+//! that orders by its rows the rule is asked of the list ahead too, and
+//! the request is decided whole among the workers the rule takes, but
+//! where its place is drawn among them (above). Under a
+//! profile that holds no request so, the rule is asked of the pick, and
+//! of the list
 //! where the pick is the worker it refuses. Under `passthrough` the pick
 //! is the list's first worker: the rule is asked of it and of the next
 //! one, which is the request's place.

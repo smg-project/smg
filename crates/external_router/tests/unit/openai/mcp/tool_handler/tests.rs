@@ -1360,3 +1360,113 @@ fn the_steps_after_a_peak_grow_with_its_items() {
     let (one, two, four) = (steps(250), steps(500), steps(1000));
     assert!(two < 3 * one && four < 3 * two, "{one} {two} {four}");
 }
+
+/// A delta allocates neither the key of the list it extends nor a string for
+/// the obfuscation text it carries, which is written into the buffer kept for
+/// it: a run of deltas allocates the growth of its buffers alone.
+mod kept_copies {
+    use serde_json::{json, Value};
+
+    use crate::{openai::mcp::StreamingToolHandler, test_support::counting_alloc};
+
+    const RUNS: usize = 64;
+
+    fn added(index: usize, item: Value) -> Value {
+        json!({"type": "response.output_item.added", "output_index": index, "item": item})
+    }
+
+    fn call() -> Value {
+        json!({
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "lookup",
+            "arguments": ""
+        })
+    }
+
+    fn args_delta() -> Value {
+        json!({
+            "type": "response.function_call_arguments.delta", "item_id": "fc_1",
+            "output_index": 1, "delta": "abcd", "obfuscation": "Xy12AbCd"
+        })
+    }
+
+    fn item_delta() -> Value {
+        json!({
+            "type": "response.output_item.delta", "output_index": 1,
+            "delta": {"type": "function_call", "arguments": "abcd", "obfuscation": "Xy12AbCd"}
+        })
+    }
+
+    /// Allocation calls of `RUNS` deltas, behind one delta that is not counted.
+    fn calls_of_runs(handler: &mut StreamingToolHandler, event: &Value) -> usize {
+        let _ = handler.process_parsed(None, event);
+        let before = counting_alloc::calls();
+        for _ in 0..RUNS {
+            let _ = handler.process_parsed(None, event);
+        }
+        counting_alloc::calls() - before
+    }
+
+    #[test]
+    fn a_text_delta_behind_a_hand_over_copies_no_key() {
+        let mut handler = StreamingToolHandler::with_starting_index(3);
+        handler.process_parsed(None, &added(1, call()));
+        handler.process_parsed(
+            None,
+            &json!({
+                "type": "response.function_call_arguments.done", "output_index": 1,
+                "item_id": "fc_1", "arguments": "{}"
+            }),
+        );
+        assert_eq!(handler.take_pending_calls().len(), 1);
+        let message = json!({
+            "type": "message", "id": "msg_2", "status": "in_progress", "role": "assistant",
+            "content": []
+        });
+        handler.process_parsed(None, &added(2, message));
+        let delta = json!({
+            "type": "response.output_text.delta", "item_id": "msg_2", "output_index": 2,
+            "content_index": 0, "delta": "abcd"
+        });
+
+        let calls = calls_of_runs(&mut handler, &delta);
+
+        assert!(calls < RUNS / 4, "{calls} calls for {RUNS} deltas");
+    }
+
+    #[test]
+    fn a_loop_call_delta_writes_its_obfuscation_in_place() {
+        for event in [args_delta(), item_delta()] {
+            let mut handler = StreamingToolHandler::with_starting_index(0);
+            handler.process_parsed(None, &added(1, call()));
+
+            let calls = calls_of_runs(&mut handler, &event);
+
+            assert!(calls < RUNS / 4, "{calls} calls for {RUNS} deltas: {event}");
+
+            // Behind the count: a delta with another text, then the closing
+            // event, hands over a call that holds the newer text.
+            let at = if event["type"] == "response.output_item.delta" {
+                "/delta/obfuscation"
+            } else {
+                "/obfuscation"
+            };
+            let mut newer = event.clone();
+            *newer.pointer_mut(at).expect("an obfuscation text") = json!("Zz98YxWv");
+            handler.process_parsed(None, &newer);
+            handler.process_parsed(
+                None,
+                &json!({
+                    "type": "response.function_call_arguments.done", "item_id": "fc_1",
+                    "output_index": 1, "arguments": "{}"
+                }),
+            );
+            let handed = handler.take_pending_calls();
+            assert_eq!(handed.len(), 1, "{event}");
+            assert_eq!(
+                handed[0].last_obfuscation.as_deref(),
+                Some("Zz98YxWv"),
+                "{event}"
+            );
+        }
+    }
+}

@@ -2329,3 +2329,224 @@ async fn a_tokenspeed_prefill_worker_checks_the_rooms_of_its_media_items() {
     };
     assert_eq!(complete.finish_reason, "stop");
 }
+
+#[tokio::test]
+async fn a_tokenspeed_prefill_worker_waits_for_the_encode_workers_bootstrap_room() {
+    let (encode_scheduler, encoder, _http, _fault, encode_name) = start_tokenspeed_encoder(false)
+        .await
+        .expect("the encode worker starts");
+    let info = encode_scheduler
+        .get_server_info()
+        .await
+        .expect("the encode worker answers server info");
+    let encode_bootstrap_port: i32 = server_arg(&info, "disaggregation_bootstrap_port")
+        .expect("the encode worker advertises its bootstrap port")
+        .parse()
+        .expect("numeric bootstrap port");
+
+    let (prefill, _prefill_name) = start(Role::Prefill, None)
+        .await
+        .expect("the prefill worker starts");
+    let mut req = rendezvous(request("ts-rv-1", &[1, 2, 3], false), 8998);
+    let mut item = tokenspeed_media_item(0).expect("the media item");
+    item.encoder_input = None;
+    req.mm_inputs = Some(ts::MultimodalInputs { items: vec![item] });
+    req.encode_bootstrap_info = Some(ts::EncodeBootstrapInfo {
+        items: vec![ts::EncodeItemBootstrapInfo {
+            item_index: 0,
+            bootstrap_host: "127.0.0.1".to_string(),
+            bootstrap_port: encode_bootstrap_port,
+            bootstrap_room: 77,
+        }],
+    });
+
+    let mut prefill_fut = Box::pin(generate(&prefill, req));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut prefill_fut)
+            .await
+            .is_err(),
+        "the prefill worker must wait on the encode bootstrap room before completing"
+    );
+
+    let mut encoder = encoder;
+    let encoded = encoder
+        .encode(tokenspeed_encode_request("ts-rv-1", 1, &[77]).expect("an encode request"))
+        .await
+        .expect("the encode worker accepts the room")
+        .into_inner();
+    assert!(encoded.accepted);
+
+    let frames = tokio::time::timeout(Duration::from_secs(5), prefill_fut)
+        .await
+        .expect("prefill completes once the encode room arrives")
+        .expect("the prefill worker answers");
+    let Some(GenResp::Complete(complete)) = &frames[0].response else {
+        panic!("a Complete, not {:?}", frames[0]);
+    };
+    assert_eq!(complete.finish_reason, "stop");
+    let encodes_served = mock_worker::admin_ops::AdminOps::find(&encode_name)
+        .map(|ops| ops.status()["encodes"].as_u64().unwrap_or(0))
+        .unwrap_or(0);
+    assert_eq!(
+        encodes_served, 1,
+        "the encode worker recorded the request before prefill completed"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_tokenspeed_encode_does_not_unblock_prefill() {
+    let (encode_scheduler, mut encoder, http, fault, encode_name) = start_tokenspeed_encoder(true)
+        .await
+        .expect("the encode worker starts");
+    let info = encode_scheduler
+        .get_server_info()
+        .await
+        .expect("the encode worker answers server info");
+    let encode_bootstrap_port: i32 = server_arg(&info, "disaggregation_bootstrap_port")
+        .expect("the encode worker advertises its bootstrap port")
+        .parse()
+        .expect("numeric bootstrap port");
+
+    let armed = http
+        .post(format!("{fault}/fail?finish=error&count=1"))
+        .send()
+        .await
+        .expect("arm finish=error on encode worker");
+    assert!(armed.status().is_success());
+
+    let (prefill, _prefill_name) = start(Role::Prefill, None)
+        .await
+        .expect("the prefill worker starts");
+    let mut req = rendezvous(request("ts-rv-refused", &[1, 2, 3], false), 8998);
+    let mut item = tokenspeed_media_item(0).expect("the media item");
+    item.encoder_input = None;
+    req.mm_inputs = Some(ts::MultimodalInputs { items: vec![item] });
+    req.encode_bootstrap_info = Some(ts::EncodeBootstrapInfo {
+        items: vec![ts::EncodeItemBootstrapInfo {
+            item_index: 0,
+            bootstrap_host: "127.0.0.1".to_string(),
+            bootstrap_port: encode_bootstrap_port,
+            bootstrap_room: 88,
+        }],
+    });
+
+    let mut prefill_fut = Box::pin(generate(&prefill, req));
+    let refused = encoder
+        .encode(tokenspeed_encode_request("ts-rv-refused", 1, &[88]).expect("an encode request"))
+        .await
+        .expect("the encode worker returns an EncodeResponse")
+        .into_inner();
+    assert!(!refused.accepted, "armed finish=error must refuse encode");
+
+    let encodes_served = mock_worker::admin_ops::AdminOps::find(&encode_name)
+        .map(|ops| ops.status()["encodes"].as_u64().unwrap_or(0))
+        .unwrap_or(0);
+    assert_eq!(encodes_served, 1, "refused encode still increments counter");
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut prefill_fut)
+            .await
+            .is_err(),
+        "prefill must remain blocked when encode was refused"
+    );
+
+    let accepted = encoder
+        .encode(tokenspeed_encode_request("ts-rv-refused-2", 1, &[88]).expect("an encode request"))
+        .await
+        .expect("the second encode succeeds")
+        .into_inner();
+    assert!(accepted.accepted);
+
+    let frames = tokio::time::timeout(Duration::from_secs(5), prefill_fut)
+        .await
+        .expect("prefill completes once an accepted encode records the room")
+        .expect("the prefill worker answers");
+    let Some(GenResp::Complete(complete)) = &frames[0].response else {
+        panic!("a Complete, not {:?}", frames[0]);
+    };
+    assert_eq!(complete.finish_reason, "stop");
+}
+
+#[tokio::test]
+async fn a_tokenspeed_prefill_worker_stops_cleanly_while_awaiting_encode_bootstrap() {
+    let (encode_scheduler, _encoder, _http, _fault, _encode_name) = start_tokenspeed_encoder(false)
+        .await
+        .expect("the encode worker starts");
+    let info = encode_scheduler
+        .get_server_info()
+        .await
+        .expect("the encode worker answers server info");
+    let encode_bootstrap_port: i32 = server_arg(&info, "disaggregation_bootstrap_port")
+        .expect("the encode worker advertises its bootstrap port")
+        .parse()
+        .expect("numeric bootstrap port");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind prefill gRPC listener");
+    let prefill_port = listener.local_addr().expect("prefill addr").port();
+    let cfg = Arc::new(Config {
+        model_id: "roles-test".to_string(),
+        grpc_base_port: prefill_port,
+        grpc_count: 1,
+        output_tokens: 3,
+        role: Some(Role::Prefill),
+        ..Config::default()
+    });
+    use tokio::sync::oneshot;
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test joins the server task after triggering shutdown"
+    )]
+    let server_task = tokio::spawn(mock_worker::grpc::serve_with_listener_until(
+        cfg,
+        listener,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let prefill = connect(prefill_port).await.expect("connect to prefill");
+    let mut req = rendezvous(request("ts-rv-stop", &[1, 2, 3], false), 8998);
+    let mut item = tokenspeed_media_item(0).expect("the media item");
+    item.encoder_input = None;
+    req.mm_inputs = Some(ts::MultimodalInputs { items: vec![item] });
+    req.encode_bootstrap_info = Some(ts::EncodeBootstrapInfo {
+        items: vec![ts::EncodeItemBootstrapInfo {
+            item_index: 0,
+            bootstrap_host: "127.0.0.1".to_string(),
+            bootstrap_port: encode_bootstrap_port,
+            bootstrap_room: 99,
+        }],
+    });
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test awaits the RPC task immediately after triggering shutdown"
+    )]
+    let call_task = tokio::spawn(async move { prefill.generate(req).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!call_task.is_finished(), "prefill is waiting on room 99");
+
+    let _ = shutdown_tx.send(());
+
+    let call_result = tokio::time::timeout(Duration::from_secs(2), call_task)
+        .await
+        .expect("prefill RPC unblocks on shutdown")
+        .expect("call task joins");
+    let Err(status) = call_result else {
+        panic!("stopping prefill must return Unavailable");
+    };
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(
+        status.message().contains("stopping"),
+        "unexpected status: {status:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("prefill server drains and exits cleanly")
+        .expect("server task joins");
+}

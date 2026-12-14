@@ -1,4 +1,4 @@
-//! The gRPC user plugin (design section 8, "the user plugin over gRPC"): a
+//! The gRPC user plugin (design section 12, a stage served over gRPC): a
 //! routing policy that answers the committed `smg.policy.v1` protocol as a
 //! server, bound to a profile as the framework's filter, scorer and picker
 //! through the stage adapters every plugin kind shares ([`crate::plugins::shared`]).
@@ -162,6 +162,9 @@ mod runtime;
 mod unit;
 pub(crate) mod view;
 
+/// [`GrpcPluginSpec`] under the name its twin holds in the other runtime's
+/// module. The older name stays readable for one release.
+pub use config::GrpcPluginSpec as PluginSpec;
 pub use config::{GrpcPluginSpec, Tls, Transport};
 pub use plugin::{Binder, LoadError, Plugin, PluginBinding, Stats};
 pub use runtime::Runtime;
@@ -179,8 +182,8 @@ pub type GrpcPicker = shared::PluginPicker<PluginBinding>;
 /// The newest protocol version this host speaks. Version 2 added the
 /// membership kind for the models a worker left; a stream that settled on
 /// version 1 is not sent it.
-pub const PROTOCOL: u32 = 2;
+pub(crate) const PROTOCOL: u32 = 2;
 /// The oldest protocol version this host speaks. A `Decide` hello offers
 /// from this one to [`PROTOCOL`] until the plugin's first settled stream
 /// fixes the version it speaks.
-pub const PROTOCOL_MIN: u32 = 1;
+pub(crate) const PROTOCOL_MIN: u32 = 1;

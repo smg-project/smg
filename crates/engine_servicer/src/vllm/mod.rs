@@ -63,7 +63,7 @@ use tonic::service::Routes;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
-    kv_events::{record_with_queue, KvEventRelay, RankLoads},
+    kv_events::{record_with_queue, RankLoads},
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
@@ -247,6 +247,10 @@ pub struct VllmServicerConfig {
     /// `tokenizer_dir`, requests carrying string stops are refused.
     pub servicer: ServicerConfig,
     pub model: VllmModelInfo,
+    /// The leader's vLLM `ParallelConfig` fields shared with every DP rank in
+    /// the handshake `INIT` message (empty for same-host or independent-DP
+    /// launches).
+    pub parallel_config: std::collections::BTreeMap<String, engine_zmq_client::codec::OpaqueValue>,
     /// Worker-side media processing for `media_refs`; `None` refuses them, as
     /// the Python servicer does with `--mm-processor off`.
     pub media_processor: Option<Arc<dyn MediaProcessor>>,
@@ -257,6 +261,7 @@ impl std::fmt::Debug for VllmServicerConfig {
         f.debug_struct("VllmServicerConfig")
             .field("servicer", &self.servicer)
             .field("model", &self.model)
+            .field("parallel_config", &self.parallel_config)
             .field(
                 "media_processor",
                 &self
@@ -351,8 +356,13 @@ impl VllmServicerServer {
             ));
         }
         // One publisher per data-parallel rank: the launcher's width (the
-        // handshake's figure, which may differ, is not known yet).
-        let kv_relay = KvEventRelay::for_publisher(
+        // handshake's figure, which may differ, is not known yet). Over
+        // `tcp://` (multi-node DP), remote ranks' publisher addresses are not
+        // known until the engines report `kv_events_config` at handshake, so
+        // the relay is installed in `engine::connect_engine` instead of
+        // dialing loopback ports for remote ranks at boot.
+        let kv_relay = crate::kv_events::boot_relay_state(
+            &config.servicer.ipc_base_url,
             &config.model.kv_events_endpoint,
             Some(&config.model.kv_events_replay_endpoint),
             &config.model.kv_events_topic,
@@ -399,7 +409,8 @@ impl VllmServicerServer {
             "vLLM",
             &state,
             routes,
-            move |inputs| {
+            move |mut inputs| {
+                inputs.parallel_config = config.parallel_config;
                 // The stats line runs beside the connect, from the start.
                 #[expect(
                     clippy::disallowed_methods,

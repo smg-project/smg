@@ -23,10 +23,10 @@ pub use config::{BreakerSpec, Exposure, Failure, FrameBudget, HeaderSet, Reveal}
 pub use counters::Counters;
 pub use open::OpenDecisions;
 pub(crate) use open::{Budget, HalfOpen, Part};
-#[cfg(feature = "controller")]
-pub(crate) use stages::Stage;
 pub(crate) use stages::{BoundPlugin, BuildHold, Fallback, Loaded};
 pub use stages::{PluginFilter, PluginPicker, PluginScorer};
+#[cfg(feature = "controller")]
+pub(crate) use stages::{Shown, Stage};
 
 // A stage's name lives as long as the process: the trace and the shed carry
 // `&'static str` names.

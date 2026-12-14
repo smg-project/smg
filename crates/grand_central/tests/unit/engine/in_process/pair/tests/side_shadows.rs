@@ -18,7 +18,8 @@ use crate::{
         explain::shadow::{ShadowSide, Shadowed, SHADOW_FLOOR},
         framework::DecisionScope,
         in_process::{
-            place::{Made, PlaceRequest},
+            made::Made,
+            request::PlaceRequest,
             with_shadow::tests::{Heard, Rule, Takes},
         },
     },
@@ -264,6 +265,7 @@ fn said_behind(
         counted,
         room,
         false,
+        NoStep,
         &mut decision,
     );
     (decision, said)
@@ -805,9 +807,9 @@ fn a_sides_shadow_beside_the_pairs_default_is_compared() {
 pub(super) fn sticky(document: &mut PolicySpec) {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
 }
 
 /// Beside a side its binding's sessions rule placed, the side's shadow is
@@ -899,6 +901,28 @@ fn a_later_decodes_shadow_is_held_to_the_places_of_its_side() {
     let again = decode_again(&host, &asks, (&first, &held), now);
     assert_eq!(host.picked(&again.decision), (0, 2));
     assert_eq!((again_kinds(&host), seen.asks()), ([1, 0, 0, 0], [0, 2]));
+}
+
+/// A side that states no place and no mask is stated no constraints of its
+/// own by the pass, and its shadow then reads the request's with no place
+/// and no mask ([`Beside::unstated`]). They are what the side's own
+/// statement turns the request's into ([`Beside::of`]): the side's places
+/// and mask stand in the place of the request's, and what the request
+/// states else stands.
+#[test]
+fn a_side_that_states_nothing_is_shadowed_under_no_place_and_no_mask() {
+    let cx = Constraints {
+        places: Some(&[1]),
+        stalled: &[0],
+        held: &[0],
+        counted_on_decode: true,
+        ..Constraints::default()
+    };
+    let none: &[u32] = &[];
+    for read in [Beside::unstated(&cx), unvetoed(None).of(&cx)] {
+        assert_eq!((read.places, read.stalled, read.held), (None, none, none));
+        assert!(read.counted_on_decode, "what the request states else");
+    }
 }
 
 /// A side's shadow writes nothing to the records of sent prefixes. Under
@@ -1169,6 +1193,7 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
             counted,
             room,
             false,
+            NoStep,
             &mut decision,
         );
         let shadow = said[PairSide::Decode.index()].expect("the decode's shadow");
@@ -1625,8 +1650,6 @@ fn a_veto_beside_a_side_whose_shadow_shows_its_rows_is_written_into_them() {
             assert_eq!(pair, alone, "{preset}, seed {seed}");
         }
         let handed = std::mem::take(&mut *opens.lock());
-        // Each side that was asked opened its scope once, over rows that
-        // carry its side's veto.
         let said = side_kinds(&host);
         let asked = said.map(|side| side.iter().sum::<u64>() - side[3]);
         assert_eq!(

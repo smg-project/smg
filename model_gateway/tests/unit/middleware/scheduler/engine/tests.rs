@@ -236,6 +236,43 @@ async fn test_admit_timeout_takes_waiter_out_of_queue() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_permit_sent_before_the_waiters_next_poll_admits_it_though_its_timeout_is_due() {
+    // The slot frees and its permit is sent a millisecond ahead of the
+    // waiter's queue timeout, and the clock passes that timeout before
+    // the waiter is polled again. A wait that picked among its ready arms
+    // at random would pass about one round in two, so the case runs 32.
+    for round in 0..32 {
+        let s = settings_with(Class::Default, 8, 1);
+        let scheduler = PriorityScheduler::new(&s, 1).unwrap();
+        let held = scheduler
+            .acquire_inflight(Class::Default, rid("held"))
+            .unwrap();
+        let mut admit = std::pin::pin!(scheduler.admit(
+            Class::Default,
+            rid("queued"),
+            CancellationToken::new()
+        ));
+        assert!(
+            futures::poll!(admit.as_mut()).is_pending(),
+            "round {round}: the request waits in the queue"
+        );
+
+        tokio::time::advance(Duration::from_millis(999)).await;
+        drop(held);
+        assert!(
+            scheduler.wake_next_waiter(),
+            "round {round}: the freed slot goes to the waiter"
+        );
+        tokio::time::advance(Duration::from_millis(2)).await;
+
+        assert!(
+            matches!(admit.await, AdmitOutcome::Admitted(_)),
+            "round {round}: a permit sent before the timeout admits the waiter"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_admit_rejects_on_client_cancel() {
     // Pre-cancel the token before admit is called; the fast path fails

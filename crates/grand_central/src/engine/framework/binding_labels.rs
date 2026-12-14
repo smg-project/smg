@@ -1,7 +1,7 @@
 //! A binding that holds its workers to labels.
 //!
-//! A document's binding may list label selectors in its `match`
-//! (`match.labels`). They are a fact of a worker and none of a request: the
+//! A document's binding may list label selectors under `labels`.
+//! They are a fact of a worker and none of a request. The
 //! binding takes the requests its other fields take, and its profile is
 //! shown the workers whose rows carry every selector listed, and no other.
 //! Each selector is one the document's view lists (`view.labels`), so a
@@ -15,7 +15,7 @@
 //! entry, and the rule of a request held to places decides among them
 //! (`places`). A pair's request is held so a side at a time, each side to
 //! the rows of its own list. The host says on its stage catalog that it
-//! does so ([`StageRegistry::holding_labels`]), and the validator takes
+//! does so (`StageRegistry::holding_labels`), and the validator takes
 //! the field over no other catalog. The engine over worker lists holds
 //! every such request itself, so a host that decides through it owes
 //! nothing more.
@@ -26,7 +26,6 @@
 //!
 //! [`Candidate::labels`]: crate::engine::view::Candidate::labels
 //! [`Constraints::places`]: crate::engine::view::Constraints::places
-//! [`StageRegistry::holding_labels`]: crate::stages::StageRegistry::holding_labels
 //! [`InTheWay::Labels`]: super::InTheWay::Labels
 
 #[cfg(feature = "in-process")]
@@ -49,7 +48,7 @@ impl Engine {
     ///
     /// A draw asks about any worker of its list. So the pair of a binding
     /// that lists a label is asked by no draw, by the binding's own word
-    /// ([`Engine::pair_drawn_for`]), and the engine's two bytes are read
+    /// (`Engine::pair_drawn_for`), and the engine's two bytes are read
     /// again off the bindings that still draw. Another binding's pair
     /// draws as it did.
     ///
@@ -149,8 +148,11 @@ impl Engine {
     /// ([`Self::lend_of`]): the labels' road asks it, and states that
     /// place for the decision it makes next ([`Self::lend_binding`]). A
     /// request no binding takes is lent the place that names none.
+    // In line in the labels' road, which is built once for each word of a
+    // step: as a call it cost a decision of that road 33 instructions,
+    // counted with Callgrind.
     #[cfg(feature = "in-process")]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn labels_lent(&self, facts: &RequestFacts<'_>) -> (u64, Option<usize>) {
         let (entry, at) = self.lend_of(facts, facts.phase);
         (entry.map_or(0, |entry| entry.labels), at)
@@ -277,22 +279,13 @@ impl Engine {
         named.then_some(word.at)
     }
 
-    /// How this thread's decisions found their bindings under a table of
-    /// bindings since a case last asked ([`RESOLVED`]): how many by the
-    /// word lent, and how many by the table's lookup.
-    #[cfg(all(test, feature = "in-process"))]
-    pub(crate) fn resolved_how() -> (u32, u32) {
-        RESOLVED.replace((0, 0))
-    }
-
     /// The mask every request of `model` is held to at `phase`: that of
     /// the binding that takes them all ([`Self::binding`]). `None` where
     /// that binding lists no label, and where no one binding takes the
     /// model's every request: its first asks a fact of the request, or
-    /// none names the model. `None` too at a phase the binding's plan
-    /// places no request of: a pair's phase under a single binding, the
-    /// single phase under a pair's. Under a document that holds no binding
-    /// to labels it is one read of a flag.
+    /// none matches the model at this phase. `None` too for a `single`
+    /// binding at `prefill`, `decode` or `encode`. Under a document that
+    /// holds no binding to labels it is one read of a flag.
     #[cfg(feature = "in-process")]
     pub(crate) fn labels_for(&self, model: &str, phase: Phase) -> Option<u64> {
         if !self.holds_labels() {
@@ -418,22 +411,6 @@ impl Drop for Lending {
     fn drop(&mut self) {
         LENT.set(self.was);
     }
-}
-
-#[cfg(all(test, feature = "in-process"))]
-thread_local! {
-    /// How the decisions of this thread found their bindings under a
-    /// table of bindings ([`Engine::resolve_lent`]): how many by the word
-    /// lent, and how many by the table's lookup. A case reads it to tell
-    /// a binding found once from a lookup that ran again.
-    static RESOLVED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-/// Notes one lookup of a decision for the cases ([`RESOLVED`]).
-#[cfg(all(test, feature = "in-process"))]
-pub(super) fn resolved(by_word: bool) {
-    let (lent, found) = RESOLVED.get();
-    RESOLVED.set((lent + u32::from(by_word), found + u32::from(!by_word)));
 }
 
 /// A debug build refuses a decision under a binding that holds its workers

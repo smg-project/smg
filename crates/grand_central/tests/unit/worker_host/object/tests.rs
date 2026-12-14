@@ -18,6 +18,7 @@ fn row(facts: WorkerFacts) -> WorkerRow {
         id: identity(&facts.key, facts.incarnation),
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::Control,
@@ -275,6 +276,22 @@ fn a_rows_card_carries_the_parsers_its_labels_name() {
     assert_eq!(card.reasoning_parser, None);
 }
 
+/// A row that states the window by its fact alone states none until a report of the worker does.
+#[test]
+fn an_object_states_the_running_window_that_its_rows_labels_name() {
+    let window = ("max_running_requests".to_string(), "4".to_string());
+    let labelled = object(&row(WorkerFacts {
+        labels: BTreeMap::from([window]),
+        ..at(URL)
+    }));
+    assert_eq!(labelled.max_running_requests(), Some(4));
+    let by_its_fact = object(&row(WorkerFacts {
+        max_running: Some(4),
+        ..at(URL)
+    }));
+    assert_eq!(by_its_fact.max_running_requests(), None);
+}
+
 /// What a row's cards cost is held to a number, whatever its labels say. A
 /// `num_labels` label within the bound makes the label map a registration
 /// makes. One that asks for more class labels than the cards of a row hold
@@ -471,9 +488,9 @@ fn a_rows_engine_id_label_is_its_objects_engine_id() {
 /// wires. No number is under [`WIRE_NUMBERS_FROM`]: none is zero, which
 /// states none, and none is a number of a registering party's own.
 ///
-/// The number goes out on the wire, so each runtime's part of it is the
-/// runtime's own by name: it does not move with the order of the worker
-/// crate's list.
+/// The number goes out on the wire, so each runtime's part of it and each
+/// transport's are their own by name: neither moves with the order of the
+/// worker crate's lists.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_rows_wire_number_is_one_for_one_runtime_over_one_transport() {
@@ -523,9 +540,20 @@ fn a_rows_wire_number_is_one_for_one_runtime_over_one_transport() {
             );
         }
     }
-    let told = |runtime: RuntimeType| wire_number(runtime.as_str(), grpc) - WIRE_NUMBERS_FROM;
+    let told = |runtime: RuntimeType| {
+        [http, grpc, local].map(|wire| wire_number(runtime.as_str(), wire) - WIRE_NUMBERS_FROM)
+    };
     assert_eq!(
         runtimes.map(told),
-        [0x002, 0x102, 0x202, 0x302, 0x402, 0x502, 0x602, 0x702]
+        [
+            [0x001, 0x002, 0x003],
+            [0x101, 0x102, 0x103],
+            [0x201, 0x202, 0x203],
+            [0x301, 0x302, 0x303],
+            [0x401, 0x402, 0x403],
+            [0x501, 0x502, 0x503],
+            [0x601, 0x602, 0x603],
+            [0x701, 0x702, 0x703],
+        ]
     );
 }

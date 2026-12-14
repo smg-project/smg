@@ -34,8 +34,13 @@
 //! - when `client_identity` is set, it must contain a certificate chain and
 //!   exactly one private key, installed for mTLS.
 
-use std::{fmt, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
+use arc_swap::ArcSwap;
 use rustls::{
     client::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -49,10 +54,14 @@ use rustls::{
     RootCertStore, SignatureScheme,
 };
 
-use crate::connection::client_factory::install_crypto_provider;
+use crate::{
+    connection::client_factory::install_crypto_provider, inference_pool::InferencePoolKey,
+};
 
 /// RFC 5280 `id-ce-subjectAltName` (`2.5.29.17`) DER OID value bytes.
 const SAN_OID_BYTES: &[u8] = &[0x55, 0x1D, 0x11];
+const DNS_NAME: u8 = 0x82;
+const URI: u8 = 0x86;
 
 /// One Gateway API `BackendTLSPolicy` `SubjectAltName` requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -186,6 +195,190 @@ fn hash_u64(hasher: &mut blake3::Hasher, value: u64) {
 fn hash_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hash_u64(hasher, bytes.len() as u64);
     hasher.update(bytes);
+}
+
+#[derive(Clone)]
+enum PoolTlsEntry {
+    Plaintext,
+    Configured {
+        policy: Arc<BackendTlsPolicyConfig>,
+        digest: [u8; 32],
+    },
+}
+
+/// Process-local registry mapping Gateway API [`InferencePoolKey`]s to their
+/// active transport state: either explicitly plaintext or configured with a
+/// [`BackendTlsPolicyConfig`] and cached 32-byte BLAKE3 digest.
+///
+/// Policies stay out of [`crate::worker::WorkerSpec`] (which travels over mesh
+/// sync and the admin API) so TLS key material never leaves the process.
+/// Readers take lock-free snapshots via [`ArcSwap`]; reconcilers publish
+/// complete snapshots atomically via [`Self::replace_snapshot`] (or
+/// [`Self::replace`]), precomputing each policy's digest once on publish so
+/// [`PoolTlsPolicyGuard::is_current`] is an O(1) snapshot lookup and 32-byte
+/// compare. Any pool absent from the snapshot — whether invalid, unsupported,
+/// or omitted after its last route is removed — fails closed for both TLS and
+/// plaintext guards.
+#[derive(Default)]
+pub struct PoolBackendTlsRegistry {
+    entries: ArcSwap<HashMap<InferencePoolKey, PoolTlsEntry>>,
+}
+
+impl fmt::Debug for PoolBackendTlsRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let snapshot = self.entries.load();
+        let pool_count = snapshot
+            .values()
+            .filter(|entry| matches!(entry, PoolTlsEntry::Configured { .. }))
+            .count();
+        f.debug_struct("PoolBackendTlsRegistry")
+            .field("pool_count", &pool_count)
+            .finish()
+    }
+}
+
+impl PoolBackendTlsRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the active TLS policy for `key`, if any.
+    pub fn get(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+        match self.entries.load().get(key) {
+            Some(PoolTlsEntry::Configured { policy, .. }) => Some(Arc::clone(policy)),
+            Some(PoolTlsEntry::Plaintext) | None => None,
+        }
+    }
+
+    /// Return the active TLS policy and its precomputed BLAKE3 digest for
+    /// `key`, if any.
+    pub fn get_with_digest(
+        &self,
+        key: &InferencePoolKey,
+    ) -> Option<(Arc<BackendTlsPolicyConfig>, [u8; 32])> {
+        match self.entries.load().get(key) {
+            Some(PoolTlsEntry::Configured { policy, digest }) => {
+                Some((Arc::clone(policy), *digest))
+            }
+            Some(PoolTlsEntry::Plaintext) | None => None,
+        }
+    }
+
+    /// Return the precomputed BLAKE3 digest of the active TLS policy for `key`,
+    /// if any, without recomputing BLAKE3.
+    pub fn get_digest(&self, key: &InferencePoolKey) -> Option<[u8; 32]> {
+        match self.entries.load().get(key) {
+            Some(PoolTlsEntry::Configured { digest, .. }) => Some(*digest),
+            Some(PoolTlsEntry::Plaintext) | None => None,
+        }
+    }
+
+    /// Whether `key` is explicitly permitted to use plaintext transport in the
+    /// latest published snapshot (fail-closed for missing, blocked, invalid,
+    /// or TLS-configured pools).
+    pub fn is_plaintext(&self, key: &InferencePoolKey) -> bool {
+        matches!(self.entries.load().get(key), Some(PoolTlsEntry::Plaintext))
+    }
+
+    /// Atomically replace the entire policy map with `policies` (with no
+    /// explicitly plaintext pools).
+    ///
+    /// Already-registered `InferencePool` workers carrying a
+    /// [`PoolTlsPolicyGuard`] observe policy transitions and removals
+    /// immediately on subsequent probe, load-read, metrics, RL, and outbound
+    /// client lookups so superseded credentials or disallowed plaintext paths
+    /// are never reused if replacement fails.
+    pub fn replace(&self, policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>) {
+        self.replace_snapshot(policies, HashSet::new());
+    }
+
+    /// Atomically replace the registry snapshot with active TLS `policies` and
+    /// explicitly allowed `plaintext_pools`.
+    ///
+    /// Any pool present in neither set (for example, invalid/unsupported
+    /// `BackendTLSPolicy`, gRPC+TLS, or a pool dropped after its last route is
+    /// removed) is omitted and fails closed for both TLS and plaintext guards.
+    pub fn replace_snapshot(
+        &self,
+        policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>,
+        plaintext_pools: HashSet<InferencePoolKey>,
+    ) {
+        let mut next = HashMap::with_capacity(policies.len() + plaintext_pools.len());
+        for (key, policy) in policies {
+            let digest = policy.digest();
+            next.insert(key, PoolTlsEntry::Configured { policy, digest });
+        }
+        for key in plaintext_pools {
+            next.entry(key).or_insert(PoolTlsEntry::Plaintext);
+        }
+        self.entries.store(Arc::new(next));
+    }
+}
+
+/// Live policy-freshness guard attached to a discovery-owned `InferencePool`
+/// worker (HTTP or gRPC) registered against [`PoolBackendTlsRegistry`].
+///
+/// - For `https://` TLS pool workers (`expected_digest = Some(d)`),
+///   [`Self::is_current`] returns `true` only while the pool resolves to the
+///   exact cached digest `d`.
+/// - For plaintext `http://` / `grpc://` pool workers (`expected_digest = None`),
+///   [`Self::is_current`] returns `true` only while the pool is explicitly
+///   recorded as plaintext in the latest snapshot (never when requiring TLS,
+///   invalid/blocked, or omitted after losing its last route).
+#[derive(Clone, Debug)]
+pub struct PoolTlsPolicyGuard {
+    registry: Arc<PoolBackendTlsRegistry>,
+    pool_key: InferencePoolKey,
+    expected_digest: Option<[u8; 32]>,
+}
+
+impl PoolTlsPolicyGuard {
+    /// Create a TLS guard asserting that `pool_key` in `registry` still
+    /// resolves to `expected_digest`.
+    pub fn new(
+        registry: Arc<PoolBackendTlsRegistry>,
+        pool_key: InferencePoolKey,
+        expected_digest: [u8; 32],
+    ) -> Self {
+        Self {
+            registry,
+            pool_key,
+            expected_digest: Some(expected_digest),
+        }
+    }
+
+    /// Create a plaintext guard asserting that `pool_key` in `registry` is
+    /// explicitly permitted to use plaintext transport.
+    pub fn plaintext(registry: Arc<PoolBackendTlsRegistry>, pool_key: InferencePoolKey) -> Self {
+        Self {
+            registry,
+            pool_key,
+            expected_digest: None,
+        }
+    }
+
+    /// Whether `registry` still matches the transport/policy state this
+    /// worker's client was built against (O(1) snapshot lookup).
+    pub fn is_current(&self) -> bool {
+        let snapshot = self.registry.entries.load();
+        match (self.expected_digest, snapshot.get(&self.pool_key)) {
+            (Some(expected), Some(PoolTlsEntry::Configured { digest, .. })) => *digest == expected,
+            (None, Some(PoolTlsEntry::Plaintext)) => true,
+            _ => false,
+        }
+    }
+
+    /// The `InferencePool` guarded by this instance.
+    pub fn pool_key(&self) -> &InferencePoolKey {
+        &self.pool_key
+    }
+
+    /// The TLS policy digest this worker's client was built with, or `None` for
+    /// a plaintext `InferencePool` guard.
+    pub fn expected_digest(&self) -> Option<[u8; 32]> {
+        self.expected_digest
+    }
 }
 
 /// Why a [`BackendTlsPolicyConfig`] failed validation or could not build a
@@ -328,7 +521,7 @@ fn build_root_store(policy: &BackendTlsPolicyConfig) -> Result<RootCertStore, Ba
 /// Reject malformed PEM framing (nested or unclosed `-----BEGIN ...-----`
 /// blocks) that `rustls-pki-types` would otherwise silently recover from by
 /// replacing the open section.
-fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
+pub(crate) fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
     let text = std::str::from_utf8(pem).map_err(|_| "PEM bundle is not valid UTF-8")?;
     let mut open_label: Option<&str> = None;
     // Split on both CR and LF to match RFC 7468 and `rustls-pki-types` PEM
@@ -371,7 +564,7 @@ fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
 /// raw DER contents of the `[3] EXPLICIT` extensions SEQUENCE when present.
 ///
 /// Shared by intermediate client-chain validation (which checks TBSCertificate
-/// shape without webpki's end-entity extension restrictions) and URI SAN
+/// shape without webpki's end-entity extension restrictions) and SAN
 /// extraction so both enforce identical version/tag ordering rules:
 /// - outer Certificate SEQUENCE containing TBS SEQUENCE, signatureAlgorithm
 ///   SEQUENCE, and non-empty signatureValue BIT STRING with no trailing bytes;
@@ -379,7 +572,7 @@ fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
 /// - required serialNumber, signature, issuer, validity, subject, SPKI tags;
 /// - strictly ordered, non-duplicate optional `[1]`/`[2]` (v2/v3 only) and
 ///   `[3]` extensions SEQUENCE (v3 only).
-fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
+pub(crate) fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
     let (cert_body, trailing) = expect_der_tag(cert_der, 0x30)?;
     if !trailing.is_empty() {
         return Err(());
@@ -438,7 +631,7 @@ fn tbs_extensions(cert_der: &[u8]) -> Result<Option<&[u8]>, ()> {
     Ok(extensions_der)
 }
 
-fn parse_client_identity(
+pub(crate) fn parse_client_identity(
     pem: &[u8],
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), BackendTlsError> {
     // Never include raw PEM parser error text in returned diagnostics because
@@ -682,18 +875,16 @@ impl ServerCertVerifier for BackendServerCertVerifier {
             // Pre-extract URI SANs whenever any URI entry is configured so a
             // malformed SAN extension always fails closed identically,
             // regardless of the order of entries in `subject_alt_names`.
-            let extracted_uris =
-                if self
-                    .subject_alt_names
-                    .iter()
-                    .any(|san| matches!(san, CompiledSan::Uri(_)))
-                {
-                    Some(extract_uri_sans(end_entity.as_ref()).map_err(|()| {
-                        RustlsError::InvalidCertificate(CertificateError::BadEncoding)
-                    })?)
-                } else {
-                    None
-                };
+            let uris = if self
+                .subject_alt_names
+                .iter()
+                .any(|san| matches!(san, CompiledSan::Uri(_)))
+            {
+                text_sans(end_entity, URI)
+                    .map_err(|()| RustlsError::InvalidCertificate(CertificateError::BadEncoding))?
+            } else {
+                Vec::new()
+            };
 
             for san in &self.subject_alt_names {
                 match san {
@@ -703,9 +894,7 @@ impl ServerCertVerifier for BackendServerCertVerifier {
                         }
                     }
                     CompiledSan::Uri(expected_uri) => {
-                        if extracted_uris.as_deref().is_some_and(|uris| {
-                            uris.iter().any(|candidate| *candidate == expected_uri)
-                        }) {
+                        if uris.contains(&expected_uri.as_str()) {
                             return Ok(ServerCertVerified::assertion());
                         }
                     }
@@ -751,15 +940,17 @@ impl ServerCertVerifier for BackendServerCertVerifier {
     }
 }
 
-/// Extract RFC 5280 `uniformResourceIdentifier` (`[6] IMPLICIT IA5String`)
-/// entries from the `SubjectAlternativeName` extension (OID `2.5.29.17`) of a
-/// DER-encoded X.509 certificate.
-fn extract_uri_sans(cert_der: &[u8]) -> Result<Vec<&str>, ()> {
+/// Checks a verified certificate for a byte-for-byte `dNSName` subject alternative name.
+pub fn has_exact_dns_name(cert: &CertificateDer<'_>, name: &str) -> bool {
+    text_sans(cert, DNS_NAME).is_ok_and(|names| names.contains(&name))
+}
+
+fn text_sans(cert_der: &[u8], kind: u8) -> Result<Vec<&str>, ()> {
     let Some(mut exts) = tbs_extensions(cert_der)? else {
         return Ok(Vec::new());
     };
 
-    let mut uris = Vec::new();
+    let mut entries = Vec::new();
     let mut saw_san_ext = false;
     while !exts.is_empty() {
         let (ext_body, rest) = expect_der_tag(exts, 0x30)?;
@@ -790,16 +981,15 @@ fn extract_uri_sans(cert_der: &[u8]) -> Result<Vec<&str>, ()> {
         while !names.is_empty() {
             let (tag, body, rest) = parse_der_tlv(names)?;
             names = rest;
-            if tag == 0x86 {
+            if tag == kind {
                 if !body.is_ascii() || body.contains(&0) {
                     return Err(());
                 }
-                let uri = std::str::from_utf8(body).map_err(|_| ())?;
-                uris.push(uri);
+                entries.push(std::str::from_utf8(body).map_err(|_| ())?);
             }
         }
     }
-    Ok(uris)
+    Ok(entries)
 }
 
 fn expect_der_tag(input: &[u8], expected: u8) -> Result<(&[u8], &[u8]), ()> {
@@ -2020,7 +2210,7 @@ mod tests {
     fn san_allowlist_order_does_not_change_malformed_uri_san_outcome() {
         let pki = TestPki::new("order-ca");
         // Issue a chain-valid leaf with a matching DNS SAN and a non-ASCII URI
-        // SAN (which violates IA5String and makes `extract_uri_sans` fail).
+        // SAN (which violates IA5String and makes `text_sans` fail).
         let (chain, _key) = pki.issue_server_cert(
             "llm.internal",
             &["llm.internal"],
@@ -2138,5 +2328,124 @@ mod tests {
         assert!(tbs_extensions(&build_cert(Some(2), &[&subject_uid, &issuer_uid])).is_err());
         assert!(tbs_extensions(&build_cert(Some(2), &[&exts, &subject_uid])).is_err());
         assert!(tbs_extensions(&build_cert(Some(2), &[&issuer_uid, &issuer_uid])).is_err());
+    }
+
+    #[test]
+    fn pool_backend_tls_registry_get_replace_and_redacted_debug() {
+        let registry = PoolBackendTlsRegistry::new();
+        let pool_a = InferencePoolKey::new("ml", "pool-a").unwrap();
+        let pool_b = InferencePoolKey::new("ml", "pool-b").unwrap();
+
+        assert!(registry.get(&pool_a).is_none());
+        assert!(format!("{registry:?}").contains("pool_count: 0"));
+
+        let policy_a = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-a".to_vec()],
+            sni_hostname: Some("pool-a.internal".to_string()),
+            client_identity: Some(b"SECRET-KEY-MATERIAL".to_vec()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        let policy_b = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-b".to_vec()],
+            sni_hostname: Some("pool-b.internal".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+
+        registry.replace(HashMap::from([
+            (pool_a.clone(), Arc::clone(&policy_a)),
+            (pool_b.clone(), Arc::clone(&policy_b)),
+        ]));
+        assert!(Arc::ptr_eq(&registry.get(&pool_a).unwrap(), &policy_a));
+        assert!(Arc::ptr_eq(&registry.get(&pool_b).unwrap(), &policy_b));
+        let dbg = format!("{registry:?}");
+        assert!(dbg.contains("pool_count: 2"), "{dbg}");
+        assert!(!dbg.contains("SECRET-KEY-MATERIAL"), "{dbg}");
+
+        // Atomic replace rotates pool_a and drops pool_b.
+        let policy_a_v2 = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-a-v2".to_vec()],
+            sni_hostname: Some("pool-a.internal".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_a_v2))]));
+        assert!(Arc::ptr_eq(&registry.get(&pool_a).unwrap(), &policy_a_v2));
+        assert!(registry.get(&pool_b).is_none());
+    }
+
+    #[test]
+    fn pool_tls_policy_guard_invalidates_lazy_http_client_on_rotation_and_removal() {
+        use crate::connection::{
+            client_factory::worker_client_builder,
+            http_client::{LazyHttpClient, STALE_POOL_TLS_POLICY},
+        };
+
+        let registry = Arc::new(PoolBackendTlsRegistry::new());
+        let pool_a = InferencePoolKey::new("ml", "pool-a").unwrap();
+        let policy_v1 = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v1".to_vec()],
+            sni_hostname: Some("pool-a.internal".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        let policy_v2 = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v2".to_vec()],
+            sni_hostname: Some("pool-a.internal".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+
+        registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_v1))]));
+        let guard =
+            PoolTlsPolicyGuard::new(Arc::clone(&registry), pool_a.clone(), policy_v1.digest());
+        let lazy = LazyHttpClient::ready_with_policy_guard(
+            Arc::new(worker_client_builder().build().unwrap()),
+            guard.clone(),
+        );
+
+        assert!(guard.is_current());
+        assert!(lazy.is_policy_current());
+        assert!(lazy.try_client().is_ok());
+
+        // Rotation immediately invalidates the guard and client handle.
+        registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_v2))]));
+        assert!(!guard.is_current());
+        assert!(!lazy.is_policy_current());
+        assert_eq!(lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
+
+        // Policy removal keeps it invalidated.
+        registry.replace(HashMap::new());
+        assert!(!guard.is_current());
+        assert_eq!(lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
+
+        // Plaintext guard is current only when the pool is explicitly recorded
+        // as plaintext, and fails closed on TLS transition OR missing entry
+        // (blocked/invalid/last-route-removed).
+        let plain_guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool_a.clone());
+        let plain_lazy = LazyHttpClient::ready_with_policy_guard(
+            Arc::new(worker_client_builder().build().unwrap()),
+            plain_guard.clone(),
+        );
+        assert!(
+            !plain_guard.is_current(),
+            "missing entry must fail closed for plaintext guard"
+        );
+        assert_eq!(plain_lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
+
+        registry.replace_snapshot(HashMap::new(), HashSet::from([pool_a.clone()]));
+        assert!(registry.is_plaintext(&pool_a));
+        assert!(plain_guard.is_current());
+        assert!(plain_lazy.try_client().is_ok());
+
+        registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_v1))]));
+        assert!(!plain_guard.is_current());
+        assert_eq!(plain_lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
+        assert_eq!(registry.get_digest(&pool_a), Some(policy_v1.digest()));
+
+        // Omitting the pool (invalid policy or last HTTPRoute removed) keeps
+        // plaintext blocked fail-closed.
+        registry.replace_snapshot(HashMap::new(), HashSet::new());
+        assert!(registry.get(&pool_a).is_none());
+        assert!(registry.get_digest(&pool_a).is_none());
+        assert!(!registry.is_plaintext(&pool_a));
+        assert!(!plain_guard.is_current());
+        assert_eq!(plain_lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
     }
 }

@@ -3,11 +3,22 @@
 //! text costs over one of token ids is this entry's count less the `place`
 //! entry's: under a document a stage of which reads a request's size, the
 //! pass that counts the text's characters is in it.
+//!
+//! Each request states the text's entry in a tree its host lends
+//! ([`Prompt::entry`]): the text itself in a string tree, as a host that
+//! holds a request's text names it. Under a cell whose host holds no text
+//! ([`names_windows`]) it states an entry in the host's token tree too, a
+//! page a window. A cell whose host lends neither tree never has it asked.
+//!
+//! [`Prompt::entry`]: smg_grand_central::engine::Prompt::entry
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    borrow::Cow,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use smg_grand_central::{
-    engine::{PlaceRequest, WorkerLists},
+    engine::{PlaceRequest, PromptEntry, TextKey, TokenKey, WorkerLists},
     policies::consistent_hashing::LentRing,
 };
 
@@ -27,6 +38,45 @@ static TEXT: &str = match std::str::from_utf8(&[b't'; 4_096]) {
 /// line's word says.
 static STATED: AtomicBool = AtomicBool::new(false);
 
+/// The page of a token tree whose host names a text by windows: two ids a
+/// window, as the crate's controller names a served request by the halves
+/// of each window's hash.
+pub(super) const PAGE: usize = 2;
+
+/// The text's entry in such a tree: its 64 windows of 64 bytes, a page
+/// each.
+static WINDOWS: [u32; 64 * PAGE] = [0; 64 * PAGE];
+
+/// Whether the cell's host names a text in its token tree
+/// ([`names_windows`]).
+static WINDOWED: AtomicBool = AtomicBool::new(false);
+
+/// The cell's host holds no text: it names a request stated as text in its
+/// token tree, by windows. Said once, behind the cell's engine.
+pub(super) fn names_windows() {
+    WINDOWED.store(true, Ordering::Relaxed);
+}
+
+/// The text's entry in the tree its host lends for it: the text itself in
+/// a string tree, and under a host that holds no text its windows in the
+/// token tree, a page standing for a window's 16 tokens.
+struct Said;
+
+impl PromptEntry for Said {
+    fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        if !WINDOWED.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut key = TokenKey::of(Cow::Borrowed(&WINDOWS), 0);
+        key.page_tokens = 16;
+        Some(key)
+    }
+
+    fn text_key(&self) -> Option<TextKey<'_>> {
+        Some(TextKey::of(Cow::Borrowed(TEXT), 0))
+    }
+}
+
 /// Whether `run` asks the one call with a prompt of text.
 pub(super) fn stated(run: &Run) -> bool {
     let stated = run.entry == ENTRY;
@@ -42,6 +92,7 @@ pub(super) fn one(host: &Host, ring: Option<&'static dyn LentRing>) -> Option<u3
     let request = {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
         request.prompt.text = Some(TEXT);
+        request.prompt.entry = Some(&Said);
         request.ring = ring;
         request
     };

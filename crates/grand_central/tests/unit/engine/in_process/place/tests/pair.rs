@@ -1,22 +1,34 @@
 //! The cases of a request with a pair's two lists.
 
 mod budget;
+mod by_estimate;
 mod by_request;
 pub(super) mod canary;
 mod decode_again;
+#[path = "pair/rule/figures.rs"]
+mod figures;
 mod issued;
 mod named;
+#[path = "pair/lent/no_block.rs"]
 mod no_block;
 mod overriding;
 mod owed_nothing;
 pub(super) mod ring_by_request;
+#[path = "pair/lent/ring_words.rs"]
 mod ring_words;
 pub(super) mod rows;
+#[path = "pair/rule/rule_cell.rs"]
 mod rule_cell;
+#[path = "pair/rule/ruled.rs"]
 mod ruled;
+#[path = "pair/rule/ruled_ring.rs"]
+mod ruled_ring;
 pub(super) mod trace_rows;
+#[path = "pair/lent/trees.rs"]
 mod trees;
+#[path = "pair/rule/turns.rs"]
 pub(super) mod turns;
+#[path = "pair/rule/waits.rs"]
 mod waits;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -92,7 +104,7 @@ fn paired_told(keyed: bool, decode: DecodePick) -> (&'static InProcess, HeardBy,
             rid: true,
             ..KeySourceSpec::default()
         };
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
+        document.view.routing_key = Some(RoutingKeySpec {
             sources: vec![rid],
             strip_lineage: false,
         });
@@ -286,8 +298,8 @@ fn a_pairs_first_decision_is_kept_and_found_by_its_request() {
 }
 
 /// A kept decision is kept under the binding its request matches at its own
-/// phase. A binding of the single phase alone stands ahead of the pair's,
-/// for the same model. A pair's first decision, made at its prefill, is
+/// phase. A pair's binding stands ahead of a single binding for the same
+/// model. Its first decision, made at prefill, is
 /// kept under the pair's binding and names the pair's plan.
 #[test]
 fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
@@ -296,9 +308,7 @@ fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
     document.explain.sample = 1;
     let single = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.profiles.extend(single.profiles);
-    let mut ahead = single.bindings[0].clone();
-    ahead.matcher.phase = vec![Phase::Single];
-    document.bindings.insert(0, ahead);
+    document.bindings.extend(single.bindings);
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(2, 2);
     let classes = lists.every();
@@ -308,7 +318,7 @@ fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
     };
     let _ = engine.place(&request).expect("a placement");
     let record = engine.explained(b"pair-1").expect("the decision is kept");
-    assert_eq!(record.binding, Some(1), "the pair's binding");
+    assert_eq!(record.binding, Some(0), "the pair's binding");
     let names = record.names(engine.standing_spec().engine());
     assert_eq!(names.expect("its names").plan, "pd-pair");
 }
@@ -703,9 +713,9 @@ fn a_refused_pair_keeps_no_claim_on_either_side() {
         document.generation = 1;
         document.plans.pd_pair.decode = pick;
         let manual = PolicySpec::preset("manual").expect("a built-in preset");
-        let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+        let mut rule = manual.rule(0).cloned().expect("its rule");
         rule.assignment = Assignment::MinLoad;
-        document.bindings[0].sessions = Some(rule);
+        document.set_rule(0, Some(rule));
         let engine = hosted(engine_of(&document));
         // The second worker of each side is the busier: the key's first
         // decision claims the first of each.
@@ -725,6 +735,7 @@ fn a_refused_pair_keeps_no_claim_on_either_side() {
         let admits = |worker: &dyn Worker| !prefills.contains(&worker_id(worker));
         let ruled = PlaceRequest {
             admits: Some(&admits),
+            made: Default::default(),
             ..keyed
         };
         let shed = Unplaced::Shed {
@@ -1297,47 +1308,58 @@ fn a_pairs_prefill_under_a_hash_index_counts_what_is_left_by_the_record() {
 /// there, and the key's next request follows that decode. The decode the
 /// request left is no pin of the key, though it is ready again and the
 /// lighter of the two by then.
+///
+/// So it is where the holder of the host's load guard says that it counts
+/// the request under no key (`counted` of zero). The decision reads its
+/// first decode's count by that word. The two claims are tied by the key
+/// that the pair's first decision read, which is the handle's own: tied by
+/// the guard's word, the first claim would stand, and the key's next
+/// request would follow the load to the decode the request left.
 #[test]
 fn a_decode_placed_again_on_another_decode_takes_the_keys_pin_with_it() {
     let mut document = PolicySpec::pair_presets("manual", "manual").expect("presets");
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::MinLoad;
-    document.bindings[0].sessions = Some(rule);
-    let engine = hosted(engine_of(&document));
-    // The first decode is the lighter: the key's first decision claims it.
-    let lists = Lists::of(1, 2);
-    lists.decodes[1].increment_load();
-    let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
-    let headers = [(MANUAL_SESSION_HEADER, "talk-moved")];
-    let keyed = PlaceRequest {
-        decode_again: true,
-        headers: &headers,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
-    };
-    let mut placement = engine.place(&keyed).expect("a placement");
-    assert_eq!(lists.places(&placement), (0, 0), "the lighter decode");
-    placement.sent(Side::Prefill);
-    lists.decodes[0].set_status(WorkerStatus::NotReady);
-    placement.decode_again(&keyed).expect("the other decode");
-    assert_eq!(lists.places(&placement), (0, 1), "the decode that is ready");
-    placement.sent(Side::Decode);
-    drop(placement);
-    // The key's next request, with the first decode ready again and the
-    // second one the busier: the load alone would take the first.
-    lists.decodes[0].set_status(WorkerStatus::Ready);
-    for _ in 0..8 {
+    document.set_rule(0, Some(rule));
+    for counted in [None, Some(0)] {
+        let engine = hosted(engine_of(&document));
+        // The first decode is the lighter: the key's first decision claims
+        // it.
+        let lists = Lists::of(1, 2);
         lists.decodes[1].increment_load();
+        let classes = lists.every();
+        let pair = lists.under(&classes, &Open);
+        let headers = [(MANUAL_SESSION_HEADER, "talk-moved")];
+        let keyed = PlaceRequest {
+            decode_again: true,
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+        };
+        let mut placement = engine.place(&keyed).expect("a placement");
+        assert_eq!(lists.places(&placement), (0, 0), "the lighter decode");
+        placement.sent(Side::Prefill);
+        lists.decodes[0].set_status(WorkerStatus::NotReady);
+        let taken = placement.decode_taken(&keyed, counted).map(|_| ());
+        assert_eq!(taken, Ok(()), "the other decode: {counted:?}");
+        assert_eq!(lists.places(&placement), (0, 1), "the decode that is ready");
+        placement.sent(Side::Decode);
+        drop(placement);
+        // The key's next request, with the first decode ready again and the
+        // second one the busier: the load alone would take the first.
+        lists.decodes[0].set_status(WorkerStatus::Ready);
+        for _ in 0..8 {
+            lists.decodes[1].increment_load();
+        }
+        let next = engine.place(&keyed).expect("a placement");
+        assert_eq!(
+            lists.places(&next),
+            (0, 1),
+            "the decode the key was served on: {counted:?}"
+        );
     }
-    let next = engine.place(&keyed).expect("a placement");
-    assert_eq!(
-        lists.places(&next),
-        (0, 1),
-        "the decode the key was served on"
-    );
 }
 
 /// A second decode call behind one that took no decode keeps the key's
@@ -1352,9 +1374,9 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::MinLoad;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     let engine = hosted(engine_of(&document));
     // The first decode is the lightest: the key's first decision claims it.
     let lists = Lists::of(1, 3);
@@ -1378,6 +1400,7 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
     let nobody = |_: &dyn Worker| false;
     let ruled = PlaceRequest {
         admits: Some(&nobody),
+        made: Default::default(),
         ..keyed
     };
     assert_eq!(placement.decode_again(&ruled), Err(Unplaced::NoWorkers));

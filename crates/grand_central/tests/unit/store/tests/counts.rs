@@ -480,6 +480,7 @@ fn every_door_that_takes_a_lease_off_the_file_gives_its_count_back() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     let key = LeaseId(1);
     let doors: [(&str, &dyn Fn()); 5] = [

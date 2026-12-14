@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
-    common::{invalid, GenerationRequest},
+    common::{invalid, validate_batch_len, GenerationRequest},
     validated::Normalizable,
 };
 
@@ -287,12 +287,15 @@ fn check_length(value: &str, max: usize) -> Result<(), ValidationError> {
 }
 
 fn validate_input(input: &DecisionInput) -> Result<(), ValidationError> {
-    let DecisionInput::Messages(messages) = input else {
-        return Ok(());
+    let messages = match input {
+        DecisionInput::Text(text) => return check_length(text, 10_485_760),
+        DecisionInput::Messages(messages) => messages,
     };
     let mut image_count = 0;
     for message in messages {
-        if let DecisionInputContent::Parts(parts) = &message.content {
+        if let DecisionInputContent::Text(text) = &message.content {
+            check_length(text, 10_485_760)?;
+        } else if let DecisionInputContent::Parts(parts) = &message.content {
             for part in parts {
                 match part {
                     DecisionInputPart::InputText { text, .. } => {
@@ -329,7 +332,10 @@ fn validate_input(input: &DecisionInput) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Each question is scored as a prompt of its own, so the questions of one
+/// request are held to the bound of a batch of prompts.
 fn validate_questions(questions: &[DecisionQuestion]) -> Result<(), ValidationError> {
+    validate_batch_len("questions", questions.len())?;
     for question in questions {
         check_length(question.instructions(), 1_048_576)?;
         if let Some(name) = question.name() {

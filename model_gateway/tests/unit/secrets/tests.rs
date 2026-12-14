@@ -881,3 +881,216 @@ fn no_key_from_a_file_means_no_reloader() {
     )
     .is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn relative_paths_deduplicate_to_a_single_normalized_watch_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _ = write(dir.path(), "server.pem", "cert");
+    let _ = write(dir.path(), "server.key", "key");
+
+    // Build a relative path from the current working directory to `canon_dir`
+    // without mutating process-global cwd (safe under parallel cargo test).
+    let cwd = std::env::current_dir().expect("cwd");
+    let canon_dir = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+    let cert_file = canon_dir.join("server.pem");
+    let key_file = canon_dir.join("server.key");
+    let mut rel_dir = PathBuf::new();
+    for component in cwd.components() {
+        if matches!(component, Component::Normal(_)) {
+            rel_dir.push("..");
+        }
+    }
+    for component in canon_dir.components() {
+        if let Component::Normal(seg) = component {
+            rel_dir.push(seg);
+        }
+    }
+    let rel_cert = rel_dir.join("server.pem");
+    let rel_missing = rel_dir.join("not-yet-created.pem");
+    assert!(rel_cert.is_relative());
+    assert!(rel_missing.is_relative());
+
+    let mut history = BTreeMap::new();
+    let targets = watch_targets_for_paths_with_history(
+        &[rel_cert, key_file, cert_file, rel_missing],
+        &mut history,
+        true,
+    );
+    assert_eq!(
+        targets.len(),
+        1,
+        "relative and absolute forms of the same directory must deduplicate to one watch: {targets:?}"
+    );
+    let (watched_dir, names) = targets.into_iter().next().expect("one directory");
+    assert_eq!(watched_dir, canon_dir);
+    assert!(names.contains(&OsString::from("server.pem")));
+    assert!(names.contains(&OsString::from("server.key")));
+    assert!(names.contains(&OsString::from("not-yet-created.pem")));
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_watch_survives_kubernetes_secret_revision_vanishing_mid_attach() {
+    use std::os::unix::fs::symlink;
+
+    let mount = tempfile::tempdir().expect("mount dir");
+    let v1 = mount.path().join("..2026_v1");
+    let v2 = mount.path().join("..2026_v2");
+    std::fs::create_dir(&v1).expect("v1 dir");
+    std::fs::create_dir(&v2).expect("v2 dir");
+    std::fs::write(v1.join("tls.crt"), "v1-cert").expect("v1 cert");
+    std::fs::write(v2.join("tls.crt"), "v2-cert").expect("v2 cert");
+
+    let data_link = mount.path().join("..data");
+    symlink(&v1, &data_link).expect("..data -> v1");
+    let cert_link = mount.path().join("tls.crt");
+    symlink("..data/tls.crt", &cert_link).expect("tls.crt -> ..data/tls.crt");
+
+    let canon_v1 = std::fs::canonicalize(&v1).expect("canon v1");
+    let canon_v2 = std::fs::canonicalize(&v2).expect("canon v2");
+    let canon_mount = std::fs::canonicalize(mount.path()).expect("canon mount");
+
+    let (wake, _woken) = mpsc::channel(1);
+    let mut last_resolved = BTreeMap::new();
+    let mut simulated_rotation = false;
+
+    let watches = start_initial_watches_with(
+        &[cert_link],
+        &wake,
+        &mut last_resolved,
+        |dir, names, wake| {
+            // Simulate kubelet rotating `..data -> ..2026_v2` and removing
+            // `..2026_v1` right before the watcher attaches to `..2026_v1`.
+            if !simulated_rotation && dir == canon_v1 {
+                simulated_rotation = true;
+                let tmp = mount.path().join("..data_tmp");
+                symlink(&v2, &tmp).expect("..data_tmp -> v2");
+                std::fs::rename(&tmp, &data_link).expect("swap ..data -> v2");
+                std::fs::remove_dir_all(&v1).expect("remove old v1 revision");
+            }
+            DirectoryWatch::start(dir, names, wake)
+        },
+    )
+    .expect("vanished K8s Secret revision mid-startup must re-resolve instead of aborting");
+
+    assert!(simulated_rotation, "test must have exercised the race");
+    assert!(
+        watches
+            .get(&canon_mount)
+            .is_some_and(|watched| watched.watch.is_some()),
+        "stable mount directory must remain watched"
+    );
+    assert!(
+        watches
+            .get(&canon_v2)
+            .is_some_and(|watched| watched.watch.is_some()),
+        "new Secret revision directory must be watched after retry"
+    );
+    assert!(
+        !watches.contains_key(&canon_v1),
+        "removed Secret revision directory must be pruned"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_dir_traversal_across_symlink_resolves_target_not_lexical_parent() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().expect("root dir");
+    let dir_a = root.path().join("a");
+    let dir_b_sub = root.path().join("b").join("sub");
+    let dir_b_certs = root.path().join("b").join("certs");
+    std::fs::create_dir_all(&dir_a).expect("dir a");
+    std::fs::create_dir_all(&dir_b_sub).expect("dir b/sub");
+    std::fs::create_dir_all(&dir_b_certs).expect("dir b/certs");
+
+    // `/a/link -> /b/sub`, so `/a/link/../certs/ca.pem` lives in `/b/certs`,
+    // NOT `/a/certs` (which does not exist).
+    let link = dir_a.join("link");
+    symlink(&dir_b_sub, &link).expect("link -> b/sub");
+    let missing_cert = link.join("..").join("certs").join("ca.pem");
+    let canon_b_certs = std::fs::canonicalize(&dir_b_certs).expect("canon b/certs");
+    let bogus_a_certs = std::fs::canonicalize(&dir_a)
+        .expect("canon a")
+        .join("certs");
+
+    let mut history = BTreeMap::new();
+    let targets = watch_targets_for_paths_with_history(&[missing_cert], &mut history, true);
+    assert!(
+        targets.contains_key(&canon_b_certs),
+        "must watch real resolved parent /b/certs: {targets:?}"
+    );
+    assert!(
+        !targets.contains_key(&bogus_a_certs),
+        "must not lexically collapse .. across symlink to nonexistent /a/certs: {targets:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_watch_survives_ancestor_symlink_rotation_above_parent_dir() {
+    use std::os::unix::fs::symlink;
+
+    let mount = tempfile::tempdir().expect("mount dir");
+    let rev1_tls = mount.path().join("rev1").join("tls");
+    let rev2_tls = mount.path().join("rev2").join("tls");
+    std::fs::create_dir_all(&rev1_tls).expect("rev1/tls");
+    std::fs::create_dir_all(&rev2_tls).expect("rev2/tls");
+    std::fs::write(rev1_tls.join("ca.pem"), "rev1-ca").expect("rev1 ca");
+    std::fs::write(rev2_tls.join("ca.pem"), "rev2-ca").expect("rev2 ca");
+
+    // Symlink sits ABOVE the certificate's immediate parent:
+    //   mount/current -> rev1
+    //   configured path: mount/current/tls/ca.pem
+    // Immediate parent `tls` is a regular directory inside `rev1`.
+    let current = mount.path().join("current");
+    symlink(mount.path().join("rev1"), &current).expect("current -> rev1");
+    let cert_path = current.join("tls").join("ca.pem");
+
+    let canon_mount = std::fs::canonicalize(mount.path()).expect("canon mount");
+    let canon_rev1_tls = std::fs::canonicalize(&rev1_tls).expect("canon rev1/tls");
+    let canon_rev2_tls = std::fs::canonicalize(&rev2_tls).expect("canon rev2/tls");
+
+    let (wake, _woken) = mpsc::channel(1);
+    let mut last_resolved = BTreeMap::new();
+    let mut simulated_rotation = false;
+
+    let watches = start_initial_watches_with(
+        &[cert_path],
+        &wake,
+        &mut last_resolved,
+        |dir, names, wake| {
+            // Rotate `mount/current -> rev2` and remove `rev1` right before
+            // the watcher attaches to `rev1/tls`.
+            if !simulated_rotation && dir == canon_rev1_tls {
+                simulated_rotation = true;
+                let tmp = mount.path().join("current.tmp");
+                symlink(mount.path().join("rev2"), &tmp).expect("current.tmp -> rev2");
+                std::fs::rename(&tmp, &current).expect("swap current -> rev2");
+                std::fs::remove_dir_all(mount.path().join("rev1")).expect("remove rev1");
+            }
+            DirectoryWatch::start(dir, names, wake)
+        },
+    )
+    .expect("rotation of symlink above parent dir during startup must retry instead of aborting");
+
+    assert!(simulated_rotation, "test must have exercised the race");
+    assert!(
+        watches
+            .get(&canon_mount)
+            .is_some_and(|watched| watched.watch.is_some()),
+        "ancestor symlink parent directory must remain watched"
+    );
+    assert!(
+        watches
+            .get(&canon_rev2_tls)
+            .is_some_and(|watched| watched.watch.is_some()),
+        "rotated rev2/tls directory must be watched after retry"
+    );
+    assert!(
+        !watches.contains_key(&canon_rev1_tls),
+        "removed rev1/tls directory must be pruned"
+    );
+}

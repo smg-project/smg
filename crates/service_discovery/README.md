@@ -23,6 +23,11 @@ What it holds:
   the selected provider's runtime settings.
 - **The directory watch.** `fs_watch` tells the file provider that its
   manifest changed. A host's own file readers share it.
+- **Kubernetes Gateway API helpers (`kubernetes` feature).** `endpoint_slice`
+  (`EndpointSliceStore`, `watch_endpoint_slices`) tracks ready Service
+  endpoints, `label_selector` (`LabelSelectorMatcher`) evaluates Kubernetes
+  `LabelSelector`s, and `inference_pool` / `inference_pool_endpoints` project
+  `InferencePool` targets from Pods or `EndpointSlice`s.
 
 What it does not hold: **router peer discovery**. Finding the other routers
 of a mesh is a different concern, and it stays in the gateway.
@@ -56,7 +61,7 @@ in words that name the provider and its feature.
 
 | Feature | What it adds |
 |---|---|
-| `kubernetes` | The Kubernetes provider, and the pod helpers a host's own pod readers share. |
+| `kubernetes` | The Kubernetes provider, pod helpers, `EndpointSliceStore` / `watch_endpoint_slices`, `LabelSelectorMatcher`, and `InferencePool` pod/`EndpointSlice` projection (`inference_pool`, `inference_pool_endpoints`). |
 | `file` | The file provider, and the manifest a host writes its registry out as. It names `fs-watch`. |
 | `slurm` | The Slurm provider. |
 | `consul` | The Consul provider. |

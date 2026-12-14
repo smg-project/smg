@@ -532,6 +532,47 @@ fn a_list_published_with_facts_of_another_count_is_refused() {
     let _ = PublishedList::stating(workers, facts);
 }
 
+/// A host's number of a runtime over a transport is the one written here,
+/// for each pair the worker crate's two lists make: a runtime a row, over
+/// its transports in their list's order. None is zero, which states none,
+/// and each is under 16,777,216, where a controller's numbers begin. A
+/// controller tells each above that bound with its rows, so none moves
+/// with the order of either list.
+#[test]
+fn a_hosts_wire_number_is_each_pairs_own() {
+    let runtimes = [
+        RuntimeType::Unspecified,
+        RuntimeType::Sglang,
+        RuntimeType::Vllm,
+        RuntimeType::Trtllm,
+        RuntimeType::Mlx,
+        RuntimeType::TokenSpeed,
+        RuntimeType::Generic,
+        RuntimeType::External,
+    ];
+    let wires = [
+        ConnectionMode::Http,
+        ConnectionMode::Grpc,
+        ConnectionMode::Zmq,
+    ];
+    let numbers = runtimes.map(|runtime| wires.map(|wire| wire_number(runtime, wire)));
+    assert_eq!(
+        numbers,
+        [
+            [0x001, 0x002, 0x003],
+            [0x101, 0x102, 0x103],
+            [0x201, 0x202, 0x203],
+            [0x301, 0x302, 0x303],
+            [0x401, 0x402, 0x403],
+            [0x501, 0x502, 0x503],
+            [0x601, 0x602, 0x603],
+            [0x701, 0x702, 0x703],
+        ]
+    );
+    let mut stated = numbers.iter().flatten();
+    assert!(stated.all(|&number| number != 0 && number < 16_777_216));
+}
+
 /// A list's facts that state `ids` of its workers, in the list's order.
 #[cfg(debug_assertions)]
 fn with_ids(ids: &[u64]) -> Vec<FixedFacts> {

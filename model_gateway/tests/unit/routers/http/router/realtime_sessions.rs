@@ -190,7 +190,7 @@ async fn a_labelled_binding_holds_a_set_up_to_its_labelled_realtime_workers() {
         document.view.labels.push("tier=gold".to_owned());
         let binding = document.bindings.first_mut();
         let binding = binding.expect("the preset's binding");
-        binding.matcher.labels.push("tier=gold".to_owned());
+        binding.labels.push("tier=gold".to_owned());
         let stages = RouterConfig::default().stage_table(None);
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         engine_on(
@@ -485,13 +485,81 @@ fn a_set_up_writes_no_row_of_the_selection_metric() {
     assert!(rows[0].ends_with(" 1"), "{rows:?}");
 }
 
-/// Hands `router` an engine whose admission holds a set-up behind one send
+#[test]
+fn a_realtime_refusal_block_with_a_404_counts_as_a_limit_on_each_transport() {
+    use placement::hold::{engine_under, limited_spec};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let rendered = render_with_recorder(|| {
+        runtime.block_on(async {
+            let router = router(vec![worker(A, true)]);
+            let limits = serde_json::json!([{
+                "shared": true, "requests_per_minute": 1, "mode": "enforce",
+                "refusal": { "status": 404 }
+            }]);
+            let spec = limited_spec(PolicySpec::preset("round_robin").expect("a preset"), limits);
+            router
+                .policy_registry
+                .set_engine(engine_under(&router.worker_registry, &spec));
+            assert_eq!(set_up(&router).await, A);
+            let session = serde_json::from_value(serde_json::json!({
+                "type": "realtime", "model": MODEL
+            }))
+            .expect("a session");
+            let rest = router.route_realtime_session(None, None, &session).await;
+            let ws = router
+                .route_realtime_ws(Request::new(Body::empty()), MODEL)
+                .await;
+            let offer = webrtc::WebRtcParsedRequest {
+                model: MODEL.to_owned(),
+                sdp: String::new(),
+                session_config: None,
+            };
+            let rtc = handle_realtime_webrtc(
+                RealtimeLabels::HTTP,
+                HeaderMap::new(),
+                offer,
+                router.select_realtime_worker(MODEL, None, || None).await,
+                None,
+                "127.0.0.1".parse().expect("loopback"),
+                None,
+                Arc::clone(&router.realtime_registry),
+            )
+            .await;
+            for reply in [rest, ws, rtc] {
+                assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+                assert_eq!(
+                    extract_error_code_from_response(&reply),
+                    "policy_rate_limit_exceeded"
+                );
+            }
+        });
+    });
+    for transport in ["http", "websocket", "webrtc"] {
+        let mode = format!(r#"connection_mode="{transport}""#);
+        let row = rendered
+            .lines()
+            .find(|line| {
+                line.starts_with("smg_router_request_errors_total{") && line.contains(&mode)
+            })
+            .expect("one refusal on the transport");
+        assert!(row.contains(r#"error_type="rate_limit_error""#), "{row}");
+        assert!(row.contains(r#"reason="overload_shed""#), "{row}");
+        assert!(row.ends_with(" 1"), "{row}");
+    }
+}
+
+/// Hands `router` an engine whose admission holds a request behind one send
 /// a worker, with the engine's task on the case's runtime
-/// ([`holding_engine`]). The task runs once here, so it has read the
+/// ([`holding_engine`]): a set-up in this file's cases, and a chat in the
+/// route's hold cases. The task runs once here, so it has read the
 /// registry ahead of the case's first request, as a gateway's start lets
 /// it: a send told ahead of its worker's join leaves the count of sends at
 /// that join. A ticket waits `wait_ms` at the longest.
-async fn holding_on(router: &Router, wait_ms: u32) {
+pub(super) async fn holding_on(router: &Router, wait_ms: u32) {
     let engine = holding_engine(&router.worker_registry, wait_ms, false);
     router.policy_registry.set_engine(engine);
     tokio::task::yield_now().await;
@@ -517,7 +585,7 @@ async fn a_set_up_an_admission_holds_waits_for_its_turn_and_is_placed() {
         PlacementInputs::default(),
         placement::Stated::nothing,
     );
-    let ahead = ahead.expect("the line has room");
+    let ahead = ahead.expect("the load limit has room");
     let waiting = router.select_realtime_worker(MODEL, None, || None);
     tokio::pin!(waiting);
     let waits = tokio::time::timeout(Duration::from_secs(5), &mut waiting).await;
@@ -530,14 +598,14 @@ async fn a_set_up_an_admission_holds_waits_for_its_turn_and_is_placed() {
 /// A set-up whose wait runs out is answered the hold's 429 under its own
 /// code, with the admission's retry hint. The session ahead of it was
 /// sent at its placement. Its send stands in the count of sends until a
-/// load report, and none comes here: the line reads it behind three
+/// load report, and none comes here: the load limit reads it behind three
 /// upkeeps of the engine.
 #[tokio::test(start_paused = true)]
 async fn a_set_up_whose_wait_runs_out_is_answered_429() {
     let router = router(vec![worker(A, true)]);
     holding_on(&router, 50).await;
     let first = router.select_realtime_worker(MODEL, None, || None).await;
-    let _first = first.expect("the line has room");
+    let _first = first.expect("the load limit has room");
     let late = refusal(&router, MODEL).await;
     assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
     let code = extract_error_code_from_response(&late);
@@ -547,6 +615,6 @@ async fn a_set_up_whose_wait_runs_out_is_answered_429() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let engine = router.policy_registry.engine().expect("an engine");
     let mut lines = Vec::new();
-    engine.admission_lines(|line| lines.push((line.used, line.limit)));
+    engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
     assert_eq!(lines, [(1.0, 1.0)], "the session's send stands");
 }

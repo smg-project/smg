@@ -568,7 +568,7 @@ async fn the_checks_of_a_write_call_run_in_one_order() {
 /// are answered once the first ends.
 #[tokio::test]
 async fn a_second_call_of_a_dry_run_waits_its_turn() {
-    use crate::service::controller::generations::tests::{gate, gated, Gate, Gated};
+    use crate::service::controller::policy::generations::tests::{gate, gated, Gate, Gated};
 
     gate!(Here);
     let gate = Here::gate();
@@ -597,7 +597,7 @@ async fn a_second_call_of_a_dry_run_waits_its_turn() {
 /// A dry run that no place is left for is told to ask again.
 #[test]
 fn a_dry_run_let_in_nowhere_is_told_to_ask_again() {
-    use crate::service::controller::generations::Unanswered;
+    use crate::service::controller::policy::generations::Unanswered;
 
     let full = unanswered(Unanswered::Full);
     assert_eq!(full.code(), Code::ResourceExhausted);

@@ -126,7 +126,6 @@ fn engine_with(picker: Box<dyn Picker>) -> Engine {
     };
     let binding = Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,
@@ -649,7 +648,6 @@ fn engine_under(
     };
     let binding = Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,
@@ -905,7 +903,6 @@ fn a_shadow_is_walked_as_its_live_decision_is() {
     };
     let binding = Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,

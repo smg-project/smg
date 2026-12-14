@@ -4,7 +4,7 @@ use crate::routers::grpc::common::responses::utils::namespace_test_request;
 async fn namespace_stream_events_and_completed_output_agree() {
     let request: ResponsesRequest = namespace_test_request();
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(request);
+    emitter.set_original_request(Arc::new(request));
     let (index, id) = emitter.allocate_output_index(OutputItemKind::FunctionCall);
     let item = json!({"id":id,"type":"function_call","call_id":"call_test","name":"weather.lookup","arguments":"{}","status":"completed"});
     let (tx, mut rx) = sse_channel();
@@ -59,7 +59,7 @@ fn asking_whether_a_name_is_a_custom_tool_allocates_nothing() {
     }))
     .unwrap();
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(request);
+    emitter.set_original_request(Arc::new(request));
 
     let asked = ["emit_command", "shell.run", "shell.lookup", "run", "shell"];
     let mut answers = [false; 5];

@@ -870,6 +870,7 @@ impl WorkerMediaPipeline {
             // The worker processes its own requests' media: no router's
             // mode applies.
             pixels_go_to: WorkerType::Regular,
+            policy_registry: None,
         };
         // Only processors with a pixel-less Decode metadata contract advertise reuse.
         let sglang_identity_key = if spec_name == "glm53_flash"
@@ -2365,6 +2366,7 @@ mod tests {
                 hints: MediaItemHints {
                     max_long_side_pixel: Some(1000),
                     fps: None,
+                    detail: None,
                 },
                 ..item.clone()
             };
@@ -2479,6 +2481,7 @@ mod tests {
         MediaItemHints {
             max_long_side_pixel,
             fps,
+            detail: None,
         }
     }
 

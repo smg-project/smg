@@ -72,10 +72,12 @@ impl ModelProcessorSpec for QwenVLVisionSpec {
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
         let id = metadata.model_id.to_ascii_lowercase();
+        // An `exaone4_5` checkpoint names this family's image processor, its
+        // patch, merge and pixel bounds, and its pad ids in its config.
         id.contains("qwen") && id.contains("vl")
             || metadata
                 .config_model_type()
-                .is_some_and(|mt| mt == "qwen2_vl")
+                .is_some_and(|mt| mt == "qwen2_vl" || mt == "exaone4_5")
     }
 
     fn placeholder_token(&self, _metadata: &ModelMetadata) -> RegistryResult<String> {
@@ -481,5 +483,27 @@ mod tests {
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("should match qwen alias");
         assert_eq!(spec.name(), "qwen_vl");
+    }
+
+    #[test]
+    fn exaone4_5_matches_via_model_type() {
+        let tokenizer = TestTokenizer::new(&[("<|image_pad|>", 67), ("<|video_pad|>", 68)]);
+        let config = json!({
+            "model_type": "exaone4_5",
+            "image_token_id": 67,
+            "video_token_id": 68,
+        });
+        let metadata = ModelMetadata {
+            model_id: "custom-model",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let registry = ModelRegistry::new();
+        let spec = registry
+            .lookup(&metadata)
+            .expect("should match an exaone4_5 config");
+        assert_eq!(spec.name(), "qwen_vl");
+        let limits = spec.modality_limits(&metadata).unwrap();
+        assert!(limits.contains_key(&crate::types::Modality::Video));
     }
 }

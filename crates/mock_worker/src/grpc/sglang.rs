@@ -90,7 +90,12 @@ fn batch_identity(batch: &sg::MultimodalInputs) -> u64 {
 /// ([`batch_identity`]), and each
 /// reference in it as the fold of its modality and URL, in the batch's order
 /// ([`media_id`]): a reference can carry a credential, and a record file
-/// keeps what this returns. This wire carries no seed.
+/// keeps what this returns. This wire carries no seed. The reasoning switch
+/// (`require_reasoning`), by which the engine counts reasoning tokens and
+/// holds a grammar back until the reasoning ends, is part of it only where
+/// the request sets it beside a constraint, as the vLLM wire keys a
+/// constraint started at the first token: a replay serves no reasoning
+/// count, so a request with no constraint keeps its key either way.
 pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
     use sg::sampling_params::Constraint;
     let media: Vec<String> = request
@@ -143,7 +148,7 @@ pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
             .collect(),
         score_ids: &request.token_ids_logprob,
     };
-    shaping.join(serde_json::json!({
+    let mut asked = shaping.join(serde_json::json!({
         "stream": request.stream,
         "max_new_tokens": params.max_new_tokens,
         "n": params.n,
@@ -162,7 +167,13 @@ pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
             Constraint::EbnfGrammar(v) => constraint("ebnf_grammar", v.as_str()),
             Constraint::StructuralTag(v) => constraint("structural_tag", v.as_str()),
         }),
-    }))
+    }));
+    if let Some(fields) = asked.as_object_mut() {
+        if request.require_reasoning && params.constraint.is_some() {
+            fields.insert("require_reasoning".to_string(), serde_json::json!(true));
+        }
+    }
+    asked
 }
 
 pub(super) type Server = SglangSchedulerServer<MockScheduler>;
@@ -367,6 +378,7 @@ impl SglangScheduler for MockScheduler {
                 "mock-worker: an encode worker on this wire takes Encode, not Generate",
             ));
         }
+        let traceparent = super::trace_context(request.metadata());
         let req = request.into_inner();
         // The control is read ahead of the media batches, as the engine
         // reads it: a request both refuse draws the refusal of its control.
@@ -407,10 +419,10 @@ impl SglangScheduler for MockScheduler {
                 .collect()
         };
         let tokenized = req.tokenized.unwrap_or_default();
-        let (prompt_ids, layout) = match prepared {
-            Prepared::None => (tokenized.input_ids, None),
-            Prepared::Export(layout) => (tokenized.input_ids, Some(layout)),
-            Prepared::Import(prompt_ids) => (prompt_ids, None),
+        let (prompt_ids, layout, encode_items) = match prepared {
+            Prepared::None => (tokenized.input_ids, None, 0),
+            Prepared::Export(layout, items) => (tokenized.input_ids, Some(layout), items),
+            Prepared::Import(prompt_ids) => (prompt_ids, None, 0),
         };
         let params = req.sampling_params.unwrap_or_default();
         let rendezvous = req
@@ -434,11 +446,13 @@ impl SglangScheduler for MockScheduler {
                     .then(|| usize::try_from(req.top_logprobs_num).unwrap_or(0)),
                 score_ids: req.token_ids_logprob.clone(),
                 named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
-                named_score_ids: req.token_ids_logprob.clone(),
+                named_score_ids: req.token_ids_logprob,
                 pin: req.data_parallel_rank,
                 rendezvous,
+                encode_items,
                 media: Box::new(media),
                 asked,
+                traceparent,
             })
             .await?;
         let request_id = req.request_id;
@@ -585,11 +599,11 @@ impl SglangScheduler for MockScheduler {
         let loads: Vec<sg::SchedulerLoad> = self
             .load_rows(request.into_inner().dp_rank)?
             .into_iter()
-            .map(|(dp_rank, s)| sg::SchedulerLoad {
+            .map(|(dp_rank, s, fields)| sg::SchedulerLoad {
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,
-                num_total_reqs: s.num_running_reqs + s.num_waiting_reqs,
+                num_total_reqs: s.num_running_reqs.saturating_add(s.num_waiting_reqs),
                 num_used_tokens: s.num_used_tokens,
                 max_total_num_tokens: s.max_total_num_tokens,
                 token_usage: s.token_usage,
@@ -604,7 +618,7 @@ impl SglangScheduler for MockScheduler {
                 lora: None,
                 disaggregation: None,
                 queues: None,
-                values: self.load_values(dp_rank),
+                values: fields.into_values(),
             })
             .collect();
         Ok(Response::new(sg::GetLoadsResponse {
@@ -730,8 +744,9 @@ fn adapter(args: Option<&prost_types::Struct>, selector: &str) -> Result<(), Sta
 enum Prepared {
     /// No prepared control: an ordinary request.
     None,
-    /// A prefill worker's: the layout it answers before any frame.
-    Export(Vec<u8>),
+    /// A prefill worker's: the layout it answers before any frame, and the
+    /// media items its control counts, whose embeddings its encoder sends.
+    Export(Vec<u8>, usize),
     /// A decode worker's: the prompt ids its layout carries.
     Import(Vec<u32>),
 }
@@ -863,13 +878,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
                 .as_ref()
                 .map(|tokenized| tokenized.input_ids.clone())
                 .unwrap_or_default();
+            let media = usize::try_from(control.image_count.saturating_add(control.video_count))
+                .unwrap_or(usize::MAX);
             let layout = epd::PreparedDecodeInput {
                 version: control.version,
                 binding: control.binding,
                 unpadded_ids,
                 ..Default::default()
             };
-            Ok(Prepared::Export(layout.encode_to_vec()))
+            Ok(Prepared::Export(layout.encode_to_vec(), media))
         }
         Role::Decode => {
             if req.prepared_input.is_empty() {
@@ -919,7 +936,7 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
 pub(super) fn recorded_prompt(request: sg::GenerateRequest) -> Vec<u32> {
     match prepared(Some(Role::Decode), &request) {
         Ok(Prepared::Import(prompt_ids)) => prompt_ids,
-        Ok(Prepared::None | Prepared::Export(_)) | Err(_) => request
+        Ok(Prepared::None | Prepared::Export(..)) | Err(_) => request
             .tokenized
             .map(|tokenized| tokenized.input_ids)
             .unwrap_or_default(),
@@ -1271,6 +1288,28 @@ mod tests {
                 "score_ids": [42, 5],
             })])
         );
+    }
+
+    /// A scripted call keeps the `traceparent` its metadata carries.
+    #[tokio::test]
+    async fn a_scripted_call_keeps_its_trace_context() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_482);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut call = Request::new(request("sg-trace", &[7, 8], false));
+        call.metadata_mut()
+            .insert("traceparent", traceparent.parse().expect("an ASCII value"));
+        let mut stream = service.generate(call).await.expect("accepted").into_inner();
+        while let Some(item) = stream.next().await {
+            item.expect("a frame");
+        }
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "one scripted call");
+        assert_eq!(asked[0]["traceparent"], traceparent, "SGLang");
     }
 
     /// A prefill-only scoring request (no new tokens, `token_ids_logprob` set)
@@ -2270,6 +2309,35 @@ mod tests {
         assert_ne!(float, asked_pixels(&["video"], &[0, 0, 128, 63]));
     }
 
+    /// The reasoning switch is part of what a request asks beside a
+    /// constraint: there it keys apart from the request that leaves it off,
+    /// and that request does not state it, as a line recorded before it was
+    /// read does not; with no constraint the switch leaves the key alone.
+    #[test]
+    fn the_reasoning_switch_keys_apart() {
+        let reasoning = |mut req: sg::GenerateRequest| {
+            req.require_reasoning = true;
+            req
+        };
+        let mut plain = request("r", &[1, 2, 3], false);
+        if let Some(params) = plain.sampling_params.as_mut() {
+            params.constraint = Some(sg::sampling_params::Constraint::Regex("a+".into()));
+        }
+        assert_ne!(
+            asked(&reasoning(plain.clone())),
+            asked(&plain),
+            "the reasoning switch keys apart"
+        );
+        let off = asked(&plain);
+        assert!(off.get("require_reasoning").is_none(), "{off}");
+        let free = request("r", &[1, 2, 3], false);
+        assert_eq!(
+            asked(&reasoning(free.clone())),
+            asked(&free),
+            "with no constraint the switch keys as one"
+        );
+    }
+
     /// A prepared control as a gateway writes it for the pair of `id`: one
     /// image, taken by the encoder that receives at `endpoint`.
     /// A control of the wire's version whose binding is whole: the engine
@@ -2298,6 +2366,38 @@ mod tests {
 
     fn prepared_control(id: &str) -> Vec<u8> {
         prepared_start(id, "127.0.0.1:9000").encode_to_vec()
+    }
+
+    /// A prefill worker given `--encode-ms-per-item` holds a prepared request
+    /// whose control counts an image that long before its layout, as the
+    /// engine's prefill waits on the embedding its encoder sends; a request
+    /// with no control answers at once.
+    #[tokio::test]
+    async fn a_prepared_prefill_answers_behind_the_encode_of_its_media() {
+        use std::time::Duration;
+
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8998),
+                encode_ms_per_item: 60_000,
+                ..Config::default()
+            },
+            65_478,
+        );
+        let mut start = disaggregated(request("sw-ew1-p", &[1, 2, 3], false), 8998);
+        start.prepared_control = prepared_control("sw-ew1");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), read_frames(&prefill, start))
+                .await
+                .is_err(),
+            "the image of the control holds the layout one encode long"
+        );
+        let plain = disaggregated(request("sw-ew2-p", &[1, 2, 3], false), 8998);
+        tokio::time::timeout(Duration::from_secs(10), read_frames(&prefill, plain))
+            .await
+            .expect("a request with no control is not held");
     }
 
     /// On the prepared-input road a prefill worker answers its layout before
@@ -2374,7 +2474,7 @@ mod tests {
             .ok()
             .and_then(|taken| match taken {
                 Prepared::Import(prompt_ids) => Some(prompt_ids),
-                Prepared::None | Prepared::Export(_) => None,
+                Prepared::None | Prepared::Export(..) => None,
             });
         assert_eq!(
             taken.as_deref(),
@@ -2779,7 +2879,7 @@ mod tests {
         assert!(
             matches!(
                 prepared(Some(Role::Prefill), &whole),
-                Ok(Prepared::Export(_))
+                Ok(Prepared::Export(..))
             ),
             "the request with none of them is taken"
         );

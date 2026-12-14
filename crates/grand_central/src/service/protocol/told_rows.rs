@@ -10,7 +10,7 @@
 //! never guessed.
 //!
 //! The cases of these items are a controller build's: they stand with the
-//! cases of `service::controller::worker_wire`, the file that writes the
+//! cases of `service::controller::workers::worker_wire`, the file that writes the
 //! rows read here.
 
 use std::time::{Duration, Instant};
@@ -45,7 +45,7 @@ pub(crate) const fn refused(path: &'static str, why: &'static str) -> Refused {
 pub(crate) fn demand_facts(
     block: &proto::DemandFacts,
     path: &'static str,
-) -> Result<DemandFacts, Refused> {
+) -> Result<DemandFacts<()>, Refused> {
     // Every field by its name: one the contract gains stops the build here,
     // so none passes unread.
     let proto::DemandFacts {
@@ -63,10 +63,8 @@ pub(crate) fn demand_facts(
         host_pipeline: *host_pipeline,
         window: *window,
         decoding,
-        // No field of the block states it: a row's labels do, and its
-        // worker's object answers for them where a host states its rows'
-        // fixed facts.
-        realtime: false,
+        // The worker's labels supply the other facts.
+        ..DemandFacts::default()
     })
 }
 
@@ -133,6 +131,10 @@ fn told_status(status: i32) -> Option<WorkerStatus> {
         proto::WorkerStatus::Draining => WorkerStatus::Draining,
         proto::WorkerStatus::Unspecified => return None,
     })
+}
+
+fn overloaded(health: u32) -> bool {
+    health & proto::HealthFlag::Overloaded as u32 != 0
 }
 
 /// The store's row of the wire's, the standby's half of `row`: every fact
@@ -279,6 +281,7 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
         id: WorkerId(told.id),
         facts,
         status,
+        overloaded: overloaded(told.health),
         revision: told.revision,
         admitted_at: now.checked_sub(age).unwrap_or(now),
         maker,
@@ -354,7 +357,16 @@ pub(crate) fn told_change(
             let id = WorkerId(status.worker_id);
             let from = told_status(status.old).ok_or_else(|| unknown("membership.status.old"))?;
             let to = told_status(status.new).ok_or_else(|| unknown("membership.status.new"))?;
-            (MembershipChange::StatusChanged { id, from, to }, None)
+            let overloaded = overloaded(status.health);
+            (
+                MembershipChange::StatusChanged {
+                    id,
+                    from,
+                    to,
+                    overloaded,
+                },
+                None,
+            )
         }
         // The answer of a registration that states several ranks: no watch
         // tells it, and a reader lets the stream go by its name.

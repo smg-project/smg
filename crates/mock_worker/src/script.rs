@@ -1172,11 +1172,13 @@ pub(crate) struct Asked {
     pub(crate) stream: bool,
     pub(crate) logprobs: Option<i64>,
     pub(crate) score_ids: Vec<u32>,
+    /// The `traceparent` of the call's metadata, where it carried one.
+    pub(crate) traceparent: Option<String>,
 }
 
 impl Asked {
     fn to_json(&self) -> Value {
-        json!({
+        let mut asked = json!({
             "request_id": self.request_id,
             "prompt_ids": self.prompt_ids,
             "n": self.choices,
@@ -1184,7 +1186,12 @@ impl Asked {
             "stream": self.stream,
             "logprobs": self.logprobs,
             "score_ids": self.score_ids,
-        })
+        });
+        // A call without a trace context leaves the entry out.
+        if let Some(traceparent) = &self.traceparent {
+            asked["traceparent"] = json!(traceparent);
+        }
+        asked
     }
 }
 
@@ -1630,6 +1637,11 @@ pub fn register(worker: &str) {
     store().start(worker);
 }
 
+/// Whether a name addresses a registered worker or the whole fleet.
+pub(crate) fn knows(worker: &str) -> bool {
+    store().knows(worker)
+}
+
 /// The workers that started in this process, by name, sorted: every listener
 /// on every wire, canned or realistic. The admin fleet list walks them and
 /// joins the engines a realistic worker spawned.
@@ -1987,18 +1999,19 @@ pub fn clear(worker: &str) -> Option<Value> {
 
 /// What the newest calls of the gRPC worker `worker` that took a scripted
 /// answer asked, the oldest first, eight at most: the request id
-/// (`request_id`), the prompt ids (`prompt_ids`), the choices as the
-/// request names them (`n`: 0 where it names none, and one answer serves
-/// it), the token limit (`max_new_tokens`), the stream flag (`stream`), the
-/// top logprobs (`logprobs`) and the ids to score (`score_ids`), both as
-/// the request names them, whatever the worker serves of them: a wire's -1
-/// for every alternative reads -1, and ids are kept on a wire whose answer
-/// has no scores row. A call is kept as it takes its answers, beside its
-/// hits: the calls stand in the order of their takes, and one whose answer
-/// then cannot be encoded for the wire is kept all the same. A call that
-/// found no scripted answer is not kept. A clear leaves the kept calls; a
-/// start of the worker drops them. [`ALL`] reads none: a call is kept under
-/// its worker. `None` for a name no worker of the process has.
+/// (`request_id`), the prompt ids (`prompt_ids`), the choices as the request
+/// names them (`n`: 0 where it names none, and one answer serves it), the
+/// token limit (`max_new_tokens`), the stream flag (`stream`), the top
+/// logprobs (`logprobs`) and the ids to score (`score_ids`), both as the
+/// request names them, whatever the worker serves of them: a wire's -1 for
+/// every alternative reads -1, and ids are kept on a wire whose answer has
+/// no scores row; the trace context its metadata names (`traceparent`), left
+/// out where it names none. A call is kept as it takes its answers, beside
+/// its hits: the calls stand in the order of their takes, and one whose
+/// answer then cannot be encoded for the wire is kept all the same. A call
+/// that found no scripted answer is not kept. A clear leaves the kept calls;
+/// a start of the worker drops them. [`ALL`] reads none: a call is kept
+/// under its worker. `None` for a name no worker of the process has.
 pub fn asked(worker: &str) -> Option<Vec<Value>> {
     let store = store();
     let kept = store.knows(worker).then(|| store.asked(worker));

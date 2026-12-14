@@ -15,13 +15,8 @@ use openai_protocol::{
     profile::ProviderProfile,
     worker::{ConstrainedDecoding, GrammarStart},
 };
-use reasoning_parser::{ParserFactory as ReasoningParserFactory, ReasoningParser};
 use serde_json::Value;
 use smg_worker::identity::basic::{Worker, WorkerType};
-use tool_parser::{
-    ParserFactory as ToolParserFactory, PooledParser as ToolPooledParser, ToolParser,
-};
-use tracing::warn;
 
 use crate::routers::{
     common::snapshot::WorkerRegistry,
@@ -29,17 +24,6 @@ use crate::routers::{
 };
 
 /// Per-request parser-name resolution.
-///
-/// For the legacy parsers, each kind's name is the model's `ModelCard`
-/// override (`tool_parser` / `reasoning_parser`, populated from worker labels
-/// or an explicit `WorkerSpec` card) → the process-wide configured name
-/// (`--tool-call-parser` / `--reasoning-parser`), when a legacy parser of the
-/// kind has it ([`Self::new`] asks the two registries once: under `--parser
-/// symphony` a flag may name a Symphony table or the response template, which
-/// no legacy parser reads) → `None`, which lets the factory helpers fall back
-/// to their name-based auto-detection, unchanged. Symphony takes the two
-/// sources apart (`names_of`), the flags as set, with its registry
-/// between them (`regular::symphony::names::reads`).
 ///
 /// Lookups borrow straight from worker metadata (no card clones); only the
 /// resolved name is cloned.
@@ -49,53 +33,24 @@ pub struct ParserResolver {
     worker_registry: Option<Arc<WorkerRegistry>>,
     /// The gateway's `--tool-call-parser` and `--reasoning-parser`.
     flags: Names,
-    /// The flags as the legacy parsers take them: each kind's when a legacy
-    /// parser of the kind has the name ([`Self::new`]); the flags themselves
-    /// for the tests' `with_flags`.
-    legacy_flags: Names,
     /// The served models a `--model-alias` reads under Symphony, as the context of this
     /// resolver read them at its start ([`Self::reading_by_alias`]); none until then.
     by_alias: Arc<[ByAlias]>,
 }
 
 impl ParserResolver {
-    /// The gateway's resolver: `worker_registry` for the cards, the configured
-    /// names, and the two legacy registries, asked once which of the
-    /// configured names they have. Under `--parser symphony` a flag may name a
-    /// Symphony table or the response template, which select for Symphony and
-    /// are nothing to the legacy parsers; handed such a name (by a request
-    /// Symphony leaves to them: a worker labeled `passthrough` alone, or the
-    /// `X-SMG-Parser: legacy` header), the legacy tool side would not parse at
-    /// all, since its availability check asks the registry for the exact name
-    /// and never falls back to the model (the calls come back as content), and
-    /// the reasoning side would warn on every request and detect from the
-    /// model anyway. So such a name is dropped here, once, and the legacy
-    /// parsers' own detection reads the model. Under `--parser legacy` the
-    /// startup check refuses such a flag, so the flags pass whole.
     pub fn new(
         worker_registry: Arc<WorkerRegistry>,
         configured_tool_parser: Option<String>,
         configured_reasoning_parser: Option<String>,
-        tools: &ToolParserFactory,
-        reasoning: &ReasoningParserFactory,
     ) -> Self {
-        let flags = Names {
-            table: None,
-            tool: configured_tool_parser,
-            reasoning: configured_reasoning_parser,
-        };
-        let legacy_flags = Names {
-            table: None,
-            tool: flags.tool.clone().filter(|name| tools.has_parser(name)),
-            reasoning: flags
-                .reasoning
-                .clone()
-                .filter(|name| reasoning.registry().has_parser(name)),
-        };
         Self {
             worker_registry: Some(worker_registry),
-            flags,
-            legacy_flags,
+            flags: Names {
+                table: None,
+                tool: configured_tool_parser,
+                reasoning: configured_reasoning_parser,
+            },
             by_alias: Arc::new([]),
         }
     }
@@ -116,60 +71,24 @@ impl ParserResolver {
         (!self.by_alias.is_empty()).then(|| Arc::clone(&self.by_alias))
     }
 
-    /// A resolver whose configured names pass to the legacy parsers whole, the
-    /// registries unasked: for tests, whose names are the legacy parsers' own,
-    /// or which assert Symphony's view of the flags ([`Self::names`]).
     #[cfg(test)]
     pub(crate) fn with_flags(
         worker_registry: Arc<WorkerRegistry>,
-        configured_tool_parser: Option<String>,
-        configured_reasoning_parser: Option<String>,
+        tool: Option<String>,
+        reasoning: Option<String>,
     ) -> Self {
-        let flags = Names {
-            table: None,
-            tool: configured_tool_parser,
-            reasoning: configured_reasoning_parser,
-        };
-        Self {
-            worker_registry: Some(worker_registry),
-            legacy_flags: flags.clone(),
-            flags,
-            by_alias: Arc::new([]),
-        }
+        Self::new(worker_registry, tool, reasoning)
     }
 
     /// Resolver that never consults model cards and carries no configured
     /// names — preserves the parser-free endpoints' behavior.
+    #[cfg(test)]
     pub(crate) fn disabled() -> Self {
         Self {
             worker_registry: None,
             flags: Names::default(),
-            legacy_flags: Names::default(),
             by_alias: Arc::new([]),
         }
-    }
-
-    /// Effective tool-parser name for `model`, if any.
-    pub fn tool_parser(&self, model: &str) -> Option<String> {
-        self.card_name(model, ParserKind::Tool)
-            .or_else(|| self.legacy_flags.tool.clone())
-    }
-
-    /// Effective reasoning-parser name for `model`, if any.
-    pub fn reasoning_parser(&self, model: &str) -> Option<String> {
-        self.card_name(model, ParserKind::Reasoning)
-            .or_else(|| self.legacy_flags.reasoning.clone())
-    }
-
-    /// The tool-call parser's name as the legacy parsers take it for a request
-    /// whose names are `names`: the labels', else the flags' when a legacy
-    /// parser has it ([`Self::tool_parser`] without another card lookup).
-    pub(crate) fn legacy_tool<'a>(&'a self, names: &'a ModelNames<'_>) -> Option<&'a str> {
-        names
-            .labels
-            .tool
-            .as_deref()
-            .or(self.legacy_flags.tool.as_deref())
     }
 
     /// [`Self::names_of`] over this resolver's own registry walk, for the
@@ -192,10 +111,7 @@ impl ParserResolver {
     /// that walk, so no request walks the workers for them. Symphony reads
     /// the table the cards' facts mark first, where they mark one, then the
     /// two in that order with its registry between
-    /// (`regular::symphony::names::reads`); the legacy parsers take each
-    /// kind's first, from the flags only a name they read
-    /// ([`Self::tool_parser`], [`Self::reasoning_parser`],
-    /// [`Self::legacy_tool`]).
+    /// (`regular::symphony::names::reads`).
     pub(crate) fn names_of(&self, cards: Names) -> ModelNames<'_> {
         ModelNames {
             labels: if self.worker_registry.is_some() {
@@ -219,51 +135,12 @@ impl ParserResolver {
         }
     }
 
-    /// [`Self::tool_parser`] for a request whose card names were resolved once
-    /// ([`Self::names_for`]).
-    pub(crate) fn tool_parser_for(&self, resolved: Option<&Names>, model: &str) -> Option<String> {
-        match resolved {
-            Some(names) => names
-                .tool
-                .clone()
-                .or_else(|| self.legacy_flags.tool.clone()),
-            None => self.tool_parser(model),
-        }
-    }
-
-    /// [`Self::reasoning_parser`] for a request whose card names were resolved once
-    /// ([`Self::names_for`]).
-    pub(crate) fn reasoning_parser_for(
-        &self,
-        resolved: Option<&Names>,
-        model: &str,
-    ) -> Option<String> {
-        match resolved {
-            Some(names) => names
-                .reasoning
-                .clone()
-                .or_else(|| self.legacy_flags.reasoning.clone()),
-            None => self.reasoning_parser(model),
-        }
-    }
-
-    /// The names `model`'s own cards set (worker labels), without the process-wide fallback:
-    /// what the workers say of the model, each `None` when no card names one.
     fn card_names(&self, model: &str) -> Names {
         self.worker_registry
             .as_ref()
             .map_or_else(Names::default, |registry| {
                 Self::card_names_among(&registry.get_by_model(model), model)
             })
-    }
-
-    /// One kind's name among `model`'s cards, for a reader that asks for one
-    /// kind: the same walk and the same conflict rule as [`Self::card_names`],
-    /// cloning only the name asked for.
-    fn card_name(&self, model: &str, kind: ParserKind) -> Option<String> {
-        self.worker_registry
-            .as_ref()
-            .and_then(|registry| Self::card_name_among(&registry.get_by_model(model), model, kind))
     }
 
     /// Both names `model`'s cards set among `workers`, in one walk. Cards
@@ -301,23 +178,6 @@ impl ParserResolver {
             tool: tool.chosen(model, ParserKind::Tool.label()),
             reasoning: reasoning.chosen(model, ParserKind::Reasoning.label()),
         }
-    }
-
-    /// [`Self::card_names_among`] for one kind: the one pick over the same
-    /// walk, so a single reader clones nothing it did not ask for.
-    fn card_name_among(
-        workers: &[Arc<dyn Worker>],
-        model: &str,
-        kind: ParserKind,
-    ) -> Option<String> {
-        let mut pick = CardPick::default();
-        for worker in workers {
-            let Some(card) = worker.metadata().spec.models.find(model) else {
-                continue;
-            };
-            pick.offer(kind.of(card));
-        }
-        pick.chosen(model, kind.label())
     }
 }
 
@@ -414,9 +274,7 @@ static NO_NAMES: Names = Names {
 /// they mark one (`Names::table`), else the card's names when they select
 /// anything, else the flags when they select anything (a reasoning name alone that selects a table
 /// excepted, `regular::symphony::names::flags_read_first`), else the registry's table for a model it
-/// knows; the legacy parsers
-/// take each kind's first name, from the flags only one a legacy parser of the kind has
-/// ([`ParserResolver::tool_parser`], [`ParserResolver::legacy_tool`]).
+/// knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModelNames<'a> {
     pub labels: Names,
@@ -752,12 +610,6 @@ pub fn messages_reasoning_starts_in_prefill_for(
     )
 }
 
-/// Where the selected worker's engine starts a request's grammar on a prompt
-/// that ends inside the model's thinking block ([`WorkerDecoding::start`]).
-pub fn grammar_start_for(workers: Option<&WorkerSelection>) -> GrammarStart {
-    WorkerDecoding::of(workers).start
-}
-
 /// The selected worker's constrained decoding; under PD the decode worker's,
 /// whose engine generates the tokens the grammar constrains. Request building
 /// decides a request's constraint on it (`regular::symphony::worker_constraint`).
@@ -826,41 +678,6 @@ impl WorkerDecoding {
             && other.takes_the_whole_turn() == self.takes_the_whole_turn()
             && (!self.takes_the_whole_turn() || other.vocabulary == self.vocabulary)
     }
-}
-
-/// The request's tool constraint, shaped for the worker that will run it. A
-/// forced call's structural tag built on a thinking prompt opens with free
-/// text that fits either kind of engine (`ParserRegistry::generate_tool_constraint`);
-/// once the worker is known it takes the one shape its engine needs
-/// (`ParserRegistry::structural_tag_for_grammar_start`): the bare calls for an
-/// engine that starts the grammar after its reasoning parser's gate, so the
-/// call is forced right there as the engine's own server does, the thought
-/// block and then the calls for an engine that starts it at the first token.
-/// A worker that does not say, a JSON-schema constraint and a tag without the
-/// prefix pass through unchanged. The flag beside the constraint says the
-/// shaping led the tag with the thought block for an engine that starts the
-/// grammar at the first token: the engine's request then says the grammar
-/// starts there whatever reasoning parser the engine runs
-/// (`ProtoGenerateRequest::set_grammar_from_first_token`); a constraint that
-/// passed through unchanged starts where the engine does.
-pub fn tool_constraints_for_worker(
-    tool_parser_factory: &ToolParserFactory,
-    configured_parser: Option<&str>,
-    tool_constraints: Option<(String, String)>,
-    workers: Option<&WorkerSelection>,
-) -> Result<(Option<(String, String)>, bool), String> {
-    let Some((kind, value)) = tool_constraints else {
-        return Ok((None, false));
-    };
-    if kind != "structural_tag" {
-        return Ok((Some((kind, value)), false));
-    }
-    let start = grammar_start_for(workers);
-    let shaped = tool_parser_factory
-        .registry()
-        .structural_tag_for_grammar_start(configured_parser, &value, start)?;
-    let first_token = shaped.is_some() && start == GrammarStart::FirstToken;
-    Ok((Some((kind, shaped.unwrap_or(value))), first_token))
 }
 
 /// Resolve the user's effective thinking preference: the answer of a
@@ -943,135 +760,6 @@ fn rendered_thinking_mode(
         }
     }
     tokenizer.native_thinking_mode(Some(&as_rendered), template_thinking)
-}
-
-/// Check if a reasoning parser is available for the given model
-pub(crate) fn check_reasoning_parser_availability(
-    reasoning_parser_factory: &ReasoningParserFactory,
-    configured_parser: Option<&str>,
-    model: &str,
-) -> bool {
-    create_reasoning_parser(reasoning_parser_factory, configured_parser, model).is_some()
-}
-
-/// Check if a tool parser is available for the given model
-pub(crate) fn check_tool_parser_availability(
-    tool_parser_factory: &ToolParserFactory,
-    configured_parser: Option<&str>,
-    model: &str,
-) -> bool {
-    if let Some(parser_name) = configured_parser {
-        tool_parser_factory.registry().has_parser(parser_name)
-    } else {
-        tool_parser_factory.registry().has_parser_for_model(model)
-    }
-}
-
-/// Create a fresh reasoning parser instance.
-///
-/// Used for both streaming (state isolation across chunks) and non-streaming
-/// (avoids serializing on the shared pooled parser mutex).
-pub(crate) fn create_reasoning_parser(
-    reasoning_parser_factory: &ReasoningParserFactory,
-    configured_parser: Option<&str>,
-    model: &str,
-) -> Option<Box<dyn ReasoningParser>> {
-    if let Some(parser_name) = configured_parser {
-        // Use configured parser if specified
-        reasoning_parser_factory
-            .registry()
-            .create_parser(parser_name)
-            .or_else(|| {
-                warn!(
-                    "Configured reasoning parser '{}' not found, falling back to model-based selection",
-                    parser_name
-                );
-                reasoning_parser_factory.registry().create_for_model(model)
-            })
-    } else {
-        // Auto-detect based on model
-        reasoning_parser_factory.registry().create_for_model(model)
-    }
-}
-
-/// Native Gemma4 channels derive their initial state from the rendered prompt,
-/// using the same explicit, automatic or fallback parser selection as responses.
-pub(crate) fn rendered_prompt_reasoning_in_prefill(
-    reasoning_parser_factory: &ReasoningParserFactory,
-    configured_parser: Option<&str>,
-    model: &str,
-    prompt: &str,
-) -> Option<bool> {
-    create_reasoning_parser(reasoning_parser_factory, configured_parser, model)
-        .filter(|parser| parser.model_type() == "gemma4")
-        .map(|_| reasoning_parser::parsers::Gemma4Parser::prompt_ends_in_reasoning(prompt))
-}
-
-/// Whether the selected reasoning parser needs tokenizer special tokens to be
-/// preserved in decoded output.
-pub(crate) fn reasoning_parser_requires_special_tokens(
-    reasoning_parser_factory: &ReasoningParserFactory,
-    configured_parser: Option<&str>,
-    model: &str,
-) -> bool {
-    create_reasoning_parser(reasoning_parser_factory, configured_parser, model).is_some_and(
-        |parser| {
-            let parser_ref: &dyn ReasoningParser = parser.as_ref();
-            parser_ref.requires_special_tokens()
-        },
-    )
-}
-
-/// Get the appropriate tool parser for a model
-///
-/// If a parser name is explicitly configured, use that parser.
-/// Otherwise, auto-detect based on the model name.
-/// Get a pooled tool parser (for non-streaming where state doesn't matter)
-pub(crate) fn get_tool_parser(
-    tool_parser_factory: &ToolParserFactory,
-    configured_parser: Option<&str>,
-    model: &str,
-) -> ToolPooledParser {
-    if let Some(parser_name) = configured_parser {
-        // Use configured parser if specified
-        tool_parser_factory
-            .registry()
-            .get_pooled_parser(parser_name)
-            .unwrap_or_else(|| {
-                warn!(
-                    "Configured tool parser '{}' not found, falling back to model-based selection",
-                    parser_name
-                );
-                tool_parser_factory.get_pooled(model)
-            })
-    } else {
-        // Auto-detect based on model
-        tool_parser_factory.get_pooled(model)
-    }
-}
-
-/// Create a fresh tool parser instance (for streaming where state isolation is needed)
-pub(crate) fn create_tool_parser(
-    tool_parser_factory: &ToolParserFactory,
-    configured_parser: Option<&str>,
-    model: &str,
-) -> Option<Box<dyn ToolParser>> {
-    if let Some(parser_name) = configured_parser {
-        // Use configured parser if specified
-        tool_parser_factory
-            .registry()
-            .create_parser(parser_name)
-            .or_else(|| {
-                warn!(
-                    "Configured tool parser '{}' not found, falling back to model-based selection",
-                    parser_name
-                );
-                tool_parser_factory.registry().create_for_model(model)
-            })
-    } else {
-        // Auto-detect based on model
-        tool_parser_factory.registry().create_for_model(model)
-    }
 }
 
 #[cfg(test)]

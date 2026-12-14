@@ -11,9 +11,9 @@ use std::{
 use crate::{
     engine::{
         decision::{
-            Decision, LiftedVeto, Pair, Pick, Queue, Shed, ShedReason, Survivors, Target, Targets,
-            Trace, ADMISSION, ADMISSION_LIMIT, BINDING, CONTROLLER, DECODE_LATER, MAX_TARGETS,
-            PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
+            Decision, LiftedVeto, LimitAmount, Pair, Pick, Queue, Shed, ShedReason, Survivors,
+            Target, Targets, Trace, ADMISSION, ADMISSION_LIMIT, BINDING, CONTROLLER, DECODE_LATER,
+            MAX_TARGETS, PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
@@ -46,8 +46,8 @@ use crate::{
 /// (`RequestFacts.ring_positions`), the first 64 of a longer list: the
 /// field's range. The ring itself crosses in no frame.
 ///
-/// `named` is what the target source of the request's binding answered for
-/// it ([`KeySources::target`](crate::document::KeySources::target)): the
+/// `named` is what the spec's target source answered for the request
+/// ([`KeySources::target`](crate::document::KeySources::target)): the
 /// number the request names its worker by, `Some(None)` for a text that is
 /// no number, and `None` for a request that names no worker. The frame
 /// states the number (`DecideRequest.named_worker`), and a text that is no
@@ -111,7 +111,8 @@ pub(crate) fn request(
             session_key_from_rid: facts.session_key_from_rid,
             // The places the request states, as many as a frame carries.
             // What makes the request states them where the frame is to
-            // carry them: a value's own place, one entry.
+            // carry them: a value's own place, one entry, or the places
+            // of its heads, the deepest head's first.
             ring_positions: {
                 let places = facts.ring_positions;
                 places[..places.len().min(MAX_RING_POSITIONS)].to_vec()
@@ -163,21 +164,33 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         output_window,
         decoding,
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision,
+        references_unless_stripped,
+        media_hints,
+        media_detail,
     } = demands;
+    let wire = |references| match references {
+        References::None => proto::demands::References::None,
+        References::Any => proto::demands::References::Any,
+        References::Caller => proto::demands::References::Caller,
+        References::Worker => proto::demands::References::Worker,
+    };
     (!demands.is_none()).then(|| proto::Demands {
         runtime,
         vision,
-        references: match references {
-            References::None => proto::demands::References::None,
-            References::Any => proto::demands::References::Any,
-            References::Caller => proto::demands::References::Caller,
-            References::Worker => proto::demands::References::Worker,
-        }
-        .into(),
+        references: wire(references).into(),
         input_window,
         output_window,
         decoding: u32::from(decoding),
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision,
+        references_unless_stripped: wire(references_unless_stripped).into(),
+        media_hints,
+        media_detail,
     })
 }
 
@@ -200,9 +213,14 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
 /// states it. One that is none is stated with no form too: it still says
 /// that the items are taken as one, and its form is only what that one
 /// placement is placed by.
+///
+/// `named` is the number the request names its worker by, as [`request`]
+/// takes it. The frame states the one number for its pair's two sides: no
+/// encoder takes a number.
 pub(crate) fn encode_request(
     request: &Request<'_>,
     items: EncodeItems<'_>,
+    named: Option<Option<u32>>,
 ) -> (proto::DecideRequest, usize) {
     let stated = Request {
         facts: RequestFacts {
@@ -211,7 +229,7 @@ pub(crate) fn encode_request(
         },
         ..*request
     };
-    let (mut asked, left_out) = self::request(&stated, None);
+    let (mut asked, left_out) = self::request(&stated, named);
     asked.encode = Some(proto::EncodeItems {
         keys: items
             .keys
@@ -311,7 +329,8 @@ const fn behind(demand: UnmetDemand) -> Option<UnmetDemand> {
         UnmetDemand::Runtime => Some(UnmetDemand::Vision),
         UnmetDemand::Vision => Some(UnmetDemand::References),
         UnmetDemand::References => Some(UnmetDemand::Pipeline),
-        UnmetDemand::Pipeline => Some(UnmetDemand::Window),
+        UnmetDemand::Pipeline => Some(UnmetDemand::CachePartition),
+        UnmetDemand::CachePartition => Some(UnmetDemand::Window),
         UnmetDemand::Window => Some(UnmetDemand::Decoding),
         UnmetDemand::Decoding => Some(UnmetDemand::Realtime),
         UnmetDemand::Realtime => None,
@@ -367,6 +386,7 @@ pub(crate) fn decided_asking(
             emptied_by: emptied_by(&shed.emptied_by),
             retry_after_secs: narrow(shed.retry_after_secs, "shed.retry_after_secs")?,
             wait_allowed: shed.wait_allowed,
+            amount: limit_amount(shed.amount),
             // The message has no field for the side of a pair.
             side: None,
             trace,
@@ -592,6 +612,24 @@ fn shed_reason(number: i32) -> Result<ShedReason, Unread> {
         Ok(proto::ShedReason::Unspecified) | Err(_) => {
             Err(unread("shed.reason", "unknown shed reason"))
         }
+    }
+}
+
+/// The amount a shed names, or the one an answer states beside its
+/// decision (`Decision.would_refuse`: a rate limit under `count-only` had no
+/// room for it at the controller, and the request went on), where its
+/// sender wrote one that this build knows. A sender older than the field
+/// writes none. An amount of a newer sender reads as none too: the shed
+/// stands, and its answer says no word of an amount.
+pub(crate) fn limit_amount(number: i32) -> Option<LimitAmount> {
+    match proto::LimitAmount::try_from(number) {
+        Ok(proto::LimitAmount::Requests) => Some(LimitAmount::Requests),
+        Ok(proto::LimitAmount::Tokens) => Some(LimitAmount::Tokens),
+        Ok(proto::LimitAmount::OutputTokens) => Some(LimitAmount::OutputTokens),
+        Ok(proto::LimitAmount::UncachedTokens) => Some(LimitAmount::UncachedTokens),
+        Ok(proto::LimitAmount::CachedTokens) => Some(LimitAmount::CachedTokens),
+        Ok(proto::LimitAmount::InputTokens) => Some(LimitAmount::InputTokens),
+        Ok(proto::LimitAmount::Unspecified) | Err(_) => None,
     }
 }
 

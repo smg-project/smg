@@ -304,6 +304,7 @@ fn registration(url: &str) -> Job {
         config: Box::new(worker_spec(url)),
         registration_mode: WorkerRegistrationMode::CreateOnly,
         asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
     }
 }
 
@@ -381,7 +382,7 @@ async fn a_leftover_reservation_with_no_job_in_flight_is_admitted_under_its_id()
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://10.0.0.5:8000";
     let reserved = registry.reserve_id_for_url(url);
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     // A queue that accepts a job and never runs it: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -412,7 +413,7 @@ async fn a_leftover_reservation_with_no_job_in_flight_is_admitted_under_its_id()
 async fn a_patch_of_a_registration_in_flight_is_told_to_poll_it_and_leaves_its_claim() {
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://10.0.0.5:8000";
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     // A queue that accepts jobs and never runs one: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -461,7 +462,7 @@ async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every
     let registry = Arc::new(WorkerRegistry::new());
     let url = "http://10.0.0.6:8000";
     let router_config = RouterConfig::default();
-    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     assert!(
         context
             .workflow_engines
@@ -537,7 +538,7 @@ async fn a_patch_of_a_completed_data_parallel_group_by_its_post_id_reaches_every
 async fn a_delete_behind_a_removal_in_flight_keeps_its_removal() {
     let registry = Arc::new(WorkerRegistry::new());
     let url = "http://10.0.0.7:8000";
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     // A queue that accepts jobs and never runs one: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -744,7 +745,7 @@ async fn a_put_does_not_bring_a_draining_worker_back() {
                 worker_id: id.as_str().to_string(),
                 expected_revision: worker.revision(),
             },
-            app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None),
+            app_context_for_tests(RouterConfig::default(), Arc::clone(&registry)),
             WorkerJobAsker::Api,
         );
         data.actual_workers = Some(vec![Arc::clone(replacement)]);
@@ -1300,6 +1301,78 @@ async fn a_probe_delay_past_the_schedules_bound_is_refused_on_post_put_and_patch
     }
 }
 
+#[tokio::test]
+async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch_whatever_the_body_states() {
+    use openai_protocol::worker::ConnectionMode;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "grpc://engine:50051";
+    register_worker(&registry, url, Some("m"));
+    let id = registry.reserve_id_for_url(url);
+    let dial_url = "http://scheduler:50051";
+    let scheduler = BasicWorkerBuilder::new(dial_url)
+        .connection_mode(ConnectionMode::Grpc)
+        .build();
+    registry.register(Arc::new(scheduler)).expect("scheduler");
+    let scheduler_id = registry.reserve_id_for_url(dial_url);
+    let group_url = "http://group:50051";
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new(group_url)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .build();
+        registry.register(Arc::new(worker)).expect("a rank");
+    }
+    let group_id = registry.reserve_id_for_url(group_url);
+    let service = make_service(registry);
+    let keyed = |url: &str| {
+        let mut spec = worker_spec(url);
+        spec.api_key = Some("worker-secret".to_owned());
+        spec
+    };
+    let patch = || serde_json::from_value(json!({"api_key": "worker-secret"})).expect("PATCH");
+    let mut declared = keyed(dial_url);
+    declared.connection_mode = ConnectionMode::Grpc;
+    for error in [
+        service
+            .create_worker(keyed("grpc://other:50051"))
+            .await
+            .expect_err("POST"),
+        service
+            .replace_worker(id.as_str(), keyed(url))
+            .await
+            .expect_err("PUT"),
+        service
+            .update_worker(id.as_str(), patch())
+            .await
+            .expect_err("PATCH"),
+        service
+            .replace_worker(scheduler_id.as_str(), declared)
+            .await
+            .expect_err("PUT with a gRPC dial URL"),
+        service
+            .update_worker(scheduler_id.as_str(), patch())
+            .await
+            .expect_err("PATCH with a gRPC dial URL"),
+        service
+            .replace_worker(scheduler_id.as_str(), keyed(dial_url))
+            .await
+            .expect_err("PUT that omits the mode of a gRPC worker"),
+        service
+            .update_worker(group_id.as_str(), patch())
+            .await
+            .expect_err("PATCH of a gRPC data-parallel group"),
+    ] {
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains("authenticated TLS"), "{error}");
+        assert!(!error.to_string().contains("worker-secret"));
+    }
+    assert!(matches!(
+        service.create_worker(keyed("https://other:50051")).await,
+        Err(WorkerServiceError::QueueNotInitialized)
+    ));
+}
+
 /// A discovered worker's spec and labels are changed at its discovery
 /// source: a PUT of it is a 409 naming its provider, whatever the body —
 /// the worker's own spec sent back included — and so is a PATCH that
@@ -1309,7 +1382,7 @@ async fn a_probe_delay_past_the_schedules_bound_is_refused_on_post_put_and_patch
 #[tokio::test]
 async fn put_and_a_label_patch_of_a_discovered_worker_are_refused_naming_its_provider() {
     let registry = Arc::new(WorkerRegistry::new());
-    let url = "grpc://10.0.0.10:8000";
+    let url = "https://10.0.0.10:8000";
     let worker = BasicWorkerBuilder::new(url)
         .worker_type(WorkerType::Regular)
         .model(ModelCard::new("m"))

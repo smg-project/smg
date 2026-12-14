@@ -13,13 +13,18 @@ use crate::engine::{
 
 /// `document` as [`holding`] makes it, whose admission states one limit by
 /// admission too, in `enforce`, of `requests` a minute.
-fn enforcing(document: PolicySpec, lines: Value, queue_size: u16, requests: u32) -> PolicySpec {
-    let mut document = holding(document, 1, lines, queue_size);
+fn enforcing(
+    document: PolicySpec,
+    load_limits: Value,
+    queue_size: u16,
+    requests: u32,
+) -> PolicySpec {
+    let mut document = holding(document, 1, load_limits, queue_size);
     let limits = json!([
         { "by": "admission", "requests_per_minute": requests, "mode": "enforce" },
     ]);
     for admission in document.admissions.values_mut() {
-        admission.limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     document
 }
@@ -32,7 +37,7 @@ fn judged(engine: &InProcess) -> (u64, u64) {
     let mut counts = (0, 0);
     admitted
         .expect("an admission is on")
-        .limit_counts(|_, _, by, _| counts = (by[0], by[1]));
+        .limit_counts(|_, _, by| counts = (by.results[0], by.results[1]));
     counts
 }
 
@@ -56,10 +61,11 @@ fn over_a_budget(answer: &Result<(), Unplaced>) -> bool {
 /// not hold is refused the same way.
 #[test]
 fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
-    // Two workers of one send each: the line's limit is two. The budget is
-    // two requests a minute as well.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&enforcing(stock("round_robin"), lines, 4, 2));
+    // Two workers of one send each: the load limit's ceiling is two. The
+    // budget is two requests a minute as well.
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 2));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |priority: i32| {
@@ -70,7 +76,8 @@ fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
     assert_eq!(held(engine), (vec![2.0], 2));
     assert_eq!(judged(engine), (2, 0));
 
-    // The line is full: a request with budget left would wait on a ticket.
+    // The load limit is full: a request with budget left would wait on a
+    // ticket.
     let third = place(-100).map(|_| ());
     assert!(over_a_budget(&third), "{third:?}");
     assert_eq!(held(engine), (vec![2.0], 2), "no part booked");
@@ -90,13 +97,13 @@ fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
 #[test]
 fn a_pair_over_a_budget_takes_no_ticket_and_no_room() {
     // Two prefills of one send each, and two decodes of four: the
-    // prefills' line holds two pairs. The budget is two pairs a minute.
-    let lines = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
-    ]);
+    // prefills' load limit holds two pairs. The budget is two pairs a minute.
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = hosted(&enforcing(presets, lines, 4, 2));
+    let engine = hosted(&enforcing(presets, load_limits, 4, 2));
     let sides = Sides::two();
     let place = |priority: i32| {
         let request = PlaceRequest {
@@ -111,7 +118,7 @@ fn a_pair_over_a_budget_takes_no_ticket_and_no_room() {
     assert_eq!(judged(engine), (2, 0));
     let booked = held(engine);
 
-    // The prefills' line is full: a pair with budget left would wait.
+    // The prefills' load limit is full: a pair with budget left would wait.
     let third = place(-100).map(|_| ());
     assert!(over_a_budget(&third), "{third:?}");
     assert_eq!(held(engine), booked, "no part booked");
@@ -144,12 +151,12 @@ fn shed_over_a_budget(decision: &Decision) -> bool {
 /// decision once the budget is spent.
 #[test]
 fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
-    let lines = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = hosted(&enforcing(presets, lines, 4, 3));
+    let engine = hosted(&enforcing(presets, load_limits, 4, 3));
     let sides = Sides::two();
     let lists = PairLists {
         prefill: sides.published[0].lent(),
@@ -210,10 +217,11 @@ fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
 /// for: it is judged, and refused over the budget.
 #[tokio::test]
 async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arrival() {
-    // Two workers of one send each: the line's limit is two. The budget is
-    // three requests a minute.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&enforcing(stock("round_robin"), lines, 4, 3));
+    // Two workers of one send each: the load limit's ceiling is two. The
+    // budget is three requests a minute.
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 3));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |ticket: Option<Ticket>| {
@@ -223,7 +231,7 @@ async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arriva
     let fitted: Vec<_> = (0..2).map(|_| place(None).expect("room")).collect();
     let waits = place(None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line is full: {waits:?}");
+        panic!("the load limit is full: {waits:?}");
     };
     assert_eq!(judged(engine), (3, 0), "charged where it took its ticket");
 
@@ -258,10 +266,11 @@ async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arriva
 /// charges it nothing, and a spent budget does not refuse it at its turn.
 #[tokio::test]
 async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
-    // Two workers of one send each: the line's limit is two. The budget is
-    // three requests a minute.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&enforcing(stock("round_robin"), lines.clone(), 4, 3));
+    // Two workers of one send each: the load limit's ceiling is two. The
+    // budget is three requests a minute.
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&enforcing(stock("round_robin"), load_limits.clone(), 4, 3));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |priority: i32, ticket: Option<Ticket>| {
@@ -271,7 +280,7 @@ async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
     let fitted: Vec<_> = (0..2).map(|_| place(-100, None).expect("room")).collect();
     let waits = place(-100, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line is full: {waits:?}");
+        panic!("the load limit is full: {waits:?}");
     };
     assert_eq!(judged(engine), (3, 0), "charged where it took its ticket");
     drop(fitted);
@@ -280,11 +289,11 @@ async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
 
     // The later spec names the admission otherwise, with a budget of one
     // request a minute, which a request of a band it does not hold spends.
-    let mut next = enforcing(stock("round_robin"), lines, 4, 1);
+    let mut next = enforcing(stock("round_robin"), load_limits, 4, 1);
     next.generation = 2;
     let admission = next.admissions.remove("batch").expect("the admission");
     next.admissions.insert("bulk".to_owned(), admission);
-    next.bindings[0].admission = Some(BindingAdmission::Named("bulk".to_owned()));
+    next.bindings[0].admission = Some("bulk".to_owned());
     engine
         .apply(validated(&next))
         .expect("a number above the standing");
@@ -308,13 +317,13 @@ async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
 /// no second request.
 #[test]
 fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
-    // Two prefills of one send each: the prefills' line holds two pairs.
-    let lines = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
-    ]);
+    // Two prefills of one send each: the prefills' load limit holds two pairs.
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = hosted(&enforcing(presets, lines, 4, 3));
+    let engine = hosted(&enforcing(presets, load_limits, 4, 3));
     let sides = Sides::two();
     let fitted: Vec<_> = (0..2)
         .map(|_| engine.place(&sides.request(false)))
@@ -339,10 +348,11 @@ fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
 /// charges it nothing, and a spent budget does not refuse it.
 #[tokio::test]
 async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_charged_once() {
-    // Two workers of one send each: the line's limit is two. The budget is
-    // three requests a minute.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&enforcing(stock("round_robin"), lines.clone(), 4, 3));
+    // Two workers of one send each: the load limit's ceiling is two. The
+    // budget is three requests a minute.
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&enforcing(stock("round_robin"), load_limits.clone(), 4, 3));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = |priority: i32, ticket: Option<Ticket>| {
@@ -352,18 +362,18 @@ async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_char
     let fitted: Vec<_> = (0..2).map(|_| place(-100, None).expect("room")).collect();
     let waits = place(-100, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the line is full: {waits:?}");
+        panic!("the load limit is full: {waits:?}");
     };
     assert_eq!(judged(engine), (3, 0), "charged where it took its ticket");
 
-    // The line is still full and the ticket waits. The later spec names
+    // The load limit is still full and the ticket waits. The later spec names
     // the admission otherwise, with a budget of one request a minute, which
     // a request of a band it does not hold spends.
-    let mut next = enforcing(stock("round_robin"), lines, 4, 1);
+    let mut next = enforcing(stock("round_robin"), load_limits, 4, 1);
     next.generation = 2;
     let admission = next.admissions.remove("batch").expect("the admission");
     next.admissions.insert("bulk".to_owned(), admission);
-    next.bindings[0].admission = Some(BindingAdmission::Named("bulk".to_owned()));
+    next.bindings[0].admission = Some("bulk".to_owned());
     engine
         .apply(validated(&next))
         .expect("a number above the standing");
@@ -388,14 +398,14 @@ async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_char
 /// controller's word of the ask states, as the hold does.
 #[test]
 fn a_held_pair_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
-    // Two prefills of one send each: the prefills' line holds two pairs.
+    // Two prefills of one send each: the prefills' load limit holds two pairs.
     // The budget is three requests a minute.
-    let lines = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let engine = hosted(&enforcing(presets, lines, 4, 3));
+    let engine = hosted(&enforcing(presets, load_limits, 4, 3));
     let sides = Sides::two();
     let fitted: Vec<_> = (0..2)
         .map(|_| engine.place(&sides.request(false)))
@@ -435,10 +445,11 @@ fn a_held_pair_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
 /// budget refuses neither.
 #[test]
 fn a_held_request_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
-    // Two workers of one send each: the line's limit is two. The budget is
-    // three requests a minute.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&enforcing(stock("round_robin"), lines, 4, 3));
+    // Two workers of one send each: the load limit's ceiling is two. The
+    // budget is three requests a minute.
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 3));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = || {
@@ -481,10 +492,12 @@ fn a_held_request_a_controller_asks_for_again_with_its_ticket_is_charged_once() 
 /// took it: its ask at the turn is picked, and charged nothing.
 #[test]
 fn another_gateways_ticket_leaves_a_request_a_new_arrival_at_the_limits() {
-    // Two workers of one send each: the line's limit is two. The budget is
-    // six requests a minute, so a charge shows as one more passed.
-    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
-    let engine = hosted(&enforcing(stock("round_robin"), lines, 4, 6));
+    // Two workers of one send each: the load limit's ceiling is two. The
+    // budget is six requests a minute, so a charge shows as one more
+    // passed.
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 6));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = || {

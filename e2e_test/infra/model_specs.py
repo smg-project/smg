@@ -86,7 +86,7 @@ MODEL_SPECS: dict[str, dict] = {
     },
     # Qwen3 instruct (non-thinking variant) — emits the same
     # `<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>` format as
-    # Qwen 2.5, so the gateway's ``qwen`` tool-call parser applies. Used by
+    # Qwen 2.5, so the gateway's ``qwen3`` table applies. Used by
     # ``TestToolChoiceQwen`` and ``TestMultiTurnToolCall``: a Qwen3 model is
     # required because the Qwen2 family is not in TokenSpeed's model registry.
     "Qwen/Qwen3-4B-Instruct-2507": {

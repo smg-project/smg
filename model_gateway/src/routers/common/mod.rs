@@ -237,8 +237,8 @@ pub mod bench_support {
         attempt_ledger::AttemptLedger,
         overload,
         placement::{
-            select_pair, select_single, turn, AskedPair, Decider, OwnPlacer, Placed, PlacedPair,
-            PlacementInputs, RequestEnd, RequestHold, Stated,
+            select_pair, select_single, turn, AskedPair, Decider, OwnPlacer, PipelinePin, Placed,
+            PlacedPair, PlacementInputs, RequestEnd, RequestHold, Stated, WireConstraint,
         },
         prefill_admission::hold_unbounded,
         sse::sse_channel,
@@ -314,10 +314,56 @@ pub mod bench_support {
                 ..inputs
             };
             let placed = own.select_single(registry, policies, model, pool, None, inputs, stated);
-            match turn(hold) {
+            match turn(hold, policies) {
                 Some(_) => None,
                 None => placed.ok(),
             }
+        }
+
+        /// A retry's single placement as the gRPC stage makes it where it
+        /// selects again (`WorkerSelectionStage::reselect_workers`): pinned
+        /// to `wire`, the wire of the request's retained plan, and placed by
+        /// the gateway's own placer where no controller decides. That stage
+        /// lends a retry no hold, so none is lent or read here. A function
+        /// of its own, so that a first attempt runs the code it ran before
+        /// this one.
+        #[inline(always)]
+        fn single_again(
+            self,
+            registry: &WorkerRegistry,
+            policies: &PolicyRegistry,
+            model: &str,
+            wire: WireConstraint,
+            inputs: PlacementInputs<'_>,
+        ) -> Option<Placed> {
+            let (pool, stated) = (self.pool(), Stated::nothing);
+            let own = match OwnPlacer(policies.engine()).decider(policies) {
+                Decider::Here(own) => own,
+                Decider::Controller(_) => return None,
+            };
+            own.select_single(registry, policies, model, pool, Some(wire), inputs, stated)
+                .ok()
+        }
+    }
+
+    /// The wire a retry's retained plan was built for, as the gRPC stage
+    /// keeps it with a request it may send again: a runtime and a transport,
+    /// with no media reference. A bench makes one of a worker of its fleet,
+    /// once, and hands it to each retry ([`route_retried`]).
+    #[derive(Clone, Copy, Debug)]
+    pub struct RetainedWire(WireConstraint);
+
+    impl RetainedWire {
+        /// The wire of a plan built for `worker`.
+        pub fn of(worker: &dyn Worker) -> Self {
+            Self(WireConstraint {
+                runtime: worker.metadata().spec.runtime_type,
+                connection: *worker.connection_mode(),
+                requires_media_refs: false,
+                pipeline: PipelinePin::Any,
+                hints: false,
+                detail: false,
+            })
         }
     }
 
@@ -341,7 +387,9 @@ pub mod bench_support {
         /// ahead of the handle's move to the reader. The reader states what
         /// the scan reported. An empty handle asks for no scan, and so does
         /// a spec that limits no tokens. On a pair route that reader is the
-        /// decode's, and the prefill is told through its guard.
+        /// decode's, and the prefill is told through its guard. Where it
+        /// wrote the stream's body the route asked whether the worker is
+        /// asked for its usage frame: a stream so asked is scanned too.
         Streamed,
         /// The route keeps its answer past the guard and nobody reports:
         /// what [`Self::Answer`] is counted against.
@@ -441,14 +489,32 @@ pub mod bench_support {
     /// reported, so a request that owes no report of use runs no row of a
     /// scan, not the room for one. The bench passes no frame, so a scan
     /// states nothing here: the form counts the asking. The form's report
-    /// follows where it stood before a stream was scanned.
+    /// follows where it stood before a stream was scanned. `asked` is the
+    /// route's word that it asked the stream's worker for its usage frame
+    /// ([`asks_frame`]): such a stream is scanned whoever reads.
     #[inline(never)]
-    fn scanned(end: &RequestEnd, policies: &PolicyRegistry) {
+    fn scanned(end: &RequestEnd, policies: &PolicyRegistry, asked: bool) {
         let callers = policies.callers();
-        let scan = StreamUsageObserver::for_readers(None, black_box(USAGE_ROUTE), end, callers);
+        let (route, cached) = (black_box(USAGE_ROUTE), usage::CachedPart::Stated);
+        let scan = StreamUsageObserver::for_stream(None, route, end, callers, cached, asked);
         if let Some(scan) = &scan {
             scan.state(end);
         }
+    }
+
+    /// The test a route makes where it writes a request's body for its
+    /// worker. A request that streams asks the callers' word whether its
+    /// worker is asked for the usage frame ([`usage::asks_frame`]), and any
+    /// other pays the test of its stream word. The stream word and the
+    /// answer are each shown to an opaque reader: a route reads the first
+    /// of its request and keeps the second for the stream's relay. The
+    /// route is the bench's own, so its compare is settled at the build: a
+    /// route makes it under a spec that limits tokens alone. The bench
+    /// writes no body, so no worker is asked here: the form counts the
+    /// asking.
+    #[inline(always)]
+    fn asks_frame(streams: bool, policies: &PolicyRegistry) -> bool {
+        black_box(black_box(streams) && usage::asks_frame(USAGE_ROUTE, policies.callers()))
     }
 
     /// A whole answer read for its request's end, behind the route's tests
@@ -459,7 +525,8 @@ pub mod bench_support {
     fn read_answer(end: &RequestEnd, policies: &PolicyRegistry) {
         let callers = policies.callers();
         let (route, body) = (black_box(USAGE_ROUTE), black_box(WHOLE_ANSWER));
-        usage::read_whole(route, body, None, end, callers, Some(1));
+        let cached = usage::CachedPart::Stated;
+        usage::read_whole(route, body, None, end, callers, Some(1), cached);
     }
 
     /// Bytes the calling thread has allocated since it started, by the
@@ -631,6 +698,77 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_classic`] for a request's retry, as the gRPC stage selects
+    /// again for one (`WorkerSelectionStage::reselect_workers`). Its first
+    /// attempt went to the engines `tried` names
+    /// (`PlacementInputs::tried`). Its selection is pinned to `wire`, the
+    /// wire of its retained plan, and states a rule of its stage
+    /// (`PlacementInputs::candidate_filter`): here one that takes every
+    /// worker and costs nothing itself. A function of its own, so that a
+    /// first attempt runs the code it ran before this one.
+    pub fn route_retried(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        route: Route,
+        tokens: Option<&[u32]>,
+        tried: &[String],
+        wire: RetainedWire,
+    ) -> Option<usize> {
+        let everyone = |_: &dyn Worker| true;
+        let inputs = PlacementInputs {
+            tokens,
+            tried,
+            candidate_filter: Some(&everyone),
+            ..Default::default()
+        };
+        let worker = route.single_again(registry, policies, model, wire.0, inputs)?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(None, None));
+        drop(guard);
+        Some(went)
+    }
+
+    /// [`route_retried`] under a rule that refuses one worker: the fleet's
+    /// second, the first in the fleet's order that the retry did not try. A
+    /// selection in that order would land on that worker. The classic path
+    /// narrows its list by the rule ahead of its policy, and the engine is
+    /// handed the rule, which refuses the worker it names first. A function
+    /// of its own, so that a retry whose rule takes every worker runs the
+    /// code it ran before this one.
+    pub fn route_retried_refused(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        route: Route,
+        tokens: Option<&[u32]>,
+        tried: &[String],
+        wire: RetainedWire,
+    ) -> Option<usize> {
+        let but_second = |worker: &dyn Worker| !worker.url().ends_with("-0001:9000");
+        let inputs = PlacementInputs {
+            tokens,
+            tried,
+            candidate_filter: Some(&but_second),
+            ..Default::default()
+        };
+        let worker = route.single_again(registry, policies, model, wire.0, inputs)?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(None, None));
+        drop(guard);
+        Some(went)
+    }
+
     /// [`route_classic`] for a request that holds its prompt as text and no
     /// token ids, as a request the HTTP router did not tokenize does. A
     /// function of its own, so that a request of token ids runs the code it
@@ -710,7 +848,7 @@ pub mod bench_support {
             Stated::nothing,
             answer,
         );
-        if turn(hold).is_some() {
+        if turn(hold, policies).is_some() {
             return None;
         }
         let pair = pair.ok()?;
@@ -720,12 +858,13 @@ pub mod bench_support {
         // disabled: a plain guard of its worker under the route's key, made
         // ahead of the send, and the send said where the prefill goes out.
         let handed_on = |pair: PlacedPair| {
-            let (prefill, unsent) = pair.prefill.unsent();
-            ((prefill, pair.decode), unsent)
+            let (prefill, unsent, count) = pair.prefill.unsent();
+            ((prefill, pair.decode), unsent, count)
         };
         let ((_prefill, decode), ahead) =
             hold_unbounded(pair, key, |pair| &pair.prefill, handed_on);
-        let prefill = ahead.sent();
+        let (prefill, count) = ahead.sent();
+        count.count();
         // The decode's guard as a pair route makes it: ahead of the decode's
         // send, and sent behind the prefill.
         let decode_guard = decode.ahead(key);
@@ -789,13 +928,17 @@ pub mod bench_support {
             }
             Ended::Streamed => {
                 let guard = worker.into_guard(key);
+                // The route's test where it wrote the stream's body: a
+                // stream whose worker it asked for the usage frame is
+                // scanned whoever reads.
+                let keeps = asks_frame(true, policies);
                 // The route makes the reader's test on the handle as it
                 // made it. The handle then moves to the relay, shown to an
                 // opaque reader as a route hands it to another task, and
                 // the relay reports.
                 let asked = RequestEnd::of(black_box(&guard));
-                if usage::end_takes(&asked, policies.callers()) {
-                    scanned(&asked, policies);
+                if keeps || usage::end_takes(&asked, policies.callers()) {
+                    scanned(&asked, policies, keeps);
                 }
                 let reader = black_box(asked);
                 reader.report(200, || true);
@@ -805,6 +948,9 @@ pub mod bench_support {
             Ended::Kept | Ended::Answer => {
                 let guard = worker.guard_keeping_end(key);
                 black_box(&guard);
+                // The route's test where it wrote the body: a request that
+                // does not stream pays the test of its stream word.
+                asks_frame(false, policies);
                 // One test tells the form from its control, as before: the
                 // form reads its whole answer behind the guard, then
                 // reports through the answer it keeps.
@@ -859,7 +1005,7 @@ pub mod bench_support {
                 }
                 black_box((&guards, &stream, *read));
                 if end == Ended::Stopped {
-                    stream.abort_past_stop(|| (0, 0));
+                    stream.abort_past_stop(|| (0, 0, 0));
                 } else {
                     drop(stream);
                 }
@@ -908,17 +1054,21 @@ pub mod bench_support {
         let key = policies.sticky_key(None, None);
         // The two loads as [`route_pair`] holds them.
         let handed_on = |pair: PlacedPair| {
-            let (prefill, unsent) = pair.prefill.unsent();
-            ((prefill, pair.decode), unsent)
+            let (prefill, unsent, count) = pair.prefill.unsent();
+            ((prefill, pair.decode), unsent, count)
         };
         let ((_prefill, decode), ahead) =
             hold_unbounded(pair, key, |pair| &pair.prefill, handed_on);
-        let prefill = ahead.sent();
+        let (prefill, count) = ahead.sent();
+        count.count();
         let decode_guard = decode.ahead(key);
         let decode_guard = decode.sent(decode_guard);
         black_box((&prefill, &decode_guard));
         match end {
             Ended::Answer => {
+                // The route's test where it built the sides: a pair that
+                // does not stream pays the test of its stream word.
+                asks_frame(false, policies);
                 prefill.end().report(200, || true);
                 // The decode's whole answer is read for its usage through
                 // the handle its report goes through. The route makes the
@@ -931,13 +1081,16 @@ pub mod bench_support {
                 reader.report(200, || false);
             }
             Ended::Streamed => {
+                // The route's test where it built the sides: a decode it
+                // asked for the usage frame is scanned whoever reads.
+                let keeps = asks_frame(true, policies);
                 prefill.end().report(200, || true);
                 // The decode's reader: the route's test on the handle as it
                 // made it, then the handle's move to the relay, which
                 // reports.
                 let asked = RequestEnd::of(&decode_guard);
-                if usage::end_takes(&asked, policies.callers()) {
-                    scanned(&asked, policies);
+                if keeps || usage::end_takes(&asked, policies.callers()) {
+                    scanned(&asked, policies, keeps);
                 }
                 let reader = black_box(asked);
                 reader.report(200, || true);

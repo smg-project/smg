@@ -3,10 +3,11 @@
 //! server configuration assembled from the flags (`CliArgs::configure`).
 //! The parent module declares the argument structs that clap builds.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, io};
 
 use rand::{distr::Alphanumeric, RngExt};
 use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, JwtConfig, Role};
+use smg_grand_central::document::operator::MAX_DOCUMENT_BYTES;
 use smg_mesh::{MTLSConfig, MeshServerConfig};
 use smg_service_discovery::RuntimeDiscoveryConfig;
 use smg_worker::identity::{
@@ -29,7 +30,7 @@ use crate::{
         validate_mesh_server_name, CacheIndexKind, CircuitBreakerConfig, ConfigError, ConfigResult,
         ConsulDiscoveryConfig, DiscoveryConfig, FileDiscoveryConfig, HealthCheckConfig,
         HistoryBackend, KubernetesDiscoveryConfig, ManualAssignmentMode, MemoryConfig,
-        MetricsConfig, OracleConfig, ParserChoice, PdPairingMode, PdReadinessConfig, PolicyConfig,
+        MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
         PostgresConfig, ReadinessRoleConfig, RedisConfig, RetryConfig, RouterConfig,
         RouterConfigBuilder, RoutingKeyOverrideConfig, RoutingMode, SchemaConfig,
         SlurmDiscoveryConfig, TokenizerCacheConfig, TraceConfig,
@@ -236,14 +237,26 @@ impl CliArgs {
         }
     }
 
-    /// Discovery turns IGW on unless the operator selected the native SGLang EPD pipeline.
-    /// Returns whether this call turned it on.
-    pub(crate) fn enable_igw_for_discovery(&mut self) -> bool {
-        let enable = self.selected_discovery_provider().is_some()
-            && !self.routing.enable_igw
-            && !self.is_sglang_epd();
-        self.routing.enable_igw |= enable;
-        enable
+    /// Discovery and controllers can supply gRPC workers even when no startup URL names one.
+    /// Keep native SGLang EPD on its own router and let validation reject a
+    /// provider-only gateway under a controller.
+    pub(super) fn igw_mode(&self) -> (bool, Option<&'static str>) {
+        if self.routing.enable_igw || self.is_sglang_epd() {
+            return (self.routing.enable_igw, None);
+        }
+        let why = if self.selected_discovery_provider().is_some() {
+            "service discovery is turned on"
+        } else if self.routing.grand_central_address.is_some()
+            && !matches!(
+                self.model.backend,
+                Some(Backend::Openai | Backend::Anthropic | Backend::Gemini)
+            )
+        {
+            "the gateway follows its controller's worker list (--grand-central-address)"
+        } else {
+            return (false, None);
+        };
+        (true, Some(why))
     }
 
     /// The `key=value` entries of a discovery label selector as a map. One
@@ -848,8 +861,9 @@ impl CliArgs {
                      the listed workers register first and the discovered ones join them"
                 ),
             ),
-            // Grand Central reads the file's classes for a request's
-            // priority band, with the scheduler on or off.
+            // Under Grand Central the spec built from the flags takes the
+            // file's classes as its tenants' caps, with the scheduler on
+            // or off.
             (
                 self.serving.priority_scheduler_config.is_some()
                     && !self.serving.priority_scheduler_enabled
@@ -887,11 +901,9 @@ impl CliArgs {
         }
     }
 
-    /// The routing mode the flags select. A vendor backend (`--backend
-    /// openai|anthropic|gemini`) routes to that vendor whatever else is set;
-    /// otherwise `--epd-disaggregation` wins over `--pd-disaggregation`, and
-    /// neither is the regular mode over `--worker-urls`. IGW mode does not
-    /// change the routing mode: it only affects router initialization.
+    /// A provider backend takes precedence over EPD, then PD, then regular
+    /// routing over `--worker-urls`. IGW adds routers and policy bindings
+    /// without changing the configured mode.
     fn routing_mode(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1158,7 +1170,13 @@ impl CliArgs {
     /// start's assembly builds on the routing part and `--print-policy-spec`
     /// converts it alone, so the two read one routing part. No file is read
     /// here.
+    ///
+    /// The part holds what the document's caps are read from as well
+    /// (`RouterConfig::policy_document`): the priority scheduler's default
+    /// class, the path of its file, and whether the tenant header is
+    /// trusted. The file is read where the document is built.
     fn routing_part(&self, mode: RoutingMode) -> ConfigResult<RouterConfigBuilder> {
+        let (enable_igw, _) = self.igw_mode();
         let connection_mode = self.effective_connection_mode(&mode);
         let startup_worker_runtime_type =
             self.effective_startup_worker_runtime_type(connection_mode);
@@ -1167,9 +1185,10 @@ impl CliArgs {
             .connection_mode(connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .policy(self.routing_policy())
+            .grand_central_answer_wait_ms(self.routing.grand_central_answer_wait_ms)
             .cache_boundaries(self.routing.cache_boundaries.clone())
             .maybe_discovery(self.discovery_config()?)
-            .igw(self.routing.enable_igw)
+            .igw(enable_igw)
             .dp_aware(self.routing.dp_aware)
             .worker_warmup(
                 self.routing.worker_warmup_secs,
@@ -1186,6 +1205,11 @@ impl CliArgs {
             .worker_overload_token_usage(Some(self.routing.worker_overload_token_usage))
             .worker_overload_shed(self.routing.worker_overload_shed)
             .tenant_header_name(&self.serving.tenant_header_name)
+            .trust_tenant_header(self.serving.trust_tenant_header)
+            .priority_scheduler_default_max_class(
+                self.serving.priority_scheduler_default_max_class.clone(),
+            )
+            .priority_scheduler_config(self.serving.priority_scheduler_config.clone())
             .pd_pairing_mode(
                 PdPairingMode::parse(&self.routing.pd_pairing_mode).unwrap_or_default(),
             )
@@ -1269,6 +1293,7 @@ impl CliArgs {
             .header_read_timeout_secs(self.serving.header_read_timeout_secs)
             .idle_connection_timeout_secs(self.serving.idle_connection_timeout_secs)
             .max_connections(self.serving.max_connections)
+            .enable_responses_websocket(self.serving.enable_responses_websocket)
             .admin_max_connections(self.serving.admin_max_connections)
             .request_timeout_secs(self.serving.request_timeout_secs)
             .grpc_request_timeout_secs(self.serving.grpc_request_timeout_secs)
@@ -1318,10 +1343,6 @@ impl CliArgs {
             .prefill_queue_size(self.workers.prefill_queue_size)
             .prefill_queue_timeout_secs(self.workers.prefill_queue_timeout_secs)
             .priority_scheduler_enabled(self.serving.priority_scheduler_enabled)
-            .priority_scheduler_default_max_class(
-                self.serving.priority_scheduler_default_max_class.clone(),
-            )
-            .priority_scheduler_config(self.serving.priority_scheduler_config.clone())
             .priority_scheduler_tenant_metric_top_n(
                 self.serving.priority_scheduler_tenant_metric_top_n,
             )
@@ -1362,7 +1383,6 @@ impl CliArgs {
                 l1_max_memory: self.model.tokenizer_cache_l1_max_memory,
             })
             .disable_tokenizer_autoload(self.model.disable_tokenizer_autoload)
-            .parser(ParserChoice::parse(&self.model.parser).unwrap_or_default())
             .history_backend(history_backend)
             .memory_config(MemoryConfig {
                 max_responses: self.model.history_memory_max_responses,
@@ -1387,7 +1407,6 @@ impl CliArgs {
                 (!self.serving.storage_context_headers.is_empty())
                     .then(|| Self::parse_selector(&self.serving.storage_context_headers)),
             )
-            .trust_tenant_header(self.serving.trust_tenant_header)
             .maybe_rate_limit_tokens_per_second(self.serving.rate_limit_tokens_per_second)
             .max_background_responses(self.serving.max_background_responses)
             .maybe_model_path(self.model.model_path.as_ref())
@@ -1423,7 +1442,17 @@ impl CliArgs {
             .maybe_server_cert_and_key(
                 self.integrations.tls_cert_path.as_ref(),
                 self.integrations.tls_key_path.as_ref(),
+            )
+            .add_server_client_ca_paths(self.integrations.tls_client_ca_paths.clone())
+            .maybe_server_client_auth(
+                self.integrations
+                    .tls_client_auth
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()?,
             );
+        #[cfg(feature = "gateway-api")]
+        let builder = builder.gateway_api(self.gateway_api.to_config());
 
         builder.build()
     }
@@ -1492,8 +1521,8 @@ impl CliArgs {
     /// built [`RoutingMode`]: IGW first, then the OpenAI and Anthropic
     /// backends, then the disaggregated modes, then the backend's name
     /// (`--backend gemini` is labelled `Regular (gemini)`, as it always was).
-    fn banner_mode(&self) -> String {
-        if self.routing.enable_igw {
+    fn banner_mode(&self, enable_igw: bool) -> String {
+        if enable_igw {
             "IGW (Inference Gateway)".to_string()
         } else if matches!(self.model.backend, Some(Backend::Openai)) {
             "OpenAI Backend".to_string()
@@ -1520,15 +1549,19 @@ impl CliArgs {
     )]
     pub(crate) fn announce(
         &self,
-        igw_enabled_for_discovery: bool,
         prefill_urls: &[(String, Option<u16>)],
         encode_urls: &[(String, Option<u16>)],
     ) {
-        if igw_enabled_for_discovery {
-            println!("INFO: IGW mode automatically enabled because service discovery is turned on");
+        let (enable_igw, automatic_reason) = self.igw_mode();
+        if let Some(why) = automatic_reason {
+            println!("INFO: IGW mode automatically enabled because {why}");
         }
-        version::print_banner(&self.routing.host, self.routing.port, &self.banner_mode());
-        if self.routing.enable_igw {
+        version::print_banner(
+            &self.routing.host,
+            self.routing.port,
+            &self.banner_mode(enable_igw),
+        );
+        if enable_igw {
             return;
         }
         println!("{}", self.policy_line());
@@ -1537,11 +1570,11 @@ impl CliArgs {
         }
     }
 
-    /// The banner's policy line: the document where one decides, else the
+    /// The banner's policy line: the spec where one decides, else the
     /// policy the line means.
     fn policy_line(&self) -> String {
         match &self.routing.policy_spec {
-            Some(path) => format!("Policy: document {path}"),
+            Some(path) => format!("Policy: spec {path}"),
             None => format!("Policy: {}", self.routing_policy().name()),
         }
     }
@@ -1600,9 +1633,10 @@ impl CliArgs {
     /// The routing part of a command line alone, as a configuration, checked
     /// by the validator's rules for that part
     /// ([`RouterConfigBuilder::build_routing`]). It reads the command line
-    /// and no file: no secret, no key and no store address. A start checks
-    /// the rest of the line, and it alone resolves a Consul address and the
-    /// Consul environment.
+    /// and no file: no secret, no key and no store address. The priority
+    /// scheduler's file is named here and read where the document is built.
+    /// A start checks the rest of the line, and it alone resolves a Consul
+    /// address and the Consul environment.
     fn routing_config(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1623,6 +1657,18 @@ impl CliArgs {
     /// the line is read alone ([`Self::routing_config`]). Nothing is bound
     /// or spawned.
     ///
+    /// The document holds the caps that a start's document takes of the
+    /// priority scheduler's settings
+    /// (`RouterConfig::policy_document_or_unread`), so the scheduler's
+    /// file is the one file read, once, where the line names it.
+    /// Where those settings cannot be read, a start under the scheduler
+    /// refuses the line, and a start without it warns and runs with no cap.
+    /// The print refuses such a line with the setting by its name: a
+    /// document without the caps is not the one that the line means.
+    /// It refuses a document larger than the reader of `--policy-spec`
+    /// takes too, by its size and that bound: such a print could not be
+    /// read back.
+    ///
     /// The stock stages are this gateway's own table of them
     /// (`RouterConfig::stage_table`), which says that a gateway lends its
     /// ring: the print is the document a gateway's own process runs. A
@@ -1638,18 +1684,40 @@ impl CliArgs {
         prefill_urls: Vec<(String, Option<u16>)>,
         encode_urls: Vec<(String, Option<u16>)>,
     ) -> PolicySpecPrint {
-        let config = match self.routing_config(prefill_urls, encode_urls) {
+        PolicySpecPrint::of(self.routing_config(prefill_urls, encode_urls))
+    }
+}
+
+impl PolicySpecPrint {
+    /// The answer for the routing part of a configuration, or for the
+    /// refusal of its assembly. A command line's own routing part is one
+    /// such ([`CliArgs::policy_spec_print`]). A host that reads a command
+    /// line of its own brings its own ([`crate::print_policy_spec`]).
+    pub(crate) fn of(routing: ConfigResult<RouterConfig>) -> Self {
+        let config = match routing {
             Ok(config) => config,
             Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
         };
-        let document = match config.policy_document() {
-            Ok(document) => document,
-            Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
+        let document = match config.policy_document_or_unread() {
+            Ok(Ok(document)) => document,
+            Ok(Err(refusal)) => return PolicySpecPrint::Refused(refusal.to_string()),
+            Err(unread) => return PolicySpecPrint::Refused(unread.to_string()),
         };
         let yaml = match serde_yaml::to_string(&document) {
             Ok(yaml) => yaml,
             Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
         };
+        // The reader of `--policy-spec` takes a file of so many bytes at the
+        // most. A larger print could not be read back, so it is refused by
+        // its size and that bound: each tenant of the priority scheduler's
+        // file is an entry of the document.
+        let size = u64::try_from(yaml.len()).unwrap_or(u64::MAX);
+        if size > MAX_DOCUMENT_BYTES {
+            let entries = document.tenants.len();
+            return PolicySpecPrint::Refused(format!(
+                "the policy spec that this line means is {size} bytes, and `--policy-spec` reads a file of {MAX_DOCUMENT_BYTES} bytes at the most: it holds {entries} entries under `tenants`"
+            ));
+        }
         // A document this gateway's check refuses is still the one the flags
         // mean: it prints, with the check's word for what it refuses.
         match config.hosted_policy(&document, &config.stage_table(None)) {
@@ -1672,11 +1740,20 @@ pub(crate) enum PolicySpecPrint {
     /// sentence. The answer is a failure.
     DocumentRefused { document: String, refusal: String },
     /// No document, and why in one sentence: the configuration's own
-    /// refusal, or the setting no document says.
+    /// refusal, the priority scheduler's setting that cannot be read, or the
+    /// setting no document says.
     Refused(String),
 }
 
 impl PolicySpecPrint {
+    pub(super) fn write_document(&self, mut out: impl io::Write) -> io::Result<()> {
+        if let Some(document) = self.document() {
+            out.write_all(document.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
     /// The document as YAML, where the command line has one.
     pub(crate) fn document(&self) -> Option<&str> {
         match self {

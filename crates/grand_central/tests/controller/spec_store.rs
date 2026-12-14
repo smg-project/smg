@@ -1,4 +1,4 @@
-//! The policy spec's store source end to end (design 4.6): this package's
+//! The policy spec's store source end to end (design 10.1): this package's
 //! binary started on a spec store, an empty directory, on ephemeral ports,
 //! and handed its document by the generated client on the control listener.
 //! Before any apply the start reads ready and a decision is shed, declined
@@ -116,17 +116,17 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
         .await
         .expect("a session opens")
         .into_inner();
-    let hello = Hello {
-        gateway_id: "gateway-a".to_owned(),
-        protocol_min: 2,
-        protocol_max: 2,
-        ..Hello::default()
-    };
+    let mut hello = Hello::default();
+    "gateway-a".clone_into(&mut hello.gateway_id);
+    hello.protocol_min = 2;
+    hello.protocol_max = 2;
     frames
-        .send(GatewayFrame {
-            seq: 0,
-            term_floor: 0,
-            frame: Some(gateway_frame::Frame::Hello(hello)),
+        .send({
+            let mut built = GatewayFrame::default();
+            built.seq = 0;
+            built.term_floor = 0;
+            built.frame = Some(gateway_frame::Frame::Hello(hello));
+            built
         })
         .await
         .expect("the session takes the Hello");
@@ -146,16 +146,18 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
         .expect("a present gateway's stream opens")
         .into_inner();
     requests
-        .send(DecideRequest {
-            request_id: vec![1],
-            facts: Some(RequestFacts {
-                model: "model-a".to_owned(),
-                budget_micros: 5_000_000,
-                ..RequestFacts::default()
-            }),
-            constraints: None,
-            again: false,
-            ..Default::default()
+        .send({
+            let mut decide_request = DecideRequest::default();
+            decide_request.request_id = vec![1];
+            decide_request.facts = Some({
+                let mut request_facts = RequestFacts::default();
+                "model-a".clone_into(&mut request_facts.model);
+                request_facts.budget_micros = 5_000_000;
+                request_facts
+            });
+            decide_request.constraints = None;
+            decide_request.again = false;
+            decide_request
         })
         .await
         .expect("the stream takes the request");
@@ -169,7 +171,11 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
 /// One `RollbackPolicySpec` call on the control listener, as `operator-a`.
 async fn rollback(replica: &Replica, generation: u64) -> Result<ApplyResult, Status> {
     let mut client = control(replica).await?;
-    let call = client.rollback_policy_spec(as_operator(RollbackRequest { generation }));
+    let call = client.rollback_policy_spec(as_operator({
+        let mut rollback_request = RollbackRequest::default();
+        rollback_request.generation = generation;
+        rollback_request
+    }));
     inside("the rollback call's answer", call)
         .await
         .map(Response::into_inner)
@@ -179,10 +185,8 @@ async fn rollback(replica: &Replica, generation: u64) -> Result<ApplyResult, Sta
 /// `operator-a`.
 async fn status(replica: &Replica) -> Result<SpecStatus, Status> {
     let mut client = control(replica).await?;
-    let request = SnapshotRequest {
-        slices: vec![Slice::Spec.into()],
-        ..SnapshotRequest::default()
-    };
+    let mut request = SnapshotRequest::default();
+    request.slices = vec![Slice::Spec.into()];
     let call = client.get_snapshot(as_operator(request));
     let answer = inside("the snapshot call's answer", call).await?;
     Ok(answer.into_inner().spec.expect("the spec slice"))
@@ -406,6 +410,51 @@ async fn an_enforce_on_a_spec_store_runs_and_a_start_runs_it_again() {
     assert_eq!(told.retained, [1, 2, 3]);
 }
 
+/// A start on a store whose newest generation does not validate runs the
+/// newest one that does. The refused one is counted and logged once, by
+/// its number, and stays on file. The next apply is numbered above it, and
+/// a rollback to it is refused by its field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_runs_the_newest_stored_generation_that_validates() {
+    let dir = tempfile::tempdir().expect("a directory");
+    fs::write(dir.path().join(name(1)), LEAST_LOAD).expect("a generation on file");
+    fs::write(dir.path().join(name(2)), unweighed()).expect("a generation on file");
+    let replica = start("store-refused", dir.path());
+    let stands = answers(&replica, 1).await;
+    assert_eq!(stands.document, LEAST_LOAD.as_bytes());
+    let metrics = page(&replica, "/metrics", Some("smg_policy_spec_generation 1")).await;
+    let rejected = "smg_policy_spec_apply_total{result=\"rejected\"} 1";
+    assert!(metrics.lines().any(|line| line == rejected), "{metrics}");
+    let refusal = |line: &&str| {
+        line.contains("policy spec rejected: the running generation stays")
+            && line.contains("generation 2: ")
+            && line.contains("profiles.default.score[0]")
+    };
+    let told_once = |replica: &Replica| replica.log().lines().filter(refusal).count() == 1;
+    assert!(replica.logs(told_once).await, "{}", replica.log());
+    let told = status(&replica).await.expect("the leader's status");
+    assert_eq!((told.generation, told.retained), (1, vec![2]));
+
+    let led = until(
+        || apply(&replica, ApplyMode::Enforce, RANDOM),
+        Result::is_ok,
+    );
+    let next = led.await.expect("the leader answers").expect("a verdict");
+    assert!(next.accepted, "{next:?}");
+    assert_eq!(next.generation, 3);
+    let back = rollback(&replica, 2).await.expect("a verdict");
+    assert!(!back.accepted, "{back:?}");
+    let [issue] = back.issues.as_slice() else {
+        panic!("one issue: {back:?}")
+    };
+    assert!(
+        issue.field_path.starts_with("profiles.default.score[0]"),
+        "{issue:?}"
+    );
+    let kept = BTreeSet::from([name(1), name(2), name(3)]);
+    assert_eq!(on_file(dir.path()), kept);
+}
+
 /// A start on a directory another controller holds waits for that one to
 /// stop, as a pod replaced outside an upgrade starts beside the one it
 /// replaces. One still held at the end of its wait exits, naming why, and
@@ -484,6 +533,7 @@ profiles:
     pick: random
   next:
     pick: random
+tenants: { acme: {} }
 bindings:
   - profile: live
     canary:
@@ -511,12 +561,9 @@ async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile_and_of_a_
     assert!(would.accepted, "{would:?}");
     let paired = CANARY.replace(
         "  - profile: live\n",
-        "  - plan: pd-pair\n    profiles: { prefill: live, decode: live }\n",
+        "  - plan: pd-pair\n    profile: { prefill: live, decode: live }\n",
     );
-    let paired = paired.replace(
-        "      profile: next\n",
-        "      profiles: { decode: next }\n",
-    );
+    let paired = paired.replace("      profile: next\n", "      profile: { decode: next }\n");
     let would = apply(&replica, ApplyMode::DryRun, &paired).await;
     let would = would.expect("a verdict");
     assert!(would.accepted, "{would:?}");

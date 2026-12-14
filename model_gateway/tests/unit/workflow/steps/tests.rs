@@ -268,20 +268,14 @@ async fn an_unknown_parser_override_fails_the_registration_and_writes_no_worker(
     use wfaas::{StepStatus, WorkflowEngine, WorkflowId, WorkflowStatus};
 
     use crate::{
-        app_context::testing::app_context_for_tests, config::ParserChoice,
-        routers::common::snapshot::WorkerRegistry,
+        app_context::testing::app_context_for_tests, routers::common::snapshot::WorkerRegistry,
     };
 
     let config = RouterConfig {
-        parser: ParserChoice::Legacy,
         ..config_with(1, 1)
     };
     let registry = Arc::new(WorkerRegistry::new());
-    let host = app_context_for_tests(
-        config.clone(),
-        Arc::clone(&registry),
-        Some(tool_parser::ParserFactory::default()),
-    );
+    let host = app_context_for_tests(config.clone(), Arc::clone(&registry));
     let engine = WorkflowEngine::new();
     engine
         .register_workflow(create_worker_registration_workflow(&config))

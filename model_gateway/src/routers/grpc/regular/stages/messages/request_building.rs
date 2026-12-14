@@ -200,7 +200,7 @@ impl BuildStage for MessageRequestBuildingStage {
             multimodal_data,
             self.settings,
         )?;
-        spec.reasoning_in_prefill = require_reasoning;
+
         spec.prompt_tokens = prompt_tokens;
         // The selected worker's window, for the stop reason of a `length`
         // finish (`MessagesResponseSpec::length_stop_reason`).
@@ -210,7 +210,6 @@ impl BuildStage for MessageRequestBuildingStage {
             .as_ref()
             .and_then(|workers| selection_context_length(workers, &ctx.input.model_id));
         spec.symphony = assignment;
-        spec.parser_names.clone_from(&ctx.state.parser_names);
         Ok(BuildOutput {
             plan,
             spec: ResponseSpec::Messages(spec),

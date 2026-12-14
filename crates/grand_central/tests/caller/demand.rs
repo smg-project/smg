@@ -100,7 +100,7 @@ fn failing_at(failing: String) -> impl Fn(&dyn Worker) -> u16 + Send + Sync + 's
 /// its plan's wire: `stated_facts` and the `demands` of `place_request`
 /// (`model_gateway/src/routers/common/place_request.rs`). Its case is
 /// `the_engine_keeps_a_pinned_retry_on_its_runtime_and_transport`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_retry_stays_on_the_wire_of_its_first_worker() {
     for (wire, another) in [
@@ -140,8 +140,9 @@ fn a_retry_stays_on_the_wire_of_its_first_worker() {
 ///
 /// The gateway narrows a pinned request's pool to its wire, and lets the
 /// workers it tried step aside while another is left. Its case is
-/// `a_pinned_wire_narrows_to_its_runtime_and_transport`, and the `untried`
-/// list of `select_pass` is where they step aside
+/// `a_pinned_wire_narrows_to_its_runtime_and_transport`
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`), and the
+/// `untried` list of `select_pass` is where they step aside
 /// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_wire_with_one_worker_keeps_it_for_the_retry() {
@@ -168,7 +169,7 @@ fn a_wire_with_one_worker_keeps_it_for_the_retry() {
 /// The gateway's pinned request has no answer where no worker of its pool is
 /// on the wire: its case
 /// `the_engine_keeps_a_pinned_retry_on_its_runtime_and_transport`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_wire_with_no_worker_left_leaves_the_retry_no_endpoint() {
     let fleet = singles(&[GRPC, HTTP, OTHER]);
@@ -207,7 +208,7 @@ fn a_wire_with_no_worker_left_leaves_the_retry_no_endpoint() {
 ///
 /// The gateway holds a pinned pair's two sides to the retained wire: its case
 /// `a_pinned_pair_keeps_the_retained_runtime_and_transport`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_pairs_retry_holds_both_sides_to_its_wire() {
     let fleet = [

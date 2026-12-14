@@ -110,13 +110,32 @@ job is skipped, and its first step says why when it is reached anyway),
 module tags and its GitHub pre-release. The nightly prerelease and the CI images are unchanged by
 this process.
 
+To backfill the gateway image for an existing **final** release (`vX.Y.Z`), use
+the current build workflow. To validate both platforms before publishing, add
+`-f dry_run=true`. For a workflow PR, select its branch with `--ref` when
+running that build-only validation.
+
+```bash
+gh workflow run release-docker.yml --ref main -f gateway_release_tag=v1.15.0
+```
+
+The workflow checks out the release tag, verifies its package version, and
+publishes the amd64 and arm64 gateway image under that version on Docker Hub
+and GHCR.
+
+For v1.15.0, the merge of #10746 into `main` by `slin1237` dispatches this
+command once. If merge details are delayed, the check retries and reports a
+failure if GitHub still cannot confirm them. Rerun the failed check once the
+merge details are available. If a previous dispatch has an uncertain outcome,
+inspect the release runs before starting another publication.
+
 ## The gate
 
 A candidate or a final is tagged when, on the branch head:
 
 1. CI is green on the head commit itself: a successful run of the `PR Test (SMG)` matrix for
-   that commit (it runs on every push to `release/**` and every pull request against it, as for
-   `main`; a documentation-only merge runs none, so `make release-check` names the dispatch,
+   that commit (it runs on every push to `release/**` and every pull request against it, while
+   `main` runs on a 6-hour schedule and every pull request; a documentation-only merge runs none, so `make release-check` names the dispatch,
    `gh workflow run pr-test-rust.yml --ref release/<x.y>`). A bump commit changes nothing but
    version strings (`scripts/ci_version_only.py` is the judge), so the workflow lets it inherit
    the GPU lanes, the card tier, from the commit it was made on when that commit's push or

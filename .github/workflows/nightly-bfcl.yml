@@ -58,11 +58,15 @@ on:
         required: false
         default: ""
       smg_tool_parser:
-        description: "Override SMG --tool-call-parser; empty = matrix default (empty also = SMG auto-detect)"
+        description: "Override the SMG format table; empty = matrix default"
         required: false
         default: ""
       reasoning_parser:
-        description: "Override reasoning parser for BOTH arms; empty = matrix defaults"
+        description: "Reasoning parser override for both arms unless smg_reasoning_parser is set"
+        required: false
+        default: ""
+      smg_reasoning_parser:
+        description: "Override the SMG reasoning format when its name differs from vLLM's"
         required: false
         default: ""
       run_timeout:
@@ -169,7 +173,7 @@ jobs:
                "gpu_a": "0,1", "gpu_b": "2,3",
                "model": "Qwen/Qwen3.8-27B", "bfcl_model": "Qwen/Qwen3.8-27B-FC",
                "vllm_tool": "qwen3_xml", "vllm_reason": "qwen3",
-               "smg_tool": "qwen_xml", "smg_reason": "qwen3",
+               "smg_tool": "qwen3_tagged", "smg_reason": "",
                "vllm_extra": "", "gpu_mem": "0.85", "startup_timeout": "600",
                # Slowest healthy leg: 4441 cases took 4h02m per arm on 2026-08-05
                # (measured on Qwen3.6-27B; cap carried over — same size/arch class).
@@ -188,7 +192,7 @@ jobs:
               # Concurrent TP=4 per arm (0-3 + 4-7).
               # DeepSeek-V4.1-Flash is ~765GB on disk (552B backbone + 196B int8 Engram,
               # all GPU-resident), so it outgrows a TP=4 half-node and runs SEQUENTIAL
-              # on the whole node (the only such leg). SMG: deepseek_v41 tool/reasoning parsers
+              # on the whole node. SMG uses the deepseek_v4.1 table
               # + native renderer (#2524/#2525/#2527). vLLM: V4.1 landed in 0.30.0
               # (vllm-project/vllm#56208 + #56228 + #56214, 2026-09-10/11), so the CI
               # pin now has it. This leg still installs the per-commit main wheel it
@@ -198,7 +202,7 @@ jobs:
                "gpu_a": "0,1,2,3,4,5,6,7", "gpu_b": "",  # sequential: arm B reuses GPU_A (whole node)
                "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "bfcl_model": "deepseek-ai/DeepSeek-V4.1-Flash-1017-FC",
                "vllm_tool": "deepseek_v41", "vllm_reason": "deepseek_v41",
-               "smg_tool": "deepseek_v41", "smg_reason": "deepseek_v41",
+               "smg_tool": "deepseek_v4.1", "smg_reason": "",
                # No kv-cache/block-size flags: vLLM's V4.1 sparse-MLA path maps
                # --kv-cache-dtype auto -> fp8_ds_mla and picks the kernel block size
                # itself (128 on Blackwell); V4's --block-size 256 no longer matches.
@@ -241,13 +245,12 @@ jobs:
               # (vllm-project/recipes models/zai-org/GLM-5.3-Flash.yaml): glm47/glm45,
               # --kv-cache-dtype fp8 on Blackwell, FlashInfer >=0.6.18. Support is on
               # vLLM main only (vllm-project/vllm#53906, 2026-09-03), so it reuses the
-              # deepseek-v4.1 leg's per-commit main wheel. SMG passes glm47_moe
-              # explicitly (org-prefixed served name won't auto-detect).
+              # deepseek-v4.1 leg's per-commit main wheel. SMG selects the registered glm table explicitly.
               {"name": "glm-5.3-flash", "runner": "blackwell", "tp": 4,
                "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
                "model": "zai-org/GLM-5.3-Flash", "bfcl_model": "zai-org/GLM-5.3-Flash-FC",
                "vllm_tool": "glm47", "vllm_reason": "glm45",
-               "smg_tool": "glm47_moe", "smg_reason": "glm45",
+               "smg_tool": "glm", "smg_reason": "",
                "vllm_extra": "--trust-remote-code --kv-cache-dtype fp8",
                "vllm_commit": "a31ec3a68bbbedd4b5d59490c762bcf32abf1a17",
                "vllm_version": "0.29.1rc1.dev185+ga31ec3a68",
@@ -281,7 +284,7 @@ jobs:
                "image": amd_image, "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
                "model": "Qwen/Qwen3.8-27B", "bfcl_model": "Qwen/Qwen3.8-27B-FC",
                "vllm_tool": "qwen3_xml", "vllm_reason": "qwen3",
-               "smg_tool": "qwen_xml", "smg_reason": "qwen3",
+               "smg_tool": "qwen3_tagged", "smg_reason": "",
                "vllm_extra": "--attention-backend ROCM_AITER_FA",
                "vllm_env": "VLLM_ROCM_USE_AITER=1",
                "gpu_mem": "0.85", "startup_timeout": "900",
@@ -301,7 +304,7 @@ jobs:
                "image": amd_nightly_rocm100_image, "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
                "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "bfcl_model": "deepseek-ai/DeepSeek-V4.1-Flash-1017-FC",
                "vllm_tool": "deepseek_v41", "vllm_reason": "deepseek_v41",
-               "smg_tool": "deepseek_v41", "smg_reason": "deepseek_v41",
+               "smg_tool": "deepseek_v4.1", "smg_reason": "",
                "vllm_extra": '--tokenizer-mode deepseek_v41 --trust-remote-code --moe-backend aiter --engram-config {"cpu_offload":true} --compilation-config {"cudagraph_mode":"FULL_DECODE_ONLY"}',
                "vllm_env": "VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 AITER_TRITON_LOG_LEVEL=ERROR VLLM_USE_BREAKABLE_CUDAGRAPH=0 VLLM_ENGINE_READY_TIMEOUT_S=3600",
                # 765GB load + first-run kernel JIT, as on the Blackwell leg.
@@ -344,7 +347,7 @@ jobs:
                "image": amd_nightly_image, "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
                "model": "zai-org/GLM-5.3-Flash", "bfcl_model": "zai-org/GLM-5.3-Flash-FC",
                "vllm_tool": "glm47", "vllm_reason": "glm45",
-               "smg_tool": "glm47_moe", "smg_reason": "glm45",
+               "smg_tool": "glm", "smg_reason": "",
                "vllm_extra": "--trust-remote-code --attention-backend ROCM_AITER_MLA_SPARSE --max-num-seqs 512",
                "vllm_env": "VLLM_ROCM_USE_AITER=1 VLLM_ENGINE_READY_TIMEOUT_S=3600",
                # FP8 load + KDA/sparse-MLA kernel JIT, as on the Blackwell leg.
@@ -486,7 +489,7 @@ jobs:
           BFCL_VLLM_TOOL_PARSER: ${{ github.event.inputs.vllm_tool_parser || matrix.vllm_tool }}
           BFCL_SMG_TOOL_PARSER: ${{ github.event.inputs.smg_tool_parser || matrix.smg_tool }}
           BFCL_VLLM_REASONING_PARSER: ${{ github.event.inputs.reasoning_parser || matrix.vllm_reason }}
-          BFCL_SMG_REASONING_PARSER: ${{ github.event.inputs.reasoning_parser || matrix.smg_reason }}
+          BFCL_SMG_REASONING_PARSER: ${{ github.event.inputs.smg_reasoning_parser || github.event.inputs.reasoning_parser || matrix.smg_reason }}
           BFCL_VLLM_EXTRA: ${{ matrix.vllm_extra }}
           # Engine env vars for both arms' vLLM processes (empty for most legs).
           BFCL_VLLM_ENV: ${{ matrix.vllm_env }}

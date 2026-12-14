@@ -250,6 +250,10 @@ fn a_seek_decode_enters_the_stream_at_the_position_and_keeps_its_timestamps() {
             "-ss",
             "1791.666667",
             "-copyts",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            CLIENT_FILE_FORMATS,
             "-i"
         ]
     );

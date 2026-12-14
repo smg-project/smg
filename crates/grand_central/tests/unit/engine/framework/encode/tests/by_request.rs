@@ -5,7 +5,7 @@
 //! Its items are placed by that binding's encode profile.
 
 use super::*;
-use crate::{engine::view::Header, stages::StageRegistry};
+use crate::{document::spec::ProfileNames, engine::view::Header, stages::StageRegistry};
 
 /// The document of [`engine`] with its binding stated three times. A
 /// prompt of 4,096 token ids or more pairs under the prefill profile
@@ -31,7 +31,7 @@ fn by_request(sheds: bool) -> PolicySpec {
         text["profiles"][name] = prefill.clone();
         let mut binding = rest.clone();
         binding["match"] = asks;
-        binding["profiles"]["prefill"] = name.into();
+        binding["profile"]["prefill"] = name.into();
         bindings.push(binding);
     }
     bindings.push(rest);
@@ -131,7 +131,7 @@ fn encoders_the_veto_left_none_of_follow_the_word_of_the_requests_binding() {
 /// A hard filter of a host's own. It refuses the first decode of a bed,
 /// and it says that it reads the request's text.
 #[derive(Debug)]
-struct RefusesFirstDecode;
+pub(super) struct RefusesFirstDecode;
 
 impl framework::Filter for RefusesFirstDecode {
     fn name(&self) -> &'static str {
@@ -165,7 +165,9 @@ fn decodes_by_size() -> PolicySpec {
         min: Some(4096),
         max: None,
     });
-    let sides = &mut stated.bindings[0].profiles;
+    let Some(ProfileNames::Sides(sides)) = &mut stated.bindings[0].profile else {
+        panic!("expected profiles by side");
+    };
     sides.insert("decode".to_owned(), "decode-rest".to_owned());
     stated.bindings.insert(0, long);
     stated
@@ -253,7 +255,9 @@ fn encodes_by_size() -> PolicySpec {
         min: Some(4096),
         max: None,
     });
-    let sides = &mut stated.bindings[0].profiles;
+    let Some(ProfileNames::Sides(sides)) = &mut stated.bindings[0].profile else {
+        panic!("expected profiles by side");
+    };
     sides.insert("encode".to_owned(), "encode-rest".to_owned());
     stated.bindings.insert(0, long);
     stated

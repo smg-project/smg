@@ -322,7 +322,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
     grpc_health_answer(&connector, url, 5, another)
         .await
         .expect_err("another runtime's service does not answer there");
-    let err = do_grpc_health_check(&connector, url, 5, runtime)
+    let err = do_grpc_health_check(&connector, url, 5, runtime, None)
         .await
         .expect_err("an engine reporting not healthy must not pass the probe");
     assert_eq!(
@@ -343,10 +343,168 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         healthy: true,
         message: String::new(),
     }));
-    do_grpc_health_check(&connector, url, 5, runtime)
+    do_grpc_health_check(&connector, url, 5, runtime, None)
         .await
         .expect("a healthy engine passes the probe");
     try_grpc_reachable(&connector, url, 5)
         .await
         .expect("a healthy engine is reachable");
+}
+
+/// Revoking a plaintext `InferencePool` policy while `connect_grpc` is in
+/// flight must abort before sending the `health_answer` RPC in both
+/// `grpc_health_answer_guarded` and `try_grpc_reachable_guarded`, returning
+/// `POOL_TLS_SUPERSEDED` so registration fails closed without retrying.
+#[tokio::test]
+async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_connect() {
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use async_trait::async_trait;
+
+    use crate::{
+        common_proto::KvEventBatch,
+        connection::{
+            backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            engine::{AdminAnswer, EngineConnection, ZmqLink},
+        },
+        inference_pool::InferencePoolKey,
+        worker::{ProfileOptions, WorkerLoadResponse},
+    };
+
+    #[derive(Debug)]
+    struct CountingHealthEngine {
+        health_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EngineConnection for CountingHealthEngine {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            self.health_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })
+        }
+
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: u64,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_load_records(
+            &self,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    #[derive(Debug)]
+    struct RevokingConnector {
+        registry: Arc<PoolBackendTlsRegistry>,
+        health_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EngineConnector for RevokingConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.registry
+                .replace_snapshot(HashMap::new(), HashSet::new());
+            Ok(Arc::new(CountingHealthEngine {
+                health_calls: Arc::clone(&self.health_calls),
+            }))
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("a gRPC connector".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool_key = InferencePoolKey::new("ml", "grpc-pool").unwrap();
+    let health_calls = Arc::new(AtomicUsize::new(0));
+    let connector = RevokingConnector {
+        registry: Arc::clone(&registry),
+        health_calls: Arc::clone(&health_calls),
+    };
+
+    // 1. Direct `grpc_health_answer_guarded` (used by DetectRuntimeStep).
+    registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool_key.clone());
+    let err = grpc_health_answer_guarded(
+        &connector,
+        "grpc://10.0.0.9:50051",
+        5,
+        GRPC_RUNTIMES[0],
+        Some(&guard),
+    )
+    .await
+    .expect_err("revoking plaintext during connect_grpc must abort before health_answer");
+    assert!(err.contains(POOL_TLS_SUPERSEDED), "{err}");
+    assert_eq!(
+        health_calls.load(Ordering::SeqCst),
+        0,
+        "health_answer RPC must never be sent after mid-connect revocation"
+    );
+
+    // 2. Per-runtime fan-out in `try_grpc_reachable_guarded` (DetectConnectionModeStep).
+    registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+    let guard = PoolTlsPolicyGuard::plaintext(registry, pool_key);
+    let err = try_grpc_reachable_guarded(&connector, "grpc://10.0.0.9:50051", 5, Some(&guard))
+        .await
+        .expect_err("revoking plaintext during fan-out connect must abort before health_answer");
+    assert!(err.contains(POOL_TLS_SUPERSEDED), "{err}");
+    assert_eq!(
+        health_calls.load(Ordering::SeqCst),
+        0,
+        "no health_answer RPC may be sent during try_grpc_reachable_guarded after revocation"
+    );
 }

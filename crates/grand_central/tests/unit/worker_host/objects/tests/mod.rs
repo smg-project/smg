@@ -586,6 +586,140 @@ fn one_side_alone_makes_no_member_and_every_worker_lent_pairs_with_nobody() {
     }
 }
 
+/// A lent worker says the revision of the row its object was built from,
+/// while that object stands for the row. A status its worker takes lays
+/// no object and moves no revision. A patch lays another object: the list
+/// cut ahead of it says the row moved, and the next generation's list says
+/// the patched row's revision. A row nobody wrote says what it said. A
+/// list that lends no worker under the id says so, whatever the holder
+/// holds for the row.
+///
+/// The asker states where it holds the worker to stand in the list, and
+/// every answer is one whatever it states: no place, the worker's own,
+/// another worker's, or one past the list.
+#[cfg(feature = "controller")]
+#[test]
+fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
+    let replica = Replica::new();
+    for url in [A, B] {
+        let prefill = WorkerFacts {
+            role: Role::Prefill,
+            ..facts(url, 1)
+        };
+        replica.write(prefill);
+    }
+    let (a, b) = (replica.row(A), replica.row(B));
+    let generation = || {
+        let registry = replica.objects.registry();
+        let generation = registry.model_generation("m");
+        generation.expect("the model's generation")
+    };
+    // The prefill list holds the two workers, at its places 0 and 1.
+    let says = |generation: &Members, role: Role, id: WorkerId| {
+        let list = replica.objects.lent(generation, role);
+        let at = |place| replica.objects.row_lent(list, id, place);
+        let [said, others @ ..] = [None, Some(0), Some(1), Some(2)].map(at);
+        assert_eq!(others, [said; 3], "one answer whatever place is stated");
+        said
+    };
+    let ahead = generation();
+    assert_eq!(says(&ahead, Role::Prefill, a.id), RowLent::At(a.revision));
+    assert_eq!(says(&ahead, Role::Decode, a.id), RowLent::Absent);
+
+    stand(&replica.objects, &replica.store, a.id, WorkerStatus::Ready);
+    let stood = says(&generation(), Role::Prefill, a.id);
+    assert_eq!(stood, RowLent::At(a.revision), "a status writes no row");
+
+    replica.patch(A, labels("gold"));
+    let patched = replica.row(A);
+    assert!(patched.revision > a.revision, "the patch moved the row");
+    assert_eq!(says(&ahead, Role::Prefill, a.id), RowLent::Moved);
+    let behind = generation();
+    assert_eq!(
+        says(&behind, Role::Prefill, a.id),
+        RowLent::At(patched.revision)
+    );
+    for generation in [&ahead, &behind] {
+        let other = says(generation, Role::Prefill, b.id);
+        assert_eq!(other, RowLent::At(b.revision), "nobody wrote it");
+    }
+}
+
+/// The holder keeps the ring it laid last under a model's name, the
+/// latest lay first, for [`RINGS_KEPT`] names: one name more, and the
+/// earliest lay falls out. An ask that finds a ring laid keeps nothing
+/// again. A name's next generation lays its ring over the kept one, and
+/// that ring takes the kept one's place.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_holder_keeps_the_last_ring_of_a_few_models() {
+    use std::ptr;
+
+    let replica = Replica::new();
+    let serving = |name: &str, url: &str| WorkerFacts {
+        models: vec![name.to_string()],
+        ..facts(url, 1)
+    };
+    let ring_of = |name: &str| {
+        let generation = replica.objects.registry().model_generation(name);
+        let generation = generation.expect("the model's generation");
+        let ring: *const MembersRing = replica.objects.ring(&generation, name);
+        let again: *const MembersRing = replica.objects.ring(&generation, name);
+        assert!(ptr::eq(ring, again), "{name}: laid once a generation");
+        ring
+    };
+    let kept = || -> Vec<(String, *const MembersRing)> {
+        let rings = replica.objects.rings.lock();
+        let kept = rings.iter();
+        kept.map(|(name, ring)| (name.to_string(), Arc::as_ptr(ring)))
+            .collect()
+    };
+    let names: Vec<String> = (0..=RINGS_KEPT).map(|at| format!("m{at}")).collect();
+    for (at, name) in names.iter().enumerate() {
+        replica.write(serving(name, &format!("http://w{at}:8000")));
+        let ring = ring_of(name);
+        let kept = kept();
+        assert_eq!(kept.len(), (at + 1).min(RINGS_KEPT), "{name}");
+        assert_eq!(kept.first(), Some(&(name.clone(), ring)), "{name}");
+    }
+    let (first, last) = (&names[0], &names[RINGS_KEPT]);
+    assert!(kept().iter().all(|(name, _)| name != first));
+
+    replica.write(serving(last, "http://joined:8000"));
+    let next = ring_of(last);
+    let kept = kept();
+    assert_eq!(kept.len(), RINGS_KEPT);
+    assert_eq!(kept.first(), Some(&(last.clone(), next)));
+    assert_eq!(kept.iter().filter(|(name, _)| name == last).count(), 1);
+}
+
+/// An alias and its model keep one ring: the holder keeps a ring under the
+/// name the registry finds the generation by, whichever name a request
+/// states.
+#[cfg(feature = "in-process")]
+#[test]
+fn an_alias_and_its_model_keep_one_ring() {
+    use smg_worker::{test_support::worker_with_model_aliases, worker::WorkerType};
+
+    let replica = Replica::new();
+    let registry = replica.objects.registry();
+    let kept = || -> Vec<String> {
+        let rings = replica.objects.rings.lock();
+        rings.iter().map(|(name, _)| name.to_string()).collect()
+    };
+    let lay = |stated: &str| {
+        let generation = registry.model_generation(stated);
+        let generation = generation.expect("the model's generation");
+        replica.objects.ring(&generation, stated);
+    };
+    for (url, stated) in [("http://w0:8000", "alias"), ("http://w1:8000", "m")] {
+        let worker = worker_with_model_aliases(url, "m", &["alias"], WorkerType::Regular);
+        registry.register(worker);
+        lay(stated);
+        assert_eq!(kept(), ["m"], "{stated}: one ring, under the model's name");
+    }
+}
+
 /// One batch of `sequence` that stores a chain of blocks from the root,
 /// one for each of `contents`, written through `row`'s lane at rank 0
 /// as the body of an admitted batch writes it. A block is named by its
@@ -613,4 +747,81 @@ pub(crate) fn stored_chain(
         *lane.map() = map;
         placed.expect("stored");
     })
+}
+
+/// One batch of `sequence` that writes `row`'s view of a second cache
+/// group, through its lane at rank 0: a state group, number 1, whose
+/// blocks are `width` tokens wide. The view names the main blocks that
+/// the batch `chain` stored for `contents` ([`stored_chain`]), and the
+/// group retains the block that ends on each main block of `ends`. Its one
+/// caller is a case of the stock controller, so it is built with that
+/// feature alone.
+#[cfg(feature = "controller")]
+pub(crate) fn stored_state_group(
+    tables: &KvTables,
+    row: WorkerId,
+    sequence: u64,
+    (chain, contents): (u64, &[u64]),
+    width: u32,
+    ends: &[u64],
+) -> BatchOutcome {
+    let named = |content: &u64| kv_tables::SequenceHash(1_000 * chain + content);
+    let main = contents.iter();
+    let main: Vec<_> = main
+        .map(|content| (named(content), kv_index::ContentHash(*content)))
+        .collect();
+    let ends: Vec<_> = ends.iter().map(named).collect();
+    let facts = BatchFacts {
+        sequence,
+        ..BatchFacts::default()
+    };
+    tables.admit_through(row, 0, facts, &mut |lane| {
+        let view = lane.groups();
+        view.learn(1, Some(kv_index::GroupKind::State), width);
+        view.main_stored(None, &main);
+        view.group_stored(1, &ends);
+    })
+}
+
+/// A row whose block states nothing takes references by its worker's labels.
+/// A stated block is the row's word, its `false` on references included.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_stated_block_keeps_its_word_on_references_over_the_labels() {
+    use crate::engine::{DemandFacts, Role, WireModes};
+    let replica = Replica::new();
+    let ready = |key: &str, demand_facts| {
+        let stated = WorkerFacts {
+            engine_kind: "vllm".to_owned(),
+            wire_modes: WireModes::GRPC,
+            labels: BTreeMap::from([("mm_processor".to_owned(), "inprocess".to_owned())]),
+            demand_facts,
+            ..facts(key, 1)
+        };
+        let id = replica.write(stated);
+        let row = replica.objects.read_row(id).expect("the registered row");
+        replica
+            .objects
+            .connect_row(&replica.store, id, row.revision);
+        id
+    };
+    let unstated = ready("grpc://a:8000", DemandFacts::default());
+    let windowed = DemandFacts {
+        window: 8,
+        ..DemandFacts::default()
+    };
+    let refusing = ready("grpc://b:8000", windowed);
+
+    let registry = replica.objects.registry();
+    let generation = registry
+        .model_generation("m")
+        .expect("the model's generation");
+    let lent = replica.objects.lent(&generation, Role::Single);
+    let lent = lent.facts.expect("the holder lends facts");
+    let references = |id| {
+        let facts = lent.iter().find(|facts| facts.id == Some(id));
+        facts.map(|facts| facts.demands.references)
+    };
+    assert_eq!(references(unstated), Some(true));
+    assert_eq!(references(refusing), Some(false));
 }

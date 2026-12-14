@@ -53,9 +53,9 @@ const CHAT_ANSWER: &str = r#"{"object":"chat.completion"}"#;
 
 /// What the scorer and the prefill's server said, in the order they said
 /// it.
-type Said = Arc<Mutex<Vec<String>>>;
+pub(super) type Said = Arc<Mutex<Vec<String>>>;
 
-fn say(said: &Said, word: impl Into<String>) {
+pub(super) fn say(said: &Said, word: impl Into<String>) {
     let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
     said.push(word.into());
 }
@@ -93,8 +93,8 @@ impl Scorer for NotesKey {
 
 /// A pair router of a gateway that runs Grand Central under a supplied
 /// document, and the load monitor its engine reads. The document is the
-/// stock pair document with four things of the case's own: its bindings
-/// read a request's key from the body's own id alone and take no lineage
+/// stock pair document with four things of the case's own: its view
+/// reads a request's key from the body's own id alone and takes no lineage
 /// off, [`STAGE`] alone ranks the decode side, the decode is picked behind
 /// the prefill, and the engine keeps every decision an id names. The
 /// gateway's sticky override is off, so the route derives no key of the
@@ -110,11 +110,20 @@ fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) 
     side.pick = "best".into();
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.explain.sample = 1;
-    for binding in &mut document.bindings {
-        let mut source = KeySourceSpec::default();
-        source.rid = true;
-        binding.routing_key = Some(RoutingKeySpec::of(vec![source]));
-    }
+    let mut source = KeySourceSpec::default();
+    source.rid = true;
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
+    pair_router_under(document, Some(stages))
+}
+
+/// A pair router of a gateway that runs Grand Central under the supplied
+/// `document`, and the load monitor its engine reads. The gateway's own
+/// start checks the document and starts the engine, over `stages` or over
+/// the gateway's own table.
+pub(super) fn pair_router_under(
+    document: PolicySpec,
+    stages: Option<&StageRegistry>,
+) -> (PDRouter, WorkerMonitor) {
     let config = RouterConfig {
         mode: RoutingMode::PrefillDecode {
             prefill_urls: Vec::new(),
@@ -139,12 +148,12 @@ fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) 
     );
     AppContextBuilder::start_engine_by_hand(
         &config,
-        Some(stages),
+        stages,
         &router.policy_registry,
         &router.worker_registry,
         &monitor,
     )
-    .expect("the table holds the stage the document names");
+    .expect("the gateway's own start takes the document");
     (router, monitor)
 }
 
@@ -250,7 +259,7 @@ async fn the_engine_keys_a_pair_by_the_id_its_body_states() {
 /// A pair router of a gateway that runs Grand Central with its sticky
 /// override on, under the document its own settings make:
 /// `consistent_hashing` sides. Where `keeps_lineage` is set the document
-/// differs in one thing: its bindings take no lineage off a key. A gateway
+/// differs in one thing: its view takes no lineage off a key. A gateway
 /// runs such a document beside the override where a controller pushes it:
 /// its own start takes none there but the one its flags make. So the engine
 /// is set by hand. One prefill engine and three decode engines stand in
@@ -276,10 +285,8 @@ fn pair_router_with_the_override_on(keeps_lineage: bool) -> PDRouter {
     );
     let mut document = settings.policy_document().expect("the settings' document");
     if keeps_lineage {
-        let bindings = document.bindings.iter_mut();
-        for key in bindings.filter_map(|binding| binding.routing_key.as_mut()) {
-            key.strip_lineage = false;
-        }
+        let key = document.view.routing_key.as_mut().expect("the ring's key");
+        key.strip_lineage = false;
     }
     engine_on(
         &policies,

@@ -11,8 +11,14 @@
 //! recorder ran the classic policy's window and adjustment on.
 //!
 //! A row's workers are numbered from zero in the order they were listed; a
-//! worker that joins takes the next number, and one that leaves is reported
-//! to the engine as removed and leaves the view. An answer is a worker's
+//! worker that joins takes the next number and is reported to the engine
+//! as a join, as a host in process reports a registration, and one that
+//! leaves is reported as removed and leaves the view. A worker an update takes
+//! the row's model from leaves the view under the word of a model that left
+//! its id ([`Membership::Left`]), and keeps its id: when an update gives the
+//! model back it stands last in the view, as in the host's list of the
+//! model, and no word is said. One recorded row is decided apart here, by
+//! the rule its entry states ([`APART`]). An answer is a worker's
 //! number. A row over a pool of regular workers is one nobody listed: the
 //! classic policy draws for it, and this side decides it under the single
 //! phase, where the scorer places nothing and the picker draws.
@@ -25,7 +31,7 @@ use smg_grand_central::{
     tracking::{Lease, Membership},
 };
 
-use crate::{Outcome, Recorded, Replayed};
+use crate::{same_outcome, Outcome};
 
 /// The classic policy these rows record, as a sheet's head names it, and
 /// the preset that replays it.
@@ -38,6 +44,9 @@ const RUNS: u32 = 32;
 /// The host's clock at a row's start, in microseconds: past zero, so no
 /// instant of a row reads as no clock.
 const START_MICROS: u64 = 1_000_000_000;
+
+/// The model every row's requests name.
+const MODEL: &str = "m";
 
 /// The policy's configuration, in the gateway's own spelling.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -109,6 +118,10 @@ enum Step {
     Join,
     /// The worker of this number leaves.
     Leave(usize),
+    /// The worker of this number is updated to serve another model.
+    Unserve(usize),
+    /// The worker of this number is updated to serve the row's model again.
+    Serve(usize),
 }
 
 /// Which pool a row's workers are: prefill workers the classic policy
@@ -136,8 +149,9 @@ pub struct Row {
 struct Bed {
     engine: Engine,
     phase: Phase,
-    /// The workers that have not left, in their numbers' order, and the
-    /// number of each row.
+    /// The model's workers that have not left, in the order its host lists
+    /// them, and the number of each row: their numbers' order, but for a
+    /// worker that serves the model again, which stands last.
     view: Vec<Candidate>,
     numbers: Vec<usize>,
     /// Whether each worker ever numbered is ready.
@@ -183,19 +197,29 @@ impl Bed {
         }
     }
 
-    fn join(&mut self) {
-        let number = self.ready.len();
+    /// The row of the worker `number`, under the id and the key it keeps.
+    fn row_of(number: usize) -> Candidate {
         let mut row = Candidate::default();
         row.id = WorkerId(1_000 + number as u64);
         row.key = 1_000 + number as u32;
         row.health.healthy = true;
+        row
+    }
+
+    /// A worker registers: it stands last in the view, and the host says
+    /// the word of a join, as a host in process does at a registration.
+    fn join(&mut self) {
+        let number = self.ready.len();
+        let row = Self::row_of(number);
         self.view.push(row);
         self.numbers.push(number);
         self.ready.push(true);
         self.settle();
+        self.engine.on_membership(&Membership::Added(row.id));
     }
 
-    fn leave(&mut self, number: usize) {
+    /// The worker `number` out of the view: its row.
+    fn unlisted(&mut self, number: usize) -> Candidate {
         let at = self
             .numbers
             .iter()
@@ -204,7 +228,29 @@ impl Bed {
         let gone = self.view.remove(at);
         self.numbers.remove(at);
         self.settle();
+        gone
+    }
+
+    fn leave(&mut self, number: usize) {
+        let gone = self.unlisted(number);
         self.engine.on_membership(&Membership::Removed(gone.id));
+    }
+
+    /// An update takes the model from the worker: it leaves the model's
+    /// view, and the host says that the model left its id.
+    fn unserve(&mut self, number: usize) {
+        let gone = self.unlisted(number);
+        let models = [MODEL.to_owned()];
+        self.engine
+            .on_membership(&Membership::left(gone.id, &models));
+    }
+
+    /// An update gives the model back: the worker stands last in the
+    /// model's view, under the id it kept, and the host says nothing.
+    fn serve(&mut self, number: usize) {
+        self.view.push(Self::row_of(number));
+        self.numbers.push(number);
+        self.settle();
     }
 
     fn set_ready(&mut self, ready: &[bool]) {
@@ -223,7 +269,7 @@ impl Bed {
             .map(|&number| WorkerId(1_000 + number as u64))
             .collect();
         let mut facts = RequestFacts::default();
-        facts.model = "m";
+        facts.model = MODEL;
         facts.phase = self.phase;
         facts.prompt_tokens = request.size();
         facts.tried = &tried;
@@ -265,6 +311,8 @@ impl Row {
                 Step::Ready(ready) => bed.set_ready(ready),
                 Step::Join => bed.join(),
                 Step::Leave(number) => bed.leave(*number),
+                Step::Unserve(number) => bed.unserve(*number),
+                Step::Serve(number) => bed.serve(*number),
             }
         }
         Ok(answers)
@@ -312,28 +360,86 @@ impl Row {
     }
 }
 
-impl Recorded for Row {
-    const POLICY: &'static str = POLICY;
+/// A recorded row this crate decides apart from the gateway, by a rule of
+/// its own that `rule` states: its replay must give the picks `here`. The
+/// row fails the day it replays as recorded, so an entry cannot outlive
+/// its rule, and on any third outcome.
+struct Apart {
+    row: &'static str,
+    here: &'static [usize],
+    rule: &'static str,
+}
 
-    fn name(&self) -> &str {
-        &self.name
-    }
+/// The rows decided apart. The gateway lists a worker in a model's bucket
+/// at a registration step alone. A worker that serves its model again
+/// behind a registration it missed is offered by its callers there, and no
+/// size is placed on it until some worker registers. Here it joins the
+/// listing at the first decision whose view shows it, as a new row does:
+/// it stands last, and the span is split evenly again.
+const APART: &[Apart] = &[Apart {
+    row: "a-worker-away-at-a-registration-is-listed-no-longer",
+    here: &[0, 1, 2, 3, 1, 0],
+    rule: "a worker that serves its model again is listed at the first decision that shows it",
+}];
 
-    fn outcome(&self) -> &Outcome {
-        &self.outcome
-    }
-
-    fn replay(&self) -> Replayed {
-        match self.decided() {
-            Ok(outcome) => Replayed::Ran(outcome),
-            Err(why) => Replayed::Refused(why),
+/// `None` when a row's outcome here is the recorded one, or its entry's
+/// when [`APART`] names the row; the reason otherwise. A row decided apart
+/// that replays as recorded is a defect of its entry, whose rule decides
+/// nothing of it.
+fn held(name: &str, recorded: &Outcome, here: &Outcome) -> Option<String> {
+    let same = same_outcome(recorded, here);
+    match APART.iter().find(|apart| apart.row == name) {
+        None => (!same).then(|| format!("recorded {recorded:?}, replayed {here:?}")),
+        Some(apart) if same => Some(format!(
+            "it replays as recorded now ({}): take the row out of APART",
+            apart.rule
+        )),
+        Some(apart) => {
+            let as_its_entry =
+                matches!(here, Outcome::Sequence(picks) if picks.as_slice() == apart.here);
+            (!as_its_entry).then(|| {
+                format!(
+                    "recorded {recorded:?}, apart by its entry {:?}, replayed {here:?}",
+                    apart.here
+                )
+            })
         }
     }
 }
 
+#[derive(Deserialize)]
+struct Sheet {
+    rows: Vec<Row>,
+}
+
+/// The rows of a sheet replayed: how many, and what did not replay.
+pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
+    let sheet: Sheet = match serde_json::from_str(text) {
+        Ok(sheet) => sheet,
+        Err(err) => {
+            return (
+                0,
+                vec![format!("{source} is not a sheet of {POLICY} rows: {err}")],
+            )
+        }
+    };
+    let defects = sheet
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let why = match row.decided() {
+                Ok(here) => held(&row.name, &row.outcome, &here),
+                Err(why) => Some(format!("refused here: {why}")),
+            };
+            why.map(|why| format!("{source}: {}: {why}", row.name))
+        })
+        .collect();
+    (sheet.rows.len(), defects)
+}
+
 /// Rows copied from the recorded sheet, one or more of each form.
 pub const INLINE: &str = r#"{
-  "recorded_from": "d92647556e91a3601ef647f12ae5784df2080dc3",
+  "recorded_from": "972991f5a960b3161eef854921aefb27cd661b29",
   "policy": "bucket",
   "rows": [
     {
@@ -510,6 +616,41 @@ pub const INLINE: &str = r#"{
       "outcome": {"sequence": [1, 0, 2, 0, 2]}
     },
     {
+      "name": "a-worker-that-serves-its-model-again-takes-its-range-again",
+      "config": {"balance_abs_threshold": 1000000000, "balance_rel_threshold": 1.5, "bucket_adjust_interval_secs": 5},
+      "pool": "prefill",
+      "workers": 3,
+      "steps": [
+        {"pick": {"at_ms": 0, "tokens": 100}},
+        {"unserve": 0},
+        {"pick": {"at_ms": 0, "tokens": 100}},
+        {"pick": {"at_ms": 0, "tokens": 1500}},
+        {"serve": 0},
+        {"pick": {"at_ms": 0, "tokens": 100}},
+        {"pick": {"at_ms": 0, "tokens": 1500}},
+        {"pick": {"at_ms": 0, "tokens": 3000}}
+      ],
+      "outcome": {"sequence": [0, 1, 1, 0, 1, 2]}
+    },
+    {
+      "name": "a-worker-away-at-a-registration-is-listed-no-longer",
+      "config": {"balance_abs_threshold": 1000000000, "balance_rel_threshold": 1.5, "bucket_adjust_interval_secs": 5},
+      "pool": "prefill",
+      "workers": 3,
+      "steps": [
+        {"pick": {"at_ms": 0, "tokens": 100}},
+        {"unserve": 0},
+        "join",
+        {"pick": {"at_ms": 0, "tokens": 100}},
+        {"pick": {"at_ms": 0, "tokens": 1500}},
+        {"pick": {"at_ms": 0, "tokens": 3000}},
+        {"serve": 0},
+        {"pick": {"at_ms": 0, "tokens": 100}},
+        {"pick": {"at_ms": 0, "tokens": 3500}}
+      ],
+      "outcome": {"sequence": [0, 1, 2, 3, 1, 3]}
+    },
+    {
       "name": "a-pool-nobody-listed-is-drawn-from",
       "config": {"balance_abs_threshold": 64, "balance_rel_threshold": 1.5, "bucket_adjust_interval_secs": 5},
       "pool": "regular",
@@ -517,7 +658,76 @@ pub const INLINE: &str = r#"{
       "steps": [
         {"pick": {"at_ms": 0, "tokens": 1500}}
       ],
-      "outcome": {"counts": {"draws": 6000, "counts": [1513, 1469, 1507, 1511]}}
+      "outcome": {"counts": {"draws": 6000, "counts": [1500, 1531, 1498, 1471]}}
     }
   ]
 }"#;
+
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::{replay_rows, APART, INLINE, POLICY};
+
+    /// What does not replay of `row` as the one row of a sheet.
+    fn alone(row: &Value) -> Vec<String> {
+        let sheet = json!({ "recorded_from": "a commit", "policy": POLICY, "rows": [row] });
+        replay_rows(&sheet.to_string(), "a sheet").1
+    }
+
+    /// Every row decided apart is an inline row, so a run that reads no
+    /// sheet still holds it. As recorded it is no defect; recorded as this
+    /// crate decides it, it replays, and its entry answers for that.
+    #[test]
+    fn a_row_decided_apart_is_held_to_its_entry_until_it_replays() {
+        let sheet: Value = serde_json::from_str(INLINE).expect("the inline sheet");
+        let rows = sheet["rows"].as_array().expect("its rows");
+        for apart in APART {
+            let row = rows
+                .iter()
+                .find(|row| row["name"] == apart.row)
+                .unwrap_or_else(|| panic!("{} is no inline row", apart.row));
+            assert_eq!(alone(row), Vec::<String>::new(), "{}", apart.row);
+            let mut as_here = row.clone();
+            as_here["outcome"] = json!({ "sequence": apart.here });
+            let defects = alone(&as_here);
+            assert!(
+                matches!(defects.as_slice(), [one]
+                    if one.contains("take the row out of APART") && one.contains(apart.rule)),
+                "{}: {defects:#?}",
+                apart.row
+            );
+        }
+    }
+
+    /// A row no entry names is held to what was recorded, and a row decided
+    /// apart to its entry: one pick moved in either is one defect.
+    #[test]
+    fn a_row_is_held_to_what_was_recorded_or_to_its_entry() {
+        let sheet: Value = serde_json::from_str(INLINE).expect("the inline sheet");
+        let rows = sheet["rows"].as_array().expect("its rows");
+        let mut row = rows[0].clone();
+        assert_eq!(alone(&row), Vec::<String>::new());
+        row["outcome"]["sequence"][0] = json!(3);
+        let defects = alone(&row);
+        assert!(
+            matches!(defects.as_slice(), [one] if one.contains("recorded Sequence([3,")),
+            "{defects:#?}"
+        );
+        for apart in APART {
+            let mut third = rows
+                .iter()
+                .find(|row| row["name"] == apart.row)
+                .unwrap_or_else(|| panic!("{} is no inline row", apart.row))
+                .clone();
+            // The row's last request at another size: a third outcome.
+            let last = third["steps"].as_array().expect("its steps").len() - 1;
+            third["steps"][last]["pick"]["tokens"] = json!(1_500);
+            let defects = alone(&third);
+            assert!(
+                matches!(defects.as_slice(), [one] if one.contains("apart by its entry")),
+                "{}: {defects:#?}",
+                apart.row
+            );
+        }
+    }
+}

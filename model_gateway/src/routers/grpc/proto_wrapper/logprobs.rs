@@ -1,8 +1,9 @@
 //! The logprob shapes every wire's response is read through: an output's
-//! sampled tokens and their ranked candidates, read in place on the engine
-//! message, and the prompt's input logprobs, owned. Moved out of
-//! `proto_wrapper.rs`; the input-logprobs macro the response wrappers expand
-//! stays beside them.
+//! sampled tokens and their ranked candidates, and the prompt's input
+//! logprobs, each read in place on the engine message. Moved out of
+//! `proto_wrapper.rs`.
+
+use std::borrow::Cow;
 
 use smg_grpc_client::{
     mlx_proto as mlx, sglang_proto as sglang, tokenspeed_proto as tokenspeed,
@@ -170,17 +171,22 @@ impl<'a> ProtoOutputLogProbs<'a> {
     }
 }
 
-/// Unified top logprobs per position
+/// The prompt's logprobs as the engine message holds them: borrowed from a
+/// complete answer that is read in place, or moved out of one whole where
+/// they outlive it. Nothing is copied before the conversion to the client's
+/// shape.
 #[derive(Clone, Debug)]
-pub struct ProtoTopLogProbs {
-    pub values: Vec<f32>,
-    pub token_ids: Vec<u32>,
+pub enum ProtoInputLogProbs<'a> {
+    Sglang(Cow<'a, sglang::InputLogProbs>),
+    Vllm(Cow<'a, vllm::InputLogProbs>),
+    /// One record per prompt position; the first position has no logprob.
+    Trtllm(Cow<'a, [trtllm::TokenLogprob]>),
 }
 
-/// Unified input (prompt) logprobs
-#[derive(Clone, Debug)]
-pub struct ProtoInputLogProbs {
-    pub token_logprobs: Vec<Option<f32>>, // First token is None
-    pub token_ids: Vec<u32>,
-    pub top_logprobs: Vec<ProtoTopLogProbs>,
+impl<'a> ProtoInputLogProbs<'a> {
+    /// The TRT-LLM wire's prompt logprobs. That wire says "none" with an
+    /// empty list where the others leave the field absent.
+    pub fn trtllm(records: Cow<'a, [trtllm::TokenLogprob]>) -> Option<Self> {
+        (!records.is_empty()).then_some(Self::Trtllm(records))
+    }
 }

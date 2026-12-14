@@ -3,14 +3,15 @@
 //! `admission-limit`, with a retry hint. Each case of an answer hands a
 //! judge the engine's answer as given and reads what the judge makes of
 //! it. The cases behind them run an engine under a limit of a spec. They
-//! read what a pair that waits for a prefill's slot is charged, and what a
-//! request over a limit in `enforce` is answered.
+//! check the charge for a pair that waits for a prefill slot, the status
+//! and headers of a refusal, the amount its message names and when a
+//! plain request needs only one pick.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
+    document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, SpecError},
     engine::ADMISSION_LIMIT,
 };
 
@@ -20,7 +21,8 @@ use super::{
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
+    config::types::{PolicyConfig, RouterConfig},
+    middleware::test_support::json_of,
     routers::common::{
         prefill_admission::{acquire_prefill, PrefillAdmission},
         retry::is_retryable_response,
@@ -51,7 +53,7 @@ fn answer(verdict: PlacementFailure) -> Response {
 }
 
 /// The hint an answer sends as its `Retry-After`.
-fn hint(answer: &Response) -> Option<&str> {
+pub(super) fn hint(answer: &Response) -> Option<&str> {
     let sent = answer.headers().get(RETRY_AFTER)?;
     Some(sent.to_str().expect("a number"))
 }
@@ -130,7 +132,7 @@ fn a_pair_a_limit_refused_is_answered_429_for_no_side() {
     let inputs = PlacementInputs::default();
     let refused = limited(3);
     let PairFailure { role, verdict } = *pair_unplaced(
-        &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None,
+        &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None, None,
     );
     assert_eq!(role, WorkerRole::Single);
     let answer = answer(verdict);
@@ -146,29 +148,38 @@ fn a_pair_a_limit_refused_is_answered_429_for_no_side() {
 /// of `policies`, as the engine's page of series says it: the requests
 /// it passed, and those over it. The page counts the second under `over`:
 /// `would-refuse` for a limit that does not enforce, `refused` for one in
-/// `enforce`.
+/// `enforce`. The page tells each of those two by the amount that had no
+/// room, a row an amount the limit states: the count is their sum.
 fn counted_as(policies: &PolicyRegistry, over: &str) -> [u64; 2] {
     let mut page = String::new();
     let engine = policies.engine().expect("the gateway's engine");
     engine.render_series(&mut page);
     ["passed", over].map(|result| {
         let row = format!(
-            r#"smg_policy_admission_limit_requests_total{{admission="batch",limit="0",result="{result}"}} "#
+            r#"smg_policy_admission_rate_limit_requests_total{{admission="batch",rate_limit="0",result="{result}""#
         );
-        let count = page.lines().find_map(|line| line.strip_prefix(&row));
-        count.expect("the limit's row").parse().expect("a count")
+        let rows: Vec<&str> = page.lines().filter(|line| line.starts_with(&row)).collect();
+        assert!(!rows.is_empty(), "the limit's row of {result}: {page}");
+        let count = |line: &&str| -> u64 {
+            let (_, count) = line.rsplit_once(' ').expect("a row's count");
+            count.parse().expect("a count")
+        };
+        rows.iter().map(count).sum()
     })
 }
 
 /// [`counted_as`] for a limit that does not enforce.
-fn counted(policies: &PolicyRegistry) -> [u64; 2] {
+pub(super) fn counted(policies: &PolicyRegistry) -> [u64; 2] {
     counted_as(policies, "would-refuse")
 }
 
 /// `document` under `limits` ([`limited_spec`]), checked as the engine
 /// takes one.
 fn limited_by(document: PolicySpec, limits: serde_json::Value) -> AppliedSpec {
-    AppliedSpec::validate(&limited_spec(document, limits)).expect("a valid document")
+    let config = RouterConfig::default();
+    config
+        .hosted_policy(&limited_spec(document, limits), &config.stage_table(None))
+        .expect("the gateway accepts the limits")
 }
 
 /// A gateway of one pair whose engine runs the stock pair document under
@@ -191,7 +202,7 @@ fn selection<'a>(
 ) -> impl for<'c> FnMut(Option<&PrefillSelectionContext<'c>>) -> Result<PlacedPair, Box<PairFailure>>
        + Send
        + 'a {
-    let mut ran = false;
+    let mut ran = Runs::default();
     move |capacity| {
         let inputs = PlacementInputs::default().at_run(&mut ran);
         let stated = Stated::nothing;
@@ -215,8 +226,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let first = acquire_prefill(
         Some(&admission),
@@ -294,7 +305,7 @@ fn enforced(unit: &str, amount: u32) -> serde_json::Value {
 
 /// A gateway of one regular worker whose engine runs the stock single
 /// document under `limits`, the limits of its one admission.
-fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
+pub(super) fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
     let registry = pd_registry(&[("http://w:1", WorkerType::Regular, None)]);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
@@ -306,7 +317,7 @@ fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
 /// `stated`. Its placement asks the engine, and a request the engine
 /// places nowhere is judged as every single route judges it
 /// ([`single_failure`]).
-fn single_asked(
+pub(super) fn single_asked(
     gateway: &(WorkerRegistry, PolicyRegistry),
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, Box<PlacementFailure>> {
@@ -319,7 +330,7 @@ fn single_asked(
 
 /// The 429 of a limit's refusal that `verdict` carries, read for its
 /// status, its code and its end of the gateway's own retries.
-fn refusal(verdict: PlacementFailure) -> Response {
+pub(super) fn refusal(verdict: PlacementFailure) -> Response {
     let answer = answer(verdict);
     assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
     let code = error::extract_error_code_from_response(&answer);
@@ -365,6 +376,133 @@ fn a_request_larger_than_a_whole_budget_is_answered_429_with_no_hint() {
     assert!(fits.is_ok(), "a body of the whole budget passes");
 }
 
+#[test]
+fn a_refusal_block_cannot_set_headers_owned_by_the_gateway() {
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    for header in [
+        "x-smg-error-code",
+        "x-request-id",
+        "request-id",
+        "x-smg-preempted",
+        "x-smg-parser",
+        "x-smg-routed-worker-id",
+        "x-smg-cache-trace",
+        "x-smg-priority",
+        "traceparent",
+        "tracestate",
+        "access-control-allow-origin",
+        "access-control-expose-headers",
+    ] {
+        for field in ["rate_limits[1]", "scheduler"] {
+            let mut spec = serde_json::to_value(hold::holding_spec(1000, false)).expect("a spec");
+            let admission = &mut spec["admissions"]["batch"];
+            admission["rate_limits"] = serde_json::json!([
+                { "requests_per_minute": 60, "mode": "enforce" },
+                { "tokens_per_minute": 600, "mode": "enforce" }
+            ]);
+            let place = if field == "scheduler" {
+                &mut admission["scheduler"]
+            } else {
+                &mut admission["rate_limits"][1]
+            };
+            place["refusal"]["headers"][header] = "other".into();
+            let mut document: PolicySpec = serde_json::from_value(spec).expect("a policy spec");
+            let error = config.hosted_policy(&document, &stages).err();
+            let Some(SpecError::BadField { path, value, .. }) = error else {
+                panic!("expected a reserved header, got {error:?}");
+            };
+            assert_eq!(path, format!("admissions.batch.{field}.refusal.headers"));
+            assert_eq!(value, header);
+            document.bindings[0].admission = None;
+            assert!(config.hosted_policy(&document, &stages).is_ok());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limit_uses_its_refusal_block_and_names_the_amount() {
+    let headers = serde_json::json!({ "x-busy": "tokens", "x-site": "east" });
+    let forbidden = serde_json::json!({ "status": 403, "headers": headers });
+    let headers_only = serde_json::json!({ "headers": headers });
+    for (refusal, status, kind) in [
+        (forbidden, StatusCode::FORBIDDEN, "permission_error"),
+        (
+            headers_only,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+        ),
+    ] {
+        let mut limits = enforced("tokens_per_minute", 4);
+        limits[0]["refusal"] = refusal;
+        let gateway = single_under(limits);
+        let Err(verdict) = single_asked(&gateway, || Stated::nothing().sized(5)) else {
+            panic!("five tokens exceed the whole budget");
+        };
+        let reply = answer(*verdict);
+        let code = "policy_rate_limit_exceeded";
+        assert_eq!(hold::read(&reply), (status, code, None));
+        assert_eq!(reply.headers()["x-busy"], "tokens");
+        assert_eq!(reply.headers()["x-site"], "east");
+        let body = json_of(reply).await;
+        assert_eq!(body["error"]["type"], kind);
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(
+            body["error"]["message"],
+            "A rate limit of the policy spec in force refused this request: no room in its tokens"
+        );
+    }
+}
+
+/// A limit's 429 says the amount that the request's refusal names: the
+/// first that had no room, by the word a limit's series labels it by. The
+/// status, the code and the end of the retries stand as they were. The
+/// engine names the amount for a single request and for a pair. An answer
+/// made of a refusal that names no amount keeps the message it had.
+#[tokio::test]
+async fn a_limits_429_says_the_amount_that_had_no_room() {
+    let said = "A rate limit of the policy spec in force refused this request";
+    let message = |answer: Response| async {
+        let body = json_of(answer).await;
+        body["error"]["message"].as_str().map(str::to_owned)
+    };
+    // One request a minute: the second request finds no room in the requests.
+    let gateway = single_under(enforced("requests_per_minute", 1));
+    assert!(single_asked(&gateway, Stated::nothing).is_ok());
+    let Err(verdict) = single_asked(&gateway, Stated::nothing) else {
+        panic!("the second request is over the budget");
+    };
+    let of_requests = format!("{said}: no room in its requests");
+    assert_eq!(message(refusal(*verdict)).await, Some(of_requests.clone()));
+
+    // Four tokens a minute: a body of five finds no room in the tokens.
+    let gateway = single_under(enforced("tokens_per_minute", 4));
+    let Err(verdict) = single_asked(&gateway, || Stated::nothing().sized(5)) else {
+        panic!("the body asks more than the whole budget");
+    };
+    let of_tokens = format!("{said}: no room in its tokens");
+    assert_eq!(message(refusal(*verdict)).await, Some(of_tokens));
+
+    // A pair over its admission's one request a minute.
+    let (registry, policies) = pair_under(enforced("requests_per_minute", 1));
+    let pairs = pairs_of(&registry, &policies);
+    let asked = || {
+        let (inputs, stated) = (PlacementInputs::default(), Stated::nothing);
+        select_pair(
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
+        )
+    };
+    assert!(asked().is_ok(), "the budget has room for one pair");
+    let Err(failure) = asked() else {
+        panic!("the second pair is over the budget");
+    };
+    assert_eq!(message(refusal(failure.verdict)).await, Some(of_requests));
+
+    // The engine's answer alone names no amount: the message stands.
+    let unnamed = answer(single(&limited(7)));
+    assert_eq!(message(unnamed).await, Some(said.to_owned()));
+}
+
 /// A gateway of two regular workers whose engine runs the stock single
 /// document, whose one profile takes turns: under `limits`, the limits of
 /// its one admission, or under no admission.
@@ -383,12 +521,23 @@ fn turns_under(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegi
     (registry, policies)
 }
 
-/// A limit beside a pick leaves a plain single request to the pick. The
-/// stock document's one profile takes turns, and its binding's admission
-/// states a limit in `enforce` and no line: four tokens a minute. The
-/// requests the limit passes take the rotation's turns over the two
-/// workers, as the same requests do through a gateway under no admission,
-/// and their placements tell the engine their end as little as those do.
+/// Asserts that the four placements whose workers `urls` names, in their
+/// order, took the rotation's turns over the two workers.
+fn took_turns<'a>(urls: impl Iterator<Item = &'a str>) {
+    let turns: Vec<_> = urls.collect();
+    assert_ne!(turns[0], turns[1], "{turns:?}");
+    assert_eq!(turns[..2], turns[2..], "the rotation's turns: {turns:?}");
+}
+
+/// A limit of tokens beside a pick keeps a plain single request its turn
+/// of the rotation. The stock document's one profile takes turns, and its
+/// binding's admission states a rate limit in `enforce` and no load limit: four
+/// tokens a minute. Such a limit is trued up at a request's end, so no
+/// pick is charged ahead of it: the engine makes each request and charges
+/// it at its whole decision. The requests the limit passes take the
+/// rotation's turns over the two workers, as the same requests do through
+/// a gateway under no admission, and unlike those their placements tell
+/// the engine their end, which trues the limit up.
 ///
 /// A body over the whole budget is refused for good, and a body over what
 /// is left is refused with a hint. Neither takes a turn of the list: the
@@ -423,14 +572,199 @@ fn a_limit_beside_a_pick_leaves_a_request_to_the_rotations_turn() {
         }
     }
     for placed in [&here, &there] {
-        let turns: Vec<_> = placed.iter().map(|(url, _)| url.as_str()).collect();
-        assert_ne!(turns[0], turns[1], "{turns:?}");
-        assert_eq!(turns[..2], turns[2..], "the rotation's turns: {turns:?}");
+        took_turns(placed.iter().map(|(url, _)| url.as_str()));
     }
     let ends = |placed: &[(String, bool)]| placed.iter().map(|(_, end)| *end).collect::<Vec<_>>();
-    assert_eq!(ends(&here), ends(&there), "as under no admission");
+    let told = (ends(&here), ends(&there));
+    assert_eq!(told, (vec![true; 4], vec![false; 4]), "a limit of tokens");
     let counted = counted_as(&limited.1, "refused");
     assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
+}
+
+/// The key a route counts a request under where its placement names no
+/// routing value.
+const ROUTES_KEY: &str = "the route's own key";
+
+/// The id each request of [`turns_beside`] states.
+const OWN_ID: &str = "conversation-1";
+
+/// A gateway of two regular workers whose engine runs the stock single
+/// document beside another model's place: under `limits`, the limits of
+/// its one admission, or under no admission. The stock profile takes
+/// turns, and the view reads a request's own id as its routing key.
+/// Ahead of it stands another model's binding under the stock profile
+/// `beside`, which names no admission.
+fn turns_beside(
+    beside: &str,
+    limits: Option<serde_json::Value>,
+) -> (WorkerRegistry, PolicyRegistry) {
+    let registry = pd_registry(&[
+        ("http://w:1", WorkerType::Regular, None),
+        ("http://w:2", WorkerType::Regular, None),
+    ]);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let mut source = KeySourceSpec::default();
+    source.rid = true;
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
+    if let Some(limits) = limits {
+        document = limited_spec(document, limits);
+    }
+    let other = PolicySpec::preset(beside).expect("a stock preset");
+    document.profiles.extend(other.profiles);
+    let mut ahead = document.bindings[0].clone();
+    ahead.matcher.model = "another-model".into();
+    ahead.profile = Some(beside.into());
+    ahead.admission = None;
+    document.bindings.insert(0, ahead);
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    engine_on(&policies, spec);
+    (registry, policies)
+}
+
+/// What a single route makes of one request of a gateway of
+/// [`turns_beside`] that states its own id and `stated`: its placement's
+/// worker, whether it keeps the engine's side, and what its guard counts
+/// under the request's own id and under the route's own key.
+fn asked_beside(
+    gateway: &(WorkerRegistry, PolicyRegistry),
+    stated: impl FnOnce() -> Stated,
+) -> Result<(String, bool, (usize, usize)), Box<PlacementFailure>> {
+    let (registry, policies) = gateway;
+    let pool = RoutingPool::GrpcPipelineRegular;
+    let inputs = PlacementInputs {
+        rid: Some(OWN_ID),
+        ..Default::default()
+    };
+    select_single(registry, policies, MODEL, pool, None, inputs, stated)
+        .map(|placed| {
+            let guard = placed.guard(Some(ROUTES_KEY));
+            let under = |key: &str| placed.worker().routing_key_inflight(key);
+            let counts = (under(OWN_ID), under(ROUTES_KEY));
+            drop(guard);
+            (placed.worker().url().to_owned(), placed.tells_end(), counts)
+        })
+        .map_err(|miss| Box::new(single_failure(registry, MODEL, pool, None, miss)))
+}
+
+/// What the two cases below read of the gateways of [`turns_beside`] whose
+/// other place stands under the stock profile `beside`. The model's own
+/// binding states a rate limit in `enforce` and no load limit: four
+/// requests a minute. A limit of requests owes a request's end nothing, so
+/// its charge stands ahead of a pick. The four requests the limit passes
+/// take the rotation's turns over the two workers, as four requests do
+/// under no admission. Each placement keeps the engine's side of its
+/// request, under the limit as under none.
+///
+/// One pick reads no fact of a request, so its placement names no routing
+/// value: the route's guard counts each request under the route's own key,
+/// not under the id the view reads. A whole decision names that id.
+///
+/// The two requests behind the four are over the budget, and each is
+/// refused with a hint. The limit counts each request it passed once, and
+/// each refusal once.
+fn picked_beside(beside: &str) {
+    let limited = turns_beside(beside, Some(enforced("requests_per_minute", 4)));
+    let free = turns_beside(beside, None);
+    let asked = |gateway| asked_beside(gateway, Stated::nothing);
+    for gateway in [&limited, &free] {
+        let placed = (0..4).map(|_| asked(gateway).expect("room for four requests"));
+        let placed: Vec<_> = placed.collect();
+        took_turns(placed.iter().map(|(url, ..)| url.as_str()));
+        for (_, keeps_side, counts) in &placed {
+            assert!(*keeps_side, "the engine is owed a word of the request");
+            assert_eq!(*counts, (0, 1), "a pick names no routing value");
+        }
+    }
+    for _ in 0..2 {
+        let Err(verdict) = asked(&limited) else {
+            panic!("the budget is spent");
+        };
+        let answer = refusal(*verdict);
+        assert!(
+            hint(&answer).is_some(),
+            "the seconds until the limit has room"
+        );
+    }
+    let counted = counted_as(&limited.1, "refused");
+    assert_eq!(counted, [4, 2], "one count a request passed and a refusal");
+}
+
+/// A limit beside a stage that hears leases leaves a plain single request
+/// to one pick too. Another model's place stands under the stock `bucket`,
+/// whose stage hears each lease's issue and its dispatch. So the engine
+/// notes each pick with a lease, and the pick's placement keeps that lease
+/// ([`picked_beside`]).
+#[test]
+fn a_limit_beside_a_stage_that_hears_leases_places_a_request_by_one_pick() {
+    picked_beside("bucket");
+}
+
+/// And so does a limit beside a count of sends. Another model's place
+/// stands under the stock `least_load`, whose count of sends the engine
+/// feeds at each dispatch, and no stage of the spec hears a lease. A pick
+/// then holds no lease: its placement owes the engine its send, which the
+/// count takes ([`picked_beside`]).
+#[test]
+fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
+    picked_beside("least_load");
+}
+
+/// What the two cases below read of the gateways of [`turns_beside`] whose
+/// other place stands under the stock profile `beside`. The model's own
+/// binding states a rate limit in `enforce` and no load limit: four tokens
+/// a minute. Such a limit is trued up at a request's end, so no pick is
+/// charged ahead of it: the engine makes each request and charges it at its
+/// whole decision.
+///
+/// The four bodies of one token that the limit passes take the rotation's
+/// turns, and each placement keeps the engine's side of its request. A
+/// whole decision names the id the view reads, so the route's guard counts
+/// each request under that id and not under the route's own key. Under no
+/// admission the same bodies go by one pick, which names no routing value.
+///
+/// A fifth body is over what is left, and is refused with a hint. The
+/// limit counts each request it passed once, and the refusal once.
+fn whole_beside(beside: &str) {
+    let limited = turns_beside(beside, Some(enforced("tokens_per_minute", 4)));
+    let free = turns_beside(beside, None);
+    let asked = |gateway| asked_beside(gateway, || Stated::nothing().sized(1));
+    for (gateway, counts) in [(&limited, (1, 0)), (&free, (0, 1))] {
+        let placed = (0..4).map(|_| asked(gateway).expect("room for four bodies"));
+        let placed: Vec<_> = placed.collect();
+        took_turns(placed.iter().map(|(url, ..)| url.as_str()));
+        for (_, keeps_side, under) in &placed {
+            assert!(*keeps_side, "the engine is owed a word of the request");
+            assert_eq!(*under, counts, "its own id, then the route's key");
+        }
+    }
+    let Err(verdict) = asked(&limited) else {
+        panic!("the budget is spent");
+    };
+    let answer = refusal(*verdict);
+    assert!(
+        hint(&answer).is_some(),
+        "the seconds until the limit has room"
+    );
+    let counted = counted_as(&limited.1, "refused");
+    assert_eq!(counted, [4, 1], "one count a request passed and a refusal");
+}
+
+/// A limit of tokens beside a stage that hears leases leaves a plain
+/// single request no pick: the request takes its whole decision. Another
+/// model's place stands under the stock `bucket`, whose stage hears each
+/// lease's issue and its dispatch ([`whole_beside`]).
+#[test]
+fn a_limit_of_tokens_beside_a_stage_that_hears_leases_takes_a_whole_decision() {
+    whole_beside("bucket");
+}
+
+/// And so does a limit of tokens beside a count of sends. Another model's
+/// place stands under the stock `least_load`, whose count of sends the
+/// engine feeds at each dispatch ([`whole_beside`]).
+#[test]
+fn a_limit_of_tokens_beside_a_count_of_sends_takes_a_whole_decision() {
+    whole_beside("least_load");
 }
 
 /// Under a limit in `enforce` a pair that waits for a prefill's slot is
@@ -446,8 +780,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let admitted = || {
         acquire_prefill(

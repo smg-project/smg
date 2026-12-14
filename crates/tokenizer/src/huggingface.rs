@@ -248,10 +248,21 @@ const LOST_RUN_BYTES: usize = 4;
 /// decoder reads (`<0x`, two characters it parses as a byte, `>`) rather
 /// than by walking the vocabulary: the loader keeps no copy of it, and the
 /// table reaches the last byte token's id wherever the file put it (past a
-/// gap in the ids, or among the added tokens past the model's size).
+/// gap in the ids, or among the added tokens past the model's size). Where
+/// every token reaches `ByteFallback` as its decode spelling
+/// ([`spelling_reaches_byte_fallback`]), every added token's entry is then
+/// set from that spelling (`simple_id_to_token`), which is what the decode
+/// reads: the probe asks by content, and the spelling can differ from the
+/// content (a normalized token's normalized text, kept too for a token the
+/// load re-adds as not normalized). An added token whose spelling is a byte
+/// on an id past the probe's table and at or past [`id_table_limit`] of the
+/// vocabulary's `tokens` gets no entry, as the probe gave it none: the
+/// spelling never sizes the table by an id the file names. On any other
+/// chain the table is the probe by content alone.
 fn byte_fallback_values<M: Model>(
     tokenizer: &TokenizerOf<M>,
     has_byte_fallback: bool,
+    tokens: usize,
 ) -> Vec<Option<u8>> {
     if !has_byte_fallback {
         return Vec::new();
@@ -278,23 +289,81 @@ fn byte_fallback_values<M: Model>(
             values[index] = Some(byte);
         }
     }
+    if !tokenizer
+        .get_decoder()
+        .is_some_and(spelling_reaches_byte_fallback)
+    {
+        return values;
+    }
+    let added = tokenizer.get_added_vocabulary();
+    for &id in added.get_added_tokens_decoder().keys() {
+        let Ok(index) = usize::try_from(id) else {
+            continue;
+        };
+        let byte = added
+            .simple_id_to_token(id)
+            .and_then(|spelling| byte_token(&spelling));
+        if values.len() <= index {
+            if byte.is_none() {
+                continue;
+            }
+            if index >= id_table_limit(tokens) {
+                continue;
+            }
+            values.resize(index + 1, None);
+        }
+        values[index] = byte;
+    }
     values
 }
 
+/// The most ids the byte table may hold for an entry an added token's
+/// spelling adds past the probe's: four per token the vocabulary holds (the
+/// model's and the added ones), and 65,536 more, some 8 bytes a token and
+/// half a megabyte.
+fn id_table_limit(tokens: usize) -> usize {
+    tokens.saturating_mul(4).saturating_add(1 << 16)
+}
+
+/// Whether every token reaches the decoder's `ByteFallback` as its decode
+/// spelling: the decoder is `ByteFallback`, or a sequence whose first
+/// `ByteFallback` stands at its top level behind nothing but the marker
+/// `Replace` (U+2581 to a space), the one stage the piece table also takes
+/// ahead of it. That `Replace` leaves a byte spelling as it is and makes
+/// none: a `<0xHH>` spelling holds neither U+2581 nor a space, and a
+/// spelling it changes holds a space after it. Any other stage ahead of
+/// `ByteFallback` can make or unmake a byte spelling.
+fn spelling_reaches_byte_fallback(decoder: &DecoderWrapper) -> bool {
+    let DecoderWrapper::Sequence(sequence) = decoder else {
+        return matches!(decoder, DecoderWrapper::ByteFallback(_));
+    };
+    let marker = serde_json::json!(
+        {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "}
+    );
+    for decoder in sequence.get_decoders() {
+        match decoder {
+            DecoderWrapper::ByteFallback(_) => return true,
+            DecoderWrapper::Replace(_)
+                if serde_json::to_value(decoder).is_ok_and(|value| value == marker) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Whether the file marks a byte token special: an id of `values` (see
-/// [`byte_fallback_values`]) that the added vocabulary holds as a special
-/// token. Only in such a file can a stream that skips special tokens skip a
+/// [`byte_fallback_values`]) whose decode spelling the added vocabulary
+/// calls special. Only in such a file can a stream that skips special tokens skip a
 /// byte token, so the streaming step asks its skip test of a byte only
 /// there. Read once at load: every byte behind a lost run would pay it.
 fn marks_byte_token_special<M: Model>(tokenizer: &TokenizerOf<M>, values: &[Option<u8>]) -> bool {
-    tokenizer
-        .get_added_vocabulary()
-        .get_added_tokens_decoder()
-        .iter()
-        .any(|(&id, token)| {
-            token.special
-                && usize::try_from(id).is_ok_and(|index| matches!(values.get(index), Some(Some(_))))
-        })
+    let added = tokenizer.get_added_vocabulary();
+    added.get_added_tokens_decoder().keys().any(|&id| {
+        usize::try_from(id).is_ok_and(|index| matches!(values.get(index), Some(Some(_))))
+            && added
+                .simple_id_to_token(id)
+                .is_some_and(|spelling| added.is_special_token(&spelling))
+    })
 }
 
 pub(crate) const QWEN2_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -1526,7 +1595,15 @@ impl HuggingFaceTokenizer {
             unbuilt = None;
         }
         let has_byte_fallback = tokenizer.get_decoder().is_some_and(has_byte_fallback);
-        let byte_fallback_values = byte_fallback_values(&tokenizer, has_byte_fallback);
+        let model_tokens = listing.as_deref().map_or_else(
+            || tokenizer.get_model().get_vocab_size(),
+            |listing| listing.len() as usize,
+        );
+        let byte_fallback_values = byte_fallback_values(
+            &tokenizer,
+            has_byte_fallback,
+            model_tokens + tokenizer.get_added_vocabulary().len(),
+        );
         let byte_token_marked_special = marks_byte_token_special(&tokenizer, &byte_fallback_values);
         // The bound rides on the file's model into the built tokenizer: no
         // copy of the model (see `word_cache`).
@@ -1675,6 +1752,28 @@ impl HuggingFaceTokenizer {
         self.decode(ids, skip_special_tokens)
     }
 
+    /// [`Self::window_decode`] appended to `out`, the tables writing into its
+    /// capacity (`run` holds a byte run of the piece table until it closes);
+    /// nothing is appended when the decode fails.
+    fn window_decode_into(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        out: &mut String,
+        run: &mut Vec<u8>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        count_rendered(ids.len());
+        if let Some(table) = &self.pieces {
+            table.render_into(ids, skip_special_tokens, out, run);
+        } else if let Some(table) = self.token_texts() {
+            table.render_into(ids, skip_special_tokens, out);
+        } else {
+            out.push_str(&self.decode(ids, skip_special_tokens)?);
+        }
+        Ok(())
+    }
+
     /// Whether `id` adds nothing to a window's text wherever it stands in
     /// it: a special token the stream skips, or an id the vocabulary has no
     /// token for. Every window render drops both before a piece is read (the
@@ -1700,9 +1799,9 @@ impl HuggingFaceTokenizer {
     }
 
     /// [`Self::skipped_in_window`] of a vocabulary no table reads. One read
-    /// of the added vocabulary answers for an id it holds (skipped where it
-    /// is special and the stream skips special tokens); only an id it does
-    /// not hold asks whether the model has a token for it.
+    /// of the added vocabulary answers for an id it holds (skipped where the
+    /// stream skips special tokens and its decode spelling is special); only
+    /// an id it does not hold asks whether the model has a token for it.
     #[cold]
     #[inline(never)]
     fn skipped_without_table(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
@@ -1711,7 +1810,7 @@ impl HuggingFaceTokenizer {
         }
         let added = self.core.tokenizer.get_added_vocabulary();
         match added.get_added_tokens_decoder().get(&id) {
-            Some(token) => skip_special_tokens && token.special,
+            Some(_) => skip_special_tokens && self.added_spelling_is_special(id),
             None => self.model_has_no_token(id),
         }
     }
@@ -1765,6 +1864,12 @@ impl HuggingFaceTokenizer {
         self.token_texts.as_ref()
     }
 
+    /// The byte table (see [`byte_fallback_values`]), for tests.
+    #[cfg(test)]
+    pub(crate) fn byte_table(&self) -> &[Option<u8>] {
+        &self.byte_fallback_values
+    }
+
     /// The byte a ByteFallback byte token (`<0xHH>`) stands for.
     fn byte_fallback_value(&self, token_id: TokenIdType) -> Option<u8> {
         usize::try_from(token_id)
@@ -1776,7 +1881,8 @@ impl HuggingFaceTokenizer {
     /// text) are a character the stream's end cut short: the byte tokens of
     /// a trailing sequence that is the valid start of a character and nothing
     /// more (`cut_start`), with a skipped special token among or after them,
-    /// which renders nothing. Zero when the held run ends on a complete
+    /// which renders nothing (a skipped special byte token is no byte of the
+    /// sequence). Zero when the held run ends on a complete
     /// character or on an invalid sequence, which the full decode's
     /// replacement characters stand for.
     fn cut_tail(&self, held: &[TokenIdType], skip_special_tokens: bool) -> usize {
@@ -1785,17 +1891,25 @@ impl HuggingFaceTokenizer {
             .rposition(|&id| !self.byte_fallback_piece(id, skip_special_tokens))
             .map_or(0, |index| index + 1);
         let run = &held[run_start..];
-        let bytes: Vec<u8> = run
-            .iter()
-            .filter_map(|&id| self.byte_fallback_value(id))
-            .collect();
+        // The bytes the decode reads: a skipped special token is none, a
+        // special byte token among them too. Special as the render calls it,
+        // by the token's decode spelling: a normalized special `<0xBD>` that
+        // decodes as `<0xbd>` is a byte the render reads.
+        let byte = |id| {
+            if skip_special_tokens && self.spelled_special(id) {
+                None
+            } else {
+                self.byte_fallback_value(id)
+            }
+        };
+        let bytes: Vec<u8> = run.iter().filter_map(|&id| byte(id)).collect();
         let mut cut_bytes = bytes.len() - cut_start(&bytes);
         let mut cut = 0;
         for &id in run.iter().rev() {
             if cut_bytes == 0 {
                 break;
             }
-            if self.byte_fallback_value(id).is_some() {
+            if byte(id).is_some() {
                 cut_bytes -= 1;
             }
             cut += 1;
@@ -1822,21 +1936,41 @@ impl HuggingFaceTokenizer {
     }
 
     /// Whether an id is a byte token (`<0xHH>`, read from the id-indexed
-    /// table) or, when special tokens are skipped, an added token the file
-    /// marks special: the ids a byte run's window holds besides its text.
+    /// table) or, when special tokens are skipped, a special token: the ids a
+    /// byte run's window holds besides its text.
     fn byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
         self.byte_fallback_value(token_id).is_some()
-            || (skip_special_tokens && self.special_added_token(token_id))
+            || (skip_special_tokens && self.spelled_special(token_id))
     }
 
-    /// Whether `id` is an added token the file marks special.
-    fn special_added_token(&self, id: TokenIdType) -> bool {
+    /// Whether `id` is a special token as every decode calls one, by its
+    /// decode spelling: the piece table's kind where it reads the
+    /// vocabulary, else the added vocabulary's special set asked of the
+    /// spelling. Never the file's raw flag: a normalized special token whose
+    /// normalized spelling is ordinary text, or an ordinary byte token, is
+    /// kept by the decode.
+    /// On every chain, one with a stage ahead of `ByteFallback` too: a
+    /// special token is dropped before the decoder chain runs.
+    fn spelled_special(&self, id: TokenIdType) -> bool {
+        if let Some(table) = &self.pieces {
+            return table.is_special(id);
+        }
         self.core
             .tokenizer
             .get_added_vocabulary()
             .get_added_tokens_decoder()
-            .get(&id)
-            .is_some_and(|token| token.special)
+            .contains_key(&id)
+            && self.added_spelling_is_special(id)
+    }
+
+    /// Whether the decode spelling of `id`, an added token, is special.
+    #[cold]
+    #[inline(never)]
+    fn added_spelling_is_special(&self, id: TokenIdType) -> bool {
+        let added = self.core.tokenizer.get_added_vocabulary();
+        added
+            .simple_id_to_token(id)
+            .is_some_and(|spelling| added.is_special_token(&spelling))
     }
 
     /// Whether the model has no token for `id`, an id the added vocabulary
@@ -2117,7 +2251,11 @@ impl HuggingFaceTokenizer {
         encoders.seed_native(tokenizer.get_model(), None);
         let special_tokens = Self::extract_special_tokens(&tokenizer, &ConfigTokens::default());
         let has_byte_fallback = tokenizer.get_decoder().is_some_and(has_byte_fallback);
-        let byte_fallback_values = byte_fallback_values(&tokenizer, has_byte_fallback);
+        let byte_fallback_values = byte_fallback_values(
+            &tokenizer,
+            has_byte_fallback,
+            tokenizer.get_vocab_size(false) + tokenizer.get_added_vocabulary().len(),
+        );
         let byte_token_marked_special = marks_byte_token_special(&tokenizer, &byte_fallback_values);
         let byte_level = ByteLevelTable::build(&tokenizer);
         let pieces = PieceTable::build(&tokenizer);
@@ -2727,6 +2865,43 @@ impl HuggingFaceTokenizer {
         prefix_index: &mut usize,
         count: bool,
     ) -> Result<DecodeStep> {
+        let mut text = String::new();
+        let step = self.step_decode_lenient_into(
+            new_ids,
+            skip_special_tokens,
+            ids,
+            prefix,
+            prefix_index,
+            count,
+            &mut text,
+        )?;
+        Ok(match step {
+            Some(prefix_mismatch) => DecodeStep {
+                text: Some(text),
+                prefix_mismatch,
+            },
+            None => DecodeStep::default(),
+        })
+    }
+
+    /// [`Self::step_decode_lenient`] with the step's text appended to `out`:
+    /// `Some` with the prefix mismatch where the step has text (a rewrite's
+    /// may be empty), `None` where it holds. The windows render into the
+    /// buffers of the thread's [`WindowScratch`], the new prefix into the
+    /// stream's own. Out of line, like its caller [`Self::full_step_into`]:
+    /// inlined, its buffers would cost the held and lost-run arms there.
+    #[expect(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn step_decode_lenient_into(
+        &self,
+        new_ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        count: bool,
+        out: &mut String,
+    ) -> Result<Option<bool>> {
         if let [id] = *new_ids {
             if self.skipped_in_window(id, skip_special_tokens) && !step_renders_every_token() {
                 // A skipped special token and an id with no token render
@@ -2737,12 +2912,12 @@ impl HuggingFaceTokenizer {
                 // push, not the window so far.
                 if !prefix.is_empty() {
                     ids.push(id);
-                    return Ok(DecodeStep::default());
+                    return Ok(None);
                 }
                 // In front of a stream's first id it stands for nothing in
                 // any later decode, and the window stays empty.
                 if ids.is_empty() {
-                    return Ok(DecodeStep::default());
+                    return Ok(None);
                 }
             }
             if !prefix.is_empty()
@@ -2756,29 +2931,34 @@ impl HuggingFaceTokenizer {
                 // changed. Taken here without the render, a run of such
                 // tokens costs each its push, not the window so far.
                 ids.push(id);
-                return Ok(DecodeStep::default());
+                return Ok(None);
             }
         }
+        let mut scratch = ScratchHold::take();
+        let WindowScratch { text: string, run } = &mut scratch.0;
         if prefix.is_empty() && !ids.is_empty() {
-            let new_prefix = self.window_decode(ids, skip_special_tokens)?;
-            if !new_prefix.ends_with('\u{FFFD}') {
-                *prefix = new_prefix;
+            // The prefix is empty, so the window renders into it, which
+            // stays empty where that text ends in an incomplete character.
+            self.window_decode_into(ids, skip_special_tokens, prefix, run)?;
+            if prefix.ends_with('\u{FFFD}') {
+                prefix.clear();
+            } else {
                 *prefix_index = ids.len();
             }
         }
         let token_id = new_ids.last().copied();
         ids.extend_from_slice(new_ids);
-        let string = self.window_decode(ids, skip_special_tokens)?;
+        self.window_decode_into(ids, skip_special_tokens, string, run)?;
         if string.ends_with('\u{FFFD}') {
-            return Ok(DecodeStep::default());
+            return Ok(None);
         }
-        let (new_text, prefix_mismatch) = match string.strip_prefix(prefix.as_str()) {
-            Some("") => return Ok(DecodeStep::default()),
-            Some(rest) => (rest.to_string(), false),
+        let rewritten = match string.strip_prefix(prefix.as_str()) {
+            Some("") => return Ok(None),
+            Some(_) => None,
             None => {
                 let run_start =
                     self.streamed_run_start(ids, *prefix_index, skip_special_tokens, prefix)?;
-                let (rest, byte_run) = remainder_after_rewrite(&string, prefix, run_start);
+                let (rest, byte_run) = remainder_after_rewrite(string, prefix, run_start);
                 debug!(
                     ?token_id,
                     emitted = prefix.len(),
@@ -2789,17 +2969,81 @@ impl HuggingFaceTokenizer {
                 if count {
                     note_prefix_mismatch(byte_run);
                 }
-                (rest, true)
+                Some(rest)
             }
         };
+        // The window past the emitted ids renders behind the step's text in
+        // the same buffer and becomes the prefix once it rendered.
+        let step_end = string.len();
         let new_prefix_index = ids.len() - *prefix_index;
         ids.drain(..*prefix_index);
-        *prefix = self.window_decode(ids, skip_special_tokens)?;
+        self.window_decode_into(ids, skip_special_tokens, string, run)?;
+        let emitted = prefix.len();
+        prefix.clear();
+        prefix.push_str(&string[step_end..]);
         *prefix_index = new_prefix_index;
-        Ok(DecodeStep {
-            text: Some(new_text),
-            prefix_mismatch,
+        let prefix_mismatch = rewritten.is_some();
+        match rewritten {
+            Some(rest) => out.push_str(&rest),
+            None => out.push_str(&string[emitted..step_end]),
+        }
+        Ok(Some(prefix_mismatch))
+    }
+}
+
+/// The bound of what a thread keeps between its decode steps: the capacity
+/// of the two buffers of its [`WindowScratch`] together.
+const WINDOW_SCRATCH_KEPT: usize = 1024;
+
+/// The buffers a full decode step renders its windows into, kept by the
+/// thread between steps so that a step allocates nothing for them: the
+/// windows' text and the bytes of an open byte run. A window that grew them
+/// past [`WINDOW_SCRATCH_KEPT`] bytes frees them with its step, so a thread
+/// holds at most that much between steps, and a thread that takes no full
+/// step holds nothing.
+#[derive(Default)]
+struct WindowScratch {
+    text: String,
+    run: Vec<u8>,
+}
+
+thread_local! {
+    /// This thread's [`WindowScratch`] between decode steps.
+    static WINDOW_SCRATCH: std::cell::Cell<WindowScratch> = const {
+        std::cell::Cell::new(WindowScratch {
+            text: String::new(),
+            run: Vec::new(),
         })
+    };
+}
+
+/// A step's hold of its thread's [`WindowScratch`], put back cleared when
+/// the step ends, on every return.
+struct ScratchHold(WindowScratch);
+
+impl ScratchHold {
+    /// The thread's buffers; new empty ones while the thread's locals are
+    /// torn down.
+    fn take() -> Self {
+        Self(
+            WINDOW_SCRATCH
+                .try_with(std::cell::Cell::take)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+impl Drop for ScratchHold {
+    fn drop(&mut self) {
+        let WindowScratch { text, run } = &mut self.0;
+        if text.capacity() + run.capacity() <= WINDOW_SCRATCH_KEPT {
+            text.clear();
+            run.clear();
+            let scratch = std::mem::take(&mut self.0);
+            // Fails only while the thread's locals are torn down, where the
+            // buffers drop instead.
+            let _ = WINDOW_SCRATCH.try_with(|kept| kept.set(scratch));
+        }
     }
 }
 
@@ -2979,22 +3223,44 @@ impl HuggingFaceTokenizer {
                 prefix_index,
                 skip_special_tokens,
                 eager,
-                count,
             )? {
                 Stepped::Piece(text) => DecodeStep {
                     text: Some(text.to_owned()),
                     prefix_mismatch: false,
                 },
+                Stepped::Full => {
+                    let mut text = String::new();
+                    match self.full_step_into(
+                        token_id,
+                        ids,
+                        prefix,
+                        prefix_index,
+                        skip_special_tokens,
+                        eager,
+                        count,
+                        &mut text,
+                    )? {
+                        FullStep::Written { prefix_mismatch } => DecodeStep {
+                            text: Some(text),
+                            prefix_mismatch,
+                        },
+                        FullStep::Step(step) => step,
+                    }
+                }
                 Stepped::Step(step) => step,
             },
         )
     }
 
     /// One token through the step algorithm, with its text where the step
-    /// found it: a plain piece borrowed from the piece table, or the step as
-    /// the window decode made it. The one algorithm behind
-    /// [`Self::client_step`] and `Decoder::decode_step_into`.
-    #[expect(clippy::too_many_arguments)]
+    /// found it: a plain piece borrowed from the piece table, the step as a
+    /// rarer path made it, or a marker that the window step is owed, which
+    /// each caller runs into its own buffer ([`Self::full_step_into`]). The
+    /// one algorithm behind [`Self::client_step`] and
+    /// `Decoder::decode_step_into`, inlined into both: called, the step came
+    /// back through the enum and every plain piece paid a frame that kept the
+    /// arguments of the window step.
+    #[inline(always)]
     fn stepped(
         &self,
         token_id: TokenIdType,
@@ -3003,7 +3269,6 @@ impl HuggingFaceTokenizer {
         prefix_index: &mut usize,
         skip_special_tokens: bool,
         eager: bool,
-        count: bool,
     ) -> Result<Stepped<'_>> {
         // Ids a lost run's window keeps: at most four and the latest byte.
         const TAINTED_WINDOW: usize = LOST_RUN_BYTES + 1;
@@ -3107,15 +3372,38 @@ impl HuggingFaceTokenizer {
                 }
             }
         }
-        let step = self.step_decode_lenient(
+        Ok(Stepped::Full)
+    }
+
+    /// The window step [`Self::stepped`] left owed: its text appended to
+    /// `out`, or the step a held window or a lost byte run made. Kept out of
+    /// line, so the plain-piece arms of its callers keep the frame of a step
+    /// that renders nothing.
+    #[expect(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn full_step_into(
+        &self,
+        token_id: TokenIdType,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+        eager: bool,
+        count: bool,
+        out: &mut String,
+    ) -> Result<FullStep> {
+        if let Some(prefix_mismatch) = self.step_decode_lenient_into(
             &[token_id],
             skip_special_tokens,
             ids,
             prefix,
             prefix_index,
             count,
-        )?;
-        if step.text.is_none() && self.has_byte_fallback && !eager {
+            out,
+        )? {
+            return Ok(FullStep::Written { prefix_mismatch });
+        }
+        if self.has_byte_fallback && !eager {
             // Held. A valid character has at most four bytes and a complete
             // one streams at once, so four pending byte tokens are a run that
             // cannot become valid any more, unless they hold a literal U+FFFD
@@ -3138,11 +3426,11 @@ impl HuggingFaceTokenizer {
                     count,
                 );
                 if let Some(lost) = lost {
-                    return Ok(Stepped::Step(lost));
+                    return Ok(FullStep::Step(lost));
                 }
             }
         }
-        Ok(Stepped::Step(step))
+        Ok(FullStep::Step(DecodeStep::default()))
     }
 
     /// The pending bytes of a held step as a lost run: where they fail
@@ -3223,9 +3511,20 @@ impl HuggingFaceTokenizer {
 }
 
 /// What a step gave ([`HuggingFaceTokenizer::stepped`]): a plain piece's text,
-/// borrowed from the piece table, or the step as the full algorithm made it.
+/// borrowed from the piece table; the window step, owed to the caller's
+/// buffer ([`HuggingFaceTokenizer::full_step_into`]); or the step as the full
+/// algorithm made it.
 enum Stepped<'t> {
     Piece(&'t str),
+    Full,
+    Step(DecodeStep),
+}
+
+/// What the window step gave ([`HuggingFaceTokenizer::full_step_into`]): its
+/// text, appended to the buffer it was given (empty in a rewrite that adds
+/// nothing), or the step as a held window or a lost byte run made it.
+enum FullStep {
+    Written { prefix_mismatch: bool },
     Step(DecodeStep),
 }
 
@@ -3335,8 +3634,9 @@ impl Decoder for HuggingFaceTokenizer {
     }
 
     /// The reporting step with its text appended to `out`: a plain piece on a
-    /// vocabulary with a piece table goes from the table into the buffer, so a
-    /// stream of such pieces allocates nothing per token.
+    /// vocabulary with a piece table goes from the table into the buffer, and
+    /// a window step renders into buffers its thread keeps and appends its
+    /// text, so a stream allocates nothing per token once they are warm.
     fn decode_step_into(
         &self,
         token_id: TokenIdType,
@@ -3355,13 +3655,34 @@ impl Decoder for HuggingFaceTokenizer {
                 prefix_index,
                 skip_special_tokens,
                 eager,
-                true,
             )? {
                 Stepped::Piece(text) => {
                     out.push_str(text);
                     AppendedStep {
                         appended: true,
                         prefix_mismatch: false,
+                    }
+                }
+                Stepped::Full => {
+                    let before = out.len();
+                    match self.full_step_into(
+                        token_id,
+                        ids,
+                        prefix,
+                        prefix_index,
+                        skip_special_tokens,
+                        eager,
+                        true,
+                        out,
+                    )? {
+                        FullStep::Written { prefix_mismatch } => AppendedStep {
+                            appended: out.len() > before,
+                            prefix_mismatch,
+                        },
+                        FullStep::Step(step) => AppendedStep {
+                            appended: append_step_text(step.text, out),
+                            prefix_mismatch: step.prefix_mismatch,
+                        },
                     }
                 }
                 Stepped::Step(step) => AppendedStep {
@@ -4112,31 +4433,6 @@ fn apply_deepseek_v4(
 // ---------------------------------------------------------------------------
 // DeepSeek V4.1 dispatch shim
 // ---------------------------------------------------------------------------
-/// Attach `tools` to the FIRST message whose role is `system`, wherever it
-/// appears in the conversation — the engine's V4.1 rule. This differs from V3.2/V4's
-/// [`inject_tools_into_messages`], which only rewrites a *leading* system
-/// message. Synthesizes an empty leading system message when none exists.
-fn inject_tools_into_first_system_message(
-    messages: &[serde_json::Value],
-    tools: Option<&[serde_json::Value]>,
-) -> Option<Vec<serde_json::Value>> {
-    let tools = tools?;
-    if tools.is_empty() {
-        return None;
-    }
-    let mut owned: Vec<serde_json::Value> = messages.to_vec();
-    let system_index = owned
-        .iter()
-        .position(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"));
-    let index = system_index.unwrap_or_else(|| {
-        owned.insert(0, serde_json::json!({ "role": "system", "content": "" }));
-        0
-    });
-    if let Some(obj) = owned[index].as_object_mut() {
-        obj.insert("tools".into(), serde_json::Value::Array(tools.to_vec()));
-    }
-    Some(owned)
-}
 
 /// A V4.1 boolean template kwarg (`thinking`, `drop_thinking`): `None` when
 /// absent or JSON `null`; a present value that isn't a JSON boolean is an
@@ -4207,10 +4503,11 @@ fn continues_final_assistant_message(
     params.continue_final_message && final_message_is_assistant(messages)
 }
 
-/// DeepSeek V4.1 chat-template shim. Order: attach tools to the first system
-/// message (the engine's rule) -> resolve `reasoning_effort` -> resolve the
-/// thinking mode -> `drop_thinking` -> stamp `wo_eos` on a trailing assistant
-/// message when `continue_final_message` asks -> encode.
+/// DeepSeek V4.1 chat-template shim. Order: resolve `reasoning_effort` ->
+/// resolve the thinking mode -> `drop_thinking` -> stamp `wo_eos` on a
+/// trailing assistant message when `continue_final_message` asks -> encode,
+/// the encoder rendering the request's tools on the first system message (the
+/// engine's rule).
 ///
 /// `continue_final_message` with a trailing assistant message is the
 /// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
@@ -4263,9 +4560,9 @@ fn apply_deepseek_v41(
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path, see `apply_deepseek_v4`); the request's tools
-    // ride on the system message the wrapper step attaches them to.
-    let owned = inject_tools_into_first_system_message(messages, params.tools);
-    let mut msgs: Vec<serde_json::Value> = owned.unwrap_or_else(|| messages.to_vec());
+    // go to the encoder as they stand, and it renders them on the first
+    // system message.
+    let mut msgs: Vec<serde_json::Value> = messages.to_vec();
 
     let effort_kwarg = params
         .template_kwargs
@@ -4327,7 +4624,7 @@ fn apply_deepseek_v41(
         reasoning_effort,
         effort_table,
     };
-    deepseek_v41::render_messages(&msgs, thinking_mode, &encode_params)
+    deepseek_v41::render_messages(msgs, params.tools, thinking_mode, &encode_params)
         .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }
 

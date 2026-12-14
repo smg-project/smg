@@ -269,7 +269,7 @@ router:
   #    at render: the gateway refuses two listeners on one port.
   adminPort: null
   # -- Bind host of the admin listener (--admin-host); null binds it as the
-  #    data listener is bound. Needs adminPort (refused at render without it).
+  #    data listener is bound. Read only with adminPort (dropped without it).
   #    A loopback host (127.0.0.1, ::1) leaves the admin Service with nowhere
   #    to send traffic: Service traffic reaches the pod IP.
   adminHost: null
@@ -281,8 +281,8 @@ router:
   #    and the limits YAML comes from a ConfigMap of yours, mounted whole at
   #    /etc/smg/rate-limit and read with --tenant-rate-limit-config (the key
   #    names the file). Enabled without a ConfigMap is refused at render: the
-  #    gateway requires the file with the flag. A ConfigMap without enabled is
-  #    refused too: the gateway would ignore it with a warning at start-up.
+  #    gateway requires the file with the flag. A ConfigMap without enabled
+  #    renders the file flag alone: the gateway leaves the file unread.
   tenantRateLimit:
     enabled: false
     configMap:
@@ -452,13 +452,6 @@ router:
     configPath: ""
   reasoningParser: ""
   toolCallParser: ""
-  # -- Which parser reads a chat completion's reasoning and tool calls: "symphony"
-  #    (one table per model family) or "legacy" (the older per-model parsers; a
-  #    model whose cards mark a table is read by that table under either choice).
-  #    Empty renders no --parser, so the image's own default applies (Symphony from
-  #    the release after 1.13.0 on, the older parsers on 1.13.0). A set value needs
-  #    an image of 1.13.0 or later and applies to gRPC and ZMQ workers only.
-  parser: ""
 
 # =============================================================================
 # Grand Central Configuration
@@ -521,26 +514,25 @@ grandCentral:
   #    A changed leaseName on a running release is such a change as well: a
   #    pod elected over the new Lease may lead while the old Lease's leader
   #    still leads, until its renew deadline, and the term starts again.
-  #    A standby follows its leader only where the standbys' listener takes
-  #    identities as told: identityAsTold names replication. It then dials
-  #    the Lease holder's pod at ports.replication, takes the leader's
-  #    workers and their loads and follows each write of them. Its readiness
-  #    probe fails until it is synced with its leader and passes only while
-  #    it is: a rollout waits for the new pod's sync by itself, and a
-  #    disruption budget counts a synced standby alone. Under the defaults
-  #    none of that holds: a standby follows nobody, reads ready at once and
-  #    takes over with no worker and no load. A standbys' listener that
-  #    serves TLS follows nobody yet.
-  #    Naming replication there on a running elected release whose
-  #    listeners serve no TLS does not roll out: the old leader's listener
-  #    takes no stated name and refuses the new pod, which stays not ready
-  #    while the old pods serve as before. Roll back, or scale the
-  #    controller to zero (by hand, or with enabled: false), wait until no
-  #    controller pod remains, and upgrade with the controller on again.
-  #    Deleting a pod is no way out: another old pod may take the Lease.
-  #    The first leader under the new values starts with no worker and no
-  #    load either way, and with enabled: false the Lease goes too, so the
-  #    term starts again.
+  #    For mutual TLS, pass --tls-cert, --tls-key and --replication-client-ca
+  #    in extraArgs. Remove replication from identityAsTold and any
+  #    --identity-as-told flags. Use a dedicated CA. Each client and server
+  #    certificate needs the pod IP and exact, case-sensitive controller ID
+  #    in its subject alternative names. Each pod uses one certificate for both.
+  #    Upgrade older leaders in two steps even with the CA already set.
+  #    First roll out the new image and CA with pod IPs but no controller
+  #    IDs in the certificates. Replicas accept standbys without dialing.
+  #    They report smg_grand_central_replication_off as 1 and take over
+  #    without workers. Once all old pods are gone, roll out certificates
+  #    that also name the controller IDs. See Standby in the README.
+  #    For plaintext on a trusted network, name replication in identityAsTold.
+  #    An old leader that refuses stated identities blocks that rollout.
+  #    Roll back or scale the Deployment to zero, wait for all pods to stop
+  #    and upgrade with the controller on. Setting enabled: false also
+  #    deletes the Lease and restarts its term. The first leader starts empty.
+  #    With either credential a standby copies workers and spec generations
+  #    at ports.replication and is ready only while synced. A new leader
+  #    polls for load. By default a standby copies nothing and is ready at once.
   #    A Lease deleted under standbys that follow turns every pod not ready
   #    until the release is applied again: the pods cannot make it. A standby
   #    stays ready until its replication lag reaches one load poll interval,
@@ -616,11 +608,10 @@ grandCentral:
   #    port acts as any principal of its scopes. The listeners that take a
   #    caller's stated name as its identity, passed as --identity-as-told:
   #    any of gateway, control and replication, each once, in any order.
-  #    None by default: each listener then refuses every call of its scopes
-  #    but Leader as unauthenticated. Name one only behind a mesh that
-  #    verifies its callers, or a network policy that admits them alone: the
-  #    Service carries the gateways' and the operators' ports, and a pod's
-  #    address reaches all three listeners.
+  #    None by default. A listener with a client CA cannot be named here.
+  #    Name one only behind a mesh that verifies its callers or a network
+  #    policy that admits them alone. The Service carries the gateways' and
+  #    the operators' ports. A pod's address reaches all three listeners.
   #    The standbys' listener is called by the controller's own pods and by
   #    nobody else. What fences it admits, to ports.replication, the pods
   #    under the controller's selector labels: app.kubernetes.io/name,
@@ -672,10 +663,9 @@ grandCentral:
 
   # -- Pod disruption budget. With one replica, minAvailable: 1 lets no pod
   #    be evicted and a node drain waits on it for ever: run two replicas or
-  #    more, or leave the budget off. The budget counts ready pods: a standby
-  #    is ready once it is synced where identityAsTold, or a flag of
-  #    extraArgs, names replication and the listeners serve no TLS, and at
-  #    once otherwise, where it holds nothing.
+  #    more, or leave the budget off. The budget counts ready pods. A standby
+  #    that follows its leader counts only while synced, including under
+  #    mutual TLS. One that copies nothing counts at once.
   podDisruptionBudget:
     enabled: false
     minAvailable: 1

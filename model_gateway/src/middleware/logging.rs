@@ -50,12 +50,15 @@ use super::{
     request_id::RequestId,
     request_start::{clock_now, RequestStarted},
 };
+#[cfg(feature = "gateway-api")]
+use crate::gateway_api::listeners::ClientCertIdentity as GatewayClientCertIdentity;
 use crate::{
     config::AccessLogField,
     observability::{
         metrics::{method_to_static_str, Metrics},
         otel_trace::{extract_trace_context_http, inject_trace_context_http, is_otel_enabled},
     },
+    server::ClientCertIdentity,
 };
 
 /// Response-extension marker for orchestrator probe responses (`/health`,
@@ -334,6 +337,11 @@ impl<B> MakeSpan<B> for RequestSpan {
             response_bytes = Empty,
             response_bytes_sent = Empty,
             worker = Empty,
+            // Verified client-certificate identity when inbound mTLS is active
+            // (classic HTTPS or Gateway API listener); recorded only when
+            // present, never emitted otherwise.
+            client_cert_subject = Empty,
+            client_cert_spiffe_uri = Empty,
             // What the Symphony reader leaves of an output it did not read
             // clean (`regular::symphony::telemetry::Mark`), recorded when
             // the output ends, never for a clean one.
@@ -382,44 +390,32 @@ pub fn trace_context_on_response(mut response: Response) -> Response {
     inject_trace_context_http(headers);
     // The propagator writes `tracestate` even when there is none to carry.
     if headers
-        .get("tracestate")
+        .get(&TRACESTATE)
         .is_some_and(|state| state.is_empty())
     {
-        headers.remove("tracestate");
+        headers.remove(&TRACESTATE);
     }
     response
 }
 
-/// The response headers that describe how the gateway served a request: the
-/// worker that served it (`x-smg-routed-worker-id`, its address and
-/// data-parallel rank, which the access log reads on the way out) and the
-/// parser that read the answer (`x-smg-parser`). The request header of the
-/// same name, a client's choice of parser, is not one of them.
-const DEBUG_HEADERS: [&HeaderName; 2] = [&ROUTED_WORKER_ID, &PARSER];
-
+static TRACESTATE: HeaderName = HeaderName::from_static("tracestate");
 static PARSER: HeaderName = HeaderName::from_static("x-smg-parser");
 
-/// The response map that decides whether the client sees the debug headers
-/// (`DEBUG_HEADERS`). It runs outside the access log and removes them
-/// unless the gateway runs with `--debug-headers`.
+/// Strip backend parser identity from all responses. The routed worker ID is visible in debug mode.
 pub fn debug_headers(enabled: bool) -> fn(Response) -> Response {
     if enabled {
-        with_debug_headers
+        |mut response| {
+            response.headers_mut().remove(&PARSER);
+            response
+        }
     } else {
-        without_debug_headers
+        |mut response| {
+            let headers = response.headers_mut();
+            headers.remove(&PARSER);
+            headers.remove(&ROUTED_WORKER_ID);
+            response
+        }
     }
-}
-
-fn with_debug_headers(response: Response) -> Response {
-    response
-}
-
-fn without_debug_headers(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    for name in DEBUG_HEADERS {
-        headers.remove(name);
-    }
-    response
 }
 
 /// Custom on_request handler
@@ -434,6 +430,23 @@ impl<B> OnRequest<B> for RequestLogger {
         // This will work if RequestIdLayer has already run
         if let Some(request_id) = request.extensions().get::<RequestId>() {
             span.record("request_id", request_id.0.as_str());
+        }
+        if let Some(identity) = request.extensions().get::<ClientCertIdentity>() {
+            if !identity.subject.is_empty() {
+                span.record("client_cert_subject", identity.subject.as_str());
+            }
+            if let Some(spiffe) = identity.spiffe_uri() {
+                span.record("client_cert_spiffe_uri", spiffe);
+            }
+        }
+        #[cfg(feature = "gateway-api")]
+        if let Some(identity) = request.extensions().get::<GatewayClientCertIdentity>() {
+            if !identity.subject.is_empty() {
+                span.record("client_cert_subject", identity.subject.as_str());
+            }
+            if let Some(spiffe) = identity.spiffe_uri() {
+                span.record("client_cert_spiffe_uri", spiffe);
+            }
         }
 
         let method = method_to_static_str(request.method().as_str());

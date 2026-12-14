@@ -21,6 +21,7 @@ fn timeouts(stall_secs: u64, total_secs: u64) -> RequestBodyTimeouts {
     RequestBodyTimeouts {
         stall: (stall_secs > 0).then(|| Duration::from_secs(stall_secs)),
         total: Duration::from_secs(total_secs),
+        answers_too_large: true,
     }
 }
 
@@ -237,6 +238,53 @@ async fn a_slow_but_moving_body_is_served() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(&body[..], b"xxxx");
+}
+
+/// The stall clock alone (the upload route's form): a body whose waits
+/// each stay under the stall timeout is served past the request timeout,
+/// and a body that stops is still ended at the stall timeout.
+#[tokio::test(start_paused = true)]
+async fn the_stall_clock_alone_serves_a_moving_body_past_the_request_timeout() {
+    let response = app(timeouts(5, 20).stall_only())
+        .oneshot(echo_request(trickle(30, Duration::from_secs(1))))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.len(), 30);
+
+    let stopped = Body::from_stream(stream::pending::<Result<Bytes, Infallible>>());
+    let response = app(timeouts(5, 20).stall_only())
+        .oneshot(echo_request(stopped))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(error_code(response).await, REQUEST_BODY_STALLED);
+}
+
+/// A body read in many waits boxes one stall timer: the timer of its first
+/// wait is held through each frame and set again at the next wait, to a full
+/// stall timeout from the start of that wait.
+#[tokio::test(start_paused = true)]
+async fn a_body_read_in_many_waits_holds_one_stall_timer() {
+    let mut body = TimedBody::new(
+        trickle(4, Duration::from_secs(3)),
+        timeouts(5, 60),
+        Arc::new(AtomicU8::new(0)),
+    );
+    let mut frames = 0;
+    while let Some(frame) =
+        std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
+    {
+        assert!(frame.is_ok(), "a moving body reads each frame");
+        frames += 1;
+        let Some(timer) = body.stall_timer.as_ref() else {
+            panic!("the stall timer of a body that waited is held past its frame");
+        };
+        // The wait of this frame began 3 s ago, and its timer runs 5 s from then.
+        assert_eq!(timer.deadline(), Instant::now() + Duration::from_secs(2));
+    }
+    assert_eq!(frames, 4);
 }
 
 /// With the stall watchdog off (0), only the request timeout bounds the

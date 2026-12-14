@@ -5,9 +5,8 @@
 //! tenant rate limiter states the limiter's estimate and is not walked
 //! again, that a route which charges no tenant states no size, and that
 //! the streamed relay hands back a request whose body it would not read.
-//! No spec that validates states such a limit in an admission that is on
-//! yet, so each case sets the callers' word by hand
-//! ([`limiting_tokens_on`]).
+//! A spec sets the callers' word by an admission that is on and states
+//! such a limit; each case sets it by hand ([`limiting_tokens_on`]).
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -160,18 +159,14 @@ fn charged_size<T: TenantCharge>(
 
 /// What a request's first placement states of its body on a route that
 /// charges a tenant, with no limiter: nobody sized the body yet.
-fn stated_first<T: TenantCharge>(
-    callers: &Callers,
-    request: &T,
-    headers: Option<&HeaderMap>,
-) -> placement::Stated {
-    stated_of_body(callers, request, Some(&BodyTokens::of(None)), headers, None)
+fn stated_first<T: TenantCharge>(callers: &Callers, request: &T) -> placement::Stated {
+    stated_of_body(callers, request, Some(&BodyTokens::of(None)), None)
 }
 
 /// What a route states of a body it holds: its output limit, and under a
 /// limit of tokens its own size too, by the tenant rate limiter's own
 /// estimate of it: every token id of every sequence, else 1.3 tokens a
-/// word, rounded up. A routing header's ids do not stand for the body.
+/// word, rounded up.
 /// With no such limit no body is walked. Under one a request's cell is
 /// filled once, and a route that holds no cell states no size.
 #[test]
@@ -186,31 +181,27 @@ fn a_route_states_the_limiters_estimate_of_its_body_under_a_limit_of_tokens_alon
     }));
     let text = generate(json!({"model": MODEL, "text": "one two three four"}));
     let limit = placement::Stated::of_limit(Some(64));
-    assert_eq!(stated_first(callers, &batch, None), limit);
-    let unsized_walked = stated_first(callers, &walked, None);
+    assert_eq!(stated_first(callers, &batch), limit);
+    let unsized_walked = stated_first(callers, &walked);
     assert_eq!(unsized_walked, placement::Stated::nothing());
     assert_eq!(walks.load(Ordering::SeqCst), 0, "no body is walked");
 
     limiting_tokens_on(&policies);
     assert_eq!(batch.estimated_input_tokens(None), 5);
-    assert_eq!(stated_first(callers, &batch, None), limit.sized(5));
-    let mut hinted = HeaderMap::new();
-    hinted.insert("x-smg-routing-tokens", HeaderValue::from_static("7,8,9"));
-    let under_a_hint = stated_first(callers, &batch, Some(&hinted));
-    assert_eq!(under_a_hint, limit.sized(5));
+    assert_eq!(stated_first(callers, &batch), limit.sized(5));
     // Four words at 1.3 tokens a word, rounded up.
     assert_eq!(text.estimated_input_tokens(None), 6);
-    assert_eq!(stated_first(callers, &text, None).body_tokens, 6);
+    assert_eq!(stated_first(callers, &text).body_tokens, 6);
     // A request's cell is filled by its first placement and read by the rest.
     let sized = BodyTokens::of(None);
     for _placement in 0..2 {
-        let stated = stated_of_body(callers, &walked, Some(&sized), None, None);
+        let stated = stated_of_body(callers, &walked, Some(&sized), None);
         assert_eq!(stated.body_tokens, 3);
     }
     assert_eq!(walks.load(Ordering::SeqCst), 1, "sized once a request");
     // A route that charges no tenant holds no cell: it states the limit alone.
-    assert_eq!(stated_of_body(callers, &batch, None, None, None), limit);
-    let of_no_tenant = stated_of_body(callers, &walked, None, None, None);
+    assert_eq!(stated_of_body(callers, &batch, None, None), limit);
+    let of_no_tenant = stated_of_body(callers, &walked, None, None);
     assert_eq!(of_no_tenant, placement::Stated::nothing());
     assert_eq!(walks.load(Ordering::SeqCst), 1, "no body is walked");
 }
@@ -254,7 +245,7 @@ async fn a_request_the_limiter_charged_states_the_limiters_estimate() {
     let sized = charged_size(&limiter, &tenant, &walked, None);
     assert_eq!(walks.load(Ordering::SeqCst), 1, "the limiter's walk");
     for _placement in 0..2 {
-        let stated = stated_of_body(callers, &walked, Some(&sized), None, None);
+        let stated = stated_of_body(callers, &walked, Some(&sized), None);
         assert_eq!(stated.body_tokens, 3);
     }
     assert_eq!(walks.load(Ordering::SeqCst), 1, "no second walk");

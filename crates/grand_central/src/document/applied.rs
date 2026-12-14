@@ -13,17 +13,16 @@ use std::sync::Arc;
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, IndexSpec, NamedPlugin, Override, PlanName, ProfileSpec, SignalSpec,
+    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, ProfileNames, ProfileSpec,
+    ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::sticky_sessions::SessionTable;
+use crate::engine::{sticky_sessions::SessionTable, Refusals};
 use crate::{
-    document::{
+    document::spec::{
         routing_key::{KeptName, KeySources},
-        spec::{
-            Admission, AdmissionLimit, DecodePick, Digest, HashDepth, HashDepths, Needs,
-            OverloadSwitch, Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
-        },
+        AdmissionRateLimit, DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch,
+        Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
         framework::Engine,
@@ -126,14 +125,26 @@ pub struct AppliedSpec {
     /// ([`AppliedSpec::view_headers_kept`]).
     view_headers: Box<[(Box<str>, KeptName)]>,
     /// Each binding's routing key sources, by the binding's place in the
-    /// document; none where a binding names none
+    /// document; none where a binding reads none
     /// ([`AppliedSpec::key_sources_for`]).
     key_sources: Box<[Option<KeySources>]>,
-    /// Whether a binding names a key source at all
+    /// Whether a binding reads a key source at all
     /// ([`AppliedSpec::names_key_source`]).
     #[cfg(feature = "in-process")]
     names_key_source: bool,
-    /// Whether a binding names a target source
+    /// The bindings that read no key source under a hash ring keyed by the
+    /// key alone, by their places ([`AppliedSpec::keyless_rings`]).
+    #[cfg(feature = "in-process")]
+    keyless_rings: Box<[u32]>,
+    /// The paths of the queues whose `preemptible` has no effect
+    /// ([`AppliedSpec::unreached_preemptible`]).
+    #[cfg(feature = "in-process")]
+    unreached_preemptible: Box<[Box<str>]>,
+    /// The number an engine in a host's own process holds the generation
+    /// in force under ([`AppliedSpec::held_under`]): zero while none does.
+    #[cfg(feature = "in-process")]
+    held_under: u64,
+    /// Whether the spec names a target source
     /// ([`AppliedSpec::names_target`]).
     names_target: bool,
     /// Whether an admission that is on states a limit of tokens
@@ -154,6 +165,12 @@ pub struct AppliedSpec {
     /// The document's signals, resolved, in column order
     /// ([`AppliedSpec::signal_columns`]).
     signal_columns: Arc<[SignalColumn]>,
+    /// The `refusal` blocks of the document's admissions, by a binding's
+    /// place ([`AppliedSpec::refusals`]): one table, which the generation
+    /// of each profile that a request may name shares
+    /// ([`AppliedSpec::naming`]).
+    #[cfg(feature = "in-process")]
+    refusals: Arc<Refusals>,
 }
 
 impl AppliedSpec {
@@ -210,8 +227,7 @@ impl AppliedSpec {
         digest: Digest,
         (engine, depth, signal_columns): (Engine, HashDepths, Arc<[SignalColumn]>),
     ) -> Self {
-        let sources = |binding| KeySources::of_binding(binding, &document.view);
-        let key_sources: Box<[_]> = document.bindings.iter().map(sources).collect();
+        let key_sources = KeySources::of_bindings(document);
         // A prefix's depth is a ring's alone: every other stage that reads
         // the hashes reads them whole. The lookup of what the workers hold
         // reads them for its stage, whatever that stage declares of them.
@@ -259,7 +275,7 @@ impl AppliedSpec {
                 .map(|name| (name.as_str().into(), KeptName::of(name)))
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
-            limits_tokens: limits_tokens(document.admissions.values()),
+            limits_tokens: limits_tokens(document),
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: key_sources
@@ -269,7 +285,15 @@ impl AppliedSpec {
             overload_switch: OverloadSwitch::of(&document.bindings),
             #[cfg(feature = "in-process")]
             names_key_source: key_sources.iter().any(Option::is_some),
+            #[cfg(feature = "in-process")]
+            keyless_rings: keyless_rings(document, &key_sources),
+            #[cfg(feature = "in-process")]
+            unreached_preemptible: document.unreached_preemptible(),
+            #[cfg(feature = "in-process")]
+            held_under: 0,
             key_sources,
+            #[cfg(feature = "in-process")]
+            refusals: Arc::new(Refusals::of(document)),
         }
     }
 
@@ -282,10 +306,10 @@ impl AppliedSpec {
     /// out: a request that names another profile is not the canary's to
     /// draw. Under a pair plan the name is written on the prefill side and
     /// on the decode side, and the encode side of `epd` stays as it is.
-    /// So that document is validated here, over the same `catalog`
-    /// and denied headers, once for each such binding and each profile but
-    /// the binding's own: the one profile of a single plan, and the one
-    /// that both sides of a pair hold.
+    /// So that document is validated here ([`PolicySpec::named_build`]),
+    /// over the same `catalog` and denied headers, once for each such
+    /// binding and each profile but the binding's own: the one profile of
+    /// a single plan, and the one that both sides of a pair hold.
     ///
     /// A profile the binding could not name is left out: the validator
     /// refuses the rewritten document. A profile that a binding names as
@@ -294,7 +318,9 @@ impl AppliedSpec {
     ///
     /// Each validation builds every profile's stages once more. The engine
     /// that takes this generation lets them go for this generation's own
-    /// ([`Self::take_named`]).
+    /// ([`Self::take_named`]). The `refusal` blocks are kept once: a named
+    /// profile rewrites no admission and no binding's admission, so its
+    /// generation shares this one's table and holds no copy of a header.
     #[cfg(feature = "in-process")]
     fn naming(
         mut self,
@@ -311,36 +337,18 @@ impl AppliedSpec {
             if binding.profile_override != Override::Allowed {
                 continue;
             }
-            // The single plan's two spellings of its profile. A pair's one
-            // name speaks for its two sides: it is the binding's own where
-            // both sides hold it.
-            let single = binding.plan.unwrap_or_default() == PlanName::Single;
-            let side = |side: &str| binding.profiles.get(side);
-            let own = if single {
-                binding.profile.as_ref().or_else(|| side("single"))
-            } else {
-                side("prefill").filter(|prefill| side("decode") == Some(prefill))
-            };
             for name in document.profiles.keys() {
-                let spec = if Some(name) == own {
+                let spec = if document.is_own_profile(at, name) {
                     None
                 } else {
-                    let mut rewritten = document.clone();
-                    let turned = &mut rewritten.bindings[at];
-                    if single {
-                        turned.profile = Some(name.clone());
-                        turned.profiles.clear();
-                    } else {
-                        // The encode side of `epd` stays the binding's.
-                        for side in ["prefill", "decode"] {
-                            turned.profiles.insert(side.into(), name.clone());
-                        }
-                    }
-                    turned.canary = None;
-                    let Ok(built) = rewritten.built(catalog, denied_headers) else {
+                    let Some((rewritten, built)) =
+                        document.named_build(at, name, catalog, denied_headers)
+                    else {
                         continue;
                     };
-                    Some(Self::of(&rewritten, digest, built))
+                    let mut variant = Self::of(&rewritten, digest, built);
+                    variant.refusals = Arc::clone(&self.refusals);
+                    Some(variant)
                 };
                 named.push(NamedProfile {
                     binding: place,
@@ -387,13 +395,30 @@ impl AppliedSpec {
             key_sources: Box::default(),
             #[cfg(feature = "in-process")]
             names_key_source: false,
+            #[cfg(feature = "in-process")]
+            keyless_rings: Box::default(),
+            #[cfg(feature = "in-process")]
+            unreached_preemptible: Box::default(),
+            #[cfg(feature = "in-process")]
+            held_under: 0,
             names_target: false,
             limits_tokens: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: true,
             overload_switch: OverloadSwitch::On,
+            #[cfg(feature = "in-process")]
+            refusals: Arc::default(),
         }
+    }
+
+    /// The `refusal` blocks of the document's admissions, each prepared
+    /// where the document was validated: what a host answers a refusal
+    /// under this generation with. The unbound start holds the answers of
+    /// a place that writes no block.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn refusals(&self) -> &Refusals {
+        &self.refusals
     }
 
     /// The document's signals, resolved, in column order: a signal's place
@@ -457,7 +482,7 @@ impl AppliedSpec {
     ///
     /// Each one's document takes this generation's admissions as well
     /// ([`Engine::share_admitted`]): a request that names its profile is
-    /// judged over the lines every request of its binding reads, and is
+    /// judged over the load limits every request of its binding reads, and is
     /// held by them.
     ///
     /// A document that kept another object for a profile is let go, and a
@@ -502,16 +527,20 @@ impl AppliedSpec {
     /// the standing stage of its name: its plugin hears a lease issued
     /// before to its end.
     ///
-    /// The exception is a view that differs in its header list alone
-    /// ([`ViewSpec::same_but_for_headers`]). No stage is built from that
-    /// list: a factory is handed none, and the validator's own stages read
-    /// four other values of the view. A stage that reads a request's header
+    /// The exception is a view that differs in its header list, its
+    /// priority table or its routing key alone
+    /// ([`ViewSpec::same_for_stages`]). No stage is built from any of them:
+    /// a factory is handed none, and the validator's own stages read four
+    /// other values of the view. A stage that reads a request's header
     /// reads it by a place its host wrote, under the list of the spec its
-    /// decision runs under. So a kept stage reads what one built anew
-    /// would.
+    /// decision runs under; a request's priority is a number the engine
+    /// made under that spec's table; and a stage that reads the request's
+    /// key reads the one key its host derived. So a kept stage reads what
+    /// one built anew would.
     ///
-    /// The engine keeps nothing across two stage tables that may build
-    /// another stage under one name.
+    /// The engine keeps no stage across two stage tables that may build
+    /// another stage under one name. A count of sends goes on wherever
+    /// the standing engine holds one under its settings.
     ///
     /// The engine is asked whatever the two blocks say. A spec that keeps
     /// no profile still hands on a hearing: what a standing stage heard
@@ -521,7 +550,7 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_from(&mut self, standing: &Self) {
         let (new, old) = (&self.built_from, &standing.built_from);
-        let read_alike = new.view.same_but_for_headers(&old.view) && new.signals == old.signals;
+        let read_alike = new.view.same_for_stages(&old.view) && new.signals == old.signals;
         let moved = |stage: &str| new.plugins.get(stage) != old.plugins.get(stage);
         let same = |name: &str| {
             let block = new.profiles.get(name);
@@ -701,28 +730,28 @@ impl AppliedSpec {
     /// by its prefill lookup. The host reads the request by them
     /// ([`KeySources::derive`]) and hands the engine the one key
     /// ([`RequestFacts::session_key`](crate::engine::RequestFacts::session_key)).
-    /// `None` where no binding matches or the binding names no source: the
+    /// `None` where no binding matches or the binding reads no source: the
     /// request carries no key.
     ///
     /// Under a document a binding of which matches by a fact of the
     /// request, no one binding answers for a model whose first binding
-    /// asks such a fact. The answer is then the sources that every binding
-    /// a request of the model can take names alike: the bindings that name
-    /// the model and the phase, from the first to the first that asks
-    /// nothing. `None` where two of them differ, or where they name none.
-    /// [`Self::key_sources_of`] answers for a request there, whatever the
-    /// bindings name.
+    /// asks such a fact. The answer is then the sources read alike by all
+    /// the bindings a request of the model can take: those that match
+    /// the model at that phase, from the first to the first that asks
+    /// nothing. `None` where their sessions rules give them different
+    /// sources, or where they read none. [`Self::key_sources_of`] answers
+    /// for the individual request there.
     ///
     /// Over a catalog that does not say
     /// [`StageRegistry::keying_by_binding`] the validator holds the
     /// bindings one request can be taken by to one key. So a host that
     /// reads by this call under such a document states each request's key.
     ///
-    /// The number a request names its worker by ([`KeySources::target`])
-    /// is read by the model's own lookup alone, this call's first step,
-    /// which answers none for such a model. So the validator refuses a
-    /// target source in such a document: under that model the number would
-    /// not be read.
+    /// A bound request reads the spec's target header
+    /// ([`KeySources::target`]), and its profile decides whether the number
+    /// holds it. The host first looks up the binding by model, then by the
+    /// request's facts if the model alone cannot answer. A request that
+    /// finds no binding reads no source.
     #[must_use]
     pub fn key_sources_for(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         match self.engine.binding_position(model, phase) {
@@ -731,10 +760,10 @@ impl AppliedSpec {
         }
     }
 
-    /// [`Self::key_sources_for`] where no one binding answers for `model`:
-    /// the sources the bindings a request of the model can take name
-    /// alike (`Engine::taker_places`), and `None` where they differ or
-    /// name none. `None` too under a document that states no request
+    /// [`Self::key_sources_for`] where no one binding answers for `model`.
+    /// It answers the sources all possible bindings read alike
+    /// (`Engine::taker_places`), and `None` where their sources differ or
+    /// they read none. `None` too under a document that states no request
     /// field, at one test: a model no binding names walks no binding
     /// there. Under any other document such a model is answered `None`
     /// behind a walk of the bindings.
@@ -760,9 +789,10 @@ impl AppliedSpec {
     /// The engine's own calls ask this one. A placing call reads a
     /// request's sources by the model at a place that lookup found
     /// (`Engine::alone_for`). A worker named by a number is read by a
-    /// target source, which no binding beside a request match names. So
-    /// the second step could answer none of them, and it stays out of
-    /// their code.
+    /// target source: behind this lookup's miss, under a document that
+    /// matches by a fact of the request, off the binding the request
+    /// itself finds. So the second step could answer none of them, and it
+    /// stays out of their code.
     #[cfg(feature = "in-process")]
     pub(crate) fn key_sources_by_lookup(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         let at = self.engine.binding_position(model, phase)?;
@@ -775,44 +805,86 @@ impl AppliedSpec {
     /// fact of the request, that is the first binding of the request's
     /// model and phase whose every field holds for it.
     ///
-    /// It reads of `facts` what a binding's match reads: the model, the
-    /// phase, the prompt's sizes
+    /// To find the binding it reads the model and phase from `facts`,
+    /// along with the prompt's sizes
     /// ([`RequestFacts::prompt_size`](crate::engine::RequestFacts::prompt_size)),
     /// the tenant, the priority band and the headers the view shows. It
     /// reads no key. So a host that makes its facts itself states those
     /// first, asks here, derives the request's key by the answer and
     /// writes the key into the same facts.
     ///
-    /// `None` where no binding takes the request or its binding names no
+    /// `None` where no binding takes the request or its binding reads no
     /// source: the request carries no key. Under a document that states no
     /// request field the answer is [`Self::key_sources_for`]'s, for every
     /// model and phase.
     ///
     /// A host that derives its keys by this call says so on its catalog
     /// ([`StageRegistry::keying_by_binding`]). Over that catalog alone the
-    /// validator takes a routing key beside such a match, and sessions
-    /// rules of two keys on the bindings one request can be taken by. A
-    /// binding that names no source answers `None` here: its requests carry
-    /// no key, whichever of the model's bindings names one.
+    /// validator takes sessions rules of two keys on the bindings one
+    /// request can be taken by. A binding that reads no source answers
+    /// `None` here: its requests carry no key, whichever of the model's
+    /// bindings reads one.
     #[must_use]
     pub fn key_sources_of(&self, facts: &RequestFacts<'_>) -> Option<&KeySources> {
         let at = self.engine.binding_position_of(facts, facts.phase)?;
         self.key_sources_at(at)
     }
 
-    /// The sources the binding at `at` names, by its place in the
-    /// document: `None` where it names none.
+    /// The sources the binding at `at` reads, by its place in the
+    /// document. `None` where it reads none.
     pub(crate) fn key_sources_at(&self, at: u32) -> Option<&KeySources> {
         self.key_sources.get(usize::try_from(at).ok()?)?.as_ref()
     }
 
-    /// Whether a binding of this generation names a key source at all,
+    /// Whether a binding of this generation reads a key source at all,
     /// decided when the document was applied. Under a generation where none
     /// does, no request carries a key: the engine's own placing call asks
     /// this first and looks no binding up for a request's sources.
     #[cfg(feature = "in-process")]
     pub(crate) const fn names_key_source(&self) -> bool {
         self.names_key_source
+    }
+
+    /// The places of the bindings that read no source of a routing key
+    /// while a profile they name scores by a `consistent-hash` stage with
+    /// no `prefix_tokens`, decided when the document was applied. No
+    /// request of such a binding carries a key, and that stage scores
+    /// every worker 0 for a request with none: the ring places nothing
+    /// for the binding. The engine says so where it takes the document,
+    /// a store's engine too.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn keyless_rings(&self) -> &[u32] {
+        &self.keyless_rings
+    }
+
+    /// The paths of the queues whose `preemptible` has no effect, decided
+    /// when the document was applied: each lets its requests be evicted
+    /// where no queue over it writes `can_preempt: true`, in an admission
+    /// that a binding names. Such a document loads, and the queue is built
+    /// as one that writes no such word. The engine says so where it takes
+    /// the document, a store's engine too.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn unreached_preemptible(&self) -> &[Box<str>] {
+        &self.unreached_preemptible
+    }
+
+    /// The number an engine in a host's own process holds this generation
+    /// in force under, which no other document of the process has: zero
+    /// while no engine holds it. A list's value is made and read under
+    /// that number. A request's maker is handed its decision's document as
+    /// this value alone, and finds its list's value by the number where it
+    /// takes the estimate of a request's uncached tokens.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn held_under(&self) -> u64 {
+        self.held_under
+    }
+
+    /// Says the number its engine holds this generation in force under
+    /// ([`Self::held_under`]): the engine's one call, where it takes the
+    /// generation.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn hold_under(&mut self, number: u64) {
+        self.held_under = number;
     }
 
     /// Whether a binding of this generation issues a session id: its
@@ -836,7 +908,7 @@ impl AppliedSpec {
         sources.any(KeySources::reads_rid)
     }
 
-    /// Whether a binding of this generation names a target source
+    /// Whether this generation's spec names a target source
     /// ([`KeySourceSpec::target`]), decided when the document was applied.
     /// A request under a document that names none pays this one test, and
     /// no header of it is read for a target.
@@ -846,12 +918,13 @@ impl AppliedSpec {
     }
 
     /// Whether an admission of this generation that is on states a limit
-    /// of tokens, decided when the document was applied: a budget that a
-    /// request is charged against by the size of its body. A host that
-    /// hands the engine less than a body as the prompt states that size
-    /// apart (`Stated::sized`) for every request while this generation
-    /// stands, and reads a body that it would send on unread. An admission
-    /// no binding names counts too.
+    /// of tokens, decided when the document was applied: a budget of
+    /// tokens of every kind together, or of one kind. A request is charged
+    /// against it by the size of its body, and by its end's counts. A host
+    /// that hands the engine less than a body as the prompt states that
+    /// size apart (`Stated::sized`) for every request while this
+    /// generation stands, and reads a body that it would send on unread.
+    /// An admission that no binding names is off, and does not count.
     ///
     /// A host that counts no limit holds no such generation: its
     /// validator refuses an admission that is on and states a limit.
@@ -928,11 +1001,71 @@ impl AppliedSpec {
     }
 }
 
-/// Whether one of `admissions` is on and states a limit of tokens: a limit
-/// that writes `tokens_per_minute`.
-fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> bool {
-    let of_tokens = |limit: &AdmissionLimit| limit.tokens_per_minute.is_some();
-    admissions.any(|admission| admission.enabled && admission.limits.iter().any(of_tokens))
+/// Whether an admission of `document` is on and states a limit of tokens:
+/// a binding names it, and one of its limits writes `tokens_per_minute`,
+/// or the budget of one kind of token.
+fn limits_tokens(document: &PolicySpec) -> bool {
+    let of_tokens = AdmissionRateLimit::counts_tokens;
+    let mut admissions = document.admissions.iter();
+    admissions.any(|(name, admission)| {
+        document.names_admission(name) && admission.rate_limits.iter().any(of_tokens)
+    })
+}
+
+/// The profiles `binding` names for the requests a routing key keys: its
+/// own, each side's, its shadow's and its canary's. The encode side of an
+/// `epd` plan is left out: a ring places an item there by the item's
+/// content, whatever keys the request.
+#[cfg(feature = "in-process")]
+fn keyed_profiles(binding: &BindingSpec) -> Vec<&str> {
+    fn keyed<'a>((side, name): (&str, &'a str)) -> Option<&'a str> {
+        (side != "encode").then_some(name)
+    }
+    fn keyed_of(named: &ProfileNames) -> impl Iterator<Item = &str> {
+        named
+            .one()
+            .into_iter()
+            .chain(named.sides().filter_map(keyed))
+    }
+    let mut names: Vec<&str> = binding.profile.iter().flat_map(keyed_of).collect();
+    match &binding.shadow {
+        Some(ShadowSpec::Profile(name)) => names.push(name),
+        Some(ShadowSpec::Sides(sides)) => {
+            let sides = sides
+                .iter()
+                .map(|(side, name)| (side.as_str(), name.as_str()));
+            names.extend(sides.filter_map(keyed));
+        }
+        None => {}
+    }
+    if let Some(canary) = &binding.canary {
+        names.extend(keyed_of(&canary.profile));
+    }
+    names
+}
+
+/// The places of `document`'s bindings that read no source of a routing
+/// key, by `key_sources` place for place, while a profile they name scores
+/// by a `consistent-hash` stage with no `prefix_tokens`
+/// ([`AppliedSpec::keyless_rings`]). A stage named bare stands at its
+/// defaults, which name no depth. A binding of one profile counts at
+/// every phase, the encode phase among them: its request stands
+/// alone there, keyed by the sources its binding reads.
+#[cfg(feature = "in-process")]
+fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> Box<[u32]> {
+    let by_key_alone = |name: &str| {
+        let stages = document.profiles.get(name).map(|profile| &profile.score);
+        stages.into_iter().flatten().any(|stage| match stage {
+            ScoreSpec::Params(ScoreStage::ConsistentHash(ring)) => ring.prefix_tokens.is_none(),
+            bare => bare.name() == "consistent-hash",
+        })
+    };
+    let keyless = |binding: &BindingSpec| keyed_profiles(binding).into_iter().any(by_key_alone);
+    let bindings = document.bindings.iter().zip(key_sources).enumerate();
+    let places = bindings.filter(|(_, (binding, sources))| sources.is_none() && keyless(binding));
+    places
+        .filter_map(|(at, _)| u32::try_from(at).ok())
+        .collect()
 }
 
 #[cfg(test)]

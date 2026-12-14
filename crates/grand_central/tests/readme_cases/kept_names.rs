@@ -21,7 +21,7 @@ const KEPT: &str = "pub(crate) const KEPT: [&str; ";
 /// The length the engine's source states for its array of kept names: the
 /// number between the first `KEPT` text of `source` and the next `] = [`.
 /// None where `source` holds no such text, or no number there.
-fn kept(source: &str) -> Option<usize> {
+pub(super) fn kept(source: &str) -> Option<usize> {
     let (_, rest) = source.split_once(KEPT)?;
     let (count, _) = rest.split_once("] = [")?;
     count.parse().ok()
@@ -39,7 +39,7 @@ fn listed(page: &str) -> Vec<&str> {
 /// What is wrong with a list of names against the engine: a name
 /// `refuses_under` does not answer for, a name that stands twice, or
 /// another count than `kept`, or no count.
-fn faults(names: &[&str], kept: Option<usize>) -> Vec<String> {
+pub(super) fn faults(names: &[&str], kept: Option<usize>) -> Vec<String> {
     let mut faults = Vec::new();
     for (at, name) in names.iter().enumerate() {
         if !refuses_under(name) {

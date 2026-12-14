@@ -68,11 +68,15 @@ on:
         required: false
         default: ""
       smg_tool_parser:
-        description: "Override SMG --tool-call-parser; empty = matrix default (empty also = SMG auto-detect)"
+        description: "Override the SMG format table; empty = matrix default"
         required: false
         default: ""
       reasoning_parser:
-        description: "Override reasoning parser for BOTH arms; empty = matrix defaults"
+        description: "Reasoning parser override for both arms unless smg_reasoning_parser is set"
+        required: false
+        default: ""
+      smg_reasoning_parser:
+        description: "Override the SMG reasoning format when its name differs from vLLM's"
         required: false
         default: ""
 
@@ -147,7 +151,7 @@ jobs:
                "gpu_a": "0,1", "gpu_b": "2,3",
                "model": "Qwen/Qwen3.8-27B",
                "vllm_tool": "qwen3_xml", "vllm_reason": "qwen3",
-               "smg_tool": "qwen_xml", "smg_reason": "qwen3",
+               "smg_tool": "qwen3_tagged", "smg_reason": "",
                "vllm_extra": "", "gpu_mem": "0.85", "startup_timeout": "600",
                "model_cache": "/models", "arm_mode": "concurrent",
                "max_model_len": "auto", "num_tasks": 30, "run_timeout": "5400"},  # cap like Blackwell legs — dense 27B is slow; bounds runtime + skips the airline task-44 straggler
@@ -164,7 +168,7 @@ jobs:
               # Concurrent TP=4 per arm (0-3 + 4-7); num_tasks-capped.
               # DeepSeek-V4.1-Flash is ~765GB on disk (552B backbone + 196B int8 Engram,
               # all GPU-resident), so it outgrows a TP=4 half-node and runs SEQUENTIAL
-              # on the whole node (the only such leg). SMG: deepseek_v41 tool/reasoning parsers
+              # on the whole node. SMG uses the deepseek_v4.1 table
               # + native renderer (#2524/#2525/#2527). vLLM: V4.1 landed in 0.30.0
               # (vllm-project/vllm#56208 + #56228 + #56214, 2026-09-10/11), so the CI
               # pin now has it. This leg still installs the per-commit main wheel it
@@ -174,7 +178,7 @@ jobs:
                "gpu_a": "0,1,2,3,4,5,6,7", "gpu_b": "",  # sequential: arm B reuses GPU_A (whole node)
                "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
                "vllm_tool": "deepseek_v41", "vllm_reason": "deepseek_v41",
-               "smg_tool": "deepseek_v41", "smg_reason": "deepseek_v41",
+               "smg_tool": "deepseek_v4.1", "smg_reason": "",
                # No kv-cache/block-size flags: vLLM's V4.1 path resolves both itself
                # (see nightly-bfcl.yml).
                "vllm_extra": "--tokenizer-mode deepseek_v41 --trust-remote-code",
@@ -203,7 +207,7 @@ jobs:
                "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
                "model": "zai-org/GLM-5.3-Flash",
                "vllm_tool": "glm47", "vllm_reason": "glm45",
-               "smg_tool": "glm47_moe", "smg_reason": "glm45",
+               "smg_tool": "glm", "smg_reason": "",
                "vllm_extra": "--trust-remote-code --kv-cache-dtype fp8",
                "vllm_commit": "a31ec3a68bbbedd4b5d59490c762bcf32abf1a17",
                "vllm_version": "0.29.1rc1.dev185+ga31ec3a68",
@@ -334,7 +338,7 @@ jobs:
           TAU2_VLLM_TOOL_PARSER: ${{ github.event.inputs.vllm_tool_parser || matrix.vllm_tool }}
           TAU2_SMG_TOOL_PARSER: ${{ github.event.inputs.smg_tool_parser || matrix.smg_tool }}
           TAU2_VLLM_REASONING_PARSER: ${{ github.event.inputs.reasoning_parser || matrix.vllm_reason }}
-          TAU2_SMG_REASONING_PARSER: ${{ github.event.inputs.reasoning_parser || matrix.smg_reason }}
+          TAU2_SMG_REASONING_PARSER: ${{ github.event.inputs.smg_reasoning_parser || github.event.inputs.reasoning_parser || matrix.smg_reason }}
           TAU2_VLLM_EXTRA: ${{ matrix.vllm_extra }}
           TAU2_STARTUP_TIMEOUT: ${{ matrix.startup_timeout }}
           TAU2_RUN_DIR: ${{ runner.temp }}/tau2_run

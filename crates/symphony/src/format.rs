@@ -199,9 +199,10 @@ pub enum CallSyntax {
     /// is the call's opener, which also opens the next call, the object's close is the call's end,
     /// and the region ends at the next call's opener or the end of the turn, since the template
     /// writes no closing marker; or DeepSeek V3.1's and V3's calls in a block, each with a close
-    /// of its own. `between_calls` is what the template writes between two calls of a block (V3's
-    /// newline; nothing for V3.1 and Mistral), wrapping the table drops and the structural tag
-    /// writes.
+    /// of its own. A terminal spelled inside one of the object's strings is that string's text, as
+    /// the object has not closed. `between_calls` is what the template writes between two calls of
+    /// a block (V3's newline; nothing for V3.1 and Mistral), wrapping the table drops and the
+    /// structural tag writes.
     NamedArguments {
         marker: &'static str,
         between_calls: &'static str,
@@ -414,6 +415,8 @@ pub struct Format {
     /// Where a call's id comes from.
     call_id: CallId,
     turn_opener: Option<TurnOpener>,
+    /// A turn opener the model can write itself as the first piece of an unprompted output.
+    pub(crate) generated_opener: Option<usize>,
     /// The turn anchors, in the order a match at one place prefers them.
     anchors: Vec<Anchor>,
     /// The state a turn starts in when it does not start with a terminal.
@@ -567,6 +570,7 @@ impl Format {
             calls: None,
             call_id: CallId::Minted,
             turn_opener: None,
+            generated_opener: None,
             anchors: Vec::new(),
             start: None,
             unopened: None,
@@ -894,6 +898,12 @@ impl Format {
     #[must_use]
     pub fn opens_turn(mut self, text: &str) -> Self {
         self.turn_opener = Some(TurnOpener::new(text));
+        self
+    }
+
+    /// The template's turn opener may also be the first terminal of an output read without a prompt.
+    pub(crate) fn accepts_written_opener(mut self, terminal: &str) -> Self {
+        self.generated_opener = Some(self.terminal_named(terminal));
         self
     }
 
@@ -1935,6 +1945,12 @@ impl Format {
     /// is lost there as it is with no prompt at all. A caller that has the prompt replays the
     /// prompt.
     pub fn unprompted(&self, text: &str) -> String {
+        if self
+            .generated_opener
+            .is_some_and(|on| text.starts_with(self.terminal_text(on)))
+        {
+            return String::new();
+        }
         let opener = self.turn_opener().unwrap_or_default();
         if let Some(unopened) = &self.unopened {
             let read = |row: &Transition| {

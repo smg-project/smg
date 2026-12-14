@@ -1,7 +1,9 @@
-//! The standalone Grand Central's command line and start-up (design 2:
-//! the `remote` mode of the engine), as one function: the stock
+//! The standalone Grand Central's command line and start-up
+//! (`docs/service.md`, "Start the service"), as one function: the stock
 //! binary calls [`run`] with the stock catalog, a host's own binary with
-//! the stages it added. The command line is the operator's surface: the
+//! the stages it added. A host's binary that dials its workers with a
+//! client of its own calls [`run_dialing`]: [`run`] with that client's
+//! connector. The command line is the operator's surface: the
 //! controller's identity, its listeners, their TLS, the election, the
 //! shutdown bounds, logging and worker discovery. The routing policy
 //! arrives over the control scope.
@@ -13,11 +15,13 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 
 use clap::Parser;
 use smg_worker::{
+    connection::engine::EngineConnector,
     health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
     metrics::handles,
 };
@@ -28,7 +32,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[cfg(feature = "discovery")]
-use super::discovery::DiscoveryFlags;
+use super::workers::discovery::DiscoveryFlags;
 use super::{
     Config, ConfigError, Controller, ElectionConfig, Error, LeasePlace, Listener, Scope, Tls,
     VERSION,
@@ -66,11 +70,11 @@ struct Cli {
     #[arg(long, default_value = DEFAULT_CONTROL_LISTEN, help_heading = "Listeners")]
     control_listen: SocketAddr,
 
-    /// The standbys' listener: Replicate, which restores a standby too. Under
-    /// a shared lease a replica that does not lead follows its leader: it
-    /// dials the leader's advertised host at this port, so every replica
-    /// listens on the same one, and the listener takes identities as told
-    /// in the clear. A replica that follows is refused port 0
+    /// The Replicate listener for standby updates and restores. A standby
+    /// dials the leader's advertised host at this port. Use the same nonzero
+    /// port on every replica. For plaintext, set --identity-as-told replication.
+    /// For mutual TLS, set --replication-client-ca and include the advertised
+    /// host and exact controller ID in the certificate's subject alternative names
     #[arg(long, default_value = DEFAULT_REPLICATION_LISTEN, help_heading = "Listeners")]
     replication_listen: SocketAddr,
 
@@ -79,14 +83,11 @@ struct Cli {
     #[arg(long, default_value = DEFAULT_ADMIN_LISTEN, help_heading = "Listeners")]
     admin_listen: SocketAddr,
 
-    /// The listeners, by name (gateway, control and replication, each
-    /// after its own flag), that take a caller's
-    /// identity as told: the caller states its name in the x-smg-principal
-    /// metadata entry and nothing is verified, so whoever reaches such a
-    /// listener acts as any principal of its scopes. For a loopback, or a
-    /// mesh that verifies in front of the process; a listener with a client
-    /// CA takes none. A listener that is not named refuses the calls that
-    /// need a principal
+    /// Listeners (gateway, control, replication) that trust x-smg-principal
+    /// without verification. Anyone who can reach one can act as any caller
+    /// of its scopes. Use only on loopback or behind a mesh that verifies
+    /// callers. Omit listeners with a client CA. On an unlisted listener,
+    /// only Replicate can establish a principal from a verified client certificate
     #[arg(
         long,
         value_name = "LISTENER",
@@ -115,8 +116,9 @@ struct Cli {
     #[arg(long, help_heading = "TLS")]
     control_client_ca: Option<PathBuf>,
 
-    /// The authority the standbys' client certificates chain to: mutual TLS
-    /// on the replication scope's listener
+    /// The CA for both ends of replication. Each replica uses --tls-cert
+    /// and --tls-key. A replica without its controller ID in the certificate
+    /// accepts standbys but does not follow
     #[arg(long, help_heading = "TLS")]
     replication_client_ca: Option<PathBuf>,
 
@@ -178,6 +180,12 @@ struct Cli {
     #[arg(long, default_value_t = Config::DEFAULT_LOAD_POLL_INTERVAL.as_secs(), help_heading = "Load Monitoring")]
     load_monitor_interval: u64,
 
+    /// Milliseconds between two load polls, 100 at the least. When set it
+    /// is the interval, and --load-monitor-interval is not read for it; the
+    /// gateway's flag of the same name
+    #[arg(long, value_parser = load_monitor_interval_ms, help_heading = "Load Monitoring")]
+    load_monitor_interval_ms: Option<Duration>,
+
     /// Queued requests a worker's load report states, at or above which an
     /// engine's worker that registers no count of its own is vetoed as
     /// overloaded; from 1 to 2^63 - 1, the most a load report states; the
@@ -216,8 +224,9 @@ struct Cli {
     /// The policy spec as a directory the controller keeps: a document
     /// comes in through the apply call, is persisted in the directory, one
     /// file a generation, and is then applied as the next generation. The
-    /// newest generation on file is applied at the start, and one that does
-    /// not run refuses the start. A directory with none on file is a source
+    /// newest generation on file that runs is applied at the start, a newer
+    /// one counted as rejected; where none runs, or a newer file cannot be
+    /// read, the start is refused. A directory with none on file is a source
     /// too: the controller starts, reads ready and declines every decision
     /// until the first apply. The last 8 generations stay on file, and a
     /// rollback runs one of them again as the next generation. One replica
@@ -314,6 +323,15 @@ fn overload_token_usage(typed: &str) -> Result<f64, Refusal> {
     Ok(usage)
 }
 
+/// The interval `--load-monitor-interval-ms` is typed with, held to the
+/// configuration's bound where the command line is read: zero is refused,
+/// and so is a count under the least the monitor polls at.
+fn load_monitor_interval_ms(typed: &str) -> Result<Duration, Refusal> {
+    let every = Duration::from_millis(typed.parse()?);
+    Config::load_poll_in_bounds(every)?;
+    Ok(every)
+}
+
 impl Cli {
     /// Where the lease flags put the lease: a named object, a file, or
     /// this process when neither is given.
@@ -397,13 +415,25 @@ impl Cli {
                 }),
             })
             .collect();
+        // The milliseconds, where typed, are the interval, and the seconds
+        // are not read for it. A zero of the seconds is refused beside them
+        // all the same, as the gateway refuses it: the two programs take
+        // and refuse the same lines. Typed alone, a zero of the seconds
+        // reaches the configuration, whose check refuses it.
+        let load_poll_interval = match self.load_monitor_interval_ms {
+            Some(_) if self.load_monitor_interval == 0 => {
+                return Err(ConfigError::ZeroLoadPollInterval);
+            }
+            Some(every) => every,
+            None => Duration::from_secs(self.load_monitor_interval),
+        };
         Ok(Config {
             controller_id: self.controller_id.clone(),
             listeners,
             admin: self.admin_listen,
             shutdown_settle: Duration::from_secs(self.shutdown_settle_secs),
             shutdown_grace: Duration::from_secs(self.shutdown_grace_period_secs),
-            load_poll_interval: Duration::from_secs(self.load_monitor_interval),
+            load_poll_interval,
             worker_overload: OverloadThresholds {
                 waiting_requests: Some(self.worker_overload_waiting_requests),
                 token_usage: Some(self.worker_overload_token_usage),
@@ -580,14 +610,16 @@ impl Cli {
 
 /// Binds the controller over `catalog`, names the listeners that take
 /// identities as told, then takes the spec's source: a refusal of any
-/// arrives before anything is served.
+/// arrives before anything is served. `connector` is a host's own
+/// ([`run_dialing`]): with none the controller dials as the stock one.
 async fn bind(
     config: Config,
     catalog: StageRegistry,
+    connector: Option<Arc<dyn EngineConnector>>,
     as_told: &[String],
     spec: SpecSource,
 ) -> Result<Controller, Error> {
-    let mut controller = Controller::bind_with(config, catalog).await?;
+    let mut controller = Controller::bound(config, catalog, connector).await?;
     for listener in as_told {
         controller.identity_as_told(listener)?;
     }
@@ -624,7 +656,23 @@ async fn bind(
 pub fn run(catalog: StageRegistry) -> ExitCode {
     let cli = Cli::parse();
     set_once(&cli);
-    run_with(cli, catalog)
+    run_with(cli, catalog, None)
+}
+
+/// [`run`] for a host that dials its workers with a client of its own:
+/// `connector` makes every engine connection of the replica, in the place
+/// of the engine clients' gRPC connector ([`Controller::bind_dialing`]).
+/// The command line, the start-up sequence and the exit codes are
+/// [`run`]'s. So the discovery that the flags select registers each worker
+/// it finds through `connector`.
+///
+/// # Panics
+///
+/// As [`run`].
+pub fn run_dialing(catalog: StageRegistry, connector: Arc<dyn EngineConnector>) -> ExitCode {
+    let cli = Cli::parse();
+    set_once(&cli);
+    run_with(cli, catalog, Some(connector))
 }
 
 /// What a process sets once, ahead of [`run_with`]: its log, and its word
@@ -642,8 +690,13 @@ fn set_once(cli: &Cli) {
 /// [`run`] from its parsed command line on, the log set: configure, take
 /// the spec's source, then the runtime, bind and serve on it. Apart from
 /// the parse, which reads the process's own arguments, and from the log
-/// and the recorder's word, which a process sets once.
-fn run_with(cli: Cli, catalog: StageRegistry) -> ExitCode {
+/// and the recorder's word, which a process sets once. `connector` is a
+/// host's own ([`run_dialing`]).
+fn run_with(
+    cli: Cli,
+    catalog: StageRegistry,
+    connector: Option<Arc<dyn EngineConnector>>,
+) -> ExitCode {
     let config = match cli.config() {
         Ok(config) => config,
         Err(error) => {
@@ -666,7 +719,7 @@ fn run_with(cli: Cli, catalog: StageRegistry) -> ExitCode {
         }
     };
     served(runtime, async {
-        let bound = bind(config, catalog, &cli.identity_as_told, spec);
+        let bound = bind(config, catalog, connector, &cli.identity_as_told, spec);
         let controller = match bound.await {
             Ok(controller) => controller,
             Err(error) => {

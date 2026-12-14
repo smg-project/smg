@@ -3,7 +3,7 @@
 //! A request's host can hold it to a part of its pool: the one worker a
 //! request names, the workers that meet its route's rule. The engine over
 //! worker lists holds a request so itself, to the workers that carry the
-//! labels its binding lists (`match.labels`). A retry's
+//! `labels` its binding lists. A retry's
 //! history is not stated so: it is the workers the request tried. The
 //! places are the request's own fact
 //! ([`Constraints::places`]) and no veto of a worker. A document chooses
@@ -21,11 +21,13 @@
 //!   the sessions rule and the placing assignment, the walk under a lifted
 //!   veto, each pass of the all-vetoed rule and the ranks. So the rule for
 //!   a pool whose every worker is vetoed steers among the places. The pass
-//!   that asks a profile's filters as one test of a row over a pair's side
-//!   opens with them too ([`held`]): it reads the rows at the places and no
-//!   other, and where it keeps one they are the rows the staged pass
-//!   leaves. A side that names its decode by number stays the staged
-//!   pass's, which counts the number among the rows it opens with.
+//!   that asks a profile's filters as one test of a row opens with them
+//!   too ([`held`]): over a pair's side, and at the opening of a single
+//!   request's stages where a whole pass handed them that test. It reads
+//!   the rows at the places and no other, and where it keeps one they are
+//!   the rows the stages leave. Where it keeps none, the stages decide. A
+//!   side that names its decode by number stays the staged pass's, which
+//!   counts the number among the rows it opens with.
 //! - **What opens a set of its own, or reads a row by its place, steps
 //!   aside** ([`stated`]): the pass that asks a profile's filters as one
 //!   test of a row over a whole pool, the draw, the
@@ -35,10 +37,14 @@
 //!   ahead of its rows and the others inside themselves, and the staged
 //!   pass decides, as it does under the draw's floor and behind a draw
 //!   that keeps nobody.
-//! - **A look at a side's rows that opens no set reads the places' rows**
+//! - **A look at a list's rows that opens no set reads the places' rows**
 //!   ([`rows`]): a pair's list of open decodes, the decodes whose classes
 //!   its all-vetoed rule opens, and what its prefill side's shed says of
-//!   the prefills.
+//!   the prefills. So do the two looks ahead of a pass: whether a row
+//!   carries a veto the all-vetoed rule lifts, and whether every report
+//!   is current under an age limit, where a decision is taken by rank. A
+//!   row at no place opens no pass of that rule and sends no request to
+//!   the whole pass.
 //!
 //! **A pin outside the places.** A sessions rule reads a pin whose worker
 //! is outside the places as it reads a pin whose worker a filter refuses.
@@ -76,11 +82,19 @@ pub(super) const fn stated(cx: &Constraints<'_>) -> bool {
     cx.places.is_some()
 }
 
+/// How many places the request's host states: the most rows a pass over
+/// the rows at them ([`held`]) can keep. None where it states no places.
+#[inline]
+pub(super) fn count(cx: &Constraints<'_>) -> usize {
+    cx.places.map_or(0, <[u32]>::len)
+}
+
 /// The rows the request may take, in the pool's order: every row, or the
-/// rows at the places it is held to. The form of a look at a side's rows
+/// rows at the places it is held to. The form of a look at a list's rows
 /// that opens no set: a pair's list of open decodes, the decodes whose
-/// classes its all-vetoed rule opens, and what its prefill side's shed
-/// says of the prefills.
+/// classes its all-vetoed rule opens, what its prefill side's shed says
+/// of the prefills, and the two looks ahead of a pass, of the all-vetoed
+/// rule's vetoes and of the reports' age.
 pub(super) fn rows<'a>(
     candidates: &'a [Candidate],
     cx: &Constraints<'a>,
@@ -97,7 +111,8 @@ pub(super) fn rows<'a>(
 
 /// The rows of `candidates` at the places the request is held to, each
 /// with its place in the list: what the one test of a row is asked about
-/// over a pair's side held to places. They come as a set opens with them
+/// for a single request held to places, and over a pair's side held to
+/// them. They come as a set opens with them
 /// ([`open`]): in the order their host states them, ascending, each once,
 /// and a place past the list's end names no row. No row where the
 /// request states no places.

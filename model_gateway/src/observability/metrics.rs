@@ -35,12 +35,9 @@ use crate::{
     routers::grpc::regular::symphony::telemetry as symphony_telemetry,
 };
 
-/// Per-thread caches of the handles the gateway's per-request records go
-/// through: the HTTP layer's, the stream-timing set's, the selection's, the
-/// cache-aware decision's, the index lookup's, the admission gauges' and the
-/// body path's. The worker's own caches are the worker module's
-/// (`smg_worker::metrics::writers`); the helpers and the installed flag are the
-/// worker crate's, so every writer records the same way.
+/// Per-thread handles for the gateway's per-request metrics. The worker
+/// keeps its own caches in `smg_worker::metrics::writers`. Both use the
+/// worker crate's helpers and installed flag.
 mod handles {
     use std::{
         cell::{OnceCell, RefCell},
@@ -274,6 +271,8 @@ mod handles {
         pub(super) static ADMISSION_INFLIGHT: RefCell<Option<Gauge>> = const { RefCell::new(None) };
         /// `smg_router_request_body_path_total` by path, then reason.
         pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_router_controller_ask_duration_seconds` by kind, then outcome.
+        pub(super) static CONTROLLER_ASKS: RefCell<FxHashMap<(&'static str, &'static str), Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_router_request_buffers_released_early_bytes_total`: one series.
         pub(super) static REQUEST_BUFFERS_RELEASED_EARLY: RefCell<Option<Counter>> = const { RefCell::new(None) };
         /// `smg_tenant_tokens_total` and `smg_tenant_token_usage_outcomes_total`.
@@ -304,6 +303,7 @@ mod handles {
         ADMISSION_QUEUE_DEPTH.set(None);
         ADMISSION_INFLIGHT.set(None);
         REQUEST_BODY_PATHS.with_borrow_mut(HashMap::clear);
+        CONTROLLER_ASKS.with_borrow_mut(HashMap::clear);
         REQUEST_BUFFERS_RELEASED_EARLY.set(None);
         TENANT_TOKENS.with_borrow_mut(TenantTokenCache::clear);
     }
@@ -460,6 +460,8 @@ pub(crate) const DISPATCH_WAIT_SECONDS: &str = "smg_router_dispatch_wait_seconds
 /// outside the request-body deadline layer and takes the measure alone.
 pub(crate) const DISPATCH_WAIT_AFTER_BODY_SECONDS: &str =
     "smg_router_dispatch_wait_after_body_seconds";
+
+const CONTROLLER_ASK_DURATION_SECONDS: &str = "smg_router_controller_ask_duration_seconds";
 
 /// Histogram buckets for `smg_router_time_to_first_token_seconds`: six per
 /// decade (1, 1.5, 2, 3, 5, 7.5) from 10 ms to 10 s, where a first-token
@@ -686,10 +688,6 @@ pub(crate) fn init_metrics() {
         "Tool calls a Symphony table read and the gateway dropped under a tool_choice that forbids them (every call under none; a call outside the callable tools under a named function, an allowed list or required), by table"
     );
     describe_counter!(
-        symphony_telemetry::FALLBACK,
-        "Requests Symphony was configured for (the --parser flag or the request's X-SMG-Parser header) that the legacy parsers read instead of a table, by reason (no_table: the registry has no table for the model and nothing names one; reasoning_name_only: a reasoning parser name alone that no table answers to; legacy_tool_name: a legacy tool-call parser name no table answers to; passthrough), under the table none"
-    );
-    describe_counter!(
         symphony_telemetry::REFUSED,
         "Whole Messages responses a Symphony table read that the gateway refused (HTTP 500), by table and reason (tool_use_input: a tool_use block cannot carry the arguments the model wrote); the output stays counted under smg_symphony_outputs_total by its own outcome"
     );
@@ -810,6 +808,10 @@ pub(crate) fn init_metrics() {
     describe_histogram!(
         DISPATCH_WAIT_AFTER_BODY_SECONDS,
         "Dispatch wait without the upload of the request body, by router_type, backend_type, model, endpoint (gRPC only; observed wherever smg_router_dispatch_wait_seconds is, under the same labels and buckets): smg_router_dispatch_wait_seconds less the time the read of the request body waited for the client; authentication, the wait for an admission permit, the run of WASM modules, parsing, tokenizing, templating, worker selection, a refused attempt's wait and its backoff are in both; the body's upload is in smg_router_dispatch_wait_seconds alone; a body that came whole and a later turn of a Responses tool loop take nothing off and observe the same value in both; a multipart upload is measured as any other body"
+    );
+    describe_histogram!(
+        CONTROLLER_ASK_DURATION_SECONDS,
+        "Time from the start of a controller ask until the answer or the end of the wait, once per newly queued frame, by kind (pair or decode) and outcome (answered for a readable decision or Busy, unanswered for a timeout, cancellation, session loss or unreadable reply)"
     );
     describe_histogram!(
         "smg_router_tpot_seconds",
@@ -945,10 +947,8 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_worker_overload_fallback_total",
-        "Requests placed although every worker they could use is overloaded and shedding is \
-         off, by stage: routed to the least-loaded worker, or, for a cache-aware prefill pool \
-         of a prefill/decode pair or a regular request that consistent_hashing places by \
-         its routing key, placed by that policy"
+        "Requests placed when every eligible worker in a pool is overloaded and shedding \
+         is off, by stage. A prefill/decode pair counts once"
     );
     describe_counter!(
         "smg_worker_liveness_fallback_total",
@@ -2052,6 +2052,14 @@ impl Metrics {
         .increment(1);
     }
 
+    pub(crate) fn record_controller_ask(kind: &'static str, heard: bool, elapsed: Duration) {
+        let outcome = if heard { "answered" } else { "unanswered" };
+        let build =
+            || histogram!(CONTROLLER_ASK_DURATION_SECONDS, "kind" => kind, "outcome" => outcome);
+        let record = |h: &metrics::Histogram| h.record(elapsed.as_secs_f64());
+        handles::with_static(&handles::CONTROLLER_ASKS, (kind, outcome), build, record);
+    }
+
     /// Record one per-request body-path decision with its dominant reason.
     pub fn record_request_body_path(path: &'static str, reason: &'static str) {
         handles::with_static(
@@ -2505,11 +2513,7 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record a request placed although every worker it could use is
-    /// overloaded and shedding is off: steered to the least-loaded worker,
-    /// or, for a cache-aware prefill pool of a prefill/decode pair or a
-    /// regular request that consistent_hashing places by its routing key,
-    /// placed by that policy (which counts the pick as a selection too).
+    /// Count a request placed after lifting a pool's overload veto.
     pub fn record_worker_overload_fallback(stage: &'static str) {
         counter!(
             "smg_worker_overload_fallback_total",

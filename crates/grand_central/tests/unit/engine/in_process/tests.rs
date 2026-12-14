@@ -18,7 +18,7 @@ use crate::{
         view::RequestFacts,
     },
     policies::random::Random,
-    stages::registry::StageRegistry,
+    stages::{registry::StageRegistry, Lifecycle},
 };
 
 impl InProcess {
@@ -76,15 +76,14 @@ fn round_robin_with(filter: &str) -> InProcess {
 fn a_lists_records_take_the_image_bit_its_host_says() {
     let engine = preset("round_robin");
     let (list, asked) = (pool(4), Cell::new(0));
-    let members = engine
-        .loaded()
-        .pool_members_with_fixed_facts(&list, |worker| {
-            asked.set(asked.get() + 1);
-            FixedFacts {
-                vision: Arc::ptr_eq(worker, &list[1]),
-                ..FixedFacts::default()
-            }
-        });
+    let spec = engine.standing_spec();
+    let members = engine.pool_members_with_fixed_facts(spec, &list, |worker| {
+        asked.set(asked.get() + 1);
+        FixedFacts {
+            vision: Arc::ptr_eq(worker, &list[1]),
+            ..FixedFacts::default()
+        }
+    });
     assert_eq!(asked.get(), 4, "asked at the call, once a worker");
     let sees = |members: &PoolMembers| {
         let fixed = members
@@ -131,7 +130,7 @@ fn a_place_is_found_by_its_model_and_phase() {
         .remove("round_robin")
         .expect("the preset's profile");
     document.profiles.insert("anything".to_string(), profile);
-    document.bindings[0].profile = Some("anything".to_string());
+    document.bindings[0].profile = Some("anything".into());
     document.bindings[0].matcher.model = "served-*".to_string();
     let engine = engine_of(&document);
     assert!(matches!(
@@ -224,11 +223,15 @@ fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
         engine.spec().place_for(MODEL, Phase::Decode),
         Place::Alone(_)
     ));
-    // The pair plan has no side for a single request, and none for an
-    // encode one: a binding names the model, so the place is not
-    // unbound.
-    assert_eq!(engine.spec().place_for(MODEL, Phase::Single), Place::NoSide);
-    assert_eq!(engine.spec().place_for(MODEL, Phase::Encode), Place::NoSide);
+    // Single and encode requests pass over the pair binding.
+    assert_eq!(
+        engine.spec().place_for(MODEL, Phase::Single),
+        Place::Unbound
+    );
+    assert_eq!(
+        engine.spec().place_for(MODEL, Phase::Encode),
+        Place::Unbound
+    );
 
     for (filter, own) in [
         ("has-capacity", Phase::Prefill),

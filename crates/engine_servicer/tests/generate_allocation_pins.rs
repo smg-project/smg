@@ -114,6 +114,7 @@ impl Bed {
             ..Default::default()
         };
         let server = VllmServicerServer::start(VllmServicerConfig {
+            parallel_config: Default::default(),
             servicer,
             model,
             media_processor: None,

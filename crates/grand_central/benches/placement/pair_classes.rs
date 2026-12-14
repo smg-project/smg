@@ -19,12 +19,12 @@
 //! - `overlap`: every prefill a transport of its own, one decode of it and
 //!   256 decodes that name none: leniently 128 lists of two, the silent
 //!   decodes one class that every list names;
-//! - `widest`: every prefill names one fact of the seven the rule compares
-//!   leniently, with a value of its own, and each decode names none, one or
-//!   two of them: leniently every worker a class of its own, and a decode
-//!   class pairs with all but a few prefill classes. A fleet built for a
-//!   wide table: the rule derives one near the type's bound of one entry a
-//!   pair of classes.
+//! - `widest`: every prefill names one fact of the seven of the KV handoff
+//!   the rule compares leniently, with a value of its own, and each decode
+//!   names none, one or two of them: leniently every worker a class of its
+//!   own, and a decode class pairs with all but a few prefill classes. A
+//!   fleet built for a wide table: the rule derives one near the type's
+//!   bound of one entry a pair of classes.
 //!
 //! Before the timed cells the bench prints, per fleet and mode, what the
 //! derivation holds: each side's classes, the table's bytes (four an entry
@@ -65,8 +65,8 @@ fn on(transport: String) -> PairingDescriptor {
 }
 
 /// One fact a worker of the `widest` fleet names: the fact's number, of the
-/// seven the rule compares leniently (a protocol, a runtime, a transport
-/// and the four layout facts), and its value's.
+/// seven of the KV handoff the rule compares leniently (a protocol, a
+/// runtime, a transport and the four layout facts), and its value's.
 type Atom = (usize, usize);
 
 /// The fact two prefills of the `widest` fleet name; the six others are

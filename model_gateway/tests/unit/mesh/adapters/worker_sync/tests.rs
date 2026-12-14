@@ -404,6 +404,90 @@ async fn outbound_never_publishes_local_zmq_worker() {
 }
 
 #[tokio::test]
+async fn outbound_never_publishes_https_inference_pool_worker() {
+    use smg_worker::{
+        inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+        labels::DISCOVERY_PROVIDER_LABEL,
+        worker::WorkerSpec,
+    };
+
+    // An https:// InferencePool worker carries process-local BackendTLSPolicy
+    // trust/SNI/client-cert credentials that mesh state cannot replicate, so
+    // it stays host-local like ZMQ workers.
+    let (ns, registry, adapter) = setup();
+    adapter.start();
+
+    let mut tls_pool_spec = WorkerSpec::new("https://10.0.0.21:8443");
+    tls_pool_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    tls_pool_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let tls_pool_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(tls_pool_spec)
+            .model(ModelCard::new("llama-3"))
+            .build(),
+    );
+    let tls_pool_id = registry.register(tls_pool_worker).unwrap();
+
+    // Plaintext http:// InferencePool workers are also discovery-owned and
+    // must never be published (mesh state cannot carry the plaintext guard).
+    let mut http_pool_spec = WorkerSpec::new("http://10.0.0.22:8000");
+    http_pool_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    http_pool_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let http_pool_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(http_pool_spec)
+            .model(ModelCard::new("llama-3"))
+            .build(),
+    );
+    let http_pool_id = registry.register(http_pool_worker).unwrap();
+
+    // Ordering fence: a regular local HTTP worker IS published.
+    let http_id = registry
+        .register(local_worker("http://local:8080"))
+        .unwrap();
+    assert!(
+        wait_for(|| ns.get(&format!("worker:{}", http_id.as_str())).is_some()).await,
+        "local HTTP registration was not published"
+    );
+    assert!(
+        ns.get(&format!("worker:{}", tls_pool_id.as_str()))
+            .is_none(),
+        "an https:// InferencePool worker must never be published to the mesh"
+    );
+    assert!(
+        ns.get(&format!("worker:{}", http_pool_id.as_str()))
+            .is_none(),
+        "a plaintext http:// InferencePool worker must never be published to the mesh"
+    );
+
+    let mut published = HashMap::new();
+    adapter.resync_local(&mut published);
+    assert!(
+        ns.get(&format!("worker:{}", tls_pool_id.as_str()))
+            .is_none(),
+        "resync must not publish an https:// InferencePool worker"
+    );
+    assert!(
+        ns.get(&format!("worker:{}", http_pool_id.as_str()))
+            .is_none(),
+        "resync must not publish a plaintext http:// InferencePool worker"
+    );
+    assert!(
+        published.contains_key(&http_id)
+            && !published.contains_key(&tls_pool_id)
+            && !published.contains_key(&http_pool_id)
+    );
+}
+
+#[tokio::test]
 async fn outbound_never_republishes_mesh_imported_worker() {
     let (ns, registry, adapter) = setup();
     adapter.start();
@@ -1734,4 +1818,114 @@ async fn an_import_that_landed_before_the_retirement_was_recorded_is_removed() {
         registry.get_by_url(url).is_some(),
         "and the held-back key does not remove it"
     );
+}
+
+#[tokio::test]
+async fn round_trips_inference_pool_label_and_isolates_pools() {
+    use openai_protocol::worker::WorkerSpec;
+    use smg_worker::inference_pool::{
+        inference_pool_key_of, model_workers_in_inference_pool, model_workers_scoped,
+        InferencePoolKey, INFERENCE_POOL_LABEL,
+    };
+
+    use crate::mesh::adapters::pool_scope::scoped_tree_model_key;
+
+    fn pooled_worker(
+        url: &str,
+        model_id: &str,
+        pool: Option<&InferencePoolKey>,
+    ) -> Arc<dyn Worker> {
+        let mut builder = BasicWorkerBuilder::new(url).model(ModelCard::new(model_id));
+        if let Some(pool) = pool {
+            builder = builder.label(INFERENCE_POOL_LABEL, pool.to_string());
+        }
+        Arc::new(builder.build())
+    }
+
+    fn sorted_urls(workers: &[Arc<dyn Worker>]) -> Vec<String> {
+        let mut urls: Vec<String> = workers.iter().map(|w| w.url().to_string()).collect();
+        urls.sort();
+        urls
+    }
+
+    let model_id = "meta-llama/Llama-3.1-8B:lora";
+    let stable = InferencePoolKey::new("ml-serving", "llama3-stable").unwrap();
+    let canary = InferencePoolKey::new("ml-serving", "llama3-canary").unwrap();
+
+    let mesh = MeshKV::new("node-a".into());
+    let ns = worker_namespace(&mesh);
+
+    let pub_reg = Arc::new(WorkerRegistry::new());
+    adapter_as(ns.clone(), pub_reg.clone(), "node-a").start();
+    let sub_reg = Arc::new(WorkerRegistry::new());
+    adapter_as(ns.clone(), sub_reg.clone(), "node-b").start();
+
+    let cases = [
+        ("http://10.0.0.1:8000", Some(stable.clone())),
+        ("http://10.0.0.2:8000", Some(canary.clone())),
+        ("http://10.0.0.3:8000", None),
+    ];
+    let ids: Vec<_> = cases
+        .iter()
+        .map(|(url, pool)| {
+            pub_reg
+                .register(pooled_worker(url, model_id, pool.as_ref()))
+                .unwrap()
+        })
+        .collect();
+
+    assert!(
+        wait_for(|| cases
+            .iter()
+            .all(|(url, _)| sub_reg.get_by_url(url).is_some()))
+        .await,
+        "all three workers must sync across worker_sync into the peer registry"
+    );
+
+    // Wire-level: `WorkerState` bincode payload carries JSON `WorkerSpec` with
+    // `INFERENCE_POOL_LABEL` intact for pooled workers and absent when unscoped.
+    let mut tree_keys = Vec::with_capacity(cases.len());
+    for (id, (url, expected_pool)) in ids.iter().zip(&cases) {
+        let raw = ns.get(&format!("{PREFIX}{}", id.as_str())).unwrap();
+        let wire: WorkerState = bincode::deserialize(&raw).unwrap();
+        let spec: WorkerSpec = serde_json::from_slice(&wire.spec).unwrap();
+        assert_eq!(
+            spec.labels.get(INFERENCE_POOL_LABEL).cloned(),
+            expected_pool.as_ref().map(ToString::to_string)
+        );
+
+        assert_eq!(sub_reg.origin_of(id), Some(WorkerOrigin::Mesh));
+        let imported = sub_reg.get_by_url(url).unwrap();
+        let synced_pool = inference_pool_key_of(imported.as_ref());
+        assert_eq!(&synced_pool, expected_pool);
+        tree_keys
+            .push(scoped_tree_model_key(synced_pool.as_ref(), imported.model_id()).into_owned());
+    }
+
+    assert_eq!(
+        sorted_urls(&model_workers_in_inference_pool(
+            &sub_reg, model_id, &stable
+        )),
+        ["http://10.0.0.1:8000"]
+    );
+    assert_eq!(
+        sorted_urls(&model_workers_in_inference_pool(
+            &sub_reg, model_id, &canary
+        )),
+        ["http://10.0.0.2:8000"]
+    );
+    assert_eq!(
+        sorted_urls(&model_workers_scoped(&sub_reg, model_id, None)),
+        [
+            "http://10.0.0.1:8000",
+            "http://10.0.0.2:8000",
+            "http://10.0.0.3:8000"
+        ]
+    );
+
+    // Derived `td:` keys isolate both pools from each other and from unscoped.
+    assert_ne!(tree_keys[0], tree_keys[1]);
+    assert_ne!(tree_keys[0], tree_keys[2]);
+    assert_ne!(tree_keys[1], tree_keys[2]);
+    assert_eq!(tree_keys[2], model_id);
 }

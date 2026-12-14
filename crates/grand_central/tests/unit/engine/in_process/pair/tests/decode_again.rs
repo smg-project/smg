@@ -25,7 +25,7 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
         &classes,
         &Gates(|_| true, |at| at == 1),
     );
-    let again = decide_decode_records(
+    let again = decode_stated(
         pair.spec.engine(),
         &facts,
         (&Constraints::default(), unvetoed(None)),
@@ -58,7 +58,7 @@ fn a_prefill_that_left_its_list_sheds_the_second_ask() {
     let (mut prefills, mut decodes) = lists(1, 1);
     let classes = every(1, 1);
     stamp(&mut prefills, &mut decodes, &classes, &OPEN);
-    let again = decide_decode_records(
+    let again = decode_stated(
         pair.spec.engine(),
         &facts(),
         (&Constraints::default(), unvetoed(None)),
@@ -94,7 +94,7 @@ fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
     let free = Constraints::default();
     let again = |seed: u64, places: &[u32]| {
         let facts = RequestFacts { seed, ..facts() };
-        decide_decode_records(
+        decode_stated(
             pair.spec.engine(),
             &facts,
             (&free, unvetoed(Some(places))),
@@ -155,6 +155,25 @@ fn the_decode_asked_again_reads_the_hosts_lists_of_its_own_instant() {
         Decision::Shed(shed) => assert_eq!(shed.emptied_by, "prefill-gone"),
         other => panic!("not shed: {other:?}"),
     }
+}
+
+/// The lists' own entry is handed a target alone, and holds no worker
+/// object of its pair. So it finds its held prefill by the id, whatever
+/// object its list lends there: a prefill registered again at its address
+/// is found, and the decode is picked among that one's partners. A
+/// placement holds the object its first pick placed, and its decode call
+/// takes no worker there.
+#[test]
+fn the_decode_asked_again_by_a_target_alone_finds_a_prefill_registered_again() {
+    let first = Host::of(1, 2);
+    let held = worker_id(first.prefills[0].as_ref());
+    // The host's lists once the prefill was registered again: another
+    // object at its address.
+    let again = worker(first.prefills[0].url().to_owned(), WorkerType::Prefill);
+    assert!(!Arc::ptr_eq(&again, &first.prefills[0]));
+    let host = Host::over(hearing(), [again].into(), Arc::clone(&first.decodes));
+    let picked = host.decide(&OPEN, 4, Some(held));
+    assert_eq!(host.picked(&picked).0, 0);
 }
 
 /// The decode asked again reads one prefill, the held one: its host's
@@ -239,7 +258,7 @@ fn a_decode_asked_again_over_no_decode_sheds_a_stated_demand_under_its_stage() {
         let classes = every(usize::from(prefills), u32::from(decodes));
         let (mut prefills, mut decodes) = lists(u64::from(prefills), u64::from(decodes));
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
-        let again = decide_decode_records(
+        let again = decode_stated(
             pair.spec.engine(),
             &facts(),
             (&demanded, unvetoed(None)),
@@ -457,7 +476,7 @@ fn a_decode_asked_for_a_prefill_that_left_reads_prefill_gone_whatever_it_states(
     let classes = every(1, 2);
     stamp(&mut prefills, &mut decodes, &classes, &OPEN);
     let again = |held: u64, cx: &Constraints<'_>, places: Option<&[u32]>| {
-        decide_decode_records(
+        decode_stated(
             pair.spec.engine(),
             &facts(),
             (cx, unvetoed(places)),

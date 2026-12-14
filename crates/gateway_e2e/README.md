@@ -1,0 +1,141 @@
+# gateway-e2e
+
+End-to-end cells for the policy spec.
+
+A cell starts the real gateway binary in front of mock workers, sends it scripted traffic, and holds every answer against what the cell expects.
+A cell is data: no cell is code.
+It is a folder of two files:
+
+| File | What it holds |
+|---|---|
+| `spec.yaml` | One small policy spec: the smallest that shows the case. |
+| `cell.yaml` | The mock workers, the traffic script and the expected answers. |
+
+The cells stand under [`cells/`](cells), grouped by the part of the spec they show.
+
+The repository's `e2e_test/` suite is another thing: it checks the gateway's API answers against real engines.
+These cells check what a policy spec makes the gateway do: which worker serves a request, what is refused, what waits.
+
+## Run the cells
+
+Build the three programs, then run every cell:
+
+```sh
+cargo build -p smg -p mock-worker -p gateway-e2e --bin smg --bin mock-worker --bin gateway-e2e
+./target/debug/gateway-e2e run
+```
+
+```text
+1 cell, 8 at once; the run folder: /tmp/gateway-e2e-1765252800-4242-512000000
+ok   plans/single-least-load (1.3 s)
+1 cell: 1 passed, 0 failed
+```
+
+`gateway-e2e` finds `smg` and `mock-worker` beside itself.
+Name another binary with `--gateway-bin` or `--mock-worker-bin`.
+A name with no folder is read in the folder the run starts in, and never on the search path.
+
+| Command | What it does |
+|---|---|
+| `gateway-e2e run` | Runs every cell. |
+| `gateway-e2e run plans/single-least-load` | Runs the cells named. |
+| `gateway-e2e run --jobs 2 --out e2e-out` | Runs up to two cells at once, and keeps the run folder at `e2e-out`. |
+| `gateway-e2e run --cells my-cells` | Runs the cells of another folder. The folder may be one cell itself. |
+| `gateway-e2e list` | Lists the cells, each with what it shows. |
+| `gateway-e2e coverage` | Counts the cells that use each path and choice of the policy spec ([`docs/coverage.md`](docs/coverage.md)). |
+
+The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the run could not be made.
+
+Each cell gets a gateway and mock workers of its own, on free loopback ports.
+No program takes a proxy from the environment, nor a setting by which a gateway asks its callers for a key or a token.
+Those are the gateway's own key, the tenants' keys, the control plane's keys, and the issuer, audience and key set of its tokens.
+A gateway that took one would shut its worker list to the harness.
+The harness follows no redirect: a cell reads the answer of the program it asked.
+Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
+A run writes `seen.json` once its script has ended and the write succeeds.
+A cell that failed before then leaves the spec's copy and the logs its programs had written.
+A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
+The harness runs on Unix only.
+Every folder and file a run makes is open to its owner alone.
+Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed.
+Where a cell failed, the run folder stays and the run's last line names it.
+A run folder named with `--out` is never removed: name one to keep the logs of a passing run.
+The first line names the run folder as the run writes to it, with every link on its path followed.
+A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.
+The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
+A cell's run folder is the folder of its name in the run folder itself.
+A run removes or writes files only in a cell's run folder that the harness owns: one it makes, one that stands empty, or one that holds the marker file `.gateway-e2e-run` of an earlier run.
+Any other folder there is refused before a file in it is touched, whatever path leads to it: name an empty folder, or one an earlier run made.
+No cell runs where a link stands on that path of a cell the run names: its files would land somewhere else.
+That holds whether the link leads to a folder or to none yet.
+Nor does a cell run where a cell's file, or a link on the way to it, stands in the run folder.
+Such a way holds a link: on the cell's folder, on its cell file or spec, or on what one of them leads to.
+A run removes its earlier files in the run folder, so it would remove that file, or that link.
+Every cell of the cells folder is read for this before the first one runs, whichever cells the run names.
+A folder is known there by what it is on the file system, not by the spelling of its path.
+Each named cell's run folder is made before the first cell runs.
+Two cells that have one folder there refuse the run: a file system that folds case holds two such names for one.
+A path that these checks cannot read refuses the run as well: a read that fails is not taken for a pass.
+A run that is refused so ends with exit code 2, and so does a run with a name that no cell carries.
+
+## A failed cell
+
+A cell that fails prints one line for each expectation that did not hold.
+This is a copy of the first cell that expects the wrong worker:
+
+```text
+FAIL plans/single-least-load (1.3 s)
+     - `burst`: `busy` served 0 of the 20 answers, where the cell expects 20 (by worker: idle 20)
+     - `busy` says it received 0 requests of the gateway, where the cell expects 20
+     - `idle` says it received 20 requests of the gateway, where the cell expects 0
+     its logs and what it saw: /tmp/gateway-e2e-1765252800-4242/plans/single-least-load
+1 cell: 0 passed, 1 failed
+```
+
+## Write a cell
+
+Make a folder under `cells/`, with a `spec.yaml` and a `cell.yaml`.
+This is the cell `plans/single-least-load`, shortened:
+
+```yaml
+shows: Under a least-load profile the gateway sends each request to the worker that reports the shorter queue.
+
+workers:
+  - name: idle
+  - name: busy
+    args: [--engine, realistic, --timing, linear, --max-running, "1", --decode-base-ms, "10000"]
+
+script:
+  - send: { as: backlog, to: busy, count: 6, prompt_tokens: 16000, open: true }
+  - until:
+      gateway_reads: { worker: busy, running: 1, waiting: 5 }
+  - send: { as: burst, count: 20 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { idle: 20 }
+  - received: { idle: 20, busy: 0 }
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${idle}" }
+      is: 20
+```
+
+A cell file that holds a word the format does not have, or a name that nothing defines, is refused before any program starts.
+So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is refused before the copy in its run folder is replaced.
+Every word of `cell.yaml` is in [`docs/format.md`](docs/format.md): the top of the file, the steps of `script`, the entries of `expect`, and counts and placeholders.
+
+A cell whose admission has a load limit starts with one request, in a band that no count of the cell reads.
+The engine enters a worker in a load limit's pool at a request's first ask, from the load report it has kept by then, which can be none (#11676).
+The load report the gateway shows can reach the engine later, so a wait on `gateway_reads` does not tell that the limit counts the worker.
+After that request the cell waits for `smg_policy_admission_load_limit_workers` at 1, the workers the engine counts, and `smg_policy_admission_load_limit_use_ratio` at 0, its use.
+Once #11676 is fixed, the cells drop that first request.
+
+## What is not here yet
+
+- A worker speaks HTTP. The gRPC wires follow.
+- A cell runs one gateway alone. Gateways under a controller follow.
+- A cell uses one plan: a request that one worker answers alone. Pairs follow.
+- No check yet holds the cells against the spec's schema, word by word.

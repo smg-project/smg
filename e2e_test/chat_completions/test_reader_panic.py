@@ -11,9 +11,7 @@ gateway counts the output under ``smg_symphony_outputs_total`` with
 
 The panic is driven through the gateway's test trap: with
 ``SMG_TEST_READER_PANIC_ON=<marker>`` in its environment the reader panics on
-an output that carries the marker, and the mock engine answers with one. The
-requests ask for Symphony by header, so the reader runs whatever parser the
-lane starts the gateway with.
+an output that carries the marker, and the mock engine answers with one.
 
 Usage:
     E2E_RUNTIME=mock E2E_ENGINE=mock pytest e2e_test/chat_completions/test_reader_panic.py -v
@@ -32,7 +30,6 @@ logger = logging.getLogger(__name__)
 # The text the trap springs on: no model's answer carries it by chance.
 MARKER = "TRAP-7f3a-READER"
 ANSWER = f"The forecast is {MARKER} and sunny."
-SYMPHONY = {"x-smg-parser": "symphony"}
 
 
 def _request(model: str, stream: bool) -> dict:
@@ -58,8 +55,8 @@ def _panicked_outputs(gateway) -> int:
 @pytest.mark.gpu(1)
 @pytest.mark.model("RedHatAI/Llama-3.2-1B-Instruct-FP8")
 @pytest.mark.gateway(
-    # --debug-headers: the streamed case reads the answer's x-smg-parser.
-    extra_args=["--tool-call-parser", "llama", "--debug-headers"],
+    # Exercise the public response even with debug headers enabled.
+    extra_args=["--tool-call-parser", "json", "--debug-headers"],
     # The trap armed; the panic hook without a backtrace, since symbolizing one
     # of a debug build takes tens of seconds on a loaded host and the hook's
     # cost is not what this class measures.
@@ -81,11 +78,10 @@ class TestReaderPanicIsolation:
             "POST",
             f"{gateway.base_url}/v1/chat/completions",
             json=_request(model, stream=True),
-            headers=SYMPHONY,
             timeout=60.0,
         ) as resp:
             assert resp.status_code == 200, resp.read()
-            assert resp.headers.get("x-smg-parser") == "symphony", dict(resp.headers)
+            assert "x-smg-parser" not in resp.headers
             payloads = [
                 line[len("data: ") :] for line in resp.iter_lines() if line.startswith("data: ")
             ]
@@ -109,7 +105,6 @@ class TestReaderPanicIsolation:
         resp = httpx.post(
             f"{gateway.base_url}/v1/chat/completions",
             json=_request(model, stream=False),
-            headers=SYMPHONY,
             timeout=60.0,
         )
         logger.info("non-streamed response: %s %s", resp.status_code, resp.text)
@@ -131,7 +126,6 @@ class TestReaderPanicIsolation:
         resp = httpx.post(
             f"{gateway.base_url}/v1/chat/completions",
             json=_request(model, stream=False),
-            headers=SYMPHONY,
             timeout=60.0,
         )
 

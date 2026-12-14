@@ -1,0 +1,68 @@
+shows: A request that finds the load limit crossed and its queue full is refused at once with 429 policy_hold_full and a Retry-After, and counted once, on the buffered body path.
+
+workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Three requests at once: one is placed, one is held behind it, and one
+  # finds the queue full.
+  - send:
+      as: three
+      count: 3
+      at_once: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Decision #11274: a full queue answers 429 with Retry-After.
+  - answers:
+      of: three
+      status: { 200: 2, 429: 1 }
+      worker: { a: 2 }
+  # The refusal names no worker, and comes within 3 seconds: the two that
+  # are served take 6 and 12 seconds.
+  - answers:
+      of: three
+      only: 429
+      status: 429
+      code: policy_hold_full
+      headers:
+        retry-after: { min: 1, max: 5 }
+      took_ms: { max: 3000 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: full }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  # No request stays open, so the gateway reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 4

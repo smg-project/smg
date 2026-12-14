@@ -37,8 +37,10 @@ use crate::{
 /// left frees on that object's count. An object laid in another's place
 /// takes the standing object's running state, its count with it: the two
 /// step one number, and a lease booked on either reads on the one that
-/// stands. An object with a running state of its own counts the leases
-/// booked on it and none that stood before it.
+/// stands. A key's next life is laid so: it reads the leases of the life
+/// before it, and the old row's entry leaves, so one row answers that
+/// number. An object with a running state of its own, as a restore lays
+/// one, counts the leases booked on it and none that stood before it.
 struct ObjectCount(Arc<dyn Worker>);
 
 impl HostCount for ObjectCount {

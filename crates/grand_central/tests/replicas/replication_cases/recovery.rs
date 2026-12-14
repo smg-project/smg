@@ -102,8 +102,10 @@ async fn the_snapshot_call_restores_no_standby() {
         assert_eq!(rows, [id.0]);
         assert!(restored.loads.is_empty());
         // The call is the operators' read: the replication listener and the
-        // gateways' mount no scope of it. The control scope serves two of
-        // its slices, and a request that names none asks for every slice.
+        // gateways' mount no scope of it. A request that names no slice
+        // asks for every slice, the spec's status among them: the control
+        // scope of this controller, which was given no spec source, refuses
+        // it by that slice's name.
         for (addr, code) in [
             (leader.replication, Code::PermissionDenied),
             (leader.gateway, Code::PermissionDenied),
@@ -116,9 +118,10 @@ async fn the_snapshot_call_restores_no_standby() {
         // leader's term, with no load row and no place of the log. No
         // standby starts from this answer.
         let slice = |slice: proto::snapshot_request::Slice| {
-            stated(proto::SnapshotRequest {
-                slices: vec![slice.into()],
-                ..proto::SnapshotRequest::default()
+            stated({
+                let mut snapshot_request = proto::SnapshotRequest::default();
+                snapshot_request.slices = vec![slice.into()];
+                snapshot_request
             })
         };
         let mut operator = client(leader.control).await;

@@ -4,7 +4,7 @@
 //! Protocol adapters first normalize media into a [`MediaPlan`], so this module
 //! has one request-independent processing entry point.
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{collections::HashMap, mem, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
 use futures::{
@@ -13,13 +13,14 @@ use futures::{
 };
 use llm_multimodal::{
     vision::processor::{with_video_memory_reservation, VideoMemoryReservation},
-    AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, FrameSampling,
-    ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata, ModelProcessorSpec,
-    PlaceholderRange, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement,
-    TrackedMedia, TrackerOutput, TransformError, TransparencyPolicy, VideoClip, VideoClipOptions,
-    VisionPreProcessor,
+    AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, EncoderInput,
+    FrameSampling, ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata,
+    ModelProcessorSpec, ModelSpecificValue, PlaceholderRange, PreProcessorConfig,
+    PreprocessedEncoderInputs, PromptReplacement, TrackedMedia, TrackerOutput, TransformError,
+    TransparencyPolicy, VideoClip, VideoClipOptions, VisionPreProcessor,
 };
 use llm_tokenizer::TokenizerTrait;
+use ndarray::ArrayD;
 use openai_protocol::worker::RuntimeType;
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -766,7 +767,7 @@ fn intermediate_of(
         .zip(bindings)
         .map(|(part, bindings)| PrecomputedMultimodalIntermediate {
             preprocessed: part.preprocessed,
-            media: part.media,
+            media: assembly_media(part.media),
             bindings,
             placeholder_token_id: part.placeholder_token_id,
             field_layouts: part.field_layouts,
@@ -778,6 +779,20 @@ fn intermediate_of(
         .with_encoder_input_format(spec.encoder_input_format())
         .with_image_prompt_tokens(image_prompt_tokens)
         .with_language_model_reads_grids(spec.language_model_reads_grids()))
+}
+
+/// The media a batch carries to assembly, which reads an audio clip for its
+/// hash alone. A clip the batch alone holds gives back its upload and its
+/// samples here, so they are not held through worker selection; a clip with
+/// another holder stays whole.
+fn assembly_media(mut media: MediaBatch) -> MediaBatch {
+    if let MediaBatch::Audios(clips) = &mut media {
+        for clip in clips.iter_mut().filter_map(Arc::get_mut) {
+            clip.raw_bytes = Default::default();
+            clip.decoded.samples = Vec::new();
+        }
+    }
+    media
 }
 
 /// The tokens the expansion writes into the prompt for the request's images:
@@ -1121,7 +1136,8 @@ async fn preprocess_batch(
 }
 
 /// One decoded clip through the processor: the frames it holds, else its RGB
-/// buffers by the fast path, else the frames materialized from them.
+/// buffers by the fast path with the sampling its decoder reported, else the
+/// frames materialized from them.
 fn preprocess_clip(
     processor: &dyn VisionPreProcessor,
     video: &VideoClip,
@@ -1135,8 +1151,9 @@ fn preprocess_clip(
     }
 
     if let Some(rgb_video) = video.rgb_video() {
+        let sampling = video.sampling();
         match rgb_video.frame_refs() {
-            Ok(frame_refs) => match processor.preprocess_video_rgb(&frame_refs, &clip) {
+            Ok(refs) => match processor.preprocess_video_rgb_sampled(&refs, &clip, sampling) {
                 Ok(preprocessed) => return Ok(preprocessed),
                 // The frame path reads the same sizes through the same plan:
                 // it would refuse the same shape or ask for the same output
@@ -1274,7 +1291,7 @@ async fn preprocess_image_cached(
     }
     Metrics::record_mm_pixel_cache_lookup(&model_id, false);
 
-    let preprocessed = preprocess_image_batch(
+    let mut preprocessed = preprocess_image_batch(
         &model_id,
         vision_processors,
         std::slice::from_ref(&image),
@@ -1284,12 +1301,35 @@ async fn preprocess_image_cached(
     // The entry is the form the request is sent in: the wire bytes when a
     // dtype was resolved (twice the neutral bytes at the half widths, four
     // times at float32, against the same budget), so a hit skips the write
-    // pass; the neutral patches otherwise.
+    // pass; the neutral patches otherwise. Shared, the wire is viewed by
+    // the request rather than copied for it, hit or miss. A full-budget
+    // allocation leaves no room for its entry, so it stays owned.
+    preprocessed
+        .encoder_input
+        .share_wire(cache.max_bytes().saturating_sub(1));
     let cached = Arc::new(CachedPreprocessedItem { preprocessed });
     cache.insert(key, cached.clone());
     Ok(cached)
 }
 
+/// Shrinks `array`'s storage to its elements: in place in row-major order, by a copy otherwise.
+fn shrink_to_fit<T: Clone + Default>(array: &mut ArrayD<T>) -> Result<()> {
+    if !array.is_standard_layout() {
+        *array = array.as_standard_layout().into_owned();
+        return Ok(());
+    }
+    let (shape, len) = (array.raw_dim(), array.len());
+    let (mut values, start) = mem::take(array).into_raw_vec_and_offset();
+    let start = start.unwrap_or(0);
+    values.truncate(start + len);
+    values.drain(..start);
+    values.shrink_to_fit();
+    *array = ArrayD::from_shape_vec(shape, values)?;
+    Ok(())
+}
+
+/// On the blocking pool, trim vectors and arrays the per-image cache charges by length.
+/// The cache charges shared wire backing by capacity.
 async fn preprocess_image_batch(
     model_id: &str,
     vision_processors: Arc<VisionProcessors>,
@@ -1297,7 +1337,7 @@ async fn preprocess_image_batch(
     image_wire_dtype: Option<EncoderDtype>,
 ) -> Result<PreprocessedEncoderInputs> {
     let images = images.to_vec();
-    on_pool(model_id, move || {
+    on_pool(model_id, move || -> Result<_> {
         // Borrowed from the frames' own cells, as the batch path borrows them.
         let decoded: Vec<&image::DynamicImage> = images
             .iter()
@@ -1308,7 +1348,42 @@ async fn preprocess_image_batch(
             })
             .collect::<Result<_, _>>()?;
         let processor = vision_processors.image()?;
-        preprocess_images(processor.as_ref(), &decoded, image_wire_dtype)
+        let mut preprocessed = preprocess_images(processor.as_ref(), &decoded, image_wire_dtype)?;
+        match &mut preprocessed.encoder_input {
+            EncoderInput::Wire { bytes, shape, .. } => {
+                bytes.shrink_to_fit();
+                shape.shrink_to_fit();
+            }
+            EncoderInput::F32(array) => shrink_to_fit(array)?,
+            EncoderInput::U8 { patches, .. } => shrink_to_fit(patches)?,
+            EncoderInput::SharedWire { shape, .. } => shape.shrink_to_fit(),
+        }
+        preprocessed.feature_token_counts.shrink_to_fit();
+        preprocessed.item_sizes.shrink_to_fit();
+        for value in preprocessed.model_specific.values_mut() {
+            match value {
+                ModelSpecificValue::Tensor { data, shape } => {
+                    data.shrink_to_fit();
+                    shape.shrink_to_fit();
+                }
+                ModelSpecificValue::IntTensor { data, shape } => {
+                    data.shrink_to_fit();
+                    shape.shrink_to_fit();
+                }
+                ModelSpecificValue::UintTensor { data, shape } => {
+                    data.shrink_to_fit();
+                    shape.shrink_to_fit();
+                }
+                ModelSpecificValue::IntVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::UintVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::FloatVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::TupleVec(values) => values.shrink_to_fit(),
+                ModelSpecificValue::Int(_)
+                | ModelSpecificValue::Float(_)
+                | ModelSpecificValue::Bool(_) => {}
+            }
+        }
+        Ok(preprocessed)
     })
     .await
     .map_err(|e| anyhow::Error::new(e).context("Preprocessing task panicked"))?
@@ -1370,7 +1445,9 @@ fn expand_tokens_for_modalities(
     token_ids: &[u32],
     expansions: &[ModalityExpansion<'_>],
 ) -> Result<ExpandedMultimodalTokens> {
-    let mut anchor_to_expansion = HashMap::with_capacity(expansions.len());
+    // One anchor a modality, three at most: a scan of this list costs less
+    // than a hash of every prompt token.
+    let mut anchors: Vec<(u32, usize)> = Vec::with_capacity(expansions.len());
     for (idx, expansion) in expansions.iter().enumerate() {
         let Some(anchor_id) = expansion.search_token_id else {
             anyhow::ensure!(
@@ -1381,13 +1458,14 @@ fn expand_tokens_for_modalities(
             );
             continue;
         };
-        if let Some(previous_idx) = anchor_to_expansion.insert(anchor_id, idx) {
+        if let Some(&(_, previous_idx)) = anchors.iter().find(|(anchor, _)| *anchor == anchor_id) {
             return Err(anyhow::anyhow!(
                 "Prompt anchor token ID {anchor_id} is shared by {} and {}; anchors must be unique",
                 expansions[previous_idx].modality,
                 expansion.modality
             ));
         }
+        anchors.push((anchor_id, idx));
         for (item_index, replacement) in expansion.replacements.iter().enumerate() {
             anyhow::ensure!(
                 replacement.modality == expansion.modality,
@@ -1409,7 +1487,7 @@ fn expand_tokens_for_modalities(
     let mut prompt_ordinal = 0usize;
 
     for (prompt_offset, &token) in token_ids.iter().enumerate() {
-        if let Some(&idx) = anchor_to_expansion.get(&token) {
+        if let Some(&(_, idx)) = anchors.iter().find(|(anchor, _)| *anchor == token) {
             let expansion = &expansions[idx];
             let item_index = replacement_indices[idx];
             let replacement = expansion.replacements.get(item_index).ok_or_else(|| {

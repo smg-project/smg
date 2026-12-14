@@ -45,6 +45,29 @@ fn the_committed_schema_matches_the_spec_types() {
     );
 }
 
+/// A load limit's `limit` takes `load.max_running` and a number from 1e-12 to 1e12; the capacity of
+/// `has-room` takes no `load.max_running`.
+#[test]
+fn the_committed_schema_admits_the_running_window_as_a_load_limits_limit() {
+    let committed = fs::read_to_string(schema_path()).expect("the committed schema");
+    let schema: Value = serde_json::from_str(&committed).expect("a JSON schema");
+    let defs = &schema["$defs"];
+    let load_limit = &defs["AdmissionLoadLimit"];
+    assert_eq!(
+        load_limit["properties"]["limit"]["anyOf"],
+        serde_json::json!([
+            { "$ref": "#/$defs/Capacity", "minimum": 1e-12, "maximum": 1e12 },
+            { "const": "load.max_running" }
+        ])
+    );
+    assert_eq!(
+        load_limit["required"],
+        serde_json::json!(["limit", "metrics"])
+    );
+    let capacity = defs["Capacity"].to_string();
+    assert!(!capacity.contains("load.max_running"), "{capacity}");
+}
+
 #[test]
 fn the_committed_schema_admits_least_cost_with_terms_and_a_margin() {
     let committed = fs::read_to_string(schema_path()).expect("the committed schema");
@@ -202,10 +225,19 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
         ])
     );
     // The rule of `has-room`: its two required parts, no other key, and
-    // the names it may sum.
+    // the names it may sum. The word that left the rule names no value: its
+    // schema is null alone.
     let rule = &defs["HasRoomParams"];
-    assert_eq!(rule["required"], serde_json::json!(["used", "capacity"]));
+    assert_eq!(
+        rule["required"],
+        serde_json::json!(["used", "capacity_per_worker"])
+    );
     assert_eq!(rule["additionalProperties"], false);
+    assert_eq!(rule["properties"]["capacity"]["type"], "null");
+    assert_eq!(
+        rule["properties"]["capacity_per_worker"]["$ref"],
+        "#/$defs/Capacity"
+    );
     let names = &rule["properties"]["used"]["propertyNames"]["anyOf"];
     let listed = names[0]["enum"]
         .as_array()
@@ -261,7 +293,9 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "signals",
         "plugins",
         "profiles",
+        "sessions",
         "admissions",
+        "tenants",
         "plans",
         "bindings",
         "explain",
@@ -286,6 +320,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     let defs = schema["$defs"].as_object().expect("$defs");
     for name in [
         "ViewSpec",
+        "PrioritySpec",
         "IndexSpec",
         "PlansSpec",
         "ProfileSpec",
@@ -293,16 +328,19 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "ScoreStage",
         "PickSpec",
         "BindingSpec",
+        "ProfileNames",
         "Match",
         "OverloadSpec",
         "SessionsSpec",
         "CanarySpec",
         "NamedPlugin",
         "Admission",
-        "AdmissionLine",
-        "AdmissionLimit",
-        "LimitBy",
-        "BindingAdmission",
+        "AdmissionLoadLimit",
+        "AdmissionScheduler",
+        "AdmissionQueue",
+        "AdmissionRateLimit",
+        "RateLimitBy",
+        "TenantSpec",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
     }
@@ -383,8 +421,10 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(field("ViewSpec", "block_size")["minimum"], 1);
     assert_eq!(field("ViewSpec", "boundaries")["items"]["minimum"], 1);
     assert_eq!(field("ViewSpec", "headers")["maxItems"], MAX_HEADERS);
+    assert_eq!(field("PrioritySpec", "values")["maxProperties"], 64);
     assert_eq!(field("ViewSpec", "labels")["maxItems"], MAX_LABELS);
     assert_eq!(field("ViewSpec", "zones")["maxItems"], MAX_ZONES);
+    assert_eq!(field("ViewSpec", "runtimes")["maxItems"], MAX_ENGINES);
     assert_eq!(field("ViewSpec", "engines")["maxItems"], MAX_ENGINES);
     assert_eq!(
         field("ViewSpec", "max_block_hashes")["maximum"],
@@ -407,6 +447,14 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     let profiles = &root["properties"]["profiles"];
     assert_eq!(profiles["minProperties"], 1);
     assert_eq!(profiles["maxProperties"], u16::MAX);
+    // A map of profiles by side names one side at least, and no key but
+    // a side's name, as the validator takes it.
+    let by_side = &defs["ProfileNames"]["anyOf"][1];
+    assert_eq!(by_side["minProperties"], 1);
+    assert_eq!(
+        by_side["propertyNames"]["enum"],
+        serde_json::json!(["prefill", "decode", "encode"])
+    );
     // An admission's name and the count of admissions: a name is written
     // as a signal's.
     let admissions = &root["properties"]["admissions"];
@@ -415,31 +463,96 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         admissions["propertyNames"]["pattern"],
         "^[a-z][a-z0-9_]{0,62}$"
     );
-    // The ranges of an admission's fields, of a line's and of a limit's. No
-    // field of an admission is required where it is read: the validator
-    // refuses one with a line that states no longest wait, no cap or no
-    // retry range, and a limit that states no amount.
+    // The ids of `tenants`: 65,536 at the most beside the key `"*"`, each
+    // of one character or more. Both bands of an entry are optional.
+    let tenants = &root["properties"]["tenants"];
+    assert_eq!(tenants["maxProperties"], 65_537);
+    assert_eq!(tenants["propertyNames"]["minLength"], 1);
+    assert_eq!(defs["TenantSpec"].get("required"), None);
+    assert_eq!(field("TenantSpec", "max_priority")["format"], "int32");
+    assert_eq!(field("TenantSpec", "priority")["format"], "int32");
+    // The ranges of an admission's fields, of a load limit's, of a
+    // scheduler's, of a queue's and of a rate limit's. No field of an
+    // admission, of a scheduler or of a queue is required where it is
+    // read. The validator checks which fields a given admission needs.
     assert_eq!(defs["Admission"].get("required"), None);
-    assert_eq!(defs["AdmissionLimit"].get("required"), None);
-    assert_eq!(field("Admission", "lines")["maxItems"], 4);
-    assert_eq!(field("Admission", "limits")["maxItems"], 4);
-    assert_eq!(field("AdmissionLimit", "requests_per_minute")["minimum"], 1);
-    assert_eq!(field("AdmissionLimit", "tokens_per_minute")["minimum"], 1);
-    assert_eq!(field("Admission", "queue_timeout_ms")["minimum"], 1);
-    assert_eq!(field("Admission", "queue_timeout_ms")["maximum"], 3_599_999);
-    assert_eq!(field("Admission", "queue_size")["minimum"], 1);
-    assert_eq!(field("Admission", "share")["exclusiveMinimum"], 0);
-    assert_eq!(field("Admission", "share")["maximum"], 1);
-    assert_eq!(field("AdmissionLine", "used")["minProperties"], 1);
-    assert_eq!(field("AdmissionLine", "headroom")["minimum"], 0);
-    assert_eq!(field("AdmissionLine", "headroom")["exclusiveMaximum"], 1);
-    assert_eq!(field("AdmissionLine", "reopen")["exclusiveMinimum"], 0);
-    assert_eq!(field("AdmissionLine", "reopen")["maximum"], 1);
-    // A binding names an admission, or writes the block v1 reserved.
-    let forms = defs["BindingAdmission"]["anyOf"].as_array();
-    let forms = forms.expect("the two forms");
-    assert_eq!(forms[0]["type"], "string");
-    assert_eq!(forms[1]["$ref"], "#/$defs/AdmissionSpec");
+    assert_eq!(defs["AdmissionScheduler"].get("required"), None);
+    assert_eq!(defs["AdmissionQueue"].get("required"), None);
+    assert_eq!(defs["AdmissionRateLimit"].get("required"), None);
+    let load_limits = field("Admission", "load_limits");
+    let roles = serde_json::json!(["single", "prefill", "decode", "encode"]);
+    assert_eq!(load_limits["propertyNames"]["enum"], roles);
+    assert_eq!(load_limits["additionalProperties"]["minItems"], 1);
+    assert_eq!(load_limits["additionalProperties"]["maxItems"], 6);
+    assert_eq!(field("Admission", "rate_limits")["maxItems"], 4);
+    let limit = &defs["AdmissionRateLimit"];
+    let fields = &limit["properties"];
+    assert_eq!(fields["shared"]["type"], "boolean");
+    assert_eq!(fields["shared"]["default"], false);
+    assert_eq!(fields["by"]["$ref"], "#/$defs/RateLimitBy");
+    assert_eq!(fields["by"]["deprecated"], true);
+    assert_eq!(
+        limit["not"],
+        serde_json::json!({ "required": ["shared", "by"] })
+    );
+    let amount = &defs["RateLimitAmount"];
+    assert_eq!(amount["type"], serde_json::json!(["integer", "null"]));
+    assert_eq!(amount["format"], "uint32");
+    assert_eq!(amount["minimum"], 1);
+    let count = "#/$defs/RateLimitAmount";
+    assert_eq!(fields["requests_per_minute"]["$ref"], count);
+    assert_eq!(fields["tokens_per_minute"]["$ref"], count);
+    for kind in ["uncached", "cached", "output", "input"] {
+        let word = format!("{kind}_tokens_per_minute");
+        assert_eq!(fields[&word]["$ref"], count, "{word}");
+    }
+    assert_eq!(field("AdmissionQueue", "timeout_ms")["minimum"], 1);
+    assert_eq!(field("AdmissionQueue", "timeout_ms")["maximum"], 3_599_999);
+    assert_eq!(field("AdmissionQueue", "size")["minimum"], 1);
+    assert_eq!(field("AdmissionScheduler", "size")["minimum"], 1);
+    assert_eq!(field("AdmissionScheduler", "queues")["minItems"], 1);
+    assert_eq!(field("AdmissionScheduler", "queues")["maxItems"], 8);
+    // A queue's priority is one whole number, or left out: no map.
+    assert_eq!(
+        field("AdmissionQueue", "priority")["type"],
+        serde_json::json!(["integer", "null"])
+    );
+    // A word that left the layout names no value: its schema is null alone.
+    let left = [
+        "mode",
+        "priority",
+        "queue_size",
+        "queue_timeout_ms",
+        "retry_after_s",
+        "bands",
+    ];
+    for word in left {
+        assert_eq!(field("Admission", word)["type"], "null", "{word}");
+    }
+    // A share is a number above 0, at most 1, or the word `auto`.
+    let share = field("Admission", "share");
+    let share = share["anyOf"].as_array().expect("a share's two forms");
+    assert_eq!(share[0]["type"], "number");
+    assert_eq!(share[0]["exclusiveMinimum"], 0);
+    assert_eq!(share[0]["maximum"], 1);
+    assert_eq!(share[1]["const"], "auto");
+    assert_eq!(field("AdmissionLoadLimit", "metrics")["minItems"], 1);
+    let multiplier = field("LoadLimitMetric", "multiplier");
+    assert_eq!(multiplier["exclusiveMinimum"], 0);
+    assert_eq!(multiplier["maximum"], 1e15);
+    // A percent is a whole number: its bounds, and a multiple of 1.
+    let headroom = field("AdmissionLoadLimit", "headroom_percent");
+    assert_eq!(headroom["minimum"], 0);
+    assert_eq!(headroom["maximum"], 99);
+    assert_eq!(headroom["multipleOf"], 1);
+    let reopen = field("AdmissionLoadLimit", "reopen_at_percent");
+    assert_eq!(reopen["minimum"], 1);
+    assert_eq!(reopen["maximum"], 100);
+    assert_eq!(reopen["multipleOf"], 1);
+    assert_eq!(
+        field("BindingSpec", "admission")["type"],
+        serde_json::json!(["string", "null"])
+    );
 }
 
 /// A property of one of the schema's definitions.
@@ -476,14 +589,18 @@ fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
             "{def}.{list}"
         );
     }
-    for (def, name) in [("HeaderMatch", "name"), ("KeySourceSpec", "header")] {
+    for (def, name) in [
+        ("HeaderMatch", "name"),
+        ("KeySourceSpec", "header"),
+        ("PrioritySpec", "header"),
+    ] {
         assert_eq!(
             property(&schema, def, name)["pattern"],
             HEADER_NAME,
             "{def}.{name}"
         );
     }
-    // A binding that names `routing_key` leaves the sticky header out, so
+    // A spec that names `view.routing_key` leaves the sticky header out, so
     // the same characters are taken there with none at all.
     assert_eq!(
         property(&schema, "SessionsSpec", "sticky_header")["pattern"],
@@ -494,7 +611,7 @@ fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
 #[test]
 fn the_schema_refuses_an_empty_name() {
     let schema = serde_json::to_value(PolicySpec::schema()).expect("a JSON value");
-    for list in ["zones", "engines"] {
+    for list in ["zones", "runtimes", "engines"] {
         assert_eq!(
             property(&schema, "ViewSpec", list)["items"]["minLength"],
             1,
@@ -516,10 +633,11 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("ViewSpec", "headers"),
         ("ViewSpec", "labels"),
         ("ViewSpec", "zones"),
+        ("ViewSpec", "runtimes"),
         ("ViewSpec", "engines"),
         ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
-        ("Match", "labels"),
+        ("BindingSpec", "labels"),
         ("HeaderMatch", "values"),
         ("CanarySpec", "tenants"),
     ] {
@@ -529,6 +647,26 @@ fn the_schema_refuses_a_name_listed_twice() {
             "{def}.{list}"
         );
     }
+}
+
+/// The view's runtime list has two keys in the schema: `runtimes`, and the
+/// key's first name `engines`, the same list marked as deprecated. A view
+/// that writes both is no document: the schema says so, as the reader does.
+#[test]
+fn the_schema_lists_the_runtime_lists_first_key_as_deprecated() {
+    let schema = serde_json::to_value(PolicySpec::schema()).expect("a JSON value");
+    let named = property(&schema, "ViewSpec", "runtimes");
+    let first = property(&schema, "ViewSpec", "engines");
+    assert_eq!(first["deprecated"], true);
+    assert!(named.get("deprecated").is_none());
+    for bound in ["type", "items", "maxItems", "uniqueItems"] {
+        assert_eq!(first[bound], named[bound], "{bound}");
+    }
+    assert_ne!(first["description"], named["description"]);
+    assert_eq!(
+        schema["$defs"]["ViewSpec"]["not"],
+        serde_json::json!({ "required": ["runtimes", "engines"] })
+    );
 }
 
 #[test]

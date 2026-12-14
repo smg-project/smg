@@ -143,14 +143,13 @@ fn chat_spec_of(
     let request: ChatCompletionRequest = serde_json::from_value(request).expect("a chat request");
     let mut spec = ChatResponseSpec::from(&request);
     spec.symphony = assign_for(
-        Reading::Table((family.format)(), false),
+        Reading((family.format)(), false),
         Asks::Chat(&request),
         None,
         family.prompt,
         ProviderProfile::for_model(&request.model),
         || GrammarStart::Unknown,
     );
-    assert!(spec.symphony.is_some(), "a table reads");
     spec
 }
 
@@ -188,7 +187,7 @@ async fn streamed(spec: &ChatResponseSpec, frames: Vec<proto::GenerateResponse>)
     let (stream, server) = scripted_stream(frames, "0").await;
     let (tx, rx) = sse_channel();
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
-    let result = processor(true)
+    let result = processor()
         .process_streaming_chunks(
             stream,
             dispatch(),
@@ -242,27 +241,18 @@ async fn whole(spec: &ChatResponseSpec, output: &str) -> Said {
     });
     let mut decoder =
         StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
-    let (choice, _) = ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::disabled(),
-    )
-    .process_single_choice(
-        "test-request",
-        &engine,
-        0,
-        spec,
-        "Qwen/Qwen3-8B",
-        &tokenizer,
-        &mut decoder,
-        0,
-        false,
-        false,
-        None,
-        None,
-    )
-    .await
-    .expect("a choice");
+    let (choice, _) = ResponseProcessor::new()
+        .process_single_choice(
+            "test-request",
+            &engine,
+            0,
+            spec,
+            "Qwen/Qwen3-8B",
+            &tokenizer,
+            &mut decoder,
+        )
+        .await
+        .expect("a choice");
     Said {
         calls: choice
             .message
@@ -472,7 +462,7 @@ async fn a_call_the_choice_leaves_out_is_counted_with_the_forbidden_calls() {
             Some(named("save_note")),
             true,
         );
-        let table = spec.symphony.as_ref().expect("a table reads").table();
+        let table = &spec.symphony.table();
         let label = format!("table=\"{table}\"");
         let output = (family.write)(&[SAVE_NOTE, DELETE_FILE]);
         let (_, scrape) = scraped(whole(&spec, &output)).await;
@@ -500,14 +490,13 @@ fn message_spec_of(family: &Family, tools: &[&str], choice: Value) -> MessagesRe
     .expect("a Messages request");
     let mut spec = MessagesResponseSpec::from(&request);
     spec.symphony = assign_for(
-        Reading::Table((family.format)(), false),
+        Reading((family.format)(), false),
         Asks::for_messages(&request, false),
         None,
         family.prompt,
         ProviderProfile::for_model(&request.model),
         || GrammarStart::Unknown,
     );
-    assert!(spec.symphony.is_some(), "a table reads");
     spec
 }
 
@@ -541,22 +530,17 @@ async fn whole_message(spec: MessagesResponseSpec, output: &str) -> Vec<Block> {
     let (stream, server) = scripted_stream(vec![frame], "0").await;
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, true);
-    let result = ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::disabled(),
-    )
-    .process_non_streaming_messages_response(
-        context::ExecutionResult::Single {
-            stream,
-            dispatch_start: Instant::now(),
-        },
-        spec,
-        dispatch(),
-        tokenizer,
-        &mut decoder,
-    )
-    .await;
+    let result = ResponseProcessor::new()
+        .process_non_streaming_messages_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            spec,
+            dispatch(),
+            &mut decoder,
+        )
+        .await;
     server.abort();
     match result {
         Ok((message, _)) => serde_json::to_value(&message.content)

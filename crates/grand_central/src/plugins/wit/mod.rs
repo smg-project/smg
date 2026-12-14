@@ -19,7 +19,7 @@ mod types;
 pub use probes::drift;
 
 /// The marker the template carries where the `types` interface goes.
-pub const TYPES_MARKER: &str = "{{types}}";
+pub(crate) const TYPES_MARKER: &str = "{{types}}";
 
 /// The first line of every generated section, so a reader of the committed
 /// file tells the template's prose from the rendering and knows where to

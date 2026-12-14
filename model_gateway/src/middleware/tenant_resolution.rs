@@ -22,6 +22,8 @@ use futures_util::future::{ready, Either, Ready};
 use tower::{Layer, Service};
 
 use super::{logging::AccessLogRecord, request_id::RequestId};
+#[cfg(feature = "gateway-api")]
+use crate::routers::inference_pool::InferencePoolScope;
 use crate::{
     config::{RouterConfig, TenantResolutionConfig},
     routers::error,
@@ -180,6 +182,11 @@ pub fn resolve_route_request_meta(
         .and_then(DataPlaneCaller::named_tenant_id)
     {
         meta = meta.with_extension(AuthenticatedTenantId::new(Arc::clone(tenant_id)));
+    }
+    // Carry the Gateway API InferencePool scope when the dispatcher attached one.
+    #[cfg(feature = "gateway-api")]
+    if let Some(scope) = request.extensions().get::<Arc<InferencePoolScope>>() {
+        meta = meta.with_extension(Arc::clone(scope));
     }
     // Carry the middleware request id so backend request ids derive from it
     // (RequestIdLayer runs outside this middleware).

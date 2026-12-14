@@ -225,6 +225,50 @@ fn a_dispatched_side_no_page_lists_is_released_where_the_pages_list_a_pair() {
     assert_eq!(words(&bed), [("released", Side::Prefill, SERVED)]);
 }
 
+/// A `Hello` that says it and its pages state all its gateway holds lets
+/// the pages' silence on pairs read as none: a build that says the word
+/// lists each pair it holds. The pages here list a pin alone. Behind a
+/// `Hello` without the word the pair on file stays whole, as behind the
+/// pages of an older build, which lists no pair it holds. Behind one that
+/// says the word the pair's dispatched side is released as expired, the
+/// side alone, and its engine is told. The side that waits is left to its
+/// deadline.
+#[test]
+fn a_dispatched_side_no_page_lists_is_released_where_the_hello_states_all() {
+    use super::restored::restored_behind;
+    use crate::service::controller::hello_pages::tests::{counted, pin, pin_page};
+
+    let bed = Bed::new();
+    let hand = open(&bed.store, GATEWAY);
+    let places = (SERVED, DECODE);
+    issued_pair(
+        &bed.store,
+        (1, GENERATION),
+        places,
+        LeaseState::ISSUED,
+        bed.now,
+    );
+    dispatched(&bed.store, &hand, &frame(1, proto::Side::Prefill), bed.now)
+        .expect("the frame reads");
+    let held = (LeaseState::Dispatched { at: bed.now }, LeaseState::ISSUED);
+    assert_eq!(stands(&bed.store, 1), Some(held));
+    let _ = bed.told();
+
+    // The gateway holds a pin and no lease, and its pages list that pin.
+    let at = bed.now + Duration::from_secs(1);
+    let mut pages = counted(0, 1);
+    let pins = pin_page(vec![pin(41, SERVED.0, 30)], true);
+    pages.page(&pins).expect("the page reads");
+    assert_eq!(restored_behind(&bed.store, &pages, false, at), 0);
+    assert_eq!(stands(&bed.store, 1), Some(held), "no word: it stays");
+    assert!(words(&bed).is_empty(), "and nobody is told of it");
+
+    assert_eq!(restored_behind(&bed.store, &pages, true, at), 0);
+    let expired = LeaseState::Released(ReleaseReason::Expired);
+    assert_eq!(stands(&bed.store, 1), Some((expired, LeaseState::ISSUED)));
+    assert_eq!(words(&bed), [("released", Side::Prefill, SERVED)]);
+}
+
 /// A pair on file is handed each dispatch its page states that still moves
 /// a side of it. A prefill that waits is dispatched, and its lease takes a
 /// whole new dispatch deadline at the restore. A decode that stands chosen

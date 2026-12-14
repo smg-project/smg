@@ -869,6 +869,82 @@ fn up_to_sampling_takes_every_frame_or_spreads_the_budget() {
     assert_eq!(sampled_frame_indices(0, 30.0, up_to_cfg(32)), vec![0]);
 }
 
+/// A budget under the clip's length is spread with numpy's two roundings
+/// (`i x step`, then truncation), not the exact quotient: at 31 frames and
+/// 23 picks, `11 x (30 / 22)` falls just short of 15 in float64, so the
+/// loader's position 11 is frame 14.
+#[test]
+fn a_short_budget_is_spread_with_numpys_roundings() {
+    let picks = vec![
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 19, 20, 21, 23, 24, 25, 27, 28, 30,
+    ];
+    assert_eq!(sampled_frame_indices(31, 30.0, up_to_cfg(23)), picks);
+    assert_eq!(loader_frames(31, 31, 30.0, up_to_cfg(23)), (31, picks));
+    // A stated rate lowers the budget the same way: 741 frames at 8 a second
+    // under a rate of 0.25 are 23 picks, position 11 frame 369.
+    let stated = VideoFetchConfig {
+        loader_fps: Some(0.25),
+        ..up_to_cfg(32)
+    };
+    let picks = sampled_frame_indices(741, 8.0, stated);
+    assert_eq!(
+        (picks.len(), picks[10], picks[11], picks[12]),
+        (23, 336, 369, 403)
+    );
+}
+
+/// Past the list cutoff those picks are described, not listed: 403 frames
+/// under a budget of 201 are `i x (402 / 200)` truncated (position 100 is
+/// frame 200, not 201), and the last step falls just short of frame 402,
+/// which numpy takes all the same.
+#[test]
+fn a_budget_past_the_list_cutoff_is_described_with_numpys_roundings() {
+    let selection = FrameSelection::from_metadata(metadata(Some(30.0), Some(403)), up_to_cfg(201))
+        .expect("frame rate and count are known");
+    assert!(selection.unique_count() > FFMPEG_MAX_SELECT_TERMS);
+    assert_eq!(
+        selection.select_filter().expect("described"),
+        r"select='eq(n\,max(floor(ceil(n*200/402)*(402/200))\,eq(ceil(n*200/402)\,200)*402))'"
+    );
+    // The frames that expression picks, read as ffmpeg reads it, are the picks.
+    let picked: Vec<usize> = (0..403_usize)
+        .filter(|index| {
+            let step = (*index as f64 * 200.0 / 402.0).ceil();
+            let pinned = usize::from(step as usize == 200) * 402;
+            ((step * (402.0 / 200.0)).floor() as usize).max(pinned) == *index
+        })
+        .collect();
+    let listed: Vec<usize> = selection
+        .unique_frames
+        .iter()
+        .map(|(index, _)| *index)
+        .collect();
+    assert_eq!((listed[100], listed.last()), (200, Some(&402)));
+    assert_eq!(picked, listed);
+}
+
+/// Every budget past the list cutoff is described, also where the stride is
+/// under 2: there a pick truncation moved one frame down sits more than half
+/// a step below its own, so the truncated spread finds its step by `ceil`
+/// (295 frames under a budget of 162, 337 under 185).
+#[test]
+fn every_budget_past_the_list_cutoff_is_described() {
+    for total in 102..=340 {
+        for max_frames in FFMPEG_MAX_SELECT_TERMS + 1..total {
+            let selection = FrameSelection::from_metadata(
+                metadata(Some(30.0), Some(total)),
+                up_to_cfg(max_frames),
+            )
+            .expect("frame rate and count are known");
+            let filter = selection.select_filter().expect("described");
+            assert!(
+                filter.matches("eq(n\\,").count() <= FFMPEG_SPREAD_EXTRA_TERMS + 1,
+                "total={total} max_frames={max_frames}: listed, not described"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_loader_sizes_a_clip_by_what_it_can_see() {
     // The claim holds: the usual spread; nothing claimed: the first frame.

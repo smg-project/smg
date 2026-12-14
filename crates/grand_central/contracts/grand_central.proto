@@ -233,15 +233,30 @@ message Hello {
   uint32 pin_count = 9;
   // The length of `vetoes`: a Hello that counts otherwise is refused.
   uint32 veto_count = 10;
-  // No build reads it. A Hello with pages is restored whole whatever it
-  // says: what the pages list is restored, and of the gateway's single
-  // leases the controller holds that they omit, each that was dispatched
-  // is released (the inverse rule, design 4.3). One that waits for its
-  // dispatch is left to its deadline. Where a page lists a side of a pair,
-  // each dispatched side of the gateway's pairs that no page lists is
-  // released so too, the side alone. Where no page lists one, a pair's
-  // lease stays. A Hello with no page restores and releases nothing. The
-  // vetoes are no page's: `vetoes` below lists them whole.
+  // The gateway says it where this Hello and its pages state all that it
+  // holds: nothing is cut out of the list, and no request of the gateway
+  // waits on a ticket. A Hello counts no ticket, so a gateway that holds
+  // one says no such word. A Hello with pages is restored
+  // whole whatever it says: what the pages list is restored, and of the
+  // gateway's single leases the controller holds that they omit, each
+  // that was dispatched is released (the inverse rule, design 4.3). One
+  // that waits for its dispatch is left to its deadline. Where a page
+  // lists a side of a pair, or the Hello says it, each dispatched side of
+  // the gateway's pairs that no page lists is released so too, the side
+  // alone: a gateway that says it lists each pair it holds. Where neither
+  // is so, a pair's lease stays. A Hello with no page that says it on
+  // protocol 3, and counts neither a lease nor a pin, restores nothing
+  // and lets go what the controller holds of the gateway. It drops each
+  // ticket of the gateway, and then releases each dispatched side of the
+  // gateway on file, a pair's sides too: the gateway holds none of them,
+  // as a process that started again under its name holds none. A Hello
+  // with no page that does not say it restores and releases nothing, and
+  // the gateway's tickets stay: a gateway of a build before this meaning
+  // sends it so, and so does one whose list is cut short, or that holds
+  // a ticket. Neither does one on an older protocol, which counts no lease.
+  // A controller of an older build reads the word on a Hello with no page
+  // alone, and one older still reads no such word. Neither drops a ticket
+  // at it. The vetoes are no page's: `vetoes` below lists them whole.
   bool resume = 11;
   // The gateway's release string, for the audit log.
   string version = 16;
@@ -253,6 +268,13 @@ message Hello {
   // worker: a Hello past either is refused RESOURCE_EXHAUSTED and makes no
   // session.
   repeated VetoAssertion vetoes = 17;
+  // A gateway that reads every frame after Welcome and divides its limits
+  // by ControllerFrame.gateways sets this to receive each count change in
+  // a frame with no member. Others see the count only on frames already
+  // due. Older controllers ignore this flag and send no count.
+  bool reads_counts = 18;
+  // SHA-256 of the spec, build, protocol and breaker settings. Empty skips comparison.
+  bytes settings_digest = 19;
   // Never assigned; kept out of use so a later field takes a fresh number.
   reserved 12 to 15;
 }
@@ -511,6 +533,13 @@ message SpecAck {
 
 // --- Session: controller to gateway -----------------------------------------
 
+// A frame states one member of `frame` at the most. One that states none
+// tells its envelope alone: the leading controller sends such a frame where
+// its count of gateways moved and no other frame is due, to a session whose
+// Hello says that its gateway reads its counts (Hello.reads_counts). It is
+// never a session's first frame: the Welcome is. A reader of any build
+// takes it: it reads the frame's term, and nothing of a member that it does
+// not know.
 message ControllerFrame {
   uint64 seq = 1;
   uint64 term = 2;
@@ -524,6 +553,41 @@ message ControllerFrame {
     // tickets.
     Turns turns = 7;
   }
+  // How many gateways are present at the leading controller, the reader
+  // among them: each from its Welcome until its grace period ends with no
+  // new Hello (Welcome.grace_period_ms). The leader states it on every
+  // frame, the Welcome first, on a session of any version. A count that
+  // moved is told within a tenth of the grace period, by a frame that
+  // states no member where no other frame is due. That frame goes only to a
+  // session whose Hello says that its gateway reads its counts
+  // (Hello.reads_counts): such a gateway reads its frames, and its engine
+  // parts by the count. A client that reads no frame behind its Welcome
+  // says no such word: no frame of a count fills its stream's window.
+  //
+  // 0 states no count, and the count stated before stands. A controller
+  // states 0 for one grace period behind each take of its lease: its own
+  // list fills one Hello at a time, so the count that the leader before it
+  // told stands meanwhile. A NotLeader states 0 too.
+  //
+  // The field has presence. A controller that states its count writes the
+  // field on every frame, a 0 too. A build before this field writes none.
+  // So a gateway reads off its Welcome's frame which of the two its
+  // controller is. Under a Welcome that states the field, a gateway that
+  // holds no count awaits one while the session stands. Under a Welcome
+  // without it the controller states none ever, and its gateway is one
+  // host alone at once, whatever count it held: it takes the whole, until
+  // a later frame states a count. So is a gateway that holds no count and
+  // had no session for one grace period, by its last Welcome's
+  // grace_period_ms.
+  //
+  // A gateway's own engine reads the count where an admission's `share`
+  // is `auto`, the value of one that writes none: it decides the requests
+  // that its controller answers no decision for at one part in that many
+  // of each load limit and of each rate limit's budget. A gateway of a
+  // build before this field reads past it and takes the whole of each. One
+  // of a build that knows no `auto` refuses a document that writes it
+  // (SpecAck).
+  optional uint32 gateways = 8;
 }
 
 // The turn of requests a gateway holds. Each ticket is the one an answer
@@ -643,7 +707,29 @@ message NotLeader {
   string successor_id = 2;
 }
 
-// Reserved: abort the named lease (off unless admission.eviction).
+// Beside a NotLeader that names a successor, at the end of a standby's
+// Replicate stream: the take the leader left, as its lease record stated
+// it. A standby binds the name to that take alone. A leader of a build
+// before this message sends none: the standby names the holder it dialed,
+// with no stamp, under the term it dialed at.
+message TakeLeft {
+  string holder = 1;
+  uint64 acquired_at_micros = 2;
+  uint64 term = 3;
+}
+
+// The controller names a lease whose request an arrival may put out: an
+// admission of its spec gives the arrival's band that right. The gateway
+// that holds the lease decides. Where the request has sent no byte of its
+// answer, the gateway gives it up as it gives up any request: a side that
+// was sent ends as cancelled, with no time to a first token, and a side
+// that was not sent is released as abandoned. Where a byte went, the
+// request runs on. No frame answers this one. One frame names one lease,
+// once, and its reason is empty.
+//
+// Told only for a lease whose send the controller heard, on a session
+// whose Welcome chose protocol 3 or later. A gateway that reads no such
+// frame drops it, as it drops every frame it does not know.
 message Preempt {
   fixed64 lease_id = 1;
   string reason = 2;
@@ -740,7 +826,7 @@ message DecideRequest {
   // phase says.
   EncodeItems encode = 7;
   // The number this request names its worker by, as its host read it under
-  // the target source of its binding's routing key. It counts, from 0 and
+  // the target source of the spec's routing key. It counts, from 0 and
   // in the order of the controller's list, the workers the asking gateway
   // can be sent to: a place it may take of the list, that none of its
   // standing vetoes holds back, and whose worker is available by the
@@ -753,10 +839,10 @@ message DecideRequest {
   // that is no number is stated as 4294967295: it reaches no worker of any
   // list, as that text does. Absent, the request names no worker, so the
   // frame of a host older than the field is decided as it was. Read under a
-  // spec whose binding for the frame names a target source: on a frame that
-  // is decided over one list, a single request's and one that stands alone
-  // at a side's phase, and on a pair's frame at its prefill. Not read on an
-  // encode request's frame.
+  // spec that names a target source: on a frame that is decided over one
+  // list, a single request's and one that stands alone at a side's phase,
+  // where the profile that decides it is the plain hash ring, and on a
+  // pair's frame at its prefill, an encode request's too.
   //
   // A pair's frame states the one number for its two sides, and each side
   // whose profile is the plain hash ring reads it. The prefill's side counts
@@ -774,13 +860,30 @@ message DecideRequest {
   // read. Where every decode is over its thresholds and the spec steers
   // such a pool, the decode goes by load and its number is not read. The
   // pair's decode_later stands as it is stated.
+  //
+  // An encode request's frame states the one number as its pair's frame
+  // does, and it is counted so, over the pair's two lists: no encoder takes
+  // a number. A frame that states no item and holds its decode to no
+  // images is decided as a pair's frame that states the number, where a
+  // side of its binding reads the number. For any other, where its items
+  // carry a key, a side of the pair is counted by every part of the
+  // request's demands but the media's, as its decision holds that side.
+  // The decision is held to the two workers, or to the prefill alone, and
+  // places each item's encoder beside them. What that decision answers for
+  // its encoders stands as it is, and so does a gap it names over the lists
+  // whole. Any other shed of it with no endpoint, or for workers over their
+  // thresholds, is the request's shed with no endpoint under
+  // `target-worker`. Where the decode's side alone reads the number such a
+  // frame is shed so too, and nothing is decided: an encode request's
+  // decision counts no number. A controller older than this read decides
+  // such a frame as one that names no worker.
   optional uint32 named_worker = 8;
   // The request's hard demands of the worker that takes it. Absent, or with
   // no part stated, the request demands nothing and the frame is decided as
   // it was.
   //
   // A stated demand is read on every frame. A worker is held by its role:
-  // - a single worker, a decode and a decode call's decode: to every part
+  // - a single worker and a decode: to every part its side receives
   // - a prefill, in a pair or alone: to every part but output_window and
   //   decoding
   // - an encoder that takes an encode request's items: to runtime, vision
@@ -823,7 +926,7 @@ message DecideRequest {
   // arrival. A controller reads the field on such a session. A host
   // states it on an ask whose attempt is 0: a later attempt is not asked
   // of the admission. The wait's bound is the host's own: a ticket taken
-  // again waits the admission's longest wait from its own issue. The
+  // again waits its band's longest wait from its own issue. The
   // library's placing call states it for a request it asks again.
   optional fixed64 ticket = 11;
   // The size of the request's body in tokens, every prompt of it, as its
@@ -844,17 +947,9 @@ message DecideRequest {
   bool holds_requests = 13;
 }
 
-// What a request demands of the worker that takes it. A worker meets a
-// demand by what its registration states (DemandFacts). The two numbers
-// are the asking party's own: the controller compares each with a worker's
-// and reads no more of it. A runtime number of 16,777,216 or above is no
-// party's own: it is the number a controller gave a row
-// (WorkerRow.wire_number), which no build writes yet.
-//
-// Whether a worker takes images is its row's own bit, which its
-// registration states (WorkerSpec.vision). A list the demands leave nobody
-// is shed with no endpoint, under the stage of the demand that took its
-// last worker.
+// The controller checks the request against each worker's registration.
+// WorkerSpec.vision describes how each runtime handles images on decode.
+// A list left empty is shed under the demand that removed its last worker.
 message Demands {
   // Where a request's media by reference may be processed.
   enum References {
@@ -887,14 +982,27 @@ message Demands {
   // out of range above, by this field. Only a worker that states the same
   // number takes it. 0 demands none.
   uint32 decoding = 6;
-  // The request is a realtime session's set-up: only a worker that takes
-  // such a session takes it. No field of DemandFacts states that of a
-  // worker. Its registration's labels do (WorkerSpec.labels): the label
-  // `realtime` with the value `true`. False demands none. A controller
-  // built before the field reads none of it, and may answer a worker that
-  // takes no such session: the asking party checks the worker it is
-  // answered.
+  // Realtime set-up requires a worker with the label `realtime=true`.
+  // The caller checks the answer when an older controller skips a field.
   bool realtime = 7;
+  // Each required field must reach the engine. Values stay with the caller.
+  // A worker meets one where its label `cache_partition_fields` names it and
+  // its runtime's wire carries it (vLLM: cache_salt; SGLang: both).
+  bool cache_salt = 8;
+  bool extra_key = 9;
+  // The prefill alone must take images; vision holds every side. A field
+  // that only adds a demand: a controller built before it is looser, and
+  // the caller checks the answer.
+  bool prefill_vision = 10;
+  // References for every worker but a stripped decode: a vLLM decode with
+  // `supports_vision=false` on `kv_connector=NixlConnector`, which takes the
+  // prefill's media identity. Stated in place of references, never beside it.
+  References references_unless_stripped = 11;
+  // Options the worker must apply to media by reference: the labels
+  // `mm_item_hints` and `mm_item_detail` (vLLM only; detail also on an
+  // encoder that takes prepared input).
+  bool media_hints = 12;
+  bool media_detail = 13;
 }
 
 // The encode items of a request and what it asks for them.
@@ -1283,7 +1391,7 @@ message PairingDescriptor {
 // is the pair's, and no part of this. A host derives from the offers of its
 // workers which encoders hand an item to which prefills.
 message EncodeOffer {
-  // Unspecified is no end, as a registration that names no form reads.
+  // Unspecified is no end, as a block that names no form reads.
   EncodeHandoff handoff = 1;
   // The worker states the producer role: an encoder's, under a push.
   bool producer = 2;
@@ -1515,11 +1623,28 @@ message WorkerSpec {
   // present is the row's, whole: an empty one states none. Unset keeps the
   // row's.
   DemandFacts demand_facts = 15;
-  // Whether the worker takes images. Unset keeps the row's, and a new row
-  // that states none takes no images.
+  // Whether the worker takes images. Unset keeps the row's. A new row that
+  // states none takes them by its `supports_vision` label, as a worker the
+  // controller's discovery found does: none where the label says `false`,
+  // images under any other value and under no such label.
+  //
+  // A decode is held to the word on one runtime alone, the one whose
+  // encoders push their output, as a gateway's own selection holds it. A
+  // decode of any other runtime whose name the controller reads is decided
+  // as one that takes images, whatever the word says: its row keeps the
+  // word and tells it. A decode whose runtime name the controller does not
+  // read keeps the word in every decision.
   optional bool vision = 16;
   // The worker's end of the encode handoff. A block that is present is the
-  // row's, whole: an empty one states no end. Unset keeps the row's.
+  // row's, whole: an empty one states no end. Unset keeps the row's. A new
+  // row that states none takes its end as a worker the controller's
+  // discovery found does, where it is an encoder or a prefill: the form by
+  // its runtime, and under a push the role and the connector that its
+  // labels `supports_ec_transfer`, `ec_role` and `ec_connector` state
+  // together. It states no contract, so under a prepared input it has no
+  // end until a block states one. An end a row took so is the row's from
+  // then on: later labels and a later registration with no block leave it.
+  // A registration states a block, even an empty one, to move it.
   EncodeOffer encode = 17;
   // The worker's priority. Unset keeps the row's, and a new row that states
   // none stands at zero.
@@ -1566,13 +1691,13 @@ message DeregisterWorkerRequest {
 // are fingerprinted, plugin state dumps hash identifiers. A standby is
 // restored on its Replicate stream (ReplicationSnapshot), never by this call.
 //
-// A standby that is synced with its leader's log answers three slices:
+// A standby that is synced with its leader's log answers four slices:
 // SLICE_WORKERS and SLICE_SPEC, its leader's as the log told them, and
-// SLICE_KV_INDEX, its own. A request that names SLICE_HEALTH, SLICE_LOADS,
-// SLICE_SESSIONS, SLICE_LEASES or SLICE_GATEWAYS is refused whole,
-// UNAVAILABLE with the NotLeader that names the leader: the five are the
-// leader's own state, which no entry of the log carries. A standby that is
-// not synced refuses every request so.
+// SLICE_PLUGINS and SLICE_KV_INDEX, its own. A request that asks
+// SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES or SLICE_GATEWAYS
+// is refused whole, UNAVAILABLE with the NotLeader that names the leader:
+// the five are the leader's own state, which no entry of the log carries. A
+// standby that is not synced refuses every request so.
 message SnapshotRequest {
   enum Slice {
     SLICE_UNSPECIFIED = 0;
@@ -1591,23 +1716,27 @@ message SnapshotRequest {
     SLICE_KV_INDEX = 9;
     SLICE_GATEWAYS = 10;
   }
-  // Empty for every slice.
+  // Empty for every slice. SLICE_SESSIONS is then asked by the keys stated
+  // (`session_keys`), and not asked where none is stated. A replica that
+  // refuses a slice by its name refuses an empty list the same way:
+  // SLICE_SPEC with no spec source, and a standby's five.
   repeated Slice slices = 1;
   repeated string models = 2;
   // Admin only in the control scope: identifiers in clear.
   bool plain_identifiers = 3;
   // Rows per slice at most; 0 sets no limit. A slice's rows are bounded by
   // the bytes of a page as well, whatever is asked. `truncated` says when
-  // either bound left a row out. The leases and the gateways keep bounds
-  // of their own (LeaseRow, GatewayRow).
+  // either bound left a row out. The leases, the gateways and the plugins
+  // keep bounds of their own (LeaseRow, GatewayRow, PluginState).
   uint32 limit = 4;
   // The sessions asked of SLICE_SESSIONS: each a session's value, as
   // Pin.key and SessionRow.key tell it. 128 at most, and no key of 0. The
   // slice tells where the keys asked are pinned (SessionRow), and never
-  // the table: asked with no key it is refused, INVALID_ARGUMENT by this
-  // field, and so are keys stated with the slice not asked. A key asked
-  // twice is told once. A controller that knows no such field refuses
-  // SLICE_SESSIONS by the slice's name.
+  // the table: named with no key it is refused, INVALID_ARGUMENT by this
+  // field, and so are keys stated beside other slices' names. With no
+  // slice named, the keys stated ask it. A key asked twice is told once. A
+  // controller that knows no such field refuses SLICE_SESSIONS by the
+  // slice's name.
   repeated fixed64 session_keys = 5 [packed = true];
 }
 
@@ -1780,15 +1909,37 @@ message SpecStatus {
   string source = 6;
 }
 
-// A bounded, redacted dump per plugin instance.
+// A plugin of the replica that answers, as SLICE_PLUGINS tells it: a row a
+// plugin its host handed it, in the order of the hand-over. `limit` keeps
+// the first of that order, and 128 KiB bound the rows whatever is asked.
+// `models` names no plugin: the slice tells every plugin whatever models
+// are asked. Each replica's own state, a standby's too: the counts are of
+// the decisions the replica made itself. The stock controller is handed no
+// plugin, so its slice is empty.
 message PluginState {
+  // The name the plugin was loaded under, in clear.
   string plugin = 1;
+  // SHA-256 of the bytes the host handed at the load, written as
+  // SpecStatus.digest is. Empty for a gRPC plugin: the replica holds no
+  // bytes of it.
   string digest = 2;
+  // What stands of the plugin now. A WebAssembly plugin: its instances. A
+  // gRPC plugin: the streams its threads hold, open or not.
   uint32 instances = 3;
+  // Calls that trapped. Zero for a gRPC plugin.
   uint64 traps = 4;
+  // The budget hits the plugin's breaker counts: a decision whose budget
+  // was gone on arrival, and a call or a frame that ran out under the
+  // plugin's own bound. A budget the decision's other stages spent is not
+  // counted.
   uint64 budget_hits = 5;
+  // Stages the plugin declined. A gRPC plugin's Busy counts here, by the
+  // stages it declines, and is no budget hit.
   uint64 declines = 6;
+  // Whether the plugin's breaker is open at the snapshot.
   bool breaker_open = 7;
+  // Empty in this build, with `state_truncated` false: a plugin can be
+  // asked for no dump yet.
   bytes state = 8;
   bool state_truncated = 9;
 }
@@ -2038,10 +2189,11 @@ message RegimeRequest {
   // name.
   repeated string models = 1;
   // The interval a tick's frames leave at. 0 takes the load monitor's
-  // interval, and a shorter one is raised to it: the reports move no faster.
-  // 60,000 at most: INVALID_ARGUMENT, by this field's name, above it. The
-  // first frames leave at the open. A tick that falls due while the reader
-  // has not taken the last one's frames is skipped.
+  // interval, one second at the least, and a shorter one is raised to it:
+  // a stream is told no faster than once a second, and no faster than the
+  // reports move. 60,000 at most: INVALID_ARGUMENT, by this field's name,
+  // above it. The first frames leave at the open. A tick that falls due
+  // while the reader has not taken the last one's frames is skipped.
   uint32 interval_ms = 2;
 }
 
@@ -2112,11 +2264,12 @@ message ReplicaHello {
   // snapshot's place under its term. A non-zero `last_applied_seq` with a
   // zero term is answered resync_required as well: a standby on which its
   // leader's event did not land states its head's number under no term, and
-  // is restored whole. A standby that
-  // applied nothing states zero for both: it is continued from the leader's
-  // first write, at the position after the place the leader's run drew,
-  // while the leader's log retains every write since.
+  // is restored whole. A standby with nothing applied states two zeros.
+  // It continues from the leader's first write, just after the run's
+  // starting position, while the log retains all writes since then.
   uint64 last_applied_term = 5;
+  // As in Hello, also covering load polling, overload thresholds and discovery.
+  bytes settings_digest = 6;
 }
 
 message ReplicationAck {
@@ -2156,6 +2309,20 @@ message ReplicationBatch {
   // come. 0 states no head (a leader of a build before the field): the
   // frame moves the instant, as every applied frame did.
   uint64 head_seq = 6;
+  // The acquire stamp of the take the sender leads under, as its lease
+  // record states it: the same on every frame of a stream. A standby is
+  // synced with a lease record only through a frame of the take the record
+  // names. 0 states no take (a leader of a build before the field): such a
+  // frame counts for every take of the holder the standby dialed.
+  uint64 acquired_at_micros = 7;
+  // The holder of that take, as its lease record names it
+  // (`controller-id@host:port`): with `acquired_at_micros`, the take the
+  // stream serves. Empty from a leader of a build before the field: the
+  // standby names the holder it dialed.
+  string acquired_by = 8;
+  // The term of that take, as its lease record states it: the term the
+  // standby follows under. 0 from a leader of a build before the field.
+  uint64 acquired_term = 9;
 }
 
 // One part of a snapshot a standby is restored from: the leader's rows and

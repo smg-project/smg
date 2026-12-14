@@ -43,7 +43,7 @@ mod tests {
         event::{DropReason, Event, Events, FinishReason, MalformedReason},
         input::{EngineFinish, Input},
         parser::Parser,
-        testing::{bytes, calls, content, finish},
+        testing::{bytes, calls, content, finish, the_same_at_every_cut},
         Declared,
     };
 
@@ -260,6 +260,21 @@ mod tests {
             [("get_weather".to_string(), "{\"city\": \"Par".to_string())]
         );
         assert_eq!(finish(&events).0, FinishReason::Length);
+    }
+
+    /// A call list the model writes without the marker is content, at the output's start and
+    /// behind prose: the table enters its calls at the marker alone, and a list it did not open
+    /// is text like any other.
+    #[test]
+    fn a_call_list_written_without_the_marker_is_content() {
+        let list = "[{\"name\": \"get_stock_price\", \"arguments\": {\"ticker\": \"ACME\"}}]";
+        for output in [list.to_string(), format!("Here is the call: {list}")] {
+            let said = the_same_at_every_cut(|pieces| run(PROMPT, pieces), &output);
+            assert!(said.calls.is_empty(), "{output}");
+            assert_eq!(said.content, output);
+            assert_eq!(said.finish, Some((FinishReason::Stop, 0)), "{output}");
+            assert_eq!(malformed(&run(PROMPT, &[&output])), "", "{output}");
+        }
     }
 
     #[test]

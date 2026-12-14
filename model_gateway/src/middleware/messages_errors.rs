@@ -28,7 +28,7 @@ use axum::{
     extract::Request,
     http::{
         header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
     },
     response::Response,
 };
@@ -44,6 +44,8 @@ use super::request_id::{generate_request_id, RequestId};
 /// and the status alone names the error.
 const ERROR_BODY_LIMIT: usize = 1 << 20;
 
+const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
+
 /// The routes answered in the Messages API's shape.
 pub fn is_messages_route(path: &str) -> bool {
     path == "/v1/messages" || path.starts_with("/v1/messages/")
@@ -53,7 +55,7 @@ pub fn is_messages_route(path: &str) -> bool {
 /// or one that carries the `anthropic-version` header the Anthropic SDKs send
 /// on every call (a model lookup under `/v1/models`, an unknown URL).
 pub fn wants_messages_envelope(headers: &HeaderMap, path: &str) -> bool {
-    is_messages_route(path) || headers.contains_key("anthropic-version")
+    is_messages_route(path) || headers.contains_key(ANTHROPIC_VERSION)
 }
 
 /// Anthropic's `error.type` for a status: the documented vocabulary (504 is

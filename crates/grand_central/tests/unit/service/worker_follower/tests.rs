@@ -13,7 +13,10 @@ use std::{
 
 use axum::{extract::Request as HttpRequest, Router};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
-use smg_worker::{health::circuit_breaker::CircuitState, registry::WorkerRegistry};
+use smg_worker::{
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    registry::WorkerRegistry,
+};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -27,38 +30,44 @@ use tonic::{
 };
 
 use super::{
-    named_leader, next_delay, replaced, with_sources, ClientIdentity, DialError, Error, LinkKeeper,
-    PemFile, Tls, WorkerFollower, WorkerFollowerSettings, FIRST_RETRY, REDIRECTS,
+    named_leader, next_delay, opens_at_once, replaced, with_sources, ClientIdentity, DialError,
+    Error, LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollower, WorkerFollowerSettings,
+    FIRST_RETRY, REDIRECTS,
 };
 use crate::{
-    document::operator::test_support::{Logged, RANDOM},
+    document::{
+        operator::{
+            test_support::{with_line, LEAST_LOAD, RANDOM},
+            Format,
+        },
+        spec::AppliedSpec,
+    },
     engine::view::WorkerId,
     service::{
         client::DecisionUnavailable,
         controller::{
-            config::tests::valid, tls::install_crypto_provider, worker_wire, Controller, Scope,
-            State, PRINCIPAL_ENTRY,
+            config::tests::valid, tls::install_crypto_provider, workers::worker_wire, Controller,
+            Scope, State, PRINCIPAL_ENTRY,
         },
         proto::{
             self, gateway_veto, grand_central_client::GrandCentralClient, worker_event::Event,
         },
         protocol::{gateway_id, SESSION_REPLACED},
     },
-    store::{MemoryStore, Reachability, WorkerFacts, WorkerStatus},
+    stages::StageRegistry,
+    store::{MemoryStore, Position, Reachability, WorkerFacts, WorkerStatus},
+    tests::logs::CapturedLogs,
     worker_host::{tests::stand, Members, Objects},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
 
 mod reads_pushes;
+mod redials;
 mod under_controller;
 
 fn settings(address: SocketAddr) -> WorkerFollowerSettings {
-    WorkerFollowerSettings {
-        address: address.to_string(),
-        tls: None,
-        gateway_id: "test-gateway".to_owned(),
-    }
+    WorkerFollowerSettings::of(address.to_string(), None, "test-gateway".to_owned())
 }
 
 /// What a keeper's owner found at its calls: the calls that found
@@ -271,6 +280,25 @@ fn the_retry_wait_doubles_from_a_quarter_second_to_five_seconds() {
         assert_eq!(delay, Duration::from_millis(millis));
         delay = next_delay(delay);
     }
+}
+
+/// A stream that brought the watcher to no place is followed at once where
+/// its controller ended it by its own word to start again, one time. A
+/// second such stream in a row waits. So does one that lost its place
+/// another way, and one that ended with no word.
+#[test]
+fn a_controllers_word_to_start_again_is_followed_at_once_one_time() {
+    let word = Some(WatchPositionLost::Required);
+    assert!(opens_at_once(false, word, false), "the controller's word");
+    assert!(!opens_at_once(false, word, true), "a second in a row");
+    assert!(!opens_at_once(false, None, false), "an end with no word");
+    for lost in [WatchPositionLost::Order, WatchPositionLost::Apart] {
+        assert!(!opens_at_once(false, Some(lost), false), "{lost:?}");
+    }
+    assert!(
+        opens_at_once(true, None, true),
+        "a stream that brought a place"
+    );
 }
 
 /// A TLS file that cannot be read fails the dial under the name its user
@@ -573,8 +601,13 @@ fn snapshot(seq: u64, last: bool) -> proto::WorkerEvent {
     }
 }
 
+/// How many gateways the welcome of a leader played by hand states as
+/// present with it, the welcomed one among them.
+const WELCOMED_AMONG: u32 = 3;
+
 /// A welcome that echoes the session's principal, as a controller's does:
-/// the name a keeper of these cases states ([`settings`]).
+/// the name a keeper of these cases states ([`settings`]). Its envelope
+/// states [`WELCOMED_AMONG`] gateways.
 fn welcome() -> proto::ControllerFrame {
     let welcome = proto::Welcome {
         principal: Some(proto::Principal {
@@ -586,6 +619,7 @@ fn welcome() -> proto::ControllerFrame {
     proto::ControllerFrame {
         term: 1,
         frame: Some(proto::controller_frame::Frame::Welcome(welcome)),
+        gateways: Some(WELCOMED_AMONG),
         ..Default::default()
     }
 }
@@ -690,6 +724,76 @@ fn ask() -> proto::DecideRequest {
         }),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn the_hello_settings_follow_the_readers_engine_after_a_spec_ack() {
+    let file = reads_pushes::spec_file(RANDOM);
+    let mut controller = Serving::running(Some(file.path())).await;
+    let engine = reads_pushes::engine_under(LEAST_LOAD);
+    let dial = settings(controller.address);
+    let endpoint = dial.endpoint(&dial.address).await.expect("a valid address");
+    let (mut keeper, _) = keeping(dial.clone(), &Arc::default());
+    keeper.read_pushes(
+        engine,
+        StageRegistry::builtin(),
+        Vec::new(),
+        move |_, spec| engine.apply(spec),
+    );
+    reads_pushes::answers(&mut controller, "the accepted push", |acks| {
+        acks == [reads_pushes::taken()]
+    })
+    .await;
+    let link = keeper.link().clone();
+    keeper.stop().await;
+    let logs = CapturedLogs::start();
+    link.redial(endpoint.clone(), &dial.gateway_id)
+        .await
+        .expect("a reconnect after the acknowledgement");
+    assert!(!logs.text().contains("settings differ"));
+    for (number, document) in [(3, LEAST_LOAD), (4, RANDOM)] {
+        let read = Format::Yaml
+            .read(&with_line(document, number))
+            .expect("a spec");
+        let spec = AppliedSpec::validate(&read).expect("the spec validates");
+        engine.apply(spec).expect("the number rises");
+        link.redial(endpoint.clone(), &dial.gateway_id)
+            .await
+            .expect("the controller welcomes the gateway");
+        let text = logs.text();
+        assert_eq!(text.matches("settings differ").count(), 1, "{text}");
+    }
+    drop(link);
+    controller.stop().await;
+}
+
+#[tokio::test]
+async fn the_first_hello_compares_the_gateways_breaker_and_not_its_start_spec() {
+    let file = reads_pushes::spec_file(RANDOM);
+    let controller = Serving::running(Some(file.path())).await;
+    let stock = CircuitBreakerConfig::default();
+    let mut changed = stock.clone();
+    changed.failure_threshold += 1;
+    for (document, breaker, warnings) in [
+        (RANDOM, stock.clone(), 0),
+        (LEAST_LOAD, stock, 0),
+        (RANDOM, changed, 1),
+    ] {
+        let logs = CapturedLogs::start();
+        let engine = reads_pushes::engine_under(document);
+        let dial = settings(controller.address).with_engine(engine);
+        let objects =
+            Objects::<Members>::new(Arc::new(WorkerRegistry::new())).with_circuit_breaker(breaker);
+        let mut keeper = LinkKeeper::start(dial, Arc::default(), Arc::new(objects), || {});
+        time::timeout(WAIT, keeper.first_snapshot.wait_for(|seen| *seen))
+            .await
+            .expect("the gateway follows despite a difference")
+            .expect("the watch stands");
+        let text = logs.text();
+        assert_eq!(text.matches("settings differ").count(), warnings, "{text}");
+        keeper.stop().await;
+    }
+    controller.stop().await;
 }
 
 /// Under a served controller the keeper's link and its watch are one
@@ -1115,6 +1219,44 @@ async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
     keeper.stop().await;
 }
 
+/// A watch that brought the watcher to no place opens again with no wait
+/// where its controller ended it by its own word to start again, whatever
+/// wait the streams before it left. A second such word in a row is
+/// followed behind that wait, whole, and a third behind the wait that the
+/// second left: the word is followed at once one time until a stream
+/// brings a place.
+///
+/// The clock is paused: it moves by the keeper's own waits alone, so the
+/// time between two opens is the wait the keeper took between them.
+#[tokio::test(start_paused = true)]
+async fn a_watch_its_controller_tells_to_start_again_opens_again_at_once_one_time() {
+    let mut leader = Leading::start(|turn| match turn {
+        // Three streams that end with no event: the wait stands at two
+        // seconds behind them.
+        0..=2 => grpc::<proto::WorkerEvent>([], "0"),
+        // The controller's word, three times in a row.
+        3..=5 => grpc([worker_wire::start_again(Position::default())], "0"),
+        _ => quiet(),
+    })
+    .await;
+    let started = time::Instant::now();
+    let (keeper, _) = keeping(settings(leader.address), &Arc::new(MemoryStore::new()));
+    for _ in 0..4 {
+        assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    }
+    let waits = FIRST_RETRY * 7;
+    assert_eq!(started.elapsed(), waits, "250 ms, 500 ms and a second");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    assert_eq!(started.elapsed(), waits, "no wait behind the word");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    let again = started.elapsed() - waits;
+    assert_eq!(again, FIRST_RETRY * 8, "two seconds behind the second");
+    assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+    let third = started.elapsed() - waits - again;
+    assert_eq!(third, FIRST_RETRY * 16, "four seconds behind the third");
+    keeper.stop().await;
+}
+
 /// A watch that fails while the session stands opens again on that
 /// session, behind the wait, after the place the watcher holds. The link
 /// is not dialed again for it: one hello stands for the gateway's name.
@@ -1158,16 +1300,7 @@ async fn a_failed_watch_opens_again_on_the_session_that_stands() {
 /// and dialed again, and the retry's line names the address it dials.
 #[tokio::test]
 async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
 
     time::timeout(WAIT, async {
         let mut leader = Leading::start(|turn| match turn {
@@ -1245,8 +1378,7 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
     .await
     .expect("the watch opens again within five seconds");
 
-    let kept = lines.0.lock();
-    let text = String::from_utf8_lossy(&kept);
+    let text = logs.text();
     assert!(text.contains("Lost the controller's worker watch position"));
     let retries: Vec<_> = text
         .lines()
@@ -1268,19 +1400,10 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
 /// such line.
 #[tokio::test]
 async fn two_keepers_under_one_name_say_so_in_their_retry_warning() {
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second subscriber stays registered beside it, as above.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
     // The warnings so far that name another gateway.
     let said = || {
-        let kept = lines.0.lock();
-        let text = String::from_utf8_lossy(&kept);
+        let text = logs.text();
         let named = text
             .lines()
             .filter(|line| line.contains("another gateway states this gateway's name"));

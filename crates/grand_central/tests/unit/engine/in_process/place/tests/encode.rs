@@ -1,18 +1,34 @@
 //! The cases of a request with an encode request's three lists.
 
+#[path = "encode/admission/admitted.rs"]
 mod admitted;
 mod budget;
+mod by_estimate;
 mod by_request;
 mod canary;
-mod encoders_line;
+mod canary_by_request;
+#[path = "encode/admission/encoders_load_limit.rs"]
+mod encoders_load_limit;
+#[path = "encode/rule/figures.rs"]
+mod figures;
+#[path = "encode/admission/held.rs"]
+mod held;
+mod holding;
+#[path = "encode/admission/limit.rs"]
 mod limit;
 mod named;
 mod overriding;
 mod ring_by_request;
 mod rows;
+#[path = "encode/rule/ruled.rs"]
 mod ruled;
+#[path = "encode/rule/ruled_ring.rs"]
+mod ruled_ring;
 mod sessions;
 mod trace_rows;
+#[path = "encode/admission/trued.rs"]
+mod trued;
+#[path = "encode/rule/turns.rs"]
 mod turns;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -77,13 +93,20 @@ impl Picker for ByItem {
 /// The encode document of the classic router's recorded lines: the
 /// `power_of_two` preset on each of the three sides, each picking the
 /// worker that holds the fewest requests, with a pair's decode picked when
-/// `decode` says.
+/// `decode` says. No profile keeps the preset's scorer. With no report
+/// that scorer ties the workers that hold as many requests, as a profile
+/// with no scorer does. And it orders by its rows
+/// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
+/// which holds a request that states a route's rule to its rule's workers
+/// ahead of its first decision. Under this document a rule is asked behind
+/// that decision: the road these lines are held on.
 fn fewest(decode: DecodePick) -> PolicySpec {
     let preset = "power_of_two";
     let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
     document.plans.pd_pair.decode = decode;
     for profile in document.profiles.values_mut() {
         profile.pick = "count-first".into();
+        profile.score.clear();
     }
     document
 }
@@ -307,6 +330,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
 
     let with_none = PlaceRequest {
         media: MediaCounts::NONE,
+        made: Default::default(),
         ..with_an_image
     };
     let mut placement = engine.place(&with_none).expect("a placement");
@@ -346,6 +370,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
             video: 1,
             ..MediaCounts::NONE
         },
+        made: Default::default(),
         ..with_an_image
     };
     let mut placement = engine.place(&with_a_video).expect("a placement");
@@ -433,7 +458,7 @@ fn an_encode_request_is_placed_on_its_pair_and_on_each_items_encoder() {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![rid],
         strip_lineage: false,
     });
@@ -647,12 +672,16 @@ fn a_rule_that_panics_inside_an_encode_requests_decision_passes_its_panic() {
         keys: &keys,
         ..EncodeItems::default()
     };
-    // The rule panics at its first question alone: a panic swallowed there
-    // would leave the walk a rule that admits, and the call's next decision
-    // a second prefill to place the request on.
-    let asked = Cell::new(false);
+    // The sides' scorers order by their rows, so the call asks the rule of
+    // the pair's two lists ahead of its first decision: two prefills and
+    // four decodes. The rule panics at its next question alone, the
+    // decision's own: a panic swallowed there would leave the walk a rule
+    // that admits, and the call's next decision a second prefill to place
+    // the request on.
+    let asked = Cell::new(0);
     let once = |_: &dyn Worker| -> bool {
-        if asked.replace(true) {
+        asked.set(asked.get() + 1);
+        if asked.get() != 7 {
             return true;
         }
         panic!("the route's rule failed")
@@ -879,6 +908,7 @@ fn an_encode_sides_send_and_end_say_nothing_and_leave_the_pair_owed() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     placement.sent(Side::Encode);
     placement.ended(Side::Encode, served);
@@ -927,6 +957,7 @@ fn an_encode_requests_shed_is_answered_by_its_name() {
             vision: true,
             ..Demands::default()
         },
+        made: Default::default(),
         ..request
     };
     assert_eq!(gap(engine.place(&demanding)), Some("encode-vision"));
@@ -936,6 +967,7 @@ fn an_encode_requests_shed_is_answered_by_its_name() {
     three.workers[1][0].set_status(WorkerStatus::NotReady);
     let as_a_pair = PlaceRequest {
         encode: None,
+        made: Default::default(),
         ..request
     };
     assert_eq!(gap(engine.place(&as_a_pair)), Some("healthy"));
@@ -1037,7 +1069,7 @@ fn an_id_keyed_requests_item_goes_where_its_key_goes_under_a_prefix_ring() {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![rid],
         strip_lineage: false,
     });

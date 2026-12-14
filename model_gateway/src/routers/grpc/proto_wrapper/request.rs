@@ -253,6 +253,33 @@ impl ProtoGenerateRequest {
         clone
     }
 
+    /// [`Self::clone_without_mm_pixels`] that also leaves out the prompt of
+    /// a prepared SGLang request: its decode side never sends the ids or the
+    /// text ([`Self::split_prepared`] clears both), so they are detached for
+    /// the clone and reattached to `self`, not copied. Any other request's
+    /// clone is [`Self::clone_without_mm_pixels`].
+    pub fn clone_without_mm_pixels_or_prepared_prompt(&mut self) -> Self {
+        let prompt = match self {
+            Self::Sglang(req) if !req.prepared_control.is_empty() => {
+                req.tokenized.as_mut().map(|tokens| {
+                    (
+                        std::mem::take(&mut tokens.input_ids),
+                        std::mem::take(&mut tokens.original_text),
+                    )
+                })
+            }
+            _ => None,
+        };
+        let clone = self.clone_without_mm_pixels();
+        if let (Self::Sglang(req), Some((input_ids, original_text))) = (self, prompt) {
+            if let Some(tokens) = req.tokenized.as_mut() {
+                tokens.input_ids = input_ids;
+                tokens.original_text = original_text;
+            }
+        }
+        clone
+    }
+
     /// Clone for a PD side that carries no multimodal pixels (see
     /// `clear_mm_pixel_values`), without ever duplicating them: detach,
     /// clone, reattach to `self`. vLLM keeps `mm_hashes`/placeholders and the
@@ -426,10 +453,7 @@ impl ProtoGenerateRequest {
         }
     }
 
-    /// Set the request's cache salt and extra key. A wire without a field
-    /// leaves it out. Worker selection sends a request with a field only to a
-    /// worker whose label lists it and whose wire carries it
-    /// ([`Self::cache_partition_fields`]). The LoRA adapter does not change here.
+    /// Write the fields the wire carries. The LoRA adapter stays unchanged.
     pub fn set_cache_partition(&mut self, partition: CachePartition<'_>) {
         match self {
             Self::Vllm(req) => req.cache_salt = partition.cache_salt.map(str::to_owned),
@@ -440,21 +464,6 @@ impl ProtoGenerateRequest {
                 }));
             }
             Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => {}
-        }
-    }
-
-    /// The cache partition fields that [`Self::set_cache_partition`] writes on
-    /// the wire of `runtime`. A runtime without a gRPC wire has none.
-    pub fn cache_partition_fields(runtime: RuntimeType) -> &'static [&'static str] {
-        match runtime {
-            RuntimeType::Vllm => &["cache_salt"],
-            RuntimeType::Sglang => &["cache_salt", "extra_key"],
-            RuntimeType::Trtllm
-            | RuntimeType::Mlx
-            | RuntimeType::TokenSpeed
-            | RuntimeType::Unspecified
-            | RuntimeType::Generic
-            | RuntimeType::External => &[],
         }
     }
 
@@ -568,8 +577,9 @@ impl ProtoGenerateRequest {
     /// per-modality inputs, in the shape a router-preprocessed decode side has.
     /// Applied whole or not at all: an identity without ids, or a side whose
     /// input is not tokenized, leaves the side as it is (`false`), so it
-    /// reprocesses the references rather than run an empty prompt.
-    pub fn apply_media_identity(&mut self, identity: &vllm::MediaIdentity) -> bool {
+    /// reprocesses the references rather than run an empty prompt. The
+    /// identity is moved in, not copied.
+    pub fn apply_media_identity(&mut self, identity: vllm::MediaIdentity) -> bool {
         let Self::Vllm(req) = self else {
             return false;
         };
@@ -579,9 +589,9 @@ impl ProtoGenerateRequest {
         if identity.prompt_token_ids.is_empty() {
             return false;
         }
-        tokenized.input_ids.clone_from(&identity.prompt_token_ids);
-        req.mm_inputs.clone_from(&identity.mm_inputs);
-        req.extra_mm_inputs.clone_from(&identity.extra_mm_inputs);
+        tokenized.input_ids = identity.prompt_token_ids;
+        req.mm_inputs = identity.mm_inputs;
+        req.extra_mm_inputs = identity.extra_mm_inputs;
         req.media_refs = None;
         true
     }

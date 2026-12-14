@@ -86,6 +86,7 @@ async fn a_failed_create_releases_its_reservation_before_answering_its_waiter() 
                 config: Box::new(WorkerSpec::new(url)),
                 registration_mode: WorkerRegistrationMode::CreateOnly,
                 asker: WorkerJobAsker::Api,
+                expected_pool_tls_digest: None,
             },
             Duration::from_secs(5),
         )
@@ -135,6 +136,7 @@ async fn a_failed_registration_reads_failed_with_its_reason_at_its_id() {
                     config: Box::new(WorkerSpec::new(url)),
                     registration_mode: WorkerRegistrationMode::CreateOnly,
                     asker: WorkerJobAsker::Api,
+                    expected_pool_tls_digest: None,
                 },
                 Duration::from_secs(5),
             )
@@ -182,6 +184,7 @@ async fn a_failed_registration_reads_failed_with_its_reason_at_its_id() {
                 config: Box::new(WorkerSpec::new(plain)),
                 registration_mode: WorkerRegistrationMode::CreateOnly,
                 asker: WorkerJobAsker::Api,
+                expected_pool_tls_digest: None,
             },
             Duration::from_secs(5),
         )
@@ -383,6 +386,7 @@ async fn a_run_reads_its_jobs_asker() {
                 config: Box::new(WorkerSpec::new(url)),
                 registration_mode: WorkerRegistrationMode::Upsert,
                 asker: WorkerJobAsker::Discovery,
+                expected_pool_tls_digest: None,
             },
             WorkerJobAsker::Discovery,
         ),
@@ -480,6 +484,7 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
             config: Box::new(WorkerSpec::new(url)),
             registration_mode: WorkerRegistrationMode::CreateOnly,
             asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
         };
         let marks = DashSet::new();
         let finish_write = async {
@@ -636,6 +641,7 @@ async fn a_worker_jobs_result_names_its_worker_masked() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: WorkerRegistrationMode::Upsert,
+        expected_pool_tls_digest: None,
     };
     let update: WorkerUpdateRequest =
         serde_json::from_value(serde_json::json!({"labels": {"tier": "a"}})).expect("an update");
@@ -780,6 +786,7 @@ async fn a_registration_registers_one_worker_per_rank_the_engine_names() {
             asker: WorkerJobAsker::Api,
             config: Box::new(WorkerSpec::new(base.as_str())),
             registration_mode: WorkerRegistrationMode::Upsert,
+            expected_pool_tls_digest: None,
         };
 
         let result = execute_job(&job, &context, &marks, None).await;
@@ -1112,6 +1119,7 @@ fn add_worker(base: &str, registration_mode: WorkerRegistrationMode) -> Job {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(base)),
         registration_mode,
+        expected_pool_tls_digest: None,
     }
 }
 
@@ -1173,6 +1181,7 @@ async fn a_cancelled_registrations_warning_and_status_name_its_worker_masked() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
     };
     let jobs = [add(&first), add(&second)];
     let marks = DashSet::new();
@@ -1362,11 +1371,7 @@ async fn a_second_waiter_under_a_held_key_is_refused_and_the_first_kept() {
 async fn a_second_wait_under_a_freed_key_is_taken_and_answered_with_its_own_outcome() {
     use crate::app_context::testing::app_context_for_tests;
 
-    let context = app_context_for_tests(
-        RouterConfig::default(),
-        Arc::new(WorkerRegistry::new()),
-        None,
-    );
+    let context = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
     let queue = JobQueue::new(
         JobQueueConfig {
             queue_capacity: 1,
@@ -1487,7 +1492,6 @@ async fn a_wait_cancelled_under_a_full_queue_leaves_no_waiter() {
     let context = app_context_for_tests(
         RouterConfig::builder().build_unchecked(),
         Arc::new(WorkerRegistry::new()),
-        None,
     );
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -2277,6 +2281,7 @@ fn a_put_or_discovery_job_under_a_cancelled_posts_reservation_leaves_its_mark() 
         asker,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: mode,
+        expected_pool_tls_digest: None,
     };
     for (kind, mode, asker) in [
         (
@@ -2321,7 +2326,7 @@ async fn a_registrations_cleanup_removal_is_queued_once_per_url() {
         app_context::testing::app_context_for_tests, routers::common::snapshot::WorkerRegistry,
     };
     let registry = Arc::new(WorkerRegistry::new());
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     // A queue that accepts jobs and never runs one: no slot to run one in.
     let queue = JobQueue::new(
         JobQueueConfig {
@@ -2378,7 +2383,7 @@ async fn a_cleanup_behind_a_removal_of_other_workers_keeps_its_own_pins() {
         app_context::testing::app_context_for_tests, routers::common::snapshot::WorkerRegistry,
     };
     let registry = Arc::new(WorkerRegistry::new());
-    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
     let queue = JobQueue::new(
         JobQueueConfig {
             max_concurrent_jobs: 0,
@@ -2434,6 +2439,7 @@ async fn a_failed_claimed_submission_releases_its_claim() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new("http://w:8000")),
         registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
     };
     assert!(queue.claim_if_idle(&job()));
     assert!(queue.submit_claimed(job()).await.is_err());
@@ -2546,6 +2552,7 @@ async fn an_update_submitted_unless_registering_leaves_a_registrations_entry() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
     };
     assert!(
         queue.claim_if_idle(&registration),
@@ -2637,6 +2644,7 @@ async fn a_claimed_submission_dropped_in_its_slot_wait_leaves_no_entry() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
     };
     assert!(
         queue.claim_if_idle(&registration),
@@ -2712,7 +2720,7 @@ async fn a_registration_cancelled_as_its_registry_step_writes_leaves_no_worker_u
     .await;
     let router_config = RouterConfig::default();
     let registry = Arc::new(WorkerRegistry::new());
-    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     assert!(
         context
             .workflow_engines
@@ -2737,6 +2745,7 @@ async fn a_registration_cancelled_as_its_registry_step_writes_leaves_no_worker_u
             asker: WorkerJobAsker::Api,
             config: Box::new(spec),
             registration_mode: WorkerRegistrationMode::CreateOnly,
+            expected_pool_tls_digest: None,
         },
         Duration::from_secs(60),
     );
@@ -2887,8 +2896,7 @@ async fn only_a_posts_registration_job_ends_the_run_it_stops_waiting_for() {
             worker_startup_delay_secs: delay_secs,
             ..RouterConfig::default()
         };
-        let context =
-            app_context_for_tests(router_config.clone(), Arc::new(WorkerRegistry::new()), None);
+        let context = app_context_for_tests(router_config.clone(), Arc::new(WorkerRegistry::new()));
         assert!(
             context
                 .workflow_engines
@@ -2901,10 +2909,17 @@ async fn only_a_posts_registration_job_ends_the_run_it_stops_waiting_for() {
         // second 44 to second 64, across the end of the wait.
         let mut spec = WorkerSpec::new(url.as_str());
         spec.health.timeout_secs = Some(30);
+        // The connect is bound as long as the probe. The paused clock can
+        // leap past a loopback handshake the kernel has yet to finish, and
+        // the default connect bound of ten seconds then ends a probe at
+        // half its step's bound: two such probes put the pause between
+        // probes on the DELETE's cancel, and the run ends before the wait.
+        spec.http_pool.connect_timeout_secs = Some(30);
         let job = Job::AddWorker {
             asker,
             config: Box::new(spec),
             registration_mode,
+            expected_pool_tls_digest: None,
         };
 
         let marks = DashSet::new();
@@ -2960,6 +2975,107 @@ async fn only_a_posts_registration_job_ends_the_run_it_stops_waiting_for() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_posts_run_that_completes_after_the_waits_last_read_keeps_its_worker() {
+    use axum::routing::get;
+    use http::StatusCode;
+    use tokio::sync::watch;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        routers::common::snapshot::WorkerRegistry,
+        workflow::{
+            steps::local::test_support::{json_router, serve_router},
+            WorkflowEngines,
+        },
+    };
+
+    // The health probe answers once the gate opens.
+    let (open, gate) = watch::channel(false);
+    let health = move || {
+        let mut gate = gate.clone();
+        async move {
+            let _ = gate.wait_for(|opened| *opened).await;
+            (StatusCode::OK, axum::Json(serde_json::json!({})))
+        }
+    };
+    let router = json_router(vec![
+        (
+            "/get_server_info",
+            StatusCode::OK,
+            serde_json::json!({"model_path": "org/model"}),
+        ),
+        (
+            "/v1/models",
+            StatusCode::OK,
+            serde_json::json!({"data": [{"id": "served"}]}),
+        ),
+    ])
+    .route("/health", get(health));
+    let url = serve_router(router).await;
+    // A startup timeout of 21 seconds: the job waits 51, which falls
+    // between the wait's reads at seconds 50 and 52. The health step's
+    // attempts run from second 0, 23 and 46, each to its bound.
+    let router_config = RouterConfig {
+        worker_startup_timeout_secs: 21,
+        worker_startup_check_interval_secs: 2,
+        worker_startup_delay_secs: 0,
+        ..RouterConfig::default()
+    };
+    let context = app_context_for_tests(router_config.clone(), Arc::new(WorkerRegistry::new()));
+    assert!(
+        context
+            .workflow_engines
+            .set(WorkflowEngines::new(&router_config))
+            .is_ok(),
+        "the engines are set once"
+    );
+    let mut spec = WorkerSpec::new(url.as_str());
+    spec.health.timeout_secs = Some(30);
+    spec.http_pool.connect_timeout_secs = Some(30);
+    let job = Job::AddWorker {
+        asker: WorkerJobAsker::Api,
+        config: Box::new(spec),
+        registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
+    };
+
+    let marks = DashSet::new();
+    let (job_end, ()) = tokio::join!(execute_job(&job, &context, &marks, None), async {
+        tokio::time::sleep(Duration::from_millis(50_500)).await;
+        open.send_replace(true);
+        // Yielding keeps the paused clock still while the loopback calls
+        // of the third attempt end: the run completes at second 50.5.
+        let engine = &workflow_engines(&context)
+            .expect("set above")
+            .worker_registration;
+        for _ in 0..1_000_000 {
+            let runs = engine
+                .state_store()
+                .list_all()
+                .await
+                .expect("the store lists its states");
+            if runs
+                .first()
+                .is_some_and(|run| run.status == WorkflowStatus::Completed)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the run did not complete while the clock stood");
+    });
+    assert!(
+        job_end.is_ok(),
+        "a POST whose run completed before its deadline: {job_end:?}"
+    );
+    assert_eq!(
+        standing_at(&context, &url).len(),
+        1,
+        "the worker the run registered stands"
+    );
+}
+
 /// What `a_delete_setting` builds: the context, its queue and registry,
 /// the worker under the URL and that worker's id.
 type DeleteSetting = (
@@ -2983,7 +3099,7 @@ fn a_delete_setting(url: &str) -> DeleteSetting {
     };
     let router_config = RouterConfig::default();
     let registry = Arc::new(WorkerRegistry::new());
-    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry), None);
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
     assert!(
         context
             .workflow_engines
@@ -3353,6 +3469,21 @@ async fn a_removal_job_holds_its_url_through_a_long_drain_window() {
     );
 
     tokio::time::sleep(Duration::from_secs(300)).await;
+    // The job's cache purge takes one of the permits every case of this
+    // process shares. While it waits for one another case holds, this
+    // runtime has nothing to run and the paused clock leaps to the end of
+    // the sleep above. Wait on real time from here: the job reads the end
+    // of its run by sleeps of this clock, and the bounds of the run lie
+    // further off than the deadline.
+    tokio::time::resume();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while queue
+        .get_status(url)
+        .is_some_and(|status| matches!(status.status.as_str(), "pending" | "processing"))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         queue.get_status(url).is_none(),
         "the job ended without a failure"
@@ -3374,6 +3505,133 @@ fn a_removal_job_waits_for_the_bound_of_every_step() {
         removal_wait(),
         SETTLE_STEP_TIMEOUT + Duration::from_secs(330)
     );
+}
+
+/// A worker update and a label refresh wait for every step of the update
+/// workflow: the selection, the label read and its second attempt, the
+/// property update and the policy update, 10 seconds each.
+#[test]
+fn an_update_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(update_wait(), Duration::from_secs(50));
+}
+
+/// Three attempts of each of the six steps, 165 seconds a round.
+#[test]
+fn a_wasm_module_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(wasm_registration_wait(), Duration::from_secs(3 * 165));
+}
+
+/// The connection's 100 attempts of two hours and the validation's three of one second.
+#[test]
+fn an_mcp_server_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(mcp_registration_wait(), Duration::from_secs(100 * 7200 + 3));
+}
+
+/// A compile of 600 seconds outlasts the 495-second slice, and the job reports the run's end.
+#[tokio::test(start_paused = true)]
+async fn a_wasm_module_job_reports_a_run_that_ends_past_its_bound() {
+    use wfaas::{FunctionStep, StepDefinition, StepResult, WorkflowContext};
+
+    use crate::workflow::WasmRegistrationWorkflowData;
+
+    let context = create_test_app_context();
+    let engines = WorkflowEngines::new(&context.router_config);
+    let compile = FunctionStep::new(|_: &mut WorkflowContext<WasmRegistrationWorkflowData>| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            Ok(StepResult::Success)
+        })
+    });
+    engines
+        .wasm_registration
+        .register_workflow(
+            WorkflowDefinition::new("wasm_module_registration", "A long compile").add_step(
+                StepDefinition::new("validate_wasm_component", "Compile", Arc::new(compile))
+                    .with_timeout(Duration::from_secs(3600)),
+            ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+    let descriptor = WasmModuleDescriptor {
+        name: "late".to_string(),
+        file_path: "/modules/late.wasm".to_string(),
+        module_type: WasmModuleType::Middleware,
+        attach_points: Vec::new(),
+        add_result: None,
+    };
+    let job = Job::AddWasmModule {
+        config: Box::new(WasmModuleConfigRequest::new(
+            descriptor,
+            uuid::Uuid::now_v7(),
+        )),
+    };
+
+    let started = tokio::time::Instant::now();
+    let end = execute_job(&job, &context, &DashSet::new(), None).await;
+    assert_eq!(
+        end,
+        Ok("late completed successfully via workflow".to_string())
+    );
+    assert!(started.elapsed() >= Duration::from_secs(600));
+}
+
+/// After 485 seconds of backoff, the last attempt connects 282 seconds past the slice.
+#[tokio::test(start_paused = true)]
+async fn an_mcp_server_job_reports_a_connection_made_past_its_bound() {
+    use std::sync::atomic::AtomicU32;
+
+    use wfaas::{FunctionStep, StepId, StepResult, WorkflowContext};
+
+    use crate::workflow::McpWorkflowData;
+
+    let context = create_test_app_context();
+    let engines = WorkflowEngines::new(&context.router_config);
+    let attempts = Arc::new(AtomicU32::new(0));
+    let connect = {
+        let attempts = Arc::clone(&attempts);
+        FunctionStep::new(move |run: &mut WorkflowContext<McpWorkflowData>| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if attempt < 100 {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_secs(7000)).await;
+                run.data.connected = true;
+                Ok(StepResult::Success)
+            })
+        })
+    };
+    let mut workflow = create_mcp_registration_workflow();
+    workflow
+        .steps
+        .iter_mut()
+        .find(|step| step.id == StepId::new("connect_mcp_server"))
+        .expect("the connection step")
+        .executor = Arc::new(connect);
+    engines.mcp.register_workflow(workflow).unwrap();
+    context.workflow_engines.set(engines).unwrap();
+    // A required server: a run whose connection never succeeds fails.
+    let job = Job::RegisterMcpServer {
+        config: Box::new(McpServerConfigRequest {
+            name: "late".to_string(),
+            config: serde_json::from_value(serde_json::json!({
+                "name": "late",
+                "protocol": "streamable",
+                "url": "http://127.0.0.1:9/mcp",
+                "required": true,
+            }))
+            .unwrap(),
+        }),
+    };
+
+    let started = tokio::time::Instant::now();
+    let end = execute_job(&job, &context, &DashSet::new(), None).await;
+    assert_eq!(
+        end,
+        Ok("late completed successfully via workflow".to_string())
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 100);
+    assert!(started.elapsed() > mcp_registration_wait());
 }
 
 /// A step that may run twice counts twice, so the wait holds through a

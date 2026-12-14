@@ -1122,6 +1122,35 @@ fn failed_generation_does_not_complete_partial_messages_or_tool_calls() {
     }
 }
 
+/// A generation that fails while it still reasons leaves its reasoning in
+/// progress, as the streamed turn does; text or a call after the reasoning
+/// closed it, and a turn that ends well completes it.
+#[test]
+fn a_generation_that_fails_while_it_reasons_leaves_the_reasoning_in_progress() {
+    let call = serde_json::json!([{"id":"call_weather","type":"function","function":{
+        "name":"weather","arguments":"{}"}}]);
+    for (finish_reason, content, tool_calls, status) in [
+        ("failed", None, None, "in_progress"),
+        ("error", None, None, "in_progress"),
+        ("failed", Some("Partial reply"), None, "completed"),
+        ("error", None, Some(call), "completed"),
+        ("stop", None, None, "completed"),
+        ("length", None, None, "completed"),
+    ] {
+        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
+            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
+            "choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"think",
+                "content":content,"tool_calls":tool_calls},"finish_reason":finish_reason}]
+        }))
+        .unwrap();
+        let response = chat_to_responses(&chat, &ResponsesRequest::default(), None, None).unwrap();
+        let wire = serde_json::to_value(response).unwrap();
+        let reasoning = &wire["output"][0];
+        assert_eq!(reasoning["type"], "reasoning", "{wire}");
+        assert_eq!(reasoning["status"], status, "{finish_reason}: {wire}");
+    }
+}
+
 #[test]
 fn length_truncated_tool_call_preserves_earlier_completed_calls() {
     let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
@@ -1610,4 +1639,68 @@ fn a_tool_loop_turn_with_instructions_folds_as_the_whole_conversion() {
         assert_eq!(whole, kept);
     }
     assert!(!folded.messages.is_empty(), "the loop kept no list");
+}
+
+/// A Responses request to a model the gpt-oss table reads hands the chat
+/// template its effort in the three tiers the template knows, the outer
+/// tiers clamped inward, as a Chat request does.
+#[tokio::test]
+async fn a_gpt_oss_responses_request_hands_its_template_the_effort_in_three_tiers() {
+    use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
+
+    for (effort, tier) in [
+        (ReasoningEffort::None, "low"),
+        (ReasoningEffort::Minimal, "low"),
+        (ReasoningEffort::Low, "low"),
+        (ReasoningEffort::Medium, "medium"),
+        (ReasoningEffort::High, "high"),
+        (ReasoningEffort::Xhigh, "high"),
+        (ReasoningEffort::Max, "high"),
+    ] {
+        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "input": "weather?", "reasoning": {"effort": effort.as_str()}
+        }))
+        .expect("a responses request");
+        let chat = responses_to_chat(&request).expect("the request converts");
+        assert_eq!(effort_prompt_of(chat, "gpt_oss").await, tier, "{effort:?}");
+    }
+}
+
+/// A tool loop over a message with no image whose requests come back behind
+/// each turn folds the items the last turn appended alone: a turn behind the
+/// first copies none of the four texts again, by the allocator's own count of
+/// the calling thread, and each request equals the whole conversion.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
+    use std::sync::Arc;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    const TEXT: usize = 1 << 20;
+    let requests = tool_loop_requests(false, TEXT, 5);
+
+    let mut folded = FoldedInput::default();
+    for (turn, request) in requests.iter().enumerate() {
+        let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let mut sent = None;
+        let bytes = bytes_allocated_during(|| {
+            sent = Some(
+                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+            );
+        });
+        let sent = Arc::new(sent.expect("a request"));
+        assert_eq!(
+            serde_json::to_value(&whole).expect("a chat request"),
+            serde_json::to_value(&*sent).expect("a chat request"),
+        );
+        if turn > 0 {
+            assert!(bytes < TEXT as u64, "turn {turn} allocates {bytes} bytes");
+        }
+        folded.take_back(sent);
+    }
 }

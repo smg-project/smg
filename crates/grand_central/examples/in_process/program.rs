@@ -431,7 +431,8 @@ impl Lists {
 /// The program's reads of its own admission for a pair. It keeps no limit
 /// on a prefill and no rooms on a decode, so every prefill has capacity and
 /// every decode a room. A gateway answers from its prefill queue and its
-/// decode rooms here.
+/// decode rooms here. With no gate on either side the program says both
+/// sides open at once, and a decision asks it of no place.
 #[derive(Debug)]
 struct NoLimit;
 
@@ -442,6 +443,10 @@ impl PairAdmission for NoLimit {
 
     fn has_room(&self, _: usize) -> bool {
         true
+    }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (true, true)
     }
 }
 

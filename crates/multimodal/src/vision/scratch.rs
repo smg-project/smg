@@ -351,7 +351,8 @@ mod tests {
     fn a_thread_keeps_no_buffer_above_its_bound() {
         std::thread::spawn(|| {
             drop(take_f32(16));
-            let floats = THREAD_BUFFER_BOUND / size_of::<f32>();
+            // The bound by its number, 64 MiB, so a bound that moves fails here.
+            let floats = (64 << 20) / size_of::<f32>();
             give_f32(Vec::with_capacity(floats));
             assert_eq!(held_f32(), 1, "a buffer of the bound is kept");
             give_f32(Vec::with_capacity(floats + 1));

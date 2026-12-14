@@ -224,7 +224,7 @@ fn a_shadow_of_other_filters_is_named_rows_of_its_own_under_a_sample() {
     // A rule of the document is a stage of its own: the engine folds
     // its profile into no one test.
     let ruled = |profile: &mut ProfileSpec| {
-        let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity":8}}"#;
+        let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity_per_worker":8}}"#;
         profile
             .filter
             .push(serde_json::from_str(rule).expect("a rule"));
@@ -430,228 +430,6 @@ fn a_pool_keeps_the_record_for_its_shadow_where_the_live_profile_is_named_no_row
     assert_eq!(rows.map(|(_, rows)| rows), Some(ShadowRows::Apart));
 }
 
-/// A model keeps one record of sent prefixes under one bound. A
-/// shadow named rows of its own behind a live profile that is named
-/// none would have its pool keep the record for it, and write under
-/// the bound of every live reader of that model. So it is not asked
-/// where another binding's live profile reads the record for a model
-/// its binding decides, and its pool keeps none. It is asked where
-/// that profile reads the index alone, where the two bindings share
-/// no model, and where one of them takes every pool of the models
-/// they share.
-#[test]
-fn a_shadow_is_not_asked_where_a_live_profile_reads_its_models_record() {
-    use crate::document::spec::{AffinitySource, PrefixAffinityParams, ScoreStage, ShadowSpec};
-    type Side<'a> = (&'a str, &'a [Phase]);
-    let word = |own: Side<'_>, other: Side<'_>, first: bool, index: bool, model: &str| {
-        let aware = PolicySpec::preset("cache_aware").expect("a preset");
-        let aware = aware.profiles.into_values().next();
-        let aware = aware.expect("the preset's profile");
-        let mut live = aware.clone();
-        if index {
-            // The live profile's prefix stage reads the index alone.
-            let prefix = PrefixAffinityParams {
-                weight: 4.0,
-                source: Some(AffinitySource::Index),
-                ..PrefixAffinityParams::default()
-            };
-            live.score[1] = ScoreStage::PrefixAffinity(prefix).into();
-        }
-        let mut document = PolicySpec::preset("least_load").expect("a preset");
-        document.profiles.insert("second".into(), aware);
-        document.profiles.insert("live".into(), live);
-        let mut reader = document.bindings[0].clone();
-        reader.matcher.model = other.0.into();
-        reader.matcher.phase = other.1.to_vec();
-        reader.profile = Some("live".into());
-        let shadowed = &mut document.bindings[0];
-        shadowed.matcher.model = own.0.into();
-        shadowed.matcher.phase = own.1.to_vec();
-        shadowed.shadow = Some(ShadowSpec::Profile("second".into()));
-        document.bindings.insert(usize::from(first), reader);
-        let engine = document.validate().expect("two bindings");
-        let rows = engine.shadow_for(model, Phase::Single);
-        let record = engine.pool_record_for(model, Phase::Single);
-        (rows.map(|(_, rows)| rows), record)
-    };
-    let (single, prefill) = (&[Phase::Single][..], &[Phase::Prefill][..]);
-    let each: &[Phase] = &[];
-    let (own, apart) = (ShadowRows::Own, ShadowRows::Apart);
-    // The shadowed binding, the other one, whether the shadowed one
-    // is listed first, whether the other reads the index alone, the
-    // model asked of, and the word.
-    let cases: [(Side<'_>, Side<'_>, bool, bool, &str, ShadowRows); 8] = [
-        // Another pool of the model is a live reader's.
-        (("*", single), ("*", prefill), true, false, "m", apart),
-        (("*", single), ("*", prefill), false, false, "m", apart),
-        (("m*", single), ("*x", prefill), true, false, "m", apart),
-        // One word a binding: another of its models is skipped too.
-        (("*", each), ("m", prefill), false, false, "n", apart),
-        // No record is read live beside it.
-        (("*", single), ("*", prefill), true, true, "m", own),
-        (("m", single), ("n", prefill), true, false, "m", own),
-        // One binding takes every pool of the models they share.
-        (("m", each), ("*", each), true, false, "m", own),
-        (("*", each), ("m", each), false, false, "n", own),
-    ];
-    for (shadowed, other, first, index, model, wanted) in cases {
-        let record = (wanted == own).then_some(false);
-        assert_eq!(
-            word(shadowed, other, first, index, model),
-            (Some(wanted), record),
-            "{shadowed:?} beside {other:?}"
-        );
-    }
-}
-
-/// A decode pool is read by its model's pair, whose decode side runs
-/// under the pair's binding. So the pool keeps the record that side's
-/// profile reads where a binding of the decode phase listed ahead
-/// reads none, and a shadow of that binding is not asked beside the
-/// side. Its word there is never the side's: the first binding's
-/// decisions read no record, alone or not. The first binding's word
-/// stands where its own profile reads
-/// the record, a pair whose decode side reads none adds nothing, and
-/// a decode binding listed behind the pair's changes nothing.
-#[test]
-fn a_decode_pool_keeps_the_record_its_models_pair_reads() {
-    use crate::document::spec::{AffinitySource, PrefixAffinityParams, ScoreStage, ShadowSpec};
-    // A profile that reads the record alone: its holders are named
-    // ahead of the index's, which the preset's are not.
-    let aware = PolicySpec::preset("cache_aware").expect("a preset");
-    let aware = aware.profiles.into_values().next();
-    let aware = aware.expect("the preset's profile");
-    let mut by_record = aware.clone();
-    let prefix = PrefixAffinityParams {
-        weight: 4.0,
-        source: Some(AffinitySource::Predictor),
-        ..PrefixAffinityParams::default()
-    };
-    by_record.score[1] = ScoreStage::PrefixAffinity(prefix).into();
-    // The pair of `round_robin` prefills and `decode` decodes, behind
-    // a `round_robin` binding of the decode phase alone.
-    let behind = |decode: &str| {
-        let pair = PolicySpec::pair_presets("round_robin", decode);
-        let mut document = pair.expect("the pair presets");
-        let stock = PolicySpec::preset("round_robin").expect("a preset");
-        let mut first = stock.bindings[0].clone();
-        first.matcher.phase = vec![Phase::Decode];
-        first.profile = Some("first".into());
-        document.bindings.insert(0, first);
-        let turns = stock.profiles.into_values().next();
-        let turns = turns.expect("the preset's profile");
-        document.profiles.insert("first".into(), turns);
-        document
-    };
-    // The first binding's shadow word and the pool's record.
-    let word = |document: &PolicySpec| {
-        let engine = document.validate().expect("a valid document");
-        let rows = engine.shadow_for("m", Phase::Decode);
-        let record = engine.pool_record_for("m", Phase::Decode);
-        (rows.map(|(_, rows)| rows), record)
-    };
-
-    // A decode request asked alone resolves to the first binding,
-    // whose profile reads no record: the pool keeps the pair's.
-    let pairs = behind("cache_aware");
-    let engine = pairs.validate().expect("two bindings");
-    assert!(!engine.reads_sent_for("m", Phase::Decode));
-    assert_eq!(engine.pool_record_for("m", Phase::Prefill), None);
-    assert_eq!(word(&pairs), (None, Some(false)));
-    assert_eq!(word(&behind("round_robin")), (None, None));
-    // The word is never the side's: a side that reads the record
-    // alone states its own, and the first binding's decisions are no
-    // reader of the record the pool keeps for it.
-    let mut sides = behind("cache_aware");
-    let decode = sides.profiles.get_mut("decode");
-    decode.expect("the pair's decode profile").score[1] = by_record.score[1].clone();
-    #[cfg(feature = "in-process")]
-    {
-        let engine = sides.validate().expect("two bindings");
-        assert!(engine.side_reads_sent_alone("m", Phase::Decode));
-    }
-    assert_eq!(word(&sides), (None, Some(false)));
-
-    // The first binding's own word stands where its profile reads
-    // the record.
-    let mut reader = behind("cache_aware");
-    reader.profiles.insert("first".into(), by_record.clone());
-    assert_eq!(word(&reader), (None, Some(true)));
-
-    // The same binding listed behind the pair's takes no decode
-    // request: the pool's word is the pair's, as under the pair alone.
-    let mut after = behind("cache_aware");
-    after.profiles.insert("first".into(), by_record.clone());
-    after.bindings.swap(0, 1);
-    let alone = PolicySpec::pair_presets("round_robin", "cache_aware");
-    let alone = alone.expect("the pair presets");
-    assert_eq!(word(&after), (None, Some(false)));
-    assert_eq!(word(&alone), (None, Some(false)));
-
-    // A shadow of the first binding has the pool keep the record for
-    // it alone where the pair's decode side reads none. Beside a side
-    // that reads the record it is not asked, and the pool's is the
-    // side's.
-    let shadowed = |decode: &str, shadow| {
-        let mut document = behind(decode);
-        document.profiles.insert("second".into(), shadow);
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("second".into()));
-        document
-    };
-    let (own, apart) = (ShadowRows::Own, ShadowRows::Apart);
-    let quiet = shadowed("round_robin", by_record.clone());
-    assert_eq!(word(&quiet), (Some(own), Some(true)));
-    let beside = shadowed("cache_aware", by_record);
-    assert_eq!(word(&beside), (Some(apart), Some(false)));
-    // A shadow that reads the record as the side does is not asked
-    // either: one rule for every reading.
-    let same = shadowed("cache_aware", aware);
-    assert_eq!(word(&same), (Some(apart), Some(false)));
-}
-
-/// A pair is found by its prefill, whatever its own phase list says
-/// of the decode phase: a binding built in code may name the prefill
-/// alone. Its decode profile counts as a reader beside a binding of
-/// the decode phase all the same, in either order. A pair whose
-/// decode profile reads no record does not count.
-#[test]
-fn a_pairs_decode_side_is_a_reader_by_its_prefill_alone() {
-    let named = |sent: bool| NamedBy {
-        cap: u32::from(sent) * 16,
-        rule: None,
-        sent,
-        sent_alone: false,
-        tree_alone: false,
-        held: Held::Unasked,
-        accounting: 0,
-    };
-    // Profile 0 reads no record and profile 1 reads it.
-    let named_by = [named(false), named(true)];
-    let alone = || Binding {
-        phases: vec![Phase::Decode],
-        ..single_binding()
-    };
-    let pair = |phases: &[Phase], decode: u16| Binding {
-        phases: phases.to_vec(),
-        decode_profile: Some(decode),
-        ..pair_binding()
-    };
-    let beside = |bindings: [Binding; 2], at| live_reader_beside(&bindings, at, &named_by);
-    let both: &[Phase] = &[Phase::Prefill, Phase::Decode];
-    let (each, prefill): (&[Phase], &[Phase]) = (&[], &[Phase::Prefill]);
-    // The decode binding first: the pair is left the prefill lookup.
-    for phases in [both, each, prefill] {
-        assert!(beside([alone(), pair(phases, 1)], 0), "{phases:?}");
-        assert!(!beside([alone(), pair(phases, 0)], 0), "{phases:?}");
-    }
-    // The pair first: it takes the decode pool where its list covers
-    // the phase, and the decode binding decides none of the model.
-    assert!(!beside([pair(both, 1), alone()], 1));
-    assert!(!beside([pair(each, 1), alone()], 1));
-    assert!(beside([pair(prefill, 1), alone()], 1));
-    assert!(!beside([pair(prefill, 0), alone()], 1));
-}
-
 /// Two bindings share a model where one id matches both patterns, as
 /// [`Binding::matches`] reads each: by every id of one to four
 /// letters.
@@ -659,7 +437,6 @@ fn a_pairs_decode_side_is_a_reader_by_its_prefill_alone() {
 fn two_bindings_share_a_model_where_one_id_matches_both() {
     let binding = |model: &str| Binding {
         model: model.into(),
-        phases: vec![],
         ..single_binding()
     };
     let ids: Vec<String> = (1..=4u32)
@@ -698,7 +475,6 @@ fn shadow_needs_join_the_matching_bindings_live_needs() {
         .expect("the affinity profile");
     profile.pick = spec::PickStage::Best(spec::BestParams { sample: 13 }).into();
     document.profiles.insert("second".into(), profile);
-    document.bindings[0].matcher.phase = vec![Phase::Single];
     document.bindings[0].shadow = Some(spec::ShadowSpec::Profile("second".into()));
     let engine = document
         .validate()
@@ -706,24 +482,14 @@ fn shadow_needs_join_the_matching_bindings_live_needs() {
     assert!(!engine.profiles()[0].needs().affinity);
     assert!(engine.needs_for("m", Phase::Single).affinity);
     assert!(engine.needs_for_phase(Phase::Single).affinity);
-    assert!(!engine.needs_for("m", Phase::Decode).affinity);
-    assert!(!engine.needs_for_phase(Phase::Decode).affinity);
-    assert!(
-        matches!(engine.needs_rows().as_slice(), [("*", Phase::Single, needs)] if needs.affinity)
-    );
+    assert!(engine.needs_for("m", Phase::Decode).affinity);
+    assert!(engine.needs_for_phase(Phase::Decode).affinity);
+    let rows = engine.needs_rows();
+    assert_eq!(rows.len(), PHASES.len());
+    assert!(rows
+        .iter()
+        .all(|(model, _, needs)| *model == "*" && needs.affinity));
     assert_eq!(engine.named_by[1].cap, 13);
-    assert!(engine
-        .shadow(
-            &RequestFacts {
-                phase: Phase::Decode,
-                ..RequestFacts::default()
-            },
-            &PoolFacts::default(),
-            &[],
-            &Constraints::default(),
-            &mut Scratch::new(),
-        )
-        .is_none());
 }
 
 /// Hands the last survivor alone.
@@ -989,12 +755,9 @@ fn decode_shadowed(decode: &str, shadow: spec::ProfileSpec) -> Engine {
 
 /// A side's shadow reads what its profile needs: its needs join the
 /// side's, so the column it reads is filled for the pair's pool. The
-/// other side's needs stay its own. Under a binding of the decode
-/// phase listed ahead of the pair's, the decode pool still carries
-/// what the pair's decode shadow reads.
+/// other side's needs stay its own.
 #[test]
 fn a_pair_sides_shadow_joins_its_needs_to_the_sides() {
-    use crate::document::spec::{BindingSpec, Match};
     let alone = PolicySpec::pair_presets("least_load", "least_load");
     let alone = alone.expect("the stock presets").validate();
     let alone = alone.expect("the pair document");
@@ -1007,23 +770,6 @@ fn a_pair_sides_shadow_joins_its_needs_to_the_sides() {
     assert!(engine.reads_for("m", Phase::Decode).0.affinity);
     assert!(engine.needs_for_phase(Phase::Decode).affinity);
     assert!(!engine.reads_for("m", Phase::Prefill).0.affinity);
-    // A decode asked alone resolves to the binding ahead, which reads
-    // no column: the pair's decode side brings its shadow's needs.
-    let mut ahead = decode_shadowed_document("least_load", by_index());
-    let lone = ahead.profiles.get("decode").cloned();
-    let lone = lone.expect("the decode side's profile");
-    ahead.profiles.insert("lone".into(), lone);
-    let first = BindingSpec {
-        matcher: Match {
-            phase: vec![Phase::Decode],
-            ..Match::default()
-        },
-        profile: Some("lone".into()),
-        ..BindingSpec::default()
-    };
-    ahead.bindings.insert(0, first);
-    let ahead = ahead.validate().expect("a decode binding ahead");
-    assert!(ahead.reads_for("m", Phase::Decode).0.affinity);
 }
 
 /// A pair names no rows: a side reads the column its pool carries,

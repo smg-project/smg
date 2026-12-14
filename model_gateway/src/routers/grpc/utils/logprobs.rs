@@ -78,25 +78,35 @@ fn push_chat_rows(
         let bytes = Some(token_text.as_bytes().to_vec());
 
         // The position's candidates, in the engine's order, cut to the requested
-        // count before any is decoded: the list is sized from the cut.
-        let top_logprobs = position
+        // count before any is decoded: the list is sized from the cut, where a
+        // collect would start a short list at four entries. An empty cut, the
+        // usual request, skips the sizing call. A cut of three keeps the room
+        // of four: three entries round up to a smaller allocator size class,
+        // whose thread cache refills more often when a response builds many
+        // rows at once.
+        let kept = position
             .top_logprobs
-            .iter()
-            .take(requested.unwrap_or(usize::MAX))
-            .map(|(token_id, logprob)| {
+            .len()
+            .min(requested.unwrap_or(usize::MAX));
+        let top_logprobs = if kept == 0 {
+            Vec::new()
+        } else {
+            let mut top_logprobs = Vec::with_capacity(if kept == 3 { 4 } else { kept });
+            for (token_id, logprob) in position.top_logprobs.iter().take(kept) {
                 let text = if token_id == position.token_id {
                     token_text.clone()
                 } else {
                     decode_token(token_id)
                 };
                 let bytes = Some(text.as_bytes().to_vec());
-                TopLogProb {
+                top_logprobs.push(TopLogProb {
                     token: text,
                     logprob,
                     bytes,
-                }
-            })
-            .collect();
+                });
+            }
+            top_logprobs
+        };
 
         content_items.push(ChatLogProbsContent {
             token: token_text,
@@ -176,18 +186,31 @@ pub(crate) fn convert_generate_output_logprobs(
 /// Generate format: [[logprob, token_id, ...], [logprob, token_id, ...], ...]
 /// First token has null logprob: [[null, token_id], [logprob, token_id], ...]
 pub(crate) fn convert_generate_input_logprobs(
-    proto_logprobs: &ProtoInputLogProbs,
+    proto_logprobs: &ProtoInputLogProbs<'_>,
 ) -> Vec<Vec<Option<f64>>> {
-    proto_logprobs
-        .token_logprobs
-        .iter()
-        .zip(proto_logprobs.token_ids.iter())
-        .map(|(&token_logprob, &token_id)| {
-            // token_logprob is Option<f32> in unified type
-            let logprob_value = token_logprob.map(|v| v as f64);
-            vec![logprob_value, Some(token_id as f64)]
-        })
-        .collect()
+    let entry = |token_logprob: Option<f32>, token_id: u32| {
+        vec![token_logprob.map(|v| v as f64), Some(token_id as f64)]
+    };
+    match proto_logprobs {
+        ProtoInputLogProbs::Sglang(lp) => lp
+            .token_logprobs
+            .iter()
+            .zip(lp.token_ids.iter())
+            .map(|(token_logprob, &token_id)| entry(token_logprob.value, token_id))
+            .collect(),
+        ProtoInputLogProbs::Vllm(lp) => lp
+            .token_logprobs
+            .iter()
+            .zip(lp.token_ids.iter())
+            .map(|(token_logprob, &token_id)| entry(token_logprob.value, token_id))
+            .collect(),
+        // First token has None logprob (no prior context)
+        ProtoInputLogProbs::Trtllm(records) => records
+            .iter()
+            .enumerate()
+            .map(|(i, lp)| entry(if i == 0 { None } else { Some(lp.logprob) }, lp.token_id))
+            .collect(),
+    }
 }
 
 /// Convert an output's logprobs, read in place on the engine message, to the

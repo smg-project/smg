@@ -57,17 +57,17 @@ async fn a_drain_ends_the_open_decide_streams_and_returns_inside_its_grace_perio
             .await
             .expect("the stream opens")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -89,15 +89,17 @@ async fn a_drain_ends_the_open_decide_streams_and_returns_inside_its_grace_perio
             .expect("a present gateway's stream opens")
             .into_inner();
         requests
-            .send(DecideRequest {
-                request_id: vec![1],
-                facts: Some(RequestFacts {
-                    model: "model-a".to_owned(),
-                    ..RequestFacts::default()
-                }),
-                constraints: None,
-                again: false,
-                ..Default::default()
+            .send({
+                let mut decide_request = DecideRequest::default();
+                decide_request.request_id = vec![1];
+                decide_request.facts = Some({
+                    let mut request_facts = RequestFacts::default();
+                    request_facts.model = "model-a".to_owned();
+                    request_facts
+                });
+                decide_request.constraints = None;
+                decide_request.again = false;
+                decide_request
             })
             .await
             .expect("the stream takes the request");

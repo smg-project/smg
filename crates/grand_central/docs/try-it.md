@@ -1,13 +1,13 @@
 # Try it in five minutes
 
-You start two fake model servers and one gateway, and send a request.
-Then you read back why the gateway chose the server it did.
+You start two fake model servers and one gateway, the program that receives each request and sends it to a server.
+Then you send a request, and read back why the gateway chose the server it did.
 Last, you change one rule and watch the choice change.
 
 Grand Central is the part of the SMG gateway that chooses a worker for each request.
 A *worker* is one model server that can answer requests.
 On this page Grand Central runs *in process*: inside the gateway's own program.
-It can also run as a standalone service that many gateways ask; that is remote mode, and [Run the service](service.md) covers it.
+It can also run as a standalone service that many gateways ask; that is remote mode, and [Run Grand Central as a service](run-as-a-service.md) covers it.
 
 ## Before you start
 
@@ -50,7 +50,7 @@ The gateway prints the spec that your current flags mean:
 ./target/debug/smg launch --worker-urls http://127.0.0.1:39411 http://127.0.0.1:39412 --policy round_robin --print-policy-spec > policy.yaml
 ```
 
-This starts nothing and opens no port: it writes 15 lines and exits.
+The command writes 14 lines and exits without starting the gateway or opening a port.
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -66,7 +66,6 @@ profiles:
 bindings:
 - match:
     model: '*'
-    phase: []
   profile: round_robin
 ```
 
@@ -78,7 +77,7 @@ A *profile* is one way to choose a worker, in three steps:
 | `score` | none | Rates the workers that are left. Round robin rates nothing. |
 | `pick` | `round-robin` | Chooses one worker: here, the next in turn. |
 
-A *binding* says which requests use which profile; this one sends every model (`'*'`) to `round_robin`.
+A *binding* says which requests use which profile; this one sends every request that one worker answers alone to `round_robin`, whatever its model (`'*'`).
 
 ## 3. Ask the spec to keep its decisions
 
@@ -108,8 +107,8 @@ Adding the two Grand Central flags to it fails:
 error: the argument '--policy <POLICY>' cannot be used with '--policy-spec <FILE>'
 ```
 
-Do not add them to the print line of step 2 either: it fails the same way, and its `> policy.yaml` leaves the file empty.
-The spec replaces the routing flags, so `--policy` must leave the line.
+Do not add the two Grand Central flags to the print line of step 2 either: it fails the same way, and its `> policy.yaml` leaves the file empty.
+The spec replaces [the routing flags](run-in-the-gateway.md#turn-it-on-with-your-own-spec), so `--policy` must leave the line.
 In the third terminal, start the gateway with this line:
 
 ```sh
@@ -118,9 +117,10 @@ In the third terminal, start the gateway with this line:
   --grand-central on --policy-spec policy.yaml
 ```
 
-About 100 lines come out at once, and none names Grand Central.
-The line `Policy: document policy.yaml` names your file, and comes out before the gateway reads it.
-A start that refuses the spec prints that line too, then an `Error:` line that holds `Grand Central:` and the reason.
+About 100 lines come out at once.
+Look for the one that ends `Grand Central decides in process, by the policy spec policy.yaml`: the gateway has read your spec and taken it.
+A start that refuses the spec never prints that line: it ends with an `Error:` line that holds `Grand Central:` and the reason.
+
 Three other lines look wrong but are not:
 
 - "Workers initialized: 0 total, 0 healthy" comes before the workers register.
@@ -130,7 +130,8 @@ Three other lines look wrong but are not:
   Add `--prometheus-host 127.0.0.1` to keep it on that address.
 
 Wait for both "Activated" lines before you send a request: a request sent sooner meets only one worker.
-The gateway reads the spec once, at the start, so every edit needs a restart.
+
+The gateway watches the spec file: an edit takes force about a second after you save it, with no restart.
 The path `policy.yaml` is relative to the folder you start the gateway in.
 
 ## 5. Send a request and read its decision
@@ -173,7 +174,7 @@ Its main fields, shortened:
 | `decision.trace.top` | The scored workers. Round robin scores nothing, so it lists the chosen one at 0. |
 | `profile_name`, `picker_name`, `scorer_names` | The profile that decided, in the spec's own names. |
 
-Four more requests went to 39411, 39412, 39411 and 39412: round robin takes turns.
+Send the same request four more times, and read each one's decision the same way: they go to 39411, 39412, 39411 and 39412, because round robin takes turns.
 
 ## 6. Change one rule, and watch the decision change
 
@@ -181,19 +182,23 @@ A *routing key* is a value in the request, here a header, that keeps related req
 Make the key choose the worker: change three places of `policy.yaml`.
 
 ```diff
+ apiVersion: smg.policy/v1
+ generation: 1
++view:
++  routing_key:
++    sources:
++    - header: x-smg-routing-key
+ profiles:
+   round_robin:
+     filter:
+     - healthy
+     - not-overloaded
+     - not-tried
 -    score: []
 -    pick: round-robin
 +    score:
 +    - consistent-hash
 +    pick: best
- bindings:
- - match:
-     model: '*'
-     phase: []
-   profile: round_robin
-+  routing_key:
-+    sources:
-+    - header: x-smg-routing-key
 ```
 
 The whole file now reads:
@@ -201,6 +206,10 @@ The whole file now reads:
 ```yaml
 apiVersion: smg.policy/v1
 generation: 1
+view:
+  routing_key:
+    sources:
+    - header: x-smg-routing-key
 profiles:
   round_robin:
     filter:
@@ -213,23 +222,24 @@ profiles:
 bindings:
 - match:
     model: '*'
-    phase: []
   profile: round_robin
-  routing_key:
-    sources:
-    - header: x-smg-routing-key
 explain:
   sample: 1
 ```
 
-The `consistent-hash` scorer favours the worker that owns the key, and `best` picks the highest score.
-The `routing_key` block says where the key comes from, and it is needed.
+The `consistent-hash` scorer hashes each key to one worker, which *owns* that key, and scores the owner highest.
+The `best` picker takes the highest score.
+This ring [keeps a session on its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) by default.
+Set `session_key_keeps_overloaded_owner: false` to prefer a free worker.
+
+The `routing_key` block under `view` says where the key comes from, and it is needed.
 Without it the gateway starts with no complaint, but every score is 0 and a key keeps no worker.
 The profile keeps its old name, `round_robin`, only to keep the edit small.
 
-Restart: press Ctrl-C, then run the working line of step 4 again.
-The old gateway takes five seconds to stop, by its default for `--shutdown-settle-secs`, and holds its port until then.
-A restart empties the kept decisions: an id from before it answers 404 with `"No decision of that request id is in the ring"`.
+Save the file, and leave the gateway running.
+About a second later its log says `an edit of the policy spec file is in force`, with the number it now runs the spec under.
+An edit empties the kept decisions, as a restart does: an id from before it answers 404 with `"No decision of that request id is in the ring"`.
+The *ring* is the gateway's store of kept decisions: an older one leaves as new ones arrive.
 
 Send six requests with two keys in turn, and print each decision on one line:
 
@@ -260,6 +270,6 @@ To stop, press Ctrl-C in each terminal: the gateway stops after five seconds, a 
 |---|---|---|
 | Keep `--policy` with `--policy-spec` | The start fails, exit 2. | Take `--policy` out; the spec replaces it. |
 | Ask for a decision under the printed spec | 404 `EXPLAIN_SAMPLE_OFF` | Add `explain: { sample: 1 }`, then restart. |
-| Edit the spec while the gateway runs | Nothing changes. | Restart the gateway. |
-| Ask for an id from before a restart | 404 `DECISION_NOT_KEPT` | Send the request again. |
-| Use `consistent-hash` with no `routing_key` | It starts, and every score is 0. | Add the binding's three `routing_key` lines. |
+| Save a spec that the gateway refuses | The old spec keeps running, and one warning in the log gives the reason. | Fix the file, and save it again. |
+| Ask for an id from before an edit or a restart | 404 `DECISION_NOT_KEPT` | Send the request again. |
+| Use `consistent-hash` with no `routing_key` | It starts, and every score is 0. | Add the four `view` lines of step 6. |

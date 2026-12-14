@@ -19,9 +19,7 @@ use crate::{
         sticky_sessions::SessionVerdict,
         view::{Session, WorkerId},
     },
-    store::{
-        memory::turn::File, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord,
-    },
+    store::{DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
     tracking::lease::{Dispatch, Lease, LeaseId, Outcome, ReleaseReason, Side, TransportClass},
 };
 
@@ -31,10 +29,13 @@ const SECOND: Duration = Duration::from_secs(1);
 const PATIENCE: Duration = Duration::from_secs(10);
 
 impl MemoryStore {
-    /// The takes of the files' turns since the store was made, over every
-    /// file: a case asks it to show which read took a turn.
-    pub(crate) fn turn_takes(&self) -> usize {
-        self.files.iter().map(File::takes).sum()
+    /// Every file's turn, held, for a case outside the store's module:
+    /// the product's own [`Self::every_turn`], whose reach ends at that
+    /// module. The case takes under it what must take no turn. The witness
+    /// is the product's own assertion: where debug assertions are on, a
+    /// take of a turn by its holder panics (`turn::File::take`).
+    pub(crate) fn every_turn_held(&self) -> impl Sized + '_ {
+        self.every_turn()
     }
 }
 
@@ -94,7 +95,7 @@ fn issued(store: &MemoryStore, file: u8, record: LeaseRecord) -> LeaseId {
 /// Issues the pair of `record` and `side` at the first file: its id.
 fn issued_pair(store: &MemoryStore, record: LeaseRecord, side: DecodeSide) -> LeaseId {
     let _acting = DecisionSlot::new(0).enter();
-    let lease = store.issue_decided_pair(record, side, false, |_| ());
+    let lease = store.issue_decided_pair(record, side, (false, 0), |_| ());
     lease.expect("minted under the store's term").id
 }
 
@@ -117,6 +118,7 @@ fn done(side: Side) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
@@ -330,22 +332,6 @@ fn a_file_past_the_bound_of_a_turn_is_read_that_far_and_said() {
     }
     let (sides, left_out) = pairs.longest_on_file(most, None);
     assert_eq!((sides.len(), left_out), (4_096, true), "one pair past it");
-}
-
-#[test]
-fn the_read_takes_each_files_turn_once() {
-    let now = Instant::now();
-    let store = store(3);
-    for file in 0..3 {
-        issued(&store, file, single(1, 7, now));
-    }
-    for file in store.files.iter() {
-        file.clear_takes();
-    }
-    let (sides, _) = store.longest_on_file(8, None);
-    assert_eq!(sides.len(), 3);
-    let takes: Vec<usize> = store.files.iter().map(File::takes).collect();
-    assert_eq!(takes, [1, 1, 1], "one take a file");
 }
 
 /// The read holds one file's turn at a time: while it waits at the second
@@ -746,30 +732,36 @@ fn the_count_is_read_for_the_gateways_named_over_every_file() {
     assert_eq!(read(&[]), []);
 }
 
-/// The read takes each file's turn once for a run of the gateways named,
-/// and once more for each run behind it: a hold looks up
-/// [`GATEWAYS_A_TURN`] gateways at most. Where no gateway is named it
-/// takes no turn.
+/// The read answers every gateway named, past a run too: a hold looks up
+/// [`GATEWAYS_A_TURN`] gateways at most. One gateway past a run is named
+/// here, each with a lease on file, and each reads its lease. That the
+/// read lets the turn go between two runs is read by eye
+/// ([`MemoryStore::in_flight_by_gateway`]): no case counts its takes.
+///
+/// Where no gateway is named the read takes no turn. The case holds the
+/// turn of every file while it reads so. The witness is the product's own
+/// assertion: where debug assertions are on, a take of a turn by its
+/// holder panics (`turn::File::take`). A build without them asks nothing
+/// there: the read would wait for a turn its own thread holds.
 #[test]
-fn the_count_takes_a_files_turn_once_a_run_of_the_gateways_named() {
+fn the_count_answers_every_gateway_named_past_a_run_and_takes_no_turn_for_none() {
     let now = Instant::now();
     let store = store(3);
-    issued(&store, 0, single(1, 7, now));
-    let takes = |named: usize| {
-        let named = (1_u64..).take(named).map(|gateway| (GatewayId(gateway), 0));
-        let mut counts: FxHashMap<GatewayId, u32> = named.collect();
-        for file in store.files.iter() {
-            file.clear_takes();
-        }
-        store.in_flight_by_gateway(&mut counts);
-        let takes: Vec<usize> = store.files.iter().map(File::takes).collect();
-        (takes, counts.get(&GatewayId(1)).copied())
-    };
-    assert_eq!(takes(0), (vec![0, 0, 0], None), "no gateway, no turn");
-    assert_eq!(takes(1), (vec![1, 1, 1], Some(1)));
-    assert_eq!(takes(GATEWAYS_A_TURN), (vec![1, 1, 1], Some(1)), "one run");
-    let past = takes(GATEWAYS_A_TURN + 1);
-    assert_eq!(past, (vec![2, 2, 2], Some(1)), "one gateway past a run");
+    let named = GATEWAYS_A_TURN as u64 + 1;
+    for gateway in 1..=named {
+        issued(&store, 0, single(gateway, 7, now));
+    }
+    let mut counts: FxHashMap<GatewayId, u32> =
+        (1..=named).map(|gateway| (GatewayId(gateway), 0)).collect();
+    store.in_flight_by_gateway(&mut counts);
+    assert_eq!(counts.len(), GATEWAYS_A_TURN + 1);
+    let read = counts.values().filter(|leases| **leases == 1).count();
+    assert_eq!(read, GATEWAYS_A_TURN + 1, "one gateway past a run");
+    if cfg!(debug_assertions) {
+        let held = store.every_turn();
+        store.in_flight_by_gateway(&mut FxHashMap::default());
+        drop(held);
+    }
 }
 
 /// The read holds one file's turn at a time: while it waits at the second

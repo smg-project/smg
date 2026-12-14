@@ -9,6 +9,7 @@ use std::{
 use smg_worker::{
     identity::basic::Worker,
     kv_events::port::BatchOutcome,
+    load::inflight::WorkerLoadGuard,
     registry::{event::WorkerEvent, WorkerRegistry},
     worker::WorkerStatus as ObjectStatus,
 };
@@ -21,6 +22,7 @@ use super::{
     *,
 };
 use crate::{
+    engine::view::Role,
     store::{Signals, WorkerFacts, WorkerStatus},
     worker_host::{KvTables, Members},
 };
@@ -52,12 +54,21 @@ fn told(leader: &Replica) -> (MembershipChange, Option<WorkerRow>) {
     (change, row)
 }
 
+fn status_change(id: WorkerId, from: WorkerStatus, to: WorkerStatus) -> MembershipChange {
+    MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    }
+}
+
 /// The leader's last status write as its stream tells it: an event that
 /// names the row and holds none.
 fn told_status(leader: &Replica) -> MembershipChange {
     let told = leader.statuses();
     let &(id, from, to, _) = told.last().expect("a status write was told");
-    MembershipChange::StatusChanged { id, from, to }
+    status_change(id, from, to)
 }
 
 /// Hand `standby`'s holder one event, at the epoch `ahead` of the
@@ -78,8 +89,9 @@ fn follow(standby: &Replica, leader: &Replica) {
 /// Each event a leader tells is laid as it comes: the object stands
 /// when the event's write returns, and the standby's
 /// journal, its table and the object state one row, the leader's. A row
-/// changed in place keeps its object's id in the registry, a key's next
-/// life takes another id, and a removal takes the object out.
+/// changed in place keeps its object's id in the registry. So does a
+/// key's next life, which is laid in its old life's place, and a removal
+/// takes the object out.
 #[test]
 fn a_told_change_leaves_its_object_standing_and_one_row_in_three_places() {
     let (leader, standby) = (Replica::new(), Replica::new());
@@ -93,11 +105,11 @@ fn a_told_change_leaves_its_object_standing_and_one_row_in_three_places() {
     follow(&standby, &leader);
     assert_eq!(standby.one_row(A), leader.one_row(A));
     assert_eq!(standby.object(A), object, "in place");
-    // The key's next life: another id, and nothing of the old life.
+    // The key's next life: in its old life's place, under the object's id.
     leader.upsert(facts(2, "iron"));
     follow(&standby, &leader);
     assert_eq!(standby.one_row(A), leader.one_row(A));
-    assert_ne!(standby.object(A), object, "a next life");
+    assert_eq!(standby.object(A), object, "a next life, in its place");
     assert_eq!(standby.objects.len(), 1);
     // A removal: the object leaves with its row.
     let row = leader.one_row(A);
@@ -563,7 +575,7 @@ fn a_told_change_answers_whether_the_store_took_it() {
         .expect("the row stands")
         .id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     assert!(!hand(&standby, 2, status, None), "a status out of place");
     assert!(hand(&standby, 1, status, None), "a status");
     assert!(!hand(&standby, 1, status, None), "a status its row left");
@@ -587,12 +599,7 @@ fn a_told_status_is_on_the_object_when_the_event_returns() {
     follow(&standby, &leader);
     let id = standby.one_row(A).id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    hand(
-        &standby,
-        1,
-        MembershipChange::StatusChanged { id, from, to },
-        None,
-    );
+    hand(&standby, 1, status_change(id, from, to), None);
     let table = standby
         .objects
         .told_row_under(&standby.store, A)
@@ -650,7 +657,7 @@ fn a_followed_status_tells_the_journal_the_very_list_its_holder_handed() {
     let list = Some(Arc::clone(&handed));
     let landed = standby
         .store
-        .status_followed(at(epoch), epoch, id, from, to, list);
+        .status_followed(at(epoch), epoch, id, from, (to, false), list);
     assert!(landed, "the store took the status");
     let statuses = standby.statuses();
     let [(.., models)] = statuses.as_slice() else {
@@ -671,7 +678,7 @@ fn a_told_status_of_a_row_with_no_object_names_the_tables_models() {
     assert!(standby.object(A).is_none(), "no object stands");
     let id = standby.store.by_key(A).expect("the row stands").id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     assert!(hand(&standby, 1, status, None), "a status");
     let served: Arc<[String]> = facts(1, "gold").models.into();
     assert_eq!(standby.statuses(), [(id, from, to, served)]);
@@ -690,7 +697,7 @@ fn a_status_handed_with_a_row_fits_no_table() {
         .told_row_under(&standby.store, A)
         .expect("the row stands");
     let (id, from, to) = (row.id, WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     let epoch = standby.store.epoch() + 1;
     standby.store.follow(at(epoch), epoch, status, Some(row));
     assert_eq!(standby.store.epoch() + 1, epoch, "no write landed");
@@ -717,7 +724,7 @@ fn a_host_that_tells_no_entry_takes_a_told_status_behind_a_refresh() {
         .expect("the row stands")
         .id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     assert!(hand(&watcher, 1, status, None), "a status");
     let table = watcher.store.told().status(id);
     assert_eq!(table, Some(WorkerStatus::Ready));
@@ -763,7 +770,7 @@ fn a_refused_tell_leaves_the_object_at_the_status_its_row_holds() {
     // The same, with the new leader's word laid between the two.
     moves();
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let told = MembershipChange::StatusChanged { id: row, from, to };
+    let told = status_change(row, from, to);
     assert!(hand(&replica, 1, told, None));
     assert_eq!(refused(), None);
     assert_eq!(statuses(), (ObjectStatus::Ready, WorkerStatus::Ready));
@@ -798,7 +805,7 @@ fn a_tell_between_an_appliers_two_holds_leaves_object_and_table_at_one_status() 
         assert!(told.stands().is_some(), "the store takes the tell");
     });
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let told = MembershipChange::StatusChanged { id: row, from, to };
+    let told = status_change(row, from, to);
     assert!(hand(&standby, 1, told, None), "the leader's status lands");
     let registry = standby.objects.registry();
     let object = registry.get(&id).expect("it stands").status();
@@ -824,7 +831,7 @@ fn a_status_at_the_held_epoch_is_refused_though_it_names_the_status_its_row_hold
     follow(&standby, &leader);
     let id = standby.one_row(A).id;
     let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
-    let status = MembershipChange::StatusChanged { id, from, to };
+    let status = status_change(id, from, to);
     assert!(!hand(&standby, 0, status, None), "at the held epoch");
     assert_eq!(standby.one_row(A).status, WorkerStatus::Pending);
     assert_eq!(standby.store.epoch(), 1, "the store took nothing");
@@ -1195,50 +1202,439 @@ fn a_watch_snapshots_rows_have_their_objects_when_it_returns() {
     assert_eq!(objects.len(), 2);
 }
 
-/// A leader started anew numbers its workers anew, so its snapshot names
-/// each standing address under another id. The lay hands each address
-/// from the row that went to the row that takes it: between two writes of
-/// the registry a model that keeps its two workers never stands with
+/// A leader started anew numbers its workers anew, so its cut names each
+/// standing address under another id. Between two writes of the registry
+/// a model that keeps its two workers never stands with none. A restore
+/// hands each address from the row that went to the row that takes it. A
+/// watch's snapshot lays each row's object in the place of the one that
+/// stands at its address: the registry replaces two objects and removes
 /// none. A host that lets a model's tokenizer go with its last worker
-/// keeps it through such a snapshot.
+/// keeps it through such a cut.
 #[test]
-fn a_snapshot_that_names_every_address_under_a_new_id_leaves_no_model_with_no_worker() {
+fn a_cut_that_names_every_address_under_a_new_id_leaves_no_model_with_no_worker() {
+    for (name, lay) in LAYS {
+        let (told, watching) = (Replica::new(), Replica::new());
+        told.upsert(facts(1, "gold"));
+        told.upsert(WorkerFacts {
+            key: B.to_owned(),
+            engine: B.to_owned(),
+            ..facts(1, "gold")
+        });
+        let (store, objects) = (&watching.store, &watching.objects);
+        assert!(lay(objects, store, told.objects.checkpoint(&told.store)));
+        let registry = objects.registry();
+        assert_eq!(registry.len(), 2, "the model's two workers");
+        let mut events = registry.subscribe_events();
+        // The same two workers, as a leader that numbers them anew tells
+        // them.
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+        }
+        assert!(lay(objects, store, cut));
+        assert_eq!(registry.len(), 2, "each address under its new id");
+        // The registry's writes in their order: how many of the model's
+        // workers stand behind each, and how many objects it replaced.
+        let (mut order, mut standing, mut replaced) = (Vec::new(), 2_usize, 0);
+        while let Ok(event) = events.try_recv() {
+            match event {
+                WorkerEvent::Registered { .. } => standing += 1,
+                WorkerEvent::Removed { .. } => standing -= 1,
+                WorkerEvent::Replaced { .. } => {
+                    replaced += 1;
+                    continue;
+                }
+                WorkerEvent::StatusChanged { .. } => continue,
+            }
+            order.push(standing);
+        }
+        assert!(
+            order.iter().all(|&standing| standing >= 1),
+            "the model stood with no worker between two writes of {name}"
+        );
+        // A restore: a removal and a registration for one address, then
+        // for the other. A watch's snapshot: two replacements.
+        let handed_on = name == "a watch's snapshot";
+        let wanted = if handed_on {
+            (Vec::new(), 2)
+        } else {
+            (vec![1, 2, 1, 2], 0)
+        };
+        assert_eq!((order, replaced), wanted, "{name}");
+    }
+}
+
+/// A gateway counts a request on its worker's object, by a guard, from
+/// the request's placing to its end. A leader started anew names the
+/// worker's address under another id while the request runs. The object
+/// that stands for the address behind the snapshot reads that request,
+/// under the id the registry gave the address, and the guard's drop
+/// frees it there.
+#[test]
+fn a_request_in_flight_reads_on_the_object_that_stands_behind_a_snapshot_of_new_ids() {
     let (told, watching) = (Replica::new(), Replica::new());
     told.upsert(facts(1, "gold"));
-    told.upsert(WorkerFacts {
-        key: B.to_owned(),
-        engine: B.to_owned(),
-        ..facts(1, "gold")
-    });
     let (store, objects) = (&watching.store, &watching.objects);
     assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
     let registry = objects.registry();
-    assert_eq!(registry.len(), 2, "the model's two workers");
-    let mut events = registry.subscribe_events();
-    // The same two workers, as a leader that numbers them anew tells them.
+    let before = registry.get_by_url(A).expect("an object");
+    let named = registry.get_id_by_url_or_reservation(A);
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&before), None);
+    assert_eq!(before.load(), 1, "the request the guard counts");
+    // The same worker, as a leader that numbers it anew tells it.
     let mut cut = told.objects.checkpoint(&told.store);
     for row in &mut cut.rows {
         row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
     }
     assert!(objects.watch_from(store, cut));
-    assert_eq!(registry.len(), 2, "each address under its new id");
-    // The registry's writes in their order: how many of the model's
-    // workers stand behind each.
-    let (mut order, mut standing) = (Vec::new(), 2_usize);
+    let after = registry.get_by_url(A).expect("an object");
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    let renamed = registry.get_id_by_url_or_reservation(A);
+    assert_eq!(renamed, named, "the registry's id of the address");
+    assert_eq!(after.load(), 1, "the request in flight");
+    drop(in_flight);
+    assert_eq!((after.load(), before.load()), (0, 0), "its end");
+}
+
+/// A drain's mark that the snapshot does not tell does not pass to the row
+/// that takes its address under another id. The snapshot's row is its
+/// controller's word, laid as a registration of the address is: the
+/// registry tells one replacement and no status that leaves a drain, and
+/// the object stands in the status its row tells, as it did while the
+/// standing object was ended first. The count is handed on all the same.
+#[test]
+fn a_snapshot_of_new_ids_over_a_draining_object_lays_the_status_its_row_tells() {
+    let (told, watching) = (Replica::new(), Replica::new());
+    told.upsert(facts(1, "gold"));
+    let (store, objects) = (&watching.store, &watching.objects);
+    assert!(objects.watch_from(store, told.objects.checkpoint(&told.store)));
+    let registry = objects.registry();
+    let before = registry.get_by_url(A).expect("an object");
+    let stood = before.status();
+    assert_ne!(stood, ObjectStatus::Draining, "the row's own status");
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&before), None);
+    before.set_status(ObjectStatus::Draining);
+    let mut events = registry.subscribe_events();
+    let mut cut = told.objects.checkpoint(&told.store);
+    for row in &mut cut.rows {
+        row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+    }
+    assert!(objects.watch_from(store, cut));
+    let after = registry.get_by_url(A).expect("an object");
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    assert_eq!((after.status(), after.load()), (stood, 1));
+    let (mut replaced, mut left_a_drain) = (0, 0);
     while let Ok(event) = events.try_recv() {
         match event {
-            WorkerEvent::Registered { .. } => standing += 1,
-            WorkerEvent::Removed { .. } => standing -= 1,
-            WorkerEvent::Replaced { .. } | WorkerEvent::StatusChanged { .. } => continue,
+            WorkerEvent::Replaced { .. } => replaced += 1,
+            WorkerEvent::StatusChanged { old_status, .. } => {
+                left_a_drain += usize::from(old_status == ObjectStatus::Draining);
+            }
+            WorkerEvent::Registered { .. } | WorkerEvent::Removed { .. } => {}
         }
-        order.push(standing);
     }
-    assert!(
-        order.iter().all(|&standing| standing >= 1),
-        "the model stood with no worker between two writes"
-    );
-    // A removal and a registration for one address, then for the other.
-    assert_eq!(order, [1, 2, 1, 2]);
+    assert_eq!((replaced, left_a_drain), (1, 0), "a registration's write");
+    drop(in_flight);
+    assert_eq!(after.load(), 0, "its end");
+}
+
+/// The registry's events at a snapshot that names a standing address under
+/// another id, in their order. The row's object takes the standing one's
+/// running state at the registry's write, its status too, and the lay then
+/// writes the status the snapshot tells through the registry. So a
+/// subscriber is told one replacement, and one status behind it where the
+/// snapshot tells another: from the status that stood to the told one. A
+/// row the snapshot tells pending is no such row: it is admitted anew in
+/// the replacement itself, as a told next life that starts pending is, so
+/// its object reads pending there and no status follows. A drain the
+/// snapshot tells too stands as it is. One it does not tell is cleared
+/// with no event, so the status told behind it starts at `Pending`.
+#[test]
+fn a_snapshot_of_new_ids_tells_a_status_behind_the_replacement_where_it_tells_another() {
+    use WorkerStatus::{Draining, Pending, Ready};
+    type Told = (&'static str, Option<(ObjectStatus, ObjectStatus)>);
+    let replaced: Told = ("replaced", None);
+    let status = |from, to| -> Told { ("status", Some((from, to))) };
+    let (pending, ready) = (ObjectStatus::Pending, ObjectStatus::Ready);
+    // The status that stands, the one the snapshot tells with its
+    // object's reading of it, and the events.
+    let cases = [
+        (Ready, (Pending, pending), vec![replaced]),
+        (Ready, (Ready, ready), vec![replaced]),
+        (Draining, (Draining, ObjectStatus::Draining), vec![replaced]),
+        (
+            Draining,
+            (Ready, ready),
+            vec![replaced, status(pending, ready)],
+        ),
+    ];
+    for (stands, (tells, reads), wanted) in cases {
+        let (told, watching) = (Replica::new(), Replica::new());
+        told.upsert(facts(1, "gold"));
+        let (store, objects) = (&watching.store, &watching.objects);
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.status = stands;
+        }
+        assert!(objects.watch_from(store, cut));
+        let registry = objects.registry();
+        let mut events = registry.subscribe_events();
+        // The same worker, as a leader that numbers it anew tells it.
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+            row.status = tells;
+        }
+        assert!(objects.watch_from(store, cut));
+        let mut order = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            order.push(match event {
+                WorkerEvent::Registered { .. } => ("registered", None),
+                WorkerEvent::Removed { .. } => ("removed", None),
+                WorkerEvent::Replaced { .. } => replaced,
+                WorkerEvent::StatusChanged {
+                    old_status,
+                    new_status,
+                    ..
+                } => status(old_status, new_status),
+            });
+        }
+        assert_eq!(order, wanted, "{stands:?} stands, {tells:?} is told");
+        let laid = registry.get_by_url(A).expect("an object");
+        assert_eq!(laid.status(), reads, "the status told");
+    }
+}
+
+/// A row that a watcher's snapshot lays and tells pending has its probes
+/// counted anew, under another id and under its own. The lay hands the
+/// standing object's running state on, with what its probes counted, and
+/// the admission anew sets those counts to nothing in the same write. A
+/// cut trusts no held id: a row under one, at another revision, may be
+/// another life.
+#[test]
+fn a_snapshot_that_lays_a_row_pending_counts_its_probes_anew() {
+    // Whether the snapshot tells the row under its own id, at a later
+    // revision, or under another, as a leader that numbers it anew does.
+    for own in [false, true] {
+        let (told, watching) = (Replica::new(), Replica::new());
+        told.upsert(facts(1, "gold"));
+        let (store, objects) = (&watching.store, &watching.objects);
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.status = WorkerStatus::Ready;
+        }
+        assert!(objects.watch_from(store, cut));
+        let registry = objects.registry();
+        // What the standing object's probes counted: a failure and a
+        // pending probe.
+        let standing = registry.get_by_url(A).expect("an object");
+        let counted = standing.runtime_state().expect("its running state");
+        counted.consecutive_failures_increment();
+        counted.total_pending_probes_increment();
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            if own {
+                row.revision += 1;
+            } else {
+                row.id = WorkerId(row.id.0 ^ 0x5a5a_5a5a);
+            }
+            row.status = WorkerStatus::Pending;
+        }
+        assert!(objects.watch_from(store, cut));
+        let laid = registry.get_by_url(A).expect("an object");
+        assert_eq!(laid.status(), ObjectStatus::Pending, "the status told");
+        let state = laid.runtime_state().expect("its running state");
+        let counts = (state.consecutive_failures(), state.total_pending_probes());
+        assert_eq!(counts, (0, 0), "counted anew, under its own id: {own}");
+    }
+}
+
+/// A row that a watcher's snapshot lays again under its own id, at a later
+/// revision, and tells pending is admitted anew, and a drain's mark on its
+/// own object stands through that write. No other row hands on there, and
+/// the registry's admission anew leaves a draining worker as it reads. So
+/// the replacement reads draining, and the status the snapshot tells
+/// follows it. The mark is the status the row was told in, or one a
+/// removal wrote on the object. Its probes are counted anew all the same.
+#[test]
+fn a_snapshot_that_lays_its_own_row_pending_over_a_drain_tells_the_status_behind_it() {
+    // Whether the drain that stands is the status the row was told in, or
+    // a mark a removal wrote on its object.
+    for told_drain in [true, false] {
+        let (told, watching) = (Replica::new(), Replica::new());
+        told.upsert(facts(1, "gold"));
+        let (store, objects) = (&watching.store, &watching.objects);
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.status = if told_drain {
+                WorkerStatus::Draining
+            } else {
+                WorkerStatus::Ready
+            };
+        }
+        assert!(objects.watch_from(store, cut));
+        let registry = objects.registry();
+        let standing = registry.get_by_url(A).expect("an object");
+        if !told_drain {
+            standing.set_status(ObjectStatus::Draining);
+        }
+        assert_eq!(standing.status(), ObjectStatus::Draining, "a drain stands");
+        let counted = standing.runtime_state().expect("its running state");
+        counted.consecutive_failures_increment();
+        let mut events = registry.subscribe_events();
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.revision += 1;
+            row.status = WorkerStatus::Pending;
+        }
+        assert!(objects.watch_from(store, cut));
+        let mut order = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            order.push(match event {
+                WorkerEvent::Registered { .. } => ("registered", None),
+                WorkerEvent::Removed { .. } => ("removed", None),
+                WorkerEvent::Replaced { .. } => ("replaced", None),
+                WorkerEvent::StatusChanged {
+                    old_status,
+                    new_status,
+                    ..
+                } => ("status", Some((old_status, new_status))),
+            });
+        }
+        let left_the_drain = Some((ObjectStatus::Draining, ObjectStatus::Pending));
+        let wanted = [("replaced", None), ("status", left_the_drain)];
+        assert_eq!(order, wanted, "a told drain: {told_drain}");
+        let laid = registry.get_by_url(A).expect("an object");
+        assert!(!Arc::ptr_eq(&standing, &laid), "another object");
+        assert_eq!(laid.status(), ObjectStatus::Pending, "the status told");
+        let state = laid.runtime_state().expect("its running state");
+        assert_eq!(state.consecutive_failures(), 0, "counted anew");
+    }
+}
+
+/// A told next life is laid as a snapshot of new ids lays its row: in the
+/// place of the object that stands at its address. A gateway counts a
+/// request on that object, by a guard, and its leader tells the worker's
+/// next life while the request runs. The object that stands behind the
+/// event reads the request, under the id the registry gave the address:
+/// the registry replaced one object and removed none. The guard's drop
+/// frees the request there.
+#[test]
+fn a_request_in_flight_reads_on_the_object_that_stands_behind_a_told_next_life() {
+    let (leader, watching) = (Replica::new(), Replica::new());
+    leader.upsert(facts(1, "gold"));
+    follow(&watching, &leader);
+    let registry = watching.objects.registry();
+    let before = registry.get_by_url(A).expect("an object");
+    let named = registry.get_id_by_url_or_reservation(A);
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&before), None);
+    assert_eq!(before.load(), 1, "the request the guard counts");
+    let mut events = registry.subscribe_events();
+    // The worker's next life, as its leader tells it.
+    leader.upsert(facts(2, "gold"));
+    follow(&watching, &leader);
+    assert_eq!(watching.one_row(A), leader.one_row(A));
+    let after = registry.get_by_url(A).expect("an object");
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    let renamed = registry.get_id_by_url_or_reservation(A);
+    assert_eq!(renamed, named, "the registry's id of the address");
+    assert_eq!(after.load(), 1, "the request in flight");
+    let (mut replaced, mut others) = (0, 0);
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkerEvent::Replaced { .. } => replaced += 1,
+            WorkerEvent::Registered { .. }
+            | WorkerEvent::Removed { .. }
+            | WorkerEvent::StatusChanged { .. } => others += 1,
+        }
+    }
+    assert_eq!((replaced, others), (1, 0), "one replacement");
+    drop(in_flight);
+    assert_eq!((after.load(), before.load()), (0, 0), "its end");
+}
+
+/// A drain's mark that a told next life does not tell does not pass to
+/// it. The mark is a removal's, pinned to the object that stood. The next
+/// life's row is its leader's word, laid as a registration of the address
+/// is: the registry tells one replacement and no status that leaves a
+/// drain, and the object stands in the status its row tells. The count is
+/// handed on all the same.
+#[test]
+fn a_told_next_life_over_a_draining_object_lays_the_status_its_row_tells() {
+    let (leader, watching) = (Replica::new(), Replica::new());
+    leader.upsert(facts(1, "gold"));
+    follow(&watching, &leader);
+    let registry = watching.objects.registry();
+    let before = registry.get_by_url(A).expect("an object");
+    let stood = before.status();
+    assert_ne!(stood, ObjectStatus::Draining, "the row's own status");
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&before), None);
+    before.set_status(ObjectStatus::Draining);
+    let mut events = registry.subscribe_events();
+    leader.upsert(facts(2, "gold"));
+    follow(&watching, &leader);
+    let after = registry.get_by_url(A).expect("an object");
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    assert_eq!((after.status(), after.load()), (stood, 1));
+    let (mut replaced, mut left_a_drain) = (0, 0);
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkerEvent::Replaced { .. } => replaced += 1,
+            WorkerEvent::StatusChanged { old_status, .. } => {
+                left_a_drain += usize::from(old_status == ObjectStatus::Draining);
+            }
+            WorkerEvent::Registered { .. } | WorkerEvent::Removed { .. } => {}
+        }
+    }
+    assert_eq!((replaced, left_a_drain), (1, 0), "a registration's write");
+    drop(in_flight);
+    assert_eq!(after.load(), 0, "its end");
+}
+
+/// Another worker's next life, told a follower, reads pending at its
+/// replacement. The follower's object stands ready, by its leader's
+/// connect signal, with a request in flight. The leader tells the key's
+/// next life as another worker, which starts pending. The registry tells
+/// one replacement and no status, ahead of it or behind it: the object
+/// the replacement tells reads pending. The request in flight counts on.
+#[test]
+fn a_told_next_life_of_another_worker_reads_pending_at_its_replacement() {
+    type Told = (&'static str, Option<(ObjectStatus, ObjectStatus)>);
+    let (leader, watching) = (Replica::new(), Replica::new());
+    let id = leader.upsert(facts(1, "gold")).expect("registered").id();
+    follow(&watching, &leader);
+    leader.objects.connect_row(&leader.store, id, 1);
+    assert!(hand(&watching, 1, told_status(&leader), None));
+    let registry = watching.objects.registry();
+    let before = registry.get_by_url(A).expect("an object");
+    assert_eq!(before.status(), ObjectStatus::Ready, "as its leader told");
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&before), None);
+    let mut events = registry.subscribe_events();
+    // Another worker under the key: the role moved.
+    leader.upsert(WorkerFacts {
+        role: Role::Decode,
+        ..facts(2, "gold")
+    });
+    follow(&watching, &leader);
+    let after = registry.get_by_url(A).expect("an object");
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    assert_eq!((after.status(), after.load()), (ObjectStatus::Pending, 1));
+    let mut told: Vec<Told> = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        told.push(match event {
+            WorkerEvent::Registered { .. } => ("registered", None),
+            WorkerEvent::Removed { .. } => ("removed", None),
+            WorkerEvent::Replaced { .. } => ("replaced", None),
+            WorkerEvent::StatusChanged {
+                old_status,
+                new_status,
+                ..
+            } => ("status", Some((old_status, new_status))),
+        });
+    }
+    assert_eq!(told, [("replaced", None)]);
+    drop(in_flight);
+    assert_eq!(after.load(), 0, "its end");
 }
 
 /// A row the snapshot drops can hold an object the registry holds no
@@ -1495,7 +1891,7 @@ fn a_follower_of_a_recovery_reads_the_new_engine_id_ahead_of_the_ready_status() 
     // event is the follower's object ready with the id the engine left.
     let (from, to) = (WorkerStatus::NotReady, WorkerStatus::Ready);
     let relabelled = MembershipChange::Relabelled { id: row };
-    let readied = MembershipChange::StatusChanged { id: row, from, to };
+    let readied = status_change(row, from, to);
     let told = [
         (relabelled, (not_ready, engine("engine-2"))),
         (readied, (ready, engine("engine-2"))),

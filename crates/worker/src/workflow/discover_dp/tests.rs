@@ -707,3 +707,202 @@ async fn a_worker_that_is_not_local_is_skipped() {
     );
     assert!(ctx.data.dp_info.is_none());
 }
+
+/// Revoking a plaintext `InferencePool` policy while the vLLM DP fallback's
+/// `connect_grpc` is in flight must abort before sending `get_loads` and fail
+/// `DiscoverDpInfoStep` with a non-retryable `POOL_TLS_SUPERSEDED` error.
+#[tokio::test]
+async fn grpc_vllm_dp_fallback_aborts_before_get_loads_when_policy_revoked_during_connect() {
+    use std::collections::HashSet;
+
+    use crate::{
+        common_proto::KvEventBatch,
+        connection::{
+            backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+            http_client::WorkerHttpClientCache,
+        },
+        inference_pool::{
+            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
+        },
+        labels::DISCOVERY_PROVIDER_LABEL,
+        test_support::WorkerRegistry,
+        worker::{ProfileOptions, WorkerLoadResponse},
+    };
+
+    #[derive(Debug)]
+    struct CountingLoadEngine {
+        load_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EngineConnection for CountingLoadEngine {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
+            Err(tonic::Status::unimplemented(
+                "must not be called after policy revocation",
+            ))
+        }
+
+        async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: u64,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_load_records(
+            &self,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    #[derive(Debug)]
+    struct RevokingConnector {
+        registry: Arc<PoolBackendTlsRegistry>,
+        load_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EngineConnector for RevokingConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.registry
+                .replace_snapshot(HashMap::new(), HashSet::new());
+            Ok(Arc::new(CountingLoadEngine {
+                load_calls: Arc::clone(&self.load_calls),
+            }))
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("a gRPC connector".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct RevokingHost {
+        inner: Arc<ProbingHost>,
+        connector: Arc<dyn EngineConnector>,
+    }
+
+    impl WorkflowHost for RevokingHost {
+        type Generation = <ProbingHost as WorkflowHost>::Generation;
+        type RegistrationNotes = ();
+
+        fn worker_registry(&self) -> &Arc<WorkerRegistry> {
+            self.inner.worker_registry()
+        }
+
+        fn worker_client_cache(&self) -> &WorkerHttpClientCache {
+            self.inner.worker_client_cache()
+        }
+
+        fn registration_settings(&self) -> &RegistrationSettings {
+            self.inner.registration_settings()
+        }
+
+        fn engine_connector(&self) -> Arc<dyn EngineConnector> {
+            Arc::clone(&self.connector)
+        }
+
+        fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+            self.inner.pool_backend_tls().get(key)
+        }
+
+        fn pool_backend_tls_registry(&self) -> Option<Arc<PoolBackendTlsRegistry>> {
+            Some(Arc::clone(self.inner.pool_backend_tls()))
+        }
+    }
+
+    let inner = ProbingHost::new(false, ScriptedConnector::default());
+    let pool_key = InferencePoolKey::new("ml", "grpc-pool").unwrap();
+    inner
+        .pool_backend_tls()
+        .replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(inner.pool_backend_tls()), pool_key);
+
+    let load_calls = Arc::new(AtomicUsize::new(0));
+    let connector: Arc<dyn EngineConnector> = Arc::new(RevokingConnector {
+        registry: Arc::clone(inner.pool_backend_tls()),
+        load_calls: Arc::clone(&load_calls),
+    });
+    let host = Arc::new(RevokingHost { inner, connector });
+
+    let mut spec = WorkerSpec::new("grpc://10.0.0.9:50051");
+    spec.dp_size = Some(2);
+    spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    spec.labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/grpc-pool".to_string());
+
+    let mut data = WorkerRegistrationWorkflowData::new(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&host),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Grpc);
+    data.detected_runtime_type = Some("vllm".to_string());
+    data.pool_tls_policy_guard = Some(guard);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+    let err = DiscoverDpInfoStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("revoking plaintext during vLLM DP fallback connect must fail closed");
+    assert!(err.to_string().contains(POOL_TLS_SUPERSEDED), "{err}");
+    assert!(
+        !<DiscoverDpInfoStep as StepExecutor<WorkerRegistrationWorkflowData<RevokingHost>>>::is_retryable(
+            &DiscoverDpInfoStep,
+            &err
+        ),
+        "superseded error in DiscoverDpInfoStep must be non-retryable"
+    );
+    assert_eq!(
+        load_calls.load(Ordering::SeqCst),
+        0,
+        "get_loads RPC must never be sent after mid-connect policy revocation"
+    );
+}

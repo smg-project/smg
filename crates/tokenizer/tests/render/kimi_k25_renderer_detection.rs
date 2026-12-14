@@ -362,3 +362,32 @@ fn the_tokenizer_hands_the_encoder_the_tools_key_sorted() {
         "{rendered}"
     );
 }
+
+/// A required list that names a property many times reads as the list naming
+/// it once, and a reference to a definition writes the definition's name.
+#[test]
+fn encoder_reads_a_repeated_required_name_and_a_reference_as_written_once() {
+    let tools = |required: Value| {
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {"D": {"type": "string"}},
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "b": {"$ref": "#/$defs/D"},
+                        "c": {"$ref": "#/$defs/D"}
+                    },
+                    "required": required
+                }
+            }
+        }])
+    };
+    let render = |tools: Value| encode_tools_to_typescript(tools.as_array().unwrap());
+    let repeated = render(tools(json!(vec!["a"; 64]))).expect("a TypeScript text");
+    assert_eq!(Some(repeated.clone()), render(tools(json!(["a"]))));
+    assert!(repeated.contains("  a: number,\n"), "{repeated}");
+    assert!(repeated.contains("  b?: D,\n"), "{repeated}");
+}

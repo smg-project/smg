@@ -94,8 +94,6 @@ CRATES = (
     crate("smg-service-discovery", "crates/service_discovery", "smg-service-discovery"),
     crate("smg-mm-rdma", "crates/mm_rdma", "smg-mm-rdma"),
     crate("engine-zmq-client", "crates/engine_zmq_client", "engine-zmq-client"),
-    crate("reasoning-parser", "crates/reasoning_parser", "reasoning-parser"),
-    crate("tool-parser", "crates/tool_parser", "tool-parser"),
     crate("smg-symphony", "crates/symphony", "smg-symphony"),
     crate("smg-response-template", "crates/response_template", "smg-response-template"),
     crate("wfaas", "crates/workflow", "wfaas"),

@@ -1,4 +1,4 @@
-//! The store ingress (design 3, 5.1 and appendix A): the entries through
+//! The store ingress (design 10.1): the entries through
 //! which the controller's store is fed.
 //!
 //! The store holds what a decision reads and nothing a request path writes:

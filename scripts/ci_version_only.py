@@ -47,7 +47,7 @@ VERSION_LINES = {
     "helm": re.compile(rf'^((?:version|appVersion):\s*"?)({VERSION.pattern})("?\s*)$'),
     "workflow": re.compile(rf"^(\s*SMG_RELEASE_TAG:\s*v)({VERSION.pattern})(\s*)$"),
 }
-# A dependency pinned by version in an inline table, `tool-parser = { version = "1.10.1", path =
+# A dependency pinned by version in an inline table, `smg-symphony = { version = "1.10.1", path =
 # ... }`: a version line when the key is a workspace crate's (the root manifest's pins, a crate's
 # dependency on a sibling); a third-party dependency's pin is a dependency moved.
 PIN_LINE = re.compile(

@@ -43,7 +43,7 @@ pub(crate) fn encode_plan_in(
           }},
           "bindings": [
             {{ "plan": "epd",
-              "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }} }}
+              "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }} }}
           ]
         }}"#
     );
@@ -60,20 +60,23 @@ pub(crate) fn encode_plan() -> AppliedSpec {
 }
 
 /// What a member of the cases states beside its role: the wires it is
-/// dialed on, the one gateway that dials it where one alone does, and
-/// whether it states its end of the encode handoff.
+/// dialed on, the one gateway that dials it where one alone does, whether
+/// it states its end of the encode handoff, and whether it takes images.
 #[derive(Clone, Copy)]
 pub(crate) struct Stated {
     pub(crate) wires: WireModes,
     pub(crate) only: Option<GatewayId>,
     pub(crate) pushes: bool,
+    pub(crate) vision: bool,
 }
 
-/// A member every gateway dials on the HTTP wire, with its end stated.
+/// A member every gateway dials on the HTTP wire, with its end stated,
+/// that takes no images.
 pub(crate) const PUSHING: Stated = Stated {
     wires: WireModes::HTTP,
     only: None,
     pushes: true,
+    vision: false,
 };
 
 /// A ready member `name` of `model` in `role` that states `stated`,
@@ -104,10 +107,22 @@ pub(crate) fn member_stating(
     store: &MemoryStore,
     objects: &Objects<Members>,
     model: &str,
+    member: (&str, Role),
+    stated: Stated,
+    demands: DemandFacts<()>,
+) -> WorkerId {
+    written_ready(store, objects, member_facts(model, member, stated, demands))
+}
+
+/// The facts [`member_stating`] writes of its member. A case that states
+/// more of a member, as an encoder that processes references, changes
+/// them and writes them itself ([`written_ready`]).
+pub(crate) fn member_facts(
+    model: &str,
     (name, role): (&str, Role),
     stated: Stated,
-    demands: DemandFacts,
-) -> WorkerId {
+    demands: DemandFacts<()>,
+) -> WorkerFacts {
     let key = format!("http://{name}:8000");
     let encode = match role {
         Role::Encode | Role::Prefill if stated.pushes => EncodeOffer {
@@ -120,7 +135,7 @@ pub(crate) fn member_stating(
         },
         _ => EncodeOffer::default(),
     };
-    let facts = WorkerFacts {
+    WorkerFacts {
         key: key.clone(),
         engine: key,
         engine_kind: "one".to_owned(),
@@ -132,10 +147,10 @@ pub(crate) fn member_stating(
         max_running: Some(4),
         reachable_from: stated.only.map_or(Reachability::Any, Reachability::Gateway),
         encode,
+        vision: stated.vision,
         demand_facts: demands,
         ..WorkerFacts::default()
-    };
-    written_ready(store, objects, facts)
+    }
 }
 
 /// The `n`th encode request's frame for `model`: a frame of the encode
@@ -460,14 +475,15 @@ async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
             "encoders": { "filter": ["healthy"], "pick": "random" },
             "sides": { "filter": ["healthy"], "pick": "worded" }
           },
+          "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
           "bindings": [
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
-              "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } }
+              "profile": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
+              "sessions": "sticky" }
           ]
         }"#;
         let mut document: PolicySpec = serde_json::from_str(document).expect("a document");
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the plan's rule");
         (rule.assignment, rule.rule_placed) = (Assignment::Delegate, kept);
         let digest = document.digest().expect("the document digests");

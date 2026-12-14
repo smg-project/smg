@@ -41,6 +41,11 @@ SCHEMA = CHART / "values.schema.json"
 ROUTER_TEMPLATE = CHART / "templates" / "deployment-router.yaml"
 # The discovery crate's Consul provider, which reads Consul's own variables.
 CONSUL_PROVIDER = REPO / "crates" / "service_discovery" / "src" / "consul.rs"
+# The opt-in Rust-only Gateway API CLI arguments.
+GATEWAY_API_CONFIG = REPO / "model_gateway" / "src" / "gateway_api" / "config.rs"
+# Chart examples that target the Rust binary entrypoint directly with opt-in
+# `--features gateway-api` flags not exposed by the Python launcher.
+RUST_GATEWAY_API_EXAMPLES = {"with-gateway-api.yaml"}
 # The chart needs Kubernetes >= 1.26 and `helm template` checks it against
 # its default version, which older helm releases put below that.
 KUBE_VERSION = "1.30.0"
@@ -144,8 +149,13 @@ def test_oracle_variables_are_read_by_the_launcher(monkeypatch):
     )
 
 
-def helm_template(settings: tuple[str, ...], files: tuple[Path, ...] = (), chart: Path = CHART):
-    command = ["helm", "template", "smg", str(chart), "--kube-version", KUBE_VERSION]
+def helm_template(
+    settings: tuple[str, ...],
+    files: tuple[Path, ...] = (),
+    chart: Path = CHART,
+    release: str = "smg",
+):
+    command = ["helm", "template", release, str(chart), "--kube-version", KUBE_VERSION]
     # Pinned so the render never follows the kube context (in a cluster, the pod's own namespace).
     command += ["--namespace", "default"]
     for file in files:
@@ -748,11 +758,35 @@ def test_mesh_without_peer_urls_keeps_finding_its_peers_through_kubernetes():
             "app.kubernetes.io/component=worker",
             "--router-selector",
             "app.kubernetes.io/component=router",
+            "app.kubernetes.io/instance=smg",
             "--service-discovery-namespace",
             "default",
         ],
     )
     assert "--discovery-provider" not in args
+
+
+@needs_helm
+def test_mesh_without_peer_urls_finds_the_routers_of_its_own_release():
+    """The release is named apart from the chart, so the selector's
+    instance is the release's name and not the chart's."""
+    completed = helm_template(MESH, release="east")
+    assert completed.returncode == 0, completed.stderr
+    (router,) = [
+        document
+        for document in yaml.safe_load_all(completed.stdout)
+        if document and document["kind"] == "StatefulSet"
+    ]
+    assert router["metadata"]["name"] == "east-smg-router"
+    pod = router["spec"]["template"]
+    # The release's own routers only, not another release's in the namespace.
+    selector = launcher_args(pod["spec"]["containers"][0]["args"]).router_selector
+    assert selector == {
+        "app.kubernetes.io/component": "router",
+        "app.kubernetes.io/instance": "east",
+    }
+    # Every router pod of the release carries what the selector names.
+    assert selector.items() <= pod["metadata"]["labels"].items()
 
 
 @needs_helm
@@ -859,11 +893,75 @@ def test_chart_workers_without_discovery_are_passed_as_worker_urls():
     )
 
 
+def gateway_api_rust_flags() -> dict[str, bool]:
+    """Map each ``--gateway-*`` flag in ``GatewayApiArgs`` to whether it takes a value."""
+    text = GATEWAY_API_CONFIG.read_text()
+    match = re.search(r"pub struct GatewayApiArgs \{(.*?)\n\}", text, re.DOTALL)
+    assert match is not None, f"GatewayApiArgs struct not found in {GATEWAY_API_CONFIG}"
+    flags: dict[str, bool] = {}
+    pattern = re.compile(
+        r'#\[arg\([^)]*long\s*=\s*"([^"]+)"[^)]*\)\]\s*pub\s+\w+\s*:\s*([^,\n]+)',
+        re.DOTALL,
+    )
+    for flag_name, field_type in pattern.findall(match.group(1)):
+        flags[f"--{flag_name}"] = field_type.strip() != "bool"
+    assert flags, f"no #[arg(long = ...)] flags found in {GATEWAY_API_CONFIG}"
+    return flags
+
+
+def strip_rust_gateway_api_args(args: list[str]) -> tuple[list[str], list[str]]:
+    """Strip and validate Rust-only ``--gateway-*`` flags against ``GatewayApiArgs``."""
+    known = gateway_api_rust_flags()
+    remaining: list[str] = []
+    matched: list[str] = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        flag, has_eq, value = token.partition("=")
+        if flag.startswith("--gateway-"):
+            assert flag in known, f"unknown Gateway API flag: {flag}"
+            takes_value = known[flag]
+            if takes_value:
+                if has_eq:
+                    assert value, f"{flag} requires a non-empty value"
+                else:
+                    has_next = idx + 1 < len(args) and not args[idx + 1].startswith("-")
+                    assert has_next, f"{flag} requires a value"
+                    idx += 1
+            else:
+                assert not has_eq, f"boolean flag {flag} does not accept '='"
+            matched.append(flag)
+        else:
+            remaining.append(token)
+        idx += 1
+    return remaining, matched
+
+
 @needs_helm
 @pytest.mark.parametrize("example", EXAMPLES, ids=[example.name for example in EXAMPLES])
 def test_every_example_renders_arguments_the_launcher_parses(example, tmp_path):
     _, documents = render(files=(example,))
-    launcher_args(with_readable_files(router_container(documents)["args"], tmp_path))
+    args = with_readable_files(router_container(documents)["args"], tmp_path)
+    if example.name in RUST_GATEWAY_API_EXAMPLES:
+        if not (REPO / "Cargo.toml").exists():
+            pytest.skip("Rust sources are not in this checkout")
+        args, gw_flags = strip_rust_gateway_api_args(args)
+        assert "--gateway-api" in gw_flags
+    launcher_args(args)
+
+
+@needs_chart
+@needs_rust_sources
+def test_gateway_api_example_flags_match_rust_cli():
+    """Gateway API example extraArgs match the Rust ``GatewayApiArgs`` CLI."""
+    for name in sorted(RUST_GATEWAY_API_EXAMPLES):
+        values = yaml.safe_load((CHART / "examples" / name).read_text())
+        extra_args = values["router"]["extraArgs"]
+        remaining, gw_flags = strip_rust_gateway_api_args(extra_args)
+        assert not remaining, f"unexpected non-Gateway-API extraArgs in {name}: {remaining}"
+        assert "--gateway-api" in gw_flags
+        assert "--gateway-name" in gw_flags
+        assert "--gateway-lease-name" in gw_flags
 
 
 def launcher_policies() -> list[str]:
@@ -1641,10 +1739,10 @@ def services(documents: list[dict]) -> dict[str, dict]:
 
 
 @needs_helm
-def test_an_admin_host_without_an_admin_port_is_refused_at_render():
-    """A host without the port fails at the gateway's start; the chart refuses
-    it where the values are written."""
-    assert "router.adminPort" in render_error("router.adminHost=0.0.0.0")
+def test_an_admin_host_without_an_admin_port_renders_as_no_host():
+    """A host without the port renders what no host renders: --admin-host goes
+    out only with --admin-port, so the gateway never reads a host alone."""
+    assert render("router.adminHost=0.0.0.0")[0] == render()[0]
 
 
 LISTENER_PORT_KEYS = ("router.port", "router.metrics.port", "router.mesh.port")
@@ -2001,17 +2099,35 @@ def test_admission_config_maps_mount_whole_and_render_their_flags():
             "router.priorityScheduler.configMap.name=smg-scheduler",
             "router.priorityScheduler.enabled",
         ),
-        (
-            "router.tenantRateLimit.configMap.name=smg-rate-limit",
-            "router.tenantRateLimit.enabled",
-        ),
     ],
 )
 def test_admission_config_the_gateway_would_refuse_or_ignore_is_refused_at_render(setting, words):
     """The rate limit enabled without its YAML fails at the gateway's start,
-    and a limits or scheduler table without its flag is ignored with a
-    warning; the chart refuses all three where the values are written."""
+    and a scheduler table without the scheduler is ignored with a warning;
+    the chart refuses both where the values are written."""
     assert words in render_error(setting)
+
+
+@needs_helm
+def test_a_rate_limit_config_map_without_the_flag_renders_its_file_alone():
+    """Values may name the limits ConfigMap ahead of the flag: it is mounted
+    and its file flag renders without --tenant-rate-limit-enabled, which the
+    gateway reads as the limit off."""
+    _, documents = render("router.tenantRateLimit.configMap.name=smg-rate-limit")
+    pod = router_pod(documents)
+    args = pod["spec"]["containers"][0]["args"]
+    assert "--tenant-rate-limit-enabled" not in args
+    assert (
+        args[args.index("--tenant-rate-limit-config") + 1] == "/etc/smg/rate-limit/rate-limit.yaml"
+    )
+    mounts = {m["name"]: m for m in pod["spec"]["containers"][0]["volumeMounts"]}
+    assert mounts["rate-limit"] == {
+        "name": "rate-limit",
+        "mountPath": "/etc/smg/rate-limit",
+        "readOnly": True,
+    }
+    volumes = {v["name"]: v for v in pod["spec"]["volumes"]}
+    assert volumes["rate-limit"] == {"name": "rate-limit", "configMap": {"name": "smg-rate-limit"}}
 
 
 @needs_helm

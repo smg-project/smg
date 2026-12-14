@@ -13,7 +13,7 @@ use std::sync::Arc;
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
-use crate::tagged::value::{below, Kind};
+use crate::tagged::value::{below, parameter_below, Kind};
 
 #[cfg(test)]
 thread_local! {
@@ -130,14 +130,22 @@ impl Declared {
         Kind::of(root, schema)
     }
 
-    /// Whether `function` declares a value at `path` below its parameters, whatever its kind,
-    /// read as [`Self::kind_at`] reads a path: a parameter, or a property of an object inside
-    /// one. It folds the walk itself, so `kind_at`, asked at every element, keeps no helper on
-    /// its path.
+    /// Whether `function` declares a value at `path` below its parameters, whatever its kind:
+    /// the first segment is a parameter, a property of the object a call's arguments are, so a
+    /// function whose parameters are a list declares none; a later segment is read as
+    /// [`Self::kind_at`] reads it, a property of an object or the items of a list. It folds the
+    /// walk itself, so `kind_at`, asked at every element, keeps no helper on its path.
     pub(crate) fn declares_at(&self, function: &str, path: &[&str]) -> bool {
         self.schema(function).is_some_and(|root| {
-            path.iter()
-                .try_fold(root, |schema, segment| below(root, schema, segment))
+            let Some((parameter, inside)) = path.split_first() else {
+                return true;
+            };
+            parameter_below(root, parameter)
+                .and_then(|schema| {
+                    inside
+                        .iter()
+                        .try_fold(schema, |schema, segment| below(root, schema, segment))
+                })
                 .is_some()
         })
     }

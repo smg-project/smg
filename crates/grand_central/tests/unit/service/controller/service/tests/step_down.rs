@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::service::controller::{
-    election::tests::Said, replication::tests::Stood, service::successor, standby::synced_within,
+    replication::{election::tests::Said, standby::synced_within, tests::Stood},
+    service::successor,
 };
 
 /// A candidate alone over its lease and the shared state over it, with a

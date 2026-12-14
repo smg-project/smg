@@ -276,6 +276,25 @@ impl MediaPlan {
         &self.parts
     }
 
+    /// Clear per-item `detail` overrides on every image and video part.
+    ///
+    /// Used when forwarding to a model whose spec ignores `detail` or to a
+    /// worker-only / audio-carrying model whose fleet cannot apply
+    /// `MediaRef.detail` and the router cannot preprocess the request either,
+    /// so the wire omits `detail` instead of triggering a worker refusal.
+    pub(crate) fn clear_detail(&mut self) {
+        for part in &mut self.parts {
+            match part {
+                MediaContentPart::ImageUrl { detail, .. }
+                | MediaContentPart::ImageBase64 { detail, .. }
+                | MediaContentPart::VideoUrl { detail, .. } => {
+                    *detail = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Record the spec's answer (see [`PlaceholderTokens::language_model_reads_grids`]).
     pub(crate) fn set_language_model_reads_grids(&mut self, reads: bool) {
         self.language_model_reads_grids = reads;

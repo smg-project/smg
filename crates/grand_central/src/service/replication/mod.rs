@@ -1,4 +1,4 @@
-//! Replication to standbys (design 5.4): the log of the store's replicated
+//! Replication to standbys (design 10.3): the log of the store's replicated
 //! writes, which a standby follows to become the leader's twin.
 //!
 //! One invariant: **the log is the store's own history.** Every replicated
@@ -44,8 +44,8 @@
 //! a cut ([`StoreCheckpoint`](crate::store::StoreCheckpoint): the rows and
 //! the log's place, as one).
 //!
-//! The stream that serves the log to a standby, the standby that follows
-//! it and the watch are later steps of the controller.
+//! The controller serves this log to a standby (`Replicate`) and to a
+//! watcher (`WatchWorkers`).
 
 #[cfg(test)]
 #[path = "../../../tests/unit/service/replication/entries.rs"]

@@ -44,8 +44,8 @@
 //! is held by this rule too ([`PairLists::sides_meeting`]), and its
 //! encoders by the engine's encode pass ([`super::encode`]).
 //!
-//! **A binding's labels.** A pair whose binding lists labels
-//! (`match.labels`) is held to them a side at a time, ahead of its demand:
+//! **A binding's labels.** A pair whose binding lists `labels`
+//! is held to them a side at a time, ahead of its demand:
 //! each side to the places of its list whose worker carries every label,
 //! among the places its host states for the side ([`Beside::carrying`]).
 //! The places are the list's own cut, made once a list. A side the labels
@@ -92,21 +92,9 @@
 //! the stock maker keeps eight places of a list in the list itself and a
 //! longer list on the heap.
 //!
-//! **Who holds the prompt.** A side whose phase reads affinity is handed
-//! its own list's column for the decision: what each worker of the side
-//! holds of the request, by the host's index of cache events and by the
-//! record of sent prefixes, read at the side's phase. The record is read
-//! by the side's own profile's word of it: for every worker where that
-//! profile reads sent prefixes alone. Behind a pick its profile is told
-//! of, each side's record keeps where the prompt went. One function reads
-//! the two columns and writes the two records around the decision
-//! ([`overlap::decide_by_columns`]). A pair's first pick
-//! states what its prefill holds of the request, by the prefills' column
-//! ([`overlap::state`]): a host observes its cache series from it. Nothing
-//! is stated of the decode. The decode asked again
-//! reads the decodes' column alone. The two sides write into the model's
-//! one record under its one bound: a pair's request spends a placement a
-//! block for each side, where a single's spends one.
+//! **Who holds the prompt.** The sides share the model's record and bound.
+//! A request that matches a prefill profile reading no holders skips that
+//! column and records no prefill send. A later decode reads only its own column.
 //!
 //! **Named signals.** Under a document a stage of which reads a named
 //! signal, a side whose profile reads one is lent its own list's signal
@@ -150,28 +138,32 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
+use self::side_shadows::ask_sides;
 pub(super) use self::side_shadows::{count_sides, sides_under, Room, SidesSaid};
-use self::side_shadows::{decide_decode_shadowed, decide_shadowed};
 use super::{
     admitted,
     document::PairBeside,
     hold::{self, Step},
-    overlap,
-    place::Made,
-    signals, single, InProcess, Loaded, PoolMembers,
+    made::Made,
+    overlap, signals, single, InProcess, Loaded, PoolMembers,
 };
+// What a decision's room holds ahead of its decision is the engine's own
+// value: a pair's decision is written into a room that its caller lends
+// ([`PairLists::decide_sides`]), and the engine's pair entry writes it.
+pub(super) use crate::engine::framework::undecided;
 use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{
-            shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, NO_STAGE, SUBSET_HINT,
+            shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, SUBSET_HINT,
             TARGET_WORKER, WIRES,
         },
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
         framework::{
-            pair_classes::PartnerClasses, Engine, FollowsBy, Holding, Issuing, PairPools, Scratch,
-            ShedOver,
+            admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, written, Apart,
+            Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch, ShedOver,
+            UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -220,37 +212,78 @@ pub trait PairAdmission: fmt::Debug {
     /// for this request: one that nothing waiting at its gate is in line
     /// for, or the room the request holds there already.
     fn has_room(&self, decode: usize) -> bool;
+
+    /// The sides the host answers whole at this instant: whether every
+    /// prefill of the prefill list has capacity, and whether every decode
+    /// of the decode list has a room. A decision that reads its lists
+    /// whole asks it once, and asks no place of a side it says is open:
+    /// each row of that side reads as [`Self::has_capacity`] or
+    /// [`Self::has_room`] would answer it, with no call a row. A host that
+    /// keeps no gate on a side says so here. The provided body says
+    /// neither side, and every place is asked.
+    fn open_sides(&self) -> (bool, bool) {
+        (false, false)
+    }
 }
 
-/// What a pair's host answered of every place of its two lists where one
-/// decision asked them all ahead of its rows: each prefill's capacity bit
-/// and each decode's room bit, by its place. A pair decided by each
-/// side's draw asks so, once a place. Where a place is refused the whole
-/// pass that follows stamps its rows from these answers and asks the host
-/// no place again ([`Self::stamp`]).
+/// What a pair's host answered of the places one decision's draws asked
+/// it about: a prefill's capacity bit and a decode's room bit, each with
+/// its place. A pair decided by each side's draw asks its host of a place
+/// where the draw writes that place's record, once a place, and of no
+/// other place: a place its draws name no record of costs it nothing.
+/// Where the draws give up, the whole pass that follows stamps those
+/// places' rows from these answers and asks the host of every other
+/// place ([`Self::stamp`]).
 #[derive(Debug, Default)]
 pub(super) struct GatesRead {
-    prefills: Vec<bool>,
-    decodes: Vec<bool>,
+    prefills: Vec<(u32, bool)>,
+    decodes: Vec<(u32, bool)>,
 }
 
+/// The mask of the stream a pair's whole pass draws from behind a draw of
+/// the pair that its host's admission refused: the request's seed under
+/// it. The refused draw read the seed's own stream, and a whole pass that
+/// read the same values again would pick by the place that draw named:
+/// with several places refused, the places the host admits would not be
+/// picked alike. The mask is that pass's alone: the decision's trace keeps
+/// the request's seed. No other site derives that stream.
+/// [`Draw`](crate::Draw) lists every stream a decision opens.
+const REFUSED_DRAW_STREAM: u64 = 0x6a09_e667_f3bc_c908;
+
 impl GatesRead {
-    /// Asks `admission` of each of the first `prefills` places of the
-    /// prefill list and each of the first `decodes` places of the decode
-    /// list, once a place and every place, and says whether it refuses
-    /// none of them.
-    fn read(&mut self, admission: &dyn PairAdmission, (prefills, decodes): (usize, usize)) -> bool {
-        self.prefills.clear();
-        self.decodes.clear();
-        self.prefills
-            .extend((0..prefills).map(|at| admission.has_capacity(at)));
-        self.decodes
-            .extend((0..decodes).map(|at| admission.has_room(at)));
-        !(self.prefills.contains(&false) || self.decodes.contains(&false))
+    /// Whether the decision asked its host of a place.
+    fn asked(&self) -> bool {
+        !(self.prefills.is_empty() && self.decodes.is_empty())
     }
 
-    /// [`stamp`] with the answers read here: a record takes the answer of
-    /// its place, and `admission` is asked of a place past them alone.
+    /// Whether the host refused a place the decision asked it of.
+    fn refused(&self) -> bool {
+        let refused = |asked: &[(u32, bool)]| asked.iter().any(|&(_, has)| !has);
+        refused(&self.prefills) || refused(&self.decodes)
+    }
+
+    /// What the host answered of the place `at`, where the decision asked
+    /// it of that place already. A draw asks of a handful of places a
+    /// side, so the answers are read one behind the other.
+    fn answered(asked: &[(u32, bool)], at: u32) -> Option<bool> {
+        let answer = asked.iter().find(|(place, _)| *place == at);
+        answer.map(|&(_, has)| has)
+    }
+
+    /// The host's answer of the place `at`, asked once a decision: `ask`
+    /// runs where `asked` keeps no answer of the place, and its answer is
+    /// kept there. A draw that lands on one place twice asks once.
+    fn once(asked: &mut Vec<(u32, bool)>, at: u32, ask: impl FnOnce() -> bool) -> bool {
+        if let Some(has) = Self::answered(asked, at) {
+            return has;
+        }
+        let has = ask();
+        asked.push((at, has));
+        has
+    }
+
+    /// [`stamp`] with the answers kept here: a record takes the answer its
+    /// place was given, and `admission` is asked of every other place.
     fn stamp(
         &self,
         prefills: &mut [Candidate],
@@ -263,12 +296,12 @@ impl GatesRead {
             prefills,
             decodes,
             classes,
-            |at| match capacity.get(at) {
-                Some(&has) => has,
+            |at| match Self::answered(capacity, at as u32) {
+                Some(has) => has,
                 None => admission.has_capacity(at),
             },
-            |at| match room.get(at) {
-                Some(&has) => has,
+            |at| match Self::answered(room, at as u32) {
+                Some(has) => has,
                 None => admission.has_room(at),
             },
         );
@@ -459,22 +492,41 @@ impl<'a> Beside<'a> {
     /// none does it names the demand that took the last one. `demands` is
     /// the side's own part ([`Demands::held_by`]): where it states nothing
     /// no record is judged, as under a single request's rule. The side
-    /// then stands as it was stated, and `kept` as it was. A side that
-    /// already says what keeps it from its records keeps that word: the
-    /// demand is judged among the workers its binding's labels left it.
+    /// then stands as it was stated, and `kept` as it was. So it does
+    /// where every worker of the list meets the demands, by the list's
+    /// own entry ([`PoolRecords::all_meet`]): the entry is asked ahead of
+    /// the constraints the walk reads, and none are stated for it. A side
+    /// that already says what keeps it from its records keeps that word:
+    /// the demand is judged among the workers its binding's labels left
+    /// it.
+    ///
     /// Out of line: its code stays off the path of a pair that states no
-    /// demand.
+    /// demand. Its two tests laid into the pass made the pass's own loop
+    /// an instruction a worker longer for such a pair, counted with
+    /// Callgrind. The walk stands in a function of its own
+    /// ([`Self::walked`]): a side whose list's entry meets the demands
+    /// runs the two tests and none of it.
     #[inline(never)]
     fn meeting(self, records: &PoolRecords, demands: Demands, kept: &'a mut Vec<u32>) -> Self {
-        if demands.is_none() {
+        if demands.is_none() || records.all_meet(demands) {
             return self;
         }
+        self.walked(records, demands, kept)
+    }
+
+    /// [`Self::meeting`] behind the list's entry, for a side a worker of
+    /// whose list may fail `demands`: the rule's walk
+    /// ([`single::walked_in`]), over the constraints stated here for it.
+    /// Out of line: its code stays off the path of every side that is
+    /// not walked.
+    #[inline(never)]
+    fn walked(self, records: &PoolRecords, demands: Demands, kept: &'a mut Vec<u32>) -> Self {
         let stated = Constraints {
             demands,
             places: self.places,
             ..Constraints::default()
         };
-        match single::held_in(records, stated, kept) {
+        match single::walked_in(records, stated, kept) {
             Ok(held) => Self {
                 places: held.places,
                 ..self
@@ -494,6 +546,20 @@ impl<'a> Beside<'a> {
             held: self.held,
             ..*cx
         }
+    }
+
+    /// [`Self::of`] for a side that states nothing: the request's
+    /// constraints with no place and no mask. A pair's side shadows read
+    /// them where the pass stated no side's own
+    /// ([`side_shadows::ask_sides`]).
+    fn unstated(cx: &Constraints<'a>) -> Constraints<'a> {
+        let nothing = Self {
+            places: None,
+            stalled: &[],
+            held: &[],
+            unmet: None,
+        };
+        nothing.of(cx)
     }
 
     /// The side as its decision of `phase` reads it over `rows`, the
@@ -563,8 +629,8 @@ impl<'a> Beside<'a> {
 ///
 /// The two sides and the request's demand come by reference. The pass
 /// keeps both where they stand for the road every other pair takes, and
-/// handed over by value each was copied for this call: 18 to 22
-/// instructions a labelled pair's decision, counted with Callgrind.
+/// handed over by value each was copied for this call: 19 instructions
+/// a labelled pair's decision, counted with Callgrind.
 #[cold]
 #[inline(never)]
 fn by_labels<'a>(
@@ -716,8 +782,9 @@ impl<'a> PairLists<'a> {
             unmet: None,
         };
         let sides = [side(self.prefill_places), side(self.decode_places)];
-        // An encode request names no decode by a number: nothing is
-        // counted beside its sides.
+        // An encode request's door states the places its number counts
+        // to the decision's scratch itself, the decodes its host lent:
+        // nothing is counted beside its sides here.
         let ([prefills, decodes], _) = held_to_labels(sides, mask, records, kept, (true, false));
         let lists = PairLists {
             prefill_places: prefills.places,
@@ -830,6 +897,11 @@ impl<'a> PairLists<'a> {
     /// The call writes the widest budget into the facts of a request that
     /// states none: a decision in process is unbounded
     /// ([`Request::facts`]), and a stage reads the number as the time left.
+    ///
+    /// Under a document that states a priority or reads one the call cuts
+    /// the band in the request's facts to its tenant's cap, ahead of the
+    /// admission's judge. The facts state that band whole: no header is
+    /// read for it. A first decision whose band it lowers is counted.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -840,6 +912,9 @@ impl<'a> PairLists<'a> {
     ) -> Decision {
         let document = engine.in_force();
         let engine = engine.under(&document);
+        if engine.cuts_bands() {
+            engine.cut_made(request, held.is_none());
+        }
         let sides = (
             engine.members_of(self.prefill),
             engine.members_of(self.decode),
@@ -848,6 +923,7 @@ impl<'a> PairLists<'a> {
         // value.
         let mut decision = undecided();
         self.decide_over(engine, sides, loads, now, request, held, &mut decision);
+        debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
         decision
     }
 
@@ -868,21 +944,22 @@ impl<'a> PairLists<'a> {
         held: Option<&Target>,
         room: &mut Decision,
     ) {
+        // A first decision of a pair that is sized by its prefills' column
+        // is judged inside that decision, on a road of its own. Every other
+        // pair pays one test of the document's word for it.
+        if held.is_none() {
+            let (facts, lists) = (&request.facts, [sides.0, sides.1]);
+            if let Some(sized) = hold::pair_inside(engine, facts, lists, None, loads, now) {
+                self.decide_sizing_over(engine, sides, loads, now, request, sized, room);
+                return;
+            }
+        }
         // A first decision is judged here where its document turns an
         // admission on: the decision below holds no judge, and declines no
         // request for its wires. A pair that a limit of its admission
         // refuses is answered here, shed, and is decided no further.
         let (facts, first) = (&request.facts, held.is_none());
-        let refused = judge_first(
-            engine,
-            self,
-            facts,
-            WireModes::NONE,
-            first,
-            None,
-            loads,
-            now,
-        );
+        let refused = judge_first(engine, self, facts, WireModes::NONE, first, loads, now);
         if let Some(refused) = refused {
             *room = refused;
             return;
@@ -905,8 +982,84 @@ impl<'a> PairLists<'a> {
             counted,
             None,
             false,
+            NoStep,
             room,
         );
+    }
+
+    /// [`Self::decide_over`] for the first decision of a pair that takes
+    /// its admission step inside its decision, under `load_limits`
+    /// ([`hold::pair_inside`]). The pair is sized by its prefills' column,
+    /// as the placing call sizes it ([`decided_sizing`]): the two entries
+    /// count one pair alike. The limits charge it first, and the shed of a
+    /// pair that a limit in `enforce` refuses is its answer.
+    ///
+    /// This entry issues no lease whose word would end a booking, and
+    /// keeps none ([`admitted::unleased`]). Under `count-only` the step is
+    /// taken once, at the pair's estimate ([`hold::once`]). What it books
+    /// stands through the decision, as at the placing call, and ends
+    /// behind it. A decision that is declined ahead of its columns takes
+    /// the step behind it, at the whole prompt. Load limits under `enforce`
+    /// take no step here.
+    ///
+    /// Out of line and cold, with a closure of its own: no other pair runs
+    /// its copy of the decision.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a pair's own decision over its two lists, its load limits and its room"
+    )]
+    fn decide_sizing_over(
+        &self,
+        engine: Loaded<'_, '_>,
+        sides: (&PoolMembers, &PoolMembers),
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        request: &mut Request<'_>,
+        load_limits: &Arc<LoadLimits>,
+        room: &mut Decision,
+    ) {
+        if let Some(refused) = admitted::charged_first(engine, &request.facts, None, None, now) {
+            *room = refused;
+            return;
+        }
+        // Under `enforce` the step reads as taken from the start.
+        let mut taken = load_limits.hold().enforce.then_some(Step::Go);
+        let stepped = StepBy(
+            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+                hold::once(&mut taken, || {
+                    let left = hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    hold::pair_step(engine, load_limits, facts, None, now, left)
+                })
+            },
+        );
+        // No tree is asked for, and the entry is handed no target: this
+        // decision is a first one.
+        self.decide_sides::<false>(
+            engine,
+            sides,
+            loads,
+            now,
+            request,
+            (None, None),
+            |_| None,
+            overlap::no_list,
+            |_| true,
+            SessionCountedUnder::default,
+            None,
+            false,
+            stepped,
+            room,
+        );
+        // A decision that reached no column was declined ahead of it, and
+        // takes the step here. What the step booked ends at this drop.
+        let (facts, whole) = (
+            &request.facts,
+            load_limits.left(request.facts.prompt_size(), 0),
+        );
+        let behind = || hold::pair_step(engine, load_limits, facts, None, now, whole);
+        drop(taken.unwrap_or_else(behind));
     }
 
     /// [`Self::decide_over`], and where the request's caller sends it:
@@ -919,12 +1072,17 @@ impl<'a> PairLists<'a> {
     /// entry above, which holds no maker, answers the key's own text.
     ///
     /// `said` is the room an entry lends for its sides' shadows. A
-    /// decision lent one is made out of line and leaves there what its
-    /// shadows said beside it, ahead of the records of sent prefixes,
-    /// which keep the live pick: a first decision each side's
-    /// ([`decide_shadowed`]), and the decode decided again its decode
-    /// side's ([`decide_decode_shadowed`]). A decision lent none asks no
-    /// shadow and pays one test of its room.
+    /// decision lent one leaves there what its shadows said beside it,
+    /// ahead of the records of sent prefixes, which keep the live pick: a
+    /// first decision each side's, and the decode decided again its
+    /// decode side's ([`ask_sides`]). The decision itself is made as one
+    /// lent no room is. Its shadows are asked right behind it, where the
+    /// decision stands, and only where the binding it ran under names a
+    /// side's shadow: one read of the scratch says so
+    /// ([`Scratch::sides_shadowed`]). So a pair whose binding names none
+    /// pays that read and the test of its room, whatever another binding
+    /// of the document names. A decision lent none asks no shadow and
+    /// pays one test of its room.
     ///
     /// `hashed` answers the request's whole list of block hashes where its
     /// making left the list out: the road that asks for the trees asks it
@@ -979,6 +1137,7 @@ impl<'a> PairLists<'a> {
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
         unread: bool,
+        mut stepped: impl PairStep,
         room: &mut Decision,
     ) {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
@@ -1000,9 +1159,10 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        // One value for both lists' records: this call's instant on the
-        // clock and the host's snapshot, as the host holds it.
-        let live = Live::at(spec.engine(), clock, now, loads, prefill_key).unread(unread);
+        let verdicts = engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
+        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
+            .judged_by(Role::Prefill, verdicts.as_ref())
+            .unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
@@ -1066,19 +1226,19 @@ impl<'a> PairLists<'a> {
             });
             // The decodes' records read the key's count under their own
             // name, and are written at rest where the prefills' are.
-            let mut decode_live = live.counted_under(decode_key);
+            let mut decode_live = live.for_side(Role::Decode, decode_key);
             // Each side is asked by its draw where some binding's pair
             // draws (one byte of the engine, asked first), the decision is
             // the pair's first (a decode asked again is no draw's, and
             // leaves at that one test, ahead of the word), in this kind of
             // decision over lists of a pair's floor and of one partner
             // class a side, for a request with no session key, column,
-            // named rows or number beside no places, and no draw over
-            // the prefill list was refused by its host within the last
+            // named rows or number beside no places, and no draws over
+            // the prefill list gave up behind its host within the last
             // tenth of a second (the records' word, one call, which asks
             // the engine's own first), the request
             // states nothing else beside its two lists and every row of
-            // a side pairs with every row of the other and is admitted.
+            // a side pairs with every row of the other.
             // A decision that does not rest under a document whose pairs
             // draw at rest alone, a pair under the floor and a request
             // with a session key ask nothing more: none pays the
@@ -1086,14 +1246,26 @@ impl<'a> PairLists<'a> {
             // names the workers it tried on any list, with ranks or
             // without, and is decided whole. The admission is asked
             // behind the word, which read the classes' own, and behind the
-            // engine's own question and the lists', every place once: a
-            // pair no draw is asked of pays none of it, and a pair with a
-            // refused row leaves for the whole pass, and that pass stamps its
-            // rows from the answers and asks no place again. The refusal
-            // is written on the prefill list's records, and the list's
-            // pairs behind it are told no at the word. A side then
-            // writes the records its draw asks about.
+            // engine's own question and the lists': of each place a draw
+            // names a record of, where that record is written, and of no
+            // other place. A pair no draw is asked of pays none of it, and
+            // a pair whose draws give up leaves for the whole pass, which
+            // stamps the rows asked from the answers and asks the host of
+            // every other place. The refusal is written on the prefill
+            // list's records, and the list's pairs behind it are told no at
+            // the word. A place no draw names is not asked: where the host
+            // would refuse it, the pair is the draws' all the same.
+            //
+            // The whole pass behind a refused draw reads the request's
+            // facts with a seed of its own (`apart`): by the seed as it
+            // came, its picker would read the values the refused draw
+            // read, and pick by the place that draw named. The trace
+            // keeps the seed as it came (`came`), which is written back
+            // behind that pass.
             let mut read = None;
+            let apart;
+            let came = facts.seed;
+            let mut facts = facts;
             if spec.engine().pairs_drawn()
                 && held.is_none()
                 && PoolRecords::pair_drawn_now(
@@ -1123,55 +1295,63 @@ impl<'a> PairLists<'a> {
                 && !spec.engine().needs_for_phase(Phase::Decode).affinity
             {
                 let (classes, admission) = (self.classes, self.admission);
-                let sizes = (prefill_records.len(), decode_records.len());
-                let gates = &mut buffers.gates;
-                let mut asked = false;
-                let mut admits = || {
-                    asked = true;
-                    gates.read(admission, sizes)
-                };
-                // A row a draw writes is admitted: the draw is taken only
-                // where the admission refused no place. A stamp reads the
-                // classes the call borrows, a value: behind the lists'
-                // second ask the decision calls nothing of its host.
-                let prefill_stamp = |row: &mut Candidate| {
+                let GatesRead {
+                    prefills: asked_prefills,
+                    decodes: asked_decodes,
+                } = &mut buffers.gates;
+                asked_prefills.clear();
+                asked_decodes.clear();
+                // A row a draw writes takes its host's answer of its place,
+                // asked there and once: the host is asked of the places the
+                // draws name and of no other. Where the draws give up, the
+                // whole pass below reads the answers kept here.
+                let mut prefill_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);
-                    row.has_capacity = true;
+                    let asks = || admission.has_capacity(at);
+                    row.has_capacity = GatesRead::once(asked_prefills, row.position, asks);
+                    row.has_capacity
                 };
-                let decode_stamp = |row: &mut Candidate| {
+                let mut decode_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.decodes().get(at).copied().unwrap_or(0);
-                    row.has_room = true;
+                    let asks = || admission.has_room(at);
+                    row.has_room = GatesRead::once(asked_decodes, row.position, asks);
+                    row.has_room
                 };
                 let drawn = PoolRecords::decide_pair_drawn(
                     spec.engine(),
                     facts,
                     cx,
                     [
-                        (prefill_records, (workers, &live, &prefill_stamp)),
+                        (prefill_records, (workers, &live, &mut prefill_stamp)),
                         (
                             decode_records,
-                            (decode_workers, &decode_live, &decode_stamp),
+                            (decode_workers, &decode_live, &mut decode_stamp),
                         ),
                     ],
-                    &mut admits,
                     [prefills.taken(), decodes.taken()],
                     &mut buffers.scratch,
+                    room,
                 );
-                if let Some(decision) = drawn {
+                if drawn {
+                    // The draws wrote the pair's decision into the room: as
+                    // their value it was copied there once more. A draw
+                    // that gave up leaves the room to the pass below, which
+                    // writes it on every road.
+                    //
                     // Neither side's phase reads who holds the prompt here,
                     // by the test above: no column is read and no record
                     // of sent prefixes is written. Each column shows no
                     // row, as a side that reads none is shown.
                     buffers.columns.iter_mut().for_each(overlap::Column::rest);
-                    *room = decision;
                     return;
                 }
-                if asked {
+                if buffers.gates.asked() {
                     read = Some(&buffers.gates);
-                    // The host's admission was asked ahead of the rows
-                    // the whole pass now writes, and takes its own time.
+                    // The host's admission was asked of a place ahead of
+                    // the rows the whole pass now writes, and takes its own
+                    // time.
                     // The decision rests on where both lists stand when
                     // asked again behind it: anywhere else every record
                     // is read from its worker object.
@@ -1179,7 +1359,17 @@ impl<'a> PairLists<'a> {
                         prefill_records.stands(workers, word)
                             && decode_records.stands(decode_workers, word)
                     });
-                    decode_live = live.counted_under(decode_key);
+                    decode_live = live.for_side(Role::Decode, decode_key);
+                    if buffers.gates.refused() {
+                        // The copy of the facts is this road's alone: a
+                        // pair no drawn place of which is refused runs
+                        // none of it.
+                        apart = RequestFacts {
+                            seed: facts.seed ^ REFUSED_DRAW_STREAM,
+                            ..*facts
+                        };
+                        facts = &apart;
+                    }
                 }
             }
             // No call of the host stands between the word's read
@@ -1261,10 +1451,12 @@ impl<'a> PairLists<'a> {
             let cut;
             let lending;
             let lent = if loaded.document.asks_ahead {
-                // A document that asks a word ahead and lists no label
-                // reads a named signal, or names an admission that is on.
-                // Neither is asked a second word: a side that reads no
-                // signal is lent nothing.
+                // A document that asks a word ahead lists a label, reads a
+                // named signal, or names an admission that is on. The
+                // labels and the signal have each a word of the document's
+                // own, tested here: under labels or an admission alone
+                // neither list is asked for its signal cells
+                // ([`InForce::signals`](super::document::InForce::signals)).
                 let labelled = loaded.document.holds_labels;
                 if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
                     // The request's own binding is found here, once, and
@@ -1288,7 +1480,7 @@ impl<'a> PairLists<'a> {
                     cut = None;
                     lending = None;
                 }
-                (!labelled || spec.needs().signal_cells).then(|| {
+                loaded.document.signals.then(|| {
                     let first = held.is_none();
                     signals::sides([prefill, decode], spec, clock, &live, facts.model, first)
                 })
@@ -1312,9 +1504,11 @@ impl<'a> PairLists<'a> {
             // request that names its decode by a number beside no places
             // has no demand judged: the engine declines it as it stands. A
             // pair of the labels' road comes with its demand judged, among
-            // the workers its labels left: its sides are a part of their
-            // lists where it states one, as any pair's are
-            // ([`PairPools::part`]).
+            // the workers its labels left. Neither road says a part
+            // ([`PairPools::part`]): the decision asks its one question
+            // among the workers a side keeps, which the gateway's own pair
+            // selection judges too where one of the list is on the
+            // request's wire.
             //
             // The labels' road stands beside the demand's own join, not in
             // it as a third way, and each way reads the stated sides where
@@ -1323,7 +1517,7 @@ impl<'a> PairLists<'a> {
             // side that states no demand was. Each was 16 instructions a
             // pair, counted with Callgrind.
             let spent;
-            let (cx, prefill_side, decode_side, part) = match cut {
+            let (cx, prefill_side, decode_side) = match cut {
                 Some(([prefill_side, decode_side], counted)) => {
                     // The labels' road stated the places a decode's
                     // number counts to the decision's scratch, and the
@@ -1334,11 +1528,11 @@ impl<'a> PairLists<'a> {
                         counted,
                         ..*cx
                     };
-                    (&spent, prefill_side, decode_side, !cx.demands.is_none())
+                    (&spent, prefill_side, decode_side)
                 }
                 None => {
                     let demanded = !cx.demands.is_none();
-                    let (cx, prefill_side, decode_side) = if demanded {
+                    if demanded {
                         let [prefill_side, decode_side] = sides;
                         let [prefill_kept, decode_kept] = &mut buffers.meeting;
                         // A number beside no places is the engine's to
@@ -1369,8 +1563,7 @@ impl<'a> PairLists<'a> {
                     } else {
                         let [prefill_side, decode_side] = sides;
                         (cx, prefill_side, decode_side)
-                    };
-                    (cx, prefill_side, decode_side, demanded)
+                    }
                 }
             };
             // A side whose profile shows its rows, or whose shadow's does,
@@ -1381,65 +1574,146 @@ impl<'a> PairLists<'a> {
                 None => prefill_side.written(engine, facts.model, Phase::Prefill, prefills),
                 Some(_) => prefill_side,
             };
-            // The decision over the two columns of who holds the prompt. A
-            // side that walks its lent tree asks it inside the walk, so it
-            // is lent its shadows' room and takes none.
-            let mut said = said;
-            let over_columns = |prefill_column: &[AffinityFacts],
-                                decode_column: &[AffinityFacts]| {
+            // Each side's constraints where a side states a place or a mask
+            // of its own ([`Beside::of`]), and none where the request's
+            // stand for both as they are. They are stated here once, ahead
+            // of the decision. The decision reads them, and its sides'
+            // shadows read them again behind it, by reference. Stated
+            // behind the decision out of the two sides, they had every
+            // pair keep both sides whole through its decision, fourteen
+            // words, for shadows that few pairs ask. A first decision
+            // states both sides' where either states something. The decode
+            // asked again states the decodes' alone: the held prefill ran
+            // already, and its set is read by nobody.
+            let (prefill_own, decode_own);
+            let stated = match held {
+                None if prefill_side.states_nothing() && decode_side.states_nothing() => None,
+                None => {
+                    prefill_own = prefill_side.of(cx);
+                    decode_own = decode_side.of(cx);
+                    Some([&prefill_own, &decode_own])
+                }
+                Some(_) if decode_side.states_nothing() => None,
+                Some(_) => {
+                    decode_own = decode_side.of(cx);
+                    Some([cx, &decode_own])
+                }
+            };
+            // What keeps each side from its records.
+            let unmet = [prefill_side.unmet, decode_side.unmet];
+            // What the pair's pools hold beside the two columns of who
+            // holds the prompt and the classes' two tables. The decision
+            // states its pools over it, and its sides' shadows state theirs
+            // again behind it. Each reads the classes' tables where it
+            // states them: read here once, the tables were kept through
+            // the decision for the shadows, eight words a pair.
+            let lists = PairPools {
+                prefills,
+                decodes,
+                prefill_signal_cells,
+                decode_signal_cells,
+                ..PairPools::default()
+            };
+            // The decision over the two columns of who holds the prompt, on
+            // the scratch its road hands it. Each arm is the decision's own
+            // call and nothing behind it: the room an entry lends for the
+            // sides' shadows is not asked for here. A pair's first decision
+            // is written into the decision's own room by the engine's
+            // entry. A decode asked again answers a value, which is
+            // written there here.
+            let over_columns = |scratch: &mut Scratch,
+                                prefill_column: &[AffinityFacts],
+                                decode_column: &[AffinityFacts],
+                                room: &mut Decision| {
                 let pools = PairPools {
-                    prefills,
-                    decodes,
                     prefill_affinity: prefill_column,
                     decode_affinity: decode_column,
-                    prefill_signal_cells,
-                    decode_signal_cells,
                     table: self.classes.table(),
                     first: self.classes.first(),
-                    // A demand left each side the workers that meet it.
-                    part,
+                    ..lists
                 };
-                let said = said.as_mut().map(|(said, lends)| (&mut **said, *lends));
-                match (held, said) {
-                    (None, None) => {
-                        let sides = (cx, [prefill_side, decode_side]);
-                        decide_records(engine, facts, sides, &prefill_facts, pools, scratch)
+                match held {
+                    None => {
+                        let sides = stated.unwrap_or([cx, cx]);
+                        // The admission's step of a pair that is sized by
+                        // its prefills' column stands here, ahead of every
+                        // stage ([`PairStep`]). A step that answers is the
+                        // decision.
+                        if let Some(answer) = stepped.take(facts, prefill_column, sides[0]) {
+                            *room = answer;
+                            return;
+                        }
+                        let (sides, pool) = ((cx, sides), &prefill_facts);
+                        decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
+                        // The trace keeps the request's seed, from which
+                        // the whole decision replays: the pass behind a
+                        // refused draw decided under that seed masked.
+                        if facts.seed != came {
+                            match room {
+                                Decision::Pick(pick) => pick.trace.seed = came,
+                                Decision::Shed(shed) => shed.trace.seed = came,
+                                Decision::Queue(queue) => queue.trace.seed = came,
+                            }
+                        }
                     }
-                    // An entry that lends room for them is left what each
-                    // side's shadow said beside the pair.
-                    (None, Some(said)) => {
-                        let (sides, pool) = ((cx, [prefill_side, decode_side]), &prefill_facts);
-                        decide_shadowed(loaded, facts, sides, pool, pools, scratch, said)
-                    }
-                    (Some(held), None) => {
-                        let (side, pool) = ((cx, decode_side), &decode_facts);
-                        decide_decode_records(engine, facts, side, pool, pools, held, scratch)
-                    }
-                    // The decode's shadow alone: the prefill ran already.
-                    (Some(held), Some(said)) => {
-                        let (side, pool) = ((cx, decode_side), &decode_facts);
-                        decide_decode_shadowed(
-                            loaded, facts, side, pool, pools, held, scratch, said,
-                        )
+                    Some(held) => {
+                        let side = (cx, stated.map_or(cx, |[_, decodes]| decodes), unmet[1]);
+                        let pool = &decode_facts;
+                        *room =
+                            decide_decode_records(engine, facts, side, pool, pools, held, scratch);
                     }
                 }
+            };
+            let holders = if held.is_some() {
+                PrefillHolders::Unnamed
+            } else {
+                engine.prefill_holders(facts)
             };
             // What a pair turns in its pick where the pick stands, ahead of
             // the records' writes. Handed beside the decision: turned inside
             // the closure that makes it, the decision was copied once more
             // on its way out, for every pair the whole pass decides.
-            let turned = |decision: &mut Decision, prefill_column: &[AffinityFacts]| {
-                // A pair states what its prefill holds of the request: its
-                // first target is that prefill, and the prefills' column is
-                // the one this decision was given. Stated at a first
-                // decision alone, where the request's own profile reads who
-                // holds the prompt at the prefill phase: the decode asked
-                // again has no prefill to state of, and a shadow's rows say
-                // nothing of the live pick.
-                if held.is_none()
-                    && engine.needs_for_phase(Phase::Prefill).affinity
-                    && engine.profile_reads_affinity(facts.model, Phase::Prefill)
-                {
+            let mut said = said;
+            let turned = |scratch: &mut Scratch,
+                          decision: &mut Decision,
+                          prefill_column: &[AffinityFacts],
+                          decode_column: &[AffinityFacts]| {
+                // An entry that lends room for them is left what each
+                // side's shadow said beside the pair, and beside a decode
+                // decided again the decode's alone: its prefill ran
+                // already. They are asked first, beside the decision as
+                // its profiles made it and on the scratch as it left it.
+                // The decision kept its binding's place where that binding
+                // names a side's shadow, and one read of the scratch says
+                // so: a pair of any other binding leaves by that test,
+                // whatever another binding of the document names. The road
+                // on which a side walks its lent tree calls this inside
+                // the walk, so the room is borrowed here and not taken.
+                //
+                // The shadows are handed what the decision read by
+                // reference: the pools stated again over the same lists
+                // and columns, and each side's constraints as they were
+                // stated ahead. Nothing of it is kept for them through
+                // the decision.
+                if let Some((said, lends)) = said.as_mut() {
+                    if scratch.sides_shadowed() {
+                        let pools = PairPools {
+                            prefill_affinity: prefill_column,
+                            decode_affinity: decode_column,
+                            table: self.classes.table(),
+                            first: self.classes.first(),
+                            ..lists
+                        };
+                        let pool = match held {
+                            None => &prefill_facts,
+                            Some(_) => &decode_facts,
+                        };
+                        let (request, sides) = ((facts, *lends), (cx, stated));
+                        let read = (pool, &pools);
+                        ask_sides(loaded, request, sides, read, held, decision, scratch, said);
+                    }
+                }
+                if holders == PrefillHolders::Stated {
                     let column = Feed::Column(prefill_column);
                     overlap::state(decision, column, facts, spec.block_size());
                 }
@@ -1452,13 +1726,8 @@ impl<'a> PairLists<'a> {
                     pick.targets.decode_placed_as(&held);
                 }
             };
-            // A side whose phase reads who holds the prompt is handed its
-            // own list's column, and its record keeps where the prompt went
-            // behind the pick. The decode asked again reads the decodes'
-            // alone: its prefill ran already.
-            let first = held
-                .is_none()
-                .then_some(|| listed(prefill, prefill_records));
+            let first =
+                (holders != PrefillHolders::Unnamed).then_some(|| listed(prefill, prefill_records));
             // The road that asks each side's tree is an instance of this
             // function of its own: on the other, each closure handed here
             // is called at one place, as before. That road answers a value,
@@ -1471,6 +1740,7 @@ impl<'a> PairLists<'a> {
                     first,
                     || listed(decode, decode_records),
                     &mut buffers.columns,
+                    scratch,
                     token_key,
                     hashed,
                     &sends_to,
@@ -1486,6 +1756,7 @@ impl<'a> PairLists<'a> {
                 first,
                 || listed(decode, decode_records),
                 &mut buffers.columns,
+                scratch,
                 &sends_to,
                 over_columns,
                 turned,
@@ -1516,6 +1787,75 @@ impl<'a> PairLists<'a> {
         if let Some(tried) = tried {
             single::TRIED.set(tried);
         }
+    }
+}
+
+/// What a pair's first decision is asked where it is handed its prefills'
+/// column, ahead of every stage: the admission's step of a pair whose load
+/// limits read the tokens left to prefill, which sizes the pair by that
+/// column. An answer is the pair's decision: a ticket or a refusal, with no
+/// stage asked. `facts` are the request's as the decision reads them,
+/// `prefills` the column, and `cx` the prefill side's constraints, which
+/// state the prefills the request can go to.
+///
+/// Every other pair hands [`NoStep`], which answers nothing: its decision
+/// holds no instruction of the step.
+pub(super) trait PairStep {
+    /// The step's answer, where it answers.
+    fn take(
+        &mut self,
+        facts: &RequestFacts<'_>,
+        prefills: &[AffinityFacts],
+        cx: &Constraints<'_>,
+    ) -> Option<Decision>;
+
+    /// Whether the step sizes its request by its prefills' column. Such a
+    /// request's own profile reads who holds the prompt at the prefill
+    /// phase, so an encode request's pass states what its prefill holds
+    /// for it ([`overlap::state`]) with no test of that profile. For every
+    /// other encode request the pass tests it, as a pair's pass does for
+    /// every pair. A step of [`NoStep`]'s type sizes none.
+    #[inline(always)]
+    fn sizes(&self) -> bool {
+        false
+    }
+}
+
+/// No step: the word of a pair that takes none inside its decision.
+pub(super) struct NoStep;
+
+impl PairStep for NoStep {
+    #[inline(always)]
+    fn take(
+        &mut self,
+        _: &RequestFacts<'_>,
+        _: &[AffinityFacts],
+        _: &Constraints<'_>,
+    ) -> Option<Decision> {
+        None
+    }
+}
+
+/// The step `F` takes ([`PairStep`]): the holding road's own closure.
+pub(super) struct StepBy<F>(pub(super) F);
+
+impl<F> PairStep for StepBy<F>
+where
+    F: FnMut(&RequestFacts<'_>, &[AffinityFacts], &Constraints<'_>) -> Option<Decision>,
+{
+    #[inline(always)]
+    fn take(
+        &mut self,
+        facts: &RequestFacts<'_>,
+        prefills: &[AffinityFacts],
+        cx: &Constraints<'_>,
+    ) -> Option<Decision> {
+        (self.0)(facts, prefills, cx)
+    }
+
+    #[inline(always)]
+    fn sizes(&self) -> bool {
+        true
     }
 }
 
@@ -1603,8 +1943,9 @@ fn held_prefill<'a, 'f>(
 /// decode by a number keeps in the encoders' list the places its number
 /// counts, where its demand refuses one of them: a pair has no encoder.
 /// A side whose phase reads who holds the prompt keeps its list's column
-/// here, the prefills' first. A pair asked by its draws keeps what its
-/// host's admission answered of every place here for that decision.
+/// here, the prefills' first. A pair asked by its draws keeps here, for
+/// that decision, what its host's admission answered of the places its
+/// draws asked about.
 #[derive(Debug, Default)]
 pub(super) struct Buffers {
     pub(super) rows: [KeptRows; 2],
@@ -1701,24 +2042,76 @@ pub(super) fn shed_over() -> Option<ShedOver> {
 /// place in its list ([`Candidate::position`]): the decode asked again
 /// hands its one prefill's record. A record past the classes takes class
 /// `0`, which pairs with nobody.
+///
+/// The host is asked once for the sides it answers whole
+/// ([`PairAdmission::open_sides`]), ahead of the first record: a side it
+/// says is open is asked of no place, and each of its records takes the
+/// bit with no call. Laid in line: a host that says neither side is
+/// asked of its places in the caller's own two loops.
+///
+/// The line is that host's. A host that says a side open leaves it by a
+/// call whichever way the test is laid, so its two arms are marked as the
+/// roads off the line: the two loops in line keep their registers as they
+/// do with no test ahead of them.
+#[inline(always)]
 pub(super) fn stamp(
     prefills: &mut [Candidate],
     decodes: &mut [Candidate],
     classes: &PartnerClasses,
     admission: &dyn PairAdmission,
 ) {
+    match admission.open_sides() {
+        (false, false) => stamp_with(
+            prefills,
+            decodes,
+            classes,
+            |at| admission.has_capacity(at),
+            |at| admission.has_room(at),
+        ),
+        (true, true) => {
+            std::hint::cold_path();
+            stamp_open(prefills, decodes, classes);
+        }
+        (capacity, room) => {
+            std::hint::cold_path();
+            stamp_one_open(prefills, decodes, classes, admission, capacity, room);
+        }
+    }
+}
+
+/// [`stamp`] for a host that says both sides open: every record takes
+/// its bit, and the host is asked of no place. Kept out of line: its two
+/// loops hold no call, and one body serves every caller.
+#[inline(never)]
+fn stamp_open(prefills: &mut [Candidate], decodes: &mut [Candidate], classes: &PartnerClasses) {
+    stamp_with(prefills, decodes, classes, |_| true, |_| true);
+}
+
+/// [`stamp`] for a host that says one side open: that side's records
+/// take the bit with no call, and the host is asked of each place of the
+/// other. Kept out of line, as [`stamp_open`] is.
+#[inline(never)]
+fn stamp_one_open(
+    prefills: &mut [Candidate],
+    decodes: &mut [Candidate],
+    classes: &PartnerClasses,
+    admission: &dyn PairAdmission,
+    capacity: bool,
+    room: bool,
+) {
     stamp_with(
         prefills,
         decodes,
         classes,
-        |at| admission.has_capacity(at),
-        |at| admission.has_room(at),
+        |at| capacity || admission.has_capacity(at),
+        |at| room || admission.has_room(at),
     );
 }
 
 /// [`stamp`] with each place's two bits as `capacity` and `room` answer
-/// them: the host itself, or what a decision read of it already
-/// ([`GatesRead::stamp`]).
+/// them: the host itself, a side it says is open, or what a decision
+/// read of it already ([`GatesRead::stamp`]). No side is taken whole
+/// behind a draw: the answers a draw was given stand.
 fn stamp_with(
     prefills: &mut [Candidate],
     decodes: &mut [Candidate],
@@ -1817,8 +2210,12 @@ pub(super) fn counted_as<'a>(
 /// ([`stamp`]): the engine's pair entry. `pool` holds the prefill list's
 /// facts. The request's constraints are read by both sides, each with
 /// the places its list states and the places its host's vetoes mask and
-/// hold in it (`sides`: the prefills', the decodes'). A side whose mask
-/// was written into its records states none here ([`Beside::written`]).
+/// hold in it: beside the request's own come the prefills' and the
+/// decodes', as the pass stated them ahead ([`Beside::of`]), and they are
+/// the request's own where neither side states a place or a mask. A side
+/// whose mask was written into its records states none
+/// ([`Beside::written`]). Then comes what keeps each side from its
+/// records, the prefills' and the decodes' ([`Unmet`]).
 ///
 /// One side alone is no pair: where either list holds no record the engine
 /// answers over no candidate. A hard demand that reaches the records, or a
@@ -1832,37 +2229,46 @@ pub(super) fn counted_as<'a>(
 /// candidate names the side of the list that holds no record, the
 /// prefills' first, and a side left nobody is the side its refusal names
 /// ([`Shed::side`](crate::engine::decision::Shed::side)).
+///
+/// The decision is written into `room`, which the caller lends, and the
+/// engine's pair entry writes it there ([`Engine::decide_pair_into`]).
+/// Answered as a value, it was copied once more on its way to the room.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a pair's records, each side's constraints, what keeps a side from them, and the room"
+)]
 fn decide_records(
     engine: &Engine,
     facts: &RequestFacts<'_>,
-    (cx, sides): (&Constraints<'_>, [Beside<'_>; 2]),
+    (cx, [prefill_cx, decode_cx]): (&Constraints<'_>, [&Constraints<'_>; 2]),
+    [prefills, decodes]: [Option<Unmet>; 2],
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     scratch: &mut Scratch,
-) -> Decision {
+    room: &mut Decision,
+) {
     if pools.prefills.is_empty() || pools.decodes.is_empty() {
         let prefills = !pools.prefills.is_empty();
-        return engine.decide_over_an_empty_list(facts, pool, prefills, cx, scratch);
+        *room = engine.decide_over_an_empty_list(facts, pool, prefills, cx, scratch);
+        return;
     }
     if let Some((reason, stage)) = not_decided(cx) {
-        return shed(reason, stage, facts.seed, pool.generation);
+        *room = shed(reason, stage, facts.seed, pool.generation);
+        return;
     }
-    let [prefills, decodes] = sides;
     // What keeps a side from its records: the prefills' first.
-    if let Some(unmet) = prefills.unmet.or(decodes.unmet) {
-        let side = if prefills.unmet.is_some() {
+    if let Some(unmet) = prefills.or(decodes) {
+        let side = if prefills.is_some() {
             PairSide::Prefill
         } else {
             PairSide::Decode
         };
-        return unmet.answer(side, facts.seed, pool.generation);
+        *room = unmet.answer(side, facts.seed, pool.generation);
+        return;
     }
-    if prefills.states_nothing() && decodes.states_nothing() {
-        return engine.decide_pair(facts, pool, pools, cx, cx, scratch);
-    }
-    // Each side's set opens with its own places, under its own mask.
-    let (prefill_cx, decode_cx) = (prefills.of(cx), decodes.of(cx));
-    engine.decide_pair(facts, pool, pools, &prefill_cx, &decode_cx, scratch)
+    // Each side's set opens with its own places, under its own mask, where
+    // a side states any, and else with the request's.
+    engine.decide_pair_into(facts, pool, pools, prefill_cx, decode_cx, scratch, room);
 }
 
 /// What a pair's first pick ([`PairLists::decide`]) issues, for a first
@@ -1983,6 +2389,13 @@ fn tell_first(
     }
 }
 
+/// What the decode asked again reads of its side: the request's
+/// constraints, the decodes' own as the pass stated them ahead, which are
+/// the request's where the decodes state no place and no mask
+/// ([`Beside::of`]), and what keeps the decodes from their records
+/// ([`Unmet`]).
+type DecodeSide<'c, 'a> = (&'c Constraints<'a>, &'c Constraints<'a>, Option<Unmet>);
+
 /// The decode asked again over the records of the two lists, stamped
 /// ([`stamp`]): the engine's decode entry over the partners of the prefill
 /// of `held`, the target the pair holds, handed the decode that target
@@ -2014,7 +2427,7 @@ fn tell_first(
 fn decide_decode_records(
     engine: &Engine,
     facts: &RequestFacts<'_>,
-    side: (&Constraints<'_>, Beside<'_>),
+    side: DecodeSide<'_, '_>,
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     held: Held<'_>,
@@ -2044,7 +2457,7 @@ fn decide_decode_records(
 fn decode_lent(
     engine: &Engine,
     (own, facts): (&RequestFacts<'_>, &RequestFacts<'_>),
-    side: (&Constraints<'_>, Beside<'_>),
+    side: DecodeSide<'_, '_>,
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     held: Held<'_>,
@@ -2061,7 +2474,7 @@ fn decode_lent(
 fn decode_records(
     engine: &Engine,
     facts: &RequestFacts<'_>,
-    (cx, side): (&Constraints<'_>, Beside<'_>),
+    (cx, decode_cx, unmet): DecodeSide<'_, '_>,
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
     held: Held<'_>,
@@ -2084,15 +2497,13 @@ fn decode_records(
         return shed(reason, stage, facts.seed, pool.generation);
     }
     // What keeps the decodes from their records.
-    if let Some(unmet) = side.unmet.filter(|_| listed()) {
+    if let Some(unmet) = unmet.filter(|_| listed()) {
         return unmet.answer(PairSide::Decode, facts.seed, pool.generation);
     }
     let held = (prefill, first_decode(held), follows);
-    if side.states_nothing() {
-        return engine.decode_again(facts, pool, pools, held, cx, scratch);
-    }
-    let decode_cx = side.of(cx);
-    engine.decode_again(facts, pool, pools, held, &decode_cx, scratch)
+    // The decodes' set opens with their own places, under their own mask,
+    // where they state any, and else with the request's.
+    engine.decode_again(facts, pool, pools, held, decode_cx, scratch)
 }
 
 /// What a decode decided again holds of its pair: the target the pair
@@ -2204,21 +2615,29 @@ fn issue_decode_caught(
     told.unwrap_or_else(|| decode_side(facts, decision, prefill))
 }
 
-/// [`issue_decode_caught`] behind a held lease that the document does not
-/// tell in line ([`InForce::tells_in_line`](super::document::InForce)).
+/// [`issue_decode_caught`] behind a held lease whose side the document
+/// does not issue in line
+/// ([`InForce::tells_in_line`](super::document::InForce)).
 /// Behind a lease of an earlier document the side's issue is told as its
 /// later words are: to the stages that stood under that document. Under a
 /// document one of whose admissions keeps a booking every lease comes
 /// here. The issue behind that document's own lease is told as ever, and
 /// where it issues a side its stages hear of, the pair's booking ends on
-/// the decodes' lines ([`hold::decode_taken`]): a count of sends took
+/// the decodes' load limits ([`hold::decode_taken`]): a count of sends took
 /// the decode at that issue. A side its sessions rule keeps from the
-/// profile books on to its send ([`hold::decode_kept`]).
+/// profile books on to its send ([`hold::decode_kept`]). Under a document
+/// that states a limit of tokens the call says too that it issued the
+/// side ([`hold::decode_taken_charged`]).
+///
+/// That word of the document is tested first, ahead of the booking's
+/// word, and each arm is one call with the call's words as they stand:
+/// the one test of a limit a decode call pays here under a document that
+/// states none.
 ///
 /// Out of line and cold: a decode call under a document that keeps no
 /// booking, behind that document's lease, runs none of it. The issue is
-/// told here to a hearer of this road's own ([`Holding`]), so the issue
-/// in line keeps its one caller.
+/// told here to the engine itself by this road's own type ([`Apart`]), so
+/// the issue in line keeps its one caller.
 ///
 /// `first` and `lease` are the decision the pair holds and the lease it
 /// was issued, each handed by itself. Handed the held decision whole, by
@@ -2238,14 +2657,18 @@ fn issue_decode_apart(
         let stood = document.stood_at(lease.generation);
         return issue_decode_caught(own, stood, facts, decision, lease);
     }
-    let engine = Holding(document.spec.engine());
+    let engine = Apart(document.spec.engine());
     let issued = issue_decode_caught(own, engine, facts, decision, lease);
     if issued.is_some() {
         // A count of sends took the decode at this issue where its stages
         // hear of it. One its sessions rule keeps from the profile is
         // counted at its send, by the admissions' own count: its part
-        // books on to that send.
-        if lease_events::stages_hear(decision, Side::Decode) {
+        // books on to that send. Under a document that states a limit of
+        // tokens the call says too that it issued the side.
+        if document.settles {
+            let kept = !lease_events::stages_hear(decision, Side::Decode);
+            hold::decode_taken_charged(own, first, lease, kept);
+        } else if lease_events::stages_hear(decision, Side::Decode) {
             hold::decode_taken(own, first, lease);
         } else {
             hold::decode_kept(own, first, lease);
@@ -2262,7 +2685,8 @@ fn issue_decode_apart(
 /// workers' reports in `loads`, as a single's do.
 ///
 /// The decision holds no judge. Its caller judges a first decision ahead
-/// of it, and ahead of the hold where it asks one ([`judge_first`]).
+/// of it, and ahead of the hold where it asks one
+/// ([`Loaded::decide_without_lease_beside`]).
 ///
 /// A request held to wires is its host's to hand lists for. Where a worker
 /// of either list is dialed on a wire the request does not state, the
@@ -2319,18 +2743,10 @@ pub(super) fn decide<'p>(
     let room = &mut decision;
     decide_with(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
-        room,
+        NoStep, room,
     );
+    debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
-}
-
-/// What a decision's room holds ahead of its decision: a shed that no
-/// stage named. A pair's decision is written into a room that its caller
-/// lends ([`PairLists::decide_sides`]), so the room holds a value first.
-/// Each road of a decision writes its room, and nobody reads this value.
-#[inline(always)]
-pub(super) fn undecided() -> Decision {
-    shed(ShedReason::PolicyDeclined, NO_STAGE, 0, 0)
 }
 
 /// A pair's answer ahead of its decision: [`undecided`], with no lease.
@@ -2345,40 +2761,46 @@ pub(super) fn unanswered() -> DecideOutcome {
     }
 }
 
-/// Judges a pair's first decision at an entry that is handed no call's
-/// request: the lists' own decision ([`PairLists::decide_over`]) and the
-/// one a deciding thread asks, ahead of [`decide`] and of the hold that
-/// entry asks ([`Loaded::decide_without_lease_beside`]). The pair's decision holds no
-/// judge, and the entry of the engine's own call judges by the byte it
-/// reads for its shadows ([`decided`]). An entry here reads that byte for
-/// the judge alone: one test, which a pair under a document that turns no
-/// admission on pays too. No call says here that it decides again, so
-/// each first decision is judged ([`admitted::pair_unleased`]). The judge
-/// counts for an admission that keeps no booking. A pair whose admission
-/// keeps one under `log-only` is counted against the room that the kept
-/// bookings leave, and its own part ends there: no lease is issued here
-/// whose word would end it. A request whose admission holds requests is
-/// the hold's, at the entries that ask it ([`decided_holding`]). `wires`
-/// are the wires the entry's decision declines a request for, and none
-/// where it declines nobody so.
+/// Judges a pair's first decision at the entry that is handed no call's
+/// request and no asker's word: the lists' own decision
+/// ([`PairLists::decide_over`]), ahead of [`decide`]. The pair's decision
+/// holds no judge, and the entry of the engine's own call judges by the
+/// byte it reads for its shadows ([`decided`]). The entry here reads that
+/// byte for the judge alone: one test, which a pair under a document that
+/// turns no admission on pays too. No call says here that it decides
+/// again, so each first decision is judged ([`admitted::pair_unleased`]).
+/// The judge counts for an admission that keeps no booking. A pair whose
+/// admission keeps one under `count-only` is counted against the room that
+/// the kept bookings leave, and its own part ends there: no lease is
+/// issued here whose word would end it. A request whose admission holds
+/// requests is the hold's, at the entries that ask it
+/// ([`decided_holding`]). `wires` are the wires the entry's decision
+/// declines a request for, and none where it declines nobody so.
 ///
 /// The answer is the shed of a pair that a limit of its admission
 /// refuses ([`admitted::pair_unleased`]): the entry answers it in the
-/// place of its decision. `None` for every other pair. `asker` is what a
-/// controller says of the ask ([`Asker`](super::Asker)), which the limits'
-/// step reads ([`admitted::charge`]): the lists' own decision hands none.
+/// place of its decision. `None` for every other pair.
+///
+/// The entry here issues its pair no lease. So under a document that
+/// states a limit of tokens its pair is judged as under any other
+/// admission: the limits charge it, and no end trues that charge up.
+///
+/// The entry that a deciding thread asks states who asks, and asks its
+/// pair's admission by a function of its own, behind the same byte
+/// ([`Loaded::decide_without_lease_beside`]): the judge and the hold's
+/// step, and the word of a charge that its host's filing keeps.
+///
+/// The lists' own decision does not ask here for a pair that is sized by
+/// its prefills' column: it judges that pair inside its decision
+/// ([`PairLists::decide_sizing_over`]). A deciding thread brings no such
+/// pair: under a controller no load limit of a pair's side takes the term.
 #[inline(always)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a pair's judge at an entry with no call's request, and a controller's word of the ask"
-)]
 pub(super) fn judge_first(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     facts: &RequestFacts<'_>,
     wires: WireModes,
     first: bool,
-    asker: Option<&super::Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<Decision> {
@@ -2387,7 +2809,7 @@ pub(super) fn judge_first(
         PairBeside::Judges | PairBeside::Holds
     );
     if admits && first {
-        return admitted::pair_unleased(own, facts, lists, wires, asker, loads, now);
+        return admitted::pair_unleased(own, facts, lists, wires, None, loads, now);
     }
     None
 }
@@ -2417,6 +2839,7 @@ fn decide_with<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
     unread: bool,
+    stepped: impl PairStep,
     room: &mut Decision,
 ) {
     // The engine's own value of each list, asked of the list's cell once.
@@ -2433,10 +2856,10 @@ fn decide_with<'p, 'h>(
     // pays their two words.
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
-    if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
+    if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
-            unread, room,
+            unread, stepped, room,
         );
         return;
     }
@@ -2445,7 +2868,7 @@ fn decide_with<'p, 'h>(
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
         own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
-        room,
+        stepped, room,
     );
 }
 
@@ -2533,9 +2956,7 @@ impl Loaded<'_, '_> {
     )]
     #[inline]
     pub(crate) fn count_sides(self, said: SidesSaid, again: bool) {
-        if said != [None; 2] {
-            count_sides(self, said, again);
-        }
+        count_sides(self, &said, again);
     }
 }
 
@@ -2579,7 +3000,7 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// The word is one byte of the document, which says too what an
 /// admission of it does with a pair ([`PairBeside`]). Under a document
 /// that turns an admission on, a first decision is judged out of line
-/// ([`admitted::pair`]), ahead of the decision, and is then decided here
+/// ([`judged_first`]), ahead of the decision, and is then decided here
 /// as any pair is, by its draws where its binding's pair draws. One that
 /// the decision declines for its wires is not judged, as it was not
 /// where the decision held the judge. One that a limit of its admission
@@ -2587,13 +3008,30 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// hold's refusal is ([`issued`]). Under a document one of
 /// whose admissions keeps a booking, a first decision of a band they hold
 /// is the admission's to answer, by a road of its own
-/// ([`decided_holding`]). The pair's decision itself holds no judge.
+/// ([`decided_holding`]). So is a pair that is sized by its prefills'
+/// column, under either kind of admission: its step stands inside its
+/// decision ([`decided_sizing`]). The pair's decision itself holds no
+/// judge.
+///
+/// Under a document that states a limit of tokens a first decision is
+/// judged by the step that keeps the word of its charge
+/// ([`admitted::pair_keeping`]). A pair that such a limit charged is its
+/// admission's to answer, by a road of its own ([`decided_settling`]): it
+/// holds the pair where an admission holds its band, issues its pick a
+/// lease whatever the document hears of one, and keeps the pair's charge
+/// until its decode ends. A pair that none charged goes on by the two
+/// roads above: its binding names no admission, or one whose limits count
+/// no token. That word of the document is tested once, ahead of the
+/// judge, under a document that turns an admission on: 3 to 6
+/// instructions a pair, counted with Callgrind. A pair of any other
+/// document tests nothing for it, and the two roads above run as they
+/// stood.
 ///
 /// The answer is written into `answer`, its caller's room for it, which
 /// holds an answer that nobody reads ([`unanswered`]). A pair's decision
 /// is written there once, where its sides are decided, and its issue
-/// reads it there and writes the lease beside it ([`issued`]). The two
-/// roads of an admission write the same room. As one value this function
+/// reads it there and writes the lease beside it ([`issued`]). The roads
+/// of an admission write the same room. As one value this function
 /// answered by either road, the outcome reached its caller by way of a
 /// copy: 65 instructions a pair, counted with Callgrind. Handed to its
 /// caller as a value and built around a decision that was a value, it was
@@ -2633,35 +3071,147 @@ pub(super) fn decided<'p, 'h>(
         PairBeside::Nothing => false,
         PairBeside::Shadows => true,
         PairBeside::Judges | PairBeside::Holds => {
-            // An admission is on. The pair is judged first, out of line:
-            // the judge counts a pair whose own admission keeps no
-            // booking. A pair that a limit of its admission refuses is
-            // answered here as a hold's refusal is: shed, with no lease,
-            // by neither road. A pair of a band that an admission which
-            // keeps a booking holds is then theirs to answer, by a road
-            // of its own. A document none of whose admissions keeps a
-            // booking has no such band. Every other pair is decided here.
-            let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-            let refused = admitted::pair(own, facts, lists, wires, late, loads, now);
-            if let Some(refused) = refused {
-                answer.decision = refused;
-                issued(own, request, answer, None, now, false);
-                return;
+            // An admission is on. The pair is judged first, out of line,
+            // and the judge's step names the road it takes
+            // ([`judged_first`]). A pair that a limit of its admission
+            // refuses is answered there as a hold's refusal is: shed, with
+            // no lease, by no road. A pair that a limit of tokens charged,
+            // a pair that is sized by its prefills' column and a pair of a
+            // band that an admission which keeps a booking holds are their
+            // admission's to answer, each by a road of its own. Every
+            // other pair is decided here.
+            match judged_first(own, lists, request, loads, now, late, answer) {
+                Road::On => own.document.any_shadow,
+                Road::Refused => return,
+                Road::Settling(word) => {
+                    decided_settling(
+                        own, lists, request, loads, now, token_key, hashed, sends_to, counted,
+                        lends, unread, late, word, answer,
+                    );
+                    return;
+                }
+                Road::Sizing(sized, kept) => {
+                    decided_sizing(
+                        own, lists, request, sized, loads, now, token_key, hashed, sends_to,
+                        counted, lends, unread, late, kept, answer,
+                    );
+                    return;
+                }
+                Road::Holding => {
+                    decided_holding(
+                        own, lists, request, loads, now, token_key, hashed, sends_to, counted,
+                        lends, unread, late, answer,
+                    );
+                    return;
+                }
             }
-            if own.document.holds_band(request.facts.priority) {
-                decided_holding(
-                    own, lists, request, loads, now, token_key, hashed, sends_to, counted, lends,
-                    unread, late, answer,
-                );
-                return;
-            }
-            own.document.any_shadow
         }
     };
     decided_beside(
         own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
         shadowed, answer,
     );
+}
+
+/// The road a pair takes behind the step that judges it ahead of its
+/// first decision ([`judged_first`]).
+enum Road<'m> {
+    /// No admission answers the pair: its entry decides it as it decides a
+    /// pair of any other document.
+    On,
+    /// A limit of the pair's admission refused it: its shed stands in the
+    /// answer's room, issued with no lease, and nothing is left to decide.
+    Refused,
+    /// A limit of tokens charged the pair this word: the pair goes by the
+    /// road that keeps the word behind its issue ([`decided_settling`]).
+    Settling(Charged),
+    /// The pair is sized by its prefills' column: it takes its step inside
+    /// its decision, under these load limits ([`decided_sizing`]), with
+    /// what a limit of tokens charged it.
+    Sizing(&'m Arc<LoadLimits>, Option<Charged>),
+    /// An admission that keeps a booking holds the pair's band: the pair
+    /// goes by the hold's road ([`decided_holding`]).
+    Holding,
+}
+
+/// The step that judges a pair ahead of its first decision, under a
+/// document that turns an admission on ([`decided`]). The pair is charged
+/// and judged ([`admitted::pair`]), by the step that keeps the word of its
+/// charge under a document that states a limit of tokens
+/// ([`admitted::pair_keeping`]): the judge counts a pair whose own
+/// admission keeps no booking. A pair that a limit of its admission
+/// refuses is answered here as a hold's refusal is: its shed is written
+/// into `answer` and issued with no lease ([`issued`]). Of every other
+/// pair the answer names the road, and the pair's entry takes it
+/// ([`Road`]).
+///
+/// Out of line and cold: a pair of a document that turns no admission on
+/// runs none of it, and no single request does. It is one function of no
+/// type parameter, and the judge stands in line in it: a pair under an
+/// admission pays one call for the step, as it paid one for its judge.
+///
+/// In line, the step stood in every entry's pass
+/// ([`Loaded::placed_or`]), a single request's too. The catch of a host's
+/// own entry ([`InProcess::decide_at`]) is built into its caller only
+/// while the compiler counts the guarded pass small enough. With one road
+/// more behind the judge the pass was past that count, and the guarded
+/// decision stood out of line: a single request's decision by that entry
+/// ran 89 to 121 instructions more, counted with Callgrind.
+#[cold]
+#[inline(never)]
+fn judged_first<'m>(
+    own: Loaded<'_, '_>,
+    lists: &PairLists<'m>,
+    request: &Request<'_>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    late: Option<&Made<'_, '_>>,
+    answer: &mut DecideOutcome,
+) -> Road<'m> {
+    let (facts, wires) = (&request.facts, request.constraints.wire_modes);
+    // What a limit of tokens charged a pair that takes its step inside
+    // its decision.
+    let mut kept = None;
+    // Under a document that states a limit of tokens the judge is the one
+    // that keeps the word of the pair's charge. A pair that such a limit
+    // charged is its admission's to answer, by the road that keeps the
+    // word behind the pair's issue. A pair that none charged goes on as
+    // under any other document.
+    let judged = if own.document.settles {
+        match admitted::pair_keeping(own, facts, lists, wires, late, loads, now) {
+            Ok((word, None)) if word.any() => return Road::Settling(word),
+            Ok((word, inside)) => {
+                kept = word.any().then_some(word);
+                Ok(inside)
+            }
+            Err(refused) => Err(refused),
+        }
+    } else {
+        admitted::pair(own, facts, lists, wires, late, loads, now)
+    };
+    // The judge's answer is read where it was written: a refusal is
+    // copied once, into the answer's room.
+    let inside = match judged {
+        Ok(inside) => inside,
+        Err(refused) => {
+            answer.decision = refused;
+            issued(own, request, answer, None, now, false);
+            return Road::Refused;
+        }
+    };
+    // A pair that is sized by its prefills' column takes its step inside
+    // its decision, under either kind of admission: the judge answered
+    // its load limits.
+    if let Some(sized) = inside {
+        return Road::Sizing(sized, kept);
+    }
+    // A pair of a band that an admission which keeps a booking holds is
+    // theirs to answer. A document none of whose admissions keeps a
+    // booking has no such band.
+    if own.document.holds_band(facts.priority) {
+        return Road::Holding;
+    }
+    Road::On
 }
 
 /// The decode call of a pair behind `held`: the first decision its guard
@@ -2757,10 +3307,10 @@ fn decided_beside<'p, 'h>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        into,
+        NoStep, into,
     );
     if shadowed {
-        count_sides(own, said, held.is_some());
+        count_sides(own, &said, held.is_some());
     }
     // A pair's first pick takes a lease where a word of it reaches
     // somebody: a stage or a count of sends of the document, its session
@@ -2837,10 +3387,10 @@ fn decided_holding<'p, 'h>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        into,
+        NoStep, into,
     );
     if shadowed {
-        count_sides(own, said, false);
+        count_sides(own, &said, false);
     }
     let keyed = !request.facts.session_key.is_none();
     let owed = request.constraints.decode_later || own.document.hears_leases_of_pair(keyed);
@@ -2849,6 +3399,188 @@ fn decided_holding<'p, 'h>(
         let later = request.constraints.decode_later;
         booking.keep_pair(own, later, answer);
     }
+}
+
+/// [`decided_holding`] and [`decided_settling`] for a pair that is sized by
+/// its prefills' column, as its judge answered ([`hold::pair_inside`]):
+/// `load_limits` read the tokens left to prefill, and its own profile reads
+/// who holds the prompt at the prefill phase. Its entry sends it here
+/// itself ([`decided`]). The pair's part is one request and its estimate
+/// ([`hold::pair_estimate`]), so its step stands inside its decision,
+/// where the decision is handed that column, ahead of every stage
+/// ([`PairStep`]): no road takes a second walk. A pair that the step
+/// answers has no stage asked and no shadow counted, and nothing is kept
+/// of where its prompt would go: it leaves its ticket or its refusal, and
+/// its count.
+///
+/// The step is taken once ([`hold::once`]): a side that walks a tree its
+/// host lends may ask it again, and reads the first answer. A decision
+/// that is declined ahead of its columns takes the step behind it at the
+/// whole prompt, so every first ask is judged and counted once.
+///
+/// `word` is what a limit of tokens charged the pair, which is kept behind
+/// its issue as [`decided_settling`] keeps it, and none for a pair that
+/// none charged. Out of line and cold, with a closure of its own: no other
+/// pair runs its copy of the decision.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a pair's decision as its host takes it, its load limits, its maker's three words, its trace's word, its call's request, the word of its charge and its answer's room"
+)]
+fn decided_sizing<'p, 'h>(
+    own: Loaded<'_, '_>,
+    lists: &PairLists<'_>,
+    request: &mut Request<'_>,
+    load_limits: &Arc<LoadLimits>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+    sends_to: impl Fn(&Target) -> bool,
+    counted: impl FnOnce() -> SessionCountedUnder,
+    lends: Lends<'_>,
+    unread: bool,
+    late: Option<&Made<'_, '_>>,
+    word: Option<Charged>,
+    answer: &mut DecideOutcome,
+) {
+    let shadowed = own.document.any_shadow;
+    let mut said: SidesSaid = [None; 2];
+    let room = shadowed.then_some((&mut said, lends));
+    let counted = move || counted();
+    let mut taken = None;
+    let stepped = StepBy(
+        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+            hold::once(&mut taken, || {
+                let left = hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                hold::pair_step(own, load_limits, facts, late, now, left)
+            })
+        },
+    );
+    let first = (None, None);
+    let into = &mut answer.decision;
+    decide_with(
+        own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
+        stepped, into,
+    );
+    // A decision that reached no column was declined ahead of it.
+    let facts = &request.facts;
+    let step = taken.unwrap_or_else(|| {
+        let whole = load_limits.left(facts.prompt_size(), 0);
+        hold::pair_step(own, load_limits, facts, late, now, whole)
+    });
+    let booking = match step {
+        Step::Answer(decision) => {
+            answer.decision = decision;
+            issued(own, request, answer, None, now, false);
+            return;
+        }
+        Step::Go => None,
+        Step::Booked(booked) => Some(booked),
+    };
+    if shadowed {
+        count_sides(own, &said, false);
+    }
+    let later = request.constraints.decode_later;
+    match word {
+        None => {
+            let keyed = !request.facts.session_key.is_none();
+            let owed = later || own.document.hears_leases_of_pair(keyed);
+            issued(own, request, answer, None, now, owed);
+            if let Some(booking) = booking {
+                booking.keep_pair(own, later, answer);
+            }
+        }
+        // The engine is owed a word of this pick's lease, whatever the
+        // document hears of one: the end of the pair's decode trues the
+        // limits up.
+        Some(word) => {
+            issued(own, request, answer, None, now, true);
+            hold::keep_pair_charged(own, booking, later, answer, word);
+        }
+    }
+}
+
+/// [`decided`] for the first decision of a pair that a limit of tokens
+/// charged: the hold's road ([`decided_holding`]) with what the limits
+/// charged the pair, `word`, kept behind its issue.
+///
+/// The pair was charged and judged ahead of this road, by the judge's
+/// step that keeps the word of the charge ([`admitted::pair_keeping`]).
+/// The admission answers here as on the hold's road, where one holds the
+/// pair's band ([`hold::pair`]), and the pair is decided as ever. Its
+/// pick is issued a lease whatever the document hears of one. The word is
+/// kept behind that issue, under the pair's lease: with its booking,
+/// under one lock, or alone ([`hold::keep_pair_charged`]). The end of the
+/// pair's decode takes it there, and trues the limits up. The answer is
+/// written into `answer`, the room its caller was lent ([`decided`]).
+///
+/// A function of its own, and no word of the hold's road: a pair that no
+/// limit of tokens charged runs that road as it stood. As one function
+/// behind a test of the document's word, the two cost a pair under a
+/// hold 10 to 14 instructions, counted with Callgrind. Out of line and
+/// cold: a document that states no limit of tokens runs none of it.
+///
+/// It decides by a copy of the decision of its own, as the hold's road
+/// does and for the same price: the closure it hands the decision is this
+/// road's own.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its call's request, the word of its charge and its answer's room"
+)]
+fn decided_settling<'p, 'h>(
+    own: Loaded<'_, '_>,
+    lists: &PairLists<'_>,
+    request: &mut Request<'_>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+    sends_to: impl Fn(&Target) -> bool,
+    counted: impl FnOnce() -> SessionCountedUnder,
+    lends: Lends<'_>,
+    unread: bool,
+    late: Option<&Made<'_, '_>>,
+    word: Charged,
+    answer: &mut DecideOutcome,
+) {
+    // The limits and the judge stood ahead of the hold: a pair that takes
+    // a ticket or is shed here was charged.
+    let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
+    let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
+        Step::Go => None,
+        Step::Answer(decision) => {
+            answer.decision = decision;
+            issued(own, request, answer, None, now, false);
+            return;
+        }
+        Step::Booked(booked) => Some(booked),
+    };
+    let shadowed = own.document.any_shadow;
+    let mut said: SidesSaid = [None; 2];
+    let room = shadowed.then_some((&mut said, lends));
+    // The closure is this road's own, as the hold's road has its own.
+    let counted = move || counted();
+    let first = (None, None);
+    let into = &mut answer.decision;
+    decide_with(
+        own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
+        NoStep, into,
+    );
+    if shadowed {
+        count_sides(own, &said, false);
+    }
+    // The engine is owed a word of this pick's lease, whatever the
+    // document hears of one: the end of the pair's decode trues the
+    // limits up.
+    issued(own, request, answer, None, now, true);
+    // The word of the pair's charge is kept with its booking, or alone
+    // where it booked none.
+    let later = request.constraints.decode_later;
+    hold::keep_pair_charged(own, booking, later, answer, word);
 }
 
 /// A pair's decision as its host takes it, with the lease its pick is
@@ -2899,6 +3631,7 @@ pub(super) fn issued(
 ) {
     let (facts, later) = (&request.facts, request.constraints.decode_later);
     let decision = &outcome.decision;
+    debug_assert!(written(decision), "{UNWRITTEN_ROOM}");
     let issued = match held {
         // A shed writes no word that every pick shares.
         None => decision.pick().filter(|_| owed).and_then(|_| {
@@ -2906,9 +3639,9 @@ pub(super) fn issued(
             issue_caught(own, facts, decision, id, later)
         }),
         Some(held) => {
-            // The side's issue is told here behind a lease the document
-            // tells in line: its own, unless an admission of it holds
-            // requests. Every other lease's is told out of line.
+            // The side's issue is told here behind a lease whose side the
+            // document issues in line: its own, unless an admission of it
+            // holds requests. Every other lease's is told out of line.
             let document = own.document;
             let issued = if held.lease.generation == document.tells_in_line() {
                 issue_decode_caught(own, document.spec.engine(), facts, decision, held.lease)

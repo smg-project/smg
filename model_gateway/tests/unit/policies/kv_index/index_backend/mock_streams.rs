@@ -72,6 +72,9 @@ pub enum Shape {
     /// cross over, so both ranks hold the same blocks and a block's last
     /// copy may leave from either.
     TwoRank,
+    /// Two attention-DP ranks of one SGLang worker on SGLang's layout, each
+    /// batch naming its rank; otherwise as [`Shape::TwoRank`].
+    SglangTwoRank,
     /// One SGLang engine with a host tier: a block leaving the device is
     /// written back to the host first and evicted from there later, so the
     /// index must hold a block until its last copy on any tier goes.
@@ -84,22 +87,22 @@ impl Shape {
             Shape::Vllm => "vllm",
             Shape::Sglang => "sglang",
             Shape::TwoRank => "vllm-dp2",
+            Shape::SglangTwoRank => "sglang-dp2",
             Shape::HostTier => "sglang-hicache",
         }
     }
 
-    /// The publisher layout; the mock's SGLang layout carries no rank, so
-    /// the two-rank run rides vLLM's `data_parallel_rank`.
+    /// The publisher layout.
     fn wire(self) -> Wire {
         match self {
             Shape::Vllm | Shape::TwoRank => Wire::Vllm,
-            Shape::Sglang | Shape::HostTier => Wire::Sglang,
+            Shape::Sglang | Shape::SglangTwoRank | Shape::HostTier => Wire::Sglang,
         }
     }
 
     fn ranks(self) -> usize {
         match self {
-            Shape::TwoRank => 2,
+            Shape::TwoRank | Shape::SglangTwoRank => 2,
             Shape::Vllm | Shape::Sglang | Shape::HostTier => 1,
         }
     }
@@ -272,7 +275,10 @@ impl Generator {
             block_size: BLOCK as u32,
             max_running: 8,
             max_batched_tokens: 2048,
-            prefill_first: matches!(shape, Shape::Sglang | Shape::HostTier),
+            prefill_first: matches!(
+                shape,
+                Shape::Sglang | Shape::SglangTwoRank | Shape::HostTier
+            ),
             kv_broadcast_capacity: 4096,
             ..Default::default()
         };
@@ -362,7 +368,10 @@ impl Generator {
             self.stream.payloads.push(Payload { rank, bytes });
         }
         // Full-attention events carry no sparse spans.
-        let bytes = encode_batch(&batch, rank as i32, self.shape.wire(), &[]);
+        // A worker of several ranks names each batch's rank; one of one rank
+        // leaves it to the wire (vLLM's 0, SGLang's nil).
+        let named = (self.shape.ranks() > 1).then_some(rank as i32);
+        let bytes = encode_batch(&batch, named, self.shape.wire(), &[]);
         self.stream.payloads.push(Payload { rank, bytes });
         if self.checkpoint_due && self.caught_up() {
             self.checkpoint();

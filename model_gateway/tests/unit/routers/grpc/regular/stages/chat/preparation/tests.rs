@@ -499,15 +499,12 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendere
 
     use llm_tokenizer::{traits::Tokenizer, HuggingFaceTokenizer, TokenizerRegistry};
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                context::PreparationOutput,
-                regular::{stages::testing::components_over, symphony},
-                utils::{forced_calls, PREPARED_TOOLS_SERIAL},
-            },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            context::PreparationOutput,
+            regular::{stages::testing::components_over, symphony},
+            utils::{forced_calls, PREPARED_TOOLS_SERIAL},
         },
     };
 
@@ -565,11 +562,7 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendere
             .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
             .await
             .unwrap();
-        let components = components_over(
-            tokenizer_registry,
-            Arc::new(WorkerRegistry::new()),
-            ParserChoice::Symphony,
-        );
+        let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
         let mut behind_each = Vec::new();
         for asked in &rounds {
             let mut ctx =
@@ -615,4 +608,58 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendere
         (1, 1),
         "a named function keeps nothing with the rendered list's set"
     );
+}
+
+/// The chat template of a model the gpt-oss table reads knows three effort
+/// tiers alone, `low`, `medium` and `high`: the outer tiers reach it clamped
+/// inward, and a value outside the tiers as the `medium` default.
+#[tokio::test]
+async fn a_gpt_oss_model_hands_its_template_the_effort_in_three_tiers() {
+    use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
+
+    for (sent, tier) in [
+        ("none", "low"),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "high"),
+        ("max", "high"),
+        ("deep", "medium"),
+    ] {
+        let chat = request(json!({"model": "m", "messages": [user()], "reasoning_effort": sent}));
+        assert_eq!(effort_prompt_of(chat, "gpt_oss").await, tier, "{sent}");
+    }
+}
+
+/// An effort set under `thinking.effort` alone reaches the chat template of a
+/// model the gpt-oss table reads in the same three tiers.
+#[tokio::test]
+async fn a_gpt_oss_model_hands_its_template_a_thinking_effort_in_three_tiers() {
+    use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
+
+    for (sent, tier) in [("none", "low"), ("max", "high")] {
+        let chat = request(json!({
+            "model": "m", "messages": [user()], "thinking": {"effort": sent}
+        }));
+        assert_eq!(effort_prompt_of(chat, "gpt_oss").await, tier, "{sent}");
+    }
+}
+
+/// Every other model hands its chat template the effort as sent, and a
+/// request with no effort hands it none.
+#[tokio::test]
+async fn every_other_model_hands_its_template_the_effort_as_sent() {
+    use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
+
+    for sent in [
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "deep",
+    ] {
+        let chat = request(json!({"model": "m", "messages": [user()], "reasoning_effort": sent}));
+        assert_eq!(effort_prompt_of(chat, "llama").await, sent);
+    }
+    for model_type in ["gpt_oss", "llama"] {
+        let chat = request(json!({"model": "m", "messages": [user()]}));
+        assert_eq!(effort_prompt_of(chat, model_type).await, "", "{model_type}");
+    }
 }

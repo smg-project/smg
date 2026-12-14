@@ -263,17 +263,20 @@ async fn does_not_retry_policy_refusals() {
 }
 
 /// Refused TCP connections (`MediaFault::Client`) are deterministic connect
-/// errors and fail immediately without sleeping through retry backoff.
+/// errors and fail immediately without sleeping through retry backoff. Each
+/// backoff is 10 s, so a fetch that ends sooner slept none of them, however
+/// slow the host is.
 #[tokio::test]
 async fn does_not_retry_refused_connections() {
     let refused = common::RefusedAddress::reserve();
     let url = format!("http://{}/media.bin", refused.addr());
+    let backoff_ms = 10_000;
     let connector = loopback_connector(
         Duration::from_secs(5),
         MediaFetchRetryConfig {
             max_retries: 2,
-            initial_backoff_ms: 500,
-            max_backoff_ms: 1_000,
+            initial_backoff_ms: backoff_ms,
+            max_backoff_ms: backoff_ms,
             backoff_multiplier: 1.5,
             jitter_factor: 0.0,
         },
@@ -286,7 +289,7 @@ async fn does_not_retry_refused_connections() {
     let elapsed = started.elapsed();
     assert_eq!(err.fault(), MediaFault::Client, "{err}");
     assert!(
-        elapsed < Duration::from_millis(300),
+        elapsed < Duration::from_millis(backoff_ms),
         "refused connection must not sleep for retry backoff; elapsed={elapsed:?}"
     );
 }

@@ -1,5 +1,5 @@
 use super::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_BELIEVED, FLOOR_REACH};
-use crate::service::{controller::election::tests::Said, elector::TERM_CEILING};
+use crate::service::{controller::replication::election::tests::Said, elector::TERM_CEILING};
 
 impl Floors {
     /// The terms spent so far.

@@ -10,6 +10,11 @@ use std::{io, time::SystemTime};
 
 use super::Format;
 
+/// What a look says of a path that leads to no regular file, as the store's
+/// own module words it: the watch of a host's spec file reads it here.
+#[cfg(feature = "in-process")]
+pub(crate) const NOT_A_FILE: &str = "the path leads to no regular file";
+
 /// One generation on file, as the store's own module names it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Persisted {

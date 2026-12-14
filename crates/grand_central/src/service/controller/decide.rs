@@ -1,4 +1,5 @@
-//! The `Decide` call (design 5.2): one stream a gateway runtime thread, a
+//! The `Decide` call (`docs/design-controller.md`, "On main, call by
+//! call"): one stream a gateway runtime thread, a
 //! `DecideRequest` in, a decision, a `Busy` or a `Credit` out, the term on
 //! every answer.
 //!
@@ -40,12 +41,12 @@
 //! asks the table as an open does, and so does the first one after the
 //! term under a stream changed. No decision asks otherwise.
 //!
-//! A decision leaves under the fence and inside its lease's dispatch span
-//! (design 5.3): it waits in its stream's queue for as long as the gateway
-//! reads nothing, so the stream reads both where it sends one, at one read
-//! of the clock. Past the term a decision was made under, `Busy` for the
-//! leader that is elsewhere leaves in its place, and with under a
-//! millisecond of the span left, the `Busy` a late decision is told. The
+//! A decision leaves under the fence and inside its lease's dispatch span:
+//! it waits in its stream's queue for as long as the gateway reads nothing,
+//! so the stream reads both where it sends one, at one read of the clock.
+//! Past the term a decision was made under, `Busy` for the leader that is
+//! elsewhere leaves in its place, and with under a millisecond of the span
+//! left, the `Busy` a late decision is told. The
 //! lease of a decision stopped there does not wait for its dispatch
 //! deadline: the stream gives it up, by a release handed to the leases'
 //! file as a `Released` frame's is ([`LeaseHand::given_up`]). A decision
@@ -266,6 +267,23 @@ impl Asked {
     fn left_pending(&mut self) {
         self.slept = has_budget_remaining();
     }
+
+    /// The side is asked now, or its poll was ready: it is not left
+    /// pending, and the next poll asks it again.
+    ///
+    /// In line, as the context below it: the stream's poll holds the lines
+    /// it held.
+    #[inline(always)]
+    fn not_pending(&mut self) {
+        self.slept = false;
+    }
+
+    /// The context the side is polled under: its own waker's, so the side
+    /// marks itself where it wakes the stream.
+    #[inline(always)]
+    fn context(&self) -> Context<'_> {
+        Context::from_waker(&self.waker)
+    }
 }
 
 /// The stream a `Decide` call answers on, and the call's reader: it is
@@ -408,7 +426,7 @@ impl<S> Answers<S> {
     }
 
     /// A decider's answer as it is sent: a decision leaves under the fence
-    /// and inside its lease's dispatch span (design 5.3). It waited in the
+    /// and inside its lease's dispatch span. It waited in the
     /// stream's queue for as long as its gateway read nothing, so both are
     /// read here, behind the decider's reads and at one read of the clock,
     /// and its frame is built here, on the thread that encodes it. Past
@@ -417,7 +435,7 @@ impl<S> Answers<S> {
     /// each under the reasons a decider gives where its own last read
     /// finds the same.
     fn fenced(&self, decided: wire::Decided) -> proto::DecideAnswer {
-        let (id, term, decision, lease, encode, minted) = match decided {
+        let (id, term, decision, lease, encode, minted, would_refuse) = match decided {
             wire::Decided::Decision {
                 id,
                 term,
@@ -425,7 +443,8 @@ impl<S> Answers<S> {
                 lease,
                 encode,
                 minted,
-            } => (id, term, decision, lease, encode, minted),
+                would_refuse,
+            } => (id, term, decision, lease, encode, minted, would_refuse),
             wire::Decided::Frame(frame) => return frame,
         };
         let deciders = &self.shared.deciders;
@@ -439,7 +458,7 @@ impl<S> Answers<S> {
             None
         };
         let Some((reason, release)) = stopped else {
-            return wire::decided(id, term, &decision, lease.as_ref(), encode);
+            return wire::decided(id, term, &decision, lease.as_ref(), encode, would_refuse);
         };
         if let Some(leased) = lease {
             self.hand.given_up(&leased, release);
@@ -602,12 +621,12 @@ where
         // stream, where a poll left it with a frame unread, or where the
         // runtime's budget refused it.
         if this.inbound.is_some() && this.frames.due() {
-            this.frames.slept = false;
+            this.frames.not_pending();
             while this.own.is_none() {
                 let Some(inbound) = this.inbound.as_mut() else {
                     break;
                 };
-                let mut side = Context::from_waker(&this.frames.waker);
+                let mut side = this.frames.context();
                 match Pin::new(inbound).poll_next(&mut side) {
                     Poll::Pending => {
                         this.frames.left_pending();
@@ -632,16 +651,16 @@ where
         // asked where its side woke the stream, where its last poll found
         // an answer, or where the runtime's budget refused it.
         if this.answers.due() {
-            let mut side = Context::from_waker(&this.answers.waker);
+            let mut side = this.answers.context();
             match this.decided.poll_recv(&mut side) {
                 Poll::Ready(Some(decided)) => {
-                    this.answers.slept = false;
+                    this.answers.not_pending();
                     this.deciding -= 1;
                     let answer = this.fenced(decided);
                     return this.leave(answer, true);
                 }
                 // The stream holds a sender of its own: the queue has no end.
-                Poll::Ready(None) => this.answers.slept = false,
+                Poll::Ready(None) => this.answers.not_pending(),
                 Poll::Pending => this.answers.left_pending(),
             }
         }

@@ -36,7 +36,8 @@ use crate::{
         common::json_response,
         error,
         grpc::common::responses::{
-            ensure_mcp_connection, load_history, naming_parser, BackgroundStream, ResponsesContext,
+            ensure_mcp_connection, load_history, streaming::with_issued_session, BackgroundStream,
+            ResponsesContext,
         },
     },
     tenant::storage_tenant,
@@ -76,9 +77,8 @@ pub(crate) async fn route_responses(
 /// The work of a background response (`background: true` without a stream):
 /// the sync path under the id its `queued` record was stored under; the
 /// terminal object is persisted under that id by the path itself. Its client
-/// has the `queued` object before any read, so the parser that read the
-/// answer and the session id its request was issued have no header to ride
-/// on here (the background stream bears both).
+/// has the `queued` object before the worker runs. A background stream can
+/// return the session ID its request was issued once the first turn starts.
 pub(crate) async fn route_responses_background(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -95,7 +95,7 @@ pub(crate) async fn route_responses_background(
     };
     non_streaming::route_responses_internal(ctx, request, params)
         .await
-        .map(|(responses_response, _relayed)| responses_response)
+        .map(|(responses_response, _issued)| responses_response)
 }
 
 /// A background response the client streams: the stream runs under the id
@@ -121,17 +121,15 @@ pub(crate) async fn route_responses_background_stream(
 // Synchronous Entry Point
 // ============================================================================
 
-/// Execute synchronous responses request; the answer names the parser that
-/// read it and bears the session id its request was issued, as the chat
-/// route's does.
+/// Execute a synchronous Responses request and return its issued session ID.
 async fn route_responses_sync(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
 ) -> Response {
     match non_streaming::route_responses_internal(ctx, request, params).await {
-        Ok((responses_response, relayed)) => {
-            naming_parser(json_response(&responses_response), relayed)
+        Ok((responses_response, issued)) => {
+            with_issued_session(json_response(&responses_response), issued)
         }
         Err(response) => response, // Already a Response with proper status code
     }

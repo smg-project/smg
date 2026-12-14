@@ -17,7 +17,6 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use crate::{
     admin::worker_service::{control_character_refusal, logged_strings},
-    config::ParserChoice,
     routers::{
         common::snapshot::WorkerRegistry,
         grpc::{
@@ -25,7 +24,7 @@ use crate::{
                 mm_settings, pool_processes_media_refs, registration_lacks_media_processing,
             },
             regular::symphony::{
-                check_names, labels_select_nothing, legacy_choice_reads, read_over_by_the_mark,
+                check_names, labels_select_nothing, read_over_by_the_mark,
                 set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias,
             },
             utils::{ModelNames, Names, ParserResolver},
@@ -67,16 +66,11 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         let connection_mode = first.connection_mode();
 
         // An unknown override would leave the model's output unparsed.
-        validate_parser_overrides(
-            &model_card,
-            &config.url,
-            app_context.router_config.parser,
-            app_context.tool_parser_factory.as_ref(),
-            app_context.reasoning_parser_factory.as_ref(),
-        )
-        .map_err(|message| WorkflowError::StepFailed {
-            step_id: StepId::new("create_worker"),
-            message,
+        validate_parser_overrides(&model_card, &config.url).map_err(|message| {
+            WorkflowError::StepFailed {
+                step_id: StepId::new("create_worker"),
+                message,
+            }
         })?;
 
         warn_on_conflicting_parser_overrides(
@@ -93,7 +87,6 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         if let Some(message) = registry_reads_over_the_flags(
             &model_card,
             &config.url,
-            app_context.router_config.parser,
             &flags,
             &app_context.worker_registry,
         ) {
@@ -102,7 +95,6 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         if let Some(message) = mark_reads_over_the_names(
             &model_card,
             &config.url,
-            app_context.router_config.parser,
             *connection_mode,
             &flags,
             &app_context.worker_registry,
@@ -111,7 +103,6 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         }
         if let Some((read, set_aside)) = read_by_an_alias(
             &model_card,
-            app_context.router_config.parser,
             *connection_mode,
             &flags,
             &app_context.by_alias,
@@ -135,13 +126,8 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         })?;
 
         // Publish the table's counters only after the worker is registered.
-        context.data.host_notes.symphony_table = symphony_table_of(
-            &model_card,
-            app_context.router_config.parser,
-            *connection_mode,
-            &flags,
-            &app_context.by_alias,
-        );
+        context.data.host_notes.symphony_table =
+            symphony_table_of(&model_card, *connection_mode, &flags, &app_context.by_alias);
 
         if mm_settings().processing.value == MmProcessingMode::Worker {
             warn_about_media_processing(workers, &app_context.worker_registry);
@@ -248,24 +234,14 @@ pub(super) fn warn_on_conflicting_parser_overrides(
 /// Reject a card the registry cannot take as it came. First a control character in its id or
 /// parser names, with the door's sentence (`control_character_refusal`): the door checked the
 /// strings a request carried, and these may be the worker's own report. Then parser-override
-/// names the registries don't know: the legacy parsers', and, under `--parser symphony`,
-/// Symphony's tables (`regular::symphony::check_names`). A name whose factory is absent is not
-/// checked against a registry (parsers unused in that configuration).
-pub(super) fn validate_parser_overrides(
-    card: &ModelCard,
-    worker_url: &str,
-    parser: ParserChoice,
-    tool_parser_factory: Option<&tool_parser::ParserFactory>,
-    reasoning_parser_factory: Option<&reasoning_parser::ParserFactory>,
-) -> Result<(), String> {
+/// names must select a supported Symphony parser or response template.
+pub(super) fn validate_parser_overrides(card: &ModelCard, worker_url: &str) -> Result<(), String> {
     if let Some(refusal) = control_character_refusal(logged_strings(card)) {
         return Err(refusal);
     }
     check_names(
-        parser,
-        &card_names(card),
-        tool_parser_factory,
-        reasoning_parser_factory,
+        card.tool_parser.as_deref(),
+        card.reasoning_parser.as_deref(),
     )
     .map_err(|why| {
         format!(
@@ -290,20 +266,10 @@ fn card_names(card: &ModelCard) -> Names {
     }
 }
 
-/// Under `--parser symphony`, the table whose failure classes the registration step publishes at
-/// zero for a gRPC or ZMQ worker of `card`'s model, as the table this worker's card marks, its
-/// labels and the gateway's flags select it, so `failed`, `malformed` and the rest exist before
-/// the first such output
-/// (`regular::symphony::telemetry::init_table_series`, called once the worker is in the registry).
-/// Every worker of a model resolves one (a later worker whose labels select another table brings
-/// that table's series; publishing a table again sets nothing). An HTTP worker resolves none: only
-/// the gRPC and ZMQ pipeline reads with Symphony. The legacy parser choice and a model the legacy
-/// parsers read resolve none either (the fallback series of such a model, under `none`, exist from
-/// start-up), but a card that marks a table resolves it under the legacy choice too: its table
-/// reads the model under either choice (`regular::symphony::legacy_choice_reads`).
+/// The table whose failure counters registration publishes for a gRPC or ZMQ worker.
+/// HTTP workers forward engine responses without reading them in the gateway.
 fn symphony_table_of(
     card: &ModelCard,
-    parser: ParserChoice,
     connection_mode: ConnectionMode,
     flags: &Names,
     by_alias: &[ByAlias],
@@ -316,51 +282,43 @@ fn symphony_table_of(
         flags,
         by_alias,
     };
-    if legacy_choice_reads(parser, &names) {
-        return None;
-    }
-    table_label_read(&names, &card.id)
+    Some(table_label_read(&names, &card.id))
 }
 
-/// Under `--parser symphony`, the gateway's flags read a model ahead of the registry for every
-/// worker whose labels select no reader (none, or a reasoning name alone that no table answers to
-/// or that gives way), except a `--reasoning-parser` alone that selects a table
+/// The gateway's flags read a model ahead of the registry for every
+/// worker without a format selector, except a `--reasoning-parser` alone that selects a table
 /// (`regular::symphony::names::flags_read_first`): the registry's table reads a model it knows then
 /// (`regular::symphony::names::reads`). When that name selects another table than the registry's,
 /// the registration of the model's first worker says so: `Some(message)` while no worker of the
 /// model is registered, naming the model, both tables and the one used; `None` for the model's
 /// later workers, a worker whose labels select a reader or whose card marks a table
 /// ([`mark_reads_over_the_names`]), a model the registry does not know, flags
-/// that read first, select nothing or name the registry's own table, and the legacy parser
-/// choice. Workers of one model registering at the same moment may each say it, as the override
+/// that read first, select nothing or name the registry's own table. Workers of one model registering at the same moment may each say it, as the override
 /// check above may: the registry gains the worker a step later.
 fn registry_reads_over_the_flags(
     card: &ModelCard,
     worker_url: &str,
-    parser: ParserChoice,
     flags: &Names,
     registry: &WorkerRegistry,
 ) -> Option<String> {
-    if parser != ParserChoice::Symphony
-        || !labels_select_nothing(&card_names(card))
-        || !registry.get_by_model(&card.id).is_empty()
-    {
+    if !labels_select_nothing(&card_names(card)) || !registry.get_by_model(&card.id).is_empty() {
         return None;
     }
     let (table, named) = set_aside_by_the_registry(flags, &card.id)?;
     Some(format!(
         "the registry's table '{}' reads model '{}' for worker {}, whose labels select \
-         no reader; the gateway's --reasoning-parser '{}', set alone, names {named}, which \
+         no reader; the gateway's --reasoning-parser '{}', set alone, names the table '{}', which \
          reads only the models the registry does not know (a --tool-call-parser beside it puts \
          the flags before the registry)",
         table.name(),
         card.id,
         Endpoint::redacted_str(worker_url),
         flags.reasoning.as_deref().unwrap_or_default(),
+        named.name(),
     ))
 }
 
-/// Under `--parser symphony`, the table the facts of a gRPC or ZMQ worker's card mark
+/// The table the facts of a gRPC or ZMQ worker's card mark
 /// (`symphony::formats::table_for_card`) reads the model ahead of every parser name
 /// (`regular::symphony::names::read_over_by_the_mark`): a name of the worker's card or a flag of
 /// the gateway that is set and does not select that table is not asked for the model. The
@@ -369,17 +327,15 @@ fn registry_reads_over_the_flags(
 /// model's first mark, the names its registered workers carry and the gateway's flags, which
 /// every model shares. The model's mark is the walk's: the card in hand or the card of a
 /// registered worker of the model (`ParserResolver::card_names_among`). `None` for a model no
-/// card marks, names that select the marked table, no name at all, an HTTP worker and the legacy
-/// parser choice.
+/// card marks, names that select the marked table, no name at all, an HTTP worker.
 fn mark_reads_over_the_names(
     card: &ModelCard,
     worker_url: &str,
-    parser: ParserChoice,
     connection_mode: ConnectionMode,
     flags: &Names,
     registry: &WorkerRegistry,
 ) -> Option<String> {
-    if parser != ParserChoice::Symphony || connection_mode == ConnectionMode::Http {
+    if connection_mode == ConnectionMode::Http {
         return None;
     }
     let labels = card_names(card);
@@ -434,26 +390,22 @@ fn mark_reads_over_the_names(
     ))
 }
 
-/// Under `--parser symphony`, a gRPC or ZMQ model that no parser name is set for, the registry
-/// does not know and no legacy registry detects a parser for is read by the registry's table for a
+/// A gRPC or ZMQ model that no parser name is set for, the registry
+/// does not know is read by the registry's table for a
 /// `--model-alias` of it that the registry knows, the first in sorted order
 /// (`regular::symphony::names::read_by_alias`). The registration of the
 /// model's first worker says which alias gives which table, and, where another such alias of the
 /// model names another table, a second message names each with its table: `None` for the model's
-/// later workers, a model read any other way, an HTTP worker and the legacy parser choice. Workers
+/// later workers, a model read any other way, an HTTP worker. Workers
 /// of one model registering at the same moment may each say it, as the checks above may.
 fn read_by_an_alias(
     card: &ModelCard,
-    parser: ParserChoice,
     connection_mode: ConnectionMode,
     flags: &Names,
     by_alias: &[ByAlias],
     registry: &WorkerRegistry,
 ) -> Option<(String, Option<String>)> {
-    if parser != ParserChoice::Symphony
-        || connection_mode == ConnectionMode::Http
-        || !registry.get_by_model(&card.id).is_empty()
-    {
+    if connection_mode == ConnectionMode::Http || !registry.get_by_model(&card.id).is_empty() {
         return None;
     }
     let labels = card_names(card);

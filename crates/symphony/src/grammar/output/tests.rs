@@ -435,6 +435,42 @@ fn auto_calls_include_one_undeclared_name_grammar() {
     );
 }
 
+/// A declared name of 100,000 characters spells its grammar of other names on a thread of
+/// 256 KiB: writing the rules and dropping the trie take the same stack for a name of any length.
+#[test]
+fn a_long_name_spells_its_other_names_on_a_small_stack() {
+    const LENGTH: usize = 100_000;
+    let name = "a".repeat(LENGTH);
+    let text = std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || other_names(&[name.as_str()], ">"))
+        .unwrap()
+        .join()
+        .unwrap();
+    // `root`, `t`, and one rule a node of the trie: its root and one a character.
+    assert_eq!(text.lines().count(), LENGTH + 3);
+}
+
+/// Names given out of order, one a prefix of the others, one twice and one with a character the
+/// class escapes, spell the rules of their sorted trie: a node, then the nodes under it, child by
+/// child.
+#[test]
+fn names_out_of_order_spell_the_rules_of_their_sorted_trie() {
+    assert_eq!(
+        other_names(&["ab", "a-c", "a", "ab"], ">"),
+        [
+            "root ::= n0",
+            r#"t ::= [^\f\n\r\t\v\u0020\u00a0<]* ">""#,
+            r#"n0 ::= [^\f\n\r\t\v\u0020\u00a0<a] t | "a" n1"#,
+            r#"n1 ::= [^\f\n\r\t\v\u0020\u00a0<\U0000002db] t | "-" n2 | "b" n4"#,
+            r#"n2 ::= [^\f\n\r\t\v\u0020\u00a0<c] t | "c" n3 | ">""#,
+            r"n3 ::= [^\f\n\r\t\v\u0020\u00a0<] t",
+            r"n4 ::= [^\f\n\r\t\v\u0020\u00a0<] t",
+        ]
+        .join("\n")
+    );
+}
+
 fn begins(grammar: &Value, out: &mut Vec<String>) {
     match grammar {
         Value::Object(map) => {
@@ -557,6 +593,62 @@ fn a_json_value_takes_its_keys_in_the_schemas_order() {
         .keys()
         .collect();
     assert_eq!(keys, ["start", "end"]);
+}
+
+/// A required list that names one parameter many times is read once: whether each declared
+/// parameter is required costs one comparison with the one name, in the grammar and in the
+/// strict check, and every answer is that of the list naming it once.
+#[test]
+fn a_repeated_required_name_is_compared_once_a_parameter() {
+    let spelling = spelling();
+    let schema = |required: Vec<&str>| {
+        json!({"type": "object", "properties": {
+            "a": {"type": "integer"}, "b": {"type": "integer"}, "c": {"type": "integer"}
+        }, "required": required})
+    };
+    let (once, repeated) = (schema(vec!["a"]), schema(vec!["a"; 64]));
+    let comparisons = || REQUIRED_COMPARED.with(|compared| compared.replace(0));
+
+    comparisons();
+    let parameters = spelling.parameters(&repeated, Syntax::Closed);
+    assert_eq!(comparisons(), 3, "one comparison a declared parameter");
+    let required: Vec<(&str, bool)> = parameters
+        .declared
+        .iter()
+        .map(|parameter| (parameter.key.as_str(), parameter.required))
+        .collect();
+    assert_eq!(required, [("a", true), ("b", false), ("c", false)]);
+
+    let strict = |parameters: &Value| -> Tool {
+        serde_json::from_value(json!({"type": "function", "function": {
+            "name": "f", "strict": true, "parameters": parameters
+        }}))
+        .unwrap()
+    };
+    let unenforced = |tool: Tool| {
+        let tools = [tool];
+        spelling.unenforced(&output(
+            OutputPosition::Start,
+            &tools,
+            OutputChoice::Auto,
+            None,
+        ))
+    };
+    comparisons();
+    assert_eq!(unenforced(strict(&repeated)), None);
+    assert_eq!(comparisons(), 3, "one comparison a declared parameter");
+
+    let grammar = |parameters: &Value| {
+        let tools = [tool("f", parameters.clone())];
+        json_of(spelling.grammar(&output(
+            OutputPosition::Start,
+            &tools,
+            OutputChoice::Required,
+            None,
+        )))
+    };
+    assert_eq!(grammar(&repeated), grammar(&once));
+    assert_eq!(spelling.arguments(&repeated), spelling.arguments(&once));
 }
 
 #[test]
@@ -872,4 +964,75 @@ fn the_turns_grammar_refuses_only_what_it_would_hold() {
     assert_eq!(at(&weather, Some(regex), &elsewhere), Ok(None));
     // A strict tool the calls would hold loosely, over the parameter limit: no grammar is built.
     assert_eq!(at(&crowded, None, &start), Ok(None));
+}
+
+/// A tool of `parameters` required parameters, each an object whose member refers to the first of
+/// `entries` definitions, each referring to the next.
+fn chained(parameters: usize, entries: usize) -> Tool {
+    let defs: Map<String, Value> = (0..entries)
+        .map(|k| {
+            let entry = if k + 1 < entries {
+                json!({"$ref": format!("#/$defs/d{}", k + 1)})
+            } else {
+                json!({"type": "integer"})
+            };
+            (format!("d{k}"), entry)
+        })
+        .collect();
+    let properties: Map<String, Value> = (0..parameters)
+        .map(|p| {
+            let member = json!({"$ref": "#/$defs/d0"});
+            (
+                format!("p{p}"),
+                json!({"type": "object", "properties": {"x": member}}),
+            )
+        })
+        .collect();
+    let required: Vec<&String> = properties.keys().collect();
+    tool(
+        "chained",
+        json!({"type": "object", "properties": properties, "required": required, "$defs": defs}),
+    )
+}
+
+#[test]
+fn a_long_chain_of_definitions_is_measured_and_built_in_one_walk() {
+    // Each definition is found by its name, so the chain costs its length, not its square: the
+    // grammar carries every definition, its length is still the written tag's, and twice the
+    // chain reads about twice the names, not four times as many.
+    let names_read = |entries: usize| {
+        let tools = [chained(1, entries)];
+        let asked = output(OutputPosition::Start, &tools, OutputChoice::Required, None);
+        let before = build::names_read();
+        for next_key_closes in [true, false] {
+            let spelling = table(next_key_closes).output_spelling().unwrap();
+            let text = spelling.grammar(&asked).unwrap().payload_text();
+            assert_eq!(spelling.payload_len(&asked), Some(text.len()));
+            assert!(text.contains(&format!("d{}", entries - 1)));
+        }
+        build::names_read() - before
+    };
+    let (half, whole) = (names_read(15_000), names_read(30_000));
+    assert!(
+        whole < 3 * half,
+        "names read: {half} for 15,000 definitions, {whole} for 30,000"
+    );
+}
+
+#[test]
+fn values_past_the_size_bound_are_not_measured() {
+    // A thousand values each carry the same long chain: the turn's measure stops reading values
+    // once those it read pass the bound, so it reads no whole length, and the turn is refused as
+    // before. Each value is past a tenth of the bound, so ten at most are measured.
+    let format = table(true);
+    let tools = [chained(1000, 20_000)];
+    let start = format!("user{OPENER}");
+    let forced = turn(&tools, OutputChoice::Required, None, &start);
+    let before = build::values_measured();
+    assert_eq!(format.turn_grammar(&forced), Ok(None));
+    let measured = build::values_measured() - before;
+    assert!(
+        measured <= 10,
+        "values measured: {measured}, of 1,000 values"
+    );
 }

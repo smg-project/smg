@@ -162,7 +162,7 @@ fn a_holder_a_host_named_leads_as_the_deepest_overlap_of_a_column_does() {
 fn rows_named_out_of_order_past_the_pool_or_beside_a_column_stop_a_debug_build() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
-    use crate::engine::{AffinityHolder, AffinityRows};
+    use crate::engine::{view::Cap, AffinityHolder, AffinityRows};
     let engine = overlap_engine(Binding {
         model: "m".into(),
         ..single_binding()
@@ -197,6 +197,7 @@ fn rows_named_out_of_order_past_the_pool_or_beside_a_column_stop_a_debug_build()
                     thin: false,
                     mean_in_flight: None,
                     tree: None,
+                    cap: Cap::Unsaid,
                 }),
                 ..RequestFacts::default()
             };
@@ -586,38 +587,20 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
     assert!(!shown, "no plugin is shown its rows");
     let scored = word(&engine_of(scored), Phase::Single);
     assert!(scored, "the scorer's word is the profile's");
-    // A decode binding with no pair carries its own profile's word.
-    let decode = || Binding {
-        phases: vec![Phase::Decode],
-        ..single_binding()
-    };
-    let alone = Engine::new(vec![filtered()], vec![decode()], 1, Needs::default());
-    assert!(word(&alone, Phase::Decode));
-    // A decode binding of a profile with no such stage stands ahead of
-    // a pair binding whose decode side holds one: the decode decision
-    // carries the pair's word, as it carries the pair's needs.
+    // A decode request under a single plan reads its profile's word.
+    assert!(word(&engine_of(filtered()), Phase::Decode));
     let ahead = Engine::new(
         vec![least_requests_profile(), filtered()],
-        vec![
-            decode(),
-            Binding {
-                decode_profile: Some(1),
-                ..pair_binding()
-            },
-        ],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
         1,
         Needs::default(),
     );
     assert!(!word(&ahead, Phase::Prefill));
     assert!(word(&ahead, Phase::Decode));
-    // An encode binding of a profile with no such stage stands ahead of
-    // an `epd` binding whose encode side holds one: the encode decision
-    // carries the pair's word the same way. A pair of two sides names
-    // no encode side and adds none.
-    let encode = || Binding {
-        phases: vec![Phase::Encode],
-        ..single_binding()
-    };
+    // The encode side reads the encode profile's word.
     let behind = |plan: Plan| {
         let pair = Binding {
             plan,
@@ -625,7 +608,7 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
         };
         Engine::new(
             vec![least_requests_profile(), filtered()],
-            vec![encode(), pair],
+            vec![pair],
             1,
             Needs::default(),
         )
@@ -758,9 +741,7 @@ fn a_profile_that_shows_its_rows_is_told_and_declines_rows_not_written_for_it() 
 /// mask beside that side's rows is declined before either scope opens,
 /// and rows that carry the veto in their own field are shown with it. A
 /// mask beside a side that shows nothing is read by that side's filters.
-/// The host is told of the pair's decode side where a decode binding of
-/// another profile stands ahead of it, as it is told that side's needs,
-/// and of an `epd` pair's encode side the same way.
+/// The host also sees which sides show their rows.
 #[test]
 fn a_pair_side_that_shows_its_rows_declines_a_mask_beside_them() {
     /// The scopes opened, and the rows they were shown stalled.
@@ -880,43 +861,15 @@ fn a_pair_side_that_shows_its_rows_declines_a_mask_beside_them() {
         Some(1),
         "{decision:?}"
     );
-
-    // A decode binding of a profile that shows nothing stands ahead of
-    // the pair binding: the pair's decode side still runs under the pair
-    // binding, and the host is told so.
-    let ahead = Engine::new(
-        vec![least_requests_profile(), shows()],
-        vec![
-            Binding {
-                phases: vec![Phase::Decode],
-                ..single_binding()
-            },
-            Binding {
-                decode_profile: Some(1),
-                ..pair_binding()
-            },
-        ],
-        1,
-        Needs::default(),
-    );
-    assert!(!ahead.reads_for("m", Phase::Prefill).1);
-    assert!(ahead.reads_for("m", Phase::Decode).1);
-    // An encode binding of a profile that shows nothing stands ahead of
-    // an `epd` binding whose encode profile shows its rows: the encode
-    // side of the pair's one call runs under the pair binding, and the
-    // host is told so too.
+    assert!(!engine.reads_for("m", Phase::Prefill).1);
+    assert!(engine.reads_for("m", Phase::Decode).1);
+    // An encode profile can show its rows too.
     let encoders = Engine::new(
         vec![least_requests_profile(), shows()],
-        vec![
-            Binding {
-                phases: vec![Phase::Encode],
-                ..single_binding()
-            },
-            Binding {
-                plan: Plan::Epd { encode: 1 },
-                ..pair_binding()
-            },
-        ],
+        vec![Binding {
+            plan: Plan::Epd { encode: 1 },
+            ..pair_binding()
+        }],
         1,
         Needs::default(),
     );

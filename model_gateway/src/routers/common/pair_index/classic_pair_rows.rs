@@ -44,6 +44,9 @@ use crate::routers::{
 /// one.
 const BACKEND: &str = "disaggregation_transfer_backend";
 
+/// The label a worker states its prepared-input contract under.
+const PREPARED: &str = "sglang_prepared_key";
+
 /// What a worker's registration says of it: the facts the gateway derives its
 /// pairing descriptor from.
 #[derive(Clone, Copy)]
@@ -105,6 +108,9 @@ const MOONCAKE_STORE: &str = "MooncakeStoreConnector";
 
 /// The descriptor the gateway derived for one worker, in the classic's own
 /// fields. `runtime` is absent for a worker whose runtime was not detected.
+/// `prepared` is the prepared-input contract the worker states; the sheet
+/// leaves the field out for a worker that states none, so a row of such
+/// workers is written as it was before the field joined.
 /// The layout facts stand in the order the classic compares them, each under
 /// its canonical label. `key` is the group the classic names the worker by in
 /// a refusal.
@@ -112,6 +118,8 @@ const MOONCAKE_STORE: &str = "MooncakeStoreConnector";
 struct Descriptor {
     runtime: Option<&'static str>,
     protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepared: Option<String>,
     transport: Option<String>,
     version: Option<String>,
     kv_layout: Vec<(&'static str, String)>,
@@ -126,6 +134,7 @@ impl Descriptor {
                 .is_specified()
                 .then(|| pairing.runtime().as_str()),
             protocol: pairing.explicit().map(str::to_owned),
+            prepared: pairing.prepared().map(str::to_owned),
             transport: pairing.transport().map(str::to_owned),
             version: pairing.version().map(str::to_owned),
             kv_layout: pairing
@@ -538,6 +547,104 @@ fn rows() -> Vec<Row> {
                 first_silent(),
                 first(NIXL),
                 first(MOONCAKE),
+            ],
+        ),
+        // A prepared-input contract: a worker that states one pairs with a
+        // worker that states the same one and with no other, in every mode:
+        // not with a worker that states another, not with one that states
+        // none.
+        row(
+            "pair-a-prepared-contract-pairs-with-its-own-alone",
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl")]),
+            ],
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "two")]),
+                second(&[(BACKEND, "nixl")]),
+            ],
+        ),
+        // A blank contract states none.
+        row(
+            "pair-a-blank-prepared-contract-states-none",
+            &[second(&[(BACKEND, "nixl"), (PREPARED, "  ")])],
+            &[
+                second(&[(BACKEND, "nixl")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+            ],
+        ),
+        // Two contracts and no pair: the refusal names the component, with
+        // pairing off too.
+        row(
+            "pair-two-prepared-contracts-are-refused-in-every-mode",
+            &[second(&[(BACKEND, "nixl"), (PREPARED, "one")])],
+            &[second(&[(BACKEND, "nixl"), (PREPARED, "two")])],
+        ),
+        // Equal contracts settle nothing else: the mode still compares what
+        // it compares.
+        row(
+            "pair-equal-prepared-contracts-leave-the-mode-its-checks",
+            &[first(NIXL).labels(&[(PREPARED, "one")])],
+            &[
+                first(MOONCAKE).labels(&[(PREPARED, "one")]),
+                first(NIXL).labels(&[(PREPARED, "one")]),
+            ],
+        ),
+        // The contract is judged before the protocol: equal protocols do not
+        // settle a pair of two contracts.
+        row(
+            "pair-a-prepared-contract-is-judged-before-the-protocol",
+            &[first(NIXL).protocol("blue").labels(&[(PREPARED, "one")])],
+            &[
+                first(NIXL).protocol("blue").labels(&[(PREPARED, "two")]),
+                first(MOONCAKE)
+                    .protocol("blue")
+                    .labels(&[(PREPARED, "one")]),
+                first(NIXL).protocol("red").labels(&[(PREPARED, "one")]),
+            ],
+        ),
+        // The wire's own fact is judged before the contract: two known
+        // runtimes on the wire whose requests are runtime-specific.
+        row(
+            "pair-the-wire-is-judged-before-a-prepared-contract",
+            &[first(NIXL).labels(&[(PREPARED, "one")])],
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "two")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+            ],
+        ),
+        // A key names a contract by its first twelve bytes, cut at a
+        // character's boundary: two contracts that share them print alike
+        // and do not pair. The last decode's contract is one byte and seven
+        // characters of two bytes: its twelfth byte ends no character.
+        row(
+            "pair-a-key-names-a-prepared-contract-by-twelve-bytes",
+            &[second(&[(BACKEND, "nixl"), (PREPARED, "abcdefghijkl-one")])],
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "abcdefghijkl-two")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "abcdefghijkl-one")]),
+                second(&[
+                    (BACKEND, "nixl"),
+                    (PREPARED, "a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"),
+                ]),
+            ],
+        ),
+        // The lists follow the contracts and keep the pools' order.
+        row(
+            "pair-prepared-contracts-list-apart",
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "two")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+            ],
+            &[
+                second(&[(BACKEND, "nixl")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "two")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl")]),
             ],
         ),
     ]

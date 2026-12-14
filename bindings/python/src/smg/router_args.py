@@ -1,17 +1,8 @@
-"""The Python launcher's side of the gateway's command line.
+"""The Python gateway launcher mirrors the Rust CLI's flags, aliases and defaults.
 
-``RouterArgs`` carries the router settings the launcher exposes: three
-positional fields (``worker_urls``, ``host``, ``port``), then every other one
-keyword-only, in alphabetical order (a new field goes at its place in the list,
-never at the tail, so two additions do not touch the same lines). ``add_cli_args``
-is the argparse mapping of those settings, one option per Rust CLI flag with the
-same name, default and second spelling, grouped as the CLI's help headings;
-``from_cli_args`` reads a parsed namespace back into ``RouterArgs`` (with the
-``--router-`` prefixed spellings taking precedence over the backend's when
-the launcher is embedded in a serving command); the ``_parse_*`` helpers
-mirror the Rust parsers of the flags whose values have a shape.
-``tests/test_cli_parity.py`` reads the Rust CLI's flags from its source and
-pins the option set, second spellings included, against them.
+``add_cli_args`` registers the options and ``from_cli_args`` builds ``RouterArgs``.
+In a serving command, ``--router-`` options take precedence over backend flags.
+``tests/test_cli_parity.py`` checks the option set against the Rust source.
 """
 
 from __future__ import annotations
@@ -46,10 +37,7 @@ PREFILL_POLICY_CHOICES = [*COMMON_POLICY_CHOICES, "bucket"]
 ENCODE_POLICY_CHOICES = ["random", "round_robin", "consistent_hashing"]
 # Worker discovery providers --discovery-provider accepts.
 DISCOVERY_PROVIDER_CHOICES = ["kubernetes", "file", "slurm", "consul"]
-# The routing options a policy document replaces: the command line's
-# DOCUMENT_REPLACES (model_gateway/src/cli/mod.rs) under this launcher's
-# names. Beside a document, one that is not at its default is refused by its
-# name.
+# Keep this list in sync with DOCUMENT_REPLACES in model_gateway/src/cli/mod.rs.
 DOCUMENT_REPLACES = (
     "policy",
     "cache_threshold",
@@ -128,6 +116,17 @@ def _positive_int(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
     return number
+
+
+def _controller_answer_wait_ms(value: str) -> int:
+    message = f"expected an integer from 1 to 50 milliseconds, got {value!r}"
+    try:
+        wait = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(message) from error
+    if not 1 <= wait <= 50 or not re.fullmatch(r"\+?[0-9]+", value):
+        raise argparse.ArgumentTypeError(message)
+    return wait
 
 
 def _power_of_two_load_metric(value: str) -> str:
@@ -344,11 +343,7 @@ class _ExtendAccessLogFields(argparse.Action):
 
 @dataclasses.dataclass
 class RouterArgs:
-    # The three positional fields, in this order. Every other field is keyword-only
-    # (enforced from Python 3.10 on) and the keyword-only fields are kept in
-    # alphabetical order: a new field goes at its place in the list, never at the
-    # tail, so two additions do not touch the same lines (tests/test_arg_parser.py
-    # pins the prefix and the order).
+    # Keep the three positional fields first and the keywords in alphabetical order.
     worker_urls: list[str] = dataclasses.field(default_factory=list)
     host: str = "0.0.0.0"
     port: int = 30000
@@ -398,6 +393,8 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     chat_template: str | None = None
+    # Check the policy_spec file as a start would, say the result, start nothing
+    check_policy_spec: bool = False
     # mTLS for worker communication: the client certificate and key (with ca_cert_paths)
     client_cert_path: str | None = None
     client_key_path: str | None = None
@@ -416,7 +413,7 @@ class RouterArgs:
     control_plane_api_keys_file: str | None = None
     control_plane_audit_enabled: bool = False
     cors_allowed_origins: list[str] = dataclasses.field(default_factory=list)
-    # Send the debug response headers (x-smg-routed-worker-id, x-smg-parser)
+    # Include the routed worker ID in responses.
     debug_headers: bool = False
     decode_dp_aware: bool = True
     decode_engine_count: int | None = None
@@ -455,6 +452,7 @@ class RouterArgs:
     enable_igw: bool = False  # Enable IGW (Inference Gateway) mode for multi-model support
     # The mesh server (the mesh_* fields configure it)
     enable_mesh: bool = False
+    enable_responses_websocket: bool = False
     enable_rl: bool = False  # Mount the RL control plane under /v1/rl
     # Tracing (otlp_traces_endpoint names the collector)
     enable_trace: bool = False
@@ -474,11 +472,9 @@ class RouterArgs:
     epd_disaggregation: bool = False  # Enable Encode-Prefill-Decode disaggregated mode
     eviction_interval_secs: int = 120
     grand_central: str = "off"
-    # The gateway listener (HOST:PORT) of the Grand Central controller this
-    # gateway is under; it then follows the controller's worker list
+    # Follow the worker list at the controller's gateway listener (HOST:PORT).
     grand_central_address: str | None = None
-    # The PEM file of the root that proves that controller's certificate;
-    # with it the gateway dials its controller under TLS
+    grand_central_answer_wait_ms: int = 5
     grand_central_ca_cert_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
@@ -620,11 +616,6 @@ class RouterArgs:
     overload_token_usage_threshold: float = 1.0
     # Kubernetes Pod label containing the worker's prefill/decode pairing protocol
     pairing_protocol_label: str = "smg.ai/pairing-protocol"
-    # Which parser reads a chat completion's reasoning and tool calls: Symphony ("symphony",
-    # the default) for the models its registry knows, or the per-model parsers ("legacy"; a
-    # model whose cards mark a table is read by that table under either choice); a request's
-    # X-SMG-Parser header overrides it
-    parser: str = "symphony"
     # Seconds a PD dispatch waits for a slot in the decode engine's running
     # window before shedding; 0 sheds immediately
     pd_admission_wait_secs: int = 30
@@ -657,6 +648,8 @@ class RouterArgs:
     prefix_hash_balance_abs_threshold: int = 10
     prefix_hash_load_factor: float = 1.25
     prefix_token_count: int = 256
+    # Print the policy document that the routing settings mean, start nothing
+    print_policy_spec: bool = False
     # Priority-aware admission scheduler
     priority_scheduler_config: str | None = None
     priority_scheduler_default_max_class: str = "default"
@@ -764,6 +757,10 @@ class RouterArgs:
     tenant_rate_limit_enabled: bool = False
     # Opt-in per-tenant token usage Prometheus metrics for HTTP workers
     tenant_token_metrics_enabled: bool = False
+    # Inbound mTLS client certificate verification mode ("required" or "optional")
+    tls_client_auth: str | None = None
+    # CA certificate paths (PEM) for verifying inbound client TLS certificates (mTLS)
+    tls_client_ca_paths: list[str] = dataclasses.field(default_factory=list)
     # Tokenizer cache configuration
     tokenizer_cache_enable_l0: bool = False
     tokenizer_cache_enable_l1: bool = False
@@ -1080,20 +1077,29 @@ class RouterArgs:
         )
         routing_group.add_argument(
             f"--{prefix}grand-central-address",
-            metavar="HOST:PORT",
+            metavar="HOST:PORT[,...]",
             default=RouterArgs.grand_central_address,
             help=(
-                "Put this gateway under a Grand Central controller: the address of the"
-                " controller's gateway listener. The controller supplies the workers. The"
-                " gateway follows its worker list, and registers, discovers and health-checks"
+                "List the Grand Central controller's gateway listeners in the order to try"
+                " them. Separate addresses with commas. The controller supplies the workers."
+                " The gateway follows its worker list, and registers, discovers and health-checks"
                 " no worker of its own and polls no load. The controller decides a request's"
                 " worker on the routes that ask it (crates/grand_central/docs/service.md lists"
                 " them). The gateway's own engine places every other request over that list."
                 " On those routes it also decides a request when it has no session with the"
-                " controller, no answer in time or no target it can send to."
+                " controller, no answer in time or no target it can send to. A request that"
+                " an admission of the policy spec holds waits on a ticket where no answer"
+                " comes, and the gateway asks again."
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
                 " refused beside worker URLs, a discovery provider or a mesh."
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-answer-wait-ms",
+            type=_controller_answer_wait_ms,
+            metavar="1 to 50",
+            default=RouterArgs.grand_central_answer_wait_ms,
+            help="Milliseconds to wait for each controller reply. A ticket can extend the wait.",
         )
         routing_group.add_argument(
             f"--{prefix}grand-central-ca-cert-path",
@@ -1123,6 +1129,28 @@ class RouterArgs:
                 " with them, unless the document switches its overload block off."
             ),
         )
+        if not use_router_prefix:
+            # The two switches answer and exit, under the Rust CLI's names. The
+            # serving command starts engine workers first, so it takes neither.
+            routing_group.add_argument(
+                "--print-policy-spec",
+                action="store_true",
+                default=RouterArgs.print_policy_spec,
+                help=(
+                    "Print the policy document that the routing options mean, then exit."
+                    " Nothing is started and no secret is read. Refused beside"
+                    " --policy-spec and --check-policy-spec."
+                ),
+            )
+            routing_group.add_argument(
+                "--check-policy-spec",
+                action="store_true",
+                default=RouterArgs.check_policy_spec,
+                help=(
+                    "Check --policy-spec as startup would. On success, list each profile's"
+                    " stages and built-in picker settings. Exit without starting the gateway."
+                ),
+            )
         routing_group.add_argument(
             f"--{prefix}encode-policy",
             type=str,
@@ -1201,9 +1229,9 @@ class RouterArgs:
             type=float,
             default=RouterArgs.least_load_default_throughput,
             help=(
-                "Input throughput (tokens/s) for least_load prefill workers; fallback"
-                " output throughput for other workers when no candidate reports a live"
-                " rate."
+                "Throughput (tokens/s) used for least_load decode workers, and"
+                " fallback for prefill and regular workers when no candidate in"
+                " the pool reports a usable live rate."
                 " Shared across roles; separate prefill/decode values require"
                 " constructing RouterConfig programmatically in Rust."
             ),
@@ -1920,11 +1948,11 @@ class RouterArgs:
                 " (worker when the model spec and the worker both allow it, else"
                 " router), router (always the gateway), worker (the engine, except"
                 " that a request whose items carry per-item hints"
-                " (max_long_side_pixel, fps) is preprocessed by the gateway, which"
-                " applies them, unless every media-processing worker of the model"
-                " applies them itself (mm_item_hints) and the request sets no image"
-                " detail, carries no audio and is not pinned to SGLang (a LoRA"
-                " adapter, scoring); models without worker"
+                " (max_long_side_pixel, fps, detail) is preprocessed by the gateway,"
+                " which applies them, unless every media-processing worker of the"
+                " model applies the required hints itself (mm_item_hints /"
+                " mm_item_detail) and the request carries no audio and is not pinned"
+                " to SGLang (a LoRA adapter, scoring); models without worker"
                 " expansion are rejected unless"
                 " every media-processing worker runs the gateway's own pipeline,"
                 " mm_processor=smg)."
@@ -2101,11 +2129,8 @@ class RouterArgs:
             action="store_true",
             default=RouterArgs.debug_headers,
             help=(
-                "Send the response headers that describe how a request was served: the worker"
-                " it went to (x-smg-routed-worker-id) and the parser that read the answer"
-                " (x-smg-parser). Off by default: the worker's header is its address, which a"
-                " client outside the deployment should not see. The access log records the"
-                " worker either way under --access-log-fields worker."
+                "Include the routed worker address in x-smg-routed-worker-id. "
+                "Use --access-log-fields worker to record it in the access log."
             ),
         )
 
@@ -2310,7 +2335,9 @@ class RouterArgs:
             action="extend",
             default=None,
             help=(
-                "Label selector for router pod discovery in HA mesh mode (format: key1=value1 key2=value2)"
+                "Label selector for router pod discovery in HA mesh mode and, with Kubernetes"
+                " discovery, for the count of gateways that divides an admission of `share: auto`"
+                " (format: key1=value1 key2=value2)"
             ),
         )
         k8s_group.add_argument(
@@ -2335,8 +2362,7 @@ class RouterArgs:
                 " minimax-*, ...) also gives the served model that vendor's"
                 " contract profile under both names. An alias that is the name"
                 " of a checkpoint Symphony lists gives the served model that"
-                " checkpoint's table, where the served name is not listed, the"
-                " legacy parsers detect no parser by it and no parser name is"
+                " checkpoint's table where the served name has no format and no parser name is"
                 " set for the model; of several such aliases the first in"
                 " sorted order gives its table."
             ),
@@ -2483,6 +2509,12 @@ class RouterArgs:
             ),
         )
         request_group.add_argument(
+            f"--{prefix}enable-responses-websocket",
+            action="store_true",
+            default=RouterArgs.enable_responses_websocket,
+            help="Enable authenticated GET upgrades on /v1/responses for store:false sessions",
+        )
+        request_group.add_argument(
             f"--{prefix}max-connections",
             type=_non_negative_int,
             default=RouterArgs.max_connections,
@@ -2600,7 +2632,12 @@ class RouterArgs:
             default=False,
             help=(
                 "Enable the priority-aware admission scheduler. When unset (default),"
-                " the legacy concurrency-limit middleware stays wired."
+                " the legacy concurrency-limit middleware stays wired. Refused together"
+                " with --grand-central on, where no --policy-spec and no"
+                " --grand-central-address is given and the flags make a pair wait: a"
+                " prefill cap (a pair mode, or --enable-igw), or the decode admission"
+                " (a pair over gRPC or ZMQ, or --enable-igw; not with"
+                " --disable-pd-admission, nor with --pd-admission-wait-secs 0)."
             ),
         )
         scheduler_group.add_argument(
@@ -2894,23 +2931,6 @@ class RouterArgs:
             "Use this when tokenizers are not needed (e.g., pure load balancing).",
         )
         tokenizer_group.add_argument(
-            f"--{prefix}parser",
-            type=str,
-            default=RouterArgs.parser,
-            choices=["legacy", "symphony"],
-            help="Which parser reads a chat completion's reasoning and tool calls: Symphony "
-            "(symphony, the default) or the per-model parsers (legacy); a model whose cards mark "
-            "a table is read by it under either choice. With Symphony, a model's "
-            "worker labels decide, "
-            "else --tool-call-parser and --reasoning-parser, else Symphony's registry for a model it knows "
-            "(a reasoning name alone that a table answers to comes after the registry): "
-            "a Symphony table's name reads with that table, and so does a legacy parser's name whose format "
-            "a table reads (qwen for qwen3, qwen_xml for qwen3_tagged: the table's aliases, so existing flags "
-            "keep a working parser); any other legacy parser's name keeps the legacy parsers (the Symphony "
-            "crate lists each with the reason, passthrough among them), and no name leaves the legacy parsers "
-            "to detect. A request's X-SMG-Parser header overrides the flag for that request.",
-        )
-        tokenizer_group.add_argument(
             f"--{prefix}tokenizer-cache-enable-l0",
             action="store_true",
             default=RouterArgs.tokenizer_cache_enable_l0,
@@ -2948,14 +2968,12 @@ class RouterArgs:
             type=str,
             default=None,
             choices=reasoning_parser_choices,
-            help="Specify the parser for reasoning models (e.g., deepseek_r1, qwen3). Under --parser symphony, "
-            "a worker's labels decide for its model, else this flag and --tool-call-parser, before Symphony's "
-            "registry, for every model; a name here alone that a table answers to leaves a model the registry "
-            "knows to the registry and reads only the models it does not know: a Symphony table's name here "
-            "(and in "
-            "--tool-call-parser, or here alone) reads them with that table, and so does a legacy parser's "
-            "name whose format a table reads (the table's aliases); any other legacy parser's name keeps "
-            "the legacy parsers for them",
+            help=(
+                "Native Symphony format for reasoning (e.g. qwen3). A known checkpoint keeps "
+                "its native format when only this flag names a format. If both flags name formats, "
+                f"--{prefix}tool-call-parser selects the format for both channels. Worker format labels take "
+                "precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset)."
+            ),
         )
         tool_call_parser_choices = get_available_tool_call_parsers()
         parser_group.add_argument(
@@ -2963,13 +2981,11 @@ class RouterArgs:
             type=str,
             default=None,
             choices=tool_call_parser_choices,
-            help="Specify the parser for tool-call interactions (e.g., json, qwen). Under --parser symphony, "
-            "a worker's labels decide for its model, else this flag, for every model, before Symphony's "
-            "registry, which reads a model it knows only where the flags select nothing: a Symphony table's "
-            "name here (and in "
-            "--reasoning-parser, or here alone) reads them with that table, and so does a legacy parser's "
-            "name whose format a table reads (the table's aliases); any other legacy parser's name keeps "
-            "the legacy parsers for them",
+            help=(
+                "Native Symphony format for tool calls (e.g. json or qwen3). When both flags "
+                "name formats, this format reads both tool calls and reasoning. Worker format labels "
+                "take precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset)."
+            ),
         )
         parser_group.add_argument(
             f"--{prefix}mcp-config-path",
@@ -3275,6 +3291,28 @@ class RouterArgs:
             default=None,
             help="Path to server TLS private key (PEM format)",
         )
+        tls_group.add_argument(
+            f"--{prefix}tls-client-ca-paths",
+            type=str,
+            nargs="+",
+            action="extend",
+            default=[],
+            help=(
+                "Path(s) to CA certificate(s) (PEM format) for verifying inbound client TLS"
+                " certificates (mTLS). Can specify multiple CAs. Requires --tls-cert-path and"
+                " --tls-key-path."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}tls-client-auth",
+            type=str,
+            choices=["required", "optional"],
+            default=None,
+            help=(
+                "Inbound client certificate verification mode when --tls-client-ca-paths is set:"
+                " required (default when CAs are given) or optional."
+            ),
+        )
 
         # Tracing configuration
         trace_group.add_argument(
@@ -3560,7 +3598,16 @@ class RouterArgs:
                 and attr.name in cli_args_dict
                 and cli_args_dict[attr.name] not in (None, "")
             ):
-                args_dict[attr.name] = cli_args_dict[attr.name]
+                value = cli_args_dict[attr.name]
+                # A backend may use its own parser names. Only shared formats can
+                # supply an implicit gateway selector in the combined launcher.
+                if (
+                    use_router_prefix
+                    and attr.name in {"tool_call_parser", "reasoning_parser"}
+                    and value not in get_available_tool_call_parsers()
+                ):
+                    continue
+                args_dict[attr.name] = value
 
         # The fields whose option is named differently, or whose value has a
         # shape, are read below: --tls-cert-path/--tls-key-path onto
@@ -3616,6 +3663,23 @@ class RouterArgs:
         args_dict["jwt_role_mapping"] = cls._parse_jwt_role_mapping(
             cli_args_dict.get(f"{prefix}jwt_role_mapping", [])
         )
+
+        if args_dict.get("print_policy_spec"):
+            # The print reads the routing part of the line and no secret, as
+            # the Rust CLI's print does: no flag of one, no environment and no
+            # file. What the loop above copied of a secret is taken out again.
+            for sources in (
+                _API_KEY_SOURCES,
+                _TENANT_API_KEYS_SOURCES,
+                _CONTROL_PLANE_API_KEYS_SOURCES,
+                _POSTGRES_DB_URL_SOURCES,
+                _REDIS_URL_SOURCES,
+            ):
+                for flag in (sources.flag, sources.file_flag):
+                    args_dict.pop(flag.lstrip("-").replace("-", "_"), None)
+            # The history store is no part of routing, and its URL was taken out.
+            args_dict.pop("history_backend", None)
+            return cls(**args_dict)
 
         # The secrets the environment or a file may give in a flag's place:
         # the shared key, the per-tenant keys and the store URLs. They are

@@ -1,4 +1,4 @@
-//! The typed decision (design 4.2): an ordered list of targets the host walks
+//! The typed decision (design 5.5): an ordered list of targets the host walks
 //! at dispatch, a shed with its reason and the stage it is named by, or a
 //! queue ticket. A busy answer is not a decision: a remote decider gives it
 //! on its stream and the host's fallback takes over at once, so the enum
@@ -216,7 +216,8 @@ impl Targets {
     /// States what the first target holds of the request. A list led anew
     /// ([`Self::lead`]) says nothing of its new first target. A file of
     /// leases states it too, on the pick it lends with a dispatch whose
-    /// record kept the statement (`Sides::with_held_single`).
+    /// record kept the statement, and with a single's end behind that
+    /// dispatch (`Sides::with_held_single`).
     pub(crate) fn state(&mut self, overlap: Overlap) {
         self.overlap = overlap;
     }
@@ -241,7 +242,7 @@ impl Targets {
     }
 
     /// Says that the request's part stands booked on its admission's
-    /// pressure lines: the lines end the booking by the words of the
+    /// load limits: the load limits end the booking by the words of the
     /// pick's lease. The word is on no lease, so the pick alone carries
     /// it, in the byte of its placing, beside the word of who placed it.
     /// A pick kept from the profile takes the word too: no count of sends
@@ -422,14 +423,52 @@ pub enum ShedReason {
     Deadline,
 }
 
+/// An amount of a limit: what a budget of an admission's `rate_limits` counts.
+/// A refusal names the first amount that had no room for its request
+/// ([`Shed::amount`]), in the order of the variants: a limit tests its
+/// amounts in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum LimitAmount {
+    /// The count of requests: `requests_per_minute`.
+    Requests,
+    /// The tokens of every kind together: `tokens_per_minute`.
+    Tokens,
+    /// The tokens of the answers: a budget of output tokens.
+    OutputTokens,
+    /// The part of the prompts that a worker computes: a budget of
+    /// uncached input tokens.
+    UncachedTokens,
+    /// The part of the prompts that a worker takes from a cache: a budget
+    /// of cached input tokens.
+    CachedTokens,
+    /// The whole of the prompts, cached or not: a budget of input tokens.
+    InputTokens,
+}
+
+impl LimitAmount {
+    /// The amount's word, as a series labels it and a log line says it:
+    /// the limit's own word for it, less `_per_minute`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::OutputTokens => "output_tokens",
+            Self::UncachedTokens => "uncached_tokens",
+            Self::CachedTokens => "cached_tokens",
+            Self::InputTokens => "input_tokens",
+        }
+    }
+}
+
 /// How many candidates the filters left, where the decision counted them. A
 /// decision that drew first ([`Trace::drew_first`]) asked the filters about
 /// the rows it drew alone and holds no count of the pool: [`Survivors::get`]
 /// answers `None` there, never a zero, and a reader prints the word, not a
-/// number. A pair decided by each side's draw is no such decision: its draw
-/// is asked only where the whole pass keeps every row, and it writes the
-/// count that pass writes, the size of its prefill list. The default is a
-/// count of zero.
+/// number. A pair decided by each side's draw holds a count only where its
+/// prefill draw refused no row: the size of its prefill list. The default
+/// is a count of zero.
 ///
 /// The count and its absence are one word of the record, written by one
 /// store as the bare count was: a trace that says whether it counted is the
@@ -476,10 +515,8 @@ impl fmt::Debug for Survivors {
 /// worker. A key handed on at its sessions rule's in-flight cap writes it
 /// too, where the veto as it stands kept no worker. So does a pair placed
 /// by its prefill profile that weighs load against affinity, where the veto
-/// as it stands kept no prefill. Every
-/// other pick reads `None`, the default. One mark is the decision's, since
-/// the pick and its alternates are of the one lifted pool. The mark sits in
-/// a byte the record had spare: the trace is no larger for it.
+/// as it stands kept no prefill. An encode request includes the overload
+/// veto lifted for its encoders. The pick and its alternates share one mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -588,9 +625,8 @@ impl Trace {
     /// the mark with no draw, a pin followed or a ring walked
     /// ([`Engine::decide_keyed`](crate::engine::Engine::decide_keyed)): no
     /// pass ran for it either, and `top` is of the rows it hands out. A
-    /// pair decided by each side's draw does not carry it: that draw stands
-    /// for a pass that keeps every row, and the trace holds the count that
-    /// pass writes.
+    /// pair decided by each side's draw carries it only where its prefill
+    /// draw refused a row; otherwise its trace counts its prefill list.
     pub const fn drew_first(&self) -> bool {
         self.survivors.get().is_none()
     }
@@ -638,8 +674,9 @@ pub enum OverlapSource {
     Predictor,
     /// The match of a tree the host lends: the match's size of the
     /// request's, in the tree's own unit and not in blocks. The unit is
-    /// tokens for a request hashed by its token ids and characters for one
-    /// hashed by its text, a host's marker in neither.
+    /// tokens for a request hashed by its token ids and UTF-8 bytes for one
+    /// hashed by its text, a host's marker in neither. It is bytes too for
+    /// a request of text that a token tree matched by its hashed windows.
     Tree,
     /// The head of the request a placement map its host lends holds for
     /// the worker, under a hash index: the head's tokens of the request's
@@ -666,9 +703,10 @@ pub enum OverlapSource {
 /// a caller's column, or the rows a caller named. No stage is asked. A
 /// pair's first decision states the same of its prefill, which is its first
 /// target's worker, from the prefills' column: a pick has room for one
-/// statement, so nothing is stated of the decode. A decision given no rows
-/// states nothing. Neither does a pair's decode decided again, an encode
-/// request's pair, or a pick the binding's sessions rule keeps from the
+/// statement, so nothing is stated of the decode. An encode request's pair
+/// states what a pair's does, of its prefill, with an item as with none. A
+/// decision given no rows states nothing. Neither does a pair's decode
+/// decided again, or a pick the binding's sessions rule keeps from the
 /// profile. A single request decided inside a placement map its host
 /// lends under a hash index states no share, as the classic policy
 /// observes no match ratio under that index. Under a count of sends that
@@ -755,6 +793,18 @@ impl Overlap {
         source: OverlapSource::None,
         margin_held: false,
     };
+
+    /// The share of the prompt this states ([`Share`]): what a pick
+    /// states of its first target ([`Pick::share_at`]), and what a
+    /// request's deepest holder states ahead of its pick.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) const fn share(self) -> Share {
+        Share {
+            blocks: self.blocks,
+            of: self.of,
+        }
+    }
 
     /// `blocks` held of a request of `request_blocks` blocks, read from the
     /// index where `indexed` and else from the predictor, with a margin's
@@ -878,7 +928,7 @@ pub enum PlacedBy {
 /// a pick the binding's sessions rule placed, whether that rule keeps it
 /// from the profile ([`RulePlaced::Untold`]).
 ///
-/// A booked word is its plain word with one bit more ([`Self::BOOKED`]),
+/// A booked word is its plain word with one bit more (`Self::BOOKED`),
 /// and the word of a pick kept from the profile holds a bit that no other
 /// plain word holds. So each of the two is read by one test of the byte,
 /// booked or not.
@@ -890,8 +940,8 @@ pub(crate) enum Placing {
     Rule = 1,
     RuleUntold = 2,
     /// [`Self::Stages`] of a pick whose request's part stands booked on
-    /// its admission's pressure lines ([`Targets::book`]): the word reads
-    /// as the stages' to every reader but the lines. The engine over
+    /// its admission's load limits ([`Targets::book`]): the word reads
+    /// as the stages' to every reader but the load limits. The engine over
     /// worker lists alone books. The word is a list's own, written behind
     /// its request's issue: it reaches no pair's byte
     /// ([`Targets::pair_under`]).
@@ -901,7 +951,7 @@ pub(crate) enum Placing {
     #[cfg(feature = "in-process")]
     RuleBooked = 1 | Self::BOOKED,
     /// [`Self::RuleUntold`] of such a pick: the word reads as kept from
-    /// the profile to every reader but the lines.
+    /// the profile to every reader but the load limits.
     #[cfg(feature = "in-process")]
     RuleUntoldBooked = 2 | Self::BOOKED,
 }
@@ -1028,10 +1078,7 @@ impl Pick {
         if index != 0 {
             return Share { blocks: 0, of: 0 };
         }
-        Share {
-            blocks: self.targets.overlap.blocks,
-            of: self.targets.overlap.of,
-        }
+        self.targets.overlap.share()
     }
 
     /// Who placed the pick ([`PlacedBy`]): the profile's stages, unless the
@@ -1097,11 +1144,17 @@ pub struct Shed {
     pub emptied_by: &'static str,
     /// The seconds after which a retry may find room: the host's retry
     /// hint, one at least. Under [`ADMISSION_LIMIT`] alone zero is said
-    /// too: no retry helps, because the request asks more than a whole
-    /// budget of a limit that refused it.
+    /// too: no retry helps, because the request asks more than a limit
+    /// that refused it states for a minute.
     pub retry_after_secs: u16,
     /// The binding's scale-from-zero budget lets the host hold the request.
     pub wait_allowed: bool,
+    /// The amount that had no room for the request, under
+    /// [`ADMISSION_LIMIT`]: the first in the order of [`LimitAmount`],
+    /// among the limits that refused. `None` under every other name. A
+    /// refusal that came over a link names what its sender wrote: `None`
+    /// from a sender older than the protocol's field for it.
+    pub amount: Option<LimitAmount>,
     /// The side of a pair this refusal is for: the role the gateway's own
     /// pair selection names in the same refusal, for which a host
     /// answers. The prefill side where the prefill's own run declined,
@@ -1203,6 +1256,44 @@ impl Decision {
             Self::Pick(pick) => &pick.trace,
             Self::Shed(shed) => &shed.trace,
             Self::Queue(queue) => &queue.trace,
+        }
+    }
+
+    /// The answer of a road that makes no decision for a host that asks to
+    /// be asked again ([`AffinityRows::asks_again`]): a pick of no target,
+    /// made ahead of every profile. No filter was asked about a holder. It
+    /// never leaves the engine: the host that asked names the request's
+    /// holders again and asks once more.
+    ///
+    /// [`AffinityRows::asks_again`]: super::AffinityRows::asks_again
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn again() -> Self {
+        Self::Pick(Pick::default())
+    }
+
+    /// [`Self::again`] from a draw of the profile at `profile`, whose
+    /// filters were asked about each holder named and kept none: the pick
+    /// of no target names that profile in its trace
+    /// ([`Trace::made_under`]). The host then names past those holders and
+    /// asks none of them again.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn again_under(profile: u16) -> Self {
+        let mut pick = Pick::default();
+        pick.trace.profile = profile;
+        Self::Pick(pick)
+    }
+
+    /// Whether a road made no decision and asks to be asked again
+    /// ([`Self::again`]), and then whether a draw's filters refused each
+    /// holder named ([`Self::again_under`]). `None` for a decision.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn asks_again(&self) -> Option<bool> {
+        match self {
+            Self::Pick(pick) if pick.targets.is_empty() => Some(pick.trace.made_under().is_some()),
+            Self::Pick(_) | Self::Shed(_) | Self::Queue(_) => None,
         }
     }
 
@@ -1343,12 +1434,24 @@ pub const ADMISSION_CLOSED: &str = "admission-closed";
 
 /// The name a request is shed under ([`ShedReason::FlowLimit`]) where a
 /// limit of its admission refuses it: an admission states its limits in
-/// the list `limits`, and one in `enforce` refuses a request its budget
+/// the list `rate_limits`, and one in `enforce` refuses a request its budget
 /// has no room for. A caller that reads the name answers that the request
 /// is over a rate limit, with the retry hint. A hint of zero says that no
 /// retry helps ([`Shed::retry_after_secs`]). A request is judged at its
 /// first ask alone: an ask that states a later attempt passes unjudged.
 pub const ADMISSION_LIMIT: &str = "admission-limit";
+
+/// The name a placed request is refused under ([`ShedReason::Saturated`])
+/// where a request of a band that may preempt put it out and it is not put
+/// back: a queue of its admission's scheduler says `can_preempt`, and
+/// the request's own queue lets it be put out (`preemptible`). A request
+/// that is put out ahead of the first byte of its answer is put back, and
+/// refused nothing. One that is put out behind that byte ends under this
+/// name, and so does one that its controller's answer placed. Its host
+/// hears the refusal where it waits for that word
+/// (`Preemptible::preempted`). A caller that reads the name answers that
+/// the request was preempted, with the retry hint.
+pub const ADMISSION_PREEMPTED: &str = "admission-preempted";
 
 /// The name a request that names its profile is declined under
 /// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
@@ -1364,7 +1467,8 @@ pub const PROFILE_OVERRIDE: &str = "profile-override";
 /// takes a host's stage of such a name, and no document can name that
 /// stage, so a host asks this of a name before it ships a stage. The public
 /// [`BINDING`], [`TARGET_WORKER`], [`PROFILE_OVERRIDE`], [`ADMISSION`],
-/// [`ADMISSION_CLOSED`] and [`ADMISSION_LIMIT`] are among the words. A
+/// [`ADMISSION_CLOSED`], [`ADMISSION_LIMIT`] and [`ADMISSION_PREEMPTED`]
+/// are among the words. A
 /// stock stage's name is none of them: the registry itself refuses a
 /// host's stage under one. The name is matched whole and by case. A later
 /// release may keep more names.
@@ -1388,6 +1492,8 @@ pub(crate) const REFERENCES: &str = "references";
 /// reference all run the other pipeline than the request names
 /// ([`UnmetDemand::Pipeline`](crate::engine::demands::UnmetDemand::Pipeline)).
 pub(crate) const PIPELINE: &str = "pipeline";
+
+pub(crate) const CACHE_PARTITION: &str = "cache-partition";
 
 /// The stage a pool is shed under when each of its rows states a context
 /// window that holds less than the request needs
@@ -1418,6 +1524,7 @@ impl crate::engine::UnmetDemand {
             Self::Vision => VISION,
             Self::References => REFERENCES,
             Self::Pipeline => PIPELINE,
+            Self::CachePartition => CACHE_PARTITION,
             Self::Window => CONTEXT_WINDOW,
             Self::Decoding => DECODING,
             Self::Realtime => REALTIME,
@@ -1510,7 +1617,7 @@ pub(crate) const ADMITS: &str = "admits";
 pub(crate) const BUDGET: &str = "budget";
 
 /// What a request is shed under where its binding holds its workers to
-/// labels (`match.labels`) and none of the workers its host lets it take
+/// its `labels` and none of the workers its host lets it take
 /// carries them: with no endpoint, as under a route's rule that takes no
 /// worker ([`ADMITS`]). A worker that registers with the labels answers
 /// the next request.
@@ -1539,7 +1646,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 35] = [
+pub(crate) const KEPT: [&str; 37] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1548,10 +1655,12 @@ pub(crate) const KEPT: [&str; 35] = [
     ADMISSION,
     ADMISSION_CLOSED,
     ADMISSION_LIMIT,
+    ADMISSION_PREEMPTED,
     PROFILE_OVERRIDE,
     VISION,
     REFERENCES,
     PIPELINE,
+    CACHE_PARTITION,
     CONTEXT_WINDOW,
     DECODING,
     REALTIME,
@@ -1597,6 +1706,7 @@ pub(crate) fn shed(
         emptied_by,
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace {
             seed,
