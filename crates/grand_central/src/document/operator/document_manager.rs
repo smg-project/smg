@@ -767,11 +767,10 @@ impl DocumentManager {
             return Err(StoreRefused::SecondSource);
         }
         let _one_side = self.binding.lock();
-        let kept = dir.kept();
         let mut refused = Vec::new();
         let mut refused_numbers = Vec::new();
         let mut restored = None;
-        for &persisted in kept.iter().rev() {
+        for persisted in dir.newest_first() {
             let generation = persisted.generation;
             match self.restore(&dir, persisted) {
                 Ok(retained) => {
@@ -794,8 +793,9 @@ impl DocumentManager {
             self.count_rejected(refusal);
         }
         let refused_above = restored.map_or(u64::MAX, |restored| restored.persisted.generation);
-        let mut on_file = Vec::with_capacity(kept.len());
-        for &persisted in kept {
+        let oldest_first = dir.newest_first().rev();
+        let mut on_file = Vec::with_capacity(oldest_first.len());
+        for persisted in oldest_first {
             let listed = match restored.filter(|restored| restored.persisted == persisted) {
                 Some(restored) => Ok(restored),
                 None => Self::told(&dir, persisted).or_else(|rejected| {
@@ -816,7 +816,7 @@ impl DocumentManager {
             }
         }
         *self.on_file.lock() = on_file;
-        let highest = kept.last().map_or(0, |persisted| persisted.generation);
+        let highest = dir.newest_first().next().map_or(0, |file| file.generation);
         self.highest_at_bind.store(highest, Ordering::Relaxed);
         let _ = self.refused_at_bind.set(refused_numbers);
         // Set once: a second bind is refused above, under the door's lock.
@@ -1054,8 +1054,7 @@ impl DocumentManager {
             drop(applying);
             return Ok(self.enforced(standing, Vec::new(), Err(no_spec_store())));
         };
-        let on_file = dir.kept().iter().copied();
-        let Some(persisted) = on_file.rev().find(|kept| kept.generation == wanted) else {
+        let Some(persisted) = dir.find_generation(wanted) else {
             return Err(EnforceRefused::NotHeld(self.not_held(wanted)));
         };
         let world = self.store.snapshot();
@@ -1188,7 +1187,7 @@ impl DocumentManager {
             applied,
             audit: audit.is_some(),
         });
-        on_file.retain(|retained| dir.kept().contains(&retained.persisted));
+        on_file.retain(|retained| dir.retains(retained.persisted));
         drop(on_file);
         Ok((generation, digest, Some(after)))
     }

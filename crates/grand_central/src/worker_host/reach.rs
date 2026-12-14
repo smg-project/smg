@@ -42,7 +42,7 @@ pub(crate) struct Reach {
 /// ([`Reach::taken_by`]).
 #[cfg(any(test, feature = "follower", feature = "controller"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Take {
+enum Take {
     /// The gateway does not dial the worker: another gateway alone holds
     /// its host-local socket.
     Unreached,
@@ -75,7 +75,7 @@ impl Reach {
     /// that states none shares none. A gateway that states none is held to
     /// none.
     #[cfg(any(test, feature = "follower", feature = "controller"))]
-    pub(crate) fn taken_by(self, gateway: GatewayId, wires: Option<WireModes>) -> Take {
+    fn taken_by(self, gateway: GatewayId, wires: Option<WireModes>) -> Take {
         let dials = match self.from {
             Reachability::Any => true,
             Reachability::Gateway(only) => only == gateway,
@@ -167,16 +167,31 @@ impl ListReach {
         !self.locals && wires.is_none_or(|wires| self.dialed_whole & (1 << wires.bits()) != 0)
     }
 
-    /// Each worker's reach, by its place in the list.
-    #[cfg_attr(
-        all(not(test), not(feature = "controller")),
-        expect(
-            dead_code,
-            reason = "a controller's deciding thread reads it, and no other build has one"
-        )
-    )]
-    pub(crate) fn workers(&self) -> &[Reach] {
-        &self.workers
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Returns the number of workers the gateway dials, including those sharing no wire.
+    #[cfg(feature = "controller")]
+    pub(crate) fn append_places(
+        &self,
+        gateway: GatewayId,
+        wires: Option<WireModes>,
+        places: &mut Vec<u32>,
+    ) -> usize {
+        let mut dialed = 0;
+        for (place, worker) in (0_u32..).zip(self.workers.iter()) {
+            match worker.taken_by(gateway, wires) {
+                Take::Unreached => {}
+                Take::Unshared => dialed += 1,
+                Take::Place => {
+                    dialed += 1;
+                    places.push(place);
+                }
+            }
+        }
+        dialed
     }
 }
 
