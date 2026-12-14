@@ -32,6 +32,10 @@ impl LeaseId {
     /// A controller's id holds the term that minted it in the bits from this one up, under the
     /// `OWN` bit and over the term's counter.
     pub(crate) const MINTED_UNDER: u32 = 32;
+
+    /// The width of a term, in a controller's id and in a membership life's number alike: the
+    /// bits between the counter and the `OWN` bit.
+    pub const TERM_BITS: u32 = u64::BITS - 1 - Self::MINTED_UNDER;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
