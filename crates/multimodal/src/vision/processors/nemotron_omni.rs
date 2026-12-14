@@ -409,13 +409,6 @@ fn strip_blocks(strip: &[u8], cols: usize, emit: &mut impl FnMut(usize, &[f32; N
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Kept images read from their bytes on this thread, for the tests that
-    /// hold every caller to [`NemotronOmniProcessor::grid_patches`].
-    static KEPT_IMAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// The one-pass wire's sink of normalized blocks: a patch's blocks are
 /// gathered on the stack and written to the next run of the wire as one run
 /// once its last block is in. The resize kernel inlines the walk that feeds
@@ -907,8 +900,6 @@ impl NemotronOmniProcessor {
             "a kept image is its grid's width: its strips would be cut across patches"
         );
         torch_bicubic_source(raw, width, height)?;
-        #[cfg(test)]
-        KEPT_IMAGES.with(|kept| kept.set(kept.get() + 1));
         for strip in raw.chunks_exact(PATCH_SIZE * width * 3) {
             strip_blocks(strip, cols, &mut emit);
         }
@@ -1805,10 +1796,11 @@ mod tests {
         expected
     }
 
-    /// An image whose grid is its own size is kept and read from its bytes,
-    /// and every value is the one torch's resize of it to that size gives,
-    /// normalized, bit for bit: at one patch, a row and a column of patches,
-    /// wide and tall grids, and every byte value in every channel.
+    /// An image whose grid is its own size is planned as kept, and every
+    /// value `grid_patches` hands over for it from its bytes is the one
+    /// torch's resize of it to that size gives, normalized, bit for bit: at
+    /// one patch, a row and a column of patches, wide and tall grids, and
+    /// every byte value in every channel.
     #[test]
     fn a_packed_image_on_its_grid_reads_as_its_resize_to_that_grid() {
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
@@ -1822,12 +1814,8 @@ mod tests {
                 NemotronOmniProcessor::keeps_grid(width, height, rows, cols),
                 "{width}x{height} on its own grid is kept"
             );
-            let mut packed = Vec::new();
-            let kept =
-                kept_images_during(|| packed = packed_patches(&raw, (width, height), (rows, cols)));
-            assert_eq!(kept, 1, "{width}x{height} is read from its bytes");
             assert_eq!(
-                bits(&packed),
+                bits(&packed_patches(&raw, (width, height), (rows, cols))),
                 bits(&resized_patches(&raw, (width, height), (rows, cols))),
                 "{width}x{height}"
             );
@@ -1885,31 +1873,23 @@ mod tests {
         }
     }
 
-    /// Kept images counted on this thread while `run` runs.
-    fn kept_images_during(run: impl FnOnce()) -> usize {
-        let before = KEPT_IMAGES.with(|kept| kept.get());
-        run();
-        KEPT_IMAGES.with(|kept| kept.get()) - before
-    }
-
     /// Through the processor, an image the packed plan leaves at its own size
     /// (512x512, its 32x32 patches the minimum) holds the values of torch's
     /// resize of it to that size, normalized, on the float path and on the
-    /// one-pass wire in `bfloat16` and `float32`.
+    /// one-pass wire in `bfloat16` and `float32`. That each path builds no
+    /// weights for it is pinned by the allocation pins.
     #[test]
     fn an_image_at_its_planned_grid_holds_its_resized_values_on_every_path() {
         let processor = NemotronOmniProcessor::new();
         let side = 512_u32;
         assert_eq!(processor.plan_grid(side, side), Some((32, 32)));
+        assert!(NemotronOmniProcessor::keeps_grid(side, side, 32, 32));
         let raw: Vec<u8> = (0..side * side * 3)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
             .collect();
         let image = DynamicImage::from(image::RgbImage::from_raw(side, side, raw.clone()).unwrap());
         let expected = resized_patches(&raw, (side, side), (32, 32));
-        let mut floats = None;
-        let kept = kept_images_during(|| floats = Some(processor.preprocess(&[&image]).unwrap()));
-        assert_eq!(kept, 1, "the float path keeps the image");
-        let floats = floats.unwrap();
+        let floats = processor.preprocess(&[&image]).unwrap();
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert_eq!(
             bits(&floats.encoder_input.flat_f32()),
@@ -1917,17 +1897,10 @@ mod tests {
             "float path"
         );
         for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
-            let mut wire = None;
-            let kept = kept_images_during(|| {
-                wire = Some(
-                    processor
-                        .preprocess_wire(&[&image], dtype)
-                        .expect("the packed layout writes this dtype in one pass")
-                        .unwrap(),
-                );
-            });
-            assert_eq!(kept, 1, "the {dtype} wire keeps the image");
-            let wire = wire.unwrap();
+            let wire = processor
+                .preprocess_wire(&[&image], dtype)
+                .expect("the packed layout writes this dtype in one pass")
+                .unwrap();
             let mut words = vec![0_u8; expected.len() * dtype.element_size()];
             write_floats(&mut words, &expected, dtype);
             assert_eq!(
@@ -2170,24 +2143,19 @@ mod tests {
     }
 
     /// The frames of a packed clip already at their planned size (576x448,
-    /// a 28x36 grid) are kept, and each holds the values of torch's resize of
-    /// it to that size, normalized, bit for bit.
+    /// a 28x36 grid) are planned as kept, and each holds the values of
+    /// torch's resize of it to that size, normalized, bit for bit. That the
+    /// clip builds no weights for them is pinned by the allocation pins.
     #[test]
     fn a_packed_clip_at_its_planned_size_holds_each_frame_resized() {
         let (width, height) = (576_u32, 448_u32);
         let processor = NemotronOmniProcessor::new();
         assert_eq!(processor.plan_video_size(width, height), (448, 576));
+        assert!(NemotronOmniProcessor::keeps_grid(width, height, 28, 36));
         let frames = distinct_frames_of(width, height);
-        let mut clip = None;
-        let kept = kept_images_during(|| {
-            clip = Some(
-                processor
-                    .video_patches(&frame_refs_of(&frames, width, height), usize::MAX)
-                    .unwrap(),
-            );
-        });
-        assert_eq!(kept, frames.len(), "every frame is kept");
-        let clip = clip.unwrap();
+        let clip = processor
+            .video_patches(&frame_refs_of(&frames, width, height), usize::MAX)
+            .unwrap();
         let expected: Vec<u32> = frames
             .iter()
             .flat_map(|frame| resized_patches(frame, (width, height), (28, 36)))
@@ -2225,9 +2193,10 @@ mod tests {
     }
 
     /// Through the processor, an image whose grid keeps one side only
-    /// (1920x1080 to 1920x1088, 1080x1920 to 1088x1920) is resized,
-    /// not kept, and holds torch's resize of it to the grid on the float path
-    /// and the `bfloat16` wire.
+    /// (1920x1080 to 1920x1088, 1080x1920 to 1088x1920) is planned for the
+    /// resize, not kept, and holds torch's resize of it to the grid on the
+    /// float path and the `bfloat16` wire: a caller that kept it would hand
+    /// over the rows of its own height.
     #[test]
     fn an_image_that_keeps_one_side_is_resized_on_every_path() {
         let processor = NemotronOmniProcessor::new();
@@ -2237,6 +2206,9 @@ mod tests {
                 (cols * PATCH_SIZE == width as usize) != (rows * PATCH_SIZE == height as usize),
                 "{width}x{height} keeps one side"
             );
+            assert!(!NemotronOmniProcessor::keeps_grid(
+                width, height, rows, cols
+            ));
             let raw: Vec<u8> = (0..width * height * 3)
                 .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
                 .collect();
@@ -2244,12 +2216,9 @@ mod tests {
                 DynamicImage::from(image::RgbImage::from_raw(width, height, raw.clone()).unwrap());
             let expected = resized_patches(&raw, (width, height), (rows, cols));
             let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-            let mut floats = None;
-            let kept =
-                kept_images_during(|| floats = Some(processor.preprocess(&[&image]).unwrap()));
-            assert_eq!(kept, 0, "{width}x{height} is resized");
+            let floats = processor.preprocess(&[&image]).unwrap();
             assert_eq!(
-                bits(&floats.unwrap().encoder_input.flat_f32()),
+                bits(&floats.encoder_input.flat_f32()),
                 bits(&expected),
                 "{width}x{height} float path"
             );

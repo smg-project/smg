@@ -1839,6 +1839,92 @@ fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
     }
 }
 
+/// A Nemotron-H Omni image whose planned grid is its own size (640x480, 30x40 patches)
+/// builds no resize weights: on the float path, on the one-pass wire in `bfloat16` and
+/// `float32`, and as the frames of a clip (576x448, 28x36 patches), its call makes fewer
+/// allocations than the same call on an image one row shorter, which the plan takes to the
+/// same grid by a resize that keeps the width. A caller that resized the kept image would
+/// make as many: both resizes keep the width, so they differ in no allocation.
+/// Each call runs on a thread of its own with nothing idle in the pool, as the pins above.
+#[test]
+fn a_nemotron_omni_image_on_its_grid_builds_no_resize_weights() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = NemotronOmniProcessor::new();
+    let rgb = |width: u32, height: u32| {
+        RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        })
+    };
+    let alone = |work: &(dyn Fn() + Sync)| {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| counted(work).1)
+                .join()
+                .expect("the call's thread")
+        })
+    };
+    let (kept, shorter) = (
+        DynamicImage::ImageRgb8(rgb(640, 480)),
+        DynamicImage::ImageRgb8(rgb(640, 479)),
+    );
+    assert_eq!(processor.calculate_num_tokens(640, 480).unwrap(), 300);
+    assert_eq!(processor.calculate_num_tokens(640, 479).unwrap(), 300);
+    for dtype in [
+        None,
+        Some(EncoderDtype::BFloat16),
+        Some(EncoderDtype::Float32),
+    ] {
+        let call = |image: &DynamicImage| {
+            let inputs = match dtype {
+                None => processor.preprocess(&[image]),
+                Some(dtype) => processor
+                    .preprocess_wire(&[image], dtype)
+                    .expect("the dtype is written in one pass"),
+            }
+            .expect("served");
+            assert_eq!(inputs.encoder_input.shape(), [1200, 768], "{dtype:?}");
+            returned(inputs);
+        };
+        let (on_grid, resized) = (alone(&|| call(&kept)), alone(&|| call(&shorter)));
+        assert!(
+            on_grid.calls < resized.calls,
+            "{dtype:?}: the image on its grid {on_grid:?}, one row shorter {resized:?}"
+        );
+    }
+    let frames = |height: u32| {
+        let frame = rgb(576, height);
+        vec![frame.clone(), frame]
+    };
+    let (kept, shorter) = (frames(448), frames(447));
+    assert_eq!(processor.plan_video_size(576, 448), (448, 576));
+    assert_eq!(processor.plan_video_size(576, 447), (448, 576));
+    let clip = |frames: &[RgbImage]| {
+        let refs: Vec<_> = frames
+            .iter()
+            .map(|frame| RgbFrameRef {
+                width: frame.width(),
+                height: frame.height(),
+                data: frame.as_raw(),
+            })
+            .collect();
+        let inputs = processor
+            .preprocess_video_rgb(&refs, &VideoClipOptions::sampled_at(2.0))
+            .expect("served");
+        returned(inputs);
+    };
+    let (on_grid, resized) = (alone(&|| clip(&kept)), alone(&|| clip(&shorter)));
+    assert!(
+        on_grid.calls < resized.calls,
+        "clip: the frames on their grid {on_grid:?}, one row shorter {resized:?}"
+    );
+}
+
 /// A Nemotron-H Omni image whose float tensor (the float path) or one-pass wire (in
 /// `bfloat16` and `float32`) the allocator refuses is the request's `ReserveRefused`, as
 /// the error it returns: a reserve taken by an infallible allocation would meet the refusal
