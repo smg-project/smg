@@ -379,6 +379,8 @@ fn deinterleave_contiguous(
 }
 
 /// [`deinterleave_contiguous`] through a per-channel table: one load per byte.
+// Inlined so that each band closure that calls it is the whole loop.
+#[inline(always)]
 fn deinterleave_contiguous_by_table(
     rgb: &[u8],
     r_plane: &mut [f32],
@@ -570,6 +572,56 @@ pub fn to_tensor(image: &DynamicImage) -> Array3<f32> {
 pub(crate) fn to_tensor_by_table(image: &DynamicImage, table: &[[f32; 256]; 3]) -> Array3<f32> {
     let (w, h, raw) = rgb_bytes(image);
     build_planar_tensor_by_table(&raw, w, h, table)
+}
+
+/// [`to_tensor_by_table`] of an image whose first `white_above` rows and
+/// last `white_below` rows are white (every byte 255): those rows' floats
+/// are `white[c]`, written as a fill, and the rows between go through the
+/// table. With `white[c]` the table's own `table[c][255]`, the floats are
+/// [`to_tensor_by_table`]'s, bit for bit.
+pub(crate) fn to_tensor_by_table_under_white_rows(
+    image: &DynamicImage,
+    table: &[[f32; 256]; 3],
+    white: [f32; 3],
+    white_above: usize,
+    white_below: usize,
+) -> Array3<f32> {
+    let (w, h, raw) = rgb_bytes(image);
+    debug_assert!(
+        white_above + white_below <= h,
+        "{white_above} + {white_below} white rows past an image {h} rows high"
+    );
+    let pixels = h * w;
+    let (top, bottom) = (white_above * w, (h - white_below) * w);
+    debug_assert!(
+        raw[..top * 3].iter().chain(&raw[bottom * 3..]).all(|&byte| byte == 255),
+        "a row of the {white_above} above or {white_below} below is not white: its fill differs from the table"
+    );
+    let mut data = planar_storage(&raw, pixels);
+    for (plane, white) in data.chunks_exact_mut(pixels).zip(white) {
+        plane[..top].fill(white);
+        plane[bottom..].fill(white);
+    }
+    let (r_plane, rest) = data.split_at_mut(pixels);
+    let (g_plane, b_plane) = rest.split_at_mut(pixels);
+    // The image's rows go through a band walk of this function's own: the one
+    // call `deinterleave_rgb_to_planes_by_table` makes, copied on purpose. A
+    // third caller of that function keeps the compiler from inlining it into
+    // the whole-image table walks other processors run, which then pay a call
+    // each. The two hand the kernel the same closure.
+    deinterleave_banded(
+        &raw[top * 3..bottom * 3],
+        &mut r_plane[top..bottom],
+        &mut g_plane[top..bottom],
+        &mut b_plane[top..bottom],
+        move |rgb, r, g, b| deinterleave_contiguous_by_table(rgb, r, g, b, table),
+    );
+
+    #[expect(
+        clippy::expect_used,
+        reason = "data has exactly 3*h*w elements by construction"
+    )]
+    Array3::from_shape_vec((3, h, w), data).expect("shape matches pre-allocated buffer")
 }
 
 /// Convert image to tensor [C, H, W] without normalization (keeps [0, 255]).
