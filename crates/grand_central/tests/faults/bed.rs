@@ -1,19 +1,34 @@
-//! The processes of a fault case, each ended when it is dropped.
+//! A fault case owns its controllers, gateways and HTTP workers until it drops them.
 
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     fs::File,
-    future::Future,
+    future::{ready, Future},
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    ops::Range,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use mock_worker::drain::{InFlight, WorkerInFlight};
 use openai_protocol::worker::RuntimeType;
+use parking_lot::Mutex;
 use prost_types::Timestamp;
 use rustix::process::Signal;
+use serde_json::{json, Value};
 use smg_grand_central::service::{
     elector::ElectionSettings,
     proto::{
@@ -21,12 +36,12 @@ use smg_grand_central::service::{
         worker_event::Event,
     },
 };
-use tokio::time;
+use tokio::{net::TcpListener as Listener, task::JoinSet, time};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Request};
 
 use crate::{
     load::MODEL,
-    net::http_get,
+    net::{http_get, loopback},
     pair,
     replicas::{lease_dir, Lease, Record, Replica, ROOM},
 };
@@ -41,8 +56,8 @@ const OPERATOR: &str = "faults-operator";
 /// A wait's step.
 pub const PACE: Duration = Duration::from_millis(10);
 
-/// A proxy, and the keys a gateway would ask its callers for.
-const NOT_HANDED: [&str; 10] = [
+/// The harness calls the gateway's data and control routes without credentials.
+const NOT_HANDED: [&str; 15] = [
     "http_proxy",
     "https_proxy",
     "all_proxy",
@@ -53,6 +68,11 @@ const NOT_HANDED: [&str; 10] = [
     "SMG_API_KEY_FILE",
     "SMG_TENANT_API_KEYS",
     "SMG_TENANT_API_KEYS_FILE",
+    "CONTROL_PLANE_API_KEYS",
+    "CONTROL_PLANE_API_KEYS_FILE",
+    "JWT_ISSUER",
+    "JWT_AUDIENCE",
+    "JWT_JWKS_URI",
 ];
 
 /// A program's port is picked free and bound by the program a moment later.
@@ -60,38 +80,6 @@ const NOT_HANDED: [&str; 10] = [
 /// bind with these words, and starts again on another port, this many times.
 const PORT_TAKEN: &str = "Address already in use";
 const START_TRIES: u32 = 3;
-
-/// The gateway and the mock worker: the programs `SMG_GATEWAY_BIN` and
-/// `SMG_MOCK_WORKER_BIN` name, or else `smg` and `mock-worker` beside this
-/// package's controller binary, where `cargo build -p smg -p mock-worker`
-/// puts them.
-pub struct Programs {
-    gateway: PathBuf,
-    mock_worker: PathBuf,
-}
-
-impl Programs {
-    pub fn find() -> Result<Self, String> {
-        let built = Path::new(env!("CARGO_BIN_EXE_smg-grand-central"))
-            .parent()
-            .ok_or("the controller binary stands in no folder")?;
-        let program = |variable: &str, name: &str| {
-            let path = std::env::var_os(variable).map_or_else(|| built.join(name), PathBuf::from);
-            if path.is_file() {
-                Ok(path)
-            } else {
-                Err(format!(
-                    "no {name} at {}: build it (cargo build -p smg -p mock-worker) or name it in {variable}",
-                    path.display()
-                ))
-            }
-        };
-        Ok(Self {
-            gateway: program("SMG_GATEWAY_BIN", "smg")?,
-            mock_worker: program("SMG_MOCK_WORKER_BIN", "mock-worker")?,
-        })
-    }
-}
 
 struct Process {
     child: Child,
@@ -161,11 +149,10 @@ impl Drop for Process {
     }
 }
 
-fn free_port() -> Result<u16, String> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .map_err(|error| format!("a free port: {error}"))
+fn gateway_ports() -> io::Result<(SocketAddr, SocketAddr, [TcpListener; 2])> {
+    let http = TcpListener::bind(loopback())?;
+    let metrics = TcpListener::bind(loopback())?;
+    Ok((http.local_addr()?, metrics.local_addr()?, [http, metrics]))
 }
 
 /// `start` once, and again where its program found its port taken.
@@ -182,117 +169,271 @@ where
     }
 }
 
-/// An HTTP worker that holds each request for a fixed time.
-pub struct MockWorker {
-    url: String,
-    admin: SocketAddr,
-    name_on_admin: String,
+pub struct Fleet {
+    urls: Vec<String>,
+    requests: Arc<Mutex<Vec<Receipt>>>,
+    servers: JoinSet<io::Result<()>>,
+}
+
+struct Worker {
+    number: usize,
     hold: Duration,
-    _process: Process,
+    running: WorkerInFlight,
+    requests: Arc<Mutex<Vec<Receipt>>>,
+    log: File,
 }
 
-impl MockWorker {
-    /// Returns once the worker's own admin API names its port, which it does
-    /// only once bound: a process on a taken port is not taken for it.
-    pub async fn start(programs: &Programs, hold: Duration, log: &Path) -> Result<Self, String> {
-        on_free_ports(|| async {
-            let (port, admin_port) = (free_port()?, free_port()?);
-            let mut command = Command::new(&programs.mock_worker);
-            command
-                .args(["--host", "127.0.0.1"])
-                .args(["--http-base-port", &port.to_string(), "--http-count", "1"])
-                .args(["--admin-port", &admin_port.to_string()])
-                .args(["--gen-ms", &hold.as_millis().to_string()]);
-            let mut process = Process::spawn(command, log)?;
-            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let admin = SocketAddr::from((Ipv4Addr::LOCALHOST, admin_port));
-            let name_on_admin = format!("http:{port}");
-            let named = format!("\"{name_on_admin}\"");
-            process
-                .until(admin, "/admin/fleet", |status, body| {
-                    status == 200 && body.contains(&named)
-                })
-                .await?;
-            process
-                .until(addr, "/health", |status, _| status == 200)
-                .await?;
-            Ok(Self {
-                url: format!("http://{addr}"),
-                admin,
-                name_on_admin,
-                hold,
-                _process: process,
-            })
-        })
-        .await
-    }
-
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    /// When each request reached the worker, by its receipts.
-    pub async fn arrivals(&self) -> Result<Arrivals, String> {
-        let path = format!("/admin/received/{}", self.name_on_admin);
-        let (status, body) = http_get(self.admin, &path).await?;
-        if status != 200 {
-            return Err(format!("{path} answered {status}: {body}"));
-        }
-        let page: serde_json::Value =
-            serde_json::from_str(&body).map_err(|error| format!("{path}: {error}"))?;
-        let at = page["records"]
-            .as_array()
-            .ok_or_else(|| format!("{path} lists no records: {body}"))?
-            .iter()
-            .map(|receipt| {
-                receipt["arrived_unix_ns"]
-                    .as_u64()
-                    .map(|nanos| UNIX_EPOCH + Duration::from_nanos(nanos))
-                    .ok_or_else(|| format!("a receipt with no arrival: {receipt}"))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Arrivals {
-            at,
-            hold: self.hold,
-        })
-    }
+struct Receipt {
+    worker: usize,
+    id: usize,
+    entered: Instant,
+    left: Option<Instant>,
 }
 
-/// The requests that reached one worker, each held there for `hold`.
-pub struct Arrivals {
-    at: Vec<SystemTime>,
-    hold: Duration,
-}
-
-impl Arrivals {
-    /// The requests of workers that hold each for one time, as one worker's.
-    pub fn of_fleet(workers: Vec<Self>) -> Self {
-        let hold = workers.first().map_or(Duration::ZERO, |worker| worker.hold);
-        let at = workers.into_iter().flat_map(|worker| worker.at).collect();
-        Self { at, hold }
+impl Worker {
+    fn loads(&self) -> Json<Value> {
+        let running = self.running.get();
+        Json(json!({"dp_rank_count": 1, "loads": [{
+            "dp_rank": 0, "num_running_reqs": running, "num_total_reqs": running
+        }]}))
     }
 
-    /// The most requests held at once between `from` and `to`: those that
-    /// arrived within one hold, less any still writing its answer past it.
-    pub fn peak(&self, from: SystemTime, to: SystemTime) -> usize {
-        let held_at = |instant: SystemTime| {
-            self.at
-                .iter()
-                .filter(|arrived| **arrived <= instant && instant < **arrived + self.hold)
-                .count()
+    async fn chat(State(worker): State<Arc<Self>>, headers: HeaderMap, _: Bytes) -> Response {
+        let Some(id) = headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return StatusCode::BAD_REQUEST.into_response();
         };
-        self.at
-            .iter()
-            .copied()
-            .filter(|arrived| (from..to).contains(arrived))
-            .chain([from])
-            .map(held_at)
-            .max()
-            .unwrap_or(0)
+        // Guard changes and timestamps must have the same order across the fleet.
+        let (slot, guard) = {
+            let mut requests = worker.requests.lock();
+            let guard = InFlight::enter_on(&worker.running);
+            let slot = requests.len();
+            requests.push(Receipt {
+                worker: worker.number,
+                id,
+                entered: time::Instant::now().into_std(),
+                left: None,
+            });
+            (slot, guard)
+        };
+        time::sleep(worker.hold).await;
+        let response = Json(json!({
+            "id": format!("chatcmpl-{id}"), "object": "chat.completion", "created": 0,
+            "model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "mock"}}]
+        }))
+        .into_response();
+        let (entered, left) = {
+            let mut requests = worker.requests.lock();
+            drop(guard);
+            let left = time::Instant::now().into_std();
+            requests[slot].left = Some(left);
+            (requests[slot].entered, left)
+        };
+        writeln!(&worker.log, "{id} {entered:?} {left:?}").expect("worker log");
+        response
     }
 }
 
-/// A local send's reason explains a selection already counted in the worker allowance.
+impl Fleet {
+    pub async fn start(count: usize, hold: Duration, dir: &Path) -> io::Result<Self> {
+        let mut fleet = Self {
+            urls: Vec::with_capacity(count),
+            requests: Arc::default(),
+            servers: JoinSet::new(),
+        };
+        for number in 0..count {
+            let listener = Listener::bind(loopback()).await?;
+            fleet
+                .urls
+                .push(format!("http://{}", listener.local_addr()?));
+            let info = || async { Json(json!({"model_path": MODEL, "is_generation": true})) };
+            let models = || async { Json(json!({"data": [{"id": MODEL, "owned_by": "sglang"}]})) };
+            let loads = |State(worker): State<Arc<Worker>>| ready(worker.loads());
+            let routes = Router::new()
+                .route("/health", get(|| async { "OK" }))
+                .route("/v1/models", get(models))
+                .route("/model_info", get(info))
+                .route("/server_info", get(info))
+                .route("/v1/loads", get(loads))
+                .route("/v1/chat/completions", post(Worker::chat))
+                .with_state(Arc::new(Worker {
+                    number,
+                    hold,
+                    running: WorkerInFlight::default(),
+                    requests: Arc::clone(&fleet.requests),
+                    log: File::create(dir.join(format!("worker-{number}.log")))?,
+                }));
+            fleet
+                .servers
+                .spawn(async move { axum::serve(listener, routes).await });
+        }
+        Ok(fleet)
+    }
+
+    pub fn urls(&self) -> Vec<&str> {
+        self.urls.iter().map(String::as_str).collect()
+    }
+
+    pub async fn usage(
+        self,
+        mut routes: HashMap<usize, (SocketAddr, &str, Instant)>,
+        killed: Instant,
+        killed_wall: SystemTime,
+        after_exit: Range<Instant>,
+        mut local_sends: HashMap<SocketAddr, u64>,
+    ) -> Result<Usage, String> {
+        let leaderless = killed_wall..killed_wall + (after_exit.end - killed);
+        let requests = std::mem::take(&mut *self.requests.lock());
+        let mut intervals = Vec::with_capacity(requests.len());
+        for Receipt {
+            worker,
+            id,
+            entered,
+            left,
+        } in requests
+        {
+            let (gateway, named, sent) = routes
+                .remove(&id)
+                .ok_or_else(|| format!("unexpected or repeated request {id}"))?;
+            // Only requests already sent when the leader exited can carry an old pick.
+            if sent >= after_exit.start && entered < after_exit.end {
+                return Err(format!(
+                    "request {id} to {gateway} started at {sent:?} after leader exit and \
+                     reached worker {worker} at {entered:?} before promotion at {:?}",
+                    after_exit.end
+                ));
+            }
+            if named != self.urls[worker] {
+                return Err(format!(
+                    "request {id} reached {} but named {named}",
+                    self.urls[worker]
+                ));
+            }
+            let left = left.ok_or_else(|| format!("request {id} still in flight"))?;
+            let mut local = false;
+            if let Some(remaining) = local_sends.get_mut(&gateway) {
+                local = entered >= killed && local_pick(gateway, id, named, &leaderless).await?;
+                if local {
+                    *remaining = remaining
+                        .checked_sub(1)
+                        .ok_or_else(|| format!("{gateway} did not count local request {id}"))?;
+                }
+            }
+            intervals.push(Interval {
+                worker,
+                entered,
+                left,
+                local,
+            });
+        }
+        if !routes.is_empty() || local_sends.values().any(|count| *count > 0) {
+            return Err(format!(
+                "unmatched answers {routes:?}, unexplained local sends {local_sends:?}"
+            ));
+        }
+        Ok(Usage {
+            workers: self.urls.len(),
+            intervals,
+        })
+    }
+}
+
+// Only local decisions enter the gateway's ring. A pre-kill pick can arrive after SIGKILL.
+async fn local_pick(
+    gateway: SocketAddr,
+    id: usize,
+    worker: &str,
+    leaderless: &Range<SystemTime>,
+) -> Result<bool, String> {
+    let (status, body) = http_get(gateway, &format!("/policy/explain/{id}")).await?;
+    let record: Value =
+        serde_json::from_str(&body).map_err(|error| format!("request {id}: {error}"))?;
+    let target = record["decision"]["pick"]["targets"][0]["url"]
+        .as_str()
+        .map(|url| url.trim_end_matches('/'));
+    match status {
+        200 if target == Some(worker) => {
+            let micros = record["at_unix_micros"]
+                .as_str()
+                .and_then(|stamp| stamp.parse().ok())
+                .ok_or_else(|| format!("no decision time for request {id}: {body}"))?;
+            let at = UNIX_EPOCH + Duration::from_micros(micros);
+            if leaderless.contains(&at) {
+                return Err(format!(
+                    "{gateway} placed request {id} locally at {at:?} without a leader"
+                ));
+            }
+            Ok(at >= leaderless.end)
+        }
+        404 if record["code"] == "DECISION_NOT_KEPT" => Ok(false),
+        _ => Err(format!(
+            "unexpected explanation for {id} at {worker}: {status} {body}"
+        )),
+    }
+}
+
+struct Interval {
+    worker: usize,
+    entered: Instant,
+    left: Instant,
+    local: bool,
+}
+
+pub struct Usage {
+    workers: usize,
+    intervals: Vec<Interval>,
+}
+
+impl Usage {
+    /// Count each guard from entry until release. Only a local send still active
+    /// on that worker can account for an excess, and only after the kill.
+    pub fn peaks(&self, window: Range<Instant>, limit: usize) -> Result<(usize, usize), String> {
+        let mut edges = Vec::with_capacity(self.intervals.len() * 2);
+        for request in &self.intervals {
+            let start = request.entered.max(window.start);
+            let end = request.left.min(window.end);
+            if start < end {
+                edges.push((start, true, request.worker, request.local));
+                edges.push((end, false, request.worker, request.local));
+            }
+        }
+        // A departure frees its place before an arrival at the same instant.
+        edges.sort_unstable();
+        let mut active = vec![(0, 0); self.workers];
+        let (mut fleet, mut controlled) = (0, 0);
+        let (mut peak, mut fleet_peak) = (0, 0);
+        for (at, entering, worker, local) in edges {
+            let (total, by_controller) = &mut active[worker];
+            let charged = usize::from(!local);
+            if entering {
+                *total += 1;
+                *by_controller += charged;
+                fleet += 1;
+                controlled += charged;
+                peak = peak.max(*total);
+                fleet_peak = fleet_peak.max(fleet);
+                if *by_controller > limit || controlled > self.workers * limit {
+                    return Err(format!(
+                        "at {at:?}, worker {worker} held {by_controller} controller requests \
+                         out of {total} (limit {limit}), fleet held {controlled} out of {fleet}"
+                    ));
+                }
+            } else {
+                *total -= 1;
+                *by_controller -= charged;
+                fleet -= 1;
+                controlled -= charged;
+            }
+        }
+        Ok((peak, fleet_peak))
+    }
+}
+
+/// A local send's reason explains a selection already counted by the gateway.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decisions {
     by_controller: u64,
@@ -301,7 +442,7 @@ pub struct Decisions {
 }
 
 impl Decisions {
-    fn from_metrics(page: &str) -> Result<Self, String> {
+    pub fn from_metrics(page: &str) -> Result<Self, String> {
         let mut decisions = Self::default();
         for line in page.lines() {
             let counter = match line.split_once('{') {
@@ -334,15 +475,12 @@ impl Decisions {
         Ok(decisions)
     }
 
-    /// Without a copied list a pick can name a worker the gateway has yet to see.
-    /// A retryable failure gives no pick, so the gateway must keep the request queued.
-    pub fn held_until(self, promoted: Self, answer: Self, replication: Replication) -> bool {
-        let end = if replication == Replication::Copying {
-            answer
-        } else {
-            promoted
-        };
-        end.alone == self.alone && answer.sent_instead_of_retrying == self.sent_instead_of_retrying
+    /// Without a copied list, a pick can precede the gateway's new worker list.
+    /// The send records its reason after selection. The queue covers the client
+    /// timeout, so retryable sends must stay flat through the final drain.
+    pub fn held_until(self, first: Self, drained: Self, replication: Replication) -> bool {
+        drained.sent_instead_of_retrying == self.sent_instead_of_retrying
+            && (replication != Replication::Copying || first.alone == self.alone)
     }
 
     pub fn by_controller(self) -> u64 {
@@ -376,25 +514,27 @@ impl Gateway {
     /// `controller`, and returns once it is ready and lists every one of
     /// `workers`: a process that answers on a taken port lists none of them.
     pub async fn start(
-        programs: &Programs,
         controller: SocketAddr,
         workers: &[&str],
         log: &Path,
     ) -> Result<Self, String> {
+        let built = Path::new(env!("CARGO_BIN_EXE_smg-grand-central")).with_file_name("smg");
+        let program = std::env::var_os("SMG_GATEWAY_BIN").map_or(built, PathBuf::from);
         on_free_ports(|| async {
-            let (port, metrics_port) = (free_port()?, free_port()?);
-            let mut command = Command::new(&programs.gateway);
+            let (address, metrics, listeners) =
+                gateway_ports().map_err(|error| format!("gateway ports: {error}"))?;
+            let mut command = Command::new(&program);
             command
                 .arg("launch")
-                .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+                .args(["--host", "127.0.0.1", "--port", &address.port().to_string()])
                 .args(["--prometheus-host", "127.0.0.1"])
-                .args(["--prometheus-port", &metrics_port.to_string()])
+                .args(["--prometheus-port", &metrics.port().to_string()])
                 .args(["--grand-central", "on"])
                 .args(["--grand-central-address", &controller.to_string()])
                 .arg("--debug-headers")
                 .env("TOKIO_WORKER_THREADS", "4");
+            drop(listeners);
             let mut process = Process::spawn(command, log)?;
-            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             process
                 .until(address, "/readiness", |status, _| status == 200)
                 .await?;
@@ -405,7 +545,7 @@ impl Gateway {
                 .await?;
             Ok(Self {
                 address,
-                metrics: SocketAddr::from((Ipv4Addr::LOCALHOST, metrics_port)),
+                metrics,
                 _process: process,
             })
         })
@@ -501,7 +641,7 @@ impl LeaseRead {
         if renewed.bytes != self.bytes {
             return Ok(None);
         }
-        // The controller log and worker receipts share this host's wall clock.
+        // The controller log uses this host's wall clock.
         let wall = SystemTime::now();
         let killed = time::Instant::now();
         if killed > latest {
@@ -533,6 +673,24 @@ fn check_exit(status: ExitStatus, renewed: &[u8], after: &[u8]) -> Result<(), St
 /// How many of the pairs' own numbers a leader's start tries.
 const NUMBERS: usize = 16;
 
+fn start_leader<T>(
+    mut start: impl FnMut(u16) -> Result<T, String>,
+    mut standby_free: impl FnMut(u16) -> io::Result<bool>,
+) -> Result<(T, u16), String> {
+    for port in pair::ports(LEADER).take(NUMBERS) {
+        let conflict = format!("listener replication on {LEADER}:{port}: {PORT_TAKEN}");
+        let leader = match start(port) {
+            Err(error) if error.contains(&conflict) => continue,
+            started => started?,
+        };
+        // Hold the leader's port while checking for a surviving standby.
+        if standby_free(port).map_err(|error| format!("{STANDBY}:{port}: {error}"))? {
+            return Ok((leader, port));
+        }
+    }
+    Err(format!("no free replication port in {NUMBERS} attempts"))
+}
+
 /// The controllers' load polls: a load limit reads each worker's report.
 const LOAD_POLL_MS: &str = "100";
 
@@ -549,25 +707,18 @@ impl Controllers {
             Replication::Refused => ("control", with_replication),
         };
         let leader_flags = flags(spec, leader_told);
-        let mut started = Err("no number was tried".to_owned());
-        for port in pair::ports(LEADER).take(NUMBERS) {
-            started = Replica::start_on(
-                "faults-leader",
-                (LEADER, port),
-                Lease::File(&file),
-                election,
-                &leader_flags,
-            )
-            .and_then(|leader| match pair::free(STANDBY, port) {
-                Ok(true) => Ok((leader, port)),
-                Ok(false) => Err(format!("{port} is held on the standby's address")),
-                Err(error) => Err(format!("the look at {port}: {error}")),
-            });
-            if started.is_ok() {
-                break;
-            }
-        }
-        let (mut leader, port) = started?;
+        let (mut leader, port) = start_leader(
+            |port| {
+                Replica::start_on(
+                    "faults-leader",
+                    (LEADER, port),
+                    Lease::File(&file),
+                    election,
+                    &leader_flags,
+                )
+            },
+            |port| pair::free(STANDBY, port),
+        )?;
         // Started beside an empty lease, the standby could take it first.
         let asked = Instant::now();
         while !leader.leader().await.is_some_and(|info| info.is_leader) {
@@ -732,7 +883,7 @@ impl Controllers {
 fn promotion_after(log: &str, term: u64, killed: SystemTime) -> Option<(Duration, bool)> {
     let entry = log
         .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|entry| entry["fields"]["message"] == "leading" && entry["fields"]["term"] == term)?;
     let stamp = entry["timestamp"].as_str()?.parse::<Timestamp>().ok()?;
     let led = SystemTime::try_from(stamp).ok()?;
@@ -788,6 +939,293 @@ fn lease_read(value: u8) -> LeaseRead {
 }
 
 #[test]
+fn a_gateway_inherits_neither_proxies_nor_caller_authentication() {
+    let dir = tempfile::tempdir().expect("gateway log");
+    let mut command = Command::new("env");
+    command.env_clear().env("TOKIO_WORKER_THREADS", "4");
+    for setting in [
+        "HTTP_PROXY",
+        "SMG_API_KEY",
+        "SMG_TENANT_API_KEYS_FILE",
+        "CONTROL_PLANE_API_KEYS",
+        "CONTROL_PLANE_API_KEYS_FILE",
+        "JWT_ISSUER",
+        "JWT_AUDIENCE",
+        "JWT_JWKS_URI",
+    ] {
+        command.env(setting, "test");
+    }
+    let mut process = Process::spawn(command, &dir.path().join("env.log")).expect("env");
+    assert!(process.child.wait().expect("env exits").success());
+    assert_eq!(process.tail(), "TOKIO_WORKER_THREADS=4");
+}
+
+#[test]
+fn both_gateway_ports_stay_reserved_until_the_pair_is_chosen() {
+    let (http, metrics, _listeners) = gateway_ports().expect("gateway ports");
+    assert_ne!(http, metrics);
+    for address in [http, metrics] {
+        let result = TcpListener::bind(address);
+        assert_eq!(
+            result.expect_err("reserved").kind(),
+            io::ErrorKind::AddrInUse
+        );
+    }
+}
+
+#[test]
+fn only_a_conflict_on_the_pairs_port_retries_controller_startup() {
+    let taken = "listener replication on 127.0.0.1:PORT: Address already in use (os error 98)";
+    let other = "listener gateway on 127.0.0.1:PORT: Address already in use (os error 98)";
+    for (mut failures, mut probe, attempts, succeeds) in [
+        (vec![taken], Ok(true), 2, true),
+        (vec![], Ok(false), 2, true),
+        (vec![taken; NUMBERS], Ok(true), NUMBERS, false),
+        (vec![], Err(io::ErrorKind::PermissionDenied), 1, false),
+        (vec!["controller exited at its start"], Ok(true), 1, false),
+        (vec!["controller bound nothing in 30s"], Ok(true), 1, false),
+        (vec![other], Ok(true), 1, false),
+    ] {
+        let mut starts = 0;
+        let result = start_leader(
+            |port| {
+                starts += 1;
+                match failures.pop() {
+                    Some(error) => Err(error.replace("PORT", &port.to_string())),
+                    None => Ok(()),
+                }
+            },
+            |_| std::mem::replace(&mut probe, Ok(true)).map_err(io::Error::from),
+        );
+        assert_eq!((starts, result.is_ok()), (attempts, succeeds), "{result:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_wakeup_counts_in_both_the_worker_report_and_the_receipt() {
+    use std::{
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    let worker = Arc::new(Worker {
+        number: 0,
+        hold: Duration::from_millis(400),
+        running: WorkerInFlight::default(),
+        requests: Arc::default(),
+        log: tempfile::tempfile().expect("worker log"),
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("x-request-id", "17".parse().expect("an id"));
+    let mut request = pin!(Worker::chat(
+        State(Arc::clone(&worker)),
+        headers,
+        Bytes::new()
+    ));
+    assert!(request
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    let elapsed = Duration::from_millis(410);
+    time::advance(elapsed).await;
+    assert_eq!(worker.loads().0["loads"][0]["num_running_reqs"], 1);
+    assert_eq!(request.await.status(), StatusCode::OK);
+    assert_eq!(worker.loads().0["loads"][0]["num_running_reqs"], 0);
+    let recorded = worker.requests.lock();
+    let request = &recorded[0];
+    assert_eq!(request.id, 17);
+    assert_eq!(request.left, Some(request.entered + elapsed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_requests_sent_before_exit_can_reach_a_worker_before_promotion() {
+    let url = "http://127.0.0.1:9010";
+    let killed = time::Instant::now().into_std();
+    let ms = Duration::from_millis;
+    let exited = killed + ms(5);
+    let promoted = killed + ms(3_000);
+    for (issued, arrival, allowed) in [
+        (4, 1_000, true),
+        (5, 1_000, false),
+        (6, 2_999, false),
+        (6, 3_000, true),
+        (6, 3_001, true),
+    ] {
+        let receipt = |id, entered| Receipt {
+            worker: 0,
+            id,
+            entered,
+            left: Some(entered + ms(400)),
+        };
+        let fleet = Fleet {
+            urls: vec![url.to_owned()],
+            requests: Arc::new(Mutex::new(vec![
+                receipt(7, killed + ms(arrival)),
+                receipt(8, promoted + ms(10)),
+            ])),
+            servers: JoinSet::new(),
+        };
+        let routes = HashMap::from([
+            (7, (loopback(), url, killed + ms(issued))),
+            (8, (loopback(), url, promoted)),
+        ]);
+        let result = fleet
+            .usage(routes, killed, UNIX_EPOCH, exited..promoted, HashMap::new())
+            .await;
+        assert_eq!(
+            result.is_ok(),
+            allowed,
+            "request 7 issued at +{issued} ms, exit {exited:?}, arrived at +{arrival} ms"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_send_needs_the_gateways_pick_for_that_request_and_worker() {
+    let url = "http://127.0.0.1:9010";
+    let pick = |target: &str, at: &str| {
+        json!({
+            "at_unix_micros": at, "decision": {"pick": {"targets": [{"url": target}]}}
+        })
+    };
+    let missing = json!({"code": "DECISION_NOT_KEPT"});
+    let sent = time::Instant::now().into_std();
+    // Request 8 can use the last counted send before the earlier pick for 7 arrives.
+    let signal = sent + Duration::from_secs(1);
+    let killed = UNIX_EPOCH + Duration::from_secs(1);
+    let promoted = signal + Duration::from_secs(3);
+    let arrival = promoted + Duration::from_millis(1);
+    for (named, status, record, count, expected) in [
+        (url, StatusCode::OK, pick(url, "999999"), 1, Some(false)),
+        (url, StatusCode::OK, pick(url, "1000000"), 1, None),
+        (url, StatusCode::OK, pick(url, "3999999"), 2, None),
+        (url, StatusCode::OK, pick(url, "4000000"), 2, Some(true)),
+        (url, StatusCode::OK, pick(url, "4000000"), 1, None),
+        (url, StatusCode::OK, pick(url, "bad"), 2, None),
+        (url, StatusCode::NOT_FOUND, missing.clone(), 1, Some(false)),
+        (url, StatusCode::NOT_FOUND, missing, 2, None),
+        (
+            url,
+            StatusCode::NOT_FOUND,
+            json!({"code": "EXPLAIN_SAMPLE_OFF"}),
+            1,
+            None,
+        ),
+        ("other", StatusCode::OK, pick(url, "4000001"), 2, None),
+        (url, StatusCode::OK, pick("other", "4000001"), 2, None),
+        (
+            url,
+            StatusCode::OK,
+            json!({"decision": {"shed": {}}}),
+            2,
+            None,
+        ),
+    ] {
+        let listener = Listener::bind(loopback()).await.expect("the gateway port");
+        let gateway = listener.local_addr().expect("the gateway");
+        let explain = get(move || async move { (status, Json(record)) });
+        let router = Router::new().route("/policy/explain/7", explain).route(
+            "/policy/explain/8",
+            get(move || async move { Json(pick(url, "4000002")) }),
+        );
+        let mut servers = JoinSet::new();
+        servers.spawn(async move { axum::serve(listener, router).await });
+        let receipt = |id| Receipt {
+            worker: 0,
+            id,
+            entered: arrival,
+            left: Some(arrival + Duration::from_secs(1)),
+        };
+        let fleet = Fleet {
+            urls: vec![url.to_owned()],
+            requests: Arc::new(Mutex::new(vec![receipt(8), receipt(7)])),
+            servers,
+        };
+        let routes = HashMap::from([(7, (gateway, named, sent)), (8, (gateway, url, sent))]);
+        let local = HashMap::from([(gateway, count)]);
+        let result = fleet
+            .usage(routes, signal, killed, signal..promoted, local)
+            .await
+            .map(|usage| {
+                assert!(usage.intervals[0].local);
+                usage.intervals[1].local
+            });
+        assert_eq!(result.ok(), expected, "request 7 named {named}, {status}");
+    }
+}
+
+fn measured(
+    requests: &[(usize, u64, u64, bool)],
+    window: Range<u64>,
+    limit: usize,
+) -> Result<(usize, usize), String> {
+    let origin = time::Instant::now().into_std();
+    let at = |ms| origin + Duration::from_millis(ms);
+    let intervals = requests
+        .iter()
+        .map(|&(worker, start, end, local)| Interval {
+            worker,
+            entered: at(start),
+            left: at(end),
+            local,
+        })
+        .collect();
+    Usage {
+        workers: 2,
+        intervals,
+    }
+    .peaks(at(window.start)..at(window.end), limit)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_counts_until_its_worker_finishes_it() {
+    for (end, fifth, peak) in [(410, 401, 5), (401, 401, 4), (400, 401, 4)] {
+        let requests = [
+            (0, 0, end, false),
+            (0, 10, 420, false),
+            (0, 20, 430, false),
+            (0, 30, 440, false),
+            (0, fifth, 810, false),
+            (1, 350, 760, false),
+        ];
+        assert_eq!(
+            measured(&requests, 400..500, 5),
+            Ok((peak, peak + 1)),
+            "first ends at {end}, fifth starts at {fifth}"
+        );
+        assert_eq!(measured(&requests, 400..500, 4).is_ok(), peak <= 4);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_local_request_still_on_that_worker_can_explain_an_excess() {
+    for (worker, start, end, fifth_by_controller, allowed) in [
+        (1, 200, 610, true, false),
+        (0, 0, 400, true, false),
+        (0, 0, 401, true, false),
+        (0, 810, 1_210, true, false),
+        (0, 200, 610, true, false),
+        (0, 200, 610, false, true),
+    ] {
+        let mut requests = vec![
+            (0, 300, 700, false),
+            (0, 320, 720, false),
+            (0, 340, 740, false),
+            (0, 360, 760, false),
+            (worker, start, end, true),
+        ];
+        if fifth_by_controller {
+            requests.push((0, 401, 801, false));
+        }
+        assert_eq!(
+            measured(&requests, 100..1_300, 4).is_ok(),
+            allowed,
+            "local request on {worker} from {start} to {end}"
+        );
+    }
+}
+
+#[test]
 fn a_gateway_holds_retryable_requests_through_its_first_controller_placement() {
     let sample = |controller: u64, local: u64, reason: &str, sent: u64| {
         Decisions::from_metrics(&format!(
@@ -798,31 +1236,37 @@ smg_policy_placed_without_controller_total{{reason="{reason}"}} {sent}"#
         .expect("a metrics page")
     };
     for replication in [Replication::Copying, Replication::Off, Replication::Refused] {
-        let without_copy = replication != Replication::Copying;
-        for (reason, at_promotion, at_answer, held) in [
-            ("busy", 0, 1, false),
-            ("no-session", 0, 1, false),
-            ("late", 0, 1, false),
-            ("no-credit", 0, 1, false),
-            ("in-flight", 0, 1, false),
-            ("busy", 1, 1, false),
-            ("no-target-held", 1, 1, false),
-            ("no-target-held", 0, 1, without_copy),
-            ("past-deadline", 0, 1, without_copy),
-            ("not-asked", 0, 1, without_copy),
-            ("unsent", 0, 1, without_copy),
-            ("no-session", 0, 0, true),
+        for (reason, retry) in [
+            ("busy", true),
+            ("no-session", true),
+            ("late", true),
+            ("no-credit", true),
+            ("in-flight", true),
+            ("no-target-held", false),
+            ("past-deadline", false),
+            ("not-asked", false),
+            ("unsent", false),
         ] {
             let before = sample(10, 5, reason, 2);
-            let promoted = sample(12, 5 + at_promotion, reason, 2 + at_promotion);
-            let answer = sample(13, 5 + at_answer, reason, 2 + at_answer);
-            assert_eq!(
-                before.held_until(promoted, answer, replication),
-                held,
-                "{replication:?}, {reason}, at promotion {at_promotion}, at answer {at_answer}"
-            );
-            assert_eq!(answer.since(before).alone(), at_answer);
-            assert_eq!(answer.since(promoted).by_controller(), 1);
+            let allowed = !retry && replication != Replication::Copying;
+            for (selected, sent, final_selections, final_sends, expected) in [
+                (0, 0, 0, 0, true),
+                (1, 1, 1, 1, allowed),
+                (1, 0, 1, 1, allowed),
+                (0, 1, 0, 1, !retry),
+                (0, 0, 1, 1, !retry),
+            ] {
+                let answer = sample(11, 5 + selected, reason, 2 + sent);
+                let total = sample(12, 5 + final_selections, reason, 2 + final_sends);
+                let during = answer.since(before);
+                assert_eq!(
+                    before.held_until(answer, total, replication),
+                    expected,
+                    "{replication:?}, {reason}, first {answer:?}, drained {total:?}"
+                );
+                assert_eq!(during.alone(), selected);
+                assert_eq!(during.by_controller(), 1);
+            }
         }
     }
 }
