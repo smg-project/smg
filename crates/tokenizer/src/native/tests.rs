@@ -4079,14 +4079,16 @@ fn a_load_walks_merges_in_learned_order_and_no_others() {
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn an_alias_on_a_proven_id_encodes_as_the_merge_of_its_own_bytes() {
+    use std::collections::btree_map::Entry;
+
     let learned = learned_merges_for_files(300);
     let (mut vocab, _) = alphabet_vocab_for_files();
     let mut products = Vec::new();
     for (a, b) in &learned {
         let id = vocab.len();
         let joined = format!("{a}{b}");
-        if !vocab.contains_key(&joined) {
-            vocab.insert(joined, id);
+        if let Entry::Vacant(slot) = vocab.entry(joined) {
+            slot.insert(id);
             products.push(id);
         }
     }
