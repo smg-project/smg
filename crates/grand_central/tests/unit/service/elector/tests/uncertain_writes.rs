@@ -146,6 +146,7 @@ fn a_take_the_rival_won_is_a_race_and_the_next_tick_follows() {
         acquired_at_micros: 7,
         renewed_at_micros: 7,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     };
     let backend = Interposed {
         lease: lease.clone(),

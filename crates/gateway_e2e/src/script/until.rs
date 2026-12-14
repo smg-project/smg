@@ -13,7 +13,7 @@ use tokio::{
 use super::{beside_open, fill, held_so_far, page_beside, EVER_HELD, POLL};
 use crate::{
     bed::{Bed, Load},
-    cell::{Condition, LoadRead, Until},
+    cell::{Condition, LoadRead, ReportRead, Until},
     metrics::{self, Metric},
 };
 
@@ -27,13 +27,17 @@ pub(super) async fn run(
     open: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
     match &until.condition {
-        Condition::GatewayReads(want) => {
+        Condition::ReportRead(ReportRead::Worker(want)) => {
             until_reads(want, until.within_ms, bed, client, open).await
         }
         Condition::Metric(want) => {
             let rise = held.take();
             until_metric(want, until.within_ms, rise, bed, client, open).await
         }
+        Condition::ReportRead(ReportRead::Every) => {
+            bail!("`report_read: every` is not supported yet")
+        }
+        unbuilt => bail!("`{}` is not supported yet", unbuilt.word()),
     }
 }
 

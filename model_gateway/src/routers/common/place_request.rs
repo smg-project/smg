@@ -29,10 +29,11 @@
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
-    Arc, OnceLock,
+    Arc,
 };
 
 use axum::http::{HeaderMap, HeaderName};
+use parking_lot::RwLock;
 pub(crate) use smg_grand_central::engine::wire_number;
 use smg_grand_central::{
     document::AppliedSpec,
@@ -86,7 +87,7 @@ pub(crate) struct Callers {
     tenants: ServingTenants,
     /// The serving keys in force, which a reload swaps; until set, the
     /// keys of the configuration.
-    serving_keys: OnceLock<AuthConfig>,
+    serving_keys: RwLock<Option<AuthConfig>>,
 }
 
 impl Callers {
@@ -145,7 +146,8 @@ impl Callers {
     fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
         let in_force = self
             .serving_keys
-            .get()
+            .read()
+            .as_ref()
             .map(|keys| self.tenants.served_by(keys));
         let tenants = in_force.as_ref().unwrap_or(&self.tenants);
         let (unlisted, keys) = tenants.candidates(None);
@@ -166,9 +168,9 @@ impl Callers {
     }
 
     /// Checks each later spec against the tenants of `keys`, the serving
-    /// keys a reload swaps. Taken once: a second one is not taken.
+    /// keys a reload swaps, in place of any keys followed before.
     pub(crate) fn follow_serving_keys(&self, keys: AuthConfig) {
-        let _ = self.serving_keys.set(keys);
+        *self.serving_keys.write() = Some(keys);
     }
 
     /// `stated` with the tenant of the request's caller where the spec in
