@@ -7,9 +7,10 @@ use std::{
     future::{ready, Future},
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
-    ops::Range,
+    ops::{AsyncFnMut, Range, RangeInclusive},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
+    pin::pin,
     process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -30,17 +31,18 @@ use prost_types::Timestamp;
 use rustix::process::Signal;
 use serde_json::{json, Value};
 use smg_grand_central::service::{
-    elector::ElectionSettings,
+    elector::{ElectionSettings, FileLease, LeaseBackend, LeaseRecord},
     proto::{
-        self, grand_central_client::GrandCentralClient, register_worker_request::Mode,
-        worker_event::Event,
+        self, decision::Outcome, explain_request::Key, grand_central_client::GrandCentralClient,
+        register_worker_request::Mode, worker_event::Event,
     },
 };
-use tokio::{net::TcpListener as Listener, task::JoinSet, time};
-use tonic::{metadata::AsciiMetadataValue, transport::Channel, Request};
+use tokio::{net::TcpListener as Listener, sync::Notify, task::JoinSet, time};
+use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request, Status};
 
 use crate::{
-    load::MODEL,
+    by_deadline,
+    load::{gateway_index, WriteTimes, MODEL, REPLY},
     net::{http_get, loopback},
     pair,
     replicas::{lease_dir, Lease, Record, Replica, ROOM},
@@ -54,6 +56,8 @@ const LEADER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
 const OPERATOR: &str = "faults-operator";
+const GATEWAY_HOST: &str = "faults";
+const DECISION_PRECISION: Duration = Duration::from_micros(1);
 
 /// A wait's step.
 pub const PACE: Duration = Duration::from_millis(10);
@@ -117,29 +121,38 @@ impl Process {
         &mut self,
         addr: SocketAddr,
         path: &str,
+        deadline: time::Instant,
         mut ready: impl FnMut(u16, &str) -> bool,
     ) -> Result<(), String> {
-        let started = Instant::now();
-        loop {
-            if let Ok((status, body)) = http_get(addr, path).await {
-                if ready(status, &body) {
-                    return Ok(());
+        let mut probe = pin!(async {
+            loop {
+                if matches!(http_get(addr, path).await, Ok((status, body)) if ready(status, &body))
+                {
+                    break;
                 }
+                time::sleep(PACE).await;
             }
-            if let Ok(Some(status)) = self.child.try_wait() {
+        });
+        // A different listener can take the port and never close its connection.
+        loop {
+            let check = deadline.min(time::Instant::now() + PACE);
+            let result = time::timeout_at(check, &mut probe).await;
+            if let Some(status) = self.child.try_wait().map_err(|error| error.to_string())? {
                 return Err(format!(
                     "{} ended ({status}):\n{}",
                     self.log.display(),
                     self.tail()
                 ));
             }
-            if started.elapsed() > ROOM {
+            if time::Instant::now() >= deadline {
                 return Err(format!(
                     "{path} at {addr} not ready in {ROOM:?}:\n{}",
                     self.tail()
                 ));
             }
-            time::sleep(PACE).await;
+            if result.is_ok() {
+                return Ok(());
+            }
         }
     }
 }
@@ -173,7 +186,7 @@ where
 
 pub struct Fleet {
     urls: Vec<String>,
-    requests: Arc<Mutex<Vec<Receipt>>>,
+    requests: Arc<Receipts>,
     servers: JoinSet<io::Result<()>>,
 }
 
@@ -181,15 +194,133 @@ struct Worker {
     number: usize,
     hold: Duration,
     running: WorkerInFlight,
-    requests: Arc<Mutex<Vec<Receipt>>>,
+    requests: Arc<Receipts>,
     log: File,
 }
 
+#[derive(Default)]
+struct Receipts {
+    rows: Mutex<Vec<Receipt>>,
+    arrived: Notify,
+}
+
+impl Receipts {
+    async fn next(&self, slot: usize, drained: bool) -> Option<Receipt> {
+        loop {
+            let row = self.rows.lock().get(slot).cloned();
+            if row.is_some() || drained {
+                return row;
+            }
+            self.arrived.notified().await;
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Receipt {
     worker: usize,
     id: usize,
     entered: Instant,
     left: Option<Instant>,
+    pick: Result<Option<Pick>, String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pick {
+    Local(SystemTime),
+    Controller(SystemTime),
+}
+
+impl Receipt {
+    async fn lookup(
+        &self,
+        source: &str,
+        deadline: time::Instant,
+        reply: impl Future<Output = PickTime>,
+    ) -> Result<PickTime, String> {
+        by_deadline(deadline, reply)
+            .await
+            .ok_or_else(|| format!("{source} explanation timed out for request {}", self.id))
+    }
+
+    async fn explain(
+        &mut self,
+        acquired: Instant,
+        deadline: time::Instant,
+        local: impl Future<Output = PickTime>,
+        controller: impl Future<Output = PickTime>,
+    ) -> Result<(), String> {
+        self.pick = match self.lookup("gateway", deadline, local).await? {
+            Ok(None) if self.entered >= acquired => self
+                .lookup("controller", deadline, controller)
+                .await?
+                .map(|at| at.map(Pick::Controller)),
+            local => local.map(|at| at.map(Pick::Local)),
+        };
+        Ok(())
+    }
+
+    // Only a pre-exit write can carry a pick from the baseline, and no decision may contradict it.
+    fn record_interval(
+        self,
+        write: WriteTimes,
+        killed: Instant,
+        killed_wall: SystemTime,
+        outage: &Range<Instant>,
+        recovery: &mut Recovery,
+    ) -> Result<Interval, String> {
+        let Self {
+            worker,
+            id,
+            entered,
+            left,
+            pick,
+        } = self;
+        let left = left.ok_or_else(|| format!("request {id} still in flight"))?;
+        let start = *write.start();
+        if start > entered {
+            return Err(format!("request {id} reached {worker} before its write"));
+        }
+        let pick = pick?;
+        let decision = pick.map(|source| {
+            let (at, local) = match source {
+                Pick::Local(at) => (at, true),
+                Pick::Controller(at) => (at, false),
+            };
+            let at = match at.duration_since(killed_wall) {
+                Ok(age) => killed + age,
+                Err(earlier) => killed - earlier.duration(),
+            };
+            (at, local)
+        });
+        let local = match decision {
+            Some((at, _))
+                if at + DECISION_PRECISION < start || at > entered + DECISION_PRECISION =>
+            {
+                return Err(format!(
+                    "request {id} picked at {at:?} outside write start {start:?} to worker entry {entered:?}"
+                ));
+            }
+            Some((at, local)) if entered >= outage.end && at >= outage.end => {
+                recovery.record(at.clamp(start, entered), local);
+                local
+            }
+            Some((at, true)) if at < killed && start < killed => false,
+            None if start < outage.start => false,
+            _ => {
+                return Err(format!(
+                    "request {id} reached worker {worker} at {entered:?} without a valid pick \
+                     (write {write:?}, exit to lease acquisition {outage:?}, decision {pick:?})"
+                ));
+            }
+        };
+        Ok(Interval {
+            worker,
+            entered,
+            left,
+            local,
+        })
+    }
 }
 
 impl Worker {
@@ -210,7 +341,7 @@ impl Worker {
         };
         // Guard changes and timestamps must have the same order across the fleet.
         let (slot, guard) = {
-            let mut requests = worker.requests.lock();
+            let mut requests = worker.requests.rows.lock();
             let guard = InFlight::enter_on(&worker.running);
             let slot = requests.len();
             requests.push(Receipt {
@@ -218,18 +349,20 @@ impl Worker {
                 id,
                 entered: time::Instant::now().into_std(),
                 left: None,
+                pick: Ok(None),
             });
             (slot, guard)
         };
+        worker.requests.arrived.notify_one();
         time::sleep(worker.hold).await;
         let response = Json(json!({
             "id": format!("chatcmpl-{id}"), "object": "chat.completion", "created": 0,
             "model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",
-                "message": {"role": "assistant", "content": "mock"}}]
+                "message": {"role": "assistant", "content": REPLY}}]
         }))
         .into_response();
         let (entered, left) = {
-            let mut requests = worker.requests.lock();
+            let mut requests = worker.requests.rows.lock();
             drop(guard);
             let left = time::Instant::now().into_std();
             requests[slot].left = Some(left);
@@ -280,77 +413,154 @@ impl Fleet {
         self.urls.iter().map(String::as_str).collect()
     }
 
-    pub async fn usage(
+    /// Capture picks through drain before the shared decision history evicts them.
+    pub async fn observe<T>(
+        &self,
+        kill_to_acquisition: Range<Instant>,
+        gateways: [SocketAddr; 2],
+        mut local: impl AsyncFnMut(SocketAddr, usize, &str) -> PickTime,
+        mut picked: impl AsyncFnMut(SocketAddr, usize, usize) -> PickTime,
+        drain: impl Future<Output = Result<T, String>>,
+    ) -> Result<([Instant; 2], T), String> {
+        let mut next = self
+            .requests
+            .rows
+            .lock()
+            .partition_point(|row| row.entered < kill_to_acquisition.start);
+        let mut first = [None; 2];
+        let mut first_error = None;
+        let deadline = time::Instant::now() + ROOM;
+        let mut drain = pin!(drain);
+        let mut drained = None;
+        loop {
+            let waiting = first.contains(&None);
+            let receipt = tokio::select! {
+                biased;
+                () = time::sleep_until(deadline), if waiting => {
+                    return Err(first_error.unwrap_or_else(|| {
+                        format!("missing a placement from the new leader in {ROOM:?}: {first:?}")
+                    }));
+                }
+                result = &mut drain, if !waiting && drained.is_none() => {
+                    drained = Some(result?);
+                    continue;
+                }
+                row = self.requests.next(next, drained.is_some()) => row,
+            };
+            let Some(mut row) = receipt else {
+                return Ok((
+                    first.map(|at| at.expect("both gateways recovered")),
+                    drained.expect("load drained"),
+                ));
+            };
+            let n = gateway_index(row.id);
+            let gateway = gateways[n];
+            let until = if waiting {
+                deadline
+            } else {
+                time::Instant::now() + ROOM
+            };
+            row.explain(
+                kill_to_acquisition.end,
+                until,
+                local(gateway, row.id, &self.urls[row.worker]),
+                picked(gateway, row.id, row.worker),
+            )
+            .await?;
+            match &row.pick {
+                Ok(Some(Pick::Controller(_))) => {
+                    first[n].get_or_insert(row.entered);
+                }
+                Err(error) if waiting && first_error.is_none() => first_error = Some(error.clone()),
+                _ => {}
+            }
+            // The handler may have filled in the release time during the lookups.
+            self.requests.rows.lock()[next].pick = row.pick;
+            next += 1;
+        }
+    }
+
+    pub fn usage(
         self,
-        mut routes: HashMap<usize, (SocketAddr, &str, Instant)>,
+        mut routes: HashMap<usize, (SocketAddr, &str, WriteTimes)>,
         killed: Instant,
         killed_wall: SystemTime,
         after_exit: Range<Instant>,
-        mut local_sends: HashMap<SocketAddr, u64>,
+        recovery: &mut [Recovery; 2],
     ) -> Result<Usage, String> {
-        let leaderless = killed_wall..killed_wall + (after_exit.end - killed);
-        let requests = std::mem::take(&mut *self.requests.lock());
+        let requests = std::mem::take(&mut *self.requests.rows.lock());
         let mut intervals = Vec::with_capacity(requests.len());
-        for Receipt {
-            worker,
-            id,
-            entered,
-            left,
-        } in requests
-        {
-            let (gateway, named, sent) = routes
+        for receipt in requests {
+            let id = receipt.id;
+            let (gateway, named, write) = routes
                 .remove(&id)
                 .ok_or_else(|| format!("unexpected or repeated request {id}"))?;
-            // Only requests already sent when the leader exited can carry an old pick.
-            if sent >= after_exit.start && entered < after_exit.end {
+            let url = &self.urls[receipt.worker];
+            if named != url {
                 return Err(format!(
-                    "request {id} to {gateway} started at {sent:?} after leader exit and \
-                     reached worker {worker} at {entered:?} before promotion at {:?}",
-                    after_exit.end
+                    "request {id} to {gateway} reached {url} but named {named}"
                 ));
             }
-            if named != self.urls[worker] {
-                return Err(format!(
-                    "request {id} reached {} but named {named}",
-                    self.urls[worker]
-                ));
-            }
-            let left = left.ok_or_else(|| format!("request {id} still in flight"))?;
-            let mut local = false;
-            if let Some(remaining) = local_sends.get_mut(&gateway) {
-                local = entered >= killed && local_pick(gateway, id, named, &leaderless).await?;
-                if local {
-                    *remaining = remaining
-                        .checked_sub(1)
-                        .ok_or_else(|| format!("{gateway} did not count local request {id}"))?;
-                }
-            }
-            intervals.push(Interval {
-                worker,
-                entered,
-                left,
-                local,
-            });
+            let counts = &mut recovery[gateway_index(id)];
+            intervals.push(receipt.record_interval(
+                write,
+                killed,
+                killed_wall,
+                &after_exit,
+                counts,
+            )?);
         }
-        if !routes.is_empty() || local_sends.values().any(|count| *count > 0) {
+        if !routes.is_empty() || recovery.iter().any(|counts| !counts.reconciled()) {
             return Err(format!(
-                "unmatched answers {routes:?}, unexplained local sends {local_sends:?}"
+                "unmatched answers {routes:?}, gateway placements {recovery:?}"
             ));
         }
         Ok(Usage {
+            killed,
             workers: self.urls.len(),
             intervals,
         })
     }
 }
 
-// Only local decisions enter the gateway's ring. A pre-kill pick can arrive after SIGKILL.
-async fn local_pick(
-    gateway: SocketAddr,
-    id: usize,
-    worker: &str,
-    leaderless: &Range<SystemTime>,
-) -> Result<bool, String> {
+type PickTime = Result<Option<SystemTime>, String>;
+
+fn pick_time(id: usize, micros: Option<u64>) -> PickTime {
+    let micros = micros
+        .filter(|&at| at > 0)
+        .ok_or_else(|| format!("no decision time for request {id}"))?;
+    Ok(Some(UNIX_EPOCH + Duration::from_micros(micros)))
+}
+
+fn leader_picks(
+    ids: Vec<u64>,
+    mut explain: impl AsyncFnMut(proto::ExplainRequest) -> Result<proto::DecisionRecord, Status>,
+) -> impl AsyncFnMut(SocketAddr, usize, usize) -> PickTime {
+    async move |gateway: SocketAddr, id: usize, worker: usize| {
+        let mut ask = proto::ExplainRequest::default();
+        ask.gateway_id = format!("{GATEWAY_HOST}-{}", gateway.port());
+        ask.key = Some(Key::RequestId(id.to_string().into_bytes()));
+        let record = match explain(ask).await {
+            Ok(record) => record,
+            Err(status) if status.code() == Code::NotFound => return Ok(None),
+            Err(status) => return Err(format!("explain request {id} from {gateway}: {status}")),
+        };
+        match record.decision.and_then(|decision| decision.outcome) {
+            Some(Outcome::Pick(pick))
+                if pick.targets.iter().any(|target| target.id == ids[worker]) =>
+            {
+                pick_time(id, record.at_unix_micros.try_into().ok())
+            }
+            other => Err(format!(
+                "request {id} from {gateway} reached worker {}, controller decision {other:?}",
+                ids[worker]
+            )),
+        }
+    }
+}
+
+// Only local decisions enter the gateway's ring.
+pub async fn local_pick(gateway: SocketAddr, id: usize, worker: &str) -> PickTime {
     let (status, body) = http_get(gateway, &format!("/policy/explain/{id}")).await?;
     let record: Value =
         serde_json::from_str(&body).map_err(|error| format!("request {id}: {error}"))?;
@@ -358,20 +568,13 @@ async fn local_pick(
         .as_str()
         .map(|url| url.trim_end_matches('/'));
     match status {
-        200 if target == Some(worker) => {
-            let micros = record["at_unix_micros"]
+        200 if target == Some(worker) => pick_time(
+            id,
+            record["at_unix_micros"]
                 .as_str()
-                .and_then(|stamp| stamp.parse().ok())
-                .ok_or_else(|| format!("no decision time for request {id}: {body}"))?;
-            let at = UNIX_EPOCH + Duration::from_micros(micros);
-            if leaderless.contains(&at) {
-                return Err(format!(
-                    "{gateway} placed request {id} locally at {at:?} without a leader"
-                ));
-            }
-            Ok(at >= leaderless.end)
-        }
-        404 if record["code"] == "DECISION_NOT_KEPT" => Ok(false),
+                .and_then(|stamp| stamp.parse().ok()),
+        ),
+        404 if record["code"] == "DECISION_NOT_KEPT" => Ok(None),
         _ => Err(format!(
             "unexpected explanation for {id} at {worker}: {status} {body}"
         )),
@@ -386,11 +589,18 @@ struct Interval {
 }
 
 pub struct Usage {
+    killed: Instant,
     workers: usize,
     intervals: Vec<Interval>,
 }
 
 impl Usage {
+    pub fn busy_through(&self, signal: RangeInclusive<Instant>) -> bool {
+        self.intervals
+            .iter()
+            .any(|request| request.entered < *signal.start() && *signal.end() < request.left)
+    }
+
     /// Count each guard from entry until release. Only a local send still active
     /// on that worker can account for an excess, and only after the kill.
     pub fn peaks(&self, window: Range<Instant>, limit: usize) -> Result<(usize, usize), String> {
@@ -419,8 +629,13 @@ impl Usage {
                 peak = peak.max(*total);
                 fleet_peak = fleet_peak.max(fleet);
                 if *by_controller > limit || controlled > self.workers * limit {
+                    let (sign, offset) = if at < self.killed {
+                        ("-", self.killed - at)
+                    } else {
+                        ("+", at - self.killed)
+                    };
                     return Err(format!(
-                        "at {at:?}, worker {worker} held {by_controller} controller requests \
+                        "at {at:?} (SIGKILL{sign}{offset:?}), worker {worker} held {by_controller} controller requests \
                          out of {total} (limit {limit}), fleet held {controlled} out of {fleet}"
                     ));
                 }
@@ -441,13 +656,14 @@ pub struct Decisions {
     by_controller: u64,
     alone: u64,
     sent_instead_of_retrying: u64,
+    nonretryable: u64,
 }
 
 impl Decisions {
     pub fn from_metrics(page: &str) -> Result<Self, String> {
         let mut decisions = Self::default();
         for line in page.lines() {
-            let counter = match line.split_once('{') {
+            let counter = match line.split_once(['{', ' ']) {
                 Some(("smg_worker_selection_total", labels)) => {
                     if labels.contains("policy=\"controller\"") {
                         &mut decisions.by_controller
@@ -457,14 +673,17 @@ impl Decisions {
                 }
                 Some(("smg_policy_placed_without_controller_total", labels)) => {
                     let (reason, _) = labels
-                        .split_once("reason=\"")
-                        .and_then(|(_, value)| value.split_once('"'))
+                        .strip_prefix("reason=\"")
+                        .and_then(|value| value.split_once("\"} "))
                         .ok_or_else(|| format!("no reason in {line:?}"))?;
                     match reason {
                         "busy" | "no-session" | "late" | "no-credit" | "in-flight" => {
                             &mut decisions.sent_instead_of_retrying
                         }
-                        _ => continue,
+                        "not-asked" | "unsent" | "past-deadline" | "no-target-held" => {
+                            &mut decisions.nonretryable
+                        }
+                        _ => return Err(format!("unknown local placement reason in {line:?}")),
                     }
                 }
                 _ => continue,
@@ -478,11 +697,12 @@ impl Decisions {
     }
 
     /// Without a copied list, a pick can precede the gateway's new worker list.
-    /// The send records its reason after selection. The queue covers the client
-    /// timeout, so retryable sends must stay flat through the final drain.
-    pub fn held_until(self, first: Self, drained: Self, replication: Replication) -> bool {
+    /// The queue covers the client timeout, so retryable sends must stay flat.
+    /// Reasons count at send, after selection. Only the drained totals must agree.
+    fn held(self, drained: Self, alone_during: u64, replication: Replication) -> bool {
         drained.sent_instead_of_retrying == self.sent_instead_of_retrying
-            && (replication != Replication::Copying || first.alone == self.alone)
+            && drained.sent_instead_of_retrying + drained.nonretryable == drained.alone
+            && (replication != Replication::Copying || alone_during == 0)
     }
 
     pub fn by_controller(self) -> u64 {
@@ -492,23 +712,57 @@ impl Decisions {
     pub fn alone(self) -> u64 {
         self.alone
     }
-
-    /// The placements made after `earlier` was read.
-    pub fn since(self, earlier: Self) -> Self {
-        Self {
-            by_controller: self.by_controller - earlier.by_controller,
-            alone: self.alone - earlier.alone,
-            sent_instead_of_retrying: self.sent_instead_of_retrying
-                - earlier.sent_instead_of_retrying,
-        }
-    }
 }
 
-/// Whether a gateway sends a failed request again, to another worker.
+/// The first confirmed receipt marks recovery for one gateway. Both local and
+/// controller picks count by decision time, even when a receipt comes later.
 #[derive(Clone, Copy, Debug)]
-pub enum Retries {
-    On,
-    Off,
+pub struct Recovery {
+    first: Instant,
+    before: Decisions,
+    drained: Decisions,
+    alone_during: u64,
+    alone_after: u64,
+    controller_after: u64,
+}
+
+impl Recovery {
+    pub fn new(first: Instant, before: Decisions, drained: Decisions) -> Self {
+        Self {
+            first,
+            before,
+            drained,
+            alone_during: 0,
+            alone_after: 0,
+            controller_after: 0,
+        }
+    }
+
+    fn record(&mut self, at: Instant, local: bool) {
+        match (local, at >= self.first) {
+            (true, false) => self.alone_during += 1,
+            (true, true) => self.alone_after += 1,
+            (false, true) => self.controller_after += 1,
+            (false, false) => {}
+        }
+    }
+
+    fn reconciled(&self) -> bool {
+        self.before.alone + self.alone_during + self.alone_after == self.drained.alone
+    }
+
+    pub fn held(&self, replication: Replication) -> bool {
+        self.before
+            .held(self.drained, self.alone_during, replication)
+    }
+
+    pub fn alone_during(&self) -> u64 {
+        self.alone_during
+    }
+
+    pub fn after(&self) -> (u64, u64) {
+        (self.controller_after, self.alone_after)
+    }
 }
 
 /// One real gateway under a controller.
@@ -518,25 +772,6 @@ pub struct Gateway {
     process: Process,
 }
 
-fn lists_workers(body: &str, workers: &[&str], draining: Option<&str>) -> bool {
-    let Ok(page) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    page["workers"].as_array().is_some_and(|rows| {
-        let mut expected: HashSet<_> = workers.iter().copied().chain(draining).collect();
-        rows.len() == expected.len()
-            && rows.iter().all(|row| {
-                row["url"].as_str().is_some_and(|url| {
-                    expected.remove(url) && (Some(url) != draining || row["status"] == "draining")
-                })
-            })
-    })
-}
-
-pub fn decision_not_kept(status: u16, page: &Value) -> bool {
-    status == 404 && page["code"] == "DECISION_NOT_KEPT"
-}
-
 impl Gateway {
     /// Starts the gateway under the controller whose gateway listener is at
     /// `controller`, and returns once it is ready and lists every one of
@@ -544,7 +779,6 @@ impl Gateway {
     pub async fn start(
         controller: SocketAddr,
         workers: &[&str],
-        retries: Retries,
         log: &Path,
     ) -> Result<Self, String> {
         let built = Path::new(env!("CARGO_BIN_EXE_smg-grand-central")).with_file_name("smg");
@@ -560,61 +794,33 @@ impl Gateway {
                 .args(["--prometheus-port", &metrics.port().to_string()])
                 .args(["--grand-central", "on"])
                 .args(["--grand-central-address", &controller.to_string()])
+                // A retry could leave a local pick for a controller's receipt.
+                .arg("--disable-retries")
                 .arg("--debug-headers")
+                .env("HOSTNAME", GATEWAY_HOST)
                 .env("TOKIO_WORKER_THREADS", "4");
-            if let Retries::Off = retries {
-                command.arg("--disable-retries");
-            }
             drop(listeners);
             let mut process = Process::spawn(command, log)?;
+            let deadline = time::Instant::now() + ROOM;
             process
-                .until(address, "/readiness", |status, _| status == 200)
+                .until(address, "/readiness", deadline, |status, _| status == 200)
                 .await?;
-            let mut gateway = Self {
+            process
+                .until(address, "/workers", deadline, |status, body| {
+                    status == 200 && workers.iter().all(|url| body.contains(url))
+                })
+                .await?;
+            Ok(Self {
                 address,
                 metrics,
                 process,
-            };
-            gateway.until_workers(workers, None).await?;
-            Ok(gateway)
+            })
         })
         .await
     }
 
     pub fn address(&self) -> SocketAddr {
         self.address
-    }
-
-    pub async fn until_workers(
-        &mut self,
-        workers: &[&str],
-        draining: Option<&str>,
-    ) -> Result<(), String> {
-        self.process
-            .until(self.address, "/workers", |status, body| {
-                status == 200 && lists_workers(body, workers, draining)
-            })
-            .await
-    }
-
-    async fn sampling_name(&mut self) -> Result<String, String> {
-        let mut name = None;
-        self.process
-            .until(self.address, "/policy/explain/unused", |status, body| {
-                let Ok(page) = serde_json::from_str::<Value>(body) else {
-                    return false;
-                };
-                if decision_not_kept(status, &page) {
-                    // The gateway's 404 ends with the name it states to the leader.
-                    name = page["error"]
-                        .as_str()
-                        .and_then(|s| s.rsplit_once("gateway_id ").map(|(_, name)| name))
-                        .map(str::to_owned);
-                }
-                name.is_some()
-            })
-            .await?;
-        name.ok_or_else(|| "no gateway name on the explanation".to_owned())
     }
 
     pub async fn decisions(&self) -> Result<Decisions, String> {
@@ -626,19 +832,36 @@ impl Gateway {
     }
 }
 
-/// A leader and a standby over one lease file, under the lease's default
-/// settings, each running the spec file the case wrote, and the record of
-/// who said it led.
+/// Both replicas share the case's spec and a default file lease.
 pub struct Controllers {
-    /// The leader, then the standby.
-    replicas: Vec<Replica>,
+    processes: ControllerProcesses,
     record: Record,
-    /// The place in `replicas` of the replica that leads, and its term.
+    /// Index of the leader in the order the replicas started.
     leads: usize,
-    term: u64,
     election: ElectionSettings,
-    lease_file: PathBuf,
+    lease_file: FileLease,
+    latest: LeaseRead,
     _lease: tempfile::TempDir,
+}
+
+// Keep logs even if the replicas never agree on the first term.
+struct ControllerProcesses {
+    replicas: Vec<Replica>,
+    log_dir: PathBuf,
+}
+
+impl Drop for ControllerProcesses {
+    fn drop(&mut self) {
+        for (n, replica) in self.replicas.iter_mut().enumerate() {
+            let path = self.log_dir.join(format!("controller-{n}.log"));
+            if let Err(error) = replica.kill().and_then(|()| replica.exited()) {
+                let _ = writeln!(io::stderr(), "closing {}: {error}", path.display());
+            }
+            if let Err(error) = std::fs::write(&path, replica.log()) {
+                let _ = writeln!(io::stderr(), "{}: {error}", path.display());
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -673,39 +896,116 @@ const KILL_TOLERANCE: Duration = Duration::from_millis(20);
 
 struct LeaseRead {
     started: time::Instant,
-    bytes: Vec<u8>,
+    record: LeaseRecord,
 }
 
 impl LeaseRead {
-    /// A renewal can land as the previous read starts. From then through
-    /// SIGKILL, allow only the intended delay plus `KILL_TOLERANCE`.
+    fn read(file: &mut FileLease) -> Result<Self, String> {
+        let started = time::Instant::now();
+        let record = file
+            .read()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("no lease at {}", file.path().display()))?;
+        Ok(Self { started, record })
+    }
+
+    fn agreed(file: &mut FileLease, holder: &str, term: u64) -> Result<Self, String> {
+        let sample = Self::read(file)?;
+        if sample.record.holder != holder || sample.record.term != term {
+            return Err(format!(
+                "expected {holder} in term {term}, read {:?}",
+                sample.record
+            ));
+        }
+        Ok(sample)
+    }
+
+    fn promoted(&self, file: &mut FileLease, holder: &str, term: u64) -> Result<Self, String> {
+        let previous = self.record.term;
+        if term != previous + 1 {
+            return Err(format!(
+                "expected one takeover from term {previous}, saw term {term}"
+            ));
+        }
+        Self::agreed(file, holder, term)
+    }
+
+    fn confirm(&self, answer: Option<&proto::LeaderInfo>) -> Result<(), String> {
+        let lease = &self.record;
+        if answer.is_some_and(|info| {
+            info.is_leader
+                && info.term == lease.term
+                && format!("{}@{}", info.controller_id, info.address) == lease.holder
+        }) {
+            return Ok(());
+        }
+        Err(format!(
+            "expected a live leader for {lease:?}, got {answer:?}"
+        ))
+    }
+
+    // The fence can open between the lease write and the leading log.
+    fn acquired_after(&self, killed: SystemTime) -> Result<Duration, String> {
+        let acquired = UNIX_EPOCH + Duration::from_micros(self.record.acquired_at_micros);
+        acquired.duration_since(killed).map_err(|_| {
+            format!(
+                "lease {:?} acquired before SIGKILL at {killed:?}",
+                self.record
+            )
+        })
+    }
+
+    // From agreement through exit only the renewal stamp may advance.
+    fn advance(&mut self, next: Self) -> Result<bool, String> {
+        let old = self.record.renewed_at_micros;
+        let new = next.record.renewed_at_micros;
+        let mut expected = self.record.clone();
+        expected.renewed_at_micros = new;
+        if next.record != expected || new < old {
+            return Err(format!(
+                "unexpected lease change from {:?} to {:?}",
+                self.record, next.record
+            ));
+        }
+        *self = next;
+        Ok(new > old)
+    }
+
+    /// A renewal can land as the previous read starts, so the kill budget starts there.
     async fn try_kill(
         &mut self,
         delay: Duration,
         deadline: time::Instant,
         mut read: impl FnMut() -> Result<Self, String>,
+        overload: impl Future<Output = Result<(), String>>,
+        wall: impl Future<Output = SystemTime>,
         kill: impl Future<Output = Result<(), String>>,
-    ) -> Result<Option<(Instant, SystemTime, Duration)>, String> {
+    ) -> Result<Option<(RangeInclusive<Instant>, SystemTime, Duration)>, String> {
         // Keep rejected reads so a retry must see a fresh renewal.
-        let previous = std::mem::replace(self, read()?);
+        let previous = self.started;
+        let renewed = self.advance(read()?)?;
         let due = time::Instant::now() + delay;
-        let latest = deadline.min(previous.started + delay + KILL_TOLERANCE);
-        if self.bytes == previous.bytes || due > latest {
+        let latest = deadline.min(previous + delay + KILL_TOLERANCE);
+        if !renewed || due > latest {
             return Ok(None);
         }
         if !delay.is_zero() {
             time::sleep_until(due).await;
         }
+        let Some(checked) = by_deadline(latest, overload).await else {
+            return Ok(None);
+        };
+        checked?;
         // The next tick dates from the start of the last tick. A slow
         // write can leave less than a period between visible renewals.
-        let renewed = std::mem::replace(self, read()?);
-        if renewed.bytes != self.bytes {
+        if self.advance(read()?)? {
             return Ok(None);
         }
-        // The controller log uses this host's wall clock.
-        let wall = SystemTime::now();
+        // The log and Explain use wall time. Bound the conversion error before signaling.
+        let before = time::Instant::now();
+        let wall = wall.await;
         let killed = time::Instant::now();
-        if killed > latest {
+        if killed > latest || killed - before > DECISION_PRECISION {
             return Ok(None);
         }
         kill.await?;
@@ -716,11 +1016,19 @@ impl LeaseRead {
                 sent - latest
             ));
         }
-        Ok(Some((killed.into_std(), wall, killed - previous.started)))
+        Ok(Some((
+            killed.into_std()..=sent.into_std(),
+            wall,
+            killed - previous,
+        )))
     }
 }
 
-fn check_exit(status: ExitStatus, renewed: &[u8], after: &[u8]) -> Result<(), String> {
+fn check_exit(
+    status: ExitStatus,
+    renewed: &LeaseRecord,
+    after: &LeaseRecord,
+) -> Result<(), String> {
     // A signal to a child that exited but has not been reaped may succeed.
     if status.signal() != Some(Signal::KILL.as_raw()) {
         return Err(format!("expected SIGKILL, the leader exited with {status}"));
@@ -767,20 +1075,25 @@ impl Controllers {
             Replication::Off => (with_replication, "control"),
             Replication::Refused => ("control", with_replication),
         };
-        let leader_flags = flags(spec, leader_told);
-        let (mut leader, port) = start_leader(
+        let (leader, port) = start_leader(
             |port| {
                 Replica::start_on(
                     "faults-leader",
                     (LEADER, port),
                     Lease::File(&file),
                     election,
-                    &leader_flags,
+                    &flags(spec, leader_told),
                 )
             },
             |port| pair::free(STANDBY, port),
         )?;
+        let mut processes = ControllerProcesses {
+            replicas: vec![leader],
+            log_dir: spec.parent().expect("the policy directory").to_owned(),
+        };
+        let replicas = &mut processes.replicas;
         // Started beside an empty lease, the standby could take it first.
+        let leader = &mut replicas[0];
         let asked = Instant::now();
         while !leader.leader().await.is_some_and(|info| info.is_leader) {
             if asked.elapsed() > ROOM {
@@ -788,26 +1101,27 @@ impl Controllers {
             }
             time::sleep(PACE).await;
         }
-        let standby = Replica::start_on(
+        replicas.push(Replica::start_on(
             "faults-standby",
             (STANDBY, port),
             Lease::File(&file),
             election,
             &flags(spec, standby_told),
-        )?;
-        let mut replicas = vec![leader, standby];
+        )?);
         let mut record = Record::default();
-        let (leads, term) = record.agreed(&mut replicas).await?;
+        let (leads, term) = record.agreed(replicas).await?;
         if leads != 0 {
             return Err("the replica started second leads".to_owned());
         }
+        let mut lease_file = FileLease::new(file);
+        let latest = LeaseRead::agreed(&mut lease_file, &replicas[leads].identity(), term)?;
         Ok(Self {
-            replicas,
+            processes,
             record,
             leads,
-            term,
             election,
-            lease_file: file,
+            lease_file,
+            latest,
             _lease: lease,
         })
     }
@@ -819,14 +1133,39 @@ impl Controllers {
     /// Where a gateway dials, as it would dial a service's address: the
     /// standby names its leader, and after the leader's death it leads.
     pub fn standby_address(&self) -> SocketAddr {
-        self.replicas[1].gateway
+        self.processes.replicas[1].gateway
+    }
+
+    async fn control(&self) -> Result<GrandCentralClient<Channel>, String> {
+        let control = self.processes.replicas[self.leads].control;
+        let channel = Channel::from_shared(format!("http://{control}"))
+            .map_err(|error| error.to_string())?
+            .connect()
+            .await
+            .map_err(|error| format!("the control listener: {error}"))?;
+        Ok(GrandCentralClient::new(channel))
+    }
+
+    /// Explain serves records from the replica's current term only.
+    pub async fn picks(
+        &self,
+        ids: Vec<u64>,
+    ) -> Result<impl AsyncFnMut(SocketAddr, usize, usize) -> PickTime, String> {
+        snapshot_at(&self.processes.replicas[self.leads], &ids).await?;
+        let mut door = self.control().await?;
+        let explain = async move |ask: proto::ExplainRequest| {
+            door.explain(stating(ask))
+                .await
+                .map(tonic::Response::into_inner)
+        };
+        Ok(leader_picks(ids, explain))
     }
 
     /// Registers each of `urls` at the replica that leads as a worker of
     /// the load's model, its checks off so it is ready at its registration,
     /// and returns the ids.
     pub async fn register(&self, urls: &[&str]) -> Result<Vec<u64>, String> {
-        let mut door = self.door().await?;
+        let mut door = self.control().await?;
         let mut ids = Vec::with_capacity(urls.len());
         for url in urls {
             ids.push(Self::register_on(&mut door, url).await?);
@@ -862,66 +1201,43 @@ impl Controllers {
         }
     }
 
-    fn leader(&self) -> &Replica {
-        &self.replicas[self.leads]
-    }
-
-    /// A client of the control listener of the replica that leads.
-    async fn door(&self) -> Result<GrandCentralClient<Channel>, String> {
-        let control = self.leader().control;
-        let channel = Channel::from_shared(format!("http://{control}"))
-            .map_err(|error| error.to_string())?
-            .connect()
-            .await
-            .map_err(|error| format!("the control listener: {error}"))?;
-        Ok(GrandCentralClient::new(channel))
-    }
-
     /// Waits until the standby holds every one of `workers`: a watch it
     /// serves, which it does once synced with its leader's log, opens with
     /// a snapshot of them.
     pub async fn caught_up(&self, workers: &[u64]) -> Result<(), String> {
         let started = Instant::now();
         loop {
-            let snapshot = rows_at(&self.replicas[1])
-                .await
-                .map(|rows| rows.into_iter().map(|row| row.id).collect::<HashSet<_>>());
-            match snapshot {
-                Ok(held) if workers.iter().all(|id| held.contains(id)) => return Ok(()),
-                Ok(_) | Err(_) if started.elapsed() < ROOM => time::sleep(PACE).await,
-                other => {
-                    return Err(format!(
-                        "the standby did not catch up in {ROOM:?}: {other:?}"
-                    ));
-                }
+            match snapshot_at(&self.processes.replicas[1], workers).await {
+                Ok(()) => return Ok(()),
+                Err(_) if started.elapsed() < ROOM => time::sleep(PACE).await,
+                Err(error) => return Err(format!("standby still behind in {ROOM:?}: {error}")),
             }
         }
     }
 
-    /// Return the signal time and the oldest the last renewal could be then.
+    /// Bracket the signal and date the oldest the last renewal could be then.
     /// A missed window can be retried only before sending SIGKILL.
     pub async fn kill_leader(
         &mut self,
         at: KillAt,
-    ) -> Result<(Instant, SystemTime, Duration), String> {
+        mut overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
+    ) -> Result<(RangeInclusive<Instant>, SystemTime, Duration), String> {
         let delay = at.delay(self.election);
-        let file = &self.lease_file;
-        let read = || {
-            let started = time::Instant::now();
-            let bytes =
-                std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
-            Ok(LeaseRead { started, bytes })
-        };
-        let mut last = read()?;
+        let mut read = || LeaseRead::read(&mut self.lease_file);
+        let last = &mut self.latest;
+        last.advance(read()?)?;
         let deadline = last.started + ROOM;
-        let leader = &mut self.replicas[0];
+        let leader = &mut self.processes.replicas[0];
         while time::Instant::now() < deadline {
             time::sleep(LEASE_LOOK).await;
+            let busy = overload(leader.admin);
+            let wall = async { SystemTime::now() };
+            let kill = async { leader.kill() };
             if let Some(sample) = last
-                .try_kill(delay, deadline, read, async { leader.kill() })
+                .try_kill(delay, deadline, &mut read, busy, wall, kill)
                 .await?
             {
-                check_exit(leader.exited()?, &last.bytes, &read()?.bytes)?;
+                check_exit(leader.exited()?, &last.record, &read()?.record)?;
                 return Ok(sample);
             }
         }
@@ -931,20 +1247,26 @@ impl Controllers {
     }
 
     /// The RPC proves the new term is live. Polling and delivery take time.
-    pub async fn wait_for_leader(&mut self) -> Result<(), String> {
+    pub async fn wait_for_leader(&mut self, killed: SystemTime) -> Result<Duration, String> {
+        let term = self.latest.record.term;
         let answer = self
             .record
-            .promoted(&mut self.replicas[1..], self.term, ROOM)
+            .promoted(&mut self.processes.replicas[1..], term, ROOM)
             .await?;
+        self.latest = self.latest.promoted(
+            &mut self.lease_file,
+            &self.processes.replicas[1].identity(),
+            answer.info.term,
+        )?;
+        self.latest.confirm(Some(&answer.info))?;
         self.leads = 1;
-        self.term = answer.info.term;
-        Ok(())
+        self.latest.acquired_after(killed)
     }
 
     /// The time and sync state must come from the same term's first leading line.
     pub async fn promotion_after(&self, killed: SystemTime) -> Result<(Duration, bool), String> {
-        let replica = &self.replicas[self.leads];
-        let term = self.term;
+        let replica = &self.processes.replicas[self.leads];
+        let term = self.latest.record.term;
         if !replica.logs(|r| r.takes().contains(&term)).await {
             return Err(format!("no leading line for term {term}"));
         }
@@ -952,8 +1274,16 @@ impl Controllers {
             .ok_or_else(|| format!("invalid promotion time or took_unsynced for term {term}"))
     }
 
-    /// No two replicas answered as the leader at once over the run.
-    pub fn check(&self) -> Result<(), String> {
+    /// A crashed controller leaves its lease in place, so ask again after drain.
+    pub async fn check(&mut self) -> Result<(), String> {
+        let answers = self
+            .record
+            .sample(&mut self.processes.replicas[self.leads..])
+            .await;
+        self.latest
+            .confirm(answers.first().map(|answer| &answer.info))?;
+        self.latest
+            .advance(LeaseRead::read(&mut self.lease_file)?)?;
         self.record.check()
     }
 }
@@ -987,8 +1317,29 @@ fn stating<T>(message: T) -> Request<T> {
     call
 }
 
+// The fleet fits on one page in any order. Registration and Ready are separate writes.
+fn same_fleet(registered: &[u64], page: &proto::WorkerSnapshot) -> bool {
+    let mut expected: HashSet<_> = registered.iter().copied().collect();
+    page.last
+        && page.workers.len() == registered.len()
+        && page
+            .workers
+            .iter()
+            .all(|row| row.status() == proto::WorkerStatus::Ready && expected.remove(&row.id))
+}
+
+async fn snapshot_at(replica: &Replica, registered: &[u64]) -> Result<(), String> {
+    let page = first_snapshot(replica).await?;
+    if same_fleet(registered, &page) {
+        return Ok(());
+    }
+    Err(format!(
+        "expected Ready worker IDs {registered:?}, got {page:?}"
+    ))
+}
+
 /// The first snapshot of a watch at `replica`.
-async fn rows_at(replica: &Replica) -> Result<Vec<proto::WorkerRow>, String> {
+async fn first_snapshot(replica: &Replica) -> Result<proto::WorkerSnapshot, String> {
     let channel = Channel::from_shared(format!("http://{}", replica.gateway))
         .map_err(|error| error.to_string())?
         .connect()
@@ -1004,15 +1355,25 @@ async fn rows_at(replica: &Replica) -> Result<Vec<proto::WorkerRow>, String> {
         .map_err(|_| "no event".to_owned())?
         .map_err(|status| status.to_string())?;
     match first.and_then(|event| event.event) {
-        Some(Event::Snapshot(rows)) => Ok(rows.workers),
+        Some(Event::Snapshot(page)) => Ok(page),
         other => Err(format!("a watch opened with {other:?}")),
     }
 }
 
-fn lease_read(value: u8) -> LeaseRead {
+fn lease_read(value: u64) -> LeaseRead {
+    lease_at(10, 10 + value)
+}
+
+fn lease_at(acquired: u64, renewed: u64) -> LeaseRead {
+    let mut record = LeaseRecord::default();
+    "leader".clone_into(&mut record.holder);
+    record.term = 1;
+    record.acquired_at_micros = acquired;
+    record.renewed_at_micros = renewed;
+    record.duration_ms = 3_000;
     LeaseRead {
         started: time::Instant::now(),
-        bytes: vec![value],
+        record,
     }
 }
 
@@ -1051,6 +1412,36 @@ fn both_gateway_ports_stay_reserved_until_the_pair_is_chosen() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stalled_startup_probe_still_reports_a_bind_failure_or_the_deadline() {
+    let listener = Listener::bind(loopback()).await.expect("a silent listener");
+    let address = listener.local_addr().expect("the taken port");
+    let dir = tempfile::tempdir().expect("gateway log");
+    for (path, exited, remaining) in [("/readiness", true, ROOM), ("/workers", false, PACE * 3)] {
+        let log = dir.path().join(path.trim_start_matches('/'));
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("a child waiting on stdin");
+        let mut process = Process { child, log };
+        if exited {
+            std::fs::write(&process.log, PORT_TAKEN).expect("the bind error");
+            process.child.wait().expect("child exits on EOF");
+        }
+        let deadline = time::Instant::now() + remaining;
+        let probe = process.until(address, path, deadline, |_, _| true);
+        let error = time::timeout(PACE * 4, probe)
+            .await
+            .expect("a silent peer cannot hide an exit or consume a new budget")
+            .expect_err("no response");
+        assert_eq!(error.contains("not ready"), !exited, "{error}");
+        assert_eq!(time::Instant::now() < deadline, exited);
+        let mut first = Some(error);
+        let started = on_free_ports(|| ready(first.take().map_or(Ok(()), Err))).await;
+        assert_eq!(started.is_ok(), exited, "only a bind failure retries");
+    }
+}
+
 #[test]
 fn only_a_conflict_on_the_pairs_port_retries_controller_startup() {
     let taken = "listener replication on 127.0.0.1:PORT: Address already in use (os error 98)";
@@ -1081,10 +1472,7 @@ fn only_a_conflict_on_the_pairs_port_retries_controller_startup() {
 
 #[tokio::test(start_paused = true)]
 async fn a_late_wakeup_counts_in_both_the_worker_report_and_the_receipt() {
-    use std::{
-        pin::pin,
-        task::{Context, Waker},
-    };
+    use std::task::{Context, Waker};
 
     let worker = Arc::new(Worker {
         number: 0,
@@ -1104,133 +1492,99 @@ async fn a_late_wakeup_counts_in_both_the_worker_report_and_the_receipt() {
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending());
+    time::timeout(PACE, worker.requests.arrived.notified())
+        .await
+        .expect("guard entry must wake the observer");
     let elapsed = Duration::from_millis(410);
     time::advance(elapsed).await;
     assert_eq!(worker.loads().0["loads"][0]["num_running_reqs"], 1);
     assert_eq!(request.await.status(), StatusCode::OK);
     assert_eq!(worker.loads().0["loads"][0]["num_running_reqs"], 0);
-    let recorded = worker.requests.lock();
+    let recorded = worker.requests.rows.lock();
     let request = &recorded[0];
     assert_eq!(request.id, 17);
     assert_eq!(request.left, Some(request.entered + elapsed));
 }
 
-#[tokio::test(start_paused = true)]
-async fn only_requests_sent_before_exit_can_reach_a_worker_before_promotion() {
-    let url = "http://127.0.0.1:9010";
-    let killed = time::Instant::now().into_std();
-    let ms = Duration::from_millis;
-    let exited = killed + ms(5);
-    let promoted = killed + ms(3_000);
-    for (issued, arrival, allowed) in [
-        (4, 1_000, true),
-        (5, 1_000, false),
-        (6, 2_999, false),
-        (6, 3_000, true),
-        (6, 3_001, true),
-    ] {
-        let receipt = |id, entered| Receipt {
-            worker: 0,
-            id,
-            entered,
-            left: Some(entered + ms(400)),
-        };
-        let fleet = Fleet {
-            urls: vec![url.to_owned()],
-            requests: Arc::new(Mutex::new(vec![
-                receipt(7, killed + ms(arrival)),
-                receipt(8, promoted + ms(10)),
-            ])),
-            servers: JoinSet::new(),
-        };
-        let routes = HashMap::from([
-            (7, (loopback(), url, killed + ms(issued))),
-            (8, (loopback(), url, promoted)),
-        ]);
-        let result = fleet
-            .usage(routes, killed, UNIX_EPOCH, exited..promoted, HashMap::new())
-            .await;
-        assert_eq!(
-            result.is_ok(),
-            allowed,
-            "request 7 issued at +{issued} ms, exit {exited:?}, arrived at +{arrival} ms"
-        );
+fn receipt((id, entered): (usize, Instant)) -> Receipt {
+    Receipt {
+        worker: 0,
+        id,
+        entered,
+        left: Some(entered + Duration::from_millis(400)),
+        pick: Ok(None),
+    }
+}
+
+fn received(url: &str, arrivals: impl IntoIterator<Item = (usize, Instant)>) -> Fleet {
+    let mut requests: Vec<_> = arrivals.into_iter().map(receipt).collect();
+    requests.sort_by_key(|row| row.entered);
+    Fleet {
+        urls: vec![url.to_owned()],
+        requests: Arc::new(Receipts {
+            rows: Mutex::new(requests),
+            arrived: Notify::new(),
+        }),
+        servers: JoinSet::new(),
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_local_send_needs_the_gateways_pick_for_that_request_and_worker() {
-    let url = "http://127.0.0.1:9010";
-    let pick = |target: &str, at: &str| {
-        json!({
-            "at_unix_micros": at, "decision": {"pick": {"targets": [{"url": target}]}}
-        })
-    };
-    let missing = json!({"code": "DECISION_NOT_KEPT"});
-    let sent = time::Instant::now().into_std();
-    // Request 8 can use the last counted send before the earlier pick for 7 arrives.
-    let signal = sent + Duration::from_secs(1);
-    let killed = UNIX_EPOCH + Duration::from_secs(1);
-    let promoted = signal + Duration::from_secs(3);
-    let arrival = promoted + Duration::from_millis(1);
-    for (named, status, record, count, expected) in [
-        (url, StatusCode::OK, pick(url, "999999"), 1, Some(false)),
-        (url, StatusCode::OK, pick(url, "1000000"), 1, None),
-        (url, StatusCode::OK, pick(url, "3999999"), 2, None),
-        (url, StatusCode::OK, pick(url, "4000000"), 2, Some(true)),
-        (url, StatusCode::OK, pick(url, "4000000"), 1, None),
-        (url, StatusCode::OK, pick(url, "bad"), 2, None),
-        (url, StatusCode::NOT_FOUND, missing.clone(), 1, Some(false)),
-        (url, StatusCode::NOT_FOUND, missing, 2, None),
-        (
-            url,
-            StatusCode::NOT_FOUND,
-            json!({"code": "EXPLAIN_SAMPLE_OFF"}),
-            1,
-            None,
-        ),
-        ("other", StatusCode::OK, pick(url, "4000001"), 2, None),
-        (url, StatusCode::OK, pick("other", "4000001"), 2, None),
-        (
-            url,
-            StatusCode::OK,
-            json!({"decision": {"shed": {}}}),
-            2,
-            None,
-        ),
-    ] {
-        let listener = Listener::bind(loopback()).await.expect("the gateway port");
-        let gateway = listener.local_addr().expect("the gateway");
-        let explain = get(move || async move { (status, Json(record)) });
-        let router = Router::new().route("/policy/explain/7", explain).route(
-            "/policy/explain/8",
-            get(move || async move { Json(pick(url, "4000002")) }),
+async fn receipts_keep_their_explanations_through_history_rollover_and_drain() {
+    use std::cell::Cell;
+
+    let url = "http://worker";
+    let killed = time::Instant::now().into_std();
+    let led = killed + PACE;
+    for batch in [1, 1_024] {
+        let fleet = received(url, [(0, led), (2, led), (1, led)]);
+        fleet.requests.rows.lock()[0].left = None;
+        let oldest = Cell::new(0);
+        let read = Notify::new();
+        let picked = async |_, id: usize, _| {
+            if id == 0 {
+                fleet.requests.rows.lock()[0].left = Some(led + PACE);
+            }
+            if id == 2 + batch {
+                read.notify_one();
+            }
+            Ok((id >= oldest.get()).then_some(UNIX_EPOCH + PACE))
+        };
+        let drain = async {
+            oldest.set(3);
+            let rows = (3..3 + batch).map(|id| receipt((id, led)));
+            fleet.requests.rows.lock().extend(rows);
+            fleet.requests.arrived.notify_one();
+            read.notified().await;
+            oldest.set(3 + batch);
+            fleet.requests.rows.lock().push(receipt((3 + batch, led)));
+            Ok(())
+        };
+        let observe = fleet.observe(
+            killed..led,
+            [loopback(); 2],
+            async |_, _, _: &str| Ok(None),
+            picked,
+            drain,
         );
-        let mut servers = JoinSet::new();
-        servers.spawn(async move { axum::serve(listener, router).await });
-        let receipt = |id| Receipt {
-            worker: 0,
-            id,
-            entered: arrival,
-            left: Some(arrival + Duration::from_secs(1)),
-        };
-        let fleet = Fleet {
-            urls: vec![url.to_owned()],
-            requests: Arc::new(Mutex::new(vec![receipt(8), receipt(7)])),
-            servers,
-        };
-        let routes = HashMap::from([(7, (gateway, named, sent)), (8, (gateway, url, sent))]);
-        let local = HashMap::from([(gateway, count)]);
-        let result = fleet
-            .usage(routes, signal, killed, signal..promoted, local)
+        let (first, ()) = time::timeout(ROOM, observe)
             .await
-            .map(|usage| {
-                assert!(usage.intervals[0].local);
-                usage.intervals[1].local
-            });
-        assert_eq!(result.ok(), expected, "request 7 named {named}, {status}");
+            .expect("the observer keeps reading during drain")
+            .expect("both gateways recovered");
+        let routes = (0..batch + 4)
+            .map(|id| (id, (loopback(), url, led..=led)))
+            .collect();
+        let empty = Decisions::default();
+        let mut recovery = first.map(|at| Recovery::new(at, empty, empty));
+        fleet
+            .usage(routes, killed, UNIX_EPOCH, killed..led, &mut recovery)
+            .expect("an expired decision was captured at receipt");
+        let count: u64 = recovery.iter().map(|result| result.after().0).sum();
+        assert_eq!(usize::try_from(count), Ok(batch + 4));
     }
 }
+
+mod receipts;
 
 fn measured(
     requests: &[(usize, u64, u64, bool)],
@@ -1249,10 +1603,36 @@ fn measured(
         })
         .collect();
     Usage {
+        killed: at(window.start),
         workers: 2,
         intervals,
     }
     .peaks(at(window.start)..at(window.end), limit)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_excess_dates_the_first_overlap_from_the_kill() {
+    let killed = time::Instant::now().into_std();
+    let step = Duration::from_millis(10);
+    let end = killed + step * 2;
+    for (entered, offset) in [
+        (killed - step, "-10ms"),
+        (killed, "+0ns"),
+        (killed + step, "+10ms"),
+    ] {
+        let usage = Usage {
+            killed,
+            workers: 1,
+            intervals: vec![Interval {
+                worker: 0,
+                entered,
+                left: end,
+                local: false,
+            }],
+        };
+        let excess = usage.peaks(killed - step..end, 0).expect_err("over limit");
+        assert!(excess.contains(&format!("SIGKILL{offset}")), "{excess}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1304,11 +1684,52 @@ async fn only_a_local_request_still_on_that_worker_can_explain_an_excess() {
 }
 
 #[test]
+fn every_drained_local_selection_needs_one_known_reason() {
+    let reasons = |reason, n| {
+        format!("smg_policy_placed_without_controller_total{{reason=\"{reason}\"}} {n}\n")
+    };
+    let first = Decisions::default();
+    for (local, recorded, expected) in [
+        (0, String::new(), true),
+        (
+            0,
+            "smg_policy_placed_without_controller_total 1".to_owned(),
+            false,
+        ),
+        (0, reasons("unknown", 0), false),
+        (1, String::new(), false),
+        (1, reasons("unknown", 1), false),
+        (
+            1,
+            "smg_policy_placed_without_controller_total{other_reason=\"unsent\"} 1".to_owned(),
+            false,
+        ),
+        (
+            1,
+            "smg_policy_placed_without_controller_total{} 1".to_owned(),
+            false,
+        ),
+        (1, reasons("unsent", 2), false),
+        (2, reasons("no-target-held", 1), false),
+        (
+            2,
+            reasons("no-target-held", 1) + &reasons("unsent", 1),
+            true,
+        ),
+        (2, reasons("past-deadline", 1) + &reasons("busy", 1), false),
+    ] {
+        let page = format!("smg_worker_selection_total{{policy=\"default\"}} {local}\n{recorded}");
+        let held = Decisions::from_metrics(&page)
+            .is_ok_and(|drained| first.held(drained, 0, Replication::Off));
+        assert_eq!(held, expected, "{page}");
+    }
+}
+
+#[test]
 fn a_gateway_holds_retryable_requests_through_its_first_controller_placement() {
-    let sample = |controller: u64, local: u64, reason: &str, sent: u64| {
+    let sample = |local: u64, reason: &str, sent: u64| {
         Decisions::from_metrics(&format!(
-            r#"smg_worker_selection_total{{policy="controller",model="m"}} {controller}
-smg_worker_selection_total{{model="m",policy="default"}} {local}
+            r#"smg_worker_selection_total{{model="m",policy="default"}} {local}
 smg_policy_placed_without_controller_total{{reason="{reason}"}} {sent}"#
         ))
         .expect("a metrics page")
@@ -1325,25 +1746,21 @@ smg_policy_placed_without_controller_total{{reason="{reason}"}} {sent}"#
             ("not-asked", false),
             ("unsent", false),
         ] {
-            let before = sample(10, 5, reason, 2);
+            let before = sample(2, reason, 2);
             let allowed = !retry && replication != Replication::Copying;
-            for (selected, sent, final_selections, final_sends, expected) in [
-                (0, 0, 0, 0, true),
-                (1, 1, 1, 1, allowed),
-                (1, 0, 1, 1, allowed),
-                (0, 1, 0, 1, !retry),
-                (0, 0, 1, 1, !retry),
+            for (baseline, during, drained, expected) in [
+                (before, 0, before, true),
+                (before, 1, sample(3, reason, 3), allowed),
+                (before, 0, sample(3, reason, 3), !retry),
+                (sample(3, reason, 2), 0, sample(3, reason, 3), !retry),
+                (before, 0, sample(3, reason, 2), false),
+                (before, 1, sample(3, reason, 4), false),
             ] {
-                let answer = sample(11, 5 + selected, reason, 2 + sent);
-                let total = sample(12, 5 + final_selections, reason, 2 + final_sends);
-                let during = answer.since(before);
                 assert_eq!(
-                    before.held_until(answer, total, replication),
+                    baseline.held(drained, during, replication),
                     expected,
-                    "{replication:?}, {reason}, first {answer:?}, drained {total:?}"
+                    "{replication:?}, {reason}, before {baseline:?}, during {during}, drained {drained:?}"
                 );
-                assert_eq!(during.alone(), selected);
-                assert_eq!(during.by_controller(), 1);
             }
         }
     }
@@ -1385,8 +1802,101 @@ fn only_sigkill_with_the_same_lease_counts_as_the_fault() {
         (15, 1, false),
     ] {
         let status = ExitStatus::from_raw(exit);
-        let result = check_exit(status, &[1], &[lease]);
+        let result = check_exit(status, &lease_read(1).record, &lease_read(lease).record);
         assert_eq!(result.is_ok(), valid, "{status}, lease {lease}");
+    }
+}
+
+#[test]
+fn a_lease_alone_cannot_prove_the_leader_survived_drain() {
+    let mut lease = lease_read(1);
+    "standby@127.0.0.2:9000".clone_into(&mut lease.record.holder);
+    lease.record.term = 2;
+    assert!(lease.confirm(None).is_err());
+    for (id, address, term, leads, valid) in [
+        ("standby", "127.0.0.2:9000", 2, true, true),
+        ("standby", "127.0.0.2:9000", 2, false, false),
+        ("standby", "127.0.0.2:9000", 1, true, false),
+        ("standby", "127.0.0.2:9000", 3, true, false),
+        ("other", "127.0.0.2:9000", 2, true, false),
+        ("standby", "127.0.0.1:9000", 2, true, false),
+    ] {
+        let mut info = proto::LeaderInfo::default();
+        id.clone_into(&mut info.controller_id);
+        address.clone_into(&mut info.address);
+        info.term = term;
+        info.is_leader = leads;
+        assert_eq!(lease.confirm(Some(&info)).is_ok(), valid, "{info:?}");
+    }
+}
+
+#[test]
+fn the_lease_file_must_match_the_leader_rpc_on_both_sides_of_the_kill() {
+    let dir = tempfile::tempdir().expect("lease directory");
+    let mut file = FileLease::new(dir.path().join("lease"));
+    assert!(LeaseRead::agreed(&mut file, "leader", 1).is_err());
+    let initial = lease_read(1);
+    for (holder, term, agreed, promoted) in [
+        ("leader", 1, true, false),
+        ("standby", 1, false, false),
+        ("leader", 2, false, false),
+        ("", 1, false, false),
+        ("standby", 2, false, true),
+        ("standby", 3, false, false),
+    ] {
+        let mut record = lease_read(1).record;
+        holder.clone_into(&mut record.holder);
+        record.term = term;
+        std::fs::write(
+            file.path(),
+            serde_json::to_vec(&record).expect("lease JSON"),
+        )
+        .expect("a lease file");
+        let result = LeaseRead::agreed(&mut file, "leader", 1);
+        assert_eq!(result.is_ok(), agreed, "{record:?}");
+        let result = initial.promoted(&mut file, "standby", term);
+        assert_eq!(result.is_ok(), promoted, "{record:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_kill_requires_both_overload_and_a_renewal_of_the_agreed_lease() {
+    for (holder, term, acquired, renewed, busy, expected) in [
+        ("leader", 1, 10, 21, true, Ok(true)),
+        ("leader", 1, 10, 21, false, Err(())),
+        ("leader", 1, 10, 20, true, Ok(false)),
+        ("leader", 1, 10, 19, true, Err(())),
+        ("standby", 1, 10, 21, true, Err(())),
+        ("", 1, 10, 21, true, Err(())),
+        ("leader", 3, 10, 21, true, Err(())),
+        ("leader", 1, 11, 21, true, Err(())),
+    ] {
+        let mut last = lease_read(10);
+        let read = || {
+            let mut sample = lease_read(0);
+            holder.clone_into(&mut sample.record.holder);
+            sample.record.term = term;
+            sample.record.acquired_at_micros = acquired;
+            sample.record.renewed_at_micros = renewed;
+            Ok(sample)
+        };
+        let deadline = last.started + ROOM;
+        let mut sent = false;
+        let overload = ready(busy.then_some(()).ok_or_else(|| "empty queue".to_owned()));
+        let wall = ready(UNIX_EPOCH);
+        let kill = async {
+            sent = true;
+            Ok(())
+        };
+        let result = last
+            .try_kill(Duration::ZERO, deadline, read, overload, wall, kill)
+            .await;
+        assert_eq!(
+            result.map(|kill| kill.is_some()).map_err(|_| ()),
+            expected,
+            "{holder} {term} acquired {acquired} renewed {renewed}"
+        );
+        assert_eq!(sent, expected == Ok(true));
     }
 }
 
@@ -1413,11 +1923,13 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
             time::advance(ms(reading)).await;
             let mut sent = false;
             let read = || Ok(next.take().unwrap_or_else(|| lease_read(confirmed)));
+            let wall = ready(UNIX_EPOCH);
+            let kill = async {
+                sent = true;
+                Ok(())
+            };
             let sample = last
-                .try_kill(delay, deadline, read, async {
-                    sent = true;
-                    Ok(())
-                })
+                .try_kill(delay, deadline, read, ready(Ok(())), wall, kill)
                 .await
                 .expect("the signal fits");
             assert_eq!(sent, allowed, "{at:?}, lease {value}, gap {gap} ms");
@@ -1435,15 +1947,17 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
     for (at, target) in [(KillAt::AfterRenewal, 0), (KillAt::BeforeRenewal, 950)] {
         let delay = at.delay(ElectionSettings::default());
         assert_eq!(delay, ms(target));
-        for (gap, late, signal, remaining, expected) in [
-            (20, 0, 0, 1_000, Ok(Some(20))),
-            (21, 0, 0, 1_000, Ok(None)),
-            (5, 15, 0, 1_000, Ok(Some(20))),
-            (5, 16, 0, 1_000, Ok(None)),
-            (1, 3_500, 0, 5_000, Ok(None)),
-            (1, 0, 19, 1_000, Ok(Some(1))),
-            (1, 0, 20, 1_000, Err(())),
-            (2, 0, 0, 1, Ok(None)),
+        for (gap, late, scrape, signal, remaining, expected) in [
+            (20, 0, 0, 0, 1_000, Ok(Some(20))),
+            (21, 0, 0, 0, 1_000, Ok(None)),
+            (5, 15, 0, 0, 1_000, Ok(Some(20))),
+            (5, 16, 0, 0, 1_000, Ok(None)),
+            (1, 3_500, 0, 0, 5_000, Ok(None)),
+            (5, 0, 14, 0, 1_000, Ok(Some(19))),
+            (5, 0, 16, 0, 1_000, Ok(None)),
+            (1, 0, 0, 19, 1_000, Ok(Some(1))),
+            (1, 0, 0, 20, 1_000, Err(())),
+            (2, 0, 0, 0, 1, Ok(None)),
         ] {
             if delay.is_zero() && late != 0 {
                 continue;
@@ -1451,17 +1965,27 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
             let mut last = lease_read(0);
             let deadline = last.started + ms(remaining);
             time::advance(ms(gap)).await;
+            let overload = async {
+                if scrape > 0 {
+                    time::advance(ms(scrape)).await;
+                }
+                Ok(())
+            };
             let mut sent = false;
+            let wall = ready(UNIX_EPOCH);
             let kill = async {
                 sent = true;
                 time::advance(ms(signal)).await;
                 Ok(())
             };
             let (result, ()) = tokio::join!(biased;
-                last.try_kill(delay, deadline, || Ok(lease_read(1)), kill),
+                last.try_kill(delay, deadline, || Ok(lease_read(1)), overload, wall, kill),
                 time::advance(delay + ms(late))
             );
             assert_eq!(sent, expected != Ok(None));
+            if let Ok(Some((call, _, _))) = &result {
+                assert_eq!(*call.end() - *call.start(), ms(signal));
+            }
             assert_eq!(
                 result
                     .map_err(|_| ())

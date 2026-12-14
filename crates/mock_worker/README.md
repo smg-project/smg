@@ -38,12 +38,22 @@ Two modes:
 `--grpc-wire tokenspeed|vllm|sglang|trtllm`, TokenSpeed by default — the
 gateway tokenizes, the worker speaks token ids):
 `HealthCheck`, `GetModelInfo`, `GetServerInfo`, `Generate` (streamed chunks +
-complete), `GetLoads`, `Abort`, and (realistic mode only) `SubscribeKvEvents`, and
-the admin fan-out's `FlushCache` (every rank's cache cleared at once,
-`success: true`), `StartProfile` and `StopProfile` (a run in progress refused
-with `success: false`, the trace file written at the stop), the same on each
-wire; `Embed` answers on the vLLM and SGLang wires with a vector fixed by the
-input ids; the other RPCs (`GetTokenizer`, LoRA) return `unimplemented` (a
+complete), `GetLoads`, `Abort` and `SubscribeKvEvents`. Both canned and realistic
+workers accept `loads_only` subscriptions on all four wires. A canned worker
+reports its open requests as rank zero, with any overrides from
+`POST /admin/load/grpc:<port>`. It pushes a record at subscription, on changes
+and on idle heartbeats. KV events require a realistic engine with prefix
+caching and gRPC KV events enabled on TokenSpeed, vLLM or SGLang.
+
+Only TokenSpeed reports resident tokens (`num_resident_tokens`) and active
+KV usage (`active_token_usage`) through `GetLoads` and pushed records.
+A canned worker reports these figures only when a test supplies them.
+
+TokenSpeed, vLLM and SGLang support the admin fan-out's `FlushCache` (every
+rank's cache cleared at once, `success: true`), `StartProfile` and `StopProfile`
+(a run in progress refused with `success: false`, the trace file written at
+the stop). `Embed` answers on the vLLM and SGLang wires with a vector fixed by
+the input ids. The other RPCs (`GetTokenizer`, LoRA) return `unimplemented` (a
 replay answers `GetTokenizer` where its recording holds the fetch). The
 TensorRT-LLM wire (`trtllm`) serves the engine's `TrtllmService`, which has no
 admin fan-out RPCs: its `HealthCheck` answers the status `OK`, its server info
@@ -56,13 +66,10 @@ length, input bound and vocabulary size; a recorder on this wire keeps its
 `GetTokenizer` fetch alone. A worker of that wire takes no role (the start
 refuses `--worker-type` with it), and its requests carry no media and name no
 rank.
-`GetLoads` and the pushed load record count a rank's resident tokens
-(`num_resident_tokens`, the context tokens of the requests it runs) on the
-TokenSpeed wire, whose load report has the figure; the other wires send
-none, and so does a canned worker, which runs no engine. The canned
-and scripted answers, the realistic engine and the data-parallel ranks are
-the same behind each wire, and so are the prefill/decode roles but on the
-TensorRT-LLM wire, which takes none; each shapes its own
+
+The canned and scripted answers, the realistic engine and the data-parallel
+ranks are the same behind each wire, and so are the prefill/decode roles but
+on the TensorRT-LLM wire, which takes none. Each wire shapes its own
 messages (a role is `disaggregation_mode` in the server args on the TokenSpeed
 and SGLang wires, with `disaggregation_transfer_backend` mooncake, and
 `kv_role` behind `kv_connector` MooncakeConnector on the vLLM one, whose info

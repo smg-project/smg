@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     future::{ready, Future},
     net::SocketAddr,
+    ops::RangeInclusive,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
@@ -14,25 +15,32 @@ use std::{
 use openai_protocol::chat::ChatCompletionResponse;
 use parking_lot::Mutex;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     task::{JoinError, JoinSet},
     time::{self, Instant},
 };
 
-use crate::{bed::PACE, net::loopback, replicas::ROOM};
+use crate::{bed::PACE, by_deadline, net::loopback, replicas::ROOM};
 
 pub(crate) const MODEL: &str = "mock-model";
+pub(crate) const REPLY: &str = "mock";
 
 /// A request unanswered this long has failed: one may wait out a takeover.
 pub(crate) const REQUEST_WAIT: Duration = Duration::from_secs(60);
+
+pub type WriteTimes = RangeInclusive<std::time::Instant>;
+
+pub fn gateway_index(id: usize) -> usize {
+    id % 2
+}
 
 /// One request, as its client saw it.
 #[derive(Clone, Debug)]
 pub struct Outcome {
     /// The answer's status, or why there was none.
     status: Result<u16, String>,
-    route: Option<(usize, SocketAddr, String, Instant)>,
+    route: Option<(usize, SocketAddr, String, WriteTimes)>,
 }
 
 fn record_join_failure(outcomes: &Mutex<Vec<Outcome>>, result: Result<(), JoinError>) {
@@ -55,21 +63,21 @@ pub struct Load {
 }
 
 impl Load {
-    pub fn start(gateways: Vec<SocketAddr>, rate: u32) -> Self {
+    pub fn start(gateways: [SocketAddr; 2], rate: u32) -> Self {
         Self::drive(gateways, rate, |gateway, id| chat(gateway, Some(id)))
     }
 
     pub fn through(proxy: SocketAddr, rate: u32) -> Self {
-        Self::drive(vec![proxy], rate, |gateway, _| chat(gateway, None))
+        Self::drive([proxy; 2], rate, |gateway, _| chat(gateway, None))
     }
 
     fn drive<F>(
-        gateways: Vec<SocketAddr>,
+        gateways: [SocketAddr; 2],
         rate: u32,
         send: impl Fn(SocketAddr, usize) -> F + Send + 'static,
     ) -> Self
     where
-        F: Future<Output = Result<(u16, Option<String>, Instant), String>> + Send + 'static,
+        F: Future<Output = Result<(u16, Option<String>, WriteTimes), String>> + Send + 'static,
     {
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -79,22 +87,36 @@ impl Load {
         driver.spawn(async move {
             let mut sends = JoinSet::new();
             let mut next = Instant::now();
-            for (id, &gateway) in gateways.iter().cycle().enumerate() {
-                next += Duration::from_secs(1) / paced.load(Ordering::Relaxed);
+            for id in 0.. {
+                let period = Duration::from_secs(1) / paced.load(Ordering::Relaxed);
+                next += period;
                 time::sleep_until(next).await;
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
+                let gateway = gateways[gateway_index(id)];
+                let now = Instant::now();
+                if now >= next + period {
+                    next = now;
+                }
+                let deadline = now + REQUEST_WAIT;
                 let request = send(gateway, id);
                 let replies = Arc::clone(&kept);
                 sends.spawn(async move {
-                    let answer = time::timeout(REQUEST_WAIT, request)
-                        .await
-                        .unwrap_or_else(|_| Err(format!("no answer in {REQUEST_WAIT:?}")));
+                    let answer = by_deadline(deadline, request).await.unwrap_or_else(|| {
+                        Err(format!(
+                            "request {id} at {gateway} had no answer in {REQUEST_WAIT:?}"
+                        ))
+                    });
                     let (status, route) = match answer {
-                        Ok((status, worker, sent)) => {
-                            (Ok(status), worker.map(|worker| (id, gateway, worker, sent)))
-                        }
+                        Ok((200, None, _)) => (
+                            Err(format!("{gateway} named no worker for request {id}")),
+                            None,
+                        ),
+                        Ok((status, worker, write)) => (
+                            Ok(status),
+                            worker.map(|worker| (id, gateway, worker, write)),
+                        ),
                         Err(error) => (Err(error), None),
                     };
                     // A phase can start before the driver dispatches again.
@@ -140,8 +162,12 @@ impl Load {
         Ok(())
     }
 
-    /// Sends no more, waits for the requests in flight, and returns every
-    /// request's outcome.
+    pub async fn stop_after(self, count: usize) -> Result<Outcomes, String> {
+        self.until_answered(count).await?;
+        Ok(self.stop().await)
+    }
+
+    /// Stop sending and return every outcome once all outstanding requests finish.
     pub async fn stop(mut self) -> Outcomes {
         self.stop.store(true, Ordering::Relaxed);
         while let Some(result) = self.driver.join_next().await {
@@ -180,22 +206,34 @@ impl Outcomes {
             .collect()
     }
 
-    pub fn routes(&self) -> HashMap<usize, (SocketAddr, &str, std::time::Instant)> {
+    pub fn routes(&self) -> HashMap<usize, (SocketAddr, &str, WriteTimes)> {
         self.0
             .iter()
             .map(|outcome| {
-                let (id, gateway, worker, sent) = outcome.route.as_ref().expect("a named worker");
-                (*id, (*gateway, worker.as_str(), sent.into_std()))
+                let (id, gateway, worker, write) = outcome.route.as_ref().expect("a named worker");
+                (*id, (*gateway, worker.as_str(), write.clone()))
             })
             .collect()
     }
 }
 
 /// A connection can predate the leader's death even when the request does not.
+async fn write_request(
+    writer: &mut (impl AsyncWrite + Unpin),
+    request: &[u8],
+) -> Result<WriteTimes, String> {
+    let started = Instant::now().into_std();
+    writer
+        .write_all(request)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(started..=Instant::now().into_std())
+}
+
 async fn chat(
     gateway: SocketAddr,
     request_id: Option<usize>,
-) -> Result<(u16, Option<String>, Instant), String> {
+) -> Result<(u16, Option<String>, WriteTimes), String> {
     let body = format!(
         r#"{{"model":"{MODEL}","max_tokens":4,"messages":[{{"role":"user","content":"hello"}}]}}"#
     );
@@ -208,18 +246,14 @@ async fn chat(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: {gateway}\r\n{request_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let sent = Instant::now();
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|error| error.to_string())?;
+    let write = write_request(&mut stream, request.as_bytes()).await?;
     let mut response = Vec::new();
     stream
         .read_to_end(&mut response)
         .await
         .map_err(|error| error.to_string())?;
     let (status, worker) = answer_of(&response, request_id)?;
-    Ok((status, worker, sent))
+    Ok((status, worker, write))
 }
 
 /// A 200 needs the whole framed assistant reply and must match a supplied request ID.
@@ -248,7 +282,7 @@ fn answer_of(response: &[u8], request_id: Option<usize>) -> Result<(u16, Option<
             && chat.choices.iter().all(|choice| {
                 choice.finish_reason.as_deref() == Some("stop")
                     && choice.message.role == "assistant"
-                    && choice.message.content.is_some()
+                    && choice.message.content.as_deref() == Some(REPLY)
             });
         if !answered {
             return Err(format!("a 200 with no complete assistant reply: {chat:?}"));
@@ -321,7 +355,7 @@ fn line_at(rest: &[u8], at: usize) -> Option<&[u8]> {
 #[test]
 fn only_a_whole_chat_answer_for_the_request_is_a_success() {
     const HEAD: &str = "HTTP/1.1 200 OK\r\nx-smg-routed-worker-id: http://127.0.0.1:9/\r\n";
-    const CHAT: &str = r#"{"id":"chatcmpl-7","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+    const CHAT: &str = r#"{"id":"chatcmpl-7","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"mock"},"finish_reason":"stop"}]}"#;
     const TEXT: &str = r#"{"id":"chatcmpl-7","object":"text_completion","created":0,"model":"m","choices":[{"index":0,"text":"hi","finish_reason":"stop"}]}"#;
     let chunked = format!("{:x}\r\n{CHAT}\r\n0\r\n\r\n", CHAT.len());
     let another_id = CHAT.replace("chatcmpl-7", "chatcmpl-8");
@@ -391,10 +425,19 @@ fn only_a_whole_chat_answer_for_the_request_is_a_success() {
         answer_of(rows[0].0.as_bytes(), Some(7)).map(|(_, worker)| worker),
         Ok(Some("http://127.0.0.1:9".to_owned()))
     );
-    for finish in [r#""error""#, r#""abort""#, r#""failed""#, "null"] {
-        let body = CHAT.replace(r#""stop""#, finish);
+    for (field, replacement) in [
+        ("stop", r#""error""#),
+        ("stop", r#""abort""#),
+        ("stop", r#""failed""#),
+        ("stop", "null"),
+        ("assistant", r#""user""#),
+        ("mock", r#""""#),
+        ("mock", r#""different""#),
+        ("mock", "null"),
+    ] {
+        let body = CHAT.replace(&format!(r#""{field}""#), replacement);
         let response = format!("{HEAD}content-length: {}\r\n\r\n{body}", body.len());
-        assert!(answer_of(response.as_bytes(), Some(7)).is_err(), "{finish}");
+        assert!(answer_of(response.as_bytes(), Some(7)).is_err(), "{body}");
     }
     for (response, expected) in rows {
         let counted = answer_of(response.as_bytes(), Some(7))
@@ -408,7 +451,7 @@ fn only_a_whole_chat_answer_for_the_request_is_a_success() {
 async fn the_worker_receives_the_chat_id_and_returns_a_complete_reply() {
     use std::time::UNIX_EPOCH;
 
-    use crate::bed::Fleet;
+    use crate::bed::{Decisions, Fleet, Recovery};
 
     let dir = tempfile::tempdir().expect("worker logs");
     let fleet = Fleet::start(1, Duration::from_millis(400), dir.path())
@@ -421,28 +464,100 @@ async fn the_worker_receives_the_chat_id_and_returns_a_complete_reply() {
         .parse()
         .expect("the worker address");
     let started = Instant::now().into_std();
-    let (status, worker, sent) = chat(addr, Some(42)).await.expect("a complete reply");
+    let (status, worker, write) = chat(addr, Some(42)).await.expect("a complete reply");
     assert_eq!((status, worker), (200, None));
     let ended = Instant::now().into_std();
-    assert!((started..ended).contains(&sent.into_std()));
-    let routes = HashMap::from([(42, (addr, url.as_str(), sent.into_std()))]);
+    assert!((started..ended).contains(write.start()));
+    assert!((*write.start()..ended).contains(write.end()));
+    let routes = HashMap::from([(42, (addr, url.as_str(), write))]);
+    let empty = Decisions::default();
+    let mut recovery = [Recovery::new(ended, empty, empty); 2];
     let usage = fleet
-        .usage(routes, ended, UNIX_EPOCH, ended..ended, HashMap::new())
-        .await
+        .usage(routes, ended, UNIX_EPOCH, ended..ended, &mut recovery)
         .expect("the worker received request 42");
     assert_eq!(usage.peaks(started..ended, 1), Ok((1, 1)));
 }
 
 #[tokio::test(start_paused = true)]
-async fn each_reply_counts_before_the_next_dispatch_and_only_once() {
-    let sent = Instant::now();
-    for (reply, failed) in [
-        (Ok((200, Some("worker".to_owned()), sent)), 0),
-        (Ok((503, None, sent)), 2),
-        (Err("connection closed".to_owned()), 2),
+async fn a_stalled_write_keeps_both_ends_of_the_wait() {
+    let (mut writer, mut reader) = tokio::io::duplex(1);
+    let started = Instant::now().into_std();
+    let read = async {
+        time::advance(PACE).await;
+        let mut bytes = [0; 2];
+        reader.read_exact(&mut bytes).await.expect("both bytes");
+        assert_eq!(&bytes, b"ab");
+    };
+    let (write, ()) = tokio::join!(biased; write_request(&mut writer, b"ab"), read);
+    assert_eq!(write.expect("both bytes"), started..=started + PACE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_driver_skips_sends_missed_during_a_stall() {
+    use tokio::sync::mpsc;
+
+    let period = Duration::from_millis(100);
+    for periods in [2, 4, 10] {
+        let (sent, mut times) = mpsc::unbounded_channel();
+        let load = Load::drive([loopback(); 2], 10, move |_, _| {
+            let now = Instant::now();
+            sent.send(now).expect("a dispatch");
+            let at = now.into_std();
+            ready(Ok((200, Some("worker".to_owned()), at..=at)))
+        });
+        let first = times.recv().await.expect("the first send");
+        time::advance(period * periods).await;
+        let resumed = times.recv().await.expect("the driver resumed");
+        let next = times.recv().await.expect("a paced send");
+        assert!(resumed >= first + period * periods);
+        assert!(
+            next >= resumed + period,
+            "replayed a send after {periods} periods"
+        );
+        load.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_200_only_counts_through_the_request_deadline() {
+    use tokio::sync::Notify;
+
+    for (elapsed, failed) in [
+        (REQUEST_WAIT - PACE, 0),
+        (REQUEST_WAIT, 0),
+        (REQUEST_WAIT + PACE, 1),
     ] {
-        let gateway = loopback();
-        let load = Load::drive(vec![gateway], 1, move |_, _| ready(reply.clone()));
+        let started = Arc::new(Notify::new());
+        let notice = Arc::clone(&started);
+        let load = Load::drive([loopback(); 2], 1, move |_, _| {
+            let notice = Arc::clone(&notice);
+            async move {
+                let at = Instant::now().into_std();
+                notice.notify_one();
+                time::sleep(PACE).await;
+                Ok((200, Some("worker".to_owned()), at..=at))
+            }
+        });
+        started.notified().await;
+        // Resume the client once, with the reply ready even when the timer has expired.
+        let (outcomes, ()) = tokio::join!(biased; load.stop(), time::advance(elapsed));
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes.failed().len(), failed, "reply after {elapsed:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_reply_counts_before_the_next_dispatch_and_only_once() {
+    let sent = Instant::now().into_std();
+    let write = sent..=sent + PACE;
+    for (reply, failed) in [
+        (Ok((200, Some("worker".to_owned()), write.clone())), 0),
+        (Ok((200, None, write.clone())), 3),
+        (Ok((503, None, write.clone())), 3),
+        (Err("connection closed".to_owned()), 3),
+    ] {
+        let gateways = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let load = Load::drive(gateways, 1, move |_, _| ready(reply.clone()));
         for phase in 1..=2 {
             time::timeout(Duration::from_millis(1_500), load.until_answered(1))
                 .await
@@ -450,12 +565,15 @@ async fn each_reply_counts_before_the_next_dispatch_and_only_once() {
                 .expect("one reply");
             assert_eq!(load.answered(), phase);
         }
-        let outcomes = load.stop().await;
-        assert_eq!(outcomes.len(), 2);
+        let outcomes = load
+            .stop_after(1)
+            .await
+            .expect("one more reply before draining");
+        assert_eq!(outcomes.len(), 3);
         assert_eq!(outcomes.failed().len(), failed);
         if failed == 0 {
-            let route = (gateway, "worker", sent.into_std());
-            assert_eq!(outcomes.routes(), HashMap::from([(0, route), (1, route)]));
+            let routes = [0, 1, 2].map(|id| (id, (gateways[id % 2], "worker", write.clone())));
+            assert_eq!(outcomes.routes(), HashMap::from(routes));
         }
     }
 }
@@ -475,7 +593,7 @@ async fn a_cancelled_request_counts_as_a_failure() {
 #[tokio::test]
 #[should_panic(expected = "the load driver")]
 async fn a_cancelled_load_driver_fails_the_case() {
-    let mut load = Load::start(Vec::new(), 1);
+    let mut load = Load::start([loopback(); 2], 1);
     load.driver.abort_all();
     load.stop().await;
 }

@@ -7,6 +7,10 @@
     reason = "the cases' helpers run inside the test; a failure there is the test's failure"
 )]
 
+use std::future::Future;
+
+use tokio::time::{self, Instant};
+
 #[expect(dead_code, reason = "the fault cases do not measure process memory")]
 #[path = "../common/net.rs"]
 mod net;
@@ -23,3 +27,14 @@ mod bed;
 mod leader_killed;
 mod load;
 mod worker_churn;
+
+// Tokio polls the reply first when both it and the timer are ready.
+async fn by_deadline<T>(deadline: Instant, reply: impl Future<Output = T>) -> Option<T> {
+    if Instant::now() > deadline {
+        return None;
+    }
+    time::timeout_at(deadline, reply)
+        .await
+        .ok()
+        .filter(|_| Instant::now() <= deadline)
+}

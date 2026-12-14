@@ -1,4 +1,4 @@
-use super::{super::lists_workers, *};
+use super::*;
 
 #[test]
 fn worker_churn_waits_for_the_exact_fleet_on_each_gateway() {
@@ -581,7 +581,7 @@ async fn worker_churn_reports_a_request_until_the_mock_answers_it() {
         assert_eq!(running().await, Some(1));
         release.notify_one();
     };
-    let answer = tokio::time::timeout(ROOM, async {
+    let answer = time::timeout(ROOM, async {
         let (answer, ()) = tokio::join!(worker.clone().oneshot(request), pending);
         answer.expect("the chat answer")
     })
@@ -643,7 +643,7 @@ async fn worker_churn_a_failed_forward_ends_the_request_and_reports_why() -> std
             }
             Ok::<_, std::io::Error>(())
         };
-        tokio::time::timeout(ROOM, exchange)
+        time::timeout(ROOM, exchange)
             .await
             .expect("the forward ends")?;
         let mut history = history.lock();

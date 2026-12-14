@@ -32,9 +32,10 @@ use tokio::{
 use crate::{
     bed::{
         churn::{
-            gateway_for, now_micros, CountedWorker, Explanations, History, LoadClient, Receipt,
+            decision_not_kept, gateway_for, now_micros, CountedWorker, Explanations, History,
+            LoadClient, Receipt,
         },
-        decision_not_kept, Controllers, Gateway, Replication, Retries,
+        Controllers, Gateway, Replication,
     },
     load::{Load, MODEL},
     net::loopback,
@@ -179,7 +180,7 @@ async fn churned_under_load(churn: Churn) {
         let mut gateways = Vec::with_capacity(GATEWAYS);
         for n in 0..GATEWAYS {
             let at = controllers.standby_address();
-            let gateway = Gateway::start(at, first, Retries::Off, &log(&format!("gateway-{n}")))
+            let gateway = Gateway::start(at, first, &log(&format!("gateway-{n}")))
                 .await
                 .expect("a gateway");
             gateways.push(gateway);

@@ -30,13 +30,13 @@ use smg_grand_central::{
     },
 };
 use smg_worker::connection::client_factory::worker_client_builder;
-use tokio::{net::TcpListener as Listener, sync::oneshot, task::JoinSet};
+use tokio::{net::TcpListener as Listener, sync::oneshot, task::JoinSet, time};
 use tonic::transport::Channel;
 
-use super::{on_free_ports, rows_at, stating, Controllers, Gateway, Process, PACE};
+use super::{first_snapshot, on_free_ports, stating, Controllers, Gateway, Process, PACE};
 use crate::{
     net::{http_get, loopback},
-    replicas::ROOM,
+    replicas::{Replica, ROOM},
 };
 
 fn free_port() -> Result<u16, String> {
@@ -90,13 +90,14 @@ impl MockWorker {
         let mut process = Process::spawn(command, log)?;
         let name_on_admin = format!("http:{}", addr.port());
         let named = format!("\"{name_on_admin}\"");
+        let deadline = time::Instant::now() + ROOM;
         process
-            .until(admin, "/admin/fleet", |status, body| {
+            .until(admin, "/admin/fleet", deadline, |status, body| {
                 status == 200 && body.contains(&named)
             })
             .await?;
         process
-            .until(addr, "/health", |status, _| status == 200)
+            .until(addr, "/health", deadline, |status, _| status == 200)
             .await?;
         Ok(Self {
             addr,
@@ -636,12 +637,12 @@ async fn wait_for<T>(
     state: &str,
     mut read: impl AsyncFnMut() -> Result<Option<T>, String>,
 ) -> Result<T, String> {
-    tokio::time::timeout(ROOM, async {
+    time::timeout(ROOM, async {
         loop {
             if let Some(value) = read().await? {
                 return Ok(value);
             }
-            tokio::time::sleep(PACE).await;
+            time::sleep(PACE).await;
         }
     })
     .await
@@ -746,20 +747,89 @@ fn draining_with_room(view: &proto::Snapshot, worker: u64, held: usize, gateway:
         && leases.next().is_none()
 }
 
+fn lists_workers(body: &str, workers: &[&str], draining: Option<&str>) -> bool {
+    let Ok(page) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    page["workers"].as_array().is_some_and(|rows| {
+        let mut expected: HashSet<_> = workers.iter().copied().chain(draining).collect();
+        rows.len() == expected.len()
+            && rows.iter().all(|row| {
+                row["url"].as_str().is_some_and(|url| {
+                    expected.remove(url) && (Some(url) != draining || row["status"] == "draining")
+                })
+            })
+    })
+}
+
+pub fn decision_not_kept(status: u16, page: &Value) -> bool {
+    status == 404 && page["code"] == "DECISION_NOT_KEPT"
+}
+
+async fn rows_at(replica: &Replica) -> Result<Vec<proto::WorkerRow>, String> {
+    first_snapshot(replica).await.map(|page| page.workers)
+}
+
+impl Gateway {
+    pub async fn until_workers(
+        &mut self,
+        workers: &[&str],
+        draining: Option<&str>,
+    ) -> Result<(), String> {
+        self.process
+            .until(
+                self.address,
+                "/workers",
+                time::Instant::now() + ROOM,
+                |status, body| status == 200 && lists_workers(body, workers, draining),
+            )
+            .await
+    }
+
+    async fn sampling_name(&mut self) -> Result<String, String> {
+        let mut name = None;
+        self.process
+            .until(
+                self.address,
+                "/policy/explain/unused",
+                time::Instant::now() + ROOM,
+                |status, body| {
+                    let Ok(page) = serde_json::from_str::<Value>(body) else {
+                        return false;
+                    };
+                    if decision_not_kept(status, &page) {
+                        // The gateway's 404 ends with the name it states to the leader.
+                        name = page["error"]
+                            .as_str()
+                            .and_then(|s| s.rsplit_once("gateway_id ").map(|(_, name)| name))
+                            .map(str::to_owned);
+                    }
+                    name.is_some()
+                },
+            )
+            .await?;
+        name.ok_or_else(|| "no gateway name on the explanation".to_owned())
+    }
+}
+
 impl Controllers {
+    fn leader(&self) -> &Replica {
+        &self.processes.replicas[self.leads]
+    }
+
     pub async fn explanations(&self, gateways: &mut [Gateway]) -> Result<Explanations, String> {
         let mut sources = Vec::new();
         for gateway in gateways {
             sources.push((gateway.address(), gateway.sampling_name().await?));
         }
         Ok(Explanations {
-            controller: self.door().await?,
+            controller: self.control().await?,
             gateways: sources,
         })
     }
 
     pub async fn register_counted(&self, worker: &mut CountedWorker) -> Result<(u64, i64), String> {
-        let mut door = self.door().await?;
+        let mut door = self.control().await?;
         let started = worker.history.lock().start_registration(now_micros)?;
         let id = Self::register_on(&mut door, worker.url()).await?;
         worker.registration_started = Some(started);
@@ -775,7 +845,7 @@ impl Controllers {
         client: &impl LoadClient,
         while_leaving: impl AsyncFnOnce(i64) -> Result<(), String>,
     ) -> Result<(), String> {
-        let door = self.door().await?;
+        let door = self.control().await?;
         let deregister = async |step: Departure, ask: proto::DeregisterWorkerRequest| {
             let answer = door
                 .clone()
@@ -872,7 +942,7 @@ impl Controllers {
             if started.elapsed() > ROOM {
                 return Err(format!("worker {worker:016x} still held after {ROOM:?}"));
             }
-            tokio::time::sleep(PACE).await;
+            time::sleep(PACE).await;
         }
         Ok(())
     }
