@@ -34,6 +34,7 @@ use super::{
     MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
+    admin_ops::Call,
     bootstrap::await_encode_room,
     config::Role,
     drain::InFlight,
@@ -238,6 +239,7 @@ impl TokenSpeedScheduler for MockScheduler {
         &self,
         _request: Request<ts::HealthCheckRequest>,
     ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+        self.ops.record_call(Call::Health);
         let (healthy, message) = self.health();
         Ok(Response::new(ts::HealthCheckResponse {
             healthy,
@@ -260,6 +262,7 @@ impl TokenSpeedScheduler for MockScheduler {
         &self,
         _request: Request<ts::GetModelInfoRequest>,
     ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+        self.ops.record_call(Call::GetModelInfo);
         self.overrides.model_info().refusal("model info")?;
         // A replay of a record file made on this wire answers what the
         // recorded engine did; a tokenizer stated on the command line is the
@@ -308,6 +311,7 @@ impl TokenSpeedScheduler for MockScheduler {
         &self,
         _request: Request<ts::GetServerInfoRequest>,
     ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+        self.ops.record_call(Call::GetServerInfo);
         self.overrides.server_info().refusal("server info")?;
         if let Some(recorded) = script::recorded_info(SERVER_INFO_CALL) {
             let mut info = ts::GetServerInfoResponse::decode(recorded)
@@ -337,6 +341,7 @@ impl TokenSpeedScheduler for MockScheduler {
         &self,
         request: Request<ts::GetLoadsRequest>,
     ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+        self.ops.record_call(Call::GetLoads);
         let loads: Vec<ts::SchedulerLoad> = self
             .load_rows(request.into_inner().dp_rank)?
             .into_iter()
@@ -374,6 +379,7 @@ impl TokenSpeedScheduler for MockScheduler {
         &self,
         request: Request<common::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        self.ops.record_call(Call::SubscribeKvEvents);
         Ok(Response::new(self.kv_events(request.into_inner())?))
     }
 
@@ -404,6 +410,7 @@ impl TokenSpeedScheduler for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+        self.ops.record_call(Call::GetTokenizer);
         // A replay hands back the fetch its record holds. The mock has no
         // tokenizer artifacts of its own to serve; the gateway's
         // remote-tokenizer fallback treats Unimplemented as "not supported".

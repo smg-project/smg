@@ -546,8 +546,15 @@ engines do not expose:
   256 `request_ids`, oldest first. Each id a gRPC `Abort` names counts
   once, whether or not the worker still serves it. An HTTP request counts
   when its client closes the connection before the answer's end, under the
-  body's `rid`, else its `x-request-id` header, else an empty string (`all`:
-  every worker);
+  body's `rid`, else its `x-request-id` header, else an empty string.
+  `calls` counts the calls for the worker's data it received, answered or
+  refused, one key a method and zero until called. On gRPC they are
+  `get_loads`, `get_tokenizer`, `get_model_info`, `get_server_info`,
+  `health` (the wire's `HealthCheck`, a `grpc.health.v1` check or a watch
+  opened) and `subscribe_kv_events` (a stream opened). On HTTP they are
+  `http_health` (`/health`, `/health_generate`), `http_load` (`/v1/loads`),
+  `http_server_info` and `http_model_info`. A reset does not clear them
+  (`all`: every worker);
 - `POST /admin/load/{worker}` — state the worker's load: the fields of a
   JSON object stand in every load report of the worker, in the place of its
   own counts, until a later statement replaces them all or `DELETE` clears

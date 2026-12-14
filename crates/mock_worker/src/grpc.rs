@@ -38,7 +38,7 @@ use tonic_health::pb::{
 };
 
 use crate::{
-    admin_ops::{AdminOps, Media, ProfileOptions},
+    admin_ops::{AdminOps, Call, Media, ProfileOptions},
     bootstrap::{accept_and_close, bind, handed, serve_encode_bootstrap, EncodeRooms},
     config::{ApiKey, Config, Role, SchedulerWire},
     drain::{Counted, InFlight, WorkerInFlight},
@@ -322,6 +322,7 @@ async fn serve_on(
     let wire = cfg.grpc_wire;
     let health = MockHealth {
         overrides: Arc::clone(&overrides),
+        ops: Arc::clone(&ops),
         stopped: stopped.clone(),
         service: health_service_name(wire, cfg.role),
     };
@@ -1873,6 +1874,7 @@ type HealthWatchStream = Pin<Box<dyn Stream<Item = Result<HealthCheckResponse, S
 #[derive(Clone)]
 struct MockHealth {
     overrides: Arc<WorkerOverrides>,
+    ops: Arc<AdminOps>,
     /// Flips when the worker stops: ends the watch streams, which have no
     /// end of their own, so the server's drain can finish.
     stopped: watch::Receiver<bool>,
@@ -1903,6 +1905,7 @@ impl Health for MockHealth {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
+        self.ops.record_call(Call::Health);
         let service = request.into_inner().service;
         match self.status(&service) {
             ServingStatus::ServiceUnknown => {
@@ -1924,6 +1927,7 @@ impl Health for MockHealth {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
+        self.ops.record_call(Call::Health);
         let service = request.into_inner().service;
         let known = self.status(&service) != ServingStatus::ServiceUnknown;
         let stream = stream::unfold(

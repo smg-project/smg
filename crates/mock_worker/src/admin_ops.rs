@@ -57,6 +57,54 @@ pub(crate) enum Media {
     Audio,
 }
 
+/// A call for the worker's data that a worker counts (`calls` in its admin
+/// answer), whether it answers the call or refuses it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Call {
+    GetLoads,
+    GetTokenizer,
+    GetModelInfo,
+    GetServerInfo,
+    /// The wire's `HealthCheck`, a `grpc.health.v1` check, or a watch opened.
+    Health,
+    /// A KV-event stream opened.
+    SubscribeKvEvents,
+    HttpHealth,
+    HttpLoad,
+    HttpServerInfo,
+    HttpModelInfo,
+}
+
+impl Call {
+    const ALL: [Self; 10] = [
+        Self::GetLoads,
+        Self::GetTokenizer,
+        Self::GetModelInfo,
+        Self::GetServerInfo,
+        Self::Health,
+        Self::SubscribeKvEvents,
+        Self::HttpHealth,
+        Self::HttpLoad,
+        Self::HttpServerInfo,
+        Self::HttpModelInfo,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::GetLoads => "get_loads",
+            Self::GetTokenizer => "get_tokenizer",
+            Self::GetModelInfo => "get_model_info",
+            Self::GetServerInfo => "get_server_info",
+            Self::Health => "health",
+            Self::SubscribeKvEvents => "subscribe_kv_events",
+            Self::HttpHealth => "http_health",
+            Self::HttpLoad => "http_load",
+            Self::HttpServerInfo => "http_server_info",
+            Self::HttpModelInfo => "http_model_info",
+        }
+    }
+}
+
 /// A generation request as it reached a worker, before admission: one row
 /// of `GET /admin/received/{worker}`.
 #[derive(Clone, Serialize)]
@@ -167,6 +215,8 @@ pub struct AdminOps {
     encodes: AtomicU64,
     /// The media references the encodes took, by [`Media`] in its order.
     encoded: [AtomicU64; 3],
+    /// The calls the worker received, by [`Call`] in its order.
+    calls: [AtomicU64; Call::ALL.len()],
     running: Mutex<Option<ProfileRun>>,
     last_trace: Mutex<Option<PathBuf>>,
 }
@@ -198,6 +248,7 @@ impl Registry {
             profiles_stopped: AtomicU64::new(0),
             encodes: AtomicU64::new(0),
             encoded: Default::default(),
+            calls: Default::default(),
             running: Mutex::new(None),
             last_trace: Mutex::new(None),
         });
@@ -385,6 +436,12 @@ impl AdminOps {
         self.encoded[media as usize].fetch_add(references, Ordering::Relaxed);
     }
 
+    /// One `call` the worker received, counted as it arrives: a call the
+    /// worker then refuses counts all the same.
+    pub(crate) fn record_call(&self, call: Call) {
+        self.calls[call as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The flush: every engine of the worker clears its cache and publishes
     /// `AllBlocksCleared` (none on a canned worker, which has no cache), at
     /// once, whatever is in flight; the message names the count.
@@ -474,6 +531,13 @@ impl AdminOps {
             .last_trace
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let calls: serde_json::Map<String, Value> = Call::ALL
+            .into_iter()
+            .map(|call| {
+                let count = self.calls[call as usize].load(Ordering::Relaxed);
+                (call.name().to_string(), json!(count))
+            })
+            .collect();
         let mut status = json!({
             "worker": self.name,
             "aborts": *self.aborts.lock().unwrap_or_else(PoisonError::into_inner),
@@ -486,6 +550,7 @@ impl AdminOps {
                 "video": self.encoded[Media::Video as usize].load(Ordering::Relaxed),
                 "audio": self.encoded[Media::Audio as usize].load(Ordering::Relaxed),
             },
+            "calls": calls,
             "profiling": running.is_some(),
             "last_trace": last_trace.as_ref().map(|p| p.display().to_string()),
         });

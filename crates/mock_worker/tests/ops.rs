@@ -12,9 +12,10 @@ use mock_worker::{
 use reqwest::{Client, Response};
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::Mutex};
+use tonic_health::pb::{health_client::HealthClient, HealthCheckRequest};
 
 mod common;
-use common::{get_json, http_client, start_admin, start_http, wait_for_status};
+use common::{get_json, http_client, start_admin, start_grpc, start_http, wait_for_status};
 
 // A fleet reset in another test would also clear the old listener's cache.
 static FLEET_RESET: Mutex<()> = Mutex::const_new(());
@@ -75,6 +76,32 @@ async fn cached_tokens(http: &Client, base: &str) -> anyhow::Result<u64> {
 fn assert_concurrency(report: &Value, current: u64, peak: u64) {
     assert_eq!(report["in_flight"], current, "{report}");
     assert_eq!(report["peak_in_flight"], peak, "{report}");
+}
+
+/// A worker's `calls` with `counted` as named and every other method at zero.
+fn calls(counted: &[(&str, u64)]) -> Value {
+    let methods = [
+        "get_loads",
+        "get_tokenizer",
+        "get_model_info",
+        "get_server_info",
+        "health",
+        "subscribe_kv_events",
+        "http_health",
+        "http_load",
+        "http_server_info",
+        "http_model_info",
+    ];
+    let mut calls: serde_json::Map<String, Value> =
+        methods.iter().map(|m| (m.to_string(), json!(0))).collect();
+    for (method, count) in counted {
+        calls.insert(method.to_string(), json!(count));
+    }
+    Value::Object(calls)
+}
+
+async fn calls_of(http: &Client, admin: &str, worker: &str) -> anyhow::Result<Value> {
+    Ok(get_json(http, &format!("{admin}/ops/{worker}")).await?["calls"].clone())
 }
 
 async fn serve_on_canned_prefill(http: &Client, admin: &str) -> anyhow::Result<String> {
@@ -266,6 +293,78 @@ async fn serving_switches_only_the_named_http_workers_health() -> anyhow::Result
         assert_health(&http, &base, status, body).await?;
         assert_health(&http, &other, 200, "OK").await?;
     }
-    assert_eq!(get_json(&http, &ops).await?, before);
+    // Only the six probes of the worker's own health count.
+    let mut expected = before;
+    let probes = expected["calls"]["http_health"]
+        .as_u64()
+        .context("health probes")?;
+    expected["calls"]["http_health"] = json!(probes + 6);
+    assert_eq!(get_json(&http, &ops).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_grpc_worker_counts_its_pulled_calls_apart_from_its_neighbour() -> anyhow::Result<()> {
+    let admin = admin_url().await?;
+    let http = http_client();
+    let (client, worker) = start_grpc(Config::default()).await?;
+    let (neighbour, neighbour_name) = start_grpc(Config::default()).await?;
+    client.get_loads(vec![]).await?;
+    client.get_model_info().await?;
+    client.get_model_info().await?;
+    let port = worker
+        .strip_prefix("grpc:")
+        .context("a gRPC worker's name")?;
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
+        .connect()
+        .await?;
+    let probe = HealthCheckRequest {
+        service: String::new(),
+    };
+    HealthClient::new(channel).check(probe).await?;
+    neighbour.get_server_info().await?;
+    assert_eq!(
+        calls_of(&http, &admin, &worker).await?,
+        calls(&[("get_loads", 1), ("get_model_info", 2), ("health", 1)])
+    );
+    assert_eq!(
+        calls_of(&http, &admin, &neighbour_name).await?,
+        calls(&[("get_server_info", 1)])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_kv_event_subscription_still_counts() -> anyhow::Result<()> {
+    let admin = admin_url().await?;
+    let (client, worker) = start_grpc(Config::default()).await?;
+    let refused = client
+        .subscribe_kv_events(0)
+        .await
+        .err()
+        .context("a canned worker refuses KV events")?;
+    assert_eq!(refused.code(), tonic::Code::Unimplemented);
+    assert_eq!(
+        calls_of(&http_client(), &admin, &worker).await?,
+        calls(&[("subscribe_kv_events", 1)])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_http_worker_counts_its_health_and_load_polls() -> anyhow::Result<()> {
+    let admin = admin_url().await?;
+    let http = http_client();
+    // The start waits for the worker with one `/health`.
+    let (base, worker) = start_http(Config::default()).await?;
+    http.get(format!("{base}/health")).send().await?;
+    http.get(format!("{base}/v1/loads"))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        calls_of(&http, &admin, &worker).await?,
+        calls(&[("http_health", 2), ("http_load", 1)])
+    );
     Ok(())
 }
