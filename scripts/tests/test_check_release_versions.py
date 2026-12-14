@@ -718,6 +718,134 @@ def test_the_fixes_make_the_tree_consistent(mod, repo):
     assert "All versions consistent." in out
 
 
+def lock_file(*packages: tuple[str, str, str | None]) -> str:
+    """A Cargo.lock of (name, version, source) entries; a None source is a package reached by path."""
+    entries = [
+        f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        + (f'source = "{source}"\n' if source else "")
+        for name, version, source in packages
+    ]
+    return "version = 4\n\n" + "\n".join(entries)
+
+
+@pytest.mark.parametrize(
+    "ref,location", [(None, "bench/Cargo.lock"), ("HEAD", "bench/Cargo.lock at HEAD")]
+)
+def test_a_malformed_lock_names_its_path_and_ref(mod, repo, ref, location):
+    put(repo, "bench/Cargo.lock", "[[package\n")
+    git(repo, "add", "bench/Cargo.lock")
+    git(repo, "commit", "-q", "-m", "chore: a broken lock")
+    with pytest.raises(mod.Fatal) as caught:
+        mod.standalone_locks(mod.Repo(repo), ref=ref)
+    assert str(caught.value).startswith(f"{location} is not TOML: ")
+    assert "line 1" in str(caught.value)
+
+
+def test_a_lock_file_of_its_own_that_records_a_workspace_crate_follows_its_manifest(mod, repo):
+    """A tracked Cargo.lock outside the root (a harness built with --locked) that records a workspace crate by path
+    fails the check, named, while it records another version than the crate's manifest; a crate it takes from a
+    registry, the root's lock and an untracked lock are not judged. The fix names the refresh and leaves the lock to
+    cargo; a plan does not judge locks."""
+    assert run(mod, repo, mode="fix")[0] == 0
+    registry = "registry+https://github.com/rust-lang/crates.io-index"
+    stale = lock_file(
+        ("harness", "0.1.0", None), ("alpha", "1.0.0", None), ("beta", "0.9.0", registry)
+    )
+    put(repo, "benches/harness/Cargo.lock", stale)
+    put(repo, "Cargo.lock", lock_file(("alpha", "0.1.0", None)))
+    put(repo, "untracked/Cargo.lock", lock_file(("alpha", "0.1.0", None)))
+    git(repo, "add", "benches/harness/Cargo.lock", "Cargo.lock")
+    git(repo, "commit", "-q", "-m", "chore: the lock files")
+
+    code, out = run(mod, repo)
+    assert code == 1, out
+    assert "  ✗ benches/harness/Cargo.lock — alpha v1.0.0, expected v1.1.0" in out
+    assert "Cargo.lock — beta" not in out and "untracked" not in out
+    assert "  ✗ Cargo.lock" not in out
+    assert "1 issue(s) found." in out
+
+    code, out = run(mod, repo, mode="fix")
+    assert code == 0, out
+    assert (
+        "  refresh benches/harness/Cargo.lock: run cargo update --workspace --manifest-path"
+        " benches/harness/Cargo.toml" in out
+    )
+    assert (repo / "benches/harness/Cargo.lock").read_text() == stale
+    code, out = run(mod, repo, mode="plan", tag="v1.0.0")
+    assert code == 0 and "Nothing to bump" in out and "Cargo.lock" not in out
+
+    put(repo, "benches/harness/Cargo.lock", stale.replace('"1.0.0"', '"1.1.0"'))
+    code, out = run(mod, repo)
+    assert code == 0, out
+    assert "  ✓ benches/harness/Cargo.lock — alpha v1.1.0" in out
+
+
+def test_the_fix_names_the_refresh_of_a_lock_file_its_own_edits_leave_behind(mod, repo):
+    """A lock file of its own that records a crate the fix moves reads consistent before the fix: the proposal
+    names its refresh all the same, as the check after the fix fails on it."""
+    harness = lock_file(("harness", "0.1.0", None), ("beta", "1.0.0", None))
+    put(repo, "bench/harness/Cargo.lock", harness)
+    git(repo, "add", "bench/harness/Cargo.lock")
+    git(repo, "commit", "-q", "-m", "chore: the harness lock")
+
+    code, out = run(mod, repo, mode="fix")
+    assert code == 0, out
+    assert "  ✓ bench/harness/Cargo.lock — beta v1.0.0" in out
+    assert (
+        "  refresh bench/harness/Cargo.lock: run cargo update --workspace --manifest-path"
+        " bench/harness/Cargo.toml" in out
+    )
+    code, out = run(mod, repo)
+    assert code == 1, out
+    assert "  ✗ bench/harness/Cargo.lock — beta v1.0.0, expected v1.0.1" in out
+
+
+def test_a_lock_file_inside_a_crate_moving_only_versions_is_no_change_of_it(mod, tmp_path):
+    """A bump's refresh of a lock file inside a crate's directory, stale at the tag, moves versions
+    alone: the crate is unchanged. A lock file that moves more is a change."""
+    root = tmp_path / "harness"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "color.ui", "always")  # a forced colour hides no line of the diff
+    put(root, "Cargo.toml", root_manifest({"tok": "3.0.0"}))
+    put(root, "crates/tok/Cargo.toml", manifest("tok", "3.0.0"))
+    put(root, "crates/tok/src/lib.rs", "// tok\n")
+    harness = "crates/tok/harness/Cargo.lock"
+    put(root, harness, lock_file(("harness", "0.1.0", None), ("tok", "2.0.0", None)))
+    put(root, "model_gateway/Cargo.toml", manifest("smg", "1.0.0"))
+    put(root, "model_gateway/src/main.rs", "fn main() {}\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "chore: initial")
+    git(root, "tag", "v1.0.0")
+    crates = (mod.crate("smg", "model_gateway"), mod.crate("tok", "crates/tok", "tok"))
+
+    def check():
+        stream = io.StringIO()
+        code = mod.run(
+            root, "v1.0.0", "check", None, mod.Out(stream), crates=crates, packages=(), mirrors=()
+        )
+        return code, stream.getvalue()
+
+    put(root, harness, lock_file(("harness", "0.1.0", None), ("tok", "3.0.0", None)))
+    git(root, "commit", "-q", "-am", "chore(release): bump versions")
+    code, out = check()
+    assert code == 0, out
+    assert "  ✓ crates/tok/harness/Cargo.lock — tok v3.0.0" in out
+    assert "tok (crates/tok/)" not in out
+
+    registry = "registry+https://github.com/rust-lang/crates.io-index"
+    more = lock_file(
+        ("harness", "0.1.0", None), ("serde", "1.0.0", registry), ("tok", "3.0.0", None)
+    )
+    put(root, harness, more)
+    git(root, "commit", "-q", "-am", "chore(bench): a dependency more")
+    code, out = check()
+    assert code == 1, out
+    assert (
+        "  ! tok (crates/tok/) — 1 file(s) changed but version not bumped (v3.0.0) [patch]" in out
+    )
+
+
 def test_the_plan_lists_the_bump_quietly_and_changes_nothing(mod, repo):
     """Before a cut, main reads every changed crate as unbumped by design: the plan names what the
     cut's bump writes, without the verdicts and the issue count, and exits 0."""
