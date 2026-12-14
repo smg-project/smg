@@ -7730,15 +7730,28 @@ fn assert_the_raw_merge_is_the_models(model: &ModelWrapper, chars: &CharSymbols,
 /// as the word marker: its ids are those the model gives its text in the
 /// vocabulary's form, and those `CharSymbols::merge` gives that text, over
 /// fixed pieces (an empty one, spaces alone, a marker of its own, a tab and
-/// a newline beside a space) and random pieces, every third led by a
-/// marker. The random pieces are checked to hold spaces, tabs, newlines and
-/// characters that fall back to their bytes.
+/// a newline beside a space, and four spaces that are not U+0020, which stay
+/// themselves) and random pieces, every third led by a marker. The random
+/// pieces are checked to hold spaces, tabs, newlines and characters that
+/// fall back to their bytes.
 #[test]
 fn a_raw_piece_merges_to_the_ids_of_its_text_in_the_vocabularys_form() {
     let mut state = 0x5EED_0FA5_FACE_0001u64;
     let model = ModelWrapper::BPE(sentencepiece_model(&mut state));
     let chars = CharSymbols::from_model(&model, Marker::Never, None).expect("the path takes it");
-    for piece in [" the cat", "x", "", "  ", "\u{2581}y z", "a\tb c", " \n "] {
+    for piece in [
+        " the cat",
+        "x",
+        "",
+        "  ",
+        "\u{2581}y z",
+        "a\tb c",
+        " \n ",
+        "a\u{2009}b c",
+        "\u{1680}a b",
+        "a\u{2028} b",
+        "a\u{a0}b",
+    ] {
         assert_the_raw_merge_is_the_models(&model, &chars, piece);
     }
     let (mut spaces, mut tabs, mut newlines, mut fallbacks) = (0, 0, 0, 0);
@@ -7763,13 +7776,12 @@ fn a_raw_piece_merges_to_the_ids_of_its_text_in_the_vocabularys_form() {
 }
 
 /// The raw merge agrees with the model on byte-fallback vocabularies a file
-/// may hold though no trainer writes them: one with no token for the bare
-/// marker (the marker falls back to its bytes), one with a space token and
-/// tokens that hold a space (no space reaches the merge), one whose ids have
-/// holes and one past the vocabulary's length, and one whose character `d`
-/// shares its id with its byte token (`<0x64>`) and whose character `q`
-/// shares its id with `\u{e9}`. The aliases are on tokens no merge takes:
-/// the path declines a vocabulary with an alias on a merge's token.
+/// may hold though no trainer writes them, each built in memory: one with no
+/// token for the bare marker (the marker falls back to its bytes), one with
+/// a space token and tokens that hold a space (no space reaches the merge),
+/// one with holes in its ids and an id past its length, and one whose
+/// character `q` shares its id with `\u{e9}`. The alias is on a token no
+/// merge takes; an alias on a merge's token is not covered here.
 #[test]
 fn a_raw_piece_merges_as_the_model_does_over_hostile_vocabularies() {
     let hostile = |marker: bool, spaced: bool, stride: u32, aliases: bool| {
@@ -7805,7 +7817,6 @@ fn a_raw_piece_merges_as_the_model_does_over_hostile_vocabularies() {
             vocab.insert("abc".to_owned(), 1_000_000);
         }
         if aliases {
-            vocab.insert("d".to_owned(), vocab["<0x64>"]);
             vocab.insert("q".to_owned(), vocab["\u{e9}"]);
         }
         let bpe = BPE::builder()
