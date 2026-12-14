@@ -44,7 +44,7 @@ use super::qwen_vl_base::pixel_norm;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::WireWriter,
+    pixel_convert::{PatchFormula, PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
@@ -121,6 +121,13 @@ struct LlavaTransforms {
     norm: PixelNorm,
     /// The `f32` each byte maps to, per channel: `norm`'s table, built once.
     table: [[f32; 256]; 3],
+    /// The vector formula that writes `table`'s `bfloat16` words for whole
+    /// patches, where it reproduces them: settled with the table.
+    patch_formula: Option<PatchFormula>,
+    /// The sample side `patch_formula` writes the wire of: set by
+    /// `LlavaNextProcessor` when it is made, where the formula exists and
+    /// the sample size [`takes_the_patch_formula`]; `None` otherwise.
+    formula_side: Option<u32>,
 }
 
 impl LlavaTransforms {
@@ -128,6 +135,7 @@ impl LlavaTransforms {
         // The table is the norm's values; the channel block describes a patch
         // layout and does not enter it.
         let norm = pixel_norm(config, CLIP_MEAN, CLIP_STD, 1);
+        let table = norm.table_f32();
         Self {
             mean: config.get_image_mean(),
             // The reference's processors default to bicubic when the config
@@ -140,7 +148,9 @@ impl LlavaTransforms {
             do_resize: config.do_resize.unwrap_or(true),
             do_center_crop: config.do_center_crop.unwrap_or(true),
             norm,
-            table: norm.table_f32(),
+            patch_formula: PatchFormula::of_table(&table, &norm),
+            formula_side: None,
+            table,
         }
     }
 }
@@ -640,6 +650,18 @@ impl LlavaNextProcessor {
     /// model geometry.
     pub(crate) fn with_preprocessor_config(mut self, config: &PreProcessorConfig) -> Self {
         self.base.transforms = LlavaTransforms::new(config);
+        self.with_formula_side()
+    }
+
+    /// This processor with `formula_side` settled from its sample size: the
+    /// side where the formula exists and [`takes_the_patch_formula`] takes
+    /// the sample, else `None`. Every constructor ends here.
+    fn with_formula_side(mut self) -> Self {
+        let (height, width) = self.sample_size();
+        let transforms = &mut self.base.transforms;
+        transforms.formula_side = (transforms.patch_formula.is_some()
+            && takes_the_patch_formula(width, height))
+        .then_some(width);
         self
     }
 
@@ -730,6 +752,7 @@ impl LlavaNextProcessor {
             base: LlavaProcessor::new(),
             image_grid_pinpoints: DEFAULT_GRID_PINPOINTS.to_vec(),
         }
+        .with_formula_side()
     }
 
     /// Create a processor from model config.
@@ -756,6 +779,7 @@ impl LlavaNextProcessor {
             base,
             image_grid_pinpoints: grid_pinpoints,
         }
+        .with_formula_side()
     }
 
     /// Select the best resolution from grid pinpoints for the given image.
@@ -852,6 +876,97 @@ impl LlavaNextProcessor {
             item_sizes,
         })
     }
+
+    /// [`VisionPreProcessor::preprocess_wire`] through the table: the
+    /// table's writer is made here and the walk is out of line.
+    #[inline(always)]
+    fn preprocess_wire_by_table(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        let writer = WireWriter::of_table(&self.base.transforms.table, dtype)?;
+        self.write_wire_by_table(images, &writer, dtype)
+    }
+
+    /// Every sample through `writer`'s tables, the answer written in place:
+    /// out of line, so that its loop compiles alone, apart from the road
+    /// choice and the writer's construction.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the caller's answer is this `Option`, so the walk writes it in place"
+    )]
+    #[inline(never)]
+    fn write_wire_by_table(
+        &self,
+        images: &[&DynamicImage],
+        writer: &WireWriter,
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        let transforms = &self.base.transforms;
+        Some(self.samples(images).and_then(|samples| {
+            let (wire, shape) = batch_patches_into_wire(&samples.per_image, writer, |sample| {
+                self.patch_pixels(sample)
+            })?;
+            let norm = PixelNorm {
+                channel_block: shape[3] * shape[4],
+                ..transforms.norm
+            };
+            let encoder_input = EncoderInput::wire(wire, dtype, shape.to_vec(), norm)
+                .map_err(TransformError::ShapeError)?;
+            Ok(with_image_sizes(
+                encoder_input,
+                samples.feature_token_counts,
+                samples.item_sizes,
+            ))
+        }))
+    }
+
+    /// Whether the patch formula writes this processor's wire in `dtype`:
+    /// the `bfloat16` wire and a `formula_side` settled when the processor
+    /// was made. One test of a stored field, the one choice of the road,
+    /// read by `preprocess_wire` and by the tests.
+    #[inline(always)]
+    fn takes_patch_formula(&self, dtype: EncoderDtype) -> bool {
+        dtype == EncoderDtype::BFloat16 && self.base.transforms.formula_side.is_some()
+    }
+
+    /// The `bfloat16` wire written by the patch formula. Where the sample
+    /// size is no longer the side the formula was settled for (the model
+    /// geometry is a public field, so it can change after the processor was
+    /// made), the table writes it. Out of line, and called last.
+    #[inline(never)]
+    fn preprocess_wire_by_formula(
+        &self,
+        images: &[&DynamicImage],
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        let transforms = &self.base.transforms;
+        let (Some(side), Some(formula)) = (transforms.formula_side, &transforms.patch_formula)
+        else {
+            return self.preprocess_wire_by_table(images, EncoderDtype::BFloat16);
+        };
+        if self.sample_size() != (side, side) {
+            return self.preprocess_wire_by_table(images, EncoderDtype::BFloat16);
+        }
+        Some(self.samples(images).and_then(|samples| {
+            let (wire, shape) =
+                batch_patches_by_formula(&samples.per_image, formula, side, |sample| {
+                    self.patch_pixels(sample)
+                })?;
+            let norm = PixelNorm {
+                channel_block: shape[3] * shape[4],
+                ..transforms.norm
+            };
+            let encoder_input =
+                EncoderInput::wire(wire, EncoderDtype::BFloat16, shape.to_vec(), norm)
+                    .map_err(TransformError::ShapeError)?;
+            Ok(with_image_sizes(
+                encoder_input,
+                samples.feature_token_counts,
+                samples.item_sizes,
+            ))
+        }))
+    }
 }
 
 /// A LLaVA-NeXT batch before its encoder input is written, one entry an
@@ -919,30 +1034,18 @@ impl VisionPreProcessor for LlavaNextProcessor {
     /// The batch written once in `dtype` through the crate's writer over the
     /// processor's table, the one the float path reads: every word is the
     /// float path's value narrowed, or its four bytes in `float32`, and no
-    /// float tensor is made. `None` for `uint8` (the processor emits floats).
+    /// float tensor is made. Where `LlavaNextProcessor::takes_patch_formula`
+    /// says so, the formula writes the samples instead of the table. `None`
+    /// for `uint8` (the processor emits floats).
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        let transforms = &self.base.transforms;
-        let writer = WireWriter::of_table(&transforms.table, dtype)?;
-        Some(self.samples(images).and_then(|samples| {
-            let (wire, shape) = batch_patches_into_wire(&samples.per_image, &writer, |sample| {
-                self.patch_pixels(sample)
-            })?;
-            let norm = PixelNorm {
-                channel_block: shape[3] * shape[4],
-                ..transforms.norm
-            };
-            let encoder_input = EncoderInput::wire(wire, dtype, shape.to_vec(), norm)
-                .map_err(TransformError::ShapeError)?;
-            Ok(with_image_sizes(
-                encoder_input,
-                samples.feature_token_counts,
-                samples.item_sizes,
-            ))
-        }))
+        if self.takes_patch_formula(dtype) {
+            return self.preprocess_wire_by_formula(images);
+        }
+        self.preprocess_wire_by_table(images, dtype)
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -1300,6 +1403,75 @@ fn batch_patches_into_wire<'a>(
         }
     }
     Ok((wire, shape))
+}
+
+/// [`batch_patches_into_wire`] through `formula`, in `bfloat16`: each patch
+/// is the one patch of a [`PatchGrid`] of `side`, whose planes are the
+/// wire's, and the missing patches of an image are zero words, plane by
+/// plane. The samples are cut at the sample size, `side` square, and a patch
+/// of another shape is refused as the table walk refuses one unlike the
+/// first; so every patch fits the grid and the formula writes it whole.
+fn batch_patches_by_formula<'a>(
+    samples_per_image: &'a [Vec<DynamicImage>],
+    formula: &PatchFormula,
+    side: u32,
+    mut pixels: impl FnMut(&'a DynamicImage) -> Cow<'a, DynamicImage>,
+) -> Result<(Vec<u8>, [usize; 5]), TransformError> {
+    let num_images = samples_per_image.len();
+    let max_patches = samples_per_image.iter().map(Vec::len).max().unwrap_or(0);
+    if max_patches == 0 {
+        return Err(TransformError::EmptyBatch);
+    }
+    let shape = [num_images, max_patches, 3, side as usize, side as usize];
+    let element_size = EncoderDtype::BFloat16.element_size();
+    let len = batch_len(&shape, element_size)?;
+    // A factor of `len`, which fits: every count is at least one.
+    let plane_bytes = side as usize * side as usize * element_size;
+    let grid = PatchGrid {
+        image: (side as usize, side as usize),
+        grid: (1, 1),
+        patch: side as usize,
+    };
+    // A pooled buffer: its bytes are a previous request's until the patches
+    // and the padding are written, and the two cover it.
+    let mut wire = buffer_pool::try_take(len).map_err(|error| {
+        TransformError::ReserveRefused(format!("cannot reserve LLaVA-NeXT patch output: {error}"))
+    })?;
+    let mut patches = wire.chunks_exact_mut(3 * plane_bytes);
+    for samples in samples_per_image {
+        for (sample, cells) in samples.iter().zip(patches.by_ref()) {
+            let patch = pixels(sample);
+            let (patch_w, patch_h) = patch.dimensions();
+            if (patch_w, patch_h) != (side, side) {
+                return Err(TransformError::InvalidShape {
+                    expected: format!("[3, {side}, {side}]"),
+                    actual: vec![3, patch_h as usize, patch_w as usize],
+                });
+            }
+            let (_, _, raw) = rgb_bytes(&patch);
+            formula.write(cells, &raw, &grid);
+        }
+        for cells in patches.by_ref().take(max_patches - samples.len()) {
+            for plane in cells.chunks_exact_mut(plane_bytes) {
+                plane.fill(0);
+            }
+        }
+    }
+    Ok((wire, shape))
+}
+
+/// Pixels the patch formula gathers in one step of a row.
+const PATCH_FORMULA_STEP: u32 = 16;
+
+/// Whether a `width` x `height` patch is written with the patch formula
+/// rather than through the tables: a square whose side is a whole number of
+/// the formula's steps, and not empty. A row with a partial step pays a
+/// whole step and a cut store for it, which on small sides is slower than
+/// the table walk, so such a side keeps the walk. Sides of whole steps from
+/// 16 to 512 were measured at fewer instructions than the table walk and no
+/// slower.
+fn takes_the_patch_formula(width: u32, height: u32) -> bool {
+    width == height && width > 0 && width.is_multiple_of(PATCH_FORMULA_STEP)
 }
 
 /// The length of a batch buffer of `shape`'s elements, `element_size` units
@@ -2026,6 +2198,212 @@ mod tests {
             ..reference_config()
         });
         assert_the_next_wire_is_the_written_tensor(&raw, &[&odd], "no rescale or normalize");
+    }
+
+    /// A LLaVA-NeXT processor whose samples are `height` x `width`: the
+    /// crop's size, cut as squares of its height from pinpoints of one and
+    /// two such squares, and resized to the longer side first.
+    fn of_sample(height: u32, width: u32) -> LlavaNextProcessor {
+        let model = serde_json::json!({
+            "image_grid_pinpoints": [[height, 2 * height], [2 * height, height], [2 * height, 2 * height]],
+            "vision_config": {"image_size": height.max(width), "patch_size": 1},
+        });
+        let mut config = crop_config(height, width);
+        config.size = Some(
+            [("shortest_edge".to_string(), height.max(width))]
+                .into_iter()
+                .collect(),
+        );
+        LlavaNextProcessor::from_configs(&model, &config)
+    }
+
+    /// The one-pass wire against the float path written out, byte for byte,
+    /// in every float dtype, on square samples of every side from 1 to 48
+    /// (the formula at 16, 32 and 48, the table walk at every side with a
+    /// partial step) and on samples that are no square: a batch of an image that cuts
+    /// three samples before one that cuts five (the padding), a 1x1 image,
+    /// and a thin and a tall one.
+    #[test]
+    fn the_llava_next_wire_of_every_sample_side_is_the_float_tensor_written() {
+        let one = lcg_rgb_image(1, 1, 21);
+        let wide = lcg_rgb_image(97, 31, 22);
+        let square = lcg_rgb_image(64, 64, 23);
+        let thin = lcg_rgb_image(301, 5, 24);
+        let tall = lcg_rgb_image(5, 301, 25);
+        let sides = (1..=48).map(|side| (side, side));
+        for (height, width) in sides.chain([(16, 24), (24, 16), (1, 7), (33, 32)]) {
+            let processor = of_sample(height, width);
+            let shape = processor.preprocess(&[&wide, &square]).unwrap();
+            assert_eq!(
+                &shape.encoder_input.shape()[1..],
+                &[5, 3, height as usize, width as usize],
+                "{height}x{width}"
+            );
+            for (case, batch) in [
+                ("a batch of three and five samples", vec![&wide, &square]),
+                ("1x1", vec![&one]),
+                ("301x5 and 5x301", vec![&thin, &tall]),
+            ] {
+                let case = format!("sample {height}x{width}, {case}");
+                assert_the_next_wire_is_the_written_tensor(&processor, &batch, &case);
+            }
+        }
+    }
+
+    /// The formula takes square samples of whole sixteen-pixel steps alone:
+    /// the release sample of 336 and every multiple of 16, not a side with a
+    /// partial step and not a crop that is no square.
+    #[test]
+    fn the_patch_formula_takes_square_samples_of_whole_steps() {
+        for side in [16, 32, 48, 64, 336, 1024] {
+            assert!(takes_the_patch_formula(side, side), "{side}");
+        }
+        for side in [0, 1, 8, 15, 17, 24, 33, 200, 337] {
+            assert!(!takes_the_patch_formula(side, side), "{side}");
+        }
+        for (width, height) in [(336, 320), (16, 32), (300, 336)] {
+            assert!(!takes_the_patch_formula(width, height), "{width}x{height}");
+        }
+    }
+
+    /// The `bfloat16` wire bytes `processor` writes for `batch`.
+    fn bf16_wire(processor: &LlavaNextProcessor, batch: &[&DynamicImage]) -> Vec<u8> {
+        let inputs = processor
+            .preprocess_wire(batch, EncoderDtype::BFloat16)
+            .expect("bfloat16 is written in one pass")
+            .unwrap();
+        match inputs.encoder_input {
+            EncoderInput::Wire { bytes, .. } => bytes,
+            _ => panic!("no wire"),
+        }
+    }
+
+    /// The release normalization at 336, but with neither rescale nor
+    /// normalize and a factor of 1.00390625: 24 of its 768 `bfloat16` words
+    /// are ties the formula rounds the other way.
+    fn tie_config() -> PreProcessorConfig {
+        let mut config = reference_config();
+        config.do_normalize = Some(false);
+        config.rescale_factor = Some(1.003_906_25);
+        config
+    }
+
+    /// The road production takes, read through its one choice: the formula
+    /// on x86-64 with AVX2 for `bfloat16` samples of the CLIP normalization
+    /// that are squares of whole sixteen-pixel steps (336, the release, and
+    /// 16, 32, 48), the table for `float16`, `float32`, the other sides and
+    /// crops, and a normalization the formula does not reproduce.
+    #[test]
+    fn production_takes_the_patch_formula_where_the_rule_and_the_check_allow() {
+        let formula = cfg!(target_arch = "x86_64") && vector_unit();
+        for (case, processor) in [
+            ("default", LlavaNextProcessor::new()),
+            (
+                "reference",
+                LlavaNextProcessor::new().with_preprocessor_config(&reference_config()),
+            ),
+            ("16", of_sample(16, 16)),
+            ("32", of_sample(32, 32)),
+            ("48", of_sample(48, 48)),
+        ] {
+            assert_eq!(
+                processor.takes_patch_formula(EncoderDtype::BFloat16),
+                formula,
+                "{case}"
+            );
+            for dtype in [
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+                EncoderDtype::Uint8,
+            ] {
+                assert!(!processor.takes_patch_formula(dtype), "{case} {dtype}");
+            }
+        }
+        let tie = LlavaNextProcessor::new().with_preprocessor_config(&tie_config());
+        for (case, processor) in [
+            ("17", of_sample(17, 17)),
+            ("24", of_sample(24, 24)),
+            ("336x320", of_sample(336, 320)),
+            ("tie", tie),
+        ] {
+            assert!(
+                !processor.takes_patch_formula(EncoderDtype::BFloat16),
+                "{case}"
+            );
+        }
+    }
+
+    /// Whether the cores this test runs on have the vector unit the formula
+    /// needs.
+    fn vector_unit() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// Every patch of a batch is the formula's: a processor given the
+    /// formula of another normalization (ImageNet's) writes, for a batch of
+    /// five and three samples with its padding, the wire of that other
+    /// processor, word for word, and not its own table's.
+    #[test]
+    fn the_patch_formula_writes_every_patch_of_a_batch() {
+        if !LlavaNextProcessor::new().takes_patch_formula(EncoderDtype::BFloat16) {
+            return;
+        }
+        let mut imagenet = reference_config();
+        imagenet.image_mean = Some(vec![0.485, 0.456, 0.406]);
+        imagenet.image_std = Some(vec![0.229, 0.224, 0.225]);
+        let other = LlavaNextProcessor::new().with_preprocessor_config(&imagenet);
+        let other_formula = other
+            .base
+            .transforms
+            .patch_formula
+            .clone()
+            .expect("the formula reproduces ImageNet's table");
+        let own = LlavaNextProcessor::new().with_preprocessor_config(&reference_config());
+        let mut swapped = own.clone();
+        swapped.base.transforms.patch_formula = Some(other_formula);
+        let wide = lcg_rgb_image(97, 31, 31);
+        let square = lcg_rgb_image(64, 64, 32);
+        for batch in [vec![&square, &wide], vec![&wide, &square], vec![&square]] {
+            let written = bf16_wire(&swapped, &batch);
+            assert_eq!(written, bf16_wire(&other, &batch));
+            assert_ne!(written, bf16_wire(&own, &batch));
+        }
+    }
+
+    /// A processor whose sample is its model's image size, settled for the
+    /// formula at 336 and then given another image size through the public
+    /// field, writes the new size through the table: its wire is the float
+    /// tensor written, in every dtype.
+    #[test]
+    fn a_sample_size_changed_after_the_processor_was_made_is_written_by_the_table() {
+        let mut config = reference_config();
+        config.do_center_crop = Some(false);
+        config.size = None;
+        let mut processor = LlavaNextProcessor::new().with_preprocessor_config(&config);
+        assert_eq!(processor.sample_size(), (336, 336));
+        processor.base.image_size = 24;
+        assert_eq!(processor.sample_size(), (24, 24));
+        let image = lcg_rgb_image(97, 31, 35);
+        assert_the_next_wire_is_the_written_tensor(&processor, &[&image], "image size 24");
+    }
+
+    /// A normalization whose formula parts from the table in some words
+    /// keeps the table walk, so its `bfloat16` wire is the float tensor
+    /// written, byte for byte, as in every other dtype.
+    #[test]
+    fn a_normalization_the_formula_does_not_reproduce_is_written_by_the_table() {
+        let processor = LlavaNextProcessor::new().with_preprocessor_config(&tie_config());
+        let image = lcg_rgb_image(1000, 700, 33);
+        let square = lcg_rgb_image(336, 336, 34);
+        assert_the_next_wire_is_the_written_tensor(&processor, &[&image], "tie, one image");
+        assert_the_next_wire_is_the_written_tensor(
+            &processor,
+            &[&square, &image],
+            "tie, a batch of three and five samples",
+        );
     }
 
     #[test]

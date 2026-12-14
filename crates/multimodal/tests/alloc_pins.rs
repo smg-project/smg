@@ -2079,3 +2079,42 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
         );
     }
 }
+
+/// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
+/// the same large buffers in each float dtype, counted with nothing idle in the pool
+/// ahead of each call. A buffer added to the write, such as a sample's planes split
+/// out before they are converted, raises the count and fails here.
+#[test]
+fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
+    // Only this pin uses the processor: its import is kept inside it.
+    use llm_multimodal::vision::processors::LlavaNextProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = LlavaNextProcessor::default();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1080, 720, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    for dtype in [
+        EncoderDtype::BFloat16,
+        EncoderDtype::Float16,
+        EncoderDtype::Float32,
+    ] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (inputs, count) = counted(|| {
+            processor
+                .preprocess_wire(&[&image], dtype)
+                .expect("a float dtype is written in one pass")
+                .expect("the wire")
+        });
+        assert_eq!(inputs.encoder_input.shape(), [1, 5, 3, 336, 336], "{dtype}");
+        assert_eq!(count.large, LLAVA_NEXT_WIRE_LARGE, "{dtype}: {count:?}");
+    }
+}
+
+/// The large buffers of [`a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype`].
+const LLAVA_NEXT_WIRE_LARGE: usize = 11;
