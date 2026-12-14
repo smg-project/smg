@@ -75,6 +75,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     DEFAULT_STARTUP_TIMEOUT_SECS,
     DRAIN_LINGER_SECS,
     IMPLS,
+    KV_EVENTS_ENDPOINT_UNDER_TLS,
     SERVICER_IMPL_FLAG,
     SOURCE_DEFAULT,
     EngineProcess,
@@ -286,14 +287,18 @@ def default_kv_events_config(
         if (skip_multinode and _is_multinode_dp_args(args))
         else None
     )
+    ranks = int(getattr(args, "data_parallel_size", None) or 1)
     return apply_kv_events_default(
         args,
         _zmq_publisher_config,
         env_name=KV_EVENTS_ENV,
         environ=environ,
-        ranks=int(getattr(args, "data_parallel_size", None) or 1),
+        ranks=ranks,
         unless=unless,
         exclude=exclude,
+        # vLLM's publisher connects to a tcp:// address of one host, and
+        # binds no IPv6: under TLS nothing is left for several ranks.
+        endpoint_under_tls=KV_EVENTS_ENDPOINT_UNDER_TLS if ranks < 2 else None,
     )
 
 

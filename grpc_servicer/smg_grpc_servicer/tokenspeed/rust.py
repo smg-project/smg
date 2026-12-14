@@ -80,6 +80,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     DEFAULT_STARTUP_CEILING_SECS,
     DEFAULT_STARTUP_TIMEOUT_SECS,
     IMPLS,
+    KV_EVENTS_ENDPOINT_UNDER_TLS,
     SERVICER_IMPL_FLAG,
     EngineProcess,
     EngineProcessGroup,
@@ -543,14 +544,21 @@ def default_kv_events_config(
     TokenSpeed's ``ModelConfig`` already): then the publisher stays off and
     the reason is logged once. ``unless`` is that question as the caller asks
     it (the launcher keeps the answer for its facts)."""
+    ranks = EngineConfigView(server_args).server_args.attention_dp_size or 1
     return apply_kv_events_default(
         server_args,
         default_kv_events_json,
         env_name=KV_EVENTS_ENV,
         environ=environ,
-        ranks=EngineConfigView(server_args).server_args.attention_dp_size or 1,
+        ranks=ranks,
         unless=unless or (lambda: kv_events_unpublishable(server_args, model_config)),
         exclude=exclude,
+        # TokenSpeed's publisher binds an address with "::" in it.
+        endpoint_under_tls=(
+            KV_EVENTS_ENDPOINT_UNDER_TLS
+            if ranks < 2
+            else "tcp://[::1]:<port>: each rank takes the next port"
+        ),
     )
 
 

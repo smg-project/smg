@@ -3415,6 +3415,25 @@ def test_headless_namespace_preserves_multinode_dp_plan(monkeypatch):
     assert ns.data_parallel_hybrid_lb is False and ns.data_parallel_external_lb is False
 
 
+def test_the_kv_events_warning_under_tls_sends_no_data_parallel_launch_to_a_path(caplog):
+    """Under the servicer's TLS the default publisher stays off, and the warning
+    names what turns one on. One engine is told of an ``ipc://`` path. Several
+    data-parallel engines are not: the path reaches the first alone, vLLM's
+    publisher only connects to a ``tcp://`` address of one host, and the Rust
+    server would refuse the launch that followed either."""
+    under_tls = {"SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem"}
+    for size, said in (
+        (1, "pass --kv-events-config with an endpoint on this host (ipc://<path>)"),
+        (2, "no endpoint on this host serves the engine's 2 data-parallel ranks under TLS"),
+    ):
+        caplog.clear()
+        args = argparse.Namespace(model="org/m", data_parallel_size=size)
+        with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+            assert rust.default_kv_events_config(args, environ=under_tls) is None
+        assert said in caplog.text, caplog.text
+        assert ("ipc://<path>" in caplog.text) == (size == 1)
+
+
 def test_default_kv_events_config_skips_auto_publisher_for_multinode_dp_but_keeps_explicit(
     monkeypatch,
 ):

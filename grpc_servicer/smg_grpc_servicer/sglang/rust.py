@@ -90,6 +90,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     DEFAULT_STARTUP_CEILING_SECS,
     DEFAULT_STARTUP_TIMEOUT_SECS,
     IMPLS,
+    KV_EVENTS_ENDPOINT_UNDER_TLS,
     EngineProcess,
     EngineProcessGroup,
     FaultLatch,
@@ -915,14 +916,22 @@ def default_kv_events_config(
         if (skip_multinode and _is_multinode_dp_args(server_args))
         else None
     )
+    ranks = EngineConfigView(resolved_server_args(server_args)).server_args.scheduler_count
     return apply_kv_events_default(
         server_args,
         default_kv_events_json,
         env_name=KV_EVENTS_ENV,
         environ=environ,
-        ranks=EngineConfigView(resolved_server_args(server_args)).server_args.scheduler_count,
+        ranks=ranks,
         unless=unless,
         exclude=exclude,
+        # SGLang binds a tcp:// address of one host where it is told to.
+        endpoint_under_tls=(
+            KV_EVENTS_ENDPOINT_UNDER_TLS
+            if ranks < 2
+            else 'tcp://127.0.0.1:<port> with "bind": true, on SGLang 0.5.23 and later: '
+            "each rank takes the next port"
+        ),
     )
 
 

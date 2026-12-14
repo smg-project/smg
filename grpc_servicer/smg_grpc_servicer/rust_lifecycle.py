@@ -899,6 +899,12 @@ def kv_events_ports(endpoint: str, ranks: int = 1) -> tuple[int, ...]:
     return tuple(range(base, base + max(int(ranks), 1)))
 
 
+# The endpoint of an explicit ``--kv-events-config`` that the servicer takes
+# under TLS for an engine of one rank, as a line names it: every engine's
+# publisher binds an ``ipc://`` path, and the path stays on this host.
+KV_EVENTS_ENDPOINT_UNDER_TLS = "ipc://<path>"
+
+
 def kv_events_left_off(reason: str) -> str:
     """The line for a publisher the engine's own word keeps off: logged once
     by :func:`apply_kv_events_default`, and what a servicer whose launcher
@@ -918,6 +924,7 @@ def apply_kv_events_default(
     ranks: int = 1,
     unless: Callable[[], str | None] | None = None,
     exclude: Iterable[int | None] = (),
+    endpoint_under_tls: str | None = KV_EVENTS_ENDPOINT_UNDER_TLS,
 ) -> Any | None:
     """Turn the engine's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or ``None``.
@@ -952,7 +959,12 @@ def apply_kv_events_default(
     token ids of cached prompts in plain text to any subscriber. That is said
     once in a warning, with the way to turn a publisher on: an explicit
     configuration whose endpoint stays on this host, which the Rust server
-    checks when it is built.
+    checks when it is built. ``endpoint_under_tls`` is the endpoint that
+    check takes for this engine and its ``ranks``, as the warning names it,
+    or ``None`` where it takes none: an ``ipc://`` path serves one rank and
+    reaches the first alone of several, so each launcher says what is left
+    for its engine. A warning that named the path to an engine of several
+    ranks would send it to a launch the server refuses.
     """
     source = os.environ if environ is None else environ
     given = getattr(target, "kv_events_config", None)
@@ -966,12 +978,19 @@ def apply_kv_events_default(
         return None
     under_tls = servicer_tls_given(source)
     if under_tls:
+        turn_on = (
+            f"pass --kv-events-config with an endpoint on this host ({endpoint_under_tls}) "
+            "to turn the publisher on"
+            if endpoint_under_tls
+            else f"no endpoint on this host serves the engine's {max(int(ranks), 1)} "
+            "data-parallel ranks under TLS, so the publisher stays off"
+        )
         logger.warning(
             "KV event publishing left off: the servicer's listener is under TLS (%s), and the "
             "default publisher binds every interface and sends the token ids of cached "
-            "prompts in plain text; pass --kv-events-config with an endpoint on this host "
-            "(ipc://<path>) to turn the publisher on",
+            "prompts in plain text; %s",
             under_tls[0],
+            turn_on,
         )
         return None
     grpc_port = getattr(target, "port", None)

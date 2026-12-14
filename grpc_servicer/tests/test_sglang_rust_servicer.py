@@ -2014,6 +2014,28 @@ def test_resolve_multinode_plan_validates_kv_bind_and_cross_host_port_reuse(monk
             )
 
 
+def test_the_kv_events_warning_under_tls_names_an_address_sglang_binds_for_its_ranks(caplog):
+    """Under the servicer's TLS the default publisher stays off, and the warning
+    names what turns one on. One scheduler is told of an ``ipc://`` path. With
+    several the path reaches the first alone, and the Rust server refuses it:
+    they are told of the loopback address SGLang binds where it is told to."""
+    under_tls = {"SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem"}
+    several = _server_args(dp_size=2, attn_dp_size=2, enable_dp_attention=False)
+    for args, said in (
+        (_server_args(), "an endpoint on this host (ipc://<path>)"),
+        (
+            several,
+            'an endpoint on this host (tcp://127.0.0.1:<port> with "bind": true, on SGLang '
+            "0.5.23 and later: each rank takes the next port)",
+        ),
+    ):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+            assert rust.default_kv_events_config(args, environ=under_tls) is None
+        assert said in caplog.text, caplog.text
+        assert ("ipc://<path>" in caplog.text) == (args is not several)
+
+
 def test_default_kv_events_config_skips_multinode_dp_when_requested(monkeypatch):
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
     args = _multinode_args(kv_events_config=None)

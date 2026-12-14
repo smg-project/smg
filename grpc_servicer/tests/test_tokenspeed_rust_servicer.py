@@ -643,6 +643,30 @@ def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer():
     assert rust.default_kv_events_config(Frozen(), environ={}) is None
 
 
+def test_the_kv_events_warning_under_tls_names_the_ipv6_loopback_for_several_ranks(caplog):
+    """Under the servicer's TLS the default publisher stays off, and the warning
+    names what turns one on. One rank is told of an ``ipc://`` path. With
+    several the path reaches the first alone, and the Rust server refuses it:
+    they are told of the loopback address of IPv6, which TokenSpeed's publisher
+    binds, each rank at the port after its predecessor's."""
+    under_tls = {"SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem"}
+    several = FakeServerArgs(
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, has_dp=True), rank=None)
+    )
+    for args, said in (
+        (FakeServerArgs(), "an endpoint on this host (ipc://<path>)"),
+        (
+            several,
+            "an endpoint on this host (tcp://[::1]:<port>: each rank takes the next port)",
+        ),
+    ):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+            assert rust.default_kv_events_config(args, environ=under_tls) is None
+        assert said in caplog.text, caplog.text
+        assert ("ipc://<path>" in caplog.text) == (args is not several)
+
+
 def _install_cache_vocabulary(monkeypatch, state_labels=("linear_attention",)):
     """TokenSpeed's own word on which layer labels get a State group: the
     cache recipes' vocabulary module, with nothing else of the engine."""

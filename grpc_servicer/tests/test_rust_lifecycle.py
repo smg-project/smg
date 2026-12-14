@@ -1267,6 +1267,42 @@ def test_the_kv_events_default_stays_off_under_the_servicers_tls(caplog):
     assert "under TLS" not in caplog.text and built == []
 
 
+def test_the_kv_events_warning_under_tls_names_what_is_left_for_several_ranks(caplog):
+    """An ``ipc://`` path reaches the first rank alone of several, and the Rust
+    server refuses it for them under TLS. So the warning names what the
+    launcher says is left for its engine and its ranks, or says that nothing
+    is: an operator who followed a path would meet that refusal next."""
+    apply = rust_lifecycle.apply_kv_events_default
+    env = "SMG_TEST_SERVICER_KV_EVENTS"
+    under_tls = {"SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem"}
+
+    def build(endpoint: str) -> dict[str, str]:
+        raise AssertionError(f"a default publisher was built at {endpoint}")
+
+    for left, said in (
+        (
+            "tcp://[::1]:<port>: each rank takes the next port",
+            "pass --kv-events-config with an endpoint on this host "
+            "(tcp://[::1]:<port>: each rank takes the next port) to turn the publisher on",
+        ),
+        (
+            None,
+            "no endpoint on this host serves the engine's 2 data-parallel ranks under TLS, "
+            "so the publisher stays off",
+        ),
+    ):
+        caplog.clear()
+        target = types.SimpleNamespace(kv_events_config=None)
+        with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+            applied = apply(
+                target, build, env_name=env, environ=under_tls, ranks=2, endpoint_under_tls=left
+            )
+        assert applied is None and target.kv_events_config is None
+        assert caplog.text.count("KV event publishing left off") == 1
+        assert said in caplog.text, caplog.text
+        assert "ipc://<path>" not in caplog.text
+
+
 def test_the_kv_events_default_draws_clear_of_the_targets_grpc_port(monkeypatch):
     """The rule keeps the publishers off the gRPC port the launcher binds
     (``target.port``: SGLang's default is 30000, inside the draw's range) and
