@@ -5209,9 +5209,9 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
 /// zero weight times a positive neighbor is `+0.0`.) Past `2^23` a center
 /// loses its half ([`torch_aa_center`]) and the taps shift. On those values
 /// and widths the width pass parted from the reference; leaving it out does
-/// not.
-/// Today's callers give only finite values that are not `-0.0` (bytes, and
-/// step3_vl's CLIP table), on which the two agree bit for bit.
+/// not. Today's callers give only finite values that are not `-0.0` (bytes,
+/// and step3_vl's CLIP table), on which the two agree bit for bit up to a
+/// width of `2^23`.
 fn torch_aa_width_is_kept(in_w: usize, x: &TorchAaAxis<'_>) -> bool {
     x.bounds.len() == in_w
 }
