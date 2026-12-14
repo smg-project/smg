@@ -1688,8 +1688,15 @@ fn replay_boundaries(
                     appended,
                     prefix_mismatch: false,
                 }),
+            // A skipped render keeps the decoder's state only when the window
+            // already ends in U+FFFD, as it does after a piece that holds.
             None if retained.len() > prefix_index
-                && chain.is_some_and(|c| c.holds_after_prefix(id)) =>
+                && chain.is_some_and(|c| {
+                    retained
+                        .last()
+                        .is_some_and(|&last| c.holds_after_prefix(last))
+                        && c.holds_after_prefix(id)
+                }) =>
             {
                 retained.push(id);
                 Ok(AppendedStep::default())

@@ -275,6 +275,8 @@ pub struct DecoderChain<'a> {
     pattern_chars: Option<String>,
     /// Replacement characters, where one leading strip comes ahead of them all.
     lone_strip_patterns: Option<String>,
+    /// A trailing strip reads the window's own end, which any append changes.
+    strips_trailing: bool,
 }
 
 impl<'a> DecoderChain<'a> {
@@ -331,6 +333,9 @@ impl<'a> DecoderChain<'a> {
             }),
         };
         let lone_strip_patterns = Self::lone_strip_patterns(bytes, &after);
+        let strips_trailing = after
+            .iter()
+            .any(|step| matches!(step, DecoderWrapper::Strip(rule) if rule.stop > 0));
         Some(Self {
             tokenizer,
             before,
@@ -338,6 +343,7 @@ impl<'a> DecoderChain<'a> {
             after,
             pattern_chars,
             lone_strip_patterns,
+            strips_trailing,
         })
     }
 
@@ -480,12 +486,14 @@ impl<'a> DecoderChain<'a> {
             joined = [pending, raw].concat();
             &joined
         });
-        // The byte stage can render any byte as U+FFFD.
+        // ByteFallback turns every byte of an invalid run into U+FFFD, the
+        // candidate's own included; ByteLevel renders a valid character as itself.
+        let writes_replacement = matches!(bytes, DecoderWrapper::ByteFallback(_));
         let untouched = |patterns: &str| {
-            !patterns.contains(char::REPLACEMENT_CHARACTER)
+            !(writes_replacement && patterns.contains(char::REPLACEMENT_CHARACTER))
                 && !text.chars().any(|ch| patterns.contains(ch))
         };
-        if self.pattern_chars.as_deref().is_some_and(untouched) {
+        if !self.strips_trailing && self.pattern_chars.as_deref().is_some_and(untouched) {
             return Some(0..raw.len());
         }
         if self.lone_strip_patterns.as_deref().is_some_and(untouched)

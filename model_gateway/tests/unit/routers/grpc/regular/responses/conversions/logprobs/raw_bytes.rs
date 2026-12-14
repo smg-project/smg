@@ -435,6 +435,18 @@ async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
             ]),
         ),
         (
+            "an append restores what a trailing strip took",
+            byte_level_then(json!({"type": "Strip", "content": "!", "start": 0, "stop": 1})),
+            json!({"a!": 0, "b": 1, "x": 2, "[UNK]": 3}),
+            vec![0, 1],
+            2,
+            "a!b",
+            Some(vec![
+                (-1.0, b"a".as_slice(), b"x".as_slice()),
+                (-2.0, b"!b", b"!x"),
+            ]),
+        ),
+        (
             "a regex reads the window with its unfinished character",
             byte_level_then(regex("^a$|z", "X")),
             json!({"aÃ": 0, "©Ã": 1, "©z": 2, "x": 3, "[UNK]": 4}),
@@ -716,4 +728,40 @@ async fn byte_fallback_scores_use_the_decoder_window_at_each_position() {
             }
         }
     }
+}
+
+/// The replay renders a held piece unless the window already ends in U+FFFD.
+#[tokio::test]
+async fn a_piece_held_after_a_stripped_one_still_renders() {
+    let scorer = hf_tokenizer(
+        json!({"type": "Sequence", "decoders": [
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+            {"type": "Strip", "content": "!", "start": 0, "stop": 1},
+            {"type": "Replace", "pattern": {"String": "!éx"}, "content": "Z"}
+        ]}),
+        json!({"!": 0, "Ã": 1, "©": 2, "x": 3, "[UNK]": 4}),
+    );
+    let source = "!éx";
+    let (text, _, _) = token_boundaries(&[0, 1, 2, 3], &scorer, true, source, source.len())
+        .await
+        .expect("boundaries");
+    assert_eq!(text, source);
+}
+
+/// Under ByteLevel a candidate with no pattern character keeps its bytes
+/// after a window of literal U+FFFD, without reading that window.
+#[test]
+fn a_replacement_pattern_with_u_fffd_keeps_the_byte_level_shortcut() {
+    let tokenizer = hf_tokenizer(
+        json!({"type": "Sequence", "decoders": [
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+            {"type": "Replace", "pattern": {"String": "�z"}, "content": "Q"}
+        ]}),
+        json!({"ï¿½": 0, "x": 1, "z": 2, "[UNK]": 3}),
+    );
+    let chain = decoder_chain(tokenizer.as_ref()).expect("a decoder chain");
+    let reads = Cell::new(0);
+    let window = std::iter::repeat_n(0, 4096).inspect(|_| reads.set(reads.get() + 1));
+    assert_eq!(chain.preserved_range(window, [1], b"", b"x"), Some(0..1));
+    assert_eq!(reads.get(), 0);
 }
