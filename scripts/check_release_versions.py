@@ -14,8 +14,10 @@ copy carries (cargo's caret): at a patch step, or at its own breaking step when 
 public API carries the dependency. A crate whose wire files changed (the proto files a
 dependent builds messages from) steps past its own caret whatever its commits ask: a field
 more breaks a dependent's published copy, which would resolve to a patch of it. Then the
-files that must mirror the gateway's version. Issues are listed with the bump conventional
-commits ask for (``feat!:`` or
+files that must mirror the gateway's version, and every tracked Cargo.lock outside the root
+that records a workspace crate by path: it must record the crate's manifest version, or a
+``--locked`` build of it fails (cargo refreshes it, not this check). Issues are listed with
+the bump conventional commits ask for (``feat!:`` or
 ``BREAKING CHANGE``: major; ``feat:``: minor; otherwise patch), stepped past the
 versions release tags carry, and, on request, applied.
 
@@ -111,6 +113,7 @@ CRATES = (
     crate("engine-zmq-adapter", "crates/engine_zmq_adapter", "engine-zmq-adapter"),
     crate("engine-servicer", "crates/engine_servicer", "engine-servicer"),
     crate("smg-grand-central", "crates/grand_central", "smg-grand-central"),
+    crate("smg-gateway-api", "crates/gateway_api", "smg-gateway-api"),
     crate("smg-client", "clients/rust"),
     crate("openapi-gen", "clients/openapi-gen"),
     crate(GATEWAY, "model_gateway"),
@@ -429,7 +432,7 @@ class Repo:
         return self.git("diff", "--name-status", "-M", f"{tag}..HEAD", "--", *paths).splitlines()
 
     def diff_since(self, tag: str, paths: Sequence[str]) -> str:
-        return self.git("diff", "-M", f"{tag}..HEAD", "--", *paths)
+        return self.git("diff", "--no-color", "-M", f"{tag}..HEAD", "--", *paths)
 
     def commits_since(self, tag: str, paths: Sequence[str]) -> list[tuple[str, str]]:
         """(subject, body) of every non-merge commit since the tag touching the paths."""
@@ -444,6 +447,39 @@ class Repo:
 
     def write(self, path: str, text: str) -> None:
         (self.root / path).write_text(text, encoding="utf-8")
+
+
+def parse_toml(text: str, path: str, ref: str | None = None) -> dict:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        location = f"{path} at {ref}" if ref else path
+        raise Fatal(f"{location} is not TOML: {error}") from None
+
+
+def standalone_locks(
+    repo: Repo, crates: Sequence[Component] = CRATES, ref: str | None = None
+) -> dict[str, dict[str, str]]:
+    """Every tracked Cargo.lock outside the root (in the working tree, or at ``ref``) that records a
+    workspace crate by path (a workspace of its own, such as a benchmark harness), with the version
+    it records for each such crate."""
+    names = {c.name for c in crates}
+    tracked = (
+        repo.git("ls-tree", "-r", "-z", "--name-only", ref) if ref else repo.git("ls-files", "-z")
+    )
+    locks: dict[str, dict[str, str]] = {}
+    for lock in tracked.split("\0"):
+        if not lock.endswith("/Cargo.lock"):
+            continue
+        text = repo.git("show", f"{ref}:{lock}") if ref else repo.read(lock)
+        packages = parse_toml(text, lock, ref).get("package", [])
+        # a package with no source is the lock's own or one it reaches by path; a registry's is not ours
+        recorded = {
+            p["name"]: p["version"] for p in packages if "source" not in p and p["name"] in names
+        }
+        if recorded:
+            locks[lock] = recorded
+    return locks
 
 
 # --- one component's verdict --------------------------------------------------
@@ -472,12 +508,12 @@ class Verdict:
 
 
 def version_file_has_other_changes(repo: Repo, tag: str, file: str) -> bool:
-    """Whether the version file changed beyond its version line (a pure rename is no change)."""
+    """Whether the version file changed beyond its version lines (a pure rename is no change)."""
     paths = with_legacy(file)
     if not any(repo.changed_since(tag, paths)):
         return False
     version_line = re.compile(
-        r"^[+-]\s*version\s*=" if file.endswith(".toml") else r"^[+-].*__version__"
+        r"^[+-]\s*version\s*=" if file.endswith((".toml", ".lock")) else r"^[+-].*__version__"
     )
     for line in repo.diff_since(tag, paths).splitlines():
         if line[:1] in ("+", "-") and not (len(line) >= 3 and set(line[:3]) <= {"+", "-"}):
@@ -494,14 +530,17 @@ def component_paths(repo: Repo, component: Component) -> list[str]:
 
 def files_changed(repo: Repo, tag: str, component: Component) -> int:
     """The component's files changed since the tag, the targets of its symlinks among them; pure
-    renames and a version-only edit of the component's own version file do not count (a manifest
-    of the same name a link reaches is content)."""
+    renames, a version-only edit of the component's own version file and of a lock file under it
+    (a bump's refresh) do not count (a manifest of the same name a link reaches is content)."""
     version_files = with_legacy(component.version_file)
-    count = sum(
-        1
-        for line in repo.changed_since(tag, component_paths(repo, component))
-        if not line.startswith("R100") and line.rsplit("\t", 1)[-1] not in version_files
-    )
+    count = 0
+    for line in repo.changed_since(tag, component_paths(repo, component)):
+        path = line.rsplit("\t", 1)[-1]
+        if line.startswith("R100") or path in version_files:
+            continue
+        if path.endswith("/Cargo.lock") and not version_file_has_other_changes(repo, tag, path):
+            continue
+        count += 1
     if version_file_has_other_changes(repo, tag, component.version_file):
         count += 1
     return count
@@ -671,6 +710,8 @@ class Plan:
     )
     # a plan only: the cut version was read from main's development version, not given as VERSION_OVERRIDE
     cut_version_derived: bool = False
+    # the standalone lock files, with the version each records for a workspace crate
+    locks: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @property
     def gateway_set(self) -> bool:
@@ -684,7 +725,23 @@ class Plan:
             + sum(1 for v in self.verdicts if v.workspace_version is not None)
             + sum(len(v.requirements) for v in self.verdicts)
             + len(self.mirrors)
+            + len(self.stale_locks())
         )
+
+    def stale_locks(self, fixed: bool = False) -> list[str]:
+        """The standalone lock files that record a crate at another version than its manifest, as
+        the manifests read now or, with ``fixed``, once the fixes are written."""
+        verdicts = {v.component.name: v for v in self.verdicts}
+
+        def manifest(name: str) -> str:
+            verdict = verdicts[name]
+            return self.new_version(verdict) if fixed and verdict.unbumped else verdict.version
+
+        return [
+            lock
+            for lock, recorded in self.locks.items()
+            if any(manifest(name) != version for name, version in recorded.items())
+        ]
 
     def proposal(self, verdict: Verdict) -> tuple[str, list[str]]:
         """The version to write, and the versions stepped past because a release tag carries them."""
@@ -778,10 +835,7 @@ def manifest_at(repo: Repo, ref: str, component: Component) -> dict:
     )
     if text is None:
         return {}
-    try:
-        return tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
-        raise Fatal(f"{component.version_file} at {ref} is not TOML: {error}") from None
+    return parse_toml(text, component.version_file, ref)
 
 
 def dependency_entries(manifest: dict) -> list[tuple[str, object]]:
@@ -833,11 +887,9 @@ def direct_requirements(
     the requirement. A direct entry names the package (its ``package =``, else its key), not the
     root's workspace key. Read from the working tree, as cargo reads it and as the fix leaves it."""
     try:
-        manifest = tomllib.loads(repo.read(component.version_file))
+        manifest = parse_toml(repo.read(component.version_file), component.version_file)
     except FileNotFoundError:
         return []
-    except tomllib.TOMLDecodeError as error:
-        raise Fatal(f"{component.version_file} is not TOML: {error}") from None
     packages = {
         c.name for c in crates
     }  # a direct entry names the package: its `package =`, else its key
@@ -1100,11 +1152,13 @@ def examine(
     packages: Sequence[Component] = PACKAGES,
     mirrors: Sequence[Mirror] = MIRRORS,
     cut_version: str | None = None,
+    judge_locks: bool = True,
 ) -> Plan:
     """Walk the components and the mirrors, printing each verdict as the shell did.
 
     With ``cut_version`` (a plan) the gateway and its mirrors are measured against that version, as the cut
-    writes it unconditionally (``make bump-version`` first), not against the checker's own step.
+    writes it unconditionally (``make bump-version`` first), not against the checker's own step. A plan does
+    not judge the standalone lock files: the bump refreshes them once it has written the versions.
     """
     root_toml = repo.read("Cargo.toml")
     tagged = tagged_versions(repo, (*crates, *packages))
@@ -1142,6 +1196,17 @@ def examine(
             out.line(
                 f"  {out.paint('green', '✓')} {out.paint('bold', mirror.label)} ({mirror.file}) — v{carried}"
             )
+    manifests = {v.component.name: v.version for v in verdicts}
+    if judge_locks:
+        plan.locks = standalone_locks(repo, crates)
+    for lock, recorded in plan.locks.items():
+        for name, version in recorded.items():
+            if version == manifests[name]:
+                out.line(f"  {out.paint('green', '✓')} {lock} — {name} v{version}")
+            else:
+                out.line(
+                    f"  {out.paint('red', '✗')} {lock} — {name} v{version}, expected v{manifests[name]}"
+                )
 
     def count(kind: str, changed: bool) -> int:
         # a verdict with a pin to sync is "with changes" too: the Summary matches the list above
@@ -1204,6 +1269,11 @@ def propose(plan: Plan, out: Out, title: str = "Proposed fixes:") -> None:
         )
     for mirror, carried in plan.mirrors:
         out.line(f"  {sync} {mirror.label} v{carried} → v{plan.gateway_target} ({mirror.file})")
+    for lock in plan.stale_locks(fixed=True):
+        manifest = f"{lock.removesuffix('Cargo.lock')}Cargo.toml"
+        out.line(
+            f"  {out.paint('blue', 'refresh')} {lock}: run cargo update --workspace --manifest-path {manifest}"
+        )
 
 
 def show_plan(plan: Plan, tag: str, out: Out) -> None:
@@ -1365,7 +1435,15 @@ def run(
                 read_version("cargo", repo.read(gateway.version_file), gateway.version_file)
             )
         plan = examine(
-            repo, tag, None, silent, crates, packages, mirrors, cut_version=override or derived
+            repo,
+            tag,
+            None,
+            silent,
+            crates,
+            packages,
+            mirrors,
+            cut_version=override or derived,
+            judge_locks=False,
         )
         plan.cut_version_derived = derived is not None
         show_plan(plan, tag, out)

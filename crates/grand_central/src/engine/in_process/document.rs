@@ -114,6 +114,12 @@ pub(in crate::engine) struct InForce {
     /// Whether one pick decides a labelled place for a request the engine's call states; a place
     /// charged ahead of its pick is asked behind its `None` ([`FirstAsk::charges_labelled`]).
     pub(super) picks_labelled: bool,
+    /// Whether one pick may decide a retry's place for a request the engine's call states
+    /// ([`super::PoolMembers::pick_retry`]): a profile answers a retry by one
+    /// pick ([`Engine::retries_alone`](crate::engine::Engine::retries_alone)), and the document
+    /// takes no word on a lease and keeps no sample. A single request that is not plain and is held
+    /// to no place pays one test of this word, a retry or not.
+    pub(super) picks_retries: bool,
     /// Whether a made single request is asked a word ahead of its decision. Its decision tests
     /// this word, then its list's ([`PoolMembers::asks_ahead`](super::PoolMembers::asks_ahead)).
     pub(super) asks_ahead: bool,
@@ -555,6 +561,7 @@ impl InForce {
             labels_road: holds_labels || admits,
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
+            picks_retries: !leases_or_samples && engine.some_retry_alone(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
@@ -1083,8 +1090,8 @@ impl InProcess {
     /// on with another standing count (`Engine::keep_from`). Every other stage, a registered one
     /// too, starts empty and hears no word of a lease issued under the standing document; a plugin
     /// hears on through its stage built anew ([`say`]). A list keeps its value under each document
-    /// until it falls ([`LentList`]). While the task updates the stages, a request without a snapshot
-    /// reads the previous one. A joining list can use reports already published to its limits.
+    /// until it falls ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads
+    /// the one before; a list first asked then reads that in its load limits till another is told.
     /// # Invariants
     /// - On return, on this thread, the stages built new have heard every worker standing in the
     ///   registry the program handed ([`Self::set_registry`]): the first decision finds them told.

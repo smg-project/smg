@@ -14,12 +14,12 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{builder::PossibleValuesParser, Args, Parser, Subcommand};
 use gateway_perf::stamp;
 use grand_central_perf::{
     cells::{finished, run_cells, Settings, CELLS_FILE},
     programs::{build_base, build_head, Side},
-    report,
+    report::{self, FailingMetrics, METRICS},
     run::{choose, memory_readable, Counters},
     table::Table,
 };
@@ -128,6 +128,9 @@ struct RunCmd {
     /// A bars file in the place of the harness's own (bars.toml)
     #[arg(long)]
     bars: Option<PathBuf>,
+    /// Comma-separated metrics whose gates fail the run; the verdicts of the others are reported [every gated metric]
+    #[arg(long, value_delimiter = ',', value_parser = metric_keys())]
+    fail_on: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -141,6 +144,9 @@ struct ReportCmd {
     /// The bars file the run was given, where it was given one
     #[arg(long)]
     bars: Option<PathBuf>,
+    /// The `--fail-on` list the run was given, where it was given one
+    #[arg(long, value_delimiter = ',', value_parser = metric_keys())]
+    fail_on: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -148,6 +154,11 @@ struct CellsCmd {
     /// A side's folder, to print its table [the harness's own]
     #[arg(long)]
     dir: Option<PathBuf>,
+}
+
+/// The metrics a run may fail on: those a table is made for.
+fn metric_keys() -> PossibleValuesParser {
+    PossibleValuesParser::new(METRICS.map(|metric| metric.key))
 }
 
 fn absolutize(path: &Path) -> PathBuf {
@@ -202,17 +213,24 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
             .counted_jobs
             .map(|jobs| usize::try_from(jobs).unwrap_or(usize::MAX)),
         cores: cmd.cores.clone(),
+        failing: FailingMetrics::new(cmd.fail_on.clone()),
     })
 }
 
 /// `report`: a finished run's pages again, by its two files. The records say the cells'
 /// order and the run's warnings, so the exit code is the run's own under the same
-/// gates and bars.
+/// gates, bars and failing metrics.
 fn run_report(cmd: &ReportCmd) -> Result<i32> {
-    let (pages, warned) = finished(&cmd.out, cmd.gates.as_deref(), cmd.bars.as_deref())?;
+    let failing = FailingMetrics::new(cmd.fail_on.clone());
+    let (pages, warned) = finished(
+        &cmd.out,
+        cmd.gates.as_deref(),
+        cmd.bars.as_deref(),
+        &failing,
+    )?;
     println!(
-        "{}\n{}\n{}\n{}",
-        pages.numbers, pages.gate, pages.bars, pages.summary
+        "{}\n{}\n{}\n{}\n{}",
+        pages.numbers, pages.gate, pages.bars, pages.summary, pages.failures
     );
     if warned > 0 {
         println!("{warned} cells carry a warning ({CELLS_FILE}): the run failed");
