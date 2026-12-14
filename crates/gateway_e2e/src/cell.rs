@@ -101,8 +101,9 @@ impl HarnessFlag {
         }
     }
 
-    /// The gateway's other words that set what the flag sets: the gateway
-    /// reads its model path as a tokenizer where no tokenizer path is named.
+    /// The gateway's other words for its tokenizer. Beside the harness's
+    /// `--tokenizer-path` the gateway reads none of them as one, so a cell's
+    /// own would be ignored with no warning.
     fn gateway_aliases(self) -> &'static [&'static str] {
         match self {
             Self::OneAttempt => &[],
