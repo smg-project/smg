@@ -47,7 +47,7 @@ use crate::{
     drain::InFlight,
     engine::{self, Engine, NewRequest},
     grpc::KV_TRANSPORT,
-    overrides::{fresh_for_port, WorkerOverrides},
+    overrides::WorkerOverrides,
     script::{self, Answer, MatchedStop},
     stated_load,
 };
@@ -67,19 +67,6 @@ struct AppState {
     /// decode partner's engine would rendezvous, the port the gateway tells
     /// both sides of (`None` on every other worker).
     bootstrap_port: Option<u16>,
-}
-
-impl AppState {
-    fn new(cfg: Arc<Config>, name: &str, bootstrap_port: Option<u16>) -> Self {
-        let (ops, concurrency) = AdminOps::register_http(name);
-        Self {
-            cfg,
-            engine: None,
-            concurrency,
-            ops,
-            bootstrap_port,
-        }
-    }
 }
 
 /// Build the router serving the mock HTTP worker contract.
@@ -170,18 +157,23 @@ pub async fn serve_with_listener_until(
             return;
         }
     };
-    // One simulated engine per listener (i.e. per virtual worker), registered
-    // in the process fleet under `http:<port>` for the oracle and admin API.
-    let name = format!("http:{port}");
-    let overrides = fresh_for_port(port);
     // The count before the name: a fleet list that names the worker finds it.
-    let mut state = AppState::new(cfg, &name, bootstrap_port);
+    let (ops, concurrency, overrides) = AdminOps::register_http(port);
+    let name = ops.name();
     // Held until the worker stops: its name leaves the load routes with it.
-    let _stated = stated_load::register(&name, 1);
-    script::register(&name);
-    if state.cfg.realistic {
-        state.engine = Some(state.ops.start_http_engine(state.cfg.engine_for(&name)));
-    }
+    let _stated = stated_load::register(name, 1);
+    script::register(name);
+    // The oracle and admin API address each listener's engine by the same name.
+    let engine = cfg
+        .realistic
+        .then(|| ops.start_http_engine(cfg.engine_for(name)));
+    let state = AppState {
+        cfg,
+        engine,
+        concurrency,
+        ops,
+        bootstrap_port,
+    };
     // TCP_NODELAY: without it Nagle holds each small SSE frame until the
     // gateway's delayed ACK (~40ms) arrives, which stalls every streamed
     // response on a pooled keep-alive connection and distorts ITL/CPU numbers.
@@ -532,8 +524,10 @@ struct RequestGuard {
 
 impl RequestGuard {
     fn admit(&mut self) {
-        self.state.concurrency.admit();
-        self.admitted = true;
+        if !self.admitted {
+            self.state.concurrency.admit();
+            self.admitted = true;
+        }
     }
 
     async fn admit_canned(&mut self) {
@@ -2001,6 +1995,9 @@ fn next_request_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     format!("mock-http-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
 }
+
+#[cfg(test)]
+mod request_tests;
 
 #[cfg(test)]
 mod tests {

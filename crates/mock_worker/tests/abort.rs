@@ -1,9 +1,9 @@
 //! Drive cancellation on both wires and read the worker's load and aborts.
 
-use std::time::Duration;
+use std::{future::ready, pin::pin, time::Duration};
 
 use anyhow::Context as _;
-use futures::StreamExt;
+use futures::{poll, StreamExt};
 use mock_worker::{
     config::{Config, Role, SchedulerWire},
     engine::{EngineParams, TimingModel},
@@ -17,7 +17,7 @@ use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
 use ts::generate_response::Response as GenResp;
 
 mod common;
-use common::{get_json, start_admin, start_http};
+use common::{get_json, poll_status, start_admin, start_http, wait_for_status};
 
 async fn start(max_running: usize, overhead_ms: f64) -> anyhow::Result<TokenSpeedSchedulerClient> {
     let cfg = Config {
@@ -227,21 +227,22 @@ async fn a_batched_grpc_abort_counts_every_id_and_keeps_the_newest() -> anyhow::
     Ok(())
 }
 
-async fn wait_for_status(
-    http: &reqwest::Client,
-    url: &str,
-    ready: impl Fn(&Value) -> bool,
-) -> anyhow::Result<Value> {
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let status = get_json(http, url).await?;
-            if ready(&status) {
-                return anyhow::Ok(status);
-            }
-        }
-    })
-    .await
-    .with_context(|| format!("waiting for the worker at {url}"))?
+#[tokio::test]
+async fn status_checks_pause_only_after_a_miss() {
+    for first_matches in [true, false] {
+        let mut replies = [first_matches, true].into_iter();
+        let read = || {
+            let reply = replies.next().expect("at most two reads");
+            ready(Ok(json!({ "done": reply })))
+        };
+        let check = poll_status(read, |status| status["done"].as_bool() == Some(true));
+        assert_eq!(poll!(pin!(check)).is_ready(), first_matches);
+        assert_eq!(
+            replies.len(),
+            1,
+            "a second request must wait for the retry delay"
+        );
+    }
 }
 
 async fn pending_generate(base: &str) -> anyhow::Result<TcpStream> {

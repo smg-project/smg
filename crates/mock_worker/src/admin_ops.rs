@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use crate::{
     config::Role,
     engine::{Engine, EngineParams, RECORD_CAPACITY},
+    overrides::{for_port, fresh_for_port, WorkerOverrides},
 };
 
 /// The options of a profiling run, as the gateway sends them: the JSON body
@@ -224,13 +225,29 @@ impl AdminOps {
         registry().register(name)
     }
 
-    // Publish the new listener's counters with its name. An old listener may still drain.
-    pub(crate) fn register_http(name: &str) -> (Arc<Self>, Arc<HttpConcurrency>) {
-        let concurrency = Arc::new(HttpConcurrency::default());
+    // Only the first listener inherits a pending health override. Publish fresh counts
+    // with the name on every bind so a draining listener finishes on its own counter.
+    pub(crate) fn register_http(
+        port: u16,
+    ) -> (Arc<Self>, Arc<HttpConcurrency>, Arc<WorkerOverrides>) {
+        let name = format!("http:{port}");
         let mut all = registry();
-        let ops = all.register(name);
-        ops.listeners().current = Some(Arc::clone(&concurrency));
-        (ops, concurrency)
+        let overrides = if all.by_name.contains_key(&name)
+            || all.by_name.contains_key(&format!("grpc:{port}"))
+        {
+            fresh_for_port(port)
+        } else {
+            for_port(port)
+        };
+        let ops = all.register(&name);
+        let concurrency = ops.start_http_listener();
+        (ops, concurrency, overrides)
+    }
+
+    pub(crate) fn start_http_listener(&self) -> Arc<HttpConcurrency> {
+        let concurrency = Arc::new(HttpConcurrency::default());
+        self.listeners().current = Some(Arc::clone(&concurrency));
+        concurrency
     }
 
     /// The worker called `name`, if the process has one.
@@ -258,21 +275,15 @@ impl AdminOps {
         engine
     }
 
-    pub(crate) fn reset_http_peak(&self) -> Option<&str> {
-        self.listeners().current.as_ref()?.reset_peak();
-        Some(self.name())
-    }
-
-    pub(crate) fn reset_http(&self) -> bool {
+    // A replacement must not split a reset between one listener's engines and another's peak.
+    pub(crate) fn reset_http(&self) -> Option<&str> {
         let listeners = self.listeners();
-        let Some(concurrency) = &listeners.current else {
-            return false;
-        };
+        let concurrency = listeners.current.as_ref()?;
         for engine in &listeners.engines {
             engine.reset();
         }
         concurrency.reset_peak();
-        true
+        Some(self.name())
     }
 
     /// One generation request the worker received (`requests` in the status
@@ -496,6 +507,19 @@ impl AdminOps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unused_port_keeps_its_pending_health_setting() {
+        let _grpc = AdminOps::register("grpc:18103");
+        for (port, serving) in [(18_102, false), (18_102, true), (18_103, true)] {
+            let previous = for_port(port);
+            previous.set_serving(false);
+            let (_, _, current) = AdminOps::register_http(port);
+            assert_eq!(current.serving(), serving, "port {port}");
+            assert!(Arc::ptr_eq(&current, &for_port(port)));
+            assert!(!previous.serving(), "a draining listener keeps its answer");
+        }
+    }
 
     #[test]
     fn aborts_count_every_stop_and_keep_the_newest_ids_in_order() {
