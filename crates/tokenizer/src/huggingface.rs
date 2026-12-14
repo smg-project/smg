@@ -152,9 +152,6 @@ pub struct HuggingFaceTokenizer {
     /// token reaches ByteFallback as its decode spelling, and what it emits
     /// reaches the text unchanged (see [`byte_fallback_text_kept`]).
     byte_runs_modeled: bool,
-    /// Whether no stage behind the decoder's ByteFallback reads U+FFFD (see
-    /// [`replacement_kept`]): only there does the lost-run shortcut run.
-    byte_text_kept: bool,
     /// Whether the stages behind the decoder's ByteFallback are none, `Fuse`,
     /// or `Fuse` then `Strip(" ", 1, 0)` (see [`byte_fallback_text_kept`]):
     /// only there does a stream's end read a run otherwise than the table.
@@ -525,32 +522,6 @@ fn byte_fallback_text_kept(decoder: &DecoderWrapper) -> bool {
         [DecoderWrapper::Fuse(_), last] => is_leading_space_strip(last),
         _ => false,
     }
-}
-
-/// Whether no stage behind the decoder's first ByteFallback (top-level or
-/// in a nested sequence) names U+FFFD (a `Replace` of it, a `Strip` of it):
-/// the replacement characters ByteFallback emits for an invalid run then
-/// reach the text as they are, which the lost-run shortcut streams.
-fn replacement_kept(decoder: &DecoderWrapper) -> bool {
-    fn holds_byte_fallback(decoder: &DecoderWrapper) -> bool {
-        match decoder {
-            DecoderWrapper::ByteFallback(_) => true,
-            DecoderWrapper::Sequence(sequence) => {
-                sequence.get_decoders().iter().any(holds_byte_fallback)
-            }
-            _ => false,
-        }
-    }
-    let DecoderWrapper::Sequence(sequence) = decoder else {
-        return true;
-    };
-    let decoders = sequence.get_decoders();
-    let Some(at) = decoders.iter().position(holds_byte_fallback) else {
-        return true;
-    };
-    decoders[at + 1..]
-        .iter()
-        .all(|stage| serde_json::to_string(stage).is_ok_and(|text| !text.contains('\u{FFFD}')))
 }
 
 /// Whether a stage of `decoder`, at any depth, is a `Strip` with a stop:
@@ -1831,8 +1802,6 @@ impl HuggingFaceTokenizer {
             .is_some_and(spelling_reaches_byte_fallback);
         let byte_run_behind_kept = tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
         let byte_runs_modeled = byte_spellings_read && byte_run_behind_kept;
-        let byte_text_kept =
-            has_byte_fallback && tokenizer.get_decoder().is_none_or(replacement_kept);
         let fails_on_empty_token = tokenizer.get_decoder().is_some_and(fails_on_empty_token);
         // The bound rides on the file's model into the built tokenizer: no
         // copy of the model (see `word_cache`).
@@ -1961,7 +1930,6 @@ impl HuggingFaceTokenizer {
             byte_fallback_values,
             byte_spellings_read,
             byte_runs_modeled,
-            byte_text_kept,
             byte_run_behind_kept,
             fails_on_empty_token,
             byte_token_marked_special,
@@ -2567,8 +2535,6 @@ impl HuggingFaceTokenizer {
             .is_some_and(spelling_reaches_byte_fallback);
         let byte_run_behind_kept = tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
         let byte_runs_modeled = byte_spellings_read && byte_run_behind_kept;
-        let byte_text_kept =
-            has_byte_fallback && tokenizer.get_decoder().is_none_or(replacement_kept);
         let fails_on_empty_token = tokenizer.get_decoder().is_some_and(fails_on_empty_token);
         let byte_level = ByteLevelTable::build(&tokenizer);
         let pieces = PieceTable::build(&tokenizer);
@@ -2611,7 +2577,6 @@ impl HuggingFaceTokenizer {
             byte_fallback_values,
             byte_spellings_read,
             byte_runs_modeled,
-            byte_text_kept,
             byte_run_behind_kept,
             fails_on_empty_token,
             byte_token_marked_special,
@@ -3931,7 +3896,7 @@ impl HuggingFaceTokenizer {
         // A seeded sequence's window is set up in the window step
         // (`full_step_into`): with an empty prefix no shortcut below applies.
         let lost_run =
-            self.byte_text_kept && !eager && self.tainted_run(ids, prefix, *prefix_index);
+            self.has_byte_fallback && !eager && self.tainted_run(ids, prefix, *prefix_index);
         let lost_byte = lost_run && self.byte_fallback_value(token_id).is_some();
         if lost_run
             && (!lost_byte || self.byte_token_marked_special)
@@ -4043,7 +4008,7 @@ impl HuggingFaceTokenizer {
         )? {
             return Ok(FullStep::Written { prefix_mismatch });
         }
-        if self.byte_text_kept && !eager {
+        if self.has_byte_fallback && !eager {
             // Held. A valid character has at most four bytes and a complete
             // one streams at once, so four pending byte tokens are a run that
             // cannot become valid any more, unless they hold a literal U+FFFD
