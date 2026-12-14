@@ -9,7 +9,7 @@ use super::{
         WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
-    metadata::{check_worker_key, DecodingLabels},
+    metadata::{DecodingLabels, WorkerKeyCheck},
 };
 use crate::{
     connection::{
@@ -31,8 +31,8 @@ use crate::{
     registry::event::WorkerSignal,
     settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     worker::{
-        ConstrainedDecoding, EngineDial, HealthCheckConfig, OverloadUpdate, WorkerModels,
-        WorkerSpec, WorkerStatus,
+        ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, WorkerModels, WorkerSpec,
+        WorkerStatus,
     },
 };
 
@@ -51,7 +51,7 @@ pub fn rank_url(base: &str, rank: usize) -> String {
 /// its own ([`ConnectorDefault`]).
 pub struct BasicWorkerBuilder<D = NoConnector> {
     spec: WorkerSpec,
-    discovery_key_check: Result<(), &'static str>,
+    key_check: WorkerKeyCheck,
     /// Resolved health config (router defaults + per-worker overrides).
     /// If not set, falls back to `HealthCheckConfig::default()`.
     health_config: Option<HealthCheckConfig>,
@@ -119,7 +119,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     pub fn from_spec(spec: WorkerSpec) -> Self {
         Self {
             spec,
-            discovery_key_check: Ok(()),
+            key_check: WorkerKeyCheck::default(),
             health_config: None,
             health_endpoint: "/health".to_string(),
             zmq_startup_timeout: None,
@@ -167,7 +167,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         // `from_spec` starts on the built-in breaker config; with the live one
         // the registry's replacement adopts the live breaker and its state.
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
-            builder.discovery_key_check = previous.key_check;
+            builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
             builder
@@ -211,12 +211,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
     /// Detection can add a scheme to a bare address. Only the original can authorize the key.
     pub fn discovery_api_key(mut self, original: &str, key: &str) -> Self {
-        self.discovery_key_check = match self.spec.key_transport() {
-            ConnectionMode::Grpc => EngineDial::for_key(Some(key)).check_grpc(original),
-            mode => check_worker_key(original, Some(mode), true),
-        };
-        self.spec.api_key = self.discovery_key_check.is_ok().then(|| key.to_owned());
-        self
+        self.key_check = WorkerKeyCheck::discovered_at(original);
+        self.api_key(key)
     }
 
     /// Set the worker type (Regular, Prefill, or Decode)
@@ -495,11 +491,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
-        if self.spec.connection_mode == ConnectionMode::Grpc
-            && self.spec.api_key.as_deref() == Some("")
-        {
-            self.spec.api_key = None;
-        }
+        self.key_check.validate(&mut self.spec);
 
         // bootstrap_host is a PD/TCP-disaggregation concept (a host:port peer),
         // so derive it only for transports that carry a host. An ipc:// ZMQ
@@ -534,10 +526,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             discovered_labels: Arc::new(self.discovered_labels),
         };
 
-        let key_check = self
-            .discovery_key_check
-            .and_then(|()| metadata.spec.check_key());
-        let engine_connector = if key_check.is_ok() {
+        let engine_connector = if self.key_check.result().is_ok() {
             self.engine_connector.or_else(D::default_connector)
         } else {
             self.engine_connection = None;
@@ -590,7 +579,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         BasicWorker {
             grpc_dial: Default::default(),
-            key_check,
+            key_check: self.key_check,
             zmq_rank_discovery: self.zmq_rank_discovery,
             kv_engine_id: Arc::new(ArcSwapOption::new(
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
@@ -674,8 +663,54 @@ mod tests {
     type BasicWorkerBuilder = super::BasicWorkerBuilder;
 
     #[test]
-    fn discovery_checks_the_original_scheme_in_either_builder_order() {
+    fn a_rebuild_checks_the_new_key_against_the_original_address() {
         use crate::test_support::NoEngine;
+
+        let grpc = "grpc://worker:50051";
+        let bare = "worker:50051";
+        for (original, first, next, allowed) in [
+            (Some(grpc), "bad ", "valid", true),
+            (None, "bad ", "valid", true),
+            (None, "bad ", "", true),
+            (None, "valid", "bad ", false),
+            (Some(bare), "bad ", "valid", false),
+            (Some(bare), "first", "valid", false),
+            (Some(bare), "", "valid", false),
+            (Some(bare), "first", "", true),
+        ] {
+            let builder = BasicWorkerBuilder::new(grpc).connection_mode(ConnectionMode::Grpc);
+            let initial = match original {
+                Some(address) => builder.discovery_api_key(address, first),
+                None => builder.api_key(first),
+            };
+            let worker: Arc<dyn Worker> = Arc::new(initial.build());
+            let corrected: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::carrying(&worker)
+                    .api_key(next)
+                    .engine_connection(NoEngine)
+                    .build(),
+            );
+            let carried = BasicWorkerBuilder::carrying(&corrected)
+                .engine_connection(NoEngine)
+                .build();
+            for held in [corrected.as_ref(), &carried] {
+                assert_eq!(
+                    held.engine_connection_if_initialized().is_some(),
+                    allowed,
+                    "{original:?}, {first:?} -> {next:?}"
+                );
+                if allowed && !next.is_empty() {
+                    assert_eq!(held.api_key().map(String::as_str), Some(next));
+                } else if original.is_some() || next.is_empty() {
+                    assert!(held.api_key().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_checks_the_original_scheme_in_either_builder_order() {
+        use crate::{test_support::NoEngine, worker::EngineDial};
 
         let grpc = "grpc://worker:50051";
         for (original, key, allowed) in [
@@ -698,6 +733,7 @@ mod tests {
                     .engine_connection(NoEngine)
                     .build();
                 for held in [worker.as_ref(), &rebuilt] {
+                    assert_eq!(EngineDial::for_worker(held).is_ok(), allowed, "{original}");
                     assert_eq!(
                         held.api_key().is_some(),
                         allowed && !key.is_empty(),

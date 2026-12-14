@@ -18,7 +18,6 @@ use tokio::{
 };
 
 pub use super::metadata::WorkerMetadata;
-use super::metadata::UNSENT_KEY;
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
 pub use crate::worker::ConnectionMode;
@@ -39,7 +38,10 @@ use crate::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState},
         resilience::{ResolvedResilience, StatusTables},
     },
-    identity::error::{WorkerError, WorkerResult},
+    identity::{
+        error::{WorkerError, WorkerResult},
+        metadata::WorkerKeyCheck,
+    },
     metrics::writers::{Metrics, WorkerHandles},
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
@@ -1088,12 +1090,20 @@ pub fn tls_policy_guard<W: Worker + ?Sized>(worker: &W) -> Option<PoolTlsPolicyG
 }
 
 impl EngineDial {
-    pub fn for_worker(worker: &dyn Worker) -> Self {
+    /// A refused discovery key is absent from the spec, but still forbids a dial.
+    pub fn for_worker(worker: &dyn Worker) -> Result<Self, &'static str> {
+        let basic = basic_worker(worker);
         let prepare = || {
-            Self::for_key(worker.api_key().map(String::as_str))
-                .with_policy_guard(tls_policy_guard(worker))
+            if let Some(basic) = basic {
+                basic.key_check.result()?;
+            }
+            let dial = Self::for_key(worker.api_key().map(String::as_str))
+                .with_policy_guard(tls_policy_guard(worker));
+            dial.check_grpc(worker.url())?;
+            dial.check_grpc(worker.base_url())?;
+            Ok(dial)
         };
-        match basic_worker(worker) {
+        match basic {
             Some(basic) => basic.grpc_dial.get_or_init(prepare).clone(),
             None => prepare(),
         }
@@ -1159,8 +1169,8 @@ pub(crate) enum ZmqRankDiscovery {
 
 /// Basic worker implementation
 pub struct BasicWorker {
-    pub(crate) grpc_dial: OnceLock<EngineDial>,
-    pub(crate) key_check: Result<(), &'static str>,
+    pub(crate) grpc_dial: OnceLock<Result<EngineDial, &'static str>>,
+    pub(crate) key_check: WorkerKeyCheck,
     pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
     /// The prepared-input capability among the worker's labels, parsed once
@@ -1241,7 +1251,7 @@ impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
             grpc_dial: self.grpc_dial.clone(),
-            key_check: self.key_check,
+            key_check: self.key_check.clone(),
             metadata: self.metadata.clone(),
             zmq_rank_discovery: self.zmq_rank_discovery.clone(),
             prepared_input: self.prepared_input.clone(),
@@ -1499,7 +1509,7 @@ impl BasicWorker {
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
-        if self.key_check.is_err()
+        if self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
@@ -2261,19 +2271,13 @@ impl Worker for BasicWorker {
                     url: self.metadata.spec.url.clone(),
                     reason: reason.to_owned(),
                 };
-                self.key_check.map_err(refused)?;
+                self.key_check.result().map_err(refused)?;
                 let stale_err = || refused(STALE_POOL_TLS_POLICY);
                 if !self.http_client.is_policy_current() {
                     return Err(stale_err());
                 }
                 // OnceCell provides lock-free reads after initialization.
-                // get_or_try_init only acquires internal lock on first call.
-                // The initializer's future is boxed: this method's own future
-                // (boxed once per call by the trait) would otherwise carry the
-                // connect path's whole state machine on every call, although
-                // only the first call per worker runs it. The cold path pays
-                // its allocation once; every later call's future holds a
-                // pointer where it held kilobytes.
+                // Box the first dial so its state machine stays out of each call's trait future.
                 let cell = self.engine_connection.load_full();
                 // A connected worker answers from the cell, with no read of
                 // the failed connects.
@@ -2304,17 +2308,10 @@ impl Worker for BasicWorker {
                             // DP-expanded workers carry a `{base}@{rank}` URL; connect to the base
                             let connected = match &self.engine_connector {
                                 Some(connector) => {
-                                    let dial = EngineDial::for_worker(self);
-                                    let connected = connector
+                                    let dial = EngineDial::for_worker(self).map_err(refused)?;
+                                    connector
                                         .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
-                                        .await;
-                                    if connected.is_ok() && dial.key_unsent() {
-                                        tracing::warn!(
-                                            worker = %self.metadata.redacted_url,
-                                            "{UNSENT_KEY}, connected without a key"
-                                        );
-                                    }
-                                    connected
+                                        .await
                                 }
                                 None => Err(NO_ENGINE_CONNECTOR.to_string()),
                             };

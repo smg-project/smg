@@ -1,3 +1,4 @@
+mod credentials;
 #[cfg(feature = "engine-port")]
 mod policy;
 
@@ -528,32 +529,29 @@ async fn a_keyed_channel_sends_the_key_on_every_call_and_a_bare_one_sends_none()
     );
 }
 
-/// The header is made once, as the channel is, and marked sensitive: h2's
-/// encoder writes it never indexed, and its debug form holds no part of it.
-/// A channel with no key holds none, and an empty key or one a header cannot
-/// carry is no key.
+/// Marking the header sensitive keeps it out of the h2 index and debug output.
 #[test]
 fn the_key_is_made_once_a_channel_and_marked_sensitive() {
-    let dial = EngineDial::default().with_api_key("made-up-key");
-    let keyed = Channel::unconnected_with("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
-        .expect("a plain origin");
-    let made = keyed
-        .shared
-        .authorization
-        .as_ref()
-        .expect("the key's header");
+    let channel = |key| {
+        let dial = EngineDial::for_key(key);
+        Channel::unconnected_with("grpc://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
+    };
+    let keyed = channel(Some("made-up-key")).expect("valid key");
+    let made = keyed.shared.authorization.as_ref().expect("key's header");
     assert!(made.is_sensitive());
     assert!(!format!("{made:?}").contains("made-up-key"), "{made:?}");
-    let bare = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
-        .expect("a plain origin");
-    assert!(bare.shared.authorization.is_none());
-    // An empty key, and keys a gRPC header cannot carry, are no key.
-    for key in ["", "made-up-key ", "made-up-key\t", "made-up\nkey"] {
-        let dial = EngineDial::default().with_api_key(key);
-        let channel =
-            Channel::unconnected_with("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
-                .expect("a plain origin");
-        assert!(channel.shared.authorization.is_none());
+    for key in [None, Some("")] {
+        let bare = channel(key).expect("anonymous");
+        assert!(bare.shared.authorization.is_none());
+    }
+    for key in [
+        "made-up-key ",
+        "made-up-key\t",
+        "made-up\nkey",
+        "made-up\u{7f}",
+    ] {
+        let refused = channel(Some(key)).err().expect("invalid header");
+        assert!(!refused.to_string().contains("made-up"));
     }
 }
 

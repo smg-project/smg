@@ -133,6 +133,45 @@ pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =
 
 pub(crate) const UNSENT_KEY: &str = "the worker's API key cannot travel in a gRPC header";
 
+#[derive(Clone, Default)]
+pub(crate) struct WorkerKeyCheck {
+    original: Option<Arc<str>>,
+    refusal: Option<&'static str>,
+}
+
+impl WorkerKeyCheck {
+    pub(crate) fn discovered_at(address: &str) -> Self {
+        Self {
+            original: Some(Arc::from(address)),
+            refusal: None,
+        }
+    }
+
+    pub(crate) fn validate(&mut self, spec: &mut WorkerSpec) {
+        // A withheld discovery key leaves only its refusal until a caller supplies a new key.
+        let Some(key) = spec.api_key.as_deref() else {
+            return;
+        };
+        let mode = spec.key_transport();
+        if mode == ConnectionMode::Grpc && key.is_empty() {
+            spec.api_key = None;
+            self.refusal = None;
+            return;
+        }
+        let original = self.original.as_deref().map_or(Ok(()), |address| {
+            check_worker_key(address, Some(mode), true)
+        });
+        self.refusal = original.and_then(|()| spec.check_key()).err();
+        if self.original.is_some() && self.refusal.is_some() {
+            spec.api_key = None;
+        }
+    }
+
+    pub(crate) fn result(&self) -> Result<(), &'static str> {
+        self.refusal.map_or(Ok(()), Err)
+    }
+}
+
 impl ConnectionMode {
     /// A gRPC worker with a local key cannot be advertised to hosts that receive no credentials.
     pub fn requires_local_grpc_key(self, key: Option<&str>) -> bool {
@@ -150,20 +189,21 @@ impl EngineDial {
     }
 }
 
+fn check_grpc_header(mode: Option<ConnectionMode>, key: Option<&str>) -> Result<(), &'static str> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    if matches!(mode, None | Some(ConnectionMode::Grpc)) && EngineDial::header_rejects(key) {
+        return Err(UNSENT_KEY);
+    }
+    Ok(())
+}
+
 impl WorkerUpdateRequest {
     /// A bare group can select gRPC ranks even when its plain registration uses HTTP.
     pub fn check_grpc_key(&self, url: &str) -> Result<(), &'static str> {
-        if matches!(
-            ConnectionMode::from_url(url),
-            None | Some(ConnectionMode::Grpc)
-        ) && self
-            .api_key
-            .as_deref()
-            .is_some_and(EngineDial::header_rejects)
-        {
-            return Err(UNSENT_KEY);
-        }
-        Ok(())
+        let mode = ConnectionMode::from_url(url);
+        check_grpc_header(mode, self.api_key.as_deref())
     }
 }
 
@@ -203,7 +243,7 @@ impl WorkerSpec {
         }
     }
 
-    /// Check the transport before probing or reusing a worker connection.
+    /// Check the transport and header before queuing, probing or reusing a connection.
     pub fn check_key(&self) -> Result<(), &'static str> {
         if self.api_key.is_none() {
             return Ok(());
@@ -213,7 +253,7 @@ impl WorkerSpec {
         if let (ConnectionMode::Grpc, Some(base)) = (mode, &self.dp_base_url) {
             check_worker_key(base, Some(ConnectionMode::Grpc), true)?;
         }
-        Ok(())
+        check_grpc_header(Some(mode), self.api_key.as_deref())
     }
 }
 

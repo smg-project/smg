@@ -1384,6 +1384,51 @@ async fn a_keyed_grpc_worker_requires_a_grpc_url_on_post_put_and_patch() {
 }
 
 #[tokio::test]
+async fn malformed_grpc_keys_reach_neither_reservations_nor_jobs() {
+    use openai_protocol::worker::ConnectionMode;
+
+    use crate::app_context::testing::create_test_app_context;
+
+    let context = create_test_app_context();
+    let (queue, mut next) = QueueTest::recording(&context);
+    context.worker_job_queue.set(queue).expect("empty queue");
+    let registry = &context.worker_registry;
+    let service = &context.worker_service;
+    let new = "grpc://new:50051";
+    let live = "grpc://live:50051";
+    let worker = BasicWorkerBuilder::new(live)
+        .connection_mode(ConnectionMode::Grpc)
+        .api_key("working")
+        .build();
+    let id = registry.register(Arc::new(worker)).expect("live worker");
+    for key in ["secret ", "secret\t", "sec\nret", "secret\u{7f}"] {
+        let spec = |url: &str| {
+            let mut spec = worker_spec(url);
+            spec.api_key = Some(key.to_owned());
+            spec
+        };
+        let patch = serde_json::from_value(json!({"api_key": key})).expect("PATCH");
+        for error in [
+            service.create_worker(spec(new)).await.expect_err("POST"),
+            service
+                .replace_worker(id.as_str(), spec(live))
+                .await
+                .expect_err("PUT"),
+            service
+                .update_worker(id.as_str(), patch)
+                .await
+                .expect_err("PATCH"),
+        ] {
+            assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{error}");
+            assert!(error.to_string().contains("gRPC header"), "{error}");
+            assert!(!error.to_string().contains("sec"));
+        }
+        assert!(registry.get_id_by_url_or_reservation(new).is_none());
+        assert!(next().is_none());
+    }
+}
+
+#[tokio::test]
 async fn a_grpc_key_patch_is_checked_before_queueing() {
     use openai_protocol::worker::ConnectionMode;
 

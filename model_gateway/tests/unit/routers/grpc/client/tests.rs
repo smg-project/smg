@@ -1,5 +1,71 @@
+use smg_worker::{identity::basic::Worker, worker::ConnectionMode};
+
 use super::*;
-use crate::routers::grpc::test_engine::mock_engine;
+use crate::routers::{
+    common::retry::is_retryable_response,
+    grpc::{
+        backend_client::{get_backend_client, BackendClient, BasicWorkerBuilder},
+        common::stages::request_execution::start_failure_response,
+        test_engine::{mock_engine, mock_engine_asking},
+        utils::tonic_ext::TonicStatusExt,
+    },
+};
+
+async fn tokenspeed_client(worker: &dyn Worker) -> TokenSpeedSchedulerClient {
+    let client = get_backend_client(worker)
+        .await
+        .expect("dial")
+        .expect("gRPC");
+    let BackendClient::Grpc(GrpcClient::TokenSpeed(client)) = client.as_ref() else {
+        panic!("expected TokenSpeed");
+    };
+    client.clone()
+}
+
+fn assert_generation_failure(status: &tonic::Status, http: u16, retry: bool, sample: Option<u16>) {
+    let response = start_failure_response(
+        status,
+        "execute_single",
+        "Failed to start generation",
+        "start_generation_failed",
+    );
+    assert_eq!(response.status().as_u16(), http, "{status}");
+    assert_eq!(is_retryable_response(&response), retry, "{status}");
+    assert_eq!(status.is_no_answer(), sample.is_none(), "{status}");
+    assert_eq!(status.breaker_status(), sample, "{status}");
+    assert_eq!(status.end_status(), sample.map(|code| (code, true)));
+}
+
+#[tokio::test]
+async fn refused_worker_credentials_are_retryable_upstream_failures() {
+    let (url, engine) = mock_engine_asking("m", "expected").await;
+    let worker = BasicWorkerBuilder::new(url.replacen("http://", "grpc://", 1))
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .api_key("rejected")
+        .build();
+    let client = tokenspeed_client(&worker).await;
+    let Err(refused) = client
+        .generate_framed(tokenspeed_proto::GenerateRequest::default())
+        .await
+    else {
+        panic!("the engine accepted the wrong key");
+    };
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+    let denied = tonic::Status::permission_denied("rejected bearer");
+    let invalid = tonic::Status::invalid_argument("bad input");
+    let refusal = "the worker refused the gateway's credentials";
+    for (status, http, failure, message) in [
+        (refused, 502, true, refusal),
+        (denied, 502, true, refusal),
+        (invalid, 400, false, "bad input"),
+    ] {
+        assert_generation_failure(&status, http, failure, Some(http));
+        assert_eq!(worker.is_breaker_failure(http), failure);
+        assert_eq!(status.client_message(), message);
+    }
+    engine.abort();
+}
 
 #[tokio::test]
 async fn a_retained_grpc_client_cannot_abort_after_its_pool_revokes_plaintext() {
@@ -12,17 +78,6 @@ async fn a_retained_grpc_client_cannot_abort_after_its_pool_revokes_plaintext() 
             http_client::STALE_POOL_TLS_POLICY,
         },
         inference_pool::InferencePoolKey,
-        worker::ConnectionMode,
-    };
-
-    use crate::routers::{
-        common::retry::is_retryable_response,
-        grpc::{
-            backend_client::{get_backend_client, BackendClient, BasicWorkerBuilder},
-            common::stages::request_execution::start_failure_response,
-            test_engine::mock_engine_asking,
-            utils::tonic_ext::TonicStatusExt,
-        },
     };
 
     for key in [Some("worker-key"), None] {
@@ -42,13 +97,7 @@ async fn a_retained_grpc_client_cannot_abort_after_its_pool_revokes_plaintext() 
             builder = builder.api_key(key);
         }
         let worker = builder.build();
-        let client = get_backend_client(&worker)
-            .await
-            .expect("dial")
-            .expect("gRPC");
-        let BackendClient::Grpc(GrpcClient::TokenSpeed(client)) = client.as_ref() else {
-            panic!("expected TokenSpeed");
-        };
+        let client = tokenspeed_client(&worker).await;
         let abort = || client.clone().abort_for_drop("dropped".to_owned());
         abort().await.expect("the engine accepts the abort");
         registry.replace(HashMap::new());
@@ -71,17 +120,7 @@ async fn a_retained_grpc_client_cannot_abort_after_its_pool_revokes_plaintext() 
             (&unavailable, 503, true, Some(503)),
             (&rejected, 400, false, Some(400)),
         ] {
-            let response = start_failure_response(
-                status,
-                "execute_single",
-                "Failed to start generation",
-                "start_generation_failed",
-            );
-            assert_eq!(response.status().as_u16(), http, "{status}");
-            assert_eq!(is_retryable_response(&response), retry, "{status}");
-            assert_eq!(status.is_no_answer(), sample.is_none(), "{status}");
-            assert_eq!(status.breaker_status(), sample, "{status}");
-            assert_eq!(status.end_status(), sample.map(|code| (code, true)));
+            assert_generation_failure(status, http, retry, sample);
         }
         assert_eq!(error.code(), tonic::Code::Unavailable);
         engine.abort();

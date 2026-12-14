@@ -50,11 +50,11 @@ use tonic::{
         http::{
             header::{HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT},
             uri::{Authority, Uri},
-            Request, Response, Version,
+            HeaderMap, Request, Response, Version,
         },
         Body as _, Bytes, Service,
     },
-    ConnectError,
+    Code, ConnectError,
 };
 use tracing::{debug, info};
 
@@ -197,12 +197,8 @@ pub async fn connect_channel_with_timeout(
     connect_channel_with(endpoint, connect_timeout, &EngineDial::default()).await
 }
 
-/// Same as [`connect_channel_with_timeout`], with what the dial brings
-/// beside the address: a worker's API key in `dial` rides every call of the
-/// channel as `authorization: Bearer KEY`, the header made once here
-/// ([`EngineDial::with_api_key`] keeps no key that is empty or that a header
-/// cannot carry). A key that is no valid header value all the same is
-/// refused before the dial, in words that hold no part of it.
+/// Like [`connect_channel_with_timeout`], with one sensitive bearer header for every call.
+/// An empty key clears it. An invalid key fails before dialing without exposing the key.
 pub async fn connect_channel_with(
     endpoint: &str,
     connect_timeout: Duration,
@@ -274,6 +270,23 @@ pub fn policy_refusal(status: &tonic::Status) -> Option<&'static str> {
     sources(status).find_map(|error| error.downcast_ref::<PolicyRefusal>().map(|cause| cause.0))
 }
 
+/// A worker can echo the gateway's credential in a refusal, including in stream trailers.
+pub fn credential_refusal(code: Code) -> Option<&'static str> {
+    matches!(code, Code::Unauthenticated | Code::PermissionDenied)
+        .then_some("the worker refused the gateway's credentials")
+}
+
+fn redact_grpc_status(fields: &mut HeaderMap) -> bool {
+    let Some(status) = fields.get(&GRPC_STATUS) else {
+        return false;
+    };
+    if let Some(message) = credential_refusal(Code::from_bytes(status.as_bytes())) {
+        fields.insert("grpc-message", HeaderValue::from_static(message));
+        fields.remove("grpc-status-details-bin");
+    }
+    true
+}
+
 /// The client gets a local dial or policy failure without the peer address kept for logs.
 pub fn dial_failure_without_peer(status: &tonic::Status) -> Option<&str> {
     sources(status)
@@ -339,7 +352,8 @@ impl Channel {
         connect_timeout: Duration,
         dial: &EngineDial,
     ) -> Result<Self, BoxError> {
-        let shared = Shared::unconnected(endpoint, connect_timeout, dial.api_key())?;
+        let key = checked_key(dial)?.map(Arc::as_ref);
+        let shared = Shared::unconnected(endpoint, connect_timeout, key)?;
         Ok(Self::from_shared(shared, dial))
     }
 
@@ -395,16 +409,24 @@ fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
     Ok(Uri::from_parts(parts)?)
 }
 
+const INVALID_KEY: &str = "the worker's API key is not a valid header value";
+
+pub(crate) fn checked_key(dial: &EngineDial) -> Result<Option<&Arc<str>>, &'static str> {
+    if dial.key_unsent() {
+        return Err(INVALID_KEY);
+    }
+    Ok(dial.shared_api_key())
+}
+
 /// `key` as an `authorization` header value, `Bearer KEY`, as an HTTP
 /// worker's key goes on every request to it, marked sensitive. The error
 /// names no part of the key.
 fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
-    const INVALID: &str = "the worker's API key is not a valid header value";
     // A field value ends in no space or tab (RFC 9113 8.2.1).
     if key.ends_with([' ', '\t']) {
-        return Err(INVALID.into());
+        return Err(INVALID_KEY.into());
     }
-    let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| INVALID)?;
+    let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| INVALID_KEY)?;
     value.set_sensitive(true);
     Ok(value)
 }
@@ -539,8 +561,8 @@ async fn exchange(
     })
     .await?
     .map_err(|e| end.failure(e))?;
-    let (parts, stream) = head.into_parts();
-    if stream.is_end_stream() || parts.headers.contains_key(&GRPC_STATUS) {
+    let (mut parts, stream) = head.into_parts();
+    if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
     Ok(Response::from_parts(parts, RecvBody { stream, write, end }))
@@ -726,7 +748,10 @@ impl http_body::Body for RecvBody {
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         match ready!(this.stream.poll_trailers(cx)).map_err(|e| this.end.failure(e))? {
-            Some(trailers) => Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
+            Some(mut trailers) => {
+                redact_grpc_status(&mut trailers);
+                Poll::Ready(Some(Ok(Frame::trailers(trailers))))
+            }
             None => Poll::Ready(None),
         }
     }

@@ -328,11 +328,13 @@ impl PreparedEncodeItem {
                         Err(STALE_POOL_TLS_POLICY.to_string())
                     }
                     EncodeTarget::Grpc => {
-                        let endpoint = worker.base_url();
-                        let dial = EngineDial::for_worker(worker);
-                        dial.check_grpc(worker.url())?;
-                        dial.check_grpc(endpoint)?;
-                        send_tokenspeed_encode_rpc(endpoint, dial, request, count).await
+                        send_tokenspeed_encode_rpc(
+                            worker.base_url(),
+                            EngineDial::for_worker(worker)?,
+                            request,
+                            count,
+                        )
+                        .await
                     }
                     EncodeTarget::Zmq { rendezvous } => {
                         send_tokenspeed_encode_frame(worker, &rendezvous, request, count).await

@@ -1526,7 +1526,7 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
     let connected = match worker.engine_connector() {
         Some(connector) => {
             let runtime = worker.metadata().spec.runtime_type;
-            let dial = EngineDial::for_worker(worker);
+            let dial = EngineDial::for_worker(worker)?;
             connector
                 .connect_grpc_with(&grpc_base_url(worker.base_url()), runtime, &dial)
                 .await

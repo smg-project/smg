@@ -1124,7 +1124,7 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     let response = client
         .encode(request)
         .await
-        .map_err(|e| format!("encode RPC to {} failed: {}", shown(), e.message()))?;
+        .map_err(|e| format!("encode RPC to {} failed: {}", shown(), e.client_message()))?;
     if !response.accepted {
         return Err(format!(
             "encode worker {} did not accept the request",

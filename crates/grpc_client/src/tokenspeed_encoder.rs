@@ -19,7 +19,7 @@ use tonic::Request;
 use tracing::{debug, warn};
 
 use crate::{
-    channel::{Channel, Shared, DEFAULT_CONNECT_TIMEOUT},
+    channel::{checked_key, Channel, Shared, DEFAULT_CONNECT_TIMEOUT},
     BoxedTraceInjector, NoopTraceInjector,
 };
 
@@ -91,6 +91,7 @@ impl TokenSpeedEncoderClient {
         endpoint: &str,
         dial: &EngineDial,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let key = checked_key(dial)?;
         let pick = |pool: &[Arc<Shared>]| {
             let index = ENCODE_CONN_CURSOR.fetch_add(1, Ordering::Relaxed) % pool.len();
             Channel::from_shared(Arc::clone(&pool[index]), dial)
@@ -99,12 +100,12 @@ impl TokenSpeedEncoderClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pool) = cache.get(endpoint) {
-            if pool.api_key.as_ref() == dial.shared_api_key() {
+            if pool.api_key.as_ref() == key {
                 return Ok(Self::from_channel(pick(&pool.channels)));
             }
         }
         let channels = (0..ENCODE_CONNS_PER_ENDPOINT)
-            .map(|_| Shared::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT, dial.api_key()))
+            .map(|_| Shared::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT, key.map(Arc::as_ref)))
             .collect::<Result<Vec<_>, _>>()?;
         let channel = pick(&channels);
         debug!(
@@ -112,7 +113,7 @@ impl TokenSpeedEncoderClient {
             channel.peer()
         );
         let client = Self::from_channel(channel);
-        let api_key = dial.shared_api_key().cloned();
+        let api_key = key.cloned();
         cache.insert(endpoint.to_string(), KeyedPool { api_key, channels });
         Ok(client)
     }
@@ -160,6 +161,33 @@ impl TokenSpeedEncoderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_malformed_key_neither_uses_nor_replaces_an_encoder_pool() {
+        let endpoint = "grpc://encoder-invalid-key:50051";
+        for existing in [None, Some(""), Some("working")] {
+            if let Some(key) = existing {
+                TokenSpeedEncoderClient::connect_cached_with(
+                    endpoint,
+                    &EngineDial::for_key(Some(key)),
+                )
+                .await
+                .expect("initial pool");
+            }
+            let dial = EngineDial::for_key(Some("made-up-key "));
+            let refused = TokenSpeedEncoderClient::connect_cached_with(endpoint, &dial)
+                .await
+                .err()
+                .expect("invalid header");
+            assert!(!refused.to_string().contains("made-up"));
+            let cache = channel_cache().lock().expect("encoder pools");
+            let held = cache
+                .get(endpoint)
+                .map(|pool| pool.api_key.as_deref().unwrap_or_default());
+            assert_eq!(held, existing);
+        }
+        TokenSpeedEncoderClient::forget_cached(endpoint);
+    }
 
     #[tokio::test]
     async fn the_pool_shares_the_workers_key_until_it_changes() {
