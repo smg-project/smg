@@ -78,10 +78,10 @@ fn an_audit_names_the_audited_profile_as_the_standing_bindings_shadow() {
     AppliedSpec::validate(&unbound).expect("the composed spec runs");
 }
 
-/// A pair names its shadows by side, for the sides whose profile differs,
-/// and a binding whose twin names the standing profile again takes none.
-/// A profile under another name that states what the standing one states
-/// is the standing profile again.
+/// Rows: an audit of [`PAIRED`] and the shadows of its pair by side. A side
+/// is shadowed where the audit names or defines it otherwise, so the audit
+/// promoted names each side as the audited spec does. A binding whose twin
+/// names the standing profile again takes none.
 #[test]
 fn a_pair_takes_the_audits_profiles_by_side_and_an_unchanged_binding_none() {
     let standing = read(PAIRED);
@@ -91,36 +91,27 @@ fn a_pair_takes_the_audits_profiles_by_side_and_an_unchanged_binding_none() {
             "  later:\n    filter: [healthy]\n    pick: round-robin\n",
         )
         .replace("decode: dec }", "decode: later }");
-    let prefill_alone = renamed.replace(
-        "  pre:\n    filter: [healthy]\n    pick: round-robin\n",
-        "  pre:\n    filter: [healthy]\n    pick: random\n",
-    );
-    let composed = composed(&standing, &read(&prefill_alone)).expect("an audit");
-    let sides = |binding: &BindingSpec| match &binding.shadow {
-        Some(ShadowSpec::Sides(sides)) => sides.clone(),
-        other => panic!("a pair's shadows by side: {other:?}"),
+    let random_prefill = |document: &str| {
+        document.replace(
+            "  pre:\n    filter: [healthy]\n    pick: round-robin\n",
+            "  pre:\n    filter: [healthy]\n    pick: random\n",
+        )
     };
-    assert_eq!(
-        sides(&composed.bindings[0]),
-        BTreeMap::from([("prefill".to_owned(), "audit/pre".to_owned())])
-    );
-    assert_eq!(composed.bindings[1].shadow, None);
-    assert!(!composed.profiles.contains_key("audit/later"));
-    AppliedSpec::validate(&composed).expect("the composed spec runs");
-
-    let both = prefill_alone.replace(
-        "  later:\n    filter: [healthy]\n    pick: round-robin\n",
-        "  later:\n    filter: [healthy]\n    pick: random\n",
-    );
-    let composed = super::composed(&standing, &read(&both)).expect("an audit");
-    assert_eq!(
-        sides(&composed.bindings[0]),
-        BTreeMap::from([
-            ("decode".to_owned(), "audit/later".to_owned()),
-            ("prefill".to_owned(), "audit/pre".to_owned()),
-        ])
-    );
-    AppliedSpec::validate(&composed).expect("the composed spec runs");
+    let decode = ("decode", "audit/later");
+    let prefill = ("prefill", "audit/pre");
+    for (audited, shadows) in [
+        (renamed.clone(), vec![decode]),
+        (random_prefill(PAIRED), vec![prefill]),
+        (random_prefill(&renamed), vec![decode, prefill]),
+    ] {
+        let composed = composed(&standing, &read(&audited)).expect("an audit");
+        let shadows = shadows.into_iter();
+        let shadows = shadows.map(|(side, copy)| (side.to_owned(), copy.to_owned()));
+        let expected = Some(ShadowSpec::Sides(shadows.collect()));
+        assert_eq!(composed.bindings[0].shadow, expected, "{audited}");
+        assert_eq!(composed.bindings[1].shadow, None, "{audited}");
+        AppliedSpec::validate(&composed).expect("the composed spec runs");
+    }
 }
 
 /// An audit changes nothing a live decision reads: each refusal names the
@@ -235,7 +226,7 @@ fn an_audit_of_another_encode_profile_is_refused_at_the_bindings_profile_key() {
         (path.as_str(), said.as_str()),
         (
             "bindings[0].profile.encode",
-            "bindings[0].profile.encode: the encode side takes no shadow: an audit runs no other encode profile"
+            "bindings[0].profile.encode: the encode side takes no shadow: an audit runs the standing encode profile under its name"
         )
     );
 }
