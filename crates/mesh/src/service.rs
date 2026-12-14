@@ -1007,16 +1007,12 @@ fn keep_held_alias(held: Option<&NodeState>, entry: &mut NodeState) {
 }
 
 /// Nothing a pod said counts after its end: its discovery retires Down with no
-/// alias at the next version, and a deletion ends a live member under its name.
-/// A discovery away from the pod's socket is another pod's and stands.
+/// alias at the next version, even if already Down, since only that version voids
+/// a join's reply. A deletion ends a live member under its name. A discovery away
+/// from the pod's socket is another pod's and stands.
 fn pod_ended(own: Option<&NodeState>, held: &NodeState, replaced: bool) -> Option<NodeState> {
     let ends = if is_discovered(held) {
-        let at_pod = pod_socket(own, &held.name, Some(held)) == Some(held.address.as_str());
-        let aliased = held
-            .metadata
-            .get(DISCOVERED)
-            .is_some_and(|alias| !alias.is_empty());
-        at_pod && (status_of(held) != NodeStatus::Down || aliased)
+        pod_socket(own, &held.name, Some(held)) == Some(held.address.as_str())
     } else {
         !replaced && is_live(held)
     };

@@ -1195,11 +1195,11 @@ mod membership_rule {
                 }),
                 "---wwwwww",
             ),
-            ("a deleted pod", Box::new(ended(None, deleted)), "ww--ww-w-"),
+            ("a deleted pod", Box::new(ended(None, deleted)), "ww--wwww-"),
             (
                 "a deleted pod seen ready here",
                 Box::new(ended(Some(POD), deleted)),
-                "ww--ww-w-",
+                "ww--wwww-",
             ),
             (
                 "a deleted pod seen ready elsewhere",
@@ -1209,7 +1209,7 @@ mod membership_rule {
             (
                 "a replacement pod",
                 Box::new(ended(None, replaced)),
-                "----ww-w-",
+                "----wwww-",
             ),
             (
                 "a replacement pod seen ready elsewhere",
@@ -1336,6 +1336,25 @@ mod membership_rule {
                 confirm(&state, &replacement, "new", POD);
                 assert_eq!(state.read()["r1"].metadata[DISCOVERED], b"new", "{case}");
             }
+        }
+    }
+
+    /// A join probe keeps no report, so the discovery's next version voids its reply.
+    #[test]
+    fn a_pods_end_voids_a_join_reply_while_its_discovery_is_down() {
+        type End = fn(&MemberTable);
+        let deleted: End = |members| drop(members.pod_deleted("r1"));
+        let replaced: End = |members| members.pod_replaced("r1");
+        for (end, ending) in [(deleted, "deleted"), (replaced, "replaced")] {
+            let (state, members, _) = watched_pod();
+            members.pod_deleted("r1");
+            let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
+            let pending = Probe::join(&seed, &state.read());
+            end(&members);
+            let old = answer("r1", POD, NodeStatus::Alive);
+            let late = GossipController::record_in_table(&state, "m", &pending, &old);
+            assert!(late.is_none(), "{ending}");
+            assert_eq!(state.read()["r1"].status(), NodeStatus::Down, "{ending}");
         }
     }
 

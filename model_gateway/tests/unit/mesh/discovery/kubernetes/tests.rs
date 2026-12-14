@@ -1068,3 +1068,81 @@ fn this_gateways_own_pod_leaves_its_name_to_a_namesake() {
         assert_eq!(held, [at_green.clone(), at_green.clone()]);
     }
 }
+
+fn table_with_this_gateway_at(address: &str) -> ClusterState {
+    let state = ClusterState::default();
+    let this_gateway = NodeState {
+        name: "this-gateway".into(),
+        address: address.into(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        ..NodeState::default()
+    };
+    state
+        .write()
+        .insert(this_gateway.name.clone(), this_gateway);
+    state
+}
+
+/// A holder whose socket turns into this gateway's own ends there, so its namesake takes the name.
+#[test]
+fn a_holder_seen_at_this_gateways_own_socket_hands_its_name_on() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let mut blue_at_own = blue.clone();
+    blue_at_own.metadata.annotations = None;
+    for last in [Apply(blue_at_own.clone()), Delete(blue_at_own)] {
+        let state = table_with_this_gateway_at("10.1.0.1:7000");
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        for event in [Apply(blue.clone()), Apply(green.clone()), last] {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        let held = state.read()["r1"].clone();
+        assert_eq!(
+            (status_of(&held), held.address.as_str()),
+            (NodeStatus::Alive, "10.1.0.2:7100")
+        );
+    }
+}
+
+/// An alias bound at a waiting namesake's socket names an earlier pod, so it ends when the namesake takes the name.
+#[test]
+fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let mut green_before = green.clone();
+    green_before.metadata.uid = Some("uid-green-before".into());
+    let state = table_with_this_gateway_at("10.9.0.9:7000");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    routers.apply_router_event(&Apply(blue.clone()), &config, &table, 7000);
+    let alias = NodeState {
+        name: "r1".into(),
+        address: "10.1.0.2:7100".into(),
+        status: NodeStatus::Down as i32,
+        version: 5,
+        metadata: HashMap::from([("discovered".to_owned(), b"old".to_vec())]),
+    };
+    let old = NodeState {
+        name: "old".into(),
+        address: "10.1.0.3:7100".into(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        ..NodeState::default()
+    };
+    state
+        .write()
+        .extend([("r1".into(), alias), ("old".into(), old)]);
+    for event in [Apply(green_before), Apply(green), Delete(blue)] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let held = state.read()["r1"].clone();
+    assert_eq!(
+        (status_of(&held), held.address.as_str()),
+        (NodeStatus::Alive, "10.1.0.2:7100")
+    );
+    assert!(held.metadata["discovered"].is_empty());
+}

@@ -228,8 +228,16 @@ impl RouterPods {
             return;
         };
         let socket = pod_socket(pod, name, config, default_mesh_port);
-        // This gateway's own pod is never written, so it holds no name.
+        // This gateway's own pod is never written, so it holds no name. A pod
+        // whose socket turns into this gateway's own ends as if deleted.
         if socket.is_some_and(|socket| members.is_own_address(&socket.to_string())) {
+            if self.by_name.get(name).is_some_and(|held| held.uid == *uid) {
+                self.withdraw(name, config, members, default_mesh_port);
+            } else if let Some(holder) = self.by_name.get_mut(name) {
+                holder
+                    .namesakes
+                    .retain(|seen| seen.metadata.uid.as_ref() != Some(uid));
+            }
             return;
         }
         let namespace = &pod.metadata.namespace;
@@ -303,7 +311,7 @@ impl RouterPods {
     }
 
     /// Ends the pod that holds `name`. Its namesakes are seen again in order,
-    /// so the first takes the name.
+    /// so the first takes the name as a new pod of that name.
     fn withdraw(
         &mut self,
         name: &str,
@@ -317,6 +325,9 @@ impl RouterPods {
             .map(|pod| pod.namesakes)
             .unwrap_or_default();
         log_pod_change(name, members.pod_deleted(name));
+        if !namesakes.is_empty() {
+            members.pod_replaced(name);
+        }
         for pod in namesakes {
             self.apply_router_event(&Event::Apply(pod), config, members, default_mesh_port);
         }
