@@ -13,6 +13,7 @@ mod backends;
 mod fence;
 mod lost_records;
 mod named_leave;
+mod restarts_on_file;
 mod synced_first;
 mod transitions;
 mod uncertain_writes;

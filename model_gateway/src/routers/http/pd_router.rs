@@ -615,14 +615,14 @@ impl PDRouter {
         headers: Option<Vec<(String, String)>>,
         max_payload_size: usize,
     ) -> Response {
-        let url = format!("{}/{endpoint}", worker.http_base_url());
+        let url = worker.endpoint_url(endpoint);
         let mut request_builder = worker.http_client().get(&url);
 
         // A public route outside the auth middleware: the allow-listed caller
-        // headers go as they are and nothing is added (a configured worker key
-        // here would authenticate an anonymous caller as the worker). The rest
-        // stays behind, the caller's `accept-encoding` among them: the worker
-        // reads the client factory's `identity`.
+        // headers go as they are and no worker key is added (it would authenticate
+        // an anonymous caller as the worker); the address's userinfo and query go
+        // too. The rest stays behind, the caller's `accept-encoding` among them:
+        // the worker reads the client factory's `identity`.
         if let Some(headers) = headers {
             for (name, value) in headers {
                 if header_utils::should_forward_request_header(&name) {
@@ -4306,26 +4306,29 @@ impl RouterTrait for PDRouter {
             let placed = match selected {
                 Ok(placed) => placed,
                 Err(miss) => {
-                    // A miss that says nothing keeps the answer below and
-                    // reads no pool for it, as the gateway's own selection
-                    // never did. The engine's word is judged with no shed,
-                    // since the count judges no pool's load: a prefill pool
-                    // nobody is in keeps the answer below too.
-                    let judged = (miss != SingleMiss::UNSAID).then(|| {
+                    // Counts judge no pool load. A classic miss needs no pool read.
+                    let judged = if miss == SingleMiss::UNSAID {
+                        None
+                    } else {
                         let prefills = placement::candidates(
                             &self.worker_registry,
                             model_id,
                             RoutingPool::HttpPrefill,
                             None,
                         );
-                        placement::miss_failure(miss, prefills.as_slice(), model_id, false)
-                    });
+                        Some(placement::classify_miss(
+                            miss,
+                            prefills.as_slice(),
+                            model_id,
+                            false,
+                        ))
+                    };
                     return match judged {
-                        Some(
+                        Some(placement::MissVerdict::Other(
                             PlacementFailure::NoPlanBound(refusal)
                             | PlacementFailure::DecisionFailed(refusal)
                             | PlacementFailure::Refused(refusal),
-                        ) => self.report_refusal(
+                        )) => self.report_refusal(
                             "PDRouter::route_messages_count_tokens",
                             model_id,
                             refusal,
@@ -5748,15 +5751,15 @@ mod tests {
     /// it, not as an error object of the gateway's own.
     #[tokio::test]
     async fn a_proxied_get_relays_the_workers_refusal() {
-        let app = axum::Router::new().fallback(axum::routing::any(|| async {
+        let app = axum::Router::new().fallback(|req: Request| async move {
+            assert_eq!(req.uri(), "/get_server_info?token=v");
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(RETRY_AFTER, "7")],
                 r#"{"error":"busy"}"#,
             )
-        }));
-        let worker = ready_prefill_worker(spawn_stub(app).await);
-
+        });
+        let worker = ready_prefill_worker(format!("{}?token=v", spawn_stub(app).await));
         let response =
             PDRouter::proxy_to_worker(&worker, "get_server_info", None, usize::MAX).await;
 
@@ -7468,13 +7471,7 @@ mod tests {
         }
     }
 
-    /// The health-generate probe names the pair it tried with each address
-    /// masked, whether a side answers, answers an error or refuses the
-    /// connection: a worker registered with a password and a token in its
-    /// query is named by its scheme, host and port, and a refused
-    /// connection's entry carries the transport's reason without the
-    /// request's address. The route is public. The stubs answer every path:
-    /// the probe's route joins such an address after its query.
+    /// The public probe masks both addresses even when a connection fails.
     #[tokio::test]
     async fn health_generate_names_the_pair_it_tried_with_masked_addresses() {
         async fn probe(prefill: &str, decode: &str) -> (StatusCode, String) {
@@ -7495,7 +7492,11 @@ mod tests {
             (status, String::from_utf8(body.to_vec()).unwrap())
         }
         let answering = |status: StatusCode| {
-            spawn_stub(axum::Router::new().fallback(move || async move { status }))
+            let answer = move |req: Request| async move {
+                assert_eq!(req.uri().query(), Some("token=s3cret"));
+                status
+            };
+            spawn_stub(axum::Router::new().route("/health_generate", axum::routing::get(answer)))
         };
         let (healthy_prefill, healthy_decode) = (
             answering(StatusCode::OK).await,

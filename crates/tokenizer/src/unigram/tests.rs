@@ -5,7 +5,7 @@
 //! touches, the added tokens, the frame, and the configurations the encoder
 //! declines.
 
-use std::cell::Cell;
+use std::{cell::Cell, ops::RangeInclusive};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -86,13 +86,14 @@ const TEXTS: &[&str] = &[
 ];
 
 /// A precompiled character map of `entries` (a text and what it becomes) as
-/// a tokenizer file carries it: the size of the trie in bytes, the trie,
+/// a tokenizer file carries it (an entry may be any bytes, a part of a
+/// character too): the size of the trie in bytes, the trie,
 /// then the replacements, each ended by a zero byte. The trie is a double
 /// array laid out the plain way: the node of every prefix of an entry has a
 /// block of 256 units of its own, one for each byte that may follow it, and
 /// the first unit of the block holds the place of the replacement when the
 /// prefix is a whole entry.
-fn character_map(entries: &[(&str, &str)]) -> String {
+fn character_map<K: AsRef<[u8]>>(entries: &[(K, &str)]) -> String {
     const HAS_VALUE: u32 = 1 << 8;
     const VALUE: u32 = 1 << 31;
     let unit_of = |value: usize| u32::try_from(value).expect("a small character map");
@@ -100,8 +101,9 @@ fn character_map(entries: &[(&str, &str)]) -> String {
     // block `n + 1`.
     let mut prefixes: Vec<&[u8]> = vec![&[]];
     for (from, _) in entries {
+        let from = from.as_ref();
         for end in 1..=from.len() {
-            let prefix = &from.as_bytes()[..end];
+            let prefix = &from[..end];
             if !prefixes.contains(&prefix) {
                 prefixes.push(prefix);
             }
@@ -126,7 +128,7 @@ fn character_map(entries: &[(&str, &str)]) -> String {
         };
         let block = block_of(prefix);
         units[at] = unit_of(at ^ block) << 10 | byte;
-        if let Some((_, to)) = entries.iter().find(|(from, _)| from.as_bytes() == *prefix) {
+        if let Some((_, to)) = entries.iter().find(|(from, _)| from.as_ref() == *prefix) {
             units[at] |= HAS_VALUE;
             units[block] = VALUE | unit_of(replacements.len());
             replacements.extend_from_slice(to.as_bytes());
@@ -519,6 +521,392 @@ fn a_long_piece_is_asked_only_where_its_first_byte_stands() {
 }
 
 #[test]
+fn pieces_of_30_to_34_bytes_encode_as_the_library_does() {
+    // Pieces of 30 to 34 bytes of `b`: where each starts, ends a word, and
+    // ends one byte short of a word's end, the paths are the library's.
+    let mut definition = definition();
+    let vocabulary = definition["model"]["vocab"]
+        .as_array_mut()
+        .expect("the vocabulary of the definition");
+    for (len, score) in [(30, -6.5), (31, -6.6), (32, -6.7), (33, -6.8), (34, -6.9)] {
+        vocabulary.push(json!(["b".repeat(len), score]));
+    }
+    let (library, ours) = pair(&definition);
+    for len in 28..=36 {
+        for text in [
+            "b".repeat(len),
+            format!("a{}", "b".repeat(len)),
+            format!("{}c", "b".repeat(len)),
+        ] {
+            assert_eq!(
+                direct_ids(&ours, &text, true),
+                library_ids(&library, &text, true),
+                "{len} of `b`"
+            );
+        }
+    }
+}
+
+#[test]
+fn texts_of_one_kind_throughout_encode_as_the_library_does() {
+    // One character, spaces alone, characters no piece covers, the marker,
+    // and one piece over and over: each in a run of every length to 70.
+    let (library, ours) = pair(&definition());
+    for unit in ["a", " ", "\u{6587}", "\u{1f600}", MARKER, "ca", "abc"] {
+        for count in 0..=70 {
+            let text = unit.repeat(count);
+            assert_eq!(
+                direct_ids(&ours, &text, true),
+                library_ids(&library, &text, true),
+                "{count} of {unit:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_text_no_piece_of_its_length_starts_and_ends_like_is_not_asked() {
+    // `aa` is a piece and `aaa` is not, nor any piece of three bytes that
+    // starts with `a` and ends with `aa`: a word of `a` asks the model for
+    // `a` and `aa` at each `a`, not for `aaa`.
+    let library = library(&definition());
+    let Ok(encoder) = UnigramEncoder::from_tokenizer(&*library) else {
+        panic!("the encoder takes the definition");
+    };
+    let ModelWrapper::Unigram(model) = library.get_model() else {
+        panic!("the model of the definition is Unigram");
+    };
+    let word = format!("{MARKER}{}", "a".repeat(2000));
+    let asked = Cell::new(0_usize);
+    let (mut best, mut ids) = (Vec::new(), Vec::new());
+    encoder.best_path(
+        |text| {
+            asked.set(asked.get() + 1);
+            model.token_to_id(text)
+        },
+        &word,
+        &mut best,
+        &mut ids,
+    );
+    assert_eq!(ids, library_ids(&library, &word[MARKER.len()..], false));
+    assert!(asked.get() <= 2 * 2001, "{} texts asked", asked.get());
+}
+
+#[test]
+fn a_run_of_unknown_characters_no_piece_starts_like_is_not_asked() {
+    // No piece starts with the first byte of `文`: the run of them is one
+    // unknown piece, and its text is not asked of the model.
+    let library = library(&definition());
+    let Ok(encoder) = UnigramEncoder::from_tokenizer(&*library) else {
+        panic!("the encoder takes the definition");
+    };
+    let ModelWrapper::Unigram(model) = library.get_model() else {
+        panic!("the model of the definition is Unigram");
+    };
+    let run = "\u{6587}".repeat(100);
+    let word = format!("{MARKER}{run}");
+    let asked = std::cell::RefCell::new(Vec::new());
+    let (mut best, mut ids) = (Vec::new(), Vec::new());
+    encoder.best_path(
+        |text| {
+            asked.borrow_mut().push(text.to_owned());
+            model.token_to_id(text)
+        },
+        &word,
+        &mut best,
+        &mut ids,
+    );
+    assert_eq!(ids, library_ids(&library, &run, false));
+    assert!(!asked.borrow().contains(&run), "{:?}", asked.borrow());
+}
+
+#[test]
+fn every_piece_is_a_candidate_where_it_starts() {
+    // Pieces of every first byte length, of 1 to 40 bytes and around 64,
+    // 256 and 512 bytes, each of a mix of characters: none is turned away.
+    let letters = ["a", "z", "\u{e9}", "\u{4e2d}", "\u{1f600}", MARKER];
+    let mut pieces = Vec::new();
+    for (at, first) in letters.iter().enumerate() {
+        for len in (1..=40).chain([63, 64, 65, 255, 256, 257, 300, 511, 512, 513]) {
+            let mut piece = String::from(*first);
+            for letter in letters.iter().cycle().skip(at + 1) {
+                if piece.len() >= len {
+                    break;
+                }
+                piece.push_str(letter);
+            }
+            pieces.push(piece);
+        }
+    }
+    let candidates = super::Candidates::of(pieces.iter().map(String::as_str));
+    for piece in &pieces {
+        assert!(candidates.may_be(piece.as_bytes()), "{piece:?}");
+    }
+}
+
+#[test]
+fn no_text_is_a_candidate_of_no_pieces() {
+    // The empty piece adds nothing: no text of any length starts with it.
+    let candidates = super::Candidates::of(["", ""].into_iter());
+    for text in [
+        "a",
+        "ab",
+        "abc",
+        "a".repeat(32).as_str(),
+        "a".repeat(300).as_str(),
+    ] {
+        assert!(!candidates.may_be(text.as_bytes()), "{text:?}");
+    }
+    assert!(!candidates.may_be(b""));
+}
+
+#[test]
+fn a_long_text_may_be_a_piece_only_at_a_long_pieces_first_byte_and_length() {
+    let text = |first: u8, len: usize| format!("{}{}", char::from(first), "a".repeat(len - 1));
+    let pieces = [text(b'q', 33), text(b'q', 40), text(b'r', 36)];
+    let candidates = super::Candidates::of(pieces.iter().map(String::as_str));
+    assert_eq!(candidates.long, [(b'q', 33), (b'q', 40), (b'r', 36)]);
+    for piece in &pieces {
+        assert!(candidates.may_be(piece.as_bytes()), "{} bytes", piece.len());
+    }
+    // A text 256 bytes longer than a piece, with its first byte and its end,
+    // has the piece's bit: only the lengths of the long pieces turn it away.
+    for (first, len) in [(b'q', 33 + 256), (b'q', 40 + 256), (b'r', 36 + 256)] {
+        let longer = text(first, len);
+        assert!(candidates.may_end(first, longer.as_bytes()), "{len}");
+        assert!(
+            !candidates.may_be(longer.as_bytes()),
+            "{first}, {len} bytes"
+        );
+    }
+    // Lengths below, between and past those of a first byte's pieces, the
+    // other first byte's lengths, and a first byte with no long piece: the
+    // end test or the list turns each away.
+    for (first, len) in [
+        (b'q', 32),
+        (b'q', 36),
+        (b'r', 33),
+        (b'q', 41),
+        (b'r', 40),
+        (b's', 33),
+    ] {
+        assert!(
+            !candidates.may_be(text(first, len).as_bytes()),
+            "{first}, {len} bytes"
+        );
+    }
+    // A text whose end bit a piece of its first byte set (36 + 256 bytes),
+    // at a length only the other first byte's long piece has: only the
+    // first byte in the list turns it away.
+    let pieces = [text(b'q', 36 + 256), text(b'r', 36)];
+    let candidates = super::Candidates::of(pieces.iter().map(String::as_str));
+    let other = text(b'q', 36);
+    assert!(candidates.may_end(b'q', other.as_bytes()));
+    assert!(!candidates.may_be(other.as_bytes()));
+    // Sixty pieces of one length leave one pair, and no room for sixty.
+    let same: Vec<String> = (0..60).map(|i| format!("q{i:039}")).collect();
+    let candidates = super::Candidates::of(same.iter().map(String::as_str));
+    assert_eq!(candidates.long, [(b'q', 40)]);
+    assert!(candidates.long.capacity() < 60);
+}
+
+#[test]
+fn two_texts_one_bit_of_the_key_apart_never_share_a_bit() {
+    // The key is the first byte, the last two bytes and the length below
+    // 256. A text one bit of the key away from a piece is turned away when
+    // that piece is the only one, whichever bit it is.
+    let (first, end, len) = (b'a', *b"bc", 3_usize);
+    let bit = super::Candidates::end_bit(first, end, len);
+    for flip in 0..8 {
+        assert_ne!(
+            super::Candidates::end_bit(first ^ 1 << flip, end, len),
+            bit,
+            "first byte, bit {flip}"
+        );
+        assert_ne!(
+            super::Candidates::end_bit(first, [end[0] ^ 1 << flip, end[1]], len),
+            bit,
+            "next to last byte, bit {flip}"
+        );
+        assert_ne!(
+            super::Candidates::end_bit(first, [end[0], end[1] ^ 1 << flip], len),
+            bit,
+            "last byte, bit {flip}"
+        );
+        assert_ne!(
+            super::Candidates::end_bit(first, end, len ^ 1 << flip),
+            bit,
+            "length, bit {flip}"
+        );
+    }
+    // For every key: the products of two keys one bit apart differ by the
+    // multiplier shifted left by that bit, and texts whose products are that
+    // far apart either way do not share their top bits.
+    let below = u32::BITS - super::END_BITS.trailing_zeros();
+    for key_bit in 0..u32::BITS {
+        let apart = super::END_KEY_MULTIPLIER.wrapping_shl(key_bit);
+        assert!(
+            apart.min(apart.wrapping_neg()) >= 1 << below,
+            "key bit {key_bit}"
+        );
+    }
+    // Past 255 the length shares its bit with the one 256 shorter.
+    assert_eq!(super::Candidates::end_bit(first, end, len + 256), bit);
+    let candidates = super::Candidates::of(["abc"].into_iter());
+    assert!(candidates.may_be(b"abc"));
+    for text in ["abb", "abe", "acc", "bbc", "aabc", "Abc"] {
+        assert!(
+            !candidates.may_end(text.as_bytes()[0], text.as_bytes()),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_run_of_unknown_characters_that_is_a_piece_is_that_piece() {
+    // With every score 100 higher, two unknown characters (each the lowest
+    // score less 10) outscore the piece `文文`: the path takes them, and
+    // their run, asked of the model, is that piece.
+    let mut definition = definition();
+    let vocabulary = definition["model"]["vocab"]
+        .as_array_mut()
+        .expect("the vocabulary of the definition");
+    vocabulary.push(json!(["\u{6587}\u{6587}", -3.0]));
+    for entry in vocabulary.iter_mut() {
+        entry[1] = json!(entry[1].as_f64().expect("a score") + 100.0);
+    }
+    let (library, ours) = pair(&definition);
+    let id = |piece: &str| {
+        library
+            .token_to_id(piece)
+            .expect("a piece of the vocabulary")
+    };
+    assert_eq!(library.token_to_id("\u{6587}"), None);
+    let run = id("\u{6587}\u{6587}");
+    for (text, expected) in [
+        ("\u{6587}\u{6587}", vec![id(MARKER), run]),
+        ("a\u{6587}\u{6587}", vec![id(MARKER), id("a"), run]),
+        ("\u{6587}\u{6587}b", vec![id(MARKER), run, id("b")]),
+        // A run of three is no piece.
+        ("\u{6587}\u{6587}\u{6587}", vec![id(MARKER), id("<unk>")]),
+    ] {
+        assert_eq!(direct_ids(&ours, text, false), expected, "{text:?}");
+        assert_eq!(library_ids(&library, text, false), expected, "{text:?}");
+    }
+}
+
+#[test]
+fn a_vocabulary_past_the_bits_of_the_set_lets_more_through_with_the_same_ids() {
+    // 60,000 pieces of 3 to 24 letters that no piece of the definition
+    // holds, more than the set has bits: most bits are set, texts that are
+    // no piece get through and are asked of the model, and the ids are the
+    // library's, of every piece and of other words.
+    let mut seed = 0x2545_f491_u64;
+    let mut next = move |below: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    let letters = b"DEFGHIJKLMNOPQRSTUVWdefghijklmnopqrstuvw";
+    let mut word = |len: usize| -> String {
+        (0..len)
+            .map(|_| char::from(letters[next(letters.len() as u64) as usize]))
+            .collect()
+    };
+    let mut pieces = std::collections::BTreeSet::new();
+    for len in (3..=24).cycle() {
+        if pieces.len() == 60_000 {
+            break;
+        }
+        pieces.insert(word(len));
+    }
+    let mut definition = definition();
+    let vocabulary = definition["model"]["vocab"]
+        .as_array_mut()
+        .expect("the vocabulary of the definition");
+    for (at, piece) in pieces.iter().enumerate() {
+        vocabulary.push(json!([piece, -8.0 - (at % 8) as f64]));
+    }
+    let (library, ours) = pair(&definition);
+    let Ok(encoder) = UnigramEncoder::from_tokenizer(&*library) else {
+        panic!("the encoder takes the definition");
+    };
+    let set: u32 = encoder
+        .candidates
+        .ends
+        .iter()
+        .map(|word| word.count_ones())
+        .sum();
+    assert!(pieces.len() > super::END_BITS);
+    assert!(4 * set as usize > 3 * super::END_BITS, "{set} bits set");
+    // Every piece alone outscores any split of it into two or more, so a
+    // piece the set turned away would change its own ids.
+    let texts: Vec<String> = (0..400)
+        .map(|at| word(1 + at % 16))
+        .chain(pieces.iter().cloned())
+        .collect();
+    let mut through = 0;
+    for text in &texts {
+        for from in 0..text.len() {
+            for to in from + 2..=text.len() {
+                let part = &text[from..to];
+                if library.token_to_id(part).is_none() && encoder.candidates.may_be(part.as_bytes())
+                {
+                    through += 1;
+                }
+            }
+        }
+        assert_eq!(
+            direct_ids(&ours, text, false),
+            library_ids(&library, text, false),
+            "{text:?}"
+        );
+    }
+    assert!(through > 0, "no text that is no piece got through");
+}
+
+#[test]
+fn no_text_is_a_candidate_of_an_empty_vocabulary() {
+    let candidates = super::Candidates::of(std::iter::empty());
+    for text in ["a", "ab", "abc", "a".repeat(300).as_str()] {
+        let bytes = text.as_bytes();
+        assert!(!candidates.may_be(bytes), "{text:?}");
+        if bytes.len() >= 2 {
+            assert!(!candidates.may_end(bytes[0], bytes), "{text:?}");
+        }
+    }
+    assert!(!candidates.may_be(b""));
+}
+
+#[test]
+fn pieces_longer_than_the_length_field_of_the_key_encode_as_the_library_does() {
+    // The key keeps a length's low eight bits: pieces of 255 to 513 bytes
+    // of `b` share bits with ones 256 shorter, and each is still found.
+    let mut definition = definition();
+    let vocabulary = definition["model"]["vocab"]
+        .as_array_mut()
+        .expect("the vocabulary of the definition");
+    for len in [255, 256, 257, 288, 511, 512, 513] {
+        vocabulary.push(json!(["b".repeat(len), -7.0]));
+    }
+    let (library, ours) = pair(&definition);
+    for len in (28..=36).chain(250..=262).chain(284..=292).chain(505..=518) {
+        for text in [
+            "b".repeat(len),
+            format!("a{}", "b".repeat(len)),
+            format!("{}c", "b".repeat(len)),
+        ] {
+            assert_eq!(
+                direct_ids(&ours, &text, true),
+                library_ids(&library, &text, true),
+                "{len} of `b`"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_batch_encodes_as_each_text_alone() {
     let (library, ours) = pair(&definition());
     let batch = ours
@@ -617,4 +1005,620 @@ fn a_declined_tokenizer_encodes_in_the_library_as_before() {
     let encoding = ours.encode("abc bca", true).expect("the crate encodes");
     assert!(matches!(encoding, Encoding::Hf(_)));
     assert_eq!(encoding.token_ids(), library_ids(&library, "abc bca", true));
+}
+
+/// The ranges of the characters beyond ASCII that `UnigramEncoder::unit`
+/// takes alone.
+const ALONE: [RangeInclusive<u32>; 10] = [
+    super::CJK_PUNCTUATION_FIRST..=super::CJK_PUNCTUATION_LAST,
+    super::CJK_PUNCTUATION_MIDDLE_FIRST..=super::CJK_PUNCTUATION_MIDDLE_LAST,
+    super::CJK_PUNCTUATION_END_FIRST..=super::CJK_PUNCTUATION_END_LAST,
+    super::HIRAGANA_FIRST..=super::HIRAGANA_LAST,
+    super::KANA_FIRST..=super::KANA_LAST,
+    super::KATAKANA_EXTENSIONS_FIRST..=super::KATAKANA_EXTENSIONS_LAST,
+    super::IDEOGRAPHS_EXTENSION_A_FIRST..=super::IDEOGRAPHS_EXTENSION_A_LAST,
+    super::IDEOGRAPHS_FIRST..=super::IDEOGRAPHS_LAST,
+    super::COMPATIBILITY_IDEOGRAPHS_FIRST..=super::COMPATIBILITY_IDEOGRAPHS_LAST,
+    super::FULLWIDTH_FORMS_FIRST..=super::FULLWIDTH_FORMS_LAST,
+];
+
+/// Neighbors of every grapheme break class, two or more of each where the
+/// class has them: carriage return, line feed, controls, marks that extend
+/// a cluster (variation selectors, the ideographic ones, the CJK tone marks
+/// and the kana voicing marks among them), the zero width joiner, regional
+/// indicators, prepended marks, spacing marks, the Hangul jamo and
+/// syllables, pictographs and their modifiers, Indic consonants and the
+/// virama, letters, and the characters on each side of every range of
+/// `ALONE`.
+const NEIGHBORS: &[char] = &[
+    '\r',
+    '\n',
+    'a',
+    ' ',
+    '\u{1}',
+    '\u{85}',
+    '\u{2028}',
+    '\u{200b}',
+    '\u{300}',
+    '\u{301}',
+    '\u{fe00}',
+    '\u{fe0f}',
+    '\u{e0100}',
+    '\u{e01ef}',
+    '\u{302a}',
+    '\u{302f}',
+    '\u{3099}',
+    '\u{ff9e}',
+    '\u{200c}',
+    '\u{200d}',
+    '\u{1f1e6}',
+    '\u{1f1ff}',
+    '\u{600}',
+    '\u{110bd}',
+    '\u{903}',
+    '\u{e33}',
+    '\u{1100}',
+    '\u{a960}',
+    '\u{1160}',
+    '\u{d7b0}',
+    '\u{11a8}',
+    '\u{d7cb}',
+    '\u{ac00}',
+    '\u{ac01}',
+    '\u{a9}',
+    '\u{1f600}',
+    '\u{1f3fb}',
+    '\u{1f3ff}',
+    '\u{915}',
+    '\u{94d}',
+    '\u{e9}',
+    '\u{430}',
+    '\u{2ff}',
+    '\u{3000}',
+    '\u{3029}',
+    '\u{3030}',
+    '\u{3031}',
+    '\u{303c}',
+    '\u{303d}',
+    '\u{303e}',
+    '\u{303f}',
+    '\u{3040}',
+    '\u{33ff}',
+    '\u{3400}',
+    '\u{4dbf}',
+    '\u{4dc0}',
+    '\u{4dff}',
+    '\u{4e00}',
+    '\u{9fff}',
+    '\u{a000}',
+    '\u{f8ff}',
+    '\u{f900}',
+    '\u{faff}',
+    '\u{fb00}',
+    '\u{ff00}',
+    '\u{ff01}',
+    '\u{ff60}',
+    '\u{ff61}',
+    '\u{1ffff}',
+    '\u{20000}',
+    '\u{3ffff}',
+    '\u{40000}',
+    '\u{10ffff}',
+];
+
+/// A character map with an entry for every first byte beyond ASCII and for
+/// `a`, each a text of its own (`<e4>`, `<a>`): the library asks the map
+/// for a cluster of under six bytes whole, by its first entry, so its
+/// output names every such cluster that starts beyond ASCII or at `a`, and
+/// a cut the segmenter would not make shows.
+fn first_bytes_map() -> Value {
+    let entries: Vec<(Vec<u8>, String)> = (0xC2u8..=0xF4)
+        .map(|lead| (vec![lead], format!("<{lead:x}>")))
+        .chain([(b"a".to_vec(), "<a>".to_owned())])
+        .collect();
+    let entries: Vec<(&[u8], &str)> = entries
+        .iter()
+        .map(|(from, to)| (from.as_slice(), to.as_str()))
+        .collect();
+    json!(character_map(&entries))
+}
+
+/// The character maps a normalization is compared under: the map of
+/// [`first_bytes_map`]; entries of every answer for the characters of
+/// `ALONE` (removed, one character, several, ASCII, a mark) and for bytes
+/// of ASCII, a carriage return among them; two that remove or change a
+/// line feed, each with an entry for a carriage return and a line feed
+/// together; and no entry at all.
+fn compared_maps() -> Vec<(&'static str, Value)> {
+    let answers: &[(&str, &str)] = &[
+        ("\u{3001}", ""),
+        ("\u{4e00}", "\u{4e8c}\u{4e09}"),
+        ("\u{4e2d}", "ab"),
+        ("\u{9fff}", "\u{301}"),
+        ("\u{3000}", " "),
+        ("\u{f900}", "\u{8c48}"),
+        ("\u{ff21}", "A"),
+        ("\u{20000}", "\u{20001}\u{20001}"),
+        ("\u{600}", "y"),
+        ("\u{4e2d}\u{301}", "z"),
+        ("\u{301}", "w"),
+        ("\r", "x"),
+        ("\t", " "),
+    ];
+    let line_feed_removed: &[(&str, &str)] = &[("\n", ""), ("\r\n", "q")];
+    let line_feed_changed: &[(&str, &str)] = &[("\n", " \u{4e2d}"), ("\r\n", ""), ("\r", "x")];
+    let empty: &[(&str, &str)] = &[];
+    vec![
+        ("first bytes", first_bytes_map()),
+        ("answers", json!(character_map(answers))),
+        ("line feed removed", json!(character_map(line_feed_removed))),
+        ("line feed changed", json!(character_map(line_feed_changed))),
+        ("empty", json!(character_map(empty))),
+    ]
+}
+
+/// The direct encoder and the character map of `definition` with the
+/// precompiled map `charsmap`.
+fn with_map(charsmap: &Value) -> (UnigramEncoder, tokenizers::normalizers::Precompiled) {
+    let mut definition = definition();
+    definition["normalizer"]["precompiled_charsmap"] = charsmap.clone();
+    let library = library(&definition);
+    let encoder = UnigramEncoder::from_tokenizer(&*library).expect("the encoder takes the map");
+    let Some(tokenizers::normalizers::NormalizerWrapper::Precompiled(map)) =
+        library.get_normalizer()
+    else {
+        panic!("the normalizer is a precompiled map");
+    };
+    (encoder, map.clone())
+}
+
+/// Each code point of `characters` alone, doubled, after each neighbor and
+/// before each, and, for `between`, between each two neighbors (the
+/// `#[ignore]`d sweep runs that for the ends of the ranges): the encoder's
+/// normalized text equals the library's over the whole text, under `map`.
+fn compare_around(
+    encoder: &UnigramEncoder,
+    map: &tokenizers::normalizers::Precompiled,
+    characters: impl Iterator<Item = char>,
+    between: bool,
+) {
+    let mut out = String::new();
+    let mut text = String::new();
+    let mut check = |text: &str| {
+        assert_eq!(
+            encoder.normalized(map, text, &mut out),
+            map.normalize_string(text),
+            "{text:?}"
+        );
+    };
+    for c in characters {
+        text.clear();
+        text.push(c);
+        check(&text);
+        text.push(c);
+        check(&text);
+        for &x in NEIGHBORS {
+            text.clear();
+            text.extend([x, c]);
+            check(&text);
+            text.clear();
+            text.extend([c, x]);
+            check(&text);
+            if between {
+                for &y in NEIGHBORS {
+                    text.clear();
+                    text.extend([x, c, y]);
+                    check(&text);
+                }
+            }
+        }
+    }
+}
+
+/// The characters on each side of each end of every range of `ALONE`, two
+/// on each side.
+fn range_ends() -> impl Iterator<Item = char> {
+    ALONE
+        .into_iter()
+        .flat_map(|range| [*range.start(), *range.end()])
+        .flat_map(|end| end - 2..=end + 2)
+        .filter_map(char::from_u32)
+}
+
+#[test]
+fn each_range_end_beside_each_neighbor_maps_as_the_library_does() {
+    // Each end of every range and the two characters on each side of it,
+    // alone, doubled and beside each neighbor on each side; then an
+    // ideograph, one with a mark after it, a carriage return and a
+    // fullwidth form after every count of bytes of ASCII from 0 to 66, so
+    // that they sit across the 16-, 32- and 64-byte places of a text. The
+    // sweep of every code point, and random texts, is
+    // `every_code_point_and_random_texts_map_as_the_library_does`.
+    for (name, charsmap) in compared_maps() {
+        let (encoder, map) = with_map(&charsmap);
+        compare_around(&encoder, &map, range_ends(), false);
+        let mut out = String::new();
+        for count in 0..=66 {
+            let text = format!(
+                "{}\u{4e2d}\u{4e2d}\u{301}\r\u{ff21}a\u{3001}",
+                "a".repeat(count)
+            );
+            assert_eq!(
+                encoder.normalized(&map, &text, &mut out),
+                map.normalize_string(&text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+/// What the library does with a code point just outside an end of a range
+/// of `ALONE`, between two bytes of ASCII.
+#[derive(Clone, Copy, Debug)]
+enum Out {
+    /// It joins the byte before it: taking it alone would change the
+    /// normalized text.
+    Extend,
+    /// It is cut from the byte on each side, as the characters of the
+    /// ranges are: leaving it out of the ranges gives up a gain and changes
+    /// no text.
+    Cut,
+}
+
+/// The code point before and after every range of `ALONE`, and what the
+/// library does with it.
+const OUTSIDE: &[(u32, Out)] = &[
+    (0x2FFF, Out::Cut),
+    (0x302A, Out::Extend),
+    (0x3030, Out::Cut),
+    (0x303D, Out::Cut),
+    (0x3040, Out::Cut),
+    (0x3097, Out::Cut),
+    (0x309A, Out::Extend),
+    (0x3100, Out::Cut),
+    (0x31EF, Out::Cut),
+    (0x3200, Out::Cut),
+    (0x33FF, Out::Cut),
+    (0x4DC0, Out::Cut),
+    (0x4DFF, Out::Cut),
+    (0xA000, Out::Cut),
+    (0xF8FF, Out::Cut),
+    (0xFB00, Out::Cut),
+    (0xFF00, Out::Cut),
+    (0xFF61, Out::Cut),
+];
+
+/// The property `UnigramEncoder::unit` states, for every code point of
+/// every range: the library cuts it from a byte of ASCII on each side and from a character
+/// of the ranges on each side. Under a map with an entry for `a` and for
+/// every first byte beyond ASCII, the library names each cluster of under
+/// six bytes by its first byte: `a c a` reads `<a>`, `c`'s first byte and
+/// `<a>`, three clusters; and U+0600 `c c` reads U+0600's first byte and
+/// `c`'s, for the prepended mark joins the character after it and the
+/// second `c` is a cluster of its own. Under the segmentation rules, the
+/// classes that pass both checks (Other, the Hangul syllables LV and LVT,
+/// and the extended pictographs) are cut from each other, for the rules
+/// that join two characters past their own pair need a joiner after the
+/// first: so the two texts show the cut from every character of the
+/// ranges. `OUTSIDE` names every code point just outside a range, and the
+/// test checks what it says the library does with each.
+#[test]
+fn every_character_of_the_ranges_is_cut_from_its_neighbors() {
+    let (_, map) = with_map(&first_bytes_map());
+    let name = |c: char| format!("<{:x}>", c.to_string().as_bytes()[0]);
+    let mut taken = 0;
+    for range in ALONE {
+        for code in range {
+            let c = char::from_u32(code).expect("the ranges hold scalar values");
+            assert!(
+                UnigramEncoder::unit(c.to_string().as_bytes(), 0),
+                "{c:?} is taken alone"
+            );
+            assert_eq!(
+                map.normalize_string(&format!("a{c}a")),
+                format!("<a>{}<a>", name(c)),
+                "{c:?} is cut from a byte of ASCII on each side"
+            );
+            assert_eq!(
+                map.normalize_string(&format!("\u{600}{c}{c}")),
+                format!("<d8>{}", name(c)),
+                "{c:?} is cut from itself"
+            );
+            taken += 1;
+        }
+    }
+    assert_eq!(taken, 28_451);
+    let mut outside: Vec<u32> = ALONE
+        .into_iter()
+        .flat_map(|range| [range.start() - 1, range.end() + 1])
+        .collect();
+    outside.sort_unstable();
+    outside.dedup();
+    let named: Vec<u32> = OUTSIDE.iter().map(|&(code, _)| code).collect();
+    assert_eq!(
+        named, outside,
+        "OUTSIDE names every code point beside a range"
+    );
+    for &(code, why) in OUTSIDE {
+        let c = char::from_u32(code).expect("a scalar value");
+        let bytes = c.to_string();
+        assert!(!UnigramEncoder::unit(bytes.as_bytes(), 0), "{c:?}");
+        let read = map.normalize_string(&format!("a{c}a"));
+        match why {
+            Out::Extend => assert_eq!(read, "<a><a>", "{c:?} joins the a before it"),
+            Out::Cut => assert_eq!(read, format!("<a>{}<a>", name(c)), "{c:?} is cut"),
+        }
+    }
+}
+
+#[test]
+fn a_stretch_is_cut_only_after_its_taken_prefix() {
+    // Two characters of the ranges (an ideograph, a fullwidth form whose
+    // first byte is 0xEF, a CJK mark) with a neighbor of each kind before,
+    // between and after them: none, ASCII, a carriage return, a letter
+    // beyond ASCII, a prepended mark, the joiner, one and two regional
+    // indicators, a Hangul L, a mark that extends, and U+FE0F, whose first
+    // byte is 0xEF and which is not of the ranges.
+    let around = [
+        "",
+        "a",
+        "\r",
+        "\u{e9}",
+        "\u{600}",
+        "\u{200d}",
+        "\u{1f1e6}",
+        "\u{1f1e6}\u{1f1e6}",
+        "\u{1100}",
+        "\u{301}",
+        "\u{fe0f}",
+    ];
+    let characters = ["\u{4e2d}", "\u{ff21}", "\u{3001}"];
+    let mut texts = Vec::new();
+    for before in around {
+        for first in characters {
+            for between in around {
+                for second in characters {
+                    for after in around {
+                        texts.push(format!("{before}{first}{between}{second}{after}"));
+                    }
+                }
+            }
+        }
+    }
+    // A run of 0 to 3 ideographs, then a character that ends the prefix:
+    // one the segmenter joins to the ideograph before it (an extending
+    // mark, the joiner, a variation selector, a kana voicing mark), one it
+    // cuts from it (a letter beyond ASCII), a prepended mark, a carriage
+    // return and a line feed in each order; then ideographs to the end.
+    let ends = [
+        "\u{301}", "\u{200d}", "\u{fe00}", "\u{3099}", "\u{e9}", "\u{600}", "\r\n", "\n\r", "\r",
+    ];
+    // Line feeds and carriage returns among ideographs and before and after
+    // each neighbor, and after one to three bytes of ASCII.
+    for x in NEIGHBORS {
+        for text in [
+            format!("\u{4e2d}\n{x}\u{6587}"),
+            format!("\u{4e2d}{x}\n\u{6587}"),
+            format!("\n{x}"),
+            format!("{x}\n"),
+            format!("\u{4e2d}\n\n{x}"),
+            format!("\u{4e2d}\r\n{x}"),
+            format!("\u{4e2d}\n\r{x}\u{6587}"),
+        ] {
+            texts.push(text);
+        }
+    }
+    for kept in 1..=3 {
+        texts.push(format!("\u{4e2d}{}\n\u{6587}\n", "a".repeat(kept)));
+        texts.push(format!("\u{4e2d}{}\r\n\u{6587}", "a".repeat(kept)));
+    }
+    for count in 0..=3 {
+        let run = "\u{4e2d}".repeat(count);
+        for end in ends {
+            texts.push(format!("{run}{end}"));
+            texts.push(format!("{run}{end}\u{6587}\u{5b57}"));
+            texts.push(format!("{run}a{end}\u{6587}"));
+        }
+    }
+    for (name, charsmap) in compared_maps() {
+        let (encoder, map) = with_map(&charsmap);
+        let mut out = String::new();
+        for text in &texts {
+            assert_eq!(
+                encoder.normalized(&map, text, &mut out),
+                map.normalize_string(text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_taken_prefix_ends_before_the_first_character_not_shown_alone() {
+    let ideographs = "\u{4e2d}".repeat(5);
+    let kana = "\u{304b}".repeat(20);
+    let cases: [(&str, usize); 24] = [
+        ("\u{4e2d}\u{6587}\u{5b57}", 9),
+        // The last ideograph joins the mark after it; the walk does not go
+        // on past the mark.
+        ("\u{4e2d}\u{6587}\u{5b57}\u{301}\u{4e2d}", 6),
+        ("\u{4e2d}\u{6587}\u{5b57}\u{e9}", 6),
+        ("\u{e9}\u{4e2d}\u{6587}", 0),
+        ("\u{4e2d}\u{e9}", 0),
+        ("a\u{4e2d}b", 5),
+        ("ab\u{301}", 1),
+        ("\u{4e2d}a\u{301}", 3),
+        // A carriage return is not taken, and ends the walk; a line feed
+        // is taken whatever follows it.
+        ("\u{4e2d}\r\n\u{6587}", 3),
+        ("\r\u{4e2d}", 0),
+        ("\n\u{4e2d}", 4),
+        ("\u{4e2d}\n\u{6587}\n\n\u{5b57}", 12),
+        ("\u{4e2d}\n\u{301}", 4),
+        ("\u{4e2d}\n\u{e9}", 4),
+        ("\n\r\n", 1),
+        // First bytes 0xE3, 0xE9 and 0xEF, and the code points beside them.
+        ("\u{3000}", 3),
+        ("\u{2fff}", 0),
+        ("\u{9fff}", 3),
+        ("\u{a000}", 0),
+        ("\u{ff21}\u{ff22}\u{ff23}", 9),
+        ("\u{fe0f}", 0),
+        ("\u{9580}\u{9fa0}", 6),
+        (&kana, 60),
+        (&ideographs, 15),
+    ];
+    for (text, taken) in cases {
+        assert_eq!(UnigramEncoder::taken(text.as_bytes()), taken, "{text:?}");
+    }
+    let joined = format!("{ideographs}\u{fe0f}{ideographs}");
+    assert_eq!(UnigramEncoder::taken(joined.as_bytes()), 12);
+}
+
+#[test]
+fn every_short_text_of_neighbors_of_each_kind_maps_as_the_library_does() {
+    // Every text of up to four characters from a letter, a carriage return
+    // and a line feed, characters of the ranges, a mark that extends the
+    // cluster before it, a prepended mark, the joiner and a kana voicing
+    // mark: a pair the segmenter joins after a character of the ranges
+    // appears with each neighbor before it.
+    let letters = [
+        "a", "\r", "\n", "\u{4e2d}", "\u{3001}", "\u{ff21}", "\u{301}", "\u{600}", "\u{200d}",
+        "\u{3099}",
+    ];
+    let texts = texts_of(&letters, 4);
+    for (name, charsmap) in compared_maps() {
+        let (encoder, map) = with_map(&charsmap);
+        let mut out = String::new();
+        for text in &texts {
+            assert_eq!(
+                encoder.normalized(&map, text, &mut out),
+                map.normalize_string(text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+/// A random text of up to 12 characters drawn from the neighbors, the
+/// range ends, ASCII and any code point, by a fixed xorshift.
+fn random_text(state: &mut u64, ends: &[char], text: &mut String) {
+    let mut next = || {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    };
+    text.clear();
+    let len = next() % 12 + 1;
+    for _ in 0..len {
+        let pick = next();
+        let c = match pick % 4 {
+            0 => NEIGHBORS[(pick >> 8) as usize % NEIGHBORS.len()],
+            1 => ends[(pick >> 8) as usize % ends.len()],
+            2 => char::from((pick >> 8) as u8 & 0x7F),
+            _ => char::from_u32((pick >> 8) as u32 % 0x11_0000).unwrap_or('\u{4e00}'),
+        };
+        text.push(c);
+    }
+}
+
+/// The whole sweep: every code point alone, doubled and beside each
+/// neighbor, each end of the ranges between every two neighbors, and two
+/// million random texts, under each map of
+/// `compared_maps` and, where `UNIGRAM_CHARSMAP_FROM` names a tokenizer
+/// file, under its precompiled map too. Run it with:
+///
+/// ```text
+/// UNIGRAM_CHARSMAP_FROM=<tokenizer.json> cargo test -p llm-tokenizer --release --lib every_code_point_and_random -- --ignored
+/// ```
+#[test]
+#[ignore = "the whole sweep runs for minutes; its command is in the doc"]
+fn every_code_point_and_random_texts_map_as_the_library_does() {
+    let mut maps = compared_maps();
+    if let Some(path) = std::env::var_os("UNIGRAM_CHARSMAP_FROM") {
+        let file: Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("the tokenizer file reads"),
+        )
+        .expect("the tokenizer file is JSON");
+        maps.push((
+            "named file",
+            file["normalizer"]["precompiled_charsmap"].clone(),
+        ));
+    }
+    let ends: Vec<char> = range_ends().collect();
+    for (name, charsmap) in maps {
+        let (encoder, map) = with_map(&charsmap);
+        compare_around(
+            &encoder,
+            &map,
+            (0..=0x10_FFFF).filter_map(char::from_u32),
+            false,
+        );
+        compare_around(&encoder, &map, range_ends(), true);
+        let mut out = String::new();
+        let mut text = String::new();
+        let mut state = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..2_000_000 {
+            random_text(&mut state, &ends, &mut text);
+            assert_eq!(
+                encoder.normalized(&map, &text, &mut out),
+                map.normalize_string(&text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_the_characters_of_the_ranges_are_taken_alone() {
+    // A character at each end of every range is taken, and one beside each
+    // end is not, and neither is a neighbor outside the ranges; a byte of
+    // ASCII is taken.
+    let inside = [
+        '\u{3000}', '\u{3029}', '\u{3031}', '\u{303c}', '\u{303e}', '\u{303f}', '\u{3041}',
+        '\u{3096}', '\u{309b}', '\u{30ff}', '\u{31f0}', '\u{31ff}', '\u{3400}', '\u{4dbf}',
+        '\u{4e00}', '\u{9fff}', '\u{f900}', '\u{faff}', '\u{ff01}', '\u{ff60}', 'a', '\r', '\n',
+        '\u{7f}',
+    ];
+    let outside = [
+        '\u{20000}',
+        '\u{3ffff}',
+        '\u{2fff}',
+        '\u{2e80}',
+        '\u{302a}',
+        '\u{302f}',
+        '\u{3030}',
+        '\u{303d}',
+        '\u{3040}',
+        '\u{3097}',
+        '\u{3099}',
+        '\u{309a}',
+        '\u{3100}',
+        '\u{31ef}',
+        '\u{3200}',
+        '\u{33ff}',
+        '\u{4dc0}',
+        '\u{4dff}',
+        '\u{a000}',
+        '\u{f8ff}',
+        '\u{fb00}',
+        '\u{ff00}',
+        '\u{ff61}',
+        '\u{1ffff}',
+        '\u{40000}',
+        '\u{80}',
+        '\u{301}',
+        '\u{e9}',
+        '\u{1f600}',
+        '\u{ac00}',
+        '\u{10ffff}',
+    ];
+    let unit = |c: char| UnigramEncoder::unit(c.to_string().as_bytes(), 0);
+    for c in inside {
+        assert!(unit(c), "{c:?}");
+    }
+    for c in outside {
+        assert!(!unit(c), "{c:?}");
+    }
 }

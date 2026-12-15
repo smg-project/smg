@@ -1,0 +1,12 @@
+# A worker has room while it runs at most one request, and capacity while
+# it is under the overload thresholds. The shorter queue wins.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.running: 1 }
+          capacity_per_worker: 1
+      - has-capacity
+    score: [{ least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero } }]
+    pick: best

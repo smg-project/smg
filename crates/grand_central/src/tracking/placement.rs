@@ -65,26 +65,25 @@ use std::{fmt, num::NonZeroU16, sync::Arc, time::Instant};
 #[cfg(feature = "follower")]
 use std::{future::Future, time::Duration};
 
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{Worker, WorkerLoadGuard};
 #[cfg(feature = "follower")]
 use smg_worker::registry::Generation;
 
-#[cfg(feature = "follower")]
-use super::lease::{LeaseId, Said};
 use super::{
+    ahead_guard::AheadGuard,
     decision_guard::{micros, DecisionGuard},
     lease::{Outcome, Side},
     rank_credit::{RankSend, SendSize},
 };
 use crate::{
-    document::KeySource,
     engine::{
-        decision::{Decision, Share},
+        decision::Share,
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
-        in_process::{InProcess, Loaded},
-        records::worker_id,
+        framework::admission::booked,
+        in_process::{InFlightDrop, InProcess, Loaded},
+        records::{stated_rank, worker_id},
         view::{Session, WorkerId},
-        Overlap, PlaceRequest, SessionVerdict, Unplaced,
+        Overlap, PlaceRequest, Unplaced,
     },
     store::GatewayId,
 };
@@ -94,177 +93,18 @@ use crate::{
         decision::CONTROLLER, framework::admission::put_out::Mark, DecodeAsked, GivenUp,
         WithoutController,
     },
-    service::client::{wire, Link},
+    service::client::Link,
     worker_host::Objects,
 };
 
-/// What a placement states of one side's routing key
-/// ([`Placement::key_read`]): the kind of source the key came from, where
-/// that side's sessions rule read it as an override of the profile's own
-/// picker.
-///
-/// It is a byte with a name for each word, and no enum, as a pair keeps its
-/// decode side's verdict ([`DecodeVerdict`](crate::engine::DecodeVerdict)):
-/// every value of the byte is a word's or reads as none. It names the kind
-/// of the source alone, and no header.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KeyRead(u8);
+mod key_read;
+#[cfg(feature = "follower")]
+mod tell;
 
-impl KeyRead {
-    /// The side states no key: no rule read one as an override.
-    pub const NONE: Self = Self(0);
-    /// The key came from a request header.
-    pub const HEADER: Self = Self(1);
-    /// The key came from the request's own id.
-    pub const REQUEST_ID: Self = Self(2);
-
-    /// The word of a key that came from `source`.
-    #[must_use]
-    pub(crate) const fn of(source: KeySource<'_>) -> Self {
-        match source {
-            KeySource::Header(_) => Self::HEADER,
-            KeySource::Rid => Self::REQUEST_ID,
-        }
-    }
-}
-
-/// A placement's two words on its routing key in one byte, the first
-/// side's low ([`Placement::key_read`]): what the call that places a pair
-/// or an encode request states where its walk makes the placement's guard
-/// ([`Placement::taken`]). That guard keeps them in the byte it is told
-/// ([`Told`]). A request with no key states nothing: its guard is made
-/// with no word. So is the guard of a single request, which is told its
-/// key's source alone: the placement reads its word off that byte and its
-/// decision.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct KeyReads(u8);
-
-impl KeyReads {
-    /// Neither side states a word.
-    pub(crate) const NONE: Self = Self(0);
-
-    /// The byte of two sides' words.
-    #[must_use]
-    pub(crate) const fn of(read: [KeyRead; 2]) -> Self {
-        let [first, decode] = read;
-        Self(first.0 | (decode.0 << 4))
-    }
-
-    /// The two sides' words.
-    #[must_use]
-    pub(crate) const fn sides(self) -> [KeyRead; 2] {
-        [KeyRead(self.0 & 0x0f), KeyRead(self.0 >> 4)]
-    }
-}
-
-/// What the call that places a request states of its leased placement in
-/// one byte, where its walk makes the placement's guard
-/// ([`Placement::taken`]), and what that guard keeps.
-///
-/// Two words are the deciding profile's own, kept beside its label
-/// ([`Loaded::told_at`]): whether the document takes an end, and whether
-/// the profile's picker picks by itself. The call joins its word on the
-/// request's routing key. For a single request that is the kind of source
-/// the key came from ([`DecisionGuard::tell_key_from`]): the placement
-/// reads it with its decision's verdict where it is asked
-/// ([`Placement::key_read`]). A call that judges its sides, a pair's or an
-/// encode request's, states both sides' words
-/// ([`DecisionGuard::set_key_read`]).
-///
-/// The sides' words lie where their own byte holds them ([`KeyReads`]),
-/// the first side's low and the decode side's high. The profile's two
-/// words lie between them, and the mark of a call's stated words
-/// ([`Self::STATED`]) above the decode side's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Told(u8);
-
-impl Told {
-    /// Both sides' words on the key ([`KeyReads`]'s own bits).
-    const SIDES: u8 = 0x33;
-    /// The document takes an end.
-    const ENDS: u8 = 0x04;
-    /// The profile's picker picks by itself: a sessions rule that read a
-    /// key stood over it as an override.
-    const PICKS: u8 = 0x08;
-    /// The sides' words are a call's own judgement, stated as they stand
-    /// ([`Self::stating`]). Unset, the first side's bits are the kind of
-    /// source a single request's key came from ([`Self::keyed`]).
-    const STATED: u8 = 0x40;
-
-    /// The word of a profile under a document that takes an end or takes
-    /// none (`ends`), whose picker picks by itself or leaves the placement
-    /// to its sessions rule (`picks`).
-    #[must_use]
-    pub(crate) const fn of(ends: bool, picks: bool) -> Self {
-        let ends = if ends { Self::ENDS } else { 0 };
-        let picks = if picks { Self::PICKS } else { 0 };
-        Self(ends | picks)
-    }
-
-    /// The word with the kind of source a single request's key came
-    /// `from`, in the first side's bits.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn keyed(self, from: KeyRead) -> Self {
-        Self(self.0 | from.0)
-    }
-
-    /// The word with both sides' words as a call that judged them states
-    /// them (`read`), in place of any stated before.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn stating(self, read: KeyReads) -> Self {
-        Self((self.0 & !Self::SIDES) | read.0 | Self::STATED)
-    }
-
-    /// Both sides' words as a call stated them ([`Self::stating`]), and
-    /// none where no call did: a single request's kind is no such word.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn stated(self) -> KeyReads {
-        if self.0 & Self::STATED == 0 {
-            KeyReads::NONE
-        } else {
-            KeyReads(self.0 & Self::SIDES)
-        }
-    }
-
-    /// Whether the document takes an end.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn takes_end(self) -> bool {
-        self.0 & Self::ENDS != 0
-    }
-
-    /// What a placement states of its routing key
-    /// ([`Placement::key_read`]), by the `decision` its guard holds.
-    ///
-    /// The words a call stated stand as they are. A single request states
-    /// the kind of source its call joined, where the decision carries a
-    /// verdict of the key and the profile's picker picks by itself.
-    /// Nothing replaces the decision of a single request behind its
-    /// placement, so the verdict read here is the one its walk met.
-    ///
-    /// A request with no key is answered by one test of the byte, as is
-    /// every side that states none: the decision is read for a single
-    /// request's kind alone.
-    #[inline]
-    #[must_use]
-    pub(crate) fn key_read(self, decision: &Decision) -> [KeyRead; 2] {
-        let words = self.0 & Self::SIDES;
-        if words == 0 {
-            return [KeyRead::NONE; 2];
-        }
-        if self.0 & Self::STATED != 0 {
-            return KeyReads(words).sides();
-        }
-        let pick = decision.pick();
-        let read = self.0 & Self::PICKS != 0
-            && pick.is_some_and(|pick| pick.session_verdict != SessionVerdict::None);
-        let first = if read { KeyRead(words) } else { KeyRead::NONE };
-        [first, KeyRead::NONE]
-    }
-}
+pub use key_read::KeyRead;
+pub(crate) use key_read::{KeyReads, Told};
+#[cfg(feature = "follower")]
+use tell::Tell;
 
 /// [`Placement::decode_parts`].
 #[cfg(feature = "follower")]
@@ -703,6 +543,43 @@ impl Encoders {
         })
     }
 
+    /// Whether an unleased send behind the pointer has not yet been said.
+    #[inline]
+    fn owes_send(&self) -> bool {
+        self.0
+            .as_deref()
+            .is_some_and(|named| match named.send.as_ref() {
+                Some(Owed::Counts(send)) => send.owes == Owes::Send,
+                Some(Owed::Table(pin)) => pin.owes == Owes::Send,
+                None => false,
+            })
+    }
+
+    /// Whether an owed send behind the pointer will report its end to the
+    /// engine via [`InProcess::sent_ended`] when dropped.
+    fn sends_end(&self) -> bool {
+        matches!(
+            self.0.as_deref().and_then(|named| named.send.as_ref()),
+            Some(Owed::Counts(send)) if send.ends != 0
+        )
+    }
+
+    /// The in-process engine door, `(worker, dp_rank)`, and lease id (`None`
+    /// under no lease) of a send owed behind the pointer.
+    fn in_flight_target(
+        &self,
+        worker: &dyn Worker,
+    ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
+        match self.0.as_deref()?.send.as_ref()? {
+            Owed::Counts(send) => Some((send.door, (send.worker, send.dp_rank), None)),
+            Owed::Table(pin) => Some((
+                pin.door,
+                (pin.stated.worker, stated_rank(&worker.metadata().spec)),
+                None,
+            )),
+        }
+    }
+
     /// The id of the worker a send owed behind the pointer goes to: the
     /// target's, as its decision knew it, or the pin's that the request
     /// followed. `None` for a placement that owes no send under no lease.
@@ -836,73 +713,6 @@ impl Named {
 
     fn tell_mut(&mut self) -> Option<&mut Tell> {
         self.host_placed.as_deref_mut()?.tell.as_mut()
-    }
-}
-
-/// The tell of a placement the host's own engine made under a controller:
-/// each side's end, said once over the host's link as a completion under
-/// an id of the host's own ([`Link::tell`]). It rides the pointer of the
-/// placement's encoders ([`Encoders`]).
-#[cfg(feature = "follower")]
-struct Tell {
-    link: Link,
-    /// The id every side is told under: the placement's own lease's, or
-    /// one of the engine's count where it holds no lease.
-    lease: LeaseId,
-    /// The controller's rows of the worker and of a pair's decode whose
-    /// end is still to tell. A worker the host's holder has no row for is
-    /// told nothing of, nor one whose object it laid another in the place
-    /// of.
-    rows: [Option<WorkerId>; 2],
-    /// Whether the placement is a pair's, read where it was made: its host
-    /// may take the decode worker out.
-    pair: bool,
-}
-
-#[cfg(feature = "follower")]
-impl fmt::Debug for Tell {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut tell = f.debug_struct("Tell");
-        tell.field("lease", &self.lease).field("rows", &self.rows);
-        tell.finish_non_exhaustive()
-    }
-}
-
-#[cfg(feature = "follower")]
-impl Tell {
-    /// Whether a side's end is still to tell: a row not taken out.
-    fn owes(&self) -> bool {
-        self.rows != [None, None]
-    }
-
-    /// The end of `side`, with the `outcome` its host said or with none.
-    /// An outcome is told the controller, once: a completion that names
-    /// the controller's row of the worker that served, under the
-    /// placement's one id. The link's door takes it or drops it
-    /// ([`Link::tell`]). No dispatch is said: a dispatch names no worker,
-    /// and the controller holds no decision to read one against. An end
-    /// with no outcome tells nothing, and ends what the placement owes of
-    /// the side. An encode side ends no side of the request. It stands out
-    /// of line: a placement that tells nothing pays one test.
-    #[inline(never)]
-    fn ended(&mut self, side: Side, outcome: Option<&Outcome>) {
-        let at = match side {
-            Side::Encode => return,
-            Side::Decode if self.pair => 1,
-            Side::Single | Side::Prefill | Side::Decode => 0,
-        };
-        // Taken out: a side's end is told once, and the end of a worker
-        // with no row never.
-        let (Some(served), Some(outcome)) = (self.rows[at].take(), outcome) else {
-            return;
-        };
-        let outcome = Outcome {
-            side,
-            served,
-            ..*outcome
-        };
-        self.link
-            .tell(wire::frame(self.lease, side, Said::Completed(outcome)));
     }
 }
 
@@ -1268,12 +1078,7 @@ impl Placement<'_> {
     ) {
         let own = self.held.guard().and_then(DecisionGuard::lease);
         let lease = own.map_or_else(|| engine.own_id(), |own| own.lease.id);
-        let tell = Tell {
-            link: link.clone(),
-            lease,
-            rows,
-            pair: self.decode.is_some(),
-        };
+        let tell = Tell::new(link, lease, rows, self.decode.is_some());
         self.encoders.host_placed().tell = Some(tell);
     }
 
@@ -1287,7 +1092,7 @@ impl Placement<'_> {
     #[cfg(feature = "follower")]
     pub(crate) fn tells_decode(&mut self, row: impl FnOnce() -> Option<WorkerId>) {
         if let Some(tell) = self.encoders.tell() {
-            tell.rows[1] = row();
+            tell.names_decode(row());
         }
     }
 
@@ -1307,7 +1112,7 @@ impl Placement<'_> {
     /// where the rule stands over the profile's own picker, as an override
     /// of that picker: the request's one side or a pair's prefill first,
     /// then a pair's decode. A side states it where its decision carries a
-    /// verdict of the key ([`SessionVerdict`], and a pair's decode side's
+    /// verdict of the key ([`SessionVerdict`](crate::engine::SessionVerdict), and a pair's decode side's
     /// [`DecodeVerdict`](crate::engine::DecodeVerdict)).
     ///
     /// [`KeyRead::NONE`] for every other side. Under a picker that leaves
@@ -1396,6 +1201,52 @@ impl Placement<'_> {
                 sends_to.unwrap_or_else(|| worker_id(self.worker.as_ref()))
             }
         }
+    }
+
+    /// For an in-process single placement, returns the engine door,
+    /// `(worker, dp_rank)`, and optional lease id so extra guards on the same
+    /// `Placed` can report added in-flight load to `sent.in_flight` admission
+    /// limits and update any preemption listing.
+    pub(super) fn in_flight_target(
+        &self,
+    ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
+        if let Some(held) = self.held.guard() {
+            let (door, target, lease) = held.in_flight_target()?;
+            return Some((*door, target, lease));
+        }
+        self.encoders.in_flight_target(self.worker.as_ref())
+    }
+
+    /// For an unleased single placement whose drop does not call
+    /// [`InProcess::sent_ended`] (e.g. a pinned-table send or an owed send
+    /// with `ends == 0`), returns the in-process engine door and target rank so
+    /// [`PlacementSide::drop`](super::PlacementSide) can still rejudge live
+    /// `sent.in_flight` members behind `worker.decrement_load()`.
+    pub(super) fn in_flight_unreported_target(
+        &self,
+    ) -> Option<(&'static InProcess, (WorkerId, u16))> {
+        if self.decode.is_some()
+            || self.held.guard().is_some_and(DecisionGuard::owes)
+            || self.encoders.sends_end()
+        {
+            return None;
+        }
+        let (door, target, _) = self.in_flight_target()?;
+        Some((door, target))
+    }
+
+    /// For a booked in-process single placement, returns the engine door and
+    /// admission booking key so [`Placed::ahead`](crate::tracking::Placed::ahead)
+    /// can pair its primary guard with the standing booking before dispatch.
+    pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
+        if self.decode.is_some() {
+            return None;
+        }
+        let held = self.held.guard()?;
+        let door = *held.door()?;
+        let leased = held.lease()?;
+        let key = booked::booked(held.decision(), &leased.lease)?;
+        Some((door, key))
     }
 
     /// The id of a pair's decode worker: the host's own id of it, as
@@ -1682,7 +1533,7 @@ impl Placement<'_> {
         // call's holder reads that row behind this (`Self::tells_decode`).
         #[cfg(feature = "follower")]
         if let Some(tell) = self.encoders.tell() {
-            tell.rows[1] = None;
+            tell.names_decode(None);
         }
         Ok((self.decode.insert(decode), key))
     }
@@ -1864,6 +1715,12 @@ impl Placement<'_> {
     /// side but an encode's, as a single request's lease goes out. One
     /// that followed its key's settled pin tells the session table its
     /// dispatch here, once, as its lease would.
+    ///
+    /// Hosts holding a standalone [`WorkerLoadGuard`] beside `Placement` under
+    /// `sent.in_flight` acquire each guard through [`Self::guard`] (or
+    /// [`Self::guard_ahead`] before calling `sent`) so the booking transfers
+    /// into `worker.load()` atomically and preemption lookahead tracks every
+    /// guard's lifetime.
     pub fn sent(&mut self, side: Side) {
         let Some(held) = self.held.guard_mut() else {
             self.encoders.send_said(side);
@@ -1881,6 +1738,141 @@ impl Placement<'_> {
                 held.dispatched_decode(Instant::now());
             }
             Side::Single | Side::Prefill | Side::Decode => held.dispatched(Instant::now()),
+        }
+    }
+
+    /// Acquires a standalone [`WorkerLoadGuard`] for this single placement and
+    /// records its dispatch (`Side::Single`) on the first guard.
+    ///
+    /// Hosts that dispatch through [`Placed::guard`](crate::tracking::Placed::guard)
+    /// track guards automatically; hosts that hold their own
+    /// [`WorkerLoadGuard`] beside `Placement` under
+    /// [`StageRegistry::counting_worker_load`](crate::stages::StageRegistry::counting_worker_load)
+    /// acquire each guard here (or via [`Self::guard_ahead`] before calling
+    /// [`Self::sent`]) instead of constructing a raw [`WorkerLoadGuard`]
+    /// separately. Creating the primary guard here transfers the booking's
+    /// unsent `sent.in_flight` unit into `worker.load()` in one lock-free
+    /// transaction so a concurrent load report, sweep, or batch refresh never
+    /// counts both the guard and the unsent booking.
+    ///
+    /// Calling this again on an already-sent single placement acquires and
+    /// registers an additional guard for `sent.in_flight` (e.g. a multi-guard
+    /// batch) without repeating the dispatch. Host payloads attached via
+    /// [`WorkerLoadGuard::keeping`] on the returned guard are preserved in
+    /// [`WorkerLoadGuard::kept`] alongside any internal release hook.
+    #[must_use = "dropping the returned guard releases the worker's in-flight load at once"]
+    pub fn guard(&mut self, key: Option<&str>) -> WorkerLoadGuard {
+        if self.decode.is_some() {
+            return WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
+        }
+        let unsent = match self.held.guard() {
+            Some(held) => held.is_unsent(),
+            None => self.encoders.owes_send(),
+        };
+        let target = self.in_flight_target();
+        if unsent {
+            let booking = self.in_flight_booking_key();
+            let (guard, _) = match booking
+                .map(|(door, _)| door)
+                .or_else(|| target.map(|(door, ..)| door))
+            {
+                Some(door) => door.pair_primary_guard(
+                    booking.map(|(_, key)| key),
+                    target.map(|(_, wr, _)| wr),
+                    false,
+                    || WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
+                ),
+                None => (
+                    WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
+                    None,
+                ),
+            };
+            let hold = target.and_then(|(door, (worker, rank), lease)| {
+                InProcess::primary_guard_added(door, worker, rank, lease)
+            });
+            self.sent(Side::Single);
+            if let Some(hold) = hold {
+                return guard.keeping_with_release(Box::new(hold));
+            }
+            if let Some((door, (worker, rank), _)) = target {
+                return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
+            }
+            return guard;
+        }
+        let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
+        if let Some((door, (worker, rank), lease)) = target {
+            if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                return guard.keeping_with_release(Box::new(hold));
+            }
+            return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
+        }
+        guard
+    }
+
+    /// Acquires a standalone [`WorkerLoadGuard`] for this single placement
+    /// ahead of [`Self::sent`], atomically transferring the unsent booking's
+    /// `sent.in_flight` unit into `worker.load()` in one lock-free transaction.
+    ///
+    /// If the returned guard drops while the placement is still unsent, its
+    /// release moves the unit back to the booking in the same change as its
+    /// load decrement. Once [`Self::sent`] runs, the guard's drop releases the
+    /// worker's in-flight load and wakes any waiting tickets (or hands an
+    /// evicted listing's room). On an already-sent single placement, behaves
+    /// like [`Self::guard`] for an additional batch guard.
+    #[must_use = "dropping the returned guard releases the worker's in-flight load at once"]
+    pub fn guard_ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
+        if self.decode.is_some() {
+            return WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
+        }
+        let unsent = match self.held.guard() {
+            Some(held) => held.is_unsent(),
+            None => self.encoders.owes_send(),
+        };
+        let target = self.in_flight_target();
+        if !unsent {
+            let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
+            if let Some((door, (worker, rank), lease)) = target {
+                if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                    return guard.keeping_with_release(Box::new(hold));
+                }
+                return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
+            }
+            return guard;
+        }
+        let booking = self.in_flight_booking_key();
+        let door = booking
+            .map(|(door, _)| door)
+            .or_else(|| target.map(|(door, ..)| door));
+        let (guard, paired) = match door {
+            Some(door) => door.pair_primary_guard(
+                booking.map(|(_, key)| key),
+                target.map(|(_, wr, _)| wr),
+                true,
+                || WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
+            ),
+            None => (
+                WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
+                None,
+            ),
+        };
+        let hold = target.and_then(|(door, (worker, rank), lease)| {
+            InProcess::primary_guard_added(door, worker, rank, lease)
+        });
+        let has_hold = hold.is_some();
+        let guard = match paired {
+            Some(state) => {
+                guard.keeping_with_release(Box::new(AheadGuard::new(state, target, has_hold)))
+            }
+            None => match target {
+                Some((door, (worker, rank), _)) if !has_hold => {
+                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
+                }
+                _ => guard,
+            },
+        };
+        match hold {
+            Some(hold) => guard.keeping_with_release(Box::new(hold)),
+            None => guard,
         }
     }
 

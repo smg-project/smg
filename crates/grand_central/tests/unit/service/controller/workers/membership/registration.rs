@@ -191,10 +191,9 @@ fn a_replace_wants_a_standing_row_and_makes_its_next_incarnation() {
     let told = door
         .register(&operator(), under(TERM), &ask(spec(URL), Mode::Replace))
         .expect("replaced");
-    // Numbered at the epoch the two writes above left.
     let new = door
         .objects
-        .told_row(&store, numbered(URL, 2))
+        .told_row(&store, numbered(URL, 1))
         .expect("the second life");
     assert_eq!(door.objects.read_row(old.id), None);
     assert_eq!(
@@ -362,7 +361,7 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
     let new = replaced.new.expect("the new row");
     assert_eq!(
         (new.id, new.incarnation, new.revision),
-        (numbered(URL, 2).0, life(TERM, 2), 1)
+        (numbered(URL, 1).0, life(TERM, 1), 1)
     );
     assert_eq!(replaced.old.map(|old| old.id), Some(first.0));
     assert_eq!(door.objects.read_row(first), None);

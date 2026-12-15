@@ -39,6 +39,23 @@ expect:
   - metric: { name: smg_worker_requests_total, labels: { worker: "${idle}" }, is: 20 }
 "#;
 
+/// The base cell's step that waits for a report the gateway reads.
+const REPORT_READ: &str = "  - until:
+      report_read: { worker: busy, running: 1, waiting: { min: 5 } }
+      within_ms: 2000
+";
+
+/// A whole cell whose one send is held.
+const HELD: &str = "shows: A held send.
+workers: [{ name: a }]
+script:
+  - send: { as: one, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }
+expect:
+  - metric: { name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }
+";
+
 /// The cell file with one text of it replaced.
 fn edited(from: &str, to: &str) -> String {
     assert!(CELL.contains(from), "the cell file holds no `{from}`");
@@ -558,8 +575,8 @@ expect:
         let refused = refusal(&with(words));
         assert!(
             refused.contains(
-                "`gateway.args` names `--retry-max-retries`, which the harness sets for a cell \
-                 with open requests to the gateway"
+                "`gateway.args` names `--retry-max-retries`: the harness sets one attempt a \
+                 request for a cell with open requests to the gateway"
             ),
             "{words}: {refused}"
         );
@@ -567,6 +584,105 @@ expect:
         // retries its own words name.
         let to_a_worker = with(words).replace("count: 2, open", "to: only, count: 2, open");
         assert!(!parse(&to_a_worker).unwrap().opens_to_gateway(), "{words}");
+    }
+}
+
+/// The harness sets one attempt for a cell that opens requests to the
+/// gateway and its tokenizer for a cell of gRPC workers.
+#[test]
+fn the_gateway_flags_the_harness_sets_follow_the_cell() {
+    let text = |wire: &str, steps: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only{wire} }}, {{ name: other{wire} }}]
+script: [{steps}{{ send: {{ as: read, body: {{}} }} }}]
+expect: [{{ answers: {{ of: read, status: 200 }} }}]
+"
+        )
+    };
+    let open = "{ send: { as: held, count: 2, open: true } }, ";
+    let grpc = ", wire: grpc";
+    let rows: [(&str, &str, &[HarnessFlag]); 4] = [
+        ("", "", &[]),
+        ("", open, &[HarnessFlag::OneAttempt]),
+        (grpc, "", &[HarnessFlag::Tokenizer]),
+        (
+            grpc,
+            open,
+            &[HarnessFlag::OneAttempt, HarnessFlag::Tokenizer],
+        ),
+    ];
+    for (wire, steps, flags) in rows {
+        let set: Vec<_> = parse(&text(wire, steps)).unwrap().harness_flags().collect();
+        assert_eq!(set, flags, "{wire} {steps}");
+    }
+}
+
+/// What the harness sets for a cell is its alone: a word of the cell's own
+/// that sets it too is refused, on the gateway or on a worker.
+#[test]
+fn a_cell_names_nothing_that_sets_what_the_harness_sets_for_it() {
+    let text = |wire: &str, gateway: &str, worker: &str| {
+        format!(
+            "
+shows: A cell.
+gateway: {{ args: [{gateway}] }}
+workers: [{{ name: only{wire}, args: [{worker}] }}]
+script: [{{ send: {{ as: held, count: 2, open: true }} }}, {{ send: {{ as: read }} }}]
+expect: [{{ answers: {{ of: read, status: 200 }} }}]
+"
+        )
+    };
+    let attempts = "one attempt a request for a cell with open requests to the gateway";
+    let tokenizer = "the tokenizer for a cell with a gRPC worker";
+    let gateway =
+        |word: &str, sets: &str| format!("`gateway.args` names `{word}`: the harness sets {sets}");
+    let grpc = ", wire: grpc";
+    let rows = [
+        (
+            "",
+            "--retry-max-retries=1",
+            "",
+            Some(gateway("--retry-max-retries", attempts)),
+        ),
+        (
+            grpc,
+            "--retry-max-retries, \"3\"",
+            "",
+            Some(gateway("--retry-max-retries", attempts)),
+        ),
+        (
+            grpc,
+            "--tokenizer-path, /t",
+            "",
+            Some(gateway("--tokenizer-path", tokenizer)),
+        ),
+        (
+            grpc,
+            "--model-path=/t",
+            "",
+            Some(gateway("--model-path", tokenizer)),
+        ),
+        (grpc, "--model, /t", "", Some(gateway("--model", tokenizer))),
+        (
+            grpc,
+            "",
+            "--tokenizer, /t",
+            Some(format!(
+                "the worker `only` names in its `args` `--tokenizer`: the harness sets {tokenizer}"
+            )),
+        ),
+        // A flag that only begins like one, and an HTTP cell's own tokenizer.
+        (grpc, "--model-alias, x", "", None),
+        ("", "--model-path, /t", "--tokenizer, /t", None),
+    ];
+    for (wire, gateway, worker, refused) in rows {
+        let cell = text(wire, gateway, worker);
+        match refused {
+            Some(refused) => assert!(refusal(&cell).contains(&refused), "{cell}: {refused}"),
+            None => assert!(parse(&cell).is_ok(), "{cell}"),
+        }
     }
 }
 
@@ -1165,10 +1281,44 @@ expect:
     );
 }
 
+/// A leading controller and named gateways are run; a send goes `via` a
+/// gateway the cell names.
+#[test]
+fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
+    let top = "controller: { replicas: [lead] }\ngateways: [a, b]\nworkers:\n";
+    let accepted = edited(REPORT_READ, "  - wait: { ms: 5 }\n").replacen("workers:\n", top, 1);
+    parse(&accepted).unwrap();
+    let via = |name: &str| {
+        accepted.replacen(
+            "{ as: backlog,",
+            &format!("{{ as: backlog, via: {name},"),
+            1,
+        )
+    };
+    let top = |key: &str| edited("workers:\n", &format!("{key}\nworkers:\n"));
+    let refused = [
+        (via("c"), "no gateway is named `c`"),
+        (top("gateways: []"), "`gateways` names no gateway"),
+        (
+            top("controller: { replicas: [] }"),
+            "`controller.replicas` names no replica",
+        ),
+        // A null run word is told apart from a word the harness cannot run.
+        (top("gateways: ~"), "`gateways` is null"),
+        (top("controller:"), "`controller` is null"),
+    ];
+    for (text, says) in refused {
+        let refused = refusal(&text);
+        assert!(refused.contains(says), "{says}: {refused}");
+    }
+}
+
 /// A key of the format that the harness cannot run yet is read, and refused
 /// by name where it stands, before any program starts.
 #[test]
 fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
+    // The held cell is whole: its row is refused for its controller alone.
+    parse(HELD).unwrap();
     let top = |key: &str| edited("workers:\n", &format!("{key}\nworkers:\n"));
     let worker = |key: &str| edited("  - name: idle\n", &format!("  - name: idle\n    {key}\n"));
     let step = |step: &str| edited("- wait: { ms: 5 }", &format!("- {step}"));
@@ -1186,14 +1336,62 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         )
     };
     let received = |entry: &str| edited("- received: { idle: 20 }", entry);
+    let both_grpc = |from: &str, to: &str| {
+        worker("wire: grpc")
+            .replacen("  - name: busy\n", "  - name: busy\n    wire: grpc\n", 1)
+            .replacen(from, to, 1)
+    };
     let cases = [
-        (top("controller: { replicas: [ctl] }"), "`controller`"),
-        (top("gateways: [g1, g2]"), "`gateways`"),
+        (
+            top("controller: { replicas: [lead, standby] }"),
+            "`controller.replicas` beyond one",
+        ),
+        (
+            top("controller: { replicas: [lead], copies: false }"),
+            "`controller.copies`",
+        ),
+        (
+            top("controller: { replicas: [lead], dial: lead }"),
+            "`controller.dial`",
+        ),
+        (
+            top("controller: { replicas: [lead], copies: ~ }"),
+            "`controller.copies`",
+        ),
+        (
+            top("controller: { replicas: [lead], dial: ~ }"),
+            "`controller.dial`",
+        ),
+        // The controller, not a gateway under it, reads load and holds requests.
+        (
+            top("controller: { replicas: [lead] }"),
+            "step 2 of the script: `until.report_read` under `controller`",
+        ),
+        (
+            HELD.replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
+            "step 1 of the script: a held `send` under `controller`",
+        ),
+        // The gateway of a cell that names none is named `gateway`.
+        (
+            edited("      count: 20\n", "      count: 20\n      via: gateway\n"),
+            "step 4 of the script: `send.via`",
+        ),
         (
             top("not_under: [{ mode: controller, why: A reason. }]"),
             "`not_under`",
         ),
-        (worker("wire: grpc"), "the worker `idle`: `workers[].wire`"),
+        (worker("wire: grpc"), "workers of two wires"),
+        (
+            both_grpc("to: busy", "to: busy"),
+            "a send `to` a gRPC worker",
+        ),
+        (
+            both_grpc(
+                "to: busy, count: 6, prompt_tokens: 16000",
+                "count: 6, body: {}",
+            ),
+            "an open send of a `body` to a gateway of gRPC workers",
+        ),
         (
             worker("role: prefill"),
             "the worker `idle`: `workers[].role`",
@@ -1248,7 +1446,11 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `state_load.rank`",
         ),
         (
-            edited("      count: 20\n", "      count: 20\n      via: g1\n"),
+            edited("      count: 20\n", "      count: 20\n      via: g1\n").replacen(
+                "workers:\n",
+                "gateways: [g1]\nworkers:\n",
+                1,
+            ),
             "step 4 of the script: `send.via`",
         ),
         (
@@ -1355,10 +1557,7 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 2 of the expected answers: `received.fleet`",
         ),
         // Written as `null`, a key is still written.
-        (top("controller:"), "`controller`"),
-        (top("gateways: ~"), "`gateways`"),
         (top("not_under: null"), "`not_under`"),
-        (worker("wire: ~"), "the worker `idle`: `workers[].wire`"),
         (worker("role: ~"), "the worker `idle`: `workers[].role`"),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
         (

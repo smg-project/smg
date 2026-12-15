@@ -16,7 +16,9 @@ use smg_grpc_client::{
 };
 
 mod common;
-use common::{spawn_mock_decoding_up_to, spawn_sglang_mock_decoding_up_to};
+use common::{
+    generate_request, spawn_mock, spawn_mock_decoding_up_to, spawn_sglang_mock_decoding_up_to,
+};
 
 /// The 1080p float32 class: 25 MB, above tonic's default message limit.
 const CLASS_1080P: usize = 1920 * 1080 * 3 * 4;
@@ -52,6 +54,35 @@ fn framed_request() -> proto::GenerateRequest {
             ..Default::default()
         }],
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn both_generate_paths_read_the_ranked_logprobs_version_per_response() {
+    let (endpoint, state) = spawn_mock().await.expect("mock vLLM");
+    let client = VllmEngineClient::connect(&endpoint).await.expect("client");
+    let mut request = generate_request("ranked");
+    request.sampling_params = Some(proto::SamplingParams {
+        logprobs: Some(2),
+        ..Default::default()
+    });
+    for (version, expected) in [(Some("1"), true), (None, false), (Some("2"), false)] {
+        state.set_ranked_logprobs_version(version);
+        for framed in [false, true] {
+            let mut stream = if framed {
+                client.generate_framed(request.clone()).await
+            } else {
+                client.generate(request.clone()).await
+            }
+            .expect("generate");
+            assert_eq!(
+                stream.has_ranked_output_logprobs(),
+                expected,
+                "{version:?}, framed={framed}"
+            );
+            drop(state.lock_tx().take());
+            assert!(stream.next().await.is_none());
+        }
     }
 }
 

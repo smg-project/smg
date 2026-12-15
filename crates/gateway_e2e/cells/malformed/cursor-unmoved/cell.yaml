@@ -1,0 +1,33 @@
+shows: Refused requests between good ones leave the round-robin turn alone, so the good requests still take the two workers in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One good request after each odd run of refusals. A refusal that moved
+  # the turn would send every good request to the same worker.
+  - send: { as: good-1 }
+  - send: { as: refused-1, count: 3, body: { model: mock-model, max_tokens: 1 } }
+  - send: { as: good-2 }
+  - send: { as: refused-2, body: null }
+  - send: { as: good-3 }
+  - send:
+      as: refused-3
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: robot, content: hello }] }
+  - send: { as: good-4 }
+
+expect:
+  - answers: { of: good-1, status: 200 }
+  - answers: { of: good-2, status: 200 }
+  - answers: { of: good-3, status: 200 }
+  - answers: { of: good-4, status: 200 }
+  - answers: { of: refused-1, status: 400, code: missing_required_parameter }
+  - answers: { of: refused-2, status: 400, code: invalid_type }
+  - answers: { of: refused-3, status: 400, code: invalid_value }
+  # In turn, four requests are two on each worker, whichever went first.
+  - received: { a: 2, b: 2 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rr }
+      is: 4

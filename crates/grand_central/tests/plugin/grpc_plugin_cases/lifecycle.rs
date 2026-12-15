@@ -1,4 +1,15 @@
-//! The lifecycle: the calls and the events a plugin hears.
+//! Lifecycle events reach eligible stages in every profile. Share one binder per plugin
+//! per engine build so only one adapter forwards each event.
+//!
+//! The I/O thread numbers events in send order across a plugin's `Observe` calls. It adds
+//! the highest refusal count carried so far to the count sent. Each event carries the refusal
+//! count read just before enqueue, so events queued before a loss precede the gap.
+//!
+//! Sequence counts and log suppression survive a panic in the task. Sending or carrying
+//! events alone rearms neither the outage log nor the panic log.
+//!
+//! When reusing a socket path, keep the first server alive after stopping it.
+//! It owns the directory.
 
 use std::{
     sync::Arc,
@@ -30,7 +41,6 @@ use crate::{
     unix, BUDGET_MICROS,
 };
 
-/// A scorer whose state the lifecycle's calls keep.
 #[derive(Debug)]
 struct Kept;
 
@@ -51,10 +61,7 @@ impl Scorer for Kept {
     }
 }
 
-/// A plugin whose row lists no event declares no need of the lifecycle's
-/// calls: an adapter needs them where its fallback does, and an engine built
-/// in code says so. A plugin whose row lists an event needs them, whatever
-/// its fallback and whichever adapter forwards.
+/// Even an adapter that does not forward events needs lifecycle calls if its row lists any.
 #[test]
 fn an_adapter_needs_the_lifecycle_where_its_row_or_its_fallback_does() {
     let served = TestPlugin::serve();
@@ -81,16 +88,11 @@ fn an_adapter_needs_the_lifecycle_where_its_row_or_its_fallback_does() {
     listed.observes = EventSet::of([EventKind::Completed]);
     let hearing = Plugin::load(&runtime, listed).expect("the plugin loads");
     let binder = hearing.binder();
-    // The build's observer and the adapter that is not: each says so.
     assert!(GrpcScorer::new(binder.bind(), None).needs_lifecycle());
     assert!(GrpcPicker::new(binder.bind(), None).needs_lifecycle());
 }
 
-/// The models a worker left ride protocol 2. A plugin whose streams settled
-/// on 2 hears the word once, with its names, ahead of the relabelling of the
-/// same write. One that settled on 1 is not sent it and hears the
-/// relabelling alone, numbered as the first event: the word takes no number
-/// on a stream that does not carry it.
+/// Protocol 2 sends `Left` before the same write's relabelling. Protocol 1 skips it unnumbered.
 #[test]
 fn the_models_a_worker_left_reach_a_plugin_on_protocol_2_alone() {
     use proto::{lifecycle_event::Event, membership_change::Kind};
@@ -103,10 +105,8 @@ fn the_models_a_worker_left_reach_a_plugin_on_protocol_2_alone() {
         let engine = single_engine(profile(&plugin, ALL));
         engine.on_membership(&Membership::left(WorkerId(7), &models));
         engine.on_membership(&Membership::Relabelled(WorkerId(7)));
-        // While a stream stands on 1 the left word is not raised.
         let raised = if version == 2 { 2 } else { 1 };
         assert_eq!(plugin.stats().observed, raised, "protocol {version}");
-        // The relabelling is the last event of either stream.
         let relabelled = |events: &[proto::LifecycleEvent]| {
             events.last().is_some_and(|last| {
                 matches!(&last.event, Some(Event::Membership(m)) if m.kind == Kind::Relabelled as i32)
@@ -134,10 +134,7 @@ fn the_models_a_worker_left_reach_a_plugin_on_protocol_2_alone() {
     }
 }
 
-/// A stream on protocol 1 hears what it heard before the word came, at the
-/// queue's bound too. While a stream stands on 1 a left word is not raised:
-/// twice the queue's worth of them takes no place and counts no loss, and
-/// the relabelling behind them is the stream's first event.
+/// While a stream stands on protocol 1, `Left` costs no queue slot and counts as no loss.
 #[test]
 fn left_words_past_the_queues_bound_cost_a_stream_on_protocol_1_nothing() {
     let served = TestPlugin::serve();
@@ -165,13 +162,7 @@ fn left_words_past_the_queues_bound_cost_a_stream_on_protocol_1_nothing() {
     assert_eq!(seen.events[0].seq, 1, "no loss is numbered");
 }
 
-/// A left word raised while no stream stands waits for the stream that
-/// settles next: the events call that still stands yields at it, and the
-/// word is kept with the events behind it. Where that stream settles on
-/// protocol 1 the word is not written: the plugin hears the relabelling
-/// behind it alone, as the first event, and the word takes no number on a
-/// stream that does not carry it. Here the load's stream has ended as the
-/// two words are raised.
+/// With no `Decide` stream, `Observe` on 1 defers `Left` and later events until one settles.
 #[test]
 fn a_left_word_that_waited_for_a_stream_is_not_written_on_protocol_1() {
     use proto::{lifecycle_event::Event, membership_change::Kind};
@@ -184,7 +175,6 @@ fn a_left_word_that_waited_for_a_stream_is_not_written_on_protocol_1() {
     spec.breaker.failures = 100;
     let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
     let engine = single_engine(profile(&plugin, ALL));
-    // The plugin ends the load's stream at its first frame.
     decide(&engine, &pool(4), 1);
     assert!(
         eventually(|| plugin.stats().failed_streams == 1),
@@ -226,7 +216,6 @@ fn the_lifecycle_reaches_the_plugin_once_in_order() {
     let served = TestPlugin::serve();
     let runtime = Runtime::with_clock(&OpenDecisions::new(), || 400_000).expect("a runtime");
     let plugin = load(&runtime, &served, "observer");
-    // Three adapters of one profile: one of them forwards.
     let engine = single_engine(profile(&plugin, ALL));
     let lease = Lease::default();
     engine.on_dispatched(&lease, &Target::default(), Side::Single, 3);
@@ -265,11 +254,7 @@ fn the_lifecycle_reaches_the_plugin_once_in_order() {
     }
 }
 
-/// A row lists the kinds of event its plugin hears, none by default. A
-/// plugin whose row lists none is told nothing, and no `Observe` stream is
-/// opened for it. One whose row lists some is sent those kinds alone,
-/// numbered with no gap for the kinds it does not hear. A loaded plugin
-/// says the kinds its row lists.
+/// An empty event list (the default) opens no `Observe` stream even if `Decide` answers.
 #[test]
 fn a_plugin_hears_the_kinds_of_event_its_row_lists_and_no_other() {
     let served = TestPlugin::serve();
@@ -281,7 +266,6 @@ fn a_plugin_hears_the_kinds_of_event_its_row_lists_and_no_other() {
         engine.on_membership(&Membership::Snapshot(&[WorkerId(1), WorkerId(2)]));
         engine.on_signal(&Signal::gateway_veto(WorkerId(1), 500_000));
     };
-    // The default row lists nothing.
     let mut unlisted = GrpcPluginSpec::new("unlisted", unix(&served));
     unlisted.connect_micros = BUDGET_MICROS;
     unlisted.budget_micros = BUDGET_MICROS;
@@ -308,8 +292,6 @@ fn a_plugin_hears_the_kinds_of_event_its_row_lists_and_no_other() {
     assert_eq!(hearing.stats().observed, 2);
     assert!(eventually(|| served.seen().events.len() == 2));
     let seen = served.seen();
-    // One stream, the hearing plugin's: the other plugin's `Decide` stream
-    // settled first, answered a decision and opened none.
     let hellos: Vec<&str> = seen
         .observe_hellos
         .iter()
@@ -331,8 +313,7 @@ fn a_plugin_hears_the_kinds_of_event_its_row_lists_and_no_other() {
     );
 }
 
-/// A dispatch on another target of its pick is told with a lease that names
-/// that target's index, and the event's index is the lease's.
+/// Dispatching another target of a pick requires its index on the lease.
 #[test]
 fn a_dispatch_tells_the_plugin_the_index_its_lease_names() {
     let served = TestPlugin::serve();
@@ -350,10 +331,7 @@ fn a_dispatch_tells_the_plugin_the_index_its_lease_names() {
     }
 }
 
-/// A lease that an engine in a gateway's own process minted is the
-/// gateway's own on the plugin's wire: its id is the engine's first, the
-/// bit of a gateway-minted id over a count of one, and its origin reads
-/// LOCAL, as the contract states of both. It names no term.
+/// The first in-process lease sets the gateway bit over a count of one.
 #[test]
 fn a_lease_an_engine_in_process_minted_reads_local() {
     use smg_grand_central::{
@@ -367,7 +345,6 @@ fn a_lease_an_engine_in_process_minted_reads_local() {
     };
     use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
-    /// One request and the list its host lends.
     struct Asks<'a> {
         request: Request<'a>,
         members: LentList<'a>,
@@ -413,7 +390,6 @@ fn a_lease_an_engine_in_process_minted_reads_local() {
     let guard = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now());
     let guard = guard.expect("a decision");
     assert!(guard.decision().pick().is_some(), "a pick");
-    // The lease the engine minted, as its issue shows it to the plugin.
     let issued = |served: &TestPlugin| {
         let seen = served.seen();
         seen.events.iter().find_map(|event| match &event.event {
@@ -434,11 +410,7 @@ fn a_lease_an_engine_in_process_minted_reads_local() {
     );
 }
 
-/// A lease's origin and term on the plugin's wire are read off its id, as
-/// the contract lays an id out. A controller's id reads CONTROLLER under
-/// the term it holds over the term's counter. A gateway's own id reads
-/// LOCAL and no term, wherever its count stands. The wire shows each id
-/// whole. The case lays out the ids itself.
+/// The wire keeps the full ID. The gateway bit means LOCAL with no term, regardless of count.
 #[test]
 fn a_lease_reads_its_origin_and_term_off_its_id() {
     let served = TestPlugin::serve();
@@ -449,9 +421,7 @@ fn a_lease_reads_its_origin_and_term_off_its_id() {
     let mut lease = Lease::default();
     let controller = proto::LeaseOrigin::Controller as i32;
     let local = proto::LeaseOrigin::Local as i32;
-    // A controller's ids: the first of term 0, the seventh of term 3, the
-    // last of the last. Then a gateway's own: the one past its first 2^32,
-    // and the last.
+    // A controller ID holds the term above its 32-bit counter.
     let laid: [(u64, i32, u64); 5] = [
         (1, controller, 0),
         (3 << 32 | 7, controller, 3),
@@ -475,9 +445,6 @@ fn a_lease_reads_its_origin_and_term_off_its_id() {
     }
 }
 
-/// The events' numbers are the stream's: an event is numbered where it
-/// enters the stream, on the I/O thread, so threads that raise events at
-/// once cannot put a later number ahead of an earlier one.
 #[test]
 fn events_raised_on_many_threads_are_numbered_in_the_order_they_are_sent() {
     const THREADS: usize = 16;
@@ -506,9 +473,7 @@ fn events_raised_on_many_threads_are_numbered_in_the_order_they_are_sent() {
     assert_eq!(seqs, in_order, "the numbers follow the order on the stream");
 }
 
-/// An event the queue cannot take is dropped and counted, never a wait on
-/// the thread that raised it. The I/O thread is held off the queue here,
-/// so nothing leaves it while 2,000 events are raised.
+/// A full queue must never block the thread raising an event.
 #[test]
 fn events_past_the_queue_are_dropped_and_counted() {
     for _ in 0..FLOODS {
@@ -531,20 +496,14 @@ fn events_past_the_queue_are_dropped_and_counted() {
     panic!("the runner held every flood");
 }
 
-/// The floods a case makes at most: one whose test thread a held runner
-/// paused past the hold of the I/O thread is made again.
 const FLOODS: u32 = 5;
 
-/// How long a flood holds the I/O thread off the queue.
 const FLOOD_HOLD: Duration = Duration::from_millis(300);
 
-/// What a flood that is made again says of itself.
 const HELD_PAST_THE_HOLD: &str = "its thread was held past the hold of the I/O thread";
 
-/// Raises 2,000 events while the I/O thread is held off the queue, and says
-/// whether the hold outlasted them. A test thread paused past the hold lets
-/// the queue drain under the events, and what is raised after it carries the
-/// count of refusals: that flood asserts nothing.
+/// Retry if the hold may have ended mid-flood. The queue could have drained and
+/// later events could already carry the refusal count.
 fn flooded_under_a_hold(runtime: &Arc<Runtime>, engine: &Engine) -> bool {
     let asked = Instant::now();
     runtime.hold_io(FLOOD_HOLD);
@@ -554,14 +513,6 @@ fn flooded_under_a_hold(runtime: &Arc<Runtime>, engine: &Engine) -> bool {
     asked.elapsed() < FLOOD_HOLD
 }
 
-/// A refused event leaves its mark on the numbers, where the loss fell. An
-/// event's number counts the events sent before it and the events the queue
-/// had refused when it entered the queue. Three events go first and arrive;
-/// then the I/O thread is held off the queue while it fills and refuses.
-/// The events the queue took were raised before the loss: they arrive
-/// gapless. The next event raised skips by what was lost, so a plugin that
-/// keeps a ledger of leases reads the gap behind everything raised before
-/// it.
 #[test]
 fn a_refused_event_leaves_a_gap_in_the_numbers() {
     for _ in 0..FLOODS {
@@ -606,9 +557,6 @@ fn a_refused_event_leaves_a_gap_in_the_numbers() {
     panic!("the runner held every flood");
 }
 
-/// The numbers go on across two `Observe` streams: the first server goes, a
-/// second takes its socket's path, and what the second is sent is numbered
-/// above everything the first was.
 #[test]
 fn the_numbers_go_on_across_two_observe_streams() {
     let mut first = TestPlugin::serve();
@@ -646,10 +594,7 @@ fn the_numbers_go_on_across_two_observe_streams() {
     );
 }
 
-/// The numbers are kept across a turn of the `Observe` task that panicked.
-/// The first server goes, and the host's line of that end panics where it
-/// is said, once. The task is started again a pause later, and what the
-/// second server is sent is numbered above everything the first was.
+/// If logging the failure panics, the task waits one pause before retrying.
 #[test]
 fn the_numbers_go_on_across_a_turn_that_panicked() {
     let mut first = TestPlugin::serve();
@@ -667,10 +612,8 @@ fn the_numbers_go_on_across_a_turn_that_panicked() {
     let path = first.socket.clone();
     panic_at("numbers-over-a-panic", "observe stream failed", 1);
     first.stop();
-    // No event is raised while the first server goes: the call's own end is
-    // then all the task sees, and its line panics where it is said. With an
-    // event queued at that instant the send can see the end first, and that
-    // end has no line.
+    // Keep the queue empty until the log panics. A send could see the end before
+    // the call itself does.
     assert!(
         eventually(|| trap_spent("numbers-over-a-panic")),
         "the line of the first stream's end did not panic"
@@ -700,13 +643,7 @@ fn the_numbers_go_on_across_a_turn_that_panicked() {
     );
 }
 
-/// A telling that panics is told once an outage: the outage's line is held
-/// outside the task's turn. Here the host's line of a failed stream is armed
-/// to panic three times, and the first server goes with no event raised: a
-/// task that has sent nothing says its first panic. A second server takes
-/// the path, is sent events and goes, and a third is reached: the task went
-/// on, no call stood, and an event sent arms no line. The outage's line and
-/// the task's were each said once.
+/// A task that has sent no events must still report its first panic.
 #[test]
 fn a_telling_that_panics_is_told_once_an_outage() {
     let name = "panics-in-a-row";
@@ -724,8 +661,6 @@ fn a_telling_that_panics_is_told_once_an_outage() {
         eventually(|| lines(name, "observe task panicked").len() == 1),
         "the first panic of a task that sent nothing was not said"
     );
-    // A stopped server stays to the case's end: the path is in the first
-    // one's directory.
     let reach = |served: &TestPlugin| {
         std::fs::rename(&served.socket, &path).expect("the next server takes the path");
         let mut raised = 0_u32;
@@ -756,11 +691,7 @@ fn a_telling_that_panics_is_told_once_an_outage() {
     );
 }
 
-/// The ends of calls that did not stand are one outage, whichever side of
-/// the host's task saw each: the call's own outcome, or a send that found
-/// the stream gone. Here four servers go one after another while events are
-/// raised, so every call carried events and a send can meet an end: an
-/// event carried arms no line, and the four ends say one.
+/// Calls that did not stand share one outage whether a send or the call detects the end.
 #[test]
 fn ends_of_calls_that_did_not_stand_say_one_line() {
     const ENDS: usize = 4;
@@ -785,8 +716,6 @@ fn ends_of_calls_that_did_not_stand_say_one_line() {
         }
         if server <= ENDS {
             served.stop();
-            // A stopped server stays to the case's end: the path is in the
-            // first one's directory.
             stopped.push(std::mem::replace(&mut served, TestPlugin::serve()));
             std::fs::rename(&served.socket, &path).expect("the next server takes the path");
         }
@@ -799,12 +728,7 @@ fn ends_of_calls_that_did_not_stand_say_one_line() {
     );
 }
 
-/// A plugin that ends every `Observe` call is one outage, with events
-/// waiting or with none: a call that ends at its hello did not stand, and an
-/// event the host sent into it arms no line. The server's word is set before
-/// the load, so the first call ends at its hello and says the line. Events
-/// are raised from then on: the next calls end at theirs, a connect frame
-/// apart, and say nothing.
+/// Ending at hello here is too brief to rearm the log. Retries wait a connect frame.
 #[test]
 fn calls_that_end_at_their_hello_say_one_line() {
     said();
@@ -831,9 +755,7 @@ fn calls_that_end_at_their_hello_say_one_line() {
     );
 }
 
-/// The `Observe` call's answer is bounded in bytes like a decision's: an Ack
-/// past the row's bound ends the call as a status about its length, and the
-/// host's line carries no more of the status than its own bound.
+/// `Observe` acks and `Decide` replies share a byte limit. The status log has its own bound.
 #[test]
 fn an_observe_answer_past_the_message_bound_is_refused_by_its_length() {
     said();
@@ -856,11 +778,6 @@ fn an_observe_answer_past_the_message_bound_is_refused_by_its_length() {
     assert!(line.len() < 600, "the line is {} bytes", line.len());
 }
 
-/// A build that binds the plugin to two profiles takes both bound sets from
-/// one binder: the engine hands an event to the stages of each profile that
-/// take it, and the plugin hears it once. An engine built later over the
-/// same plugin has an observer of its own, beside the first engine and once
-/// it is gone.
 #[test]
 fn the_lifecycle_reaches_the_plugin_once_per_engine_build() {
     let served = TestPlugin::serve();

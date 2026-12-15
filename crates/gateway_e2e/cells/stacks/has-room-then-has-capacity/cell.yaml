@@ -1,0 +1,33 @@
+shows: Under has-room then has-capacity a worker that passes one filter and fails the other is passed over, so the one worker that passes both serves every request.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # `a` runs four, over its room of one, with no queue. `b` runs none,
+  # and its eight waiting reach the default overload threshold. `c` passes both.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 4, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 8 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 0 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  # has-room alone keeps `b` beside `c`, and has-capacity alone keeps `a`:
+  # either would send `c` three of six.
+  - answers:
+      of: burst
+      status: 200
+      worker: { c: 6 }
+  - received: { a: 0, b: 0, c: 6 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 6
