@@ -212,23 +212,40 @@ mod upstream_effort_alias_tests {
             vec![ModelCard::new(V41_MODEL).with_alias(V41_ALIAS)],
         );
 
-        for request in [
-            // A template kwarg `medium` is a level (the API's `high`): it
-            // switches thinking on ahead of the typed toggle.
-            json!({
-                "messages": [{"role": "user", "content": "Hello"}],
-                "reasoning_effort": "medium",
-                "thinking": {"type": "disabled"},
-                "chat_template_kwargs": {"reasoning_effort": "medium"},
-                "stream": false
-            }),
+        for (request, thinking) in [
+            // A template kwarg `medium` is a level (the API's `high`): with no
+            // effort of the request's own, it switches thinking on ahead of
+            // the typed toggle.
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "thinking": {"type": "disabled"},
+                    "chat_template_kwargs": {"reasoning_effort": "medium"},
+                    "stream": false
+                }),
+                true,
+            ),
+            // The request's own effort is rendered in the kwarg's place, so a
+            // kwarg level beside a top-level `none` has no say on the mode.
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "reasoning_effort": "none",
+                    "chat_template_kwargs": {"reasoning_effort": "medium"},
+                    "stream": false
+                }),
+                false,
+            ),
             // `thinking.effort` takes the vendor's aliases as the top-level
             // field does.
-            json!({
-                "messages": [{"role": "user", "content": "Hello"}],
-                "thinking": {"effort": "xhigh"},
-                "stream": false
-            }),
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "thinking": {"effort": "xhigh"},
+                    "stream": false
+                }),
+                true,
+            ),
         ] {
             let mut under_alias = request.clone();
             under_alias["model"] = json!(V41_ALIAS);
@@ -247,6 +264,11 @@ mod upstream_effort_alias_tests {
                     "{field}: {alias_body} vs {name_body}"
                 );
             }
+            assert_eq!(
+                alias_body["chat_template_kwargs"]["thinking"],
+                json!(thinking),
+                "{alias_body}"
+            );
         }
 
         ctx.shutdown().await;
