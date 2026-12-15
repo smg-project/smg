@@ -1,4 +1,4 @@
-shows: A /generate request with neither text nor input_ids is refused with 400 missing_required_parameter, and reaches no worker.
+shows: A /generate request with none of text, input_ids and input_embeds is refused with 400 missing_required_parameter, and reaches no worker.
 
 workers:
   - name: a
