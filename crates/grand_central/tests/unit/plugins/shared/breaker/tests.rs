@@ -11,7 +11,6 @@ fn spec() -> BreakerSpec {
     }
 }
 
-/// Whether the call the ring answers for completed a slow window.
 fn slow(recorded: Recorded) -> bool {
     recorded == Recorded::SlowWindow
 }
@@ -84,26 +83,20 @@ fn slowness_opens_at_once_and_a_failure_after_the_cooldown_reopens() {
     assert_eq!(b.opens(), 2);
 }
 
-/// A failure that finds none counted starts a window of its own, the
-/// first after an open like the first ever: a burst is not split at the
-/// end of a window that began before it.
 #[test]
 fn a_failure_that_finds_none_counted_starts_its_own_window() {
-    // A cool-down shorter than the window.
     let spec = BreakerSpec {
         failures: 3,
         window_micros: 1_000,
         cooldown_micros: 100,
     };
     let b = Breaker::new(spec);
-    // Past the clock's first window: this burst's window starts at 5,000.
     b.failure(5_000);
     b.failure(5_100);
     b.failure(5_200);
     assert!(b.is_open(5_201));
     assert!(!b.is_open(5_300), "the cool-down passed: closed again");
-    // Three failures in 800 us, across the end of that window (6,000) and
-    // of one counted from the open (6,200).
+    // This 800 us burst crosses 6,000 us (original window) and 6,200 us (from the open).
     b.failure(5_500);
     b.failure(5_900);
     assert!(!b.is_open(5_901));
@@ -114,8 +107,7 @@ fn a_failure_that_finds_none_counted_starts_its_own_window() {
     );
     assert_eq!(b.opens(), 2);
 
-    // The first failure ever, inside the clock's first window: its window
-    // starts at the failure, not at the clock's origin.
+    // The first burst straddles a window measured from the clock's origin.
     let fresh = Breaker::new(spec);
     fresh.failure(600);
     fresh.failure(900);
@@ -126,11 +118,8 @@ fn a_failure_that_finds_none_counted_starts_its_own_window() {
     );
 }
 
-/// A failure reported while the breaker is open, by a call admitted
-/// before it opened, counts in no window and opens nothing again.
 #[test]
 fn a_failure_reported_while_open_neither_counts_nor_opens() {
-    // A cool-down shorter than the window.
     let b = Breaker::new(BreakerSpec {
         failures: 3,
         window_micros: 1_000,
@@ -146,8 +135,6 @@ fn a_failure_reported_while_open_neither_counts_nor_opens() {
     b.failure(30);
     assert_eq!(b.opens(), 1, "a report while open opens nothing again");
     assert!(!b.is_open(100), "the cool-down was not restarted");
-    // The count starts afresh after the cool-down: one failure is the
-    // first of three, not the third.
     b.failure(110);
     assert!(
         !b.is_open(111),
@@ -159,8 +146,7 @@ fn a_failure_reported_while_open_neither_counts_nor_opens() {
     assert_eq!(b.opens(), 2);
 }
 
-/// A slow window reported while the breaker is open, completed by
-/// decisions in flight at the open, opens nothing again.
+/// Decisions still in flight at the open can complete a slow window during cooldown.
 #[test]
 fn a_slow_window_reported_while_open_does_not_open_again() {
     let b = Breaker::new(spec());
@@ -170,10 +156,7 @@ fn a_slow_window_reported_while_open_does_not_open_again() {
     assert!(!b.is_open(5_100), "the cool-down was not restarted");
 }
 
-/// A report stamped inside a cool-down is dropped whenever it arrives:
-/// after the cool-down's end too, and after another thread read the
-/// breaker closed there. The opening's end stays where it was, so the
-/// guard still finds it.
+/// A closed read must preserve the cooldown end so late reports are judged by their timestamps.
 #[test]
 fn a_report_stamped_inside_the_cooldown_is_dropped_after_a_closed_read() {
     let b = Breaker::new(BreakerSpec {
@@ -182,15 +165,12 @@ fn a_report_stamped_inside_the_cooldown_is_dropped_after_a_closed_read() {
         cooldown_micros: 100,
     });
     assert!(b.failure(100), "the threshold of one opens until 200");
-    // Another thread reads the breaker closed at the cool-down's end;
-    // then a call that was in flight at the opening reports, with the
-    // instant it read before that end.
+    // Another thread reads closed before the in-flight call reports its earlier timestamp.
     assert!(!b.is_open(200));
     assert!(!b.failure(199), "stamped inside the cool-down: dropped");
     assert!(!b.slow(199), "and a slow window stamped there");
     assert_eq!(b.opens(), 1, "nothing opened again");
     assert!(!b.is_open(200), "and the breaker reads closed");
-    // A report stamped at the end is counted.
     assert!(b.failure(200));
     assert_eq!(b.opens(), 2);
 }
@@ -204,8 +184,6 @@ fn a_report_says_whether_it_opened_the_breaker() {
     assert!(!b.failure(40), "a report while open opened nothing");
     assert!(!b.slow(50), "nor did a slow window");
     assert!(b.slow(5_030), "after the cool-down a slow window opens");
-    // The same edge for a failure: the cool-down's last instant is
-    // inside it, its end is not.
     let one = Breaker::new(BreakerSpec {
         failures: 1,
         window_micros: 1_000,
@@ -216,7 +194,6 @@ fn a_report_says_whether_it_opened_the_breaker() {
     assert!(one.failure(100), "the cool-down has passed");
 }
 
-/// Spins, then yields, until `ready`.
 fn wait(ready: impl Fn() -> bool) {
     let mut spins = 0_u32;
     while !ready() {
@@ -229,9 +206,7 @@ fn wait(ready: impl Fn() -> bool) {
     }
 }
 
-/// `racers` threads fail at the same instant past the window of a
-/// breaker that failed once, under a threshold of `failures`, round
-/// after round: the breakers as the rounds left them.
+/// In each round, all racers report the same timestamp after the first failure's window expires.
 fn race(racers: usize, failures: u32) -> Vec<Breaker> {
     const ROUNDS: usize = 4_000;
     let spec = BreakerSpec {
@@ -242,13 +217,10 @@ fn race(racers: usize, failures: u32) -> Vec<Breaker> {
     let breakers: Vec<Breaker> = (0..ROUNDS)
         .map(|_| {
             let breaker = Breaker::new(spec);
-            // One failure: its window, ten microseconds from zero, has
-            // run out by the instant of the race.
             breaker.failure(0);
             breaker
         })
         .collect();
-    // The rounds started so far, and the failures reported in all.
     let started = AtomicUsize::new(0);
     let reported = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -256,7 +228,6 @@ fn race(racers: usize, failures: u32) -> Vec<Breaker> {
             scope.spawn(|| {
                 for (round, breaker) in breakers.iter().enumerate() {
                     wait(|| started.load(Ordering::Acquire) > round);
-                    // Past the window the breaker's one failure started.
                     breaker.failure(1_000);
                     reported.fetch_add(1, Ordering::Release);
                 }
@@ -270,8 +241,6 @@ fn race(racers: usize, failures: u32) -> Vec<Breaker> {
     breakers
 }
 
-/// Two failures that race a window's rollover both count: under a
-/// threshold of two the breaker opens in every round.
 #[test]
 fn two_failures_racing_a_window_rollover_both_count() {
     let breakers = race(2, 2);
@@ -284,8 +253,6 @@ fn two_failures_racing_a_window_rollover_both_count() {
     );
 }
 
-/// Three failures at once under a threshold of two cross it once: the
-/// breaker opens, and one open is counted.
 #[test]
 fn failures_racing_past_the_threshold_open_once() {
     let breakers = race(3, 2);
@@ -310,8 +277,7 @@ fn the_latency_window_reads_slow_on_p50_or_p99_past_the_frame() {
     let mut half_slow = Latency::new();
     let mut tripped = false;
     for i in 0..Latency::SAMPLES {
-        // One more than half the calls past half the frame: the median
-        // lands on them.
+        // The extra slow call puts the median past half the frame.
         let micros = if i % 2 == 0 || i == 1 { 60 } else { 10 };
         tripped |= slow(half_slow.record(micros, 100));
     }
@@ -355,8 +321,7 @@ fn the_latency_window_reads_slow_on_p50_or_p99_past_the_frame() {
     let mut mixed = Latency::new();
     let mut tripped = false;
     for i in 0..Latency::SAMPLES {
-        // Sixty microseconds is slow under a 100 us frame and nothing
-        // under a 1,000 us one: each call against its own frame.
+        // Compare each call to its own frame. Under 100 us the same 60 us would exceed half.
         let frame = if i % 2 == 0 { 1_000 } else { 100 };
         tripped |= slow(mixed.record(if frame == 1_000 { 60 } else { 10 }, frame));
     }
@@ -366,16 +331,10 @@ fn the_latency_window_reads_slow_on_p50_or_p99_past_the_frame() {
     assert!((0..Latency::SAMPLES).all(|_| unbudgeted.record(1_000, 0) == Recorded::Nothing));
 }
 
-/// The ring says what it did with a call: nothing where the call has no
-/// frame, a sample where it took one, and a slow window at the call that
-/// completed one. The slow window is forgotten: the next call is a
-/// sample of another.
 #[test]
 fn a_record_says_what_the_ring_did_with_the_call() {
     let mut ring = Latency::new();
     assert_eq!(ring.record(900, 0), Recorded::Nothing);
-    // Nine times its frame, each call: sixty-three samples of a window
-    // still open, and the sixty-fourth completes it slow.
     for sample in 1..Latency::EVERY {
         assert_eq!(ring.record(900, 100), Recorded::Sample, "{sample}");
     }
@@ -383,13 +342,10 @@ fn a_record_says_what_the_ring_did_with_the_call() {
     assert_eq!(ring.record(10, 100), Recorded::Sample);
 }
 
-/// A mark stands between two charges where one is past it and the other
-/// is not, whichever of the two is named first: half the frame and the
-/// frame, each at its edge.
+/// The ring's marks are 50% and 100% of a frame. A mark separates shares if exactly one exceeds it.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_mark_stands_between_two_charges_on_its_two_sides() {
-    // Two charges, their frame, and whether a mark stands between them.
     let table = [
         (500, 0, 1_000, false),
         (501, 500, 1_000, true),
@@ -411,10 +367,6 @@ fn a_mark_stands_between_two_charges_on_its_two_sides() {
     }
 }
 
-/// A sample's frame is the decision's budget or the frames of the
-/// plugin's calls in the decision, whichever is less. A request that
-/// states no budget seeds its decision with the widest one: the frames
-/// are the lesser there.
 #[test]
 fn a_samples_frame_is_the_lesser_of_the_budget_and_the_calls_frames() {
     assert_eq!(Latency::frame(1_000, 3_000), 1_000, "the budget");
