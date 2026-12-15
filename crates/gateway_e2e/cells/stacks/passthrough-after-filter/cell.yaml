@@ -1,0 +1,54 @@
+shows: Under has-capacity and passthrough each request goes to the first worker the filter keeps, so a filtered worker at the head of the list serves none.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+# Which worker leads the gateway's list is its own order. The first two
+# phases each leave out two workers, and between them every worker, so
+# taking the head of the whole list fails one of them.
+script:
+  # Eight waiting reach the default overload threshold: only `c` is kept.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 8 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 8 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 0 }
+  - send: { as: only-c, count: 10 }
+  # Now only `a` is kept.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 8 }
+  - send: { as: only-a, count: 10 }
+  # `a` and `c` are kept: the head of those two takes every request.
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 0 }
+  - send: { as: two-kept, count: 10 }
+
+expect:
+  - answers:
+      of: only-c
+      status: 200
+      worker: { c: 10 }
+  - answers:
+      of: only-a
+      status: 200
+      worker: { a: 10 }
+  - answers:
+      of: two-kept
+      status: 200
+      worker: { b: 0 }
+      one_worker: true
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: first }
+      is: 30
