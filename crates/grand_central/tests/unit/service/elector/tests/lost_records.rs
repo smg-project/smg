@@ -677,8 +677,11 @@ fn a_release_without_a_term_that_names_this_replica_is_its_own() {
             b.tick(t0).expect("read the release"),
             TickOutcome::Acquired { .. }
         ));
-        // A restore dropped the term annotation and kept the name.
-        let restored = release(writer, 0);
+        // A restore dropped the term annotation and kept the name and its term.
+        let restored = LeaseRecord {
+            term: 0,
+            ..release(writer, 3)
+        };
         assert_eq!(
             lease.write(Some(&other), &restored).expect("a write"),
             ConditionalWriteOutcome::Done
