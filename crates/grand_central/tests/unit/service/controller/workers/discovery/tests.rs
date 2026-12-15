@@ -24,6 +24,7 @@ use crate::{
     },
     stages::registry::StageRegistry,
     store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
+    worker_host::DISCOVERY,
 };
 
 /// The `own_client` example's client of a made-up protocol, taken in as it
@@ -116,10 +117,7 @@ impl Bed {
         let (stop, _) = watch::channel(false);
         let store = Arc::new(MemoryStore::new());
         let workers = WorkerObjects::new(Arc::clone(&store));
-        let host = Arc::new(Host::new(
-            Arc::clone(workers.objects().registry()),
-            Some(Credential::for_test(KEY)),
-        ));
+        let host = Arc::new(Host::new(workers.holder(), Some(Credential::for_test(KEY))));
         let jobs = Arc::new(RecordedJobs::default());
         Ok(Self {
             file,
@@ -177,7 +175,23 @@ impl Bed {
             .is_none()
     }
 
+    /// The row a `RegisterWorker` call writes under `url`.
     fn row(&self, url: &str, labels: BTreeMap<String, String>) -> Option<WorkerRow> {
+        self.row_by(url, labels, Registrant::Control)
+    }
+
+    /// The row the provider's registration of `url` writes.
+    fn found(&self, url: &str, labels: BTreeMap<String, String>) -> Option<WorkerRow> {
+        let maker = Registrant::provider(DISCOVERY, url).ok()?;
+        self.row_by(url, labels, maker)
+    }
+
+    fn row_by(
+        &self,
+        url: &str,
+        labels: BTreeMap<String, String>,
+        maker: Registrant,
+    ) -> Option<WorkerRow> {
         let facts = WorkerFacts {
             key: url.to_owned(),
             engine: url.to_owned(),
@@ -187,7 +201,7 @@ impl Bed {
             ..WorkerFacts::default()
         };
         let objects = self.workers.objects();
-        objects.upsert(&self.store, facts, Registrant::Control)?;
+        objects.upsert(&self.store, facts, maker)?;
         objects.read_row_under(url)
     }
 
@@ -806,7 +820,7 @@ async fn a_row_the_provider_registered_is_not_asked_again_and_one_it_no_longer_l
         panic!("expected the first pass to stamp the registration");
     };
     let row = bed
-        .row(WORKER, spec.labels.into_iter().collect())
+        .found(WORKER, spec.labels.into_iter().collect())
         .expect("owned row");
     let manual = bed.row(OTHER, BTreeMap::new()).expect("unlabelled row");
     let id = bed
@@ -1538,7 +1552,7 @@ async fn a_pass_while_a_job_holds_an_owed_address_keeps_it_owed() -> Result<(), 
         panic!("the first pass asked no registration");
     };
     let labels = spec.labels.into_iter().collect();
-    bed.row(WORKER, labels).expect("the found worker's row");
+    bed.found(WORKER, labels).expect("the found worker's row");
     assert!(bed.stays_at(1).await, "a registered worker was asked again");
 
     // The refresh job owes the address, and holds it until it ends.

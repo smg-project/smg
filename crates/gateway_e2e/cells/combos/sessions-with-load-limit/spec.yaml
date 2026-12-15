@@ -1,0 +1,31 @@
+# A sessions rule keeps a key on one worker, and a load limit lets each
+# worker carry one request. A worker at its limit is overloaded, and an
+# overloaded owner yields its key to a worker with room.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+  max_report_age_ms: 5000
+profiles:
+  rr:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 4
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky
+    admission: gate
