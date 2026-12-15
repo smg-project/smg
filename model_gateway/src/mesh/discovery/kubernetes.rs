@@ -239,7 +239,7 @@ impl RouterPods {
             && socket.is_some_and(|socket| members.is_own_address(&socket.to_string()))
         {
             if holder.is_some() {
-                members.pod_replaced(name);
+                log_pod_change(name, members.pod_replaced(name));
                 self.hand_on(name, config, members, default_mesh_port);
             } else if let Some(holder) = self.by_name.get_mut(name) {
                 holder
@@ -293,7 +293,7 @@ impl RouterPods {
                 .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
             ending.has_socket = (ending.has_socket && !replaced) || socket.is_some();
             if replaced {
-                members.pod_replaced(name);
+                log_pod_change(name, members.pod_replaced(name));
                 ending.uid.clone_from(uid);
                 ending.terminating = false;
             }
@@ -305,7 +305,7 @@ impl RouterPods {
             return;
         }
         if replaced {
-            members.pod_replaced(name);
+            log_pod_change(name, members.pod_replaced(name));
         }
         let held = self
             .by_name
@@ -349,7 +349,7 @@ impl RouterPods {
             .map(|pod| pod.namesakes)
             .unwrap_or_default();
         if !namesakes.is_empty() {
-            members.pod_replaced(name);
+            log_pod_change(name, members.pod_replaced(name));
         }
         for pod in namesakes {
             self.apply_router_event(&Event::Apply(pod), config, members, default_mesh_port);

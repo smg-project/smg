@@ -364,6 +364,19 @@ fn a_member_transition_line_names_the_member_its_status_the_version_and_the_caus
     );
 }
 
+#[test]
+fn a_pod_trace_reads_back_each_socket_and_name_as_written() {
+    let sockets = vec!["10.1.0.1:7100".to_owned(), String::new()];
+    let names = vec!["blue\nwest".to_owned(), "r 1".to_owned()];
+    let written = PodTrace {
+        sockets: sockets.clone(),
+        names: names.clone(),
+    }
+    .bytes();
+    let read = PodTrace::read(&written).map(|trace| (trace.sockets, trace.names));
+    assert_eq!(read, Some((sockets, names)));
+}
+
 fn node_state(name: &str, addr: SocketAddr) -> NodeState {
     NodeState {
         name: name.to_string(),

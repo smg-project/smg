@@ -1110,7 +1110,7 @@ mod membership_rule {
             }
         };
         let deleted: fn(&MemberTable) = |members| drop(members.pod_deleted("r1"));
-        let replaced: fn(&MemberTable) = |members| members.pod_replaced("r1");
+        let replaced: fn(&MemberTable) = |members| drop(members.pod_replaced("r1"));
         let peers_ready = |address: &'static str| {
             peers_entry(|peer, _| {
                 MemberTable::new(Arc::clone(peer), "p").pod_ready("r1", address.to_string());
@@ -1312,7 +1312,7 @@ mod membership_rule {
     #[test]
     fn only_a_fresh_reply_can_retire_a_replacement_at_the_same_socket() {
         type End = fn(&MemberTable);
-        let replaced: End = |members| members.pod_replaced("r1");
+        let replaced: End = |members| drop(members.pod_replaced("r1"));
         let deleted: End = |members| {
             members.pod_deleted("r1");
         };
@@ -1346,7 +1346,7 @@ mod membership_rule {
     fn a_pods_end_voids_a_join_reply_while_its_discovery_is_down() {
         type End = fn(&MemberTable);
         let deleted: End = |members| drop(members.pod_deleted("r1"));
-        let replaced: End = |members| members.pod_replaced("r1");
+        let replaced: End = |members| drop(members.pod_replaced("r1"));
         for (end, ending) in [(deleted, "deleted"), (replaced, "replaced")] {
             let (state, members, _) = watched_pod();
             members.pod_deleted("r1");
@@ -1364,7 +1364,7 @@ mod membership_rule {
     fn a_pods_end_leaves_the_replies_of_probes_at_other_sockets() {
         type End = fn(&MemberTable);
         let deleted: End = |members| drop(members.pod_deleted("r2"));
-        let replaced: End = |members| members.pod_replaced("r2");
+        let replaced: End = |members| drop(members.pod_replaced("r2"));
         for (end, ending) in [(deleted, "deleted"), (replaced, "replaced")] {
             for join in [false, true] {
                 let (state, members, pod) = watched_pod();
@@ -1752,6 +1752,38 @@ mod membership_rule {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
+    #[test]
+    fn a_reply_is_checked_against_the_pod_ends_kept_across_their_wrap_and_refused_past_them() {
+        const JOINED: &str = "10.3.0.1:7100";
+        let accepted = |ends_before: u8, ends_after: u8, last_at_joined: bool| {
+            let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+            let members = MemberTable::new(Arc::clone(&state), "m");
+            let end_pods = |from: u8, count: u8| {
+                for n in from..from + count {
+                    let name = format!("x{n}");
+                    members.pod_ready(&name, format!("10.2.0.{n}:7100"));
+                    members.pod_deleted(&name);
+                }
+            };
+            end_pods(0, ends_before);
+            let seed = entry("init_peer", JOINED, NodeStatus::Suspected, None);
+            let pending = Probe::join(&seed, &state.read());
+            end_pods(ends_before, ends_after);
+            if last_at_joined {
+                members.pod_ready("x", JOINED.into());
+                members.pod_deleted("x");
+            }
+            let reply = answer("j", JOINED, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+        };
+        assert!(accepted(40, 64, false), "64 other pods' ends, wrapped");
+        assert!(
+            !accepted(40, 30, true),
+            "an end at the dialled socket, wrapped"
+        );
+        assert!(!accepted(0, 65, false), "more pod ends than are kept");
+    }
+
     /// A pod this node's watch never saw ready claims no peer's discovery of its name.
     #[test]
     fn a_never_ready_pods_end_leaves_a_peers_discovery_elsewhere() {
@@ -1768,7 +1800,12 @@ mod membership_rule {
     #[test]
     fn a_suspicion_at_a_retired_discoverys_version_leaves_it_down() {
         let (state, members, _) = watched_pod();
-        members.pod_replaced("r1");
+        let retired = members.pod_replaced("r1").map(|(_, node)| node.status());
+        assert_eq!(
+            retired,
+            Some(NodeStatus::Down),
+            "a replacement writes the retirement"
+        );
         members.pod_not_ready("r1", None);
         members.pod_deleted("r1");
         let down = state.read()["r1"].clone();
@@ -1855,7 +1892,7 @@ mod membership_rule {
 
         type End = fn(&MemberTable);
         let deleted: End = |members| drop(members.pod_deleted("r1"));
-        let replaced: End = |members| members.pod_replaced("r1");
+        let replaced: End = |members| drop(members.pod_replaced("r1"));
         let leave = NodeState {
             version: 6,
             ..entry("Mesh_a", ELSEWHERE, Leaving, None)

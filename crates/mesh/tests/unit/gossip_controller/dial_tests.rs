@@ -1423,7 +1423,7 @@ fn a_reply_sent_before_the_pod_went_away_cannot_restore_its_member() {
     let withdrawals: [fn(&MemberTable); 3] = [
         |members| drop(members.pod_not_ready("r1", None)),
         |members| drop(members.pod_deleted("r1")),
-        |members| members.pod_replaced("r1"),
+        |members| drop(members.pod_replaced("r1")),
     ];
     for (case, withdraw) in withdrawals.into_iter().enumerate() {
         let (controller, state, _) = controller_with_peer(leave.clone());

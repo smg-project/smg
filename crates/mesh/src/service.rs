@@ -528,7 +528,9 @@ impl PodTrace {
 fn take_texts(bytes: &mut &[u8]) -> Option<Vec<String>> {
     (0..take_len(bytes)?)
         .map(|_| {
-            let (text, rest) = bytes.split_at_checked(take_len(bytes)?)?;
+            // Taken first: inline, the split would read the slice before the length is taken.
+            let len = take_len(bytes)?;
+            let (text, rest) = bytes.split_at_checked(len)?;
             *bytes = rest;
             String::from_utf8(text.to_vec()).ok()
         })
@@ -1452,8 +1454,8 @@ impl MemberTable {
 
     /// Ends the pod `name` that a new pod of that name replaced, so no answer
     /// to a probe of the old pod counts for the new one.
-    pub fn pod_replaced(&self, name: &str) {
-        self.write(Write::Replaced(name));
+    pub fn pod_replaced(&self, name: &str) -> Option<Written> {
+        self.write(Write::Replaced(name))
     }
 
     /// Whether `address` is this node's own. A pod there is this node's, never written.
