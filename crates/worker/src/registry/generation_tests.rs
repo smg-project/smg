@@ -228,9 +228,9 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
     // (fleet's models, index's models, a held-back body edit)
     type Counts = (usize, usize, bool);
     // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`. Each
-    // case states (fleet's models, index's models, a held-back body edit)
-    // inside the batch and after it.
-    let cases: [(&str, Write, [Counts; 2]); 8] = [
+    // case states its counts inside the batch and after it.
+    type Case = (&'static str, Write, [Counts; 2]);
+    let cases: [Case; 8] = [
         (
             "a model's last worker leaving",
             |registry, ids| {
