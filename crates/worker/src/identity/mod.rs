@@ -12,6 +12,8 @@ pub mod endpoint;
 pub mod error;
 #[cfg(feature = "runtime")]
 pub mod metadata;
+#[cfg(feature = "runtime")]
+pub mod running_window;
 pub mod sampling_defaults;
 #[cfg(feature = "runtime")]
 pub mod url_door;

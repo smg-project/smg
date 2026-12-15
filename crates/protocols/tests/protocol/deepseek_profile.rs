@@ -26,6 +26,7 @@ fn deepseek_profile_is_limited_to_the_verified_v4_family() {
         "deepseek-ai/DeepSeek-V4.1-Flash",
         "/models/DeepSeek-V4.1-Flash",
         "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     ] {
         assert_ne!(
             ProviderProfile::for_model(model),
@@ -212,6 +213,7 @@ fn deepseek_v41_preserves_native_medium_and_xhigh_for_both_effort_fields() {
         "deepseek-ai/DeepSeek-V4.1-Flash",
         "/models/DEEPSEEK-V4.1-FLASH",
         "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     ] {
         for effort in ["medium", "xhigh"] {
             for extra in [
