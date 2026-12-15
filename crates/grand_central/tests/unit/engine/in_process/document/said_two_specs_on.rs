@@ -17,7 +17,13 @@ fn a_send_said_two_documents_on_is_counted_once_by_the_count_in_force() {
         (stock_delayed("least_load", 2), stock("least_load", 3)),
         (stock("least_load", 2), stock_delayed("least_load", 3)),
         (stock_anew("least_load", 2), stock_delayed("least_load", 3)),
-        (stock_delayed("least_load", 2), stock_anew("least_load", 3)),
+        // The second document's count, kept by the third with its stages.
+        (
+            stock_delayed("least_load", 2),
+            stock_delayed("least_load", 3),
+        ),
+        // The first document's count and stages, kept by both.
+        (stock("least_load", 2), stock("least_load", 3)),
     ];
     for (at, (second, third)) in pairs.into_iter().enumerate() {
         let engine = InProcess::new(stock("least_load", 1));
