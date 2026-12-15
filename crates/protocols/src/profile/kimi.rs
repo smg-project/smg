@@ -310,17 +310,36 @@ enum Verdict {
 /// a request is served depends neither on which work a walk reached first nor
 /// on the order of its tools.
 fn judge(schema: &Value, left: &mut usize) -> Verdict {
-    let resources = Resources::new(schema);
-    if !resources.referencing {
+    if !holds_a_reference(schema) {
         return Verdict::Finite;
     }
-    let mut graph = SchemaGraph::new(resources);
+    let mut graph = SchemaGraph::new(Resources::new(schema));
     *left -= graph.read(*left);
     match (graph.has_endless_schema(), graph.stopped) {
         (true, _) => Verdict::Endless,
         (false, true) => Verdict::Unchecked,
         (false, false) => Verdict::Finite,
     }
+}
+
+/// Whether a schema object of the root resource, not literal data, holds a
+/// reference. It keeps no index, so a schema without one allocates none.
+fn holds_a_reference(root: &Value) -> bool {
+    let dialect = Dialect::declared(root);
+    let mut pending = vec![root];
+    while let Some(value) = pending.pop() {
+        let Value::Object(schema) = value else {
+            continue;
+        };
+        if !std::ptr::eq(value, root) && dialect.resource_id(schema).is_some() {
+            continue;
+        }
+        if schema.keys().any(|key| reference(key)) {
+            return true;
+        }
+        dialect.push_subschemas(schema, &mut pending);
+    }
+    false
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -367,6 +386,35 @@ impl Dialect {
             (tuple, part.get("additionalItems"))
         } else {
             (&[], items)
+        }
+    }
+
+    /// Pushes the schemas a schema object holds, also in ignored siblings: a
+    /// pointer can still reach a resource there.
+    fn push_subschemas<'a>(self, schema: &'a Keywords, pending: &mut Vec<&'a Value>) {
+        let modern = !self.ignores_ref_siblings();
+        let (prefix, items) = self.array_schemas(schema);
+        pending.extend(prefix.iter().chain(items));
+        for (keyword, child) in schema {
+            match keyword.as_str() {
+                "$defs" | "dependentSchemas" if !modern => {}
+                "dependencies" if self == Self::Draft2020 => {}
+                "properties" | "patternProperties" | "definitions" | "$defs"
+                | "dependentSchemas" | "dependencies" => {
+                    pending.extend(child.as_object().into_iter().flat_map(Map::values));
+                }
+                "allOf" | "anyOf" | "oneOf" => {
+                    pending.extend(child.as_array().into_iter().flatten());
+                }
+                "additionalProperties" | "not" => pending.push(child),
+                "contains" | "propertyNames" | "if" | "then" | "else" if self != Self::Draft4 => {
+                    pending.push(child);
+                }
+                "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" if modern => {
+                    pending.push(child);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -456,8 +504,6 @@ struct Resources<'a> {
     anchors: IndexMap<&'a str, Option<&'a Value>>,
     schema_objects: HashSet<*const Value>,
     embedded: HashSet<*const Value>,
-    /// A schema object, not literal data, holds a reference.
-    referencing: bool,
 }
 
 impl<'a> Resources<'a> {
@@ -487,40 +533,17 @@ impl<'a> Resources<'a> {
                 continue;
             }
             resources.schema_objects.insert(from_ref(value));
-            resources.referencing |= schema.keys().any(|key| reference(key));
-            // A pointer can still reach a resource inside an ignored sibling.
-            let (prefix, items) = dialect.array_schemas(schema);
-            pending.extend(prefix.iter().chain(items));
-            for (keyword, child) in schema {
-                match keyword.as_str() {
-                    "$dynamicAnchor" if dialect != Dialect::Draft2020 => {}
-                    "$anchor" | "$dynamicAnchor" if modern => {
-                        if let Some(name) = child.as_str() {
-                            let entry = resources.anchors.entry(name);
-                            entry.and_modify(|slot| *slot = None).or_insert(Some(value));
-                        }
-                    }
-                    "$defs" | "dependentSchemas" if !modern => {}
-                    "dependencies" if dialect == Dialect::Draft2020 => {}
-                    "properties" | "patternProperties" | "definitions" | "$defs"
-                    | "dependentSchemas" | "dependencies" => {
-                        pending.extend(child.as_object().into_iter().flat_map(Map::values));
-                    }
-                    "allOf" | "anyOf" | "oneOf" => {
-                        pending.extend(child.as_array().into_iter().flatten());
-                    }
-                    "additionalProperties" | "not" => pending.push(child),
-                    "contains" | "propertyNames" | "if" | "then" | "else"
-                        if dialect != Dialect::Draft4 =>
-                    {
-                        pending.push(child);
-                    }
-                    "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" if modern => {
-                        pending.push(child);
-                    }
-                    _ => {}
+            let anchors = [
+                ("$anchor", modern),
+                ("$dynamicAnchor", dialect == Dialect::Draft2020),
+            ];
+            for (keyword, _) in anchors.into_iter().filter(|&(_, read)| read) {
+                if let Some(name) = schema.get(keyword).and_then(Value::as_str) {
+                    let entry = resources.anchors.entry(name);
+                    entry.and_modify(|slot| *slot = None).or_insert(Some(value));
                 }
             }
+            dialect.push_subschemas(schema, &mut pending);
         }
         resources
     }
@@ -572,7 +595,7 @@ struct SchemaNode {
     /// these prove cycles but declare nothing.
     counts: Vec<Requirement>,
     optional: Vec<usize>,
-    /// A miss its kinds do not settle may rule out every optional child.
+    /// A miss its kinds or a size cap do not settle may rule out every optional child.
     unsettled_miss: bool,
 }
 
@@ -844,20 +867,44 @@ impl<'a> SchemaGraph<'a> {
         let Some(lists) = self.record_forced_branches(&next, lists)? else {
             return Ok(());
         };
+        let mut minimum = u64::from(next.nonempty & named != 0);
         for &schema in &next.excluded {
             let kinds = self.named_bounds(schema)?.kinds;
-            self.nodes[index].unsettled_miss |= kinds.possible & named & !kinds.guaranteed != 0;
+            if kinds.possible & named & !kinds.guaranteed == 0 {
+                continue;
+            }
+            match self.size_cap(schema, named)? {
+                Some(cap) => minimum = minimum.max(cap.saturating_add(1)),
+                None => self.nodes[index].unsettled_miss = true,
+            }
         }
-        let nonempty = u64::from(next.nonempty & named != 0);
         match named {
-            OBJECT => self.properties(index, &parts, nonempty)?,
-            ARRAY => self.array(index, &parts, nonempty)?,
+            OBJECT => self.properties(index, &parts, minimum)?,
+            ARRAY => self.array(index, &parts, minimum)?,
             _ => {}
         }
         if !lists.is_empty() {
             self.defer(Phase::Choices, Deferred::Branches(next, lists));
         }
         Ok(())
+    }
+
+    /// The size limit a schema asks of a container of this kind, when the limit is all it asks.
+    fn size_cap(&mut self, schema: &'a Value, kind: Kinds) -> WalkResult<Option<u64>> {
+        let key = match kind {
+            OBJECT => "maxProperties",
+            ARRAY => "maxItems",
+            _ => return Ok(None),
+        };
+        let Value::Object(keywords) = self.resolved(schema)? else {
+            return Ok(None);
+        };
+        self.spend(keywords.len())?;
+        let only_cap = keywords
+            .keys()
+            .all(|word| word == key || word == "type" || annotation(word));
+        let cap = limit(keywords, key, u64::MAX);
+        Ok((only_cap && cap < u64::MAX).then_some(cap))
     }
 
     /// A list the value already meets asks nothing more, and one with no branch
@@ -1532,6 +1579,12 @@ impl<'a> SchemaGraph<'a> {
                 continue;
             }
             self.spend(closure.len())?;
+            if closure
+                .iter()
+                .any(|name| self.nodes[named[name]].impossible)
+            {
+                continue;
+            }
             let mut child = named[&id];
             for name in closure.iter().skip(1) {
                 child = self.require_both(Some(child), named[name]);

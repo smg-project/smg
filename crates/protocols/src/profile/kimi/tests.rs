@@ -485,6 +485,29 @@ fn a_finite_schema_outgrowing_what_its_values_buy_is_served() {
     }
 }
 
+#[test]
+fn only_a_schema_object_of_the_root_resource_holds_a_reference() {
+    let draft7 = "http://json-schema.org/draft-07/schema#";
+    for (schema, holds) in [
+        (
+            json!({"examples": [{"$ref": "#"}], "const": {"$ref": "#"}}),
+            false,
+        ),
+        (json!({"properties": {"$ref": {"type": "string"}}}), false),
+        (
+            json!({"$defs": {"A": {"$id": "urn:a", "$ref": "#"}}}),
+            false,
+        ),
+        (json!({"anyOf": [{}, {"items": {"$ref": "#"}}]}), true),
+        (
+            json!({"$schema": draft7, "definitions": {"A": {"$ref": "#"}}}),
+            true,
+        ),
+    ] {
+        assert_eq!(holds_a_reference(&schema), holds, "{schema}");
+    }
+}
+
 /// Lists with one possible branch each are needed together, not subset by subset.
 #[test]
 fn single_branch_lists_are_needed_by_one_child() {
@@ -742,6 +765,47 @@ fn a_ruled_out_empty_container_needs_one_entry() {
                                 (child): {"$ref": "#"}});
             assert_eq!(read(&schema).has_endless_schema(), endless, "{schema}");
         }
+    }
+}
+
+#[test]
+fn a_missed_size_cap_needs_a_larger_container() {
+    let lists = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
+    let maps = json!({"type": "object", "required": ["x"],
+                      "properties": {"x": {"$ref": "#/$defs/Loop"}}});
+    let list_item = json!({"type": "array", "items": {"$ref": "#/$defs/Loop"}});
+    let map_item = json!({"type": "object", "additionalProperties": {"$ref": "#/$defs/Loop"}});
+    for (item, endless_loop, missed, endless) in [
+        (
+            &list_item,
+            &lists,
+            json!({"type": "array", "maxItems": 0}),
+            true,
+        ),
+        (&list_item, &lists, json!({"maxItems": 1}), true),
+        (
+            &list_item,
+            &lists,
+            json!({"type": "array", "minItems": 1}),
+            false,
+        ),
+        (
+            &map_item,
+            &maps,
+            json!({"type": "object", "maxProperties": 0}),
+            true,
+        ),
+        (
+            &map_item,
+            &maps,
+            json!({"type": "object", "minProperties": 1}),
+            false,
+        ),
+    ] {
+        let schema = json!({"type": "array", "minItems": 1, "items": item,
+                            "contains": missed, "minContains": 0, "maxContains": 0,
+                            "$defs": {"Loop": endless_loop}});
+        assert_eq!(read(&schema).has_endless_schema(), endless, "{schema}");
     }
 }
 

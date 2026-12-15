@@ -1003,6 +1003,14 @@ fn strict_tool_names_that_require_each_other_fit_the_size_limits_together() {
             "dependentRequired": dependencies, "additionalProperties": additional});
         assert_strict_tool_verdict(&schema, refusal);
     }
+    // A name no value can hold joins no group, also from a branch read in the object's place.
+    let impossible = json!({"properties": {"e": false}});
+    for part in [impossible.clone(), json!({"anyOf": [impossible, false]})] {
+        let schema = json!({"type": "object", "minProperties": 3, "maxProperties": 3,
+            "properties": {"a": {}, "b": {}, "c": {}, "d": {}}, "dependentRequired": pairs,
+            "additionalProperties": recursive, "allOf": [part]});
+        assert_strict_tool_verdict(&schema, true);
+    }
 }
 
 #[test]
