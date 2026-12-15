@@ -24,9 +24,9 @@
 //!   nothing ([`MemoryStore::decides_nothing`]) until the list is proven: a
 //!   held watch that is cut and opened again finds the word as it left it.
 //! - **Proven**, for good: by the proof ([`MemoryStore::list_proof`], which
-//!   the watch's feed reads), by a leader's rows laid while the replica
-//!   follows ([`MemoryStore::leader_rows_laid`]), or by the bound. Every
-//!   reader holds the word to the bound itself, so none waits on a task.
+//!   the watch's feed reads), by a leader's history followed over a row
+//!   ([`MemoryStore::leader_followed`]), or by the bound. Every reader
+//!   holds the word to the bound itself, so none waits on a task.
 //!
 //! One atomic holds the word. Where the list is proven a reader pays one
 //! load of it.
@@ -80,10 +80,13 @@ impl MemoryStore {
     /// again where a gateway states a term floor above its term, and where
     /// a renewal came late: that proves no row. The word stays unproven
     /// under its first bound, and a row that stands at such a take may be
-    /// this replica's own, of a fleet half registered. A leader's rows
-    /// laid in between prove the list ([`Self::leader_rows_laid`]).
+    /// this replica's own, of a fleet half registered. A leader followed
+    /// in between proves the list ([`Self::leader_followed`]).
     pub(crate) fn lead_taken(&self) {
-        let empty = self.workers.lock().rows.is_empty();
+        // Locked until the word is born: a leader's rows laid meanwhile are
+        // read here, or their lay reads the word born here.
+        let workers = self.workers.lock();
+        let empty = workers.rows.is_empty();
         let born = if empty { UNDATED << 1 } else { PROVEN };
         let _ = self
             .list_word
@@ -164,11 +167,12 @@ impl MemoryStore {
         self.list_word.store(PROVEN, Relaxed);
     }
 
-    /// A leader's rows were laid here, by a restore or by a followed
-    /// membership change: a standby holds them and their statuses, so a
-    /// row that stands proves the list, as at a first take. One load where
-    /// the word is not unproven.
-    pub(super) fn leader_rows_laid(&self) {
+    /// The store follows a leader's history from here: a restore, a
+    /// followed membership change that landed, or a followed term start
+    /// that raised the term. It holds that leader's rows and their
+    /// statuses, so a row that stands proves the list, as at a first take.
+    /// One load where the word is not unproven.
+    pub(super) fn leader_followed(&self) {
         if self.list_word.load(Relaxed) > PROVEN && !self.workers.lock().rows.is_empty() {
             self.list_proven();
         }
