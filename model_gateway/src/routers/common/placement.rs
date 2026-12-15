@@ -4170,7 +4170,9 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     PlacementFailure::NoPlanBound(no_plan_bound(model_id, "encode"))
                 }
                 Some(Declined::Profile) => PlacementFailure::Refused(unknown_profile()),
-                _ if refuses_overloaded(&refused) => return Err(EngineMiss::Saturated),
+                _ if refuses_overloaded(&refused) => {
+                    return Err(saturated_encode(model_id, pairs, wire, &inputs));
+                }
                 _ => return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable)),
             };
             return Err(fail(WorkerRole::Single, verdict));
@@ -4399,14 +4401,6 @@ fn pair_unplaced(
                 .candidate_filter
                 .is_none_or(|accepts| accepts(worker.as_ref()))
     };
-    // What a side holds for the request, read in one pass over its workers:
-    // `None` where it has no worker the request may use, and otherwise
-    // whether one of those is not refused by its certificate.
-    let trusted = |pool: &[Arc<dyn Worker>]| {
-        let mut usable = pool.iter().filter(|worker| admitted(worker)).peekable();
-        usable.peek()?;
-        Some(usable.any(|worker| worker.peer_refusal().is_none()))
-    };
     match unplaced.declined() {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
@@ -4425,19 +4419,12 @@ fn pair_unplaced(
         }
         // A side with no worker the request may use is a lasting gap, answered ahead of overload.
         _ if refuses_overloaded(unplaced) => {
-            let sides = trusted(&pairs.prefill)
-                .and_then(|prefill| trusted(&pairs.decode_pool).map(|decode| (prefill, decode)));
-            if let Some((prefill, decode)) = sides {
+            if let Some(refused) = refused_side(pairs, admitted) {
                 // So is a side whose every such worker is refused by its certificate: no
                 // load keeps a request from it. It is answered here, the prefills first
                 // ([`no_trusted_workers`]). The role the sides' availability gives below is
                 // not always that side's: a refused worker may be ready still, and the other
                 // side may be closed too.
-                let refused = match (prefill, decode) {
-                    (false, _) => Some(WorkerRole::Prefill),
-                    (true, false) => Some(WorkerRole::Decode),
-                    (true, true) => None,
-                };
                 let role = refused.or(named).unwrap_or(WorkerRole::Decode);
                 row(role);
                 let verdict = if refused.is_some() {
@@ -4498,6 +4485,64 @@ fn pair_unplaced(
 /// worker flag asked.
 fn refuses_overloaded(unplaced: &Unplaced) -> bool {
     matches!(unplaced, Unplaced::Shed { reason, .. } if *reason == ShedReason::Saturated)
+}
+
+/// The side of `pairs` whose every worker the request may use (`admitted`)
+/// is refused by its certificate, the prefills first: the side a pair shed
+/// as saturated is answered for ([`no_trusted_workers`]). `Some(None)`
+/// where each side holds such a worker that is not refused, and `None`
+/// where a side holds no such worker at all, which is a gap of its own.
+///
+/// Each side is read in one pass over its workers, the decodes only where
+/// the prefills hold one the request may use.
+fn refused_side(
+    pairs: &PdPairIndex,
+    admitted: impl Fn(&Arc<dyn Worker>) -> bool,
+) -> Option<Option<WorkerRole>> {
+    // `None` where the side has no worker the request may use, and
+    // otherwise whether one of those is not refused by its certificate.
+    let trusted = |pool: &[Arc<dyn Worker>]| {
+        let mut usable = pool.iter().filter(|worker| admitted(worker)).peekable();
+        usable.peek()?;
+        Some(usable.any(|worker| worker.peer_refusal().is_none()))
+    };
+    let prefill = trusted(&pairs.prefill)?;
+    let decode = trusted(&pairs.decode_pool)?;
+    Some(match (prefill, decode) {
+        (false, _) => Some(WorkerRole::Prefill),
+        (true, false) => Some(WorkerRole::Decode),
+        (true, true) => None,
+    })
+}
+
+/// The miss of an encode request that the engine shed as saturated, ahead
+/// of the pair's own verdict ([`pair_and_encoders_by_engine`]). A side of
+/// the pair refused whole by its certificate is no overload, as for a
+/// request with no items ([`pair_unplaced`]): the miss is that side's
+/// answer ([`no_trusted_workers`]), and no shed is counted. Any other is
+/// the route's to answer ([`EngineMiss::Saturated`]). Cold and never
+/// inlined, so a placed request's path holds none of it.
+#[cold]
+#[inline(never)]
+fn saturated_encode(
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+) -> EngineMiss {
+    let admitted = |worker: &Arc<dyn Worker>| {
+        WireConstraint::admits(wire, worker.as_ref())
+            && inputs
+                .candidate_filter
+                .is_none_or(|accepts| accepts(worker.as_ref()))
+    };
+    match refused_side(pairs, admitted).flatten() {
+        Some(role) => {
+            let verdict = PlacementFailure::Refused(no_trusted_workers(model_id));
+            EngineMiss::Pair(Box::new(PairFailure { role, verdict }))
+        }
+        None => EngineMiss::Saturated,
+    }
 }
 
 /// A pair's decode asked again behind its prefill's answer: the placement

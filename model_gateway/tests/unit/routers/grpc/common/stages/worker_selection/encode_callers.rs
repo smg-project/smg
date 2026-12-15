@@ -422,6 +422,61 @@ fn an_encode_pool_whose_capable_workers_are_refused_answers_no_trusted_workers()
     assert_eq!(selection_sheds(&recorder.handle().render()), None);
 }
 
+/// A side of the pair refused whole by its certificate is answered the
+/// same for a request with an image: 503 `no_trusted_workers` for that
+/// side, and no overload shed counted. The encoder is trusted and idle.
+/// The refused worker is ready still and over, or it is a decode out of
+/// service beside a prefill that is over. The engine sheds each request as
+/// saturated ahead of the pair's own verdict, which a request with no
+/// image reaches.
+#[test]
+fn an_encode_requests_pair_side_refused_whole_answers_no_trusted_workers() {
+    use smg_worker::test_support::RefusedEngine;
+
+    for (port, ready, role) in [
+        (9161, true, WorkerRole::Prefill),
+        (9162, true, WorkerRole::Decode),
+        (9162, false, WorkerRole::Decode),
+    ] {
+        let (stage, registry) = overload_stage(true);
+        let refused = BasicWorkerBuilder::carrying(&worker_at(&registry, port))
+            .engine_connection(RefusedEngine);
+        registry.register_or_replace(Arc::new(refused.build()));
+        worker_at(&registry, port).set_status(if ready {
+            WorkerStatus::Ready
+        } else {
+            WorkerStatus::NotReady
+        });
+        // The worker that is over: the refused one where it is ready, and
+        // the prefill beside a decode that is out of service.
+        let over = worker_at(&registry, if ready { port } else { 9161 });
+        assert!(registry.set_worker_overloaded(&over, true));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let result = stage.select_encode_prefill_decode_workers(
+            MODEL,
+            PlacementInputs::default(),
+            &[vec![1]],
+            tests::one_image(false),
+            None,
+        );
+        let case = format!("{port}, ready={ready}");
+        let Err(EpdSelectionFailure::Placement(failure)) = result else {
+            panic!("{case}: a side of the pair is refused whole");
+        };
+        let answered = failure.role;
+        let answer = stage.pair_failure(MODEL, *failure);
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        assert_eq!(
+            error::extract_error_code_from_response(&answer),
+            placement::NO_TRUSTED_WORKERS_CODE,
+            "{case}"
+        );
+        assert_eq!(answered, role, "{case}");
+        assert_eq!(selection_sheds(&recorder.handle().render()), None, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn an_encode_overload_refusal_reaches_the_client_and_counts_once() {
     use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
