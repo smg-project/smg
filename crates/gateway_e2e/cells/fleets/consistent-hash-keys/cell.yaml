@@ -1,4 +1,4 @@
-shows: Under a bare consistent-hash scorer over eight workers, each of sixteen routing keys lands every request on one worker, and no worker holds most keys.
+shows: Under a bare consistent-hash scorer over eight workers, each of sixteen routing keys lands every request on one worker, and no worker holds fourteen keys or more.
 
 workers:
   - name: a

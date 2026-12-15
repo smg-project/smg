@@ -1,24 +1,24 @@
 shows: Under a least-requests profile sixteen requests held in flight one after another spread over eight workers, two on each.
 
 workers:
-  # Each answers a request after six seconds: every request of the script
-  # stays in flight until the last has been placed.
+  # Each answers a request after a minute: every request stays in flight
+  # for the cell's whole length.
   - name: a
-    args: [--gen-ms, "6000"]
+    args: [--gen-ms, "60000"]
   - name: b
-    args: [--gen-ms, "6000"]
+    args: [--gen-ms, "60000"]
   - name: c
-    args: [--gen-ms, "6000"]
+    args: [--gen-ms, "60000"]
   - name: d
-    args: [--gen-ms, "6000"]
+    args: [--gen-ms, "60000"]
   - name: e
-    args: [--gen-ms, "6000"]
+    args: [--gen-ms, "60000"]
   - name: f
-    args: [--gen-ms, "6000"]
+    args: [--gen-ms, "60000"]
   - name: g
-    args: [--gen-ms, "6000"]
+    args: [--gen-ms, "60000"]
   - name: h
-    args: [--gen-ms, "6000"]
+    args: [--gen-ms, "60000"]
 
 script:
   # One open send a request: each step ends once a worker counted it, so
@@ -39,8 +39,6 @@ script:
   - send: { as: r13, open: true }
   - send: { as: r14, open: true }
   - send: { as: r15, open: true }
-  # Every request has its answer before the script ends: none stays open.
-  - wait: { ms: 6500 }
 
 expect:
   # The first eight find a worker with no request, and the next eight one
@@ -51,6 +49,39 @@ expect:
       name: smg_worker_selection_total
       labels: { policy: default }
       is: 16
+  # All sixteen are still in flight, two on each worker.
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${a}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${b}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${c}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${d}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${e}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${f}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${g}" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${h}" }
+      is: 2
   # Open requests turn the retries off: the gateway streams the bodies unread.
   - metric:
       name: smg_router_request_body_path_total
