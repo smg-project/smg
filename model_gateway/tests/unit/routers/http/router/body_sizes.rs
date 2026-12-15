@@ -4,7 +4,8 @@
 //! once a request however often it is placed, that a request under the
 //! tenant rate limiter states the limiter's estimate and is not walked
 //! again, that a route which charges no tenant states no size, and that
-//! the streamed relay hands back a request whose body it would not read.
+//! the streamed relay hands back a request whose body it would not read,
+//! or whose fleet names no model, saying why.
 //! A spec sets the callers' word by an admission that is on and states
 //! such a limit; each case sets it by hand ([`limiting_tokens_on`]).
 
@@ -351,5 +352,42 @@ async fn a_streamed_request_is_handed_back_under_a_limit_of_tokens() {
         let body = handed_back.await.expect_err("a request to be read");
         let hint = body.headers().get("x-smg-routing-tokens");
         assert_eq!(hint.is_some(), hinted, "the request as it came");
+    }
+}
+
+/// Why a fleet names no model for a streamed body: several models, or no
+/// HTTP worker. Workers of one model name it.
+#[test]
+fn a_fleet_that_names_no_model_says_why() {
+    let serving = |url: &str, model: &str| {
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(model))
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build()
+    };
+    let cases = [
+        ("no worker", vec![], Err(REASON_NO_AVAILABLE_WORKER)),
+        (
+            "two models",
+            vec![serving("http://a:8000", "a"), serving("http://b:8000", "b")],
+            Err(REASON_MODEL_AMBIGUOUS),
+        ),
+        (
+            "an untagged worker beside a model",
+            vec![serving("http://a:8000", "a"), plain_worker("http://u:8000")],
+            Err(REASON_MODEL_AMBIGUOUS),
+        ),
+        (
+            "two workers of one model",
+            vec![serving("http://a:8000", "a"), serving("http://c:8000", "a")],
+            Ok("a"),
+        ),
+    ];
+    for (case, workers, expected) in cases {
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let named = router.worker_of_the_served_model();
+        let found = named.as_deref().map(|worker| worker.model_id());
+        assert_eq!(found.map_err(|&reason| reason), expected, "{case}");
     }
 }
