@@ -1,0 +1,49 @@
+shows: Requests on /v1/completions, /generate and /v1/messages draw on one admission's budget, so each route gets what the routes before it left.
+
+workers:
+  - name: a
+
+script:
+  - send:
+      as: completions
+      count: 2
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
+  - send:
+      as: generate
+      count: 2
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4 } }
+  - send:
+      as: messages
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: completions
+      status: 200
+  # The completions took two of three: a budget for each route would pass both.
+  - answers:
+      of: generate
+      status: { 200: 1, 429: 1 }
+  - answers:
+      of: generate
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+  # A Messages error body carries no `code`: its header names it.
+  - answers:
+      of: messages
+      status: 429
+      headers:
+        x-smg-error-code: "policy_rate_limit_exceeded"
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 2
