@@ -1701,8 +1701,9 @@ fn split_tap(tap: i32) -> (i16, i16) {
 /// three- or four-channel pixels interleave each pair's high and low halves
 /// `[hi, lo]` in `lo` (`2 * pairs` words per output, `hi` empty) so each
 /// group of four taps is four contiguous words. Whole taps of every width pass
-/// and split taps over three or four channels stand with `fours`, where every
-/// four outputs read ([`four_starts`]).
+/// and split taps over three or four channels of up to
+/// [`SPLIT_FOURS_MAX_GROUPS`] groups stand with `fours`, where every four
+/// outputs read ([`four_starts`]).
 #[cfg(target_arch = "x86_64")]
 struct SplitTaps {
     hi: Vec<i32>,
@@ -1727,6 +1728,12 @@ struct FourStarts {
 /// The longest distance [`FourStarts`] holds.
 #[cfg(target_arch = "x86_64")]
 const NEAR_STEPS: usize = u8::MAX as usize;
+
+/// The largest group count (groups of four taps) that [`avx2::h_split_fours`]
+/// runs in a fixed-group form reading [`SplitTaps`]' `fours`; longer split
+/// windows loop with `G = 0`, which discards `near` and never reads `fours`.
+#[cfg(target_arch = "x86_64")]
+const SPLIT_FOURS_MAX_GROUPS: usize = 6;
 
 /// [`FourStarts`] of every whole four of the outputs of `bounds` over
 /// `C`-channel pixels. Empty where one window begins before its four's
@@ -1787,7 +1794,10 @@ impl SplitTaps {
             }));
             split.wide = wide;
         }
-        if split.whole || C != 1 {
+        // Whole taps of every width pass and split taps over three or four
+        // channels up to `SPLIT_FOURS_MAX_GROUPS` groups read `fours`; longer
+        // split kernels loop with `G = 0` and leave `fours` empty.
+        if split.whole || (C != 1 && split.pairs / 2 <= SPLIT_FOURS_MAX_GROUPS) {
             split.fours = four_starts::<C>(&kernel.bounds);
         }
         split
@@ -2455,6 +2465,8 @@ mod avx2 {
         if counts.0 == 0 {
             return;
         }
+        // The fixed-group arms below must match `SPLIT_FOURS_MAX_GROUPS`.
+        const _: () = assert!(super::SPLIT_FOURS_MAX_GROUPS == 6);
         match split.pairs / 2 {
             1 => h_split_fours_of::<C, 1, TWO_ROWS>(rows, counts, kernel, split, outs),
             2 => h_split_fours_of::<C, 2, TWO_ROWS>(rows, counts, kernel, split, outs),
