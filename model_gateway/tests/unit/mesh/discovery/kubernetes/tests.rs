@@ -1161,25 +1161,37 @@ fn a_holder_seen_at_this_gateways_own_socket_ends_only_as_it_would_anywhere() {
 /// An alias at a waiting namesake's socket names an earlier pod, so it ends when the name is handed on.
 #[test]
 fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
-    use Event::{Apply, Delete};
+    use Event::{Apply, Delete, Init, InitApply, InitDone};
 
     let (config, blue, green) = router_namesakes();
     let mut green_before = green.clone();
     green_before.metadata.uid = Some("uid-green-before".into());
     let mut without_ip = blue.clone();
     without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let relist = vec![
+        Init,
+        InitApply(blue.clone()),
+        InitApply(green.clone()),
+        InitDone,
+    ];
     let rows = [
         (
             "blue deleted",
             "10.9.0.9:7000",
             blue.clone(),
-            Delete(blue.clone()),
+            vec![Delete(blue.clone())],
         ),
         (
             "blue this gateway's",
             "10.1.0.1:7100",
+            without_ip.clone(),
+            vec![Apply(blue)],
+        ),
+        (
+            "blue this gateway's on a relist",
+            "10.1.0.1:7100",
             without_ip,
-            Apply(blue),
+            relist,
         ),
     ];
     for (what, this_gateway, first_sight, handover) in rows {
@@ -1204,7 +1216,8 @@ fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
         state
             .write()
             .extend([("r1".into(), alias), ("old".into(), old)]);
-        for event in [Apply(green_before.clone()), Apply(green.clone()), handover] {
+        let queued = [Apply(green_before.clone()), Apply(green.clone())];
+        for event in queued.into_iter().chain(handover) {
             routers.apply_router_event(&event, &config, &table, 7000);
         }
         let held = state.read()["r1"].clone();

@@ -625,6 +625,7 @@ mod membership_rule {
     const ELSEWHERE: &str = "10.1.0.2:7100";
     const OWN: &str = "10.9.0.9:7100";
     const ANOTHER_POD: &str = "10.1.0.3:7100";
+    const MOVED: &str = "10.1.0.4:7100";
 
     fn entry(name: &str, address: &str, status: NodeStatus, mark: Option<&str>) -> NodeState {
         let metadata = mark.map(|name| (DISCOVERED.to_string(), name.as_bytes().to_vec()));
@@ -1205,7 +1206,7 @@ mod membership_rule {
             (
                 "a deleted pod seen ready elsewhere",
                 Box::new(ended(Some(ELSEWHERE), deleted)),
-                "ww-------",
+                "ww-----w-",
             ),
             (
                 "a replacement pod",
@@ -1215,7 +1216,7 @@ mod membership_rule {
             (
                 "a replacement pod seen ready elsewhere",
                 Box::new(ended(Some(ELSEWHERE), replaced)),
-                "---------",
+                "-------w-",
             ),
             (
                 "a pod not ready",
@@ -1417,8 +1418,8 @@ mod membership_rule {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
-    /// A pod's sockets are where the watch saw it, Ready or not, and its member's latest
-    /// address; they stand until the watch reports it gone, and only the first claim a discovery.
+    /// A pod's end voids replies dialled where its watch saw it, Ready or not, or given under
+    /// a name it answered as there, and clears every alias under its name.
     #[test]
     fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         type Row = fn() -> bool;
@@ -1564,13 +1565,66 @@ mod membership_rule {
             let (state, members, pod) = watched_pod();
             confirm(&state, &pod, "r1", ELSEWHERE);
             let member = state.read()["r1"].clone();
-            confirm(&state, &member, "r1", "10.1.0.4:7100");
+            confirm(&state, &member, "r1", MOVED);
             let r2 = entry("r2", ELSEWHERE, NodeStatus::Alive, None);
             gossip(&state, "m").merge_state(vec![r2.clone()]);
             let pending = Probe::start(&r2, &state.read(), "m");
             members.pod_deleted("r1");
             let reply = answer("r2", ELSEWHERE, NodeStatus::Alive);
             GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+        };
+        let another_name_at_members_address_counts: Row = || {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "r1", ELSEWHERE);
+            let member = state.read()["r1"].clone();
+            confirm(&state, &member, "r2", MOVED);
+            let r2 = state.read()["r2"].clone();
+            let pending = Probe::start(&r2, &state.read(), "m");
+            members.pod_deleted("r1");
+            let reply = answer("r2", MOVED, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+        };
+        let restart_of_name_answered_at_socket_void: Row = || {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "Mesh_a", ELSEWHERE);
+            let member = NodeState {
+                version: 9,
+                ..entry("r1", MOVED, NodeStatus::Alive, None)
+            };
+            let leave = NodeState {
+                version: 6,
+                ..entry("Mesh_a", ELSEWHERE, NodeStatus::Leaving, None)
+            };
+            gossip(&state, "m").merge_state(vec![member, leave]);
+            let restart = entry("Mesh_a", ELSEWHERE, NodeStatus::Alive, None);
+            gossip(&state, "m").merge_state(vec![restart]);
+            let held = state.read();
+            let target = restart_targets(&held, "m")
+                .find(|(held, _)| held.name == "Mesh_a")
+                .map(|(held, _)| held.clone());
+            drop(held);
+            let Some(target) = target else {
+                return false;
+            };
+            let pending = Probe::start(&target, &state.read(), "m");
+            members.pod_terminating("r1", Some(POD.into()));
+            members.pod_deleted("r1");
+            let late = answer("Mesh_a", ELSEWHERE, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+        };
+        let alias_elsewhere_ends: Row = || {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "old", ELSEWHERE);
+            let newer = NodeState {
+                version: 9,
+                ..entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""))
+            };
+            gossip(&state, "m").merge_state(vec![newer.clone()]);
+            confirm(&state, &newer, "old", MOVED);
+            members.pod_replaced("r1");
+            members.pod_ready("r1", ELSEWHERE.into());
+            let held = state.read()["r1"].clone();
+            held.status() == NodeStatus::Alive
         };
         let wrong: Vec<&str> = [
             ("a discovery elsewhere over termination", elsewhere_stands),
@@ -1606,6 +1660,15 @@ mod membership_rule {
                 reused_address_counts,
             ),
             ("an alias of a pod never ready here", never_ready_alias_ends),
+            (
+                "another name at its member's address",
+                another_name_at_members_address_counts,
+            ),
+            (
+                "a restart of a name it answered as",
+                restart_of_name_answered_at_socket_void,
+            ),
+            ("an alias under its name elsewhere", alias_elsewhere_ends),
         ]
         .into_iter()
         .filter(|(_, holds)| !holds())
