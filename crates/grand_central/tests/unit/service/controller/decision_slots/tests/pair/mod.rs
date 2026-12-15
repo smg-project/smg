@@ -391,7 +391,7 @@ impl Picker for Sided {
     }
 }
 
-/// A deferred decode gets no release notification here because it had no issue notification.
+/// While a deferred decode remains chosen, stages receive neither its issue nor its release.
 #[tokio::test]
 async fn a_pairs_answer_that_does_not_leave_gives_up_both_sides_of_its_lease() {
     let late = Some(ReleaseReason::LateDecision);
