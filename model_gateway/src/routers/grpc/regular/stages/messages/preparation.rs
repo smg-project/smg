@@ -172,6 +172,12 @@ impl MessagePreparationStage {
         // decoder keeps the special tokens the reader needs, is decided as for
         // a chat request (`reading::prepare`), over the tools the template
         // renders.
+        let switch = utils::messages_reasoning_starts_in_prefill_for(
+            request,
+            provider,
+            processed_messages.continued_final_message,
+            tokenizer.as_ref(),
+        );
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,
@@ -191,19 +197,10 @@ impl MessagePreparationStage {
             // keeps for its forced calls is the constraint's to read.
             forced_calls.as_deref(),
             &processed_messages.text,
-            utils::messages_reasoning_starts_in_prefill_for(
-                request,
-                provider,
-                processed_messages.continued_final_message,
-                tokenizer.as_ref(),
-            ),
+            switch,
             &tokenizer,
             "MessagePreparationStage::execute",
         )?;
-        ctx.state.parser_names = Some(parser_names);
-        ctx.state.prompt_thought = Some(prompt_thought);
-        ctx.state.reading = reading;
-
         // Derive skip_special_tokens from parser and constraint type:
         // - typed reasoning parsers need their control tokens preserved
         // - json_schema: backend forces JSON, no trigger tokens to preserve
@@ -220,8 +217,7 @@ impl MessagePreparationStage {
                 )
         };
 
-        // Step 5: the stop sequence decoder, over the stop sequences the spec
-        // carries on to the stream's decoder.
+        // Streams build their own decoder from the same stop sequences.
         let stop_decoder = utils::create_stop_decoder(
             &tokenizer,
             spec.stop_sequences.as_ref(),
@@ -230,8 +226,27 @@ impl MessagePreparationStage {
             false, // no_stop_trim default
             false, // ignore_eos — not available in Messages API
         );
+        ctx.state.response.stop_rest = symphony::StopRest::prepare(
+            reading.as_ref(),
+            prompt_thought,
+            || {
+                utils::resolve_user_thinking(
+                    None,
+                    request.reasoning_effort(),
+                    request.thinking_toggle(),
+                    tokenizer.as_ref(),
+                    provider,
+                ) == Some(false)
+            },
+            request.is_stream(),
+            &processed_messages.text,
+            !matches!(tool_call_constraint, Ok(symphony::Prepared::None)),
+            &stop_decoder,
+        );
+        ctx.state.parser_names = Some(parser_names);
+        ctx.state.prompt_thought = Some(prompt_thought);
+        ctx.state.reading = reading;
 
-        // Store results in context.
         ctx.state.multimodal_intermediate = multimodal_intermediate;
         ctx.state.multimodal_refs = multimodal_refs;
         ctx.state.preparation = Some(PreparationOutput::Messages {
@@ -241,7 +256,6 @@ impl MessagePreparationStage {
             spec,
         });
 
-        // Store stop decoder and derived skip_special_tokens for response processing.
         ctx.state.response.stop_decoder = Some(stop_decoder);
         ctx.state.response.skip_special_tokens = Some(skip_special_tokens);
 
