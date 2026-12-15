@@ -1,5 +1,4 @@
-//! The `power_of_two` policy: how it is composed, its four forms, and the
-//! pickers only it uses.
+//! `power_of_two` offers both two-draw and whole-pool metrics.
 
 use crate::{
     document::spec::{PolicySpec, ProfileSpec, ResidentWorkParams, ScoreStage, SpecError},
@@ -17,10 +16,7 @@ use crate::{
     Draw,
 };
 
-/// How the `power_of_two` policy is composed: its filters, its scorers and its
-/// picker.
 pub(crate) fn profile() -> ProfileSpec {
-    // The expected-wait form: two draws compared by least-load.
     ProfileSpec {
         filter: standard_filters(),
         score: vec!["least-load".into()],
@@ -30,30 +26,23 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
-/// The load metric the `power_of_two` preset compares its candidates by:
-/// one form of the preset each.
+/// The `power_of_two` preset's load metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PowerOfTwoMetric {
-    /// Two draws, the lower expected wait: the preset under its bare name.
+    /// Default for `power_of_two`. Of two draws, prefer lower expected wait (`least-load`).
     ExpectedWait,
-    /// Two draws, the fewer requests in flight, the expected wait between
-    /// equal counts.
+    /// Of two draws, prefer fewer requests in flight, then lower expected wait.
     Requests,
-    /// The fewest requests in flight over every candidate, the expected wait
-    /// between equal counts.
+    /// Across all candidates, prefer fewer requests in flight, then lower expected wait.
     LeastRequests,
-    /// The least resident work over every candidate, each request priced at
-    /// `request_tokens` context tokens.
+    /// Least resident work across all candidates at `request_tokens` context tokens per request.
     ResidentTokens { request_tokens: u32 },
 }
 
 impl PolicySpec {
-    /// The `power_of_two` preset in the form its load metric names, bound to
-    /// every model and phase under the `single` plan: the count forms compare
-    /// the requests in flight before the score through the count-first
-    /// pickers, and the resident form scores every candidate and takes the
-    /// best, with no draw of two.
+    /// Bind the [`PowerOfTwoMetric`] form of `power_of_two` to every model and phase
+    /// under the `single` plan.
     pub fn power_of_two(metric: PowerOfTwoMetric) -> Result<Self, SpecError> {
         const NAME: &str = "power_of_two";
         let mut spec = Self::preset(NAME)?;
@@ -75,21 +64,17 @@ impl PolicySpec {
     }
 }
 
-/// The refused rows at which the two draws give a pool under [`DRAW_FROM`]
-/// rows to the whole pass: the first one. The pass draws among the rows it
-/// keeps and the draws among all of them, so behind a refused row a draw is
-/// no longer the pass's pick of the seed. The host of such a pool asks the
-/// draw only where it expects every row kept, so a refused row is rare.
+/// Below [`DRAW_FROM`], fall back on the first refusal. Even with the same seed, drawing
+/// from all rows can then disagree with the full pass's draw from survivors.
 const SMALL_POOL_BOUND: u32 = 1;
 
-// The small pool's bound is counted against the pickers' own.
 const _: () = assert!(SMALL_POOL_BOUND <= DRAW_BOUND);
 
-/// Both pickers draw distinct rows and return the number of retries.
-///
-/// Under [`DRAW_FROM`], a draw without retries leaves the tie stream as the
-/// whole pass sees it. A single's fallback keeps that stream. A pair's
-/// fallback masks the seed after a refusal or a lost rank.
+/// Return retries including lost ranks, or `None` for a full pass. Below [`DRAW_FROM`],
+/// the host asks for a draw only when it expects every row to pass. Drawing from a copy
+/// then preserves the tie stream on success without retries and on a single's fallback.
+/// After a refusal or lost rank on either side, a pair's fallback masks the seed
+/// (see [`Draw::new`]).
 fn draw_two_kept(
     draw: &mut Draw,
     candidates: &[Candidate],
@@ -97,9 +82,7 @@ fn draw_two_kept(
     kept: &mut Vec<u32>,
     held: Option<(&dyn RefusedPlaces, usize)>,
 ) -> Option<u32> {
-    // A small pool's count starts as far over zero as its bound stands
-    // under the one `draw_kept` counts against: its first refused row ends
-    // the draw.
+    // Offset the shared refusal counter to enforce the smaller bound.
     let mut own = *draw;
     let (stream, start) = if candidates.len() < DRAW_FROM {
         (&mut own, DRAW_BOUND - SMALL_POOL_BOUND)
@@ -206,8 +189,7 @@ fn draw_two_open(
     Some(misses)
 }
 
-/// Two distinct uniform positions below `n` (two at least), from the next two
-/// values of `draw`.
+/// Draw two distinct uniform positions from the next two values. Requires `n >= 2`.
 fn two_below(draw: &mut Draw, n: usize) -> (usize, usize) {
     let a = draw.below(n);
     let mut b = draw.below(n - 1);
@@ -217,10 +199,8 @@ fn two_below(draw: &mut Draw, n: usize) -> (usize, usize) {
     (a, b)
 }
 
-/// The narrowing of the two-draw pickers: the two rows the first two values
-/// of the seed's stream draw move to the front of `kept`. The number compared
-/// comes back: two, or the whole of a set that holds no more, where nothing
-/// is passed over and nothing is drawn.
+/// Return the number to score. Move the seed's pair to the front unless there are at most
+/// two rows, in which case score all rows without drawing.
 fn draw_two(seed: u64, kept: &mut [u32]) -> usize {
     let n = kept.len();
     if n <= 2 {
@@ -234,13 +214,9 @@ fn draw_two(seed: u64, kept: &mut [u32]) -> usize {
     2
 }
 
-/// `a` before `b` by score, the higher first, for a pick between two rows.
-/// The lower of the two is equal to the higher unless it lies below its
-/// band: the band is the scorers' word on what they cannot tell apart, and a
-/// picker that compares scores reads it. It is the order of a pair alone.
-/// Walked over more rows against a running best it would chain ties by the
-/// order of the walk, so a pick over more rows draws within the band of the
-/// best (`draw_in_band`).
+/// Rank the higher score first in a pair. Scores within the scorers' band of the higher score tie.
+/// Comparing against a running best can chain ties in traversal order. For larger sets,
+/// `draw_in_band` draws within the best score's band.
 fn score_order(scores: &[f32], band: TieBand, a: usize, b: usize) -> std::cmp::Ordering {
     let order = scores[b].total_cmp(&scores[a]);
     let (high, low) = if order.is_gt() {
@@ -255,13 +231,8 @@ fn score_order(scores: &[f32], band: TieBand, a: usize, b: usize) -> std::cmp::O
     }
 }
 
-/// The pick of the two-draw pickers over `kept`: the two rows the first two
-/// values of the seed's stream draw, the one `order` puts first leading. Of
-/// two rows the draw takes both, so a pair the narrowing left and rows that
-/// were never narrowed (a plugin picker's fallback is handed every survivor)
-/// go through one rule and one stream, each value deciding once. A tie goes
-/// by the stream's third value, between the two rows as the host lists them:
-/// an even draw wherever the rows sit, the same for a narrowed pair and not.
+/// Consume two values even for a fixed pair. A plugin picker's fallback draws from all
+/// survivors, and both paths must break ties uniformly in host row order with the third value.
 fn push_two(
     seed: u64,
     candidates: &[Candidate],
@@ -293,17 +264,13 @@ fn push_two(
     out.push(target_of(&candidates[kept[second] as usize]));
 }
 
-/// Two uniform draws, the better score taken; the other is the alternate.
-/// Scores within the profile's tie band are a tie, drawn. The profile's
-/// scorers decide which of the two is better, so a profile with this picker
-/// names at least one scorer. The two drawn are the set compared: the
-/// scorers are handed them alone, so a worker that was not drawn moves no
-/// input of a built-in's estimate.
-///
-/// Between two workers a score normalized over them is all or nothing, so
-/// several weighted scorers under this picker vote, each with its whole
-/// weight, where over the pool they would blend. A profile that wants the
-/// blend names one scorer here, or the `best` picker over the pool.
+/// A row draw samples two distinct survivors uniformly when possible. When drawing two
+/// host-listed engines, compare their representative rows (see [`Picker::unit`]).
+/// Prefer the higher score, draw within the profile's tie band and keep the other as alternate.
+/// The profile needs at least one [`Scorer`](crate::engine::Scorer). When narrowed to a
+/// pair, scorers see only those two rows, so undrawn rows cannot affect built-in estimates.
+/// Normalizing over two rows gives each weighted scorer an all-or-nothing vote.
+/// For a blend, use one combined scorer here or the `best` picker over the pool.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct PowerOfTwo;
@@ -315,13 +282,11 @@ impl Picker for PowerOfTwo {
         "power-of-two"
     }
 
-    // Picks the better score of two draws.
     fn refuses_by_reports(&self) -> bool {
         false
     }
 
-    // It draws by the request's seed and reads the rows: no other fact of
-    // the request.
+    // The seed is the only request fact this picker needs.
     fn reads_request(&self) -> bool {
         false
     }
@@ -330,8 +295,6 @@ impl Picker for PowerOfTwo {
         true
     }
 
-    /// Two engines, where the host lists them: the two rows that stand for
-    /// them are compared as two rows drawn are.
     fn unit(&self) -> DrawUnit {
         DrawUnit::Engine
     }
@@ -382,11 +345,9 @@ impl Picker for PowerOfTwo {
     }
 }
 
-/// Two uniform draws, the one with fewer requests in flight taken and the
-/// profile's score deciding equal counts, scores within the tie band a tie
-/// and drawn; the other is the alternate. The two drawn are the set
-/// compared, as under [`PowerOfTwo`], and several weighted scorers vote
-/// between them as they do there.
+/// Use [`PowerOfTwo`]'s draw and alternate rules with rows as the draw unit. Prefer fewer
+/// requests in flight, so a late count can change the pick. On equal counts, apply the
+/// same scoring, weighted votes and tie break as `PowerOfTwo`.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct PowerOfTwoCountFirst;
@@ -398,7 +359,6 @@ impl Picker for PowerOfTwoCountFirst {
         "power-of-two-count-first"
     }
 
-    // Picks the fewer in flight of two draws: a late count moves the pick.
     fn refuses_by_reports(&self) -> bool {
         false
     }
