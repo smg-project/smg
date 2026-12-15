@@ -1460,9 +1460,18 @@ pub(crate) mod tests {
         assert!(Decoder::incremental_decoder(&cached, false).is_none());
         assert!(Decoder::sequence_decoder(&cached, false).is_some());
         assert!(Decoder::sequence_decoder(&cached, true).is_some());
-        let wp_smg = HuggingFaceTokenizer::from_tokenizer(word_piece(true));
-        assert!(Decoder::incremental_decoder(&wp_smg, false).is_none());
-        assert!(Decoder::sequence_decoder(&wp_smg, false).is_some());
+        for cleanup in [true, false] {
+            let wp_smg = HuggingFaceTokenizer::from_tokenizer(word_piece(cleanup));
+            assert!(Decoder::incremental_decoder(&wp_smg, false).is_none());
+            assert!(Decoder::incremental_decoder(&wp_smg, true).is_none());
+            assert!(Decoder::sequence_decoder(&wp_smg, false).is_some());
+            assert!(Decoder::sequence_decoder(&wp_smg, true).is_some());
+            let wp_cached =
+                crate::cache::CachedTokenizer::new(Arc::new(wp_smg), crate::CacheConfig::default());
+            assert!(Decoder::incremental_decoder(&wp_cached, false).is_none());
+            assert!(Decoder::sequence_decoder(&wp_cached, false).is_some());
+            assert!(Decoder::sequence_decoder(&wp_cached, true).is_some());
+        }
     }
 
     /// `Sequence` (direct, wrapped in `CachedTokenizer`, and inside
@@ -2488,5 +2497,682 @@ pub(crate) mod tests {
         assert!(!dec.finish_into(&mut out).expect("finish after failed seed"));
         assert_eq!(out, "");
         assert_eq!(dec.step(2).expect("fresh step"), "!");
+    }
+
+    /// Build a rich WordPiece tokenizer exercising custom prefixes, cleanup
+    /// on/off, all eleven WordPiece cleanup patterns, prefix-only and empty
+    /// tokens, U+FFFD pieces, vocabulary gaps, special tokens, and a normalized
+    /// special token whose decode spelling is kept.
+    fn rich_wordpiece(prefix: &str, cleanup: bool) -> HfTokenizer {
+        let p = prefix;
+        let entries: Vec<(u32, String)> = vec![
+            (0, "[PAD]".into()),
+            (1, "[CLS]".into()),
+            (2, "[UNK]".into()),
+            (3, "hello".into()),
+            (4, format!("{p}ing")),
+            (5, "world".into()),
+            (6, ".".into()),
+            (7, "?".into()),
+            (8, "!".into()),
+            (9, ",".into()),
+            (10, "n't".into()),
+            (11, "'m".into()),
+            (12, "'s".into()),
+            (13, "'ve".into()),
+            (14, "'re".into()),
+            (15, " ' ".into()),
+            (16, "do not".into()),
+            (17, p.into()),
+            (18, String::new()),
+            (19, "x\u{FFFD}".into()),
+            (20, format!("{p}\u{FFFD}")),
+            (21, "\u{FFFD}".into()),
+            (22, "sp\u{FFFD}".into()),
+            (23, "[NORM]".into()),
+            // Gap at ids 24..27 to exercise absent slots inside the table.
+            (28, "aftergap".into()),
+        ];
+        let mut vocab = serde_json::Map::new();
+        for (id, tok) in &entries {
+            vocab.insert(tok.clone(), serde_json::json!(id));
+        }
+        let json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 0, "content": "[PAD]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 1, "content": "[CLS]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 22, "content": "sp\u{FFFD}", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 23, "content": "[NORM]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": true, "special": true}
+            ],
+            "normalizer": {"type": "Lowercase"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": {"type": "WordPiece", "prefix": p, "cleanup": cleanup},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab}
+        });
+        HfTokenizer::from_bytes(serde_json::to_vec(&json).expect("wp json")).expect("wp tok")
+    }
+
+    /// Standalone `WordPiece` (both `cleanup: true` and `cleanup: false`,
+    /// default `##` and custom `@@` prefixes) emits the exact same bytes at
+    /// every step and at `finish` as the decode window across `Sequence`,
+    /// one- and two-layer `CachedTokenizer`, `ForwardingTokenizer`, and
+    /// `StopSequenceDecoder`, including cleanup patterns, prefix-only/empty
+    /// tokens, gaps/OOV, specials, U+FFFD seeds, and reuse after `finish`
+    /// without `clear`.
+    #[test]
+    fn wordpiece_stream_matches_the_window_step_on_every_edge_case() {
+        use crate::{
+            cache::CachedTokenizer,
+            stop::{SequenceDecoderStep, StopSequenceConfig, StopSequenceDecoder},
+            CacheConfig,
+        };
+
+        let seeds: &[&[u32]] = &[
+            &[],
+            &[0],
+            &[1, 25, 999],
+            &[3],
+            &[4],
+            &[6],
+            &[10],
+            &[17],
+            &[18],
+            &[19],
+            &[3, 19],
+            &[3, 20],
+            &[3, 22],
+            &[3, 19, 17],
+            &[23],
+        ];
+        let sequences: &[&[u32]] = &[
+            &[],
+            &[0],
+            &[3],
+            &[4, 5],
+            &[3, 4, 5],
+            &[3, 6, 7, 8, 9],
+            &[3, 10, 11, 12, 13, 14],
+            &[3, 15, 16, 5],
+            &[17, 5],
+            &[3, 17, 5],
+            &[18, 5],
+            &[3, 18, 4, 5],
+            &[1, 3, 0, 4, 2, 5],
+            &[0, 23, 4, 6],
+            &[25, 3, 26, 28, 999],
+            &[3, 19, 5],
+            &[3, 19, 4],
+            &[3, 19, 17, 5],
+            &[3, 20, 21, 5],
+            &[19, 21],
+            &[1, 22, 0, 5],
+            &[22],
+        ];
+
+        for (prefix, cleanup) in [
+            ("##", true),
+            ("##", false),
+            ("@@", true),
+            ("@@", false),
+            ("\u{2581}", true),
+        ] {
+            let hf = rich_wordpiece(prefix, cleanup);
+            let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+            let cached: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+                Arc::clone(&smg),
+                CacheConfig::default(),
+            ));
+            let cached_twice: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+                Arc::clone(&cached),
+                CacheConfig::default(),
+            ));
+            let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
+            assert!(smg.incremental_decoder(false).is_none());
+            assert!(smg.sequence_decoder(false).is_some());
+            assert!(cached.sequence_decoder(true).is_some());
+
+            for &seed in seeds {
+                for &ids in sequences {
+                    for skip in [false, true] {
+                        let (want_steps, want_tail) = window_stream(smg.as_ref(), seed, ids, skip);
+                        for (wrap, tok) in [
+                            ("direct", &smg),
+                            ("cached", &cached),
+                            ("cached_twice", &cached_twice),
+                            ("forwarded", &forwarded),
+                        ] {
+                            let mut seq = if seed.is_empty() {
+                                Sequence::new_with_options(Arc::clone(tok), skip)
+                            } else {
+                                Sequence::with_tokens_and_options(
+                                    Arc::clone(tok),
+                                    seed.to_vec(),
+                                    skip,
+                                )
+                            };
+                            let mut got_steps = Vec::with_capacity(ids.len());
+                            for &id in ids {
+                                let mut out = String::new();
+                                let appended = seq.append_token_into(id, &mut out).expect("wp");
+                                got_steps.push((appended, out));
+                            }
+                            assert_eq!(
+                                seq.token_ids(),
+                                seed,
+                                "{wrap} must stream without retaining generated ids in the window"
+                            );
+                            let got_tail = seq.finish().expect("wp finish");
+                            assert_eq!(
+                                got_steps, want_steps,
+                                "{wrap} prefix={prefix:?} cleanup={cleanup} seed={seed:?} ids={ids:?} skip={skip}"
+                            );
+                            assert_eq!(
+                                got_tail, want_tail,
+                                "{wrap} finish prefix={prefix:?} cleanup={cleanup} seed={seed:?} ids={ids:?} skip={skip}"
+                            );
+
+                            // Reuse after `finish` without calling `clear` starts fresh.
+                            let mut reused_steps = Vec::with_capacity(ids.len());
+                            for &id in ids {
+                                let mut out = String::new();
+                                let appended = seq.append_token_into(id, &mut out).expect("reuse");
+                                reused_steps.push((appended, out));
+                            }
+                            assert_eq!(
+                                seq.token_ids(),
+                                seed,
+                                "{wrap} reused stream without clear must retain only seed ids"
+                            );
+                            let reused_tail = seq.finish().expect("reuse finish");
+                            let (fresh_steps, fresh_tail) =
+                                window_stream(smg.as_ref(), &[], ids, skip);
+                            assert_eq!(reused_steps, fresh_steps, "reuse without clear");
+                            assert_eq!(reused_tail, fresh_tail, "reuse finish without clear");
+                        }
+                    }
+                }
+            }
+
+            // Through `StopSequenceDecoder` (`new` and `for_stop_matching`, direct/cached/forwarded).
+            for &ids in sequences {
+                for skip in [false, true] {
+                    let (want_steps, want_tail) = window_stream(smg.as_ref(), &[], ids, skip);
+                    for (wrap, tok) in [
+                        ("direct", &smg),
+                        ("cached", &cached),
+                        ("forwarded", &forwarded),
+                    ] {
+                        for eager in [false, true] {
+                            let cfg = StopSequenceConfig::default();
+                            let mut dec = if eager {
+                                StopSequenceDecoder::for_stop_matching(Arc::clone(tok), cfg, skip)
+                            } else {
+                                StopSequenceDecoder::new(Arc::clone(tok), cfg, skip)
+                            };
+                            let mut got_steps = Vec::with_capacity(ids.len());
+                            for &id in ids {
+                                let mut out = String::new();
+                                let step = dec.process_token_into(id, &mut out).expect("stop step");
+                                let appended = matches!(
+                                    step,
+                                    SequenceDecoderStep::Text
+                                        | SequenceDecoderStep::StoppedWithText
+                                );
+                                got_steps.push((appended, out));
+                            }
+                            assert_eq!(
+                                dec.sequence_window_len(),
+                                0,
+                                "stop {wrap} eager={eager} must not retain a decode window"
+                            );
+                            let mut tail = String::new();
+                            dec.finish_into(&mut tail).expect("stop finish");
+                            assert_eq!(got_steps, want_steps);
+                            assert_eq!(tail, want_tail);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A wrapper that forwards `sequence_decoder` and returns itself from
+    /// `as_any` seeds WordPiece's `TokenTextStream` identically to the window
+    /// step across every WordPiece seed shape: empty, special only,
+    /// continuation piece, cleanup-joined piece, and U+FFFD-ending seed.
+    #[test]
+    fn forwarding_wrapper_seeds_wordpiece_without_downcasting() {
+        use crate::{cache::CachedTokenizer, CacheConfig};
+
+        let hf = rich_wordpiece("##", true);
+        let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        let cached: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+            Arc::clone(&smg),
+            CacheConfig::default(),
+        ));
+        let cached_twice: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+            Arc::clone(&cached),
+            CacheConfig::default(),
+        ));
+        let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
+        assert!(forwarded
+            .as_any()
+            .downcast_ref::<HuggingFaceTokenizer>()
+            .is_none());
+        assert!(forwarded
+            .as_any()
+            .downcast_ref::<CachedTokenizer>()
+            .is_none());
+
+        let cases: &[(&str, &[u32], &[u32])] = &[
+            ("empty", &[], &[4, 5]),
+            ("special", &[0], &[5, 6]),
+            ("continuation", &[4], &[4, 5]),
+            ("cleanup_punct", &[3, 6], &[5]),
+            ("cleanup_contraction", &[3, 10], &[4, 5]),
+            ("fffd_seed", &[3, 19], &[5]),
+        ];
+
+        for &(label, seed, gen) in cases {
+            for skip in [false, true] {
+                let (want_steps, want_tail) = window_stream(smg.as_ref(), seed, gen, skip);
+                if label == "fffd_seed" {
+                    assert_eq!(
+                        want_steps,
+                        vec![(true, "hello x\u{FFFD} world".to_string())]
+                    );
+                }
+                for (wrap, tok) in [
+                    ("direct", &smg),
+                    ("cached", &cached),
+                    ("cached_twice", &cached_twice),
+                    ("forwarded", &forwarded),
+                ] {
+                    let mut seq =
+                        Sequence::with_tokens_and_options(Arc::clone(tok), seed.to_vec(), skip);
+                    let mut got_steps = Vec::with_capacity(gen.len());
+                    for &id in gen {
+                        let mut out = String::new();
+                        let appended = seq.append_token_into(id, &mut out).expect("step");
+                        got_steps.push((appended, out));
+                    }
+                    assert_eq!(
+                        got_steps, want_steps,
+                        "{wrap} {label} seed={seed:?} gen={gen:?} skip={skip}"
+                    );
+                    assert_eq!(
+                        seq.token_ids(),
+                        seed,
+                        "{wrap} {label} must retain only seed ids"
+                    );
+                    assert_eq!(seq.finish().expect("finish"), want_tail);
+                }
+            }
+        }
+    }
+
+    /// A `WordPiece` decoder wrapped inside a `Sequence` decoder alongside
+    /// another stage keeps the decode window instead of taking `TokenTextStream`.
+    #[test]
+    fn non_standalone_wordpiece_sequence_keeps_the_decode_window() {
+        let mut hf = rich_wordpiece("##", true);
+        hf.with_decoder(Some(DecoderSequence::new(vec![
+            WordPieceDecoder::new("##".into(), true).into(),
+            Strip::new('h', 1, 0).into(),
+        ])));
+        assert!(!TokenTextTable::applies(&hf));
+        let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        assert!(smg.incremental_decoder(false).is_none());
+        assert!(smg.sequence_decoder(false).is_none());
+        assert!(smg.sequence_decoder(true).is_none());
+        let mut seq = Sequence::new_with_options(Arc::clone(&smg), true);
+        let mut out = String::new();
+        for id in [3u32, 4, 5, 6] {
+            let _ = seq.append_token_into(id, &mut out).expect("window step");
+        }
+        out.push_str(&seq.finish().expect("window finish"));
+        assert_eq!(out, smg.decode(&[3, 4, 5, 6], true).expect("full decode"));
+    }
+
+    /// Direct `TokenTextStream::seed` on standalone `WordPiece` reproduces the
+    /// forward walk oracle and `Sequence` window on every edge (continuation
+    /// pieces, prefix-only `##` whose `later` is empty, skipped/kept specials,
+    /// `[UNK]`, U+FFFD at every distance from the end, and absent ids), and
+    /// enforces the `seed_held` suppression/clear contract on immediate finish,
+    /// slow-step guard clear, and rebuild after stepping.
+    #[test]
+    fn wordpiece_seed_tail_and_guard_match_forward_oracle_and_window_step() {
+        let configs = [
+            ("hash-clean", "##", true),
+            ("hash-raw", "##", false),
+            ("at-clean", "@@", true),
+        ];
+        // Direct seed_held contract cases (mirroring 12477 reviewer cases).
+        let hf_guard = rich_wordpiece("##", true);
+        let smg_guard: Arc<dyn Tokenizer> =
+            Arc::new(HuggingFaceTokenizer::from_tokenizer(hf_guard));
+        for skip in [false, true] {
+            // 1. Immediate finish after U+FFFD-ending seed releases nothing and resets.
+            let mut dec = smg_guard.sequence_decoder(skip).expect("wordpiece stream");
+            dec.seed(&[3, 4, 19]).expect("seed");
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("immediate finish"));
+            assert_eq!(out, "");
+            // 2. Fresh step after reset renders as first token (unspaced).
+            assert!(dec.step_into(5, &mut out).expect("step after reset"));
+            assert_eq!(out, "world");
+            // 3. Re-seeding after stepping rebuilds from ids alone.
+            dec.seed(&[3, 19]).expect("reseed");
+            out.clear();
+            assert!(!dec.finish_into(&mut out).expect("finish after reseed"));
+            assert_eq!(out, "");
+            // 4. Slow step clears seed_held so a generated U+FFFD tail flushes on finish.
+            dec.seed(&[3, 19]).expect("seed before slow");
+            assert!(!dec.step_into(20, &mut out).expect("fffd continuation"));
+            assert!(dec
+                .finish_into(&mut out)
+                .expect("finish flushes after step"));
+            assert_eq!(out, "hello x\u{FFFD}\u{FFFD}");
+            // 5. Absent/skipped-special step clears seed_held too.
+            out.clear();
+            dec.seed(&[3, 19]).expect("seed before absent");
+            assert!(!dec.step_into(25, &mut out).expect("absent id"));
+            assert!(dec
+                .finish_into(&mut out)
+                .expect("finish flushes after absent"));
+            assert_eq!(out, "hello x\u{FFFD}");
+            // 6. Settling continuation after U+FFFD seed matches window bytes.
+            let mut seq =
+                Sequence::with_tokens_and_options(Arc::clone(&smg_guard), vec![3, 19], skip);
+            let mut got = String::new();
+            let step = seq.append_token_into(4, &mut got).expect("settle");
+            let tail = seq.finish().expect("finish");
+            let (want_steps, want_tail) = window_stream(smg_guard.as_ref(), &[3, 19], &[4], skip);
+            assert_eq!((step, got), want_steps[0]);
+            assert_eq!(tail, want_tail);
+        }
+
+        // Tail-read oracle + window parity across three WordPiece configs.
+        let pool: [u32; 22] = [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            10,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            28,
+            99,
+            255,
+            u32::MAX,
+        ];
+        let total_random: usize = std::env::var("WP_SEED_ORACLE_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15_000);
+        let per_vocab = total_random.div_ceil(configs.len());
+        let mut rng = 0x5EED_91EC_2026_1216u64;
+        let next_u64 = |state: &mut u64| -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        };
+
+        for (name, prefix, cleanup) in configs {
+            let hf = rich_wordpiece(prefix, cleanup);
+            let table = TokenTextTable::build(&hf).expect("wordpiece table");
+            let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+            let check_seed = |seed: &[u32], skip: bool, check_window: bool| {
+                let want = seed_forward_oracle(&table, skip, seed);
+                let mut stream = TokenTextStream::new(Arc::clone(&table), skip);
+                stream.seed(seed).expect("tail seed");
+                let got = (
+                    stream.seen_kept,
+                    stream.pending.clone(),
+                    stream.fast_limit,
+                    stream.seed_held,
+                );
+                assert_eq!(got, want, "{name} skip={skip} seed={seed:?}");
+                if check_window {
+                    for follow in [&[4u32][..], &[5, 4], &[6, 19, 4], &[17, 4]] {
+                        let (want_steps, want_tail) =
+                            window_stream(smg.as_ref(), seed, follow, skip);
+                        let mut seq = Sequence::with_tokens_and_options(
+                            Arc::clone(&smg),
+                            seed.to_vec(),
+                            skip,
+                        );
+                        let mut got_steps = Vec::with_capacity(follow.len());
+                        for &id in follow {
+                            let mut text = String::new();
+                            let step = seq.append_token_into(id, &mut text).expect("step");
+                            got_steps.push((step, text));
+                        }
+                        let got_tail = seq.finish().expect("finish");
+                        assert_eq!(
+                            got_steps, want_steps,
+                            "{name} skip={skip} seed={seed:?} follow={follow:?}"
+                        );
+                        assert_eq!(got_tail, want_tail, "{name} tail skip={skip} seed={seed:?}");
+                    }
+                }
+            };
+            for skip in [false, true] {
+                check_seed(&[], skip, true);
+                for &id in &pool {
+                    check_seed(&[id], skip, true);
+                    check_seed(&[3, id], skip, true);
+                    check_seed(&[0, 1, id], skip, true);
+                }
+                for fffd in [19u32, 20, 21, 22] {
+                    for tail_fill in [0u32, 17, 18, 24, 4] {
+                        for dist in 0..=5 {
+                            let mut seed = vec![0u32, 3, fffd];
+                            seed.extend(std::iter::repeat_n(tail_fill, dist));
+                            check_seed(&seed, skip, true);
+                        }
+                    }
+                }
+            }
+            let mut seed = Vec::with_capacity(16);
+            for round in 0..per_vocab {
+                let skip = (round & 1) == 1;
+                let len = (next_u64(&mut rng) as usize) % 17;
+                seed.clear();
+                for _ in 0..len {
+                    seed.push(pool[(next_u64(&mut rng) as usize) % pool.len()]);
+                }
+                check_seed(&seed, skip, round < 200);
+            }
+        }
+    }
+
+    /// A standalone `WordPiece` vocabulary with oversized entries (forced into
+    /// `TokenTextTable::overflow` via `build_with_limits`) keeps `TokenTextTable`
+    /// and `TokenTextStream`, streaming identically to the decode window on
+    /// plain, `##` continuation, U+FFFD, special, and seeded sequences; a failed
+    /// default `seed` over a `TokenTextStream` leaves it reset.
+    #[test]
+    fn oversized_wordpiece_entries_stream_as_window_decoder_and_failed_seed_resets() {
+        use std::any::Any;
+
+        use crate::traits::SpecialTokens;
+
+        struct OverWpTok {
+            inner: Arc<HuggingFaceTokenizer>,
+            table: Arc<TokenTextTable>,
+        }
+        impl Encoder for OverWpTok {
+            fn encode(&self, input: &str, add_special: bool) -> Result<Encoding> {
+                self.inner.encode(input, add_special)
+            }
+            fn encode_batch(&self, inputs: &[&str], add_special: bool) -> Result<Vec<Encoding>> {
+                self.inner.encode_batch(inputs, add_special)
+            }
+        }
+        impl Decoder for OverWpTok {
+            fn decode(&self, ids: &[TokenIdType], skip: bool) -> Result<String> {
+                Ok(self.table.render(ids, skip))
+            }
+            fn sequence_decoder(&self, skip: bool) -> Option<Box<dyn IncrementalDecoder>> {
+                Some(Box::new(TokenTextStream::new(
+                    Arc::clone(&self.table),
+                    skip,
+                )))
+            }
+        }
+        impl Tokenizer for OverWpTok {
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn get_special_tokens(&self) -> &SpecialTokens {
+                self.inner.get_special_tokens()
+            }
+            fn token_to_id(&self, token: &str) -> Option<TokenIdType> {
+                self.inner.token_to_id(token)
+            }
+            fn id_to_token(&self, id: TokenIdType) -> Option<String> {
+                self.inner.id_to_token(id)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 0, "content": "[PAD]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 5, "content": "[OVER_SPECIAL]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[PAD]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {
+                    "[PAD]": 0,
+                    "hi": 1,
+                    "OVER_PLAIN_WORD": 2,
+                    "##OVER_CONT_SUFFIX": 3,
+                    "OVER_FFFD_\u{FFFD}": 4,
+                    "[OVER_SPECIAL]": 5,
+                    "tail_store": 6,
+                    "##tail_fffd\u{FFFD}": 7
+                }
+            },
+            "decoder": { "type": "WordPiece", "prefix": "##", "cleanup": true }
+        });
+        let hf = HfTokenizer::from_bytes(serde_json::to_vec(&def).expect("json")).expect("wp");
+        let table = TokenTextTable::build_with_limits(&hf, 20, 8).expect("overflow wp table");
+        assert!(
+            table.overflow.len() >= 5,
+            "overflow={}",
+            table.overflow.len()
+        );
+        for id in [2usize, 3, 4, 5, 6, 7] {
+            assert!(
+                table.later[id].flag().wrapping_sub(TEXT_PLAIN) >= 2,
+                "overflow id {id} must take the out-of-line slow road"
+            );
+        }
+        let inner = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        let wrapped: Arc<dyn Tokenizer> = Arc::new(OverWpTok {
+            inner: Arc::clone(&inner),
+            table: Arc::clone(&table),
+        });
+
+        let cases: &[(&[u32], &[u32])] = &[
+            (&[], &[1, 2, 3, 5, 6, 1]),
+            (&[], &[2, 4, 3, 6]),
+            (&[], &[5, 2, 7, 3, 1]),
+            (&[1, 2], &[3, 4, 6]),
+            (&[1, 4], &[3, 5, 2]),
+            (&[5, 7], &[3, 6]),
+        ];
+        for skip in [false, true] {
+            for &(seed, ids) in cases {
+                let (want_steps, want_tail) = window_stream(inner.as_ref(), seed, ids, skip);
+                let mut seq = if seed.is_empty() {
+                    Sequence::new_with_options(Arc::clone(&wrapped), skip)
+                } else {
+                    Sequence::with_tokens_and_options(Arc::clone(&wrapped), seed.to_vec(), skip)
+                };
+                let mut got_steps = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    let mut text = String::new();
+                    let mismatch = seq.append_token_into(id, &mut text).expect("step");
+                    got_steps.push((mismatch, text));
+                }
+                assert!(seq.token_ids().len() == seed.len());
+                let got_tail = seq.finish().expect("finish");
+                assert_eq!(
+                    got_steps, want_steps,
+                    "skip={skip} seed={seed:?} ids={ids:?}"
+                );
+                assert_eq!(
+                    got_tail, want_tail,
+                    "tail skip={skip} seed={seed:?} ids={ids:?}"
+                );
+            }
+        }
+
+        // Failed default `seed` wrapping a `TokenTextStream` leaves it reset.
+        struct FailOnId {
+            stream: TokenTextStream,
+            fail_id: u32,
+        }
+        impl IncrementalDecoder for FailOnId {
+            fn step(&mut self, token_id: TokenIdType) -> Result<String> {
+                let mut out = String::new();
+                self.step_into(token_id, &mut out)?;
+                Ok(out)
+            }
+            fn step_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
+                if token_id == self.fail_id {
+                    anyhow::bail!("injected seed error");
+                }
+                self.stream.step_into(token_id, out)
+            }
+            fn finish_into(&mut self, out: &mut String) -> Result<bool> {
+                self.stream.finish_into(out)
+            }
+            fn reset(&mut self) {
+                self.stream.reset();
+            }
+        }
+        let mut failing = FailOnId {
+            stream: TokenTextStream::new(Arc::clone(&table), true),
+            fail_id: 99,
+        };
+        assert!(failing.seed(&[1, 4, 99, 3]).is_err());
+        let mut out = String::new();
+        assert!(!failing
+            .finish_into(&mut out)
+            .expect("finish after failed seed"));
+        assert_eq!(out, "", "failed seed leaves no pending text");
+        assert!(failing
+            .step_into(1, &mut out)
+            .expect("fresh step after failed seed"));
+        assert_eq!(out, "hi", "fresh step renders as first token (unspaced)");
     }
 }
