@@ -533,7 +533,8 @@ fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
 /// A mark a client escapes in a tool call's JSON arguments (`\ufdd0`) becomes a character
 /// only when the renderer parses them, after the request's marks were stripped: it forges
 /// nothing, and the arguments render as if the client had sent no mark, a lone one included.
-/// V4.1, V4 and V3.2 each parse the arguments in their own renderer.
+/// V4.1 and V4 parse the arguments in the family's shared `push_arguments_dsml`, V3.2 in
+/// its own `encode_arguments_to_dsml`.
 #[test]
 fn a_mark_escaped_in_tool_call_arguments_forges_no_control_token() {
     let conversation = |arguments: &str| {
