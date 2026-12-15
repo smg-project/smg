@@ -247,6 +247,40 @@ impl WireWriter {
         }
     }
 
+    /// Writes all three channels of interleaved RGB `pixels` as three
+    /// contiguous planes into `dst` (`3 * pixels.len() * self.element_size()`
+    /// bytes) in a single pass over `pixels`, through the tables.
+    pub(crate) fn write_planes(&self, dst: &mut [u8], pixels: &[[u8; 3]]) {
+        let plane_bytes = pixels.len() * self.element_size();
+        debug_assert_eq!(dst.len(), 3 * plane_bytes);
+        let (r_dst, rest) = dst.split_at_mut(plane_bytes);
+        let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
+        match self {
+            Self::Half { tables, .. } => {
+                let [red, green, blue] = &**tables;
+                let (r_words, _) = r_dst.as_chunks_mut::<2>();
+                let (g_words, _) = g_dst.as_chunks_mut::<2>();
+                let (b_words, _) = b_dst.as_chunks_mut::<2>();
+                for (((pixel, r), g), b) in pixels.iter().zip(r_words).zip(g_words).zip(b_words) {
+                    *r = red[usize::from(pixel[0])].to_le_bytes();
+                    *g = green[usize::from(pixel[1])].to_le_bytes();
+                    *b = blue[usize::from(pixel[2])].to_le_bytes();
+                }
+            }
+            Self::Single { tables, .. } => {
+                let [red, green, blue] = &**tables;
+                let (r_words, _) = r_dst.as_chunks_mut::<4>();
+                let (g_words, _) = g_dst.as_chunks_mut::<4>();
+                let (b_words, _) = b_dst.as_chunks_mut::<4>();
+                for (((pixel, r), g), b) in pixels.iter().zip(r_words).zip(g_words).zip(b_words) {
+                    *r = red[usize::from(pixel[0])].to_le_bytes();
+                    *g = green[usize::from(pixel[1])].to_le_bytes();
+                    *b = blue[usize::from(pixel[2])].to_le_bytes();
+                }
+            }
+        }
+    }
+
     /// [`Self::new`] for a caller that wants [`Self::write_patches`] alone:
     /// `None` where that would write nothing, said before a table is built
     /// where the dtype, the target or the core decides it.

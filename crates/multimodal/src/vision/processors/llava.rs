@@ -43,7 +43,7 @@ use serde_json::Value;
 use super::qwen_vl_base::pixel_norm;
 use crate::{
     buffer_pool,
-    encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
+    encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
     pixel_convert::{PatchFormula, PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -517,8 +517,8 @@ impl LlavaProcessor {
     /// Whether a `width` x `height` prepared image takes the patch formula in
     /// `dtype`: `bfloat16`, a processor whose formula reproduces its table,
     /// and a square side that [`takes_the_patch_formula`] admits.
-    fn uses_patch_formula(&self, width: u32, height: u32, dtype: LlavaWireDtype) -> bool {
-        dtype == LlavaWireDtype::BFloat16
+    fn uses_patch_formula(&self, width: u32, height: u32, dtype: EncoderDtype) -> bool {
+        dtype == EncoderDtype::BFloat16
             && self.transforms.patch_formula.is_some()
             && takes_the_patch_formula(width, height)
     }
@@ -526,11 +526,23 @@ impl LlavaProcessor {
     /// Writes `images` into a pooled `[num_images, 3, H, W]` wire in `dtype`
     /// without building an intermediate `f32` tensor. Every image goes through
     /// [`Self::prepared_image`], so the resize, pad, center crop, and decoder
-    /// limit checks match [`VisionPreProcessor::preprocess`].
+    /// limit checks match [`VisionPreProcessor::preprocess`]. Returns `None`
+    /// for `uint8`.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
-        dtype: LlavaWireDtype,
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        if dtype == EncoderDtype::Uint8 {
+            return None;
+        }
+        Some(self.write_batch_wire(images, dtype))
+    }
+
+    fn write_batch_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
         let item_sizes: Vec<(u32, u32)> = images.iter().map(|img| img.dimensions()).collect();
@@ -539,10 +551,9 @@ impl LlavaProcessor {
         if item_sizes.len() > 1 {
             self.check_batch_sizes(&item_sizes[1..], (w, h))?;
         }
-        let encoder_dtype = dtype.as_encoder_dtype();
         let shape = [images.len(), 3, h as usize, w as usize];
-        let element_size = encoder_dtype.element_size();
-        let len = llava_wire_len(&shape, element_size)?;
+        let element_size = dtype.element_size();
+        let len = batch_len(&shape, element_size, "LLaVA image output")?;
         // A pooled buffer: its bytes are a previous request's until the planes
         // cover it.
         let mut wire = buffer_pool::try_take(len).map_err(|error| {
@@ -561,60 +572,16 @@ impl LlavaProcessor {
                     image_bytes,
                     formula,
                 )?;
-                return self.finish_wire(
-                    wire,
-                    encoder_dtype,
-                    shape,
-                    feature_token_counts,
-                    item_sizes,
-                );
+                return self.finish_wire(wire, dtype, shape, feature_token_counts, item_sizes);
             }
         }
-        match dtype {
-            LlavaWireDtype::BFloat16 => {
-                let tables = self
-                    .transforms
-                    .table
-                    .map(|channel| channel.map(|v| f32_to_bf16_bits(v).to_le_bytes()));
-                self.write_wire_images_by_table(
-                    images,
-                    first,
-                    (w, h),
-                    &mut wire,
-                    image_bytes,
-                    &tables,
-                )?;
-            }
-            LlavaWireDtype::Float16 => {
-                let tables = self
-                    .transforms
-                    .table
-                    .map(|channel| channel.map(|v| f32_to_f16_bits(v).to_le_bytes()));
-                self.write_wire_images_by_table(
-                    images,
-                    first,
-                    (w, h),
-                    &mut wire,
-                    image_bytes,
-                    &tables,
-                )?;
-            }
-            LlavaWireDtype::Float32 => {
-                let tables = self
-                    .transforms
-                    .table
-                    .map(|channel| channel.map(f32::to_le_bytes));
-                self.write_wire_images_by_table(
-                    images,
-                    first,
-                    (w, h),
-                    &mut wire,
-                    image_bytes,
-                    &tables,
-                )?;
-            }
-        }
-        self.finish_wire(wire, encoder_dtype, shape, feature_token_counts, item_sizes)
+        let Some(writer) = WireWriter::of_table(&self.transforms.table, dtype) else {
+            return Err(TransformError::ShapeError(format!(
+                "unsupported LLaVA wire dtype {dtype}"
+            )));
+        };
+        self.write_wire_images_by_table(images, first, (w, h), &mut wire, image_bytes, &writer)?;
+        self.finish_wire(wire, dtype, shape, feature_token_counts, item_sizes)
     }
 
     /// Verifies that every trailing image's [`Self::emitted_size`] matches the
@@ -679,17 +646,17 @@ impl LlavaProcessor {
         Ok(())
     }
 
-    /// Writes each image's `[3, h, w]` planes of `N`-byte words into `wire` in
-    /// one pass over its RGB bytes through `tables`.
+    /// Writes each image's `[3, h, w]` planes into `wire` in one pass over its
+    /// RGB bytes through `writer`.
     #[inline(never)]
-    fn write_wire_images_by_table<const N: usize>(
+    fn write_wire_images_by_table(
         &self,
         images: &[&DynamicImage],
         first: Cow<'_, DynamicImage>,
         (w, h): (u32, u32),
         wire: &mut [u8],
         image_bytes: usize,
-        tables: &[[[u8; N]; 256]; 3],
+        writer: &WireWriter,
     ) -> Result<(), TransformError> {
         let mut first = Some(first);
         let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
@@ -708,7 +675,8 @@ impl LlavaProcessor {
             if image_bytes > 0 {
                 if let Some(slot) = slots.next() {
                     let (_, _, raw) = rgb_bytes(&prepared);
-                    write_planes_by_table(slot, &raw, tables);
+                    let (rgb, _) = raw.as_chunks::<3>();
+                    writer.write_planes(slot, rgb);
                 }
             }
         }
@@ -736,68 +704,6 @@ impl LlavaProcessor {
             feature_token_counts,
             item_sizes,
         ))
-    }
-}
-
-/// The float dtypes [`LlavaProcessor::preprocess_wire`] writes in one pass.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LlavaWireDtype {
-    BFloat16,
-    Float16,
-    Float32,
-}
-
-impl LlavaWireDtype {
-    fn of(dtype: EncoderDtype) -> Option<Self> {
-        match dtype {
-            EncoderDtype::BFloat16 => Some(Self::BFloat16),
-            EncoderDtype::Float16 => Some(Self::Float16),
-            EncoderDtype::Float32 => Some(Self::Float32),
-            EncoderDtype::Uint8 => None,
-        }
-    }
-
-    fn as_encoder_dtype(self) -> EncoderDtype {
-        match self {
-            Self::BFloat16 => EncoderDtype::BFloat16,
-            Self::Float16 => EncoderDtype::Float16,
-            Self::Float32 => EncoderDtype::Float32,
-        }
-    }
-}
-
-/// The byte length of a `[num_images, 3, height, width]` wire with
-/// `element_size` bytes per element, or `ReserveRefused` on `usize` overflow.
-fn llava_wire_len(shape: &[usize; 4], element_size: usize) -> Result<usize, TransformError> {
-    shape
-        .iter()
-        .try_fold(element_size, |n, &d| n.checked_mul(d))
-        .ok_or_else(|| {
-            TransformError::ReserveRefused(format!(
-                "cannot reserve LLaVA image output: {shape:?} overflows usize"
-            ))
-        })
-}
-
-/// Writes `rgb` (`width * height * 3` interleaved RGB bytes) as three
-/// contiguous `[height, width]` planes of `N`-byte words into `dst`, mapping
-/// each channel byte through `tables[channel][byte]` in a single pass over the
-/// pixels.
-fn write_planes_by_table<const N: usize>(dst: &mut [u8], rgb: &[u8], tables: &[[[u8; N]; 256]; 3]) {
-    let pixels = rgb.len() / 3;
-    let plane_bytes = pixels * N;
-    debug_assert_eq!(dst.len(), 3 * plane_bytes);
-    let (r_dst, rest) = dst.split_at_mut(plane_bytes);
-    let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
-    let [red, green, blue] = tables;
-    let (rgb_pixels, _) = rgb.as_chunks::<3>();
-    let (r_words, _) = r_dst.as_chunks_mut::<N>();
-    let (g_words, _) = g_dst.as_chunks_mut::<N>();
-    let (b_words, _) = b_dst.as_chunks_mut::<N>();
-    for (((pixel, r), g), b) in rgb_pixels.iter().zip(r_words).zip(g_words).zip(b_words) {
-        *r = red[usize::from(pixel[0])];
-        *g = green[usize::from(pixel[1])];
-        *b = blue[usize::from(pixel[2])];
     }
 }
 
@@ -866,8 +772,7 @@ impl VisionPreProcessor for LlavaProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        let dtype = LlavaWireDtype::of(dtype)?;
-        Some(self.preprocess_into_wire(images, dtype))
+        self.preprocess_into_wire(images, dtype)
     }
 
     /// The count `preprocess` gives an image of `width` x `height`:
@@ -1623,7 +1528,7 @@ fn batch_patches<'a>(
         return Err(TransformError::EmptyBatch);
     };
     let shape = [num_images, max_patches, 3, h as usize, w as usize];
-    let len = batch_len(&shape, 1)?;
+    let len = batch_len(&shape, 1, "LLaVA-NeXT patch output")?;
     // A factor of `len`, which fits: both counts are at least one.
     let patch_len = 3 * h as usize * w as usize;
     // From the float pool: the batch is sent from another thread than this
@@ -1673,7 +1578,7 @@ fn batch_patches_into_wire<'a>(
         return Err(TransformError::EmptyBatch);
     };
     let shape = [num_images, max_patches, 3, h as usize, w as usize];
-    let len = batch_len(&shape, writer.element_size())?;
+    let len = batch_len(&shape, writer.element_size(), "LLaVA-NeXT patch output")?;
     // A factor of `len`, which fits: both counts are at least one.
     let plane_bytes = h as usize * w as usize * writer.element_size();
     // A pooled buffer: its bytes are a previous request's until the planes
@@ -1726,7 +1631,7 @@ fn batch_patches_by_formula<'a>(
     // is refused here, before a patch takes its buffers.
     let shape = [num_images, max_patches, 3, side as usize, side as usize];
     let element_size = EncoderDtype::BFloat16.element_size();
-    let len = batch_len(&shape, element_size)?;
+    let len = batch_len(&shape, element_size, "LLaVA-NeXT patch output")?;
     // A factor of `len`, which fits: every count is at least one.
     let plane_bytes = side as usize * side as usize * element_size;
     let grid = PatchGrid {
@@ -1784,13 +1689,17 @@ fn takes_the_patch_formula(width: u32, height: u32) -> bool {
 /// each: the float tensor in elements (`1`), the wire in bytes. The reserve's
 /// refusal when `usize` cannot count it: a wrapped length would reserve less
 /// than the patches written.
-fn batch_len(shape: &[usize; 5], element_size: usize) -> Result<usize, TransformError> {
+fn batch_len<const R: usize>(
+    shape: &[usize; R],
+    element_size: usize,
+    what: &str,
+) -> Result<usize, TransformError> {
     shape
         .iter()
         .try_fold(element_size, |n, &d| n.checked_mul(d))
         .ok_or_else(|| {
             TransformError::ReserveRefused(format!(
-                "cannot reserve LLaVA-NeXT patch output: {shape:?} overflows usize"
+                "cannot reserve {what}: {shape:?} overflows usize"
             ))
         })
 }
@@ -2946,17 +2855,31 @@ mod tests {
         // Elements that fit `usize`, and two bytes each that do not.
         let images = usize::MAX / (patch * 2) + 1;
         let shape = [images, 1, 3, 336, 336];
-        assert_eq!(batch_len(&shape, 1).ok(), Some(images * patch));
+        assert_eq!(
+            batch_len(&shape, 1, "LLaVA-NeXT patch output").ok(),
+            Some(images * patch)
+        );
         for element_size in [2, 4] {
-            assert!(refused(batch_len(&shape, element_size)), "{element_size}");
+            assert!(
+                refused(batch_len(&shape, element_size, "LLaVA-NeXT patch output")),
+                "{element_size}"
+            );
         }
         // Elements that do not fit, by the images and by the patches.
         let over = usize::MAX / patch + 1;
-        assert!(refused(batch_len(&[over, 1, 3, 336, 336], 1)));
-        assert!(refused(batch_len(&[1, over, 3, 336, 336], 1)));
+        assert!(refused(batch_len(
+            &[over, 1, 3, 336, 336],
+            1,
+            "LLaVA-NeXT patch output"
+        )));
+        assert!(refused(batch_len(
+            &[1, over, 3, 336, 336],
+            1,
+            "LLaVA-NeXT patch output"
+        )));
         let most = usize::MAX / (patch * 4);
         assert_eq!(
-            batch_len(&[1, most, 3, 336, 336], 4).ok(),
+            batch_len(&[1, most, 3, 336, 336], 4, "LLaVA-NeXT patch output").ok(),
             Some(most * patch * 4)
         );
     }
@@ -4101,20 +4024,20 @@ mod tests {
         // the table road and still match bit for bit.
         let has_formula = square.transforms.patch_formula.is_some();
         assert_eq!(
-            square.uses_patch_formula(336, 336, LlavaWireDtype::BFloat16),
+            square.uses_patch_formula(336, 336, EncoderDtype::BFloat16),
             has_formula
         );
-        assert!(!square.uses_patch_formula(336, 336, LlavaWireDtype::Float16));
-        assert!(!square.uses_patch_formula(336, 336, LlavaWireDtype::Float32));
+        assert!(!square.uses_patch_formula(336, 336, EncoderDtype::Float16));
+        assert!(!square.uses_patch_formula(336, 336, EncoderDtype::Float32));
         // One whole step is the smallest side the formula takes.
         assert_eq!(
-            passthrough.uses_patch_formula(16, 16, LlavaWireDtype::BFloat16),
+            passthrough.uses_patch_formula(16, 16, EncoderDtype::BFloat16),
             has_formula
         );
         let one_step = lcg_rgb_image(16, 16, 53);
         assert_llava_wire_matches_float_tensor(&passthrough, &[&one_step], "passthrough 16x16");
         for (w, h) in [(330, 330), (336, 448), (15, 15), (17, 17)] {
-            assert!(!passthrough.uses_patch_formula(w, h, LlavaWireDtype::BFloat16));
+            assert!(!passthrough.uses_patch_formula(w, h, EncoderDtype::BFloat16));
             let img = lcg_rgb_image(w, h, w + h);
             assert_llava_wire_matches_float_tensor(
                 &passthrough,
@@ -4222,7 +4145,7 @@ mod tests {
         // bfloat16 table road at the formula's own size.
         let mut no_formula = clip_proc;
         no_formula.transforms.patch_formula = None;
-        assert!(!no_formula.uses_patch_formula(336, 336, LlavaWireDtype::BFloat16));
+        assert!(!no_formula.uses_patch_formula(336, 336, EncoderDtype::BFloat16));
         assert_llava_wire_matches_float_tensor(&no_formula, &[&square_ramp], "no_formula 336");
     }
 
@@ -4366,7 +4289,7 @@ mod tests {
 
         // Batch byte length overflow refuses before taking any pool buffer.
         assert!(matches!(
-            llava_wire_len(&[usize::MAX, 3, 336, 336], 2),
+            batch_len(&[usize::MAX, 3, 336, 336], 2, "LLaVA image output"),
             Err(TransformError::ReserveRefused(_))
         ));
 
