@@ -46,7 +46,8 @@ const TJPF_GRAY: c_int = 6;
 const TJPF_CMYK: c_int = 11;
 /// TurboJPEG JPEG colorspaces (`enum TJCS`) as `tjDecompressHeader3` reports
 /// them; a CMYK or YCCK JPEG can only be decompressed to CMYK pixels, and a
-/// grayscale one (one component) is decompressed to its levels.
+/// grayscale one (one component) is decompressed to its levels where the
+/// spread pays (`levels_pay`).
 const TJCS_GRAY: c_int = 2;
 const TJCS_CMYK: c_int = 3;
 const TJCS_YCCK: c_int = 4;
@@ -929,7 +930,8 @@ fn fallback_frame(w: c_int, h: c_int, frame: Option<FrameHeader>) -> Option<(c_i
 /// Decode a JPEG to an RGB8 `DynamicImage` via libjpeg-turbo (PIL-compatible
 /// defaults). A CMYK or YCCK JPEG is decompressed to CMYK, the only output
 /// TurboJPEG offers for it, and converted with [`pil_cmyk_to_rgb`]. A
-/// grayscale JPEG whose header the library read with no warning is
+/// grayscale JPEG whose header the library read with no warning, and whose
+/// frame is wide enough for the spread to pay (`levels_pay`), is
 /// decompressed to its levels, which are spread to RGB as the library's own
 /// gray-to-RGB step spreads them; a frame of levels is kept by the same rule
 /// as an RGB frame, and one that rule cannot settle from its levels is made
@@ -978,8 +980,10 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
     //   after a warning in the same call keeps it, and leaves by a long jump
     //   before the write reaches the end of the frame, so the sentinel
     //   written into the last row before the call stays there.
-    // - A grayscale frame is first decompressed to `TJPF_GRAY` (one byte a
-    //   pixel) into the same buffer, sized for RGB as above (`channels` is
+    // - A grayscale frame that `levels_pay` admits is first decompressed to
+    //   `TJPF_GRAY` (one byte a pixel; a frame it turns away takes only the
+    //   `TJPF_RGB` call above) into the same buffer, sized for RGB as above
+    //   (`channels` is
     //   3), at `buf.as_mut_ptr() + 2*w*h` with `pitch = w`: row `r` of the
     //   `h` rows is written at `2*w*h + r*w`, `w` bytes, so the decoder
     //   writes at most `w*h` bytes, ending at `3*w*h`, the buffer's length.
@@ -1079,8 +1083,10 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
         // longer ones (`take_kept`): the library writes every byte of it on
         // the same road, so nothing in it has to be zero.
         let mut buf = buffer_pool::take_kept(nbytes);
-        // The levels of a gray frame go to the buffer's last third, from
-        // which `spread_levels` writes the pixels. Their last row carries the
+        // The levels of a gray frame that `levels_pay` admits go to the
+        // buffer's last third, from which `spread_levels` writes the pixels
+        // (any other gray frame takes the RGB call below). Their last row
+        // carries the
         // sentinel into the call, and a warned frame of levels is kept by the
         // RGB call's rule below; one whose last row still reads as the
         // sentinel takes that call.
@@ -1165,7 +1171,8 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
 
 /// Whether a gray frame of `w` x `h` is decoded to its levels: when it is
 /// at least fourteen pixels wide, or at least four wide with at least 96
-/// pixels. Any other gray frame takes the `TJPF_RGB` call.
+/// pixels, the crossover counted with cachegrind on x86-64 with AVX2. Any
+/// other gray frame takes the `TJPF_RGB` call.
 fn levels_pay(w: c_int, h: c_int) -> bool {
     w >= 14 || (w >= 4 && i64::from(w) * i64::from(h) >= 96)
 }
@@ -2520,9 +2527,10 @@ mod gray_tests {
         jpeg
     }
 
-    /// The sizes the gray road is held to: one pixel, one column, one row,
+    /// The sizes a gray JPEG is held to: one pixel, one column, one row,
     /// two columns, sizes off the sixteen pixels of a vector step and the 64
-    /// of a block, and a row past 4096.
+    /// of a block, and a row past 4096. Those `levels_pay` turns away take
+    /// the `TJPF_RGB` call, which is then held to its twin.
     const SIZES: [(u32, u32); 14] = [
         (1, 1),
         (1, 37),
