@@ -119,7 +119,7 @@ impl PendingLogprobs {
         }
         let requested = Some(requested_alternatives(top));
         let decode = token_decoder(tokenizer);
-        let mut positions = scored_positions(ids, view, |id| {
+        let mut positions = scored_positions(ids, view, prior, |id| {
             decoder.stops_on_id(id) || engine_stop_ids.contains(&id)
         });
         if decoder.is_stopped() {
@@ -154,14 +154,15 @@ impl PendingLogprobs {
 }
 
 // A chunk's scores are its last run of rows equal to its IDs. TokenSpeed's
-// gRPC list is cut from a running list by count, so any other cut may hold
-// earlier chunks' rows that IDs cannot tell apart, and none is published.
-// Another wire's list scores its own chunk and follows the IDs in order, a
-// repeated ID taking its last position. A last stop ID no ID of the chunk
-// takes scored a trimmed stop and is never published.
+// gRPC list is cut from a running list by count, so after a choice's first
+// chunk any other cut may hold earlier chunks' rows that IDs cannot tell
+// apart, and none is published. Any other list scores its own chunk and
+// follows the IDs in order, a repeated ID taking its last position. A last
+// stop ID no ID of the chunk takes scored a trimmed stop and is never published.
 fn scored_positions(
     ids: &[u32],
     scores: ProtoOutputLogProbs<'_>,
+    prior: usize,
     stops_on: impl Fn(u32) -> bool,
 ) -> Vec<(usize, usize)> {
     let id_at = |row| scores.position(row).map(|score| score.token_id);
@@ -175,7 +176,7 @@ fn scored_positions(
     if let Some(start) = whole_run {
         return (0..ids.len()).map(|at| (start + at, at)).collect();
     }
-    if matches!(scores, ProtoOutputLogProbs::TokenSpeed(_)) {
+    if prior > 0 && matches!(scores, ProtoOutputLogProbs::TokenSpeed(_)) {
         return Vec::new();
     }
     let tail_end = match scores.len().checked_sub(1) {

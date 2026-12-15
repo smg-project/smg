@@ -1552,36 +1552,38 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         .expect("tokens");
     assert_eq!(decoder.matched_stop(), Some("d"));
     // Row `n` of a list scores -(n + 0.5), so a published row names its source.
-    let check = |chunk: ProtoGenerateStreamChunk, scored: &str, published: &[usize]| {
-        let counted = Arc::new(Marked::default());
-        let tokenizer: Arc<dyn Tokenizer> = counted.clone();
-        let Some(scores) = PendingLogprobs::default().read(
-            &chunk,
-            2,
-            &decoder,
-            &engine_stop_ids,
-            &tokenizer,
-            Some(1),
-        ) else {
-            assert!(published.is_empty(), "{scored}: no rows");
-            return;
+    let check =
+        |chunk: ProtoGenerateStreamChunk, prior: usize, scored: &str, published: &[usize]| {
+            let counted = Arc::new(Marked::default());
+            let tokenizer: Arc<dyn Tokenizer> = counted.clone();
+            let Some(scores) = PendingLogprobs::default().read(
+                &chunk,
+                prior,
+                &decoder,
+                &engine_stop_ids,
+                &tokenizer,
+                Some(1),
+            ) else {
+                assert!(published.is_empty(), "{scored}: no rows");
+                return;
+            };
+            let scores = scores.into_chat(&tokenizer, Some(1));
+            assert_eq!(counted.decoded_ids.load(Ordering::Relaxed), published.len());
+            let rows = serde_json::to_value(scores).expect("scores");
+            let rows = rows["content"].as_array().expect("positions");
+            assert_eq!(rows.len(), published.len(), "{scored}");
+            for (row, &source) in rows.iter().zip(published) {
+                let expected = &scored[source..=source];
+                assert_eq!(row["token"], expected, "{scored}");
+                assert_eq!(row["logprob"], json!(-(source as f32) - 0.5), "{scored}");
+                assert_eq!(row["bytes"], json!(expected.as_bytes()));
+                assert_eq!(row["top_logprobs"].as_array().expect("candidates").len(), 1);
+                assert_eq!(row["top_logprobs"][0]["token"], expected);
+            }
         };
-        let scores = scores.into_chat(&tokenizer, Some(1));
-        assert_eq!(counted.decoded_ids.load(Ordering::Relaxed), published.len());
-        let rows = serde_json::to_value(scores).expect("scores");
-        let rows = rows["content"].as_array().expect("positions");
-        assert_eq!(rows.len(), published.len(), "{scored}");
-        for (row, &source) in rows.iter().zip(published) {
-            let expected = &scored[source..=source];
-            assert_eq!(row["token"], expected, "{scored}");
-            assert_eq!(row["logprob"], json!(-(source as f32) - 0.5), "{scored}");
-            assert_eq!(row["bytes"], json!(expected.as_bytes()));
-            assert_eq!(row["top_logprobs"].as_array().expect("candidates").len(), 1);
-            assert_eq!(row["top_logprobs"][0]["token"], expected);
-        }
-    };
     // TokenSpeed's gRPC list, cut from a running list, counts only as the
-    // chunk's own run; every other wire scores its own chunk alone.
+    // chunk's own run after the first chunk; every other wire scores its own
+    // chunk alone.
     for (chunk, scored, running, own) in [
         ("cdef", "cdef", &[0, 1][..], &[0, 1][..]),
         ("cdef", "cdefg", &[0, 1], &[0, 1]),
@@ -1598,7 +1600,10 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         ("cd", "dh", &[], &[0]),
         ("cd", "ch", &[], &[0]),
         ("adef", "ab", &[], &[]),
+        ("abcd", "bcdg", &[0, 1, 2], &[0, 1, 2]),
+        ("abcd", "bdh", &[0, 1], &[0, 1]),
     ] {
+        let prior = if "abcdef".starts_with(chunk) { 0 } else { 2 };
         let ids = marked_ids(scored);
         let token_logprobs: Vec<f32> = (0..ids.len()).map(|row| -(row as f32) - 0.5).collect();
         let top = |id| (vec![-0.5, -1.5], vec![id, u32::from('z')]);
@@ -1618,7 +1623,7 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             }),
             ..Default::default()
         });
-        check(frame, scored, running);
+        check(frame, prior, scored, running);
         let frame = ProtoGenerateStreamChunk::Vllm(proto::GenerateStreamChunk {
             token_ids: token_ids.clone(),
             output_logprobs: Some(proto::OutputLogProbs {
@@ -1634,7 +1639,7 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             }),
             ..Default::default()
         });
-        check(frame, scored, own);
+        check(frame, prior, scored, own);
         let frame = ProtoGenerateStreamChunk::Sglang(sglang::GenerateStreamChunk {
             token_ids: token_ids.clone(),
             output_logprobs: Some(sglang::OutputLogProbs {
@@ -1651,7 +1656,7 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             }),
             ..Default::default()
         });
-        check(frame, scored, own);
+        check(frame, prior, scored, own);
         let frame = ProtoGenerateStreamChunk::Mlx(mlx_proto::GenerateStreamChunk {
             token_ids: token_ids.clone(),
             output_logprobs: Some(mlx_proto::OutputLogProbs {
@@ -1667,7 +1672,7 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             }),
             ..Default::default()
         });
-        check(frame, scored, own);
+        check(frame, prior, scored, own);
         let logprobs = ids
             .iter()
             .zip(&token_logprobs)
@@ -1685,7 +1690,7 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             logprobs,
             ..Default::default()
         });
-        check(frame, scored, own);
+        check(frame, prior, scored, own);
     }
 }
 
