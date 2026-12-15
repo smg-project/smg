@@ -20,7 +20,6 @@
 //! hit reads the text once and copies nothing; a piece met for the first
 //! time is merged from its raw text too, a space read as the marker.
 
-use rustc_hash::FxHashMap;
 use tokenizers::{models::ModelWrapper, Model};
 
 use super::{
@@ -43,6 +42,11 @@ const NO_ID: u32 = u32::MAX;
 /// instructions a token as the test it replaced; from a byte, 15 to 21 %
 /// fewer (counted).
 const BRIDGE_PAIRS: usize = 256 * 256;
+/// Symbols kept on the stack for short raw pieces when the word marker has a
+/// token: each ASCII byte emits one symbol and each multi-byte character emits
+/// at most its byte length, so a piece of at most this many bytes needs no
+/// scratch vector.
+const STACK_SYMBOLS: usize = 32;
 /// Symbols the thread's scratch list keeps between merges, 16 KiB: a piece
 /// longer than this (a space-free text no vocabulary token cuts can be the
 /// whole unit) hands its list back after the merge, so a thread holds this
@@ -67,21 +71,87 @@ pub(super) enum Marker {
     Every,
 }
 
+/// Flat open-addressed `(code << 32) | id` table for single-character tokens
+/// beyond ASCII (`EMPTY = u64::MAX`, load at most 2/3). Every Unicode scalar
+/// fits below `u32::MAX`, so no live entry collides with `EMPTY`.
+struct BeyondTable {
+    slots: Box<[u64]>,
+    mask: usize,
+    shift: u32,
+}
+
+impl BeyondTable {
+    const EMPTY: u64 = u64::MAX;
+
+    fn from_pairs(pairs: &[(u32, u32)]) -> Self {
+        let cap = (pairs.len() + pairs.len() / 2 + 1)
+            .next_power_of_two()
+            .max(16);
+        let mask = cap - 1;
+        let shift = u32::BITS - cap.trailing_zeros();
+        let mut slots = vec![Self::EMPTY; cap].into_boxed_slice();
+        for &(code, id) in pairs {
+            let mut at = (code.wrapping_mul(0x9E37_79B1) >> shift) as usize;
+            loop {
+                let cur = slots[at];
+                if cur == Self::EMPTY || (cur >> 32) as u32 == code {
+                    slots[at] = (u64::from(code) << 32) | u64::from(id);
+                    break;
+                }
+                at = (at + 1) & mask;
+            }
+        }
+        Self { slots, mask, shift }
+    }
+
+    #[inline(always)]
+    fn get(&self, code: u32) -> u32 {
+        let mut at = (code.wrapping_mul(0x9E37_79B1) >> self.shift) as usize;
+        loop {
+            let cur = self.slots[at];
+            if (cur >> 32) as u32 == code {
+                return cur as u32;
+            }
+            if cur == Self::EMPTY {
+                return NO_ID;
+            }
+            at = (at + 1) & self.mask;
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = u32> + '_ {
+        self.slots
+            .iter()
+            .copied()
+            .filter(|&entry| entry != Self::EMPTY)
+            .map(|entry| entry as u32)
+    }
+
+    fn bytes(&self) -> usize {
+        size_of_val(&*self.slots)
+    }
+}
+
 /// The symbols a piece of a byte-fallback vocabulary starts from, where its
 /// text may be cut, and the merges; see the module documentation.
 pub(super) struct CharSymbols {
-    /// The token of each ASCII character, [`NO_ID`] for none.
-    ascii: [u32; 128],
-    /// The token of each other character the vocabulary has, by scalar value.
-    beyond: FxHashMap<u32, u32>,
     /// `true` at [`pair_entry`] of `prev` and `cur`: no piece cut goes between
     /// the raw bytes `prev` and `cur`: some vocabulary token holds them
     /// adjacent (a space read as the marker, its last byte before the cut and
     /// its first byte after it), or `cur` continues a UTF-8 character. Read
     /// from the tokens' text, then rewritten for the raw text by
-    /// [`Self::bridge_raw_text`].
+    /// [`Self::bridge_raw_text`]. Placed first so the piece-cut loop reads it
+    /// at offset zero.
     bridge: Box<[bool; BRIDGE_PAIRS]>,
     marker: Marker,
+    /// The token of each ASCII character, [`NO_ID`] for none.
+    ascii: [u32; 128],
+    /// Direct initial symbol of each raw ASCII byte: `b' '` holds the word
+    /// marker's token (or [`NO_ID`] if the vocabulary has none), and every
+    /// other ASCII byte holds its character token or its byte-fallback token.
+    raw_ascii: [u32; 128],
+    /// The token of each other character the vocabulary has, by scalar value.
+    beyond: BeyondTable,
     /// The model's merges over its own ids.
     merges: MergeTable,
 }
@@ -117,15 +187,18 @@ impl CharSymbols {
         }
         let merges = MergeTable::from_model(model, ByteTokens::Hex, read)?;
         let mut symbols = Self {
-            ascii: [NO_ID; 128],
-            beyond: FxHashMap::default(),
             bridge: Box::new([false; BRIDGE_PAIRS]),
             marker,
+            ascii: [NO_ID; 128],
+            raw_ascii: [NO_ID; 128],
+            beyond: BeyondTable::from_pairs(&[]),
             merges,
         };
+        let mut beyond_pairs = Vec::new();
         for (id, token) in entries_of(bpe, read) {
-            symbols.read_token(token.as_ref(), id)?;
+            symbols.read_token(token.as_ref(), id, &mut beyond_pairs)?;
         }
+        symbols.beyond = BeyondTable::from_pairs(&beyond_pairs);
         // A byte without a token: the fallback spells the bytes of a
         // character that is no token, so an ASCII byte whose character is
         // one is never reached (a character beyond ASCII holds no ASCII
@@ -137,13 +210,27 @@ impl CharSymbols {
                 return Err(Declined::from(format!("byte {byte:#04x} has no token")));
             }
         }
+        for byte in 0..128u8 {
+            let id = symbols.ascii[usize::from(byte)];
+            symbols.raw_ascii[usize::from(byte)] = if id == NO_ID {
+                symbols.merges.byte_id(byte)
+            } else {
+                id
+            };
+        }
+        symbols.raw_ascii[usize::from(b' ')] = symbols.beyond.get(u32::from(WORD_MARKER));
         symbols.bridge_raw_text();
         Ok(symbols)
     }
 
     /// Reads one vocabulary token: the pairs of bytes it holds adjacent, and
     /// the character it stands for when it is one.
-    fn read_token(&mut self, token: &str, id: u32) -> Result<(), Declined> {
+    fn read_token(
+        &mut self,
+        token: &str,
+        id: u32,
+        beyond_pairs: &mut Vec<(u32, u32)>,
+    ) -> Result<(), Declined> {
         // A token that holds `<0x` holds the pair `<0`: only such a token is
         // searched for a byte token's spelling.
         let mut spells = false;
@@ -162,7 +249,7 @@ impl CharSymbols {
             if code < 128 {
                 self.ascii[code as usize] = id;
             } else {
-                self.beyond.insert(code, id);
+                beyond_pairs.push((code, id));
             }
         }
         Ok(())
@@ -212,15 +299,12 @@ impl CharSymbols {
     /// whole (`MergeTable::tokens_merged_whole`).
     pub(super) fn char_tokens(&self) -> impl Iterator<Item = u32> + '_ {
         let ascii = self.ascii.iter().copied().filter(|&id| id != NO_ID);
-        ascii.chain(self.beyond.values().copied())
+        ascii.chain(self.beyond.values())
     }
 
     /// Bytes the tables hold, for the load log.
     pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.beyond.len() * size_of::<(u32, u32)>()
-            + size_of_val(&*self.bridge)
-            + self.merges.bytes()
+        size_of::<Self>() + self.beyond.bytes() + size_of_val(&*self.bridge) + self.merges.bytes()
     }
 
     /// Merges the table holds.
@@ -272,7 +356,7 @@ impl CharSymbols {
         if code < 128 {
             self.ascii[code as usize]
         } else {
-            self.beyond.get(&code).copied().unwrap_or(NO_ID)
+            self.beyond.get(code)
         }
     }
 
@@ -337,20 +421,128 @@ impl CharSymbols {
         self.merge_chars(piece.chars(), symbols, ids);
     }
 
-    /// [`Self::merge`] of a raw piece. A space is mapped to the word marker
-    /// here, as the merge reads each character, so the merge sees the piece
-    /// in the vocabulary's form and no copy of it is written. A space is the
-    /// only character mapped, as [`Self::bridge_raw_text`] maps only a space
-    /// for the cut, so the cut and the merge read one text: a marker already
-    /// in the text is read as itself by both; a token that holds a literal
-    /// space is never reached, since no space reaches the merge; and where
-    /// the vocabulary has no token for the bare marker, the marker falls
-    /// back to its bytes' tokens, as it does in the vocabulary's form.
+    /// [`Self::merge`] of a raw piece (valid UTF-8). Resolves ASCII bytes
+    /// (including spaces mapped to the word marker) through `raw_ascii` and
+    /// non-ASCII scalars through `beyond`. Out of line so cold merges stay
+    /// out of the cache-hit path.
+    #[inline(never)]
     pub(super) fn merge_raw(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
-        let chars = piece
-            .chars()
-            .map(|c| if c == ' ' { WORD_MARKER } else { c });
-        self.merge_chars(chars, symbols, ids);
+        if piece.is_ascii() {
+            self.merge_raw_ascii(piece.as_bytes(), symbols, ids);
+            return;
+        }
+        self.merge_raw_str(piece, symbols, ids);
+    }
+
+    /// [`Self::merge_raw`] from raw piece bytes (such as bytes unpacked from a
+    /// [`ShortPieceKey`]). Avoids UTF-8 validation on ASCII pieces.
+    #[inline(never)]
+    pub(super) fn merge_raw_bytes(&self, piece: &[u8], symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
+        if piece.is_ascii() {
+            self.merge_raw_ascii(piece, symbols, ids);
+            return;
+        }
+        let raw = String::from_utf8_lossy(piece);
+        self.merge_raw_str(&raw, symbols, ids);
+    }
+
+    #[inline(always)]
+    fn merge_raw_ascii(&self, bytes: &[u8], symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
+        if self.raw_ascii[usize::from(b' ')] == NO_ID {
+            symbols.clear();
+            for &b in bytes {
+                let id = self.raw_ascii[usize::from(b)];
+                if id == NO_ID {
+                    for byte in MARKER_BYTES {
+                        symbols.push(self.merges.byte_id(byte));
+                    }
+                } else {
+                    symbols.push(id);
+                }
+            }
+        } else {
+            if bytes.len() <= STACK_SYMBOLS {
+                let mut buf = [0u32; STACK_SYMBOLS];
+                for (slot, &b) in buf.iter_mut().zip(bytes) {
+                    *slot = self.raw_ascii[usize::from(b)];
+                }
+                self.merges.merge_symbols(&buf[..bytes.len()], ids);
+                return;
+            }
+            symbols.clear();
+            symbols.extend(bytes.iter().map(|&b| self.raw_ascii[usize::from(b)]));
+        }
+        self.merges.merge_symbols(symbols, ids);
+        if symbols.capacity() > MERGE_SCRATCH_SYMBOLS {
+            symbols.clear();
+            symbols.shrink_to(MERGE_SCRATCH_SYMBOLS);
+        }
+    }
+
+    #[inline(always)]
+    fn merge_raw_str(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
+        if piece.len() <= STACK_SYMBOLS && self.raw_ascii[usize::from(b' ')] != NO_ID {
+            let mut buf = [0u32; STACK_SYMBOLS];
+            let mut n = 0usize;
+            for c in piece.chars() {
+                let code = u32::from(c);
+                if code < 128 {
+                    buf[n] = self.raw_ascii[code as usize];
+                    n += 1;
+                    continue;
+                }
+                let id = self.beyond.get(code);
+                if id != NO_ID {
+                    buf[n] = id;
+                    n += 1;
+                    continue;
+                }
+                let mut utf8 = [0u8; 4];
+                for &byte in c.encode_utf8(&mut utf8).as_bytes() {
+                    debug_assert!(
+                        !self.merges.lacks_a_token_for_byte(byte),
+                        "a byte without a token reached the fallback: {byte:#04x} in {c:?}"
+                    );
+                    buf[n] = self.merges.byte_id(byte);
+                    n += 1;
+                }
+            }
+            self.merges.merge_symbols(&buf[..n], ids);
+            return;
+        }
+        symbols.clear();
+        for c in piece.chars() {
+            let code = u32::from(c);
+            if code < 128 {
+                let id = self.raw_ascii[code as usize];
+                if id == NO_ID {
+                    for byte in MARKER_BYTES {
+                        symbols.push(self.merges.byte_id(byte));
+                    }
+                } else {
+                    symbols.push(id);
+                }
+                continue;
+            }
+            let id = self.beyond.get(code);
+            if id != NO_ID {
+                symbols.push(id);
+                continue;
+            }
+            let mut utf8 = [0u8; 4];
+            for &byte in c.encode_utf8(&mut utf8).as_bytes() {
+                debug_assert!(
+                    !self.merges.lacks_a_token_for_byte(byte),
+                    "a byte without a token reached the fallback: {byte:#04x} in {c:?}"
+                );
+                symbols.push(self.merges.byte_id(byte));
+            }
+        }
+        self.merges.merge_symbols(symbols, ids);
+        if symbols.capacity() > MERGE_SCRATCH_SYMBOLS {
+            symbols.clear();
+            symbols.shrink_to(MERGE_SCRATCH_SYMBOLS);
+        }
     }
 
     /// The body of [`Self::merge`] and [`Self::merge_raw`], over the
