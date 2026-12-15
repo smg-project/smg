@@ -52,12 +52,16 @@ struct Best {
 /// [`UnigramEncoder::mapped`] to split a non-empty taken prefix instead of
 /// handing the stretch whole to the library.
 const SPLIT_UNITS: usize = 1;
+// `mapped` reads `bytes[at - 1]` and `at - 3` only once a counted character
+// stands before `at`.
+const _: () = assert!(SPLIT_UNITS >= 1);
 
 #[cfg(test)]
 thread_local! {
     /// Bytes passed to [`UnigramEncoder::map_taken`] on the current thread,
-    /// used by tests to verify that [`UnigramEncoder::mapped`] splits the
-    /// exact prefix [`UnigramEncoder::taken`] names.
+    /// used by tests to verify that [`UnigramEncoder::mapped`] matches
+    /// [`UnigramEncoder::taken`], apart from a stretch that opens with a kept
+    /// line feed right before a stopping character.
     static TAKEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -444,6 +448,9 @@ impl UnigramEncoder {
                         at += 1;
                         continue;
                     }
+                    // Kept inline with its twin in the not-stopped path below so the
+                    // scan stays flat inside `mapped` without extra reloads; a mismatch
+                    // fails `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
                     let mut start = at;
                     while at < bytes.len() && self.keeps(bytes[at]) {
                         at += 1;
@@ -457,6 +464,9 @@ impl UnigramEncoder {
                     }
                     if start < end {
                         if done < start {
+                            // Kept inline with its twin in the end-of-text tail below so the
+                            // scan stays flat inside `mapped` without extra reloads; a mismatch
+                            // fails `line_feed_and_every_split_class_splits_before_a_stop`.
                             if units >= SPLIT_UNITS && taken_end > done {
                                 let rest = map.normalize_string(&text[taken_end..start]);
                                 out.reserve((taken_end - done) + rest.len());
@@ -476,6 +486,9 @@ impl UnigramEncoder {
                 }
                 continue;
             }
+            // Kept inline with its twin in the stopped scan above so the scan
+            // stays flat inside `mapped` without extra reloads; a mismatch fails
+            // `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
             let mut start = at;
             while at < bytes.len() && self.keeps(bytes[at]) {
                 at += 1;
@@ -487,6 +500,7 @@ impl UnigramEncoder {
             if end < bytes.len() && bytes[end] >= 0x80 {
                 end -= 1;
             }
+            last_cjk = false;
             if start < end {
                 if done < start {
                     Self::map_taken(map, &text[done..start], out);
@@ -494,14 +508,14 @@ impl UnigramEncoder {
                 out.push_str(&text[start..end]);
                 done = end;
                 units = 0;
-                last_cjk = false;
-            } else {
-                last_cjk = false;
             }
         }
         if done < bytes.len() {
             if !stopped {
                 Self::map_taken(map, &text[done..], out);
+            // Kept inline with its twin in the stopped scan above so the scan
+            // stays flat inside `mapped` without extra reloads; a mismatch fails
+            // `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
             } else if units >= SPLIT_UNITS && taken_end > done {
                 let rest = map.normalize_string(&text[taken_end..]);
                 out.reserve((taken_end - done) + rest.len());
@@ -532,7 +546,9 @@ impl UnigramEncoder {
 
     /// How many bytes from the start of `bytes`, a stretch, are taken one
     /// character at a time: the prefix rule [`Self::mapped`] computes in
-    /// one pass while finding stretches.
+    /// one pass while finding stretches, except that a stretch which opens
+    /// with a kept line feed right before a stopping character (no counted
+    /// character before the stop) goes to the library whole.
     #[cfg(test)]
     fn taken(bytes: &[u8]) -> usize {
         let mut at = 0;
