@@ -1260,7 +1260,9 @@ pub(crate) mod tests {
     /// nothing, a lead byte withheld, a special token (skipped or not), a
     /// whole token and two invalid bytes; the text, whether any was appended,
     /// `out` on an error, and every field of the state after the step are the
-    /// same.
+    /// same. A text token with nothing withheld reaches no UTF-8 validation
+    /// on either road: that is what tells the token taken whole from the
+    /// withheld run, which gives the same text and state.
     #[test]
     fn step_into_takes_the_token_whole_exactly_where_the_piece_is_it() {
         let tokenizer = byte_level_tokenizer();
@@ -1299,9 +1301,22 @@ pub(crate) mod tests {
                         reference_step(&mut reference, before).expect("a step");
                     }
                     let what = format!("id {id} after {prefix:?}, skip {skip}, {name}");
+                    // A text token with nothing withheld goes from the table:
+                    // no byte of it reaches UTF-8 validation on either road.
+                    let from_table = into.pending.bytes.is_empty()
+                        && matches!(table.entry(id), Some((Piece::Text(_), _)));
                     let mut out = String::from("before");
+                    let validated = validated_bytes();
                     let got_into = into.step_into(id, &mut out);
+                    let into_validated = validated_bytes() - validated;
+                    let validated = validated_bytes();
                     let got_owned = owned.step(id);
+                    let owned_validated = validated_bytes() - validated;
+                    if from_table {
+                        assert_eq!(into_validated, 0, "step_into validated: {what}");
+                        assert_eq!(owned_validated, 0, "step validated: {what}");
+                        whole += 1;
+                    }
                     let expected = reference_step(&mut reference, id);
                     match (got_into, got_owned, expected) {
                         (Ok(appended), Ok(owned_text), Ok(expected_text)) => {
@@ -1319,9 +1334,6 @@ pub(crate) mod tests {
                     }
                     assert_eq!(state(&into), state(&reference), "into state: {what}");
                     assert_eq!(state(&owned), state(&reference), "owned state: {what}");
-                    if prefix.is_empty() && matches!(table.entry(id), Some((Piece::Text(_), _))) {
-                        whole += 1;
-                    }
                 }
             }
         }
