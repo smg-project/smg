@@ -29,7 +29,7 @@ The unit tests `a_hold_gauge_of_one_at_rest_is_one_finding` and `a_worker_is_boo
 ## Metrics add up
 
 The gateway answers each request the script sent it once.
-`smg_http_responses_total{path,status_code}` counts each answer once it has gone out in full.
+`smg_http_responses_total{path,status_code}` counts each request once: by its status once the answer has gone out in full, or as 499 when the client cut it first.
 Its `path` is the route the request matched, such as `/v1/responses/{response_id}`, or `other`.
 So the rule sums the rows of every route and status, apart from the routes the harness reads itself.
 Those are `/workers` and `/readiness`, and a send on one of them is not counted either.

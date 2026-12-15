@@ -24,7 +24,7 @@ const BOOKED: &str = "smg_worker_requests_active";
 /// The tickets an admission holds now.
 const HELD: &str = "smg_policy_admission_held";
 /// The gateway's answers by route and status, each counted once it has gone
-/// out in full.
+/// out in full, or as 499 once the client cut it.
 const ANSWERED: &str = "smg_http_responses_total";
 /// The route of a send that names none.
 const CHAT: &str = "/v1/chat/completions";
