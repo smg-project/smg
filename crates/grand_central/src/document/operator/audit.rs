@@ -43,7 +43,10 @@
 //! place this crate writes a spec as text. What it writes reads back to the
 //! digest of what was composed, which the door holds its write to.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde_json::{Map, Value};
 
@@ -60,7 +63,8 @@ const TWIN: &str =
     "an audit's binding differs from the standing spec's binding at its place in its profiles alone";
 const OWN_SHADOW: &str =
     "the standing binding names a shadow of its own, and a binding takes one: an audit adds none beside it";
-const ENCODE: &str = "the encode side takes no shadow: an audit runs no other encode profile";
+const ENCODE: &str =
+    "the encode side takes no shadow: an audit runs the standing encode profile under its name";
 const PLUGIN: &str = "an audit names a plugin of the standing spec as the standing spec states it";
 const NOTHING: &str = "an audit whose profiles are the standing spec's shadows nothing";
 const BESIDE: &str =
@@ -307,23 +311,6 @@ fn beside(binding: &BindingSpec) -> impl Iterator<Item = &str> {
     canary.chain(shadow)
 }
 
-/// The sides of `twin` whose profile is another than the standing
-/// binding's, by what the two profiles state: each side with its
-/// profile's name in the audited spec.
-fn due(
-    stands: (&BindingSpec, &BTreeMap<String, ProfileSpec>),
-    twin: (&BindingSpec, &BTreeMap<String, ProfileSpec>),
-) -> Vec<(String, String)> {
-    let live = sides(stands.0);
-    let tried = sides(twin.0).into_iter().filter(|(side, name)| {
-        let was = live.get(side).and_then(|name| stands.1.get(*name));
-        was != twin.1.get(*name)
-    });
-    tried
-        .map(|(side, name)| (side.to_owned(), name.to_owned()))
-        .collect()
-}
-
 /// The spec an audit of `audited` writes over `standing`: the standing
 /// spec, less an audit it holds, with a shadow beside each binding whose
 /// twin names another profile. Both specs passed their validator. The
@@ -333,7 +320,7 @@ fn due(
 /// A copied profile stands under the audit's prefix and its own name in
 /// the audited spec, once, however many bindings it shadows. A binding of
 /// one profile names it as its `shadow`. A pair names its shadows by side,
-/// for the sides that differ.
+/// for the sides that differ: in their profile, or in its name.
 ///
 /// # Errors
 ///
@@ -350,6 +337,8 @@ pub(super) fn composed(
     standing: &PolicySpec,
     audited: &PolicySpec,
 ) -> Result<PolicySpec, SpecRejected> {
+    use crate::document::Override;
+
     let mut composed = base(standing);
     blocks_alike(&composed, audited)?;
     let mut written = bindings(&composed).into_owned();
@@ -357,25 +346,40 @@ pub(super) fn composed(
     if written.len() != twins.len() {
         return Err(refused("bindings", PLACES));
     }
+    let mut live = BTreeSet::new();
+    let mut retained = BTreeSet::new();
     let mut shadowed = false;
     for (index, (stands, twin)) in written.iter_mut().zip(twins.iter()).enumerate() {
         let at = |field: &str| format!("bindings[{index}].{field}");
         if let Some(field) = differs(stands, twin) {
             return Err(refused(at(field), TWIN));
         }
-        let due = due((stands, &composed.profiles), (twin, &audited.profiles));
+        let before = sides(stands);
+        let mut due = BTreeMap::new();
+        for (side, name) in sides(twin) {
+            live.insert(name);
+            let prior = before.get(side).copied();
+            if prior == Some(name) {
+                retained.insert(name);
+            }
+            let stood = prior.and_then(|prior| composed.profiles.get(prior));
+            // A renamed side too, so this document promoted names each side as the audit does.
+            if prior != Some(name) || stood != audited.profiles.get(name) {
+                due.insert(side, name);
+            }
+        }
         if due.is_empty() {
             continue;
         }
         if stands.shadow.is_some() {
             return Err(refused(at("shadow"), OWN_SHADOW));
         }
-        if due.iter().any(|(side, _)| side == "encode") {
+        if due.contains_key("encode") {
             return Err(refused(at("profile.encode"), ENCODE));
         }
         let mut shadow = BTreeMap::new();
         for (side, name) in due {
-            let Some(profile) = audited.profiles.get(&name) else {
+            let Some(profile) = audited.profiles.get(name) else {
                 continue;
             };
             // An entry both specs name is stated alike: the one this
@@ -388,7 +392,7 @@ pub(super) fn composed(
             }
             let copy = format!("{AUDIT_PREFIX}{name}");
             composed.profiles.insert(copy.clone(), profile.clone());
-            shadow.insert(side, copy);
+            shadow.insert(side.to_owned(), copy);
         }
         stands.shadow = match shadow.remove("single") {
             Some(single) => Some(ShadowSpec::Profile(single)),
@@ -396,24 +400,26 @@ pub(super) fn composed(
         };
         shadowed = true;
     }
-    // A profile the audit states for itself runs as the shadow of a
-    // binding that names it for its live decisions, and nowhere else. One
-    // under a new name that states what the standing side states is the
-    // standing profile again, and runs as it ran.
-    let live: Vec<&str> = twins
-        .iter()
-        .flat_map(|twin| sides(twin).into_values())
-        .collect();
-    let aside: Vec<&str> = twins.iter().flat_map(beside).collect();
+    let aside: BTreeSet<_> = twins.iter().flat_map(beside).collect();
+    let overrides = written.iter().any(|binding| {
+        binding.profile_override == Override::Allowed
+            && binding.shadow.as_ref().is_some_and(of_an_audit)
+    });
     for (name, profile) in &audited.profiles {
-        if composed.profiles.get(name) == Some(profile) {
-            continue;
+        if composed.profiles.get(name) != Some(profile) {
+            if aside.contains(name.as_str()) {
+                return Err(refused(format!("profiles.{name}"), BESIDE));
+            }
+            if !live.contains(name.as_str()) {
+                return Err(refused(format!("profiles.{name}"), UNRUN));
+            }
         }
-        if aside.contains(&name.as_str()) {
-            return Err(refused(format!("profiles.{name}"), BESIDE));
-        }
-        if !live.contains(&name.as_str()) {
-            return Err(refused(format!("profiles.{name}"), UNRUN));
+        // A name no binding keeps in place can be an override.
+        if overrides && !retained.contains(name.as_str()) && !aside.contains(name.as_str()) {
+            composed
+                .profiles
+                .entry(format!("{AUDIT_PREFIX}{name}"))
+                .or_insert_with(|| profile.clone());
         }
     }
     if !shadowed {

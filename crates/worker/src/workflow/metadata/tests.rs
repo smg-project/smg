@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     test_support::{labels_of, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     workflow::{
-        host::testing::{serve_json_routes, worker_client},
+        host::testing::{serve_json_routes, serve_router, worker_client},
         runtimes::HTTP_RUNTIMES,
     },
 };
@@ -74,6 +74,34 @@ fn normalize_grpc_keys_canonicalises_every_parallelism_spelling() {
 
 fn label<'a>(labels: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     labels.get(key).map(String::as_str)
+}
+
+#[tokio::test]
+async fn registration_and_refresh_keep_the_query_on_info_routes_and_fallbacks() {
+    use http::{StatusCode, Uri};
+
+    let answer = |uri: Uri| async move {
+        if uri.query() != Some("token=v") {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        match uri.path() {
+            "/prefix/server_info" => Ok(r#"{"dp_size":2}"#),
+            "/prefix/get_model_info" => Ok(r#"{"tokenizer_path":"org/tokenizer"}"#),
+            "/prefix/v1/models" => Ok(r#"{"data":[{"id":"served"}]}"#),
+            _ => Err(StatusCode::NOT_FOUND),
+        }
+    };
+    let base = serve_router(axum::Router::new().fallback(answer)).await;
+    let url = format!("{base}/prefix?token=v");
+    let client = worker_client();
+    for strict in [false, true] {
+        let labels = read_info_routes(&client, &url, None, strict)
+            .await
+            .expect("the engine serves all three routes");
+        assert_eq!(label(&labels, "dp_size"), Some("2"));
+        assert_eq!(label(&labels, "tokenizer_path"), Some("org/tokenizer"));
+        assert_eq!(label(&labels, "served_model_name"), Some("served"));
+    }
 }
 
 /// The info routes' read asks `/server_info`, `/model_info` and
@@ -582,17 +610,30 @@ const GRPC_RUNTIME: RuntimeType = HTTP_RUNTIMES[0].runtime;
 const GRPC_URL: &str = "grpc://worker-a:9000";
 
 #[tokio::test]
-async fn a_keyed_grpc_label_refresh_refuses_plaintext_before_dialing() {
+async fn a_keyed_grpc_label_refresh_requires_a_grpc_url_before_dialing() {
     let connector = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[]));
     let client = worker_client();
     let port = RefusedAddress::reserve();
     let grpc = format!("grpc://{}", port.addr());
     let grpcs = format!("GRPCS://{}", port.addr());
-    for (url, mode) in [
-        (GRPC_URL, ConnectionMode::Grpc),
-        ("http://worker-a:9000", ConnectionMode::Grpc),
-        (grpc.as_str(), ConnectionMode::Http),
-        (grpcs.as_str(), ConnectionMode::Http),
+    for (url, mode, reason) in [
+        (
+            "http://worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (
+            "worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (grpc.as_str(), ConnectionMode::Http, "requires gRPC"),
+        (grpcs.as_str(), ConnectionMode::Http, "authenticated TLS"),
+        (
+            "https://worker-a:9000",
+            ConnectionMode::Grpc,
+            "authenticated TLS",
+        ),
     ] {
         let error = discover_engine_labels(
             &client,
@@ -604,8 +645,8 @@ async fn a_keyed_grpc_label_refresh_refuses_plaintext_before_dialing() {
             true,
         )
         .await
-        .expect_err("the gRPC read needs authenticated TLS");
-        assert!(error.contains("authenticated TLS"), "{url} {mode}: {error}");
+        .expect_err("the requested transport is refused");
+        assert!(error.contains(reason), "{url} {mode}: {error}");
         assert!(!error.contains("worker-secret"));
         assert_eq!(connector.connects(), 0);
     }

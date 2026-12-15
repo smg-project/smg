@@ -687,7 +687,12 @@ fn messages_prefill_continued_natively_does_not_arm() {
             ProviderProfile::for_model(&request.model),
         )
         .expect("rendered");
-        messages_reasoning_starts_in_prefill(request, processed.continued_final_message, tokenizer)
+        messages_reasoning_starts_in_prefill(
+            request,
+            processed.generation_prompt,
+            processed.continued_final_message,
+            tokenizer,
+        )
     };
 
     assert!(!armed(&prefill, &native));
@@ -809,6 +814,7 @@ fn messages_continuation_after_a_thinking_generation_prompt_arms() {
     assert!(!processed.continued_final_message);
     let armed = messages_reasoning_starts_in_prefill(
         &request,
+        processed.generation_prompt,
         processed.continued_final_message,
         &tokenizer,
     );

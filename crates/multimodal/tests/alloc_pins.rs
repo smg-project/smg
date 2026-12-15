@@ -179,6 +179,26 @@ fn rgba_png() -> Vec<u8> {
     out
 }
 
+/// A 640x480 GIF of one frame over the whole screen, of 256 colours, the first index
+/// transparent, made here: the decode reads it by its palette indices. Its size is the RGBA
+/// PNG's, so the processor is handed the same RGB8 frame.
+fn gif() -> Vec<u8> {
+    let image = RgbaImage::from_fn(640, 480, |x, y| {
+        let index = ((x / 40) + 16 * (y / 30)) as u8;
+        Rgba([
+            index,
+            !index,
+            index ^ 0x5A,
+            if index == 0 { 0 } else { 255 },
+        ])
+    });
+    let mut out = Vec::new();
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Gif)
+        .expect("gif");
+    out
+}
+
 fn classes() -> Vec<Class> {
     vec![
         Class {
@@ -204,6 +224,10 @@ fn classes() -> Vec<Class> {
         Class {
             name: "png-rgba",
             bytes: rgba_png(),
+        },
+        Class {
+            name: "gif",
+            bytes: gif(),
         },
     ]
 }
@@ -241,8 +265,9 @@ struct Measured {
 
 fn measure(processor: &dyn VisionPreProcessor, class: &Class) -> Measured {
     // Warm: the first pass pays for the decoder binding, the thread-local scratch and the
-    // processor's one-time tables; the pins hold the steady state.
-    {
+    // processor's one-time tables, the second keeps the resize kernels of the sizes it
+    // meets again; the pins hold the steady state.
+    for _ in 0..2 {
         let warm = frame(&class.bytes);
         ImageFrame::decode_all(std::slice::from_ref(&warm)).expect("decode");
         let image = warm.image().expect("image").clone();
@@ -300,7 +325,10 @@ fn measure(processor: &dyn VisionPreProcessor, class: &Class) -> Measured {
 ///   what one costs a caller that makes it.
 /// - preprocess: the calls of the resize, the layout and the wire write of one image, one
 ///   count per resize row path (`Calls`), and the large buffers among them (the same
-///   under either decoder and on either path: both hand the processor RGB8 pixels).
+///   under either decoder and on either path: both hand the processor RGB8 pixels). The
+///   Pillow-exact passes, which run these resizes on x86-64, keep the kernels of the
+///   resizes the process met again, so the counted pass builds none behind the warm ones:
+///   four calls fewer an axis that changes, and the width taps of the AVX2 or AVX-512 arm.
 /// - serialize: zero: the wire bytes move.
 struct Pin {
     class: &'static str,
@@ -423,9 +451,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 23,
             neon: 22,
-            portable: 21,
-            avx2: 21,
-            avx512: 21,
+            portable: 17,
+            avx2: 17,
+            avx512: 17,
         },
         preprocess_large: Large {
             x86_64: 1,
@@ -443,9 +471,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 25,
-            avx2: 29,
-            avx512: 28,
+            portable: 17,
+            avx2: 18,
+            avx512: 18,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -463,9 +491,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 24,
-            avx2: 28,
-            avx512: 27,
+            portable: 16,
+            avx2: 17,
+            avx512: 17,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -483,9 +511,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 28,
             neon: 29,
-            portable: 25,
-            avx2: 29,
-            avx512: 28,
+            portable: 17,
+            avx2: 18,
+            avx512: 18,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -503,9 +531,9 @@ const PINS: &[Pin] = &[
         preprocess_calls: Calls {
             scalar: 22,
             neon: 21,
-            portable: 20,
-            avx2: 20,
-            avx512: 20,
+            portable: 16,
+            avx2: 16,
+            avx512: 16,
         },
         preprocess_large: Large {
             x86_64: 0,
@@ -518,6 +546,28 @@ const PINS: &[Pin] = &[
         decode_large: Frames {
             fallback: 1,
             turbo: 1,
+        },
+        copy: (1, 1),
+        preprocess_calls: Calls {
+            scalar: 15,
+            neon: 15,
+            portable: 15,
+            avx2: 15,
+            avx512: 15,
+        },
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 0,
+        },
+        serialize_calls: 0,
+    },
+    // The GIF's palette indices and its pixels both come from the pool, where the warm pass
+    // left them.
+    Pin {
+        class: "gif",
+        decode_large: Frames {
+            fallback: 0,
+            turbo: 0,
         },
         copy: (1, 1),
         preprocess_calls: Calls {
@@ -612,6 +662,202 @@ fn every_stage_allocates_what_it_allocates_today() {
     );
 }
 
+/// A GIF of an 11,000 by 11,000 screen (484 MB of RGBA, under the allocation limit) whose
+/// first frame has no columns: the decode refuses it before it takes a buffer of the
+/// screen's size, where the `image` crate's decoder takes one, zeroed, before refusing it.
+/// The pool is trimmed first, so a buffer it keeps idle cannot serve the take unseen.
+#[test]
+fn a_gif_frame_of_no_pixels_is_refused_before_a_large_buffer_is_taken() {
+    let _window = window();
+    let mut file = b"GIF89a".to_vec();
+    file.extend(11_000_u16.to_le_bytes());
+    file.extend(11_000_u16.to_le_bytes());
+    file.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+    file.extend([0x2C, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0x3B]);
+    let frame = frame(&file);
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (decoded, decode) = counted(|| ImageFrame::decode_all(std::slice::from_ref(&frame)));
+    assert!(decoded.is_err(), "a frame of no pixels is refused");
+    assert_eq!(decode.large, 0, "no large buffer before the refusal");
+}
+
+/// A refusal of a GIF frame of no pixels allocates what a refusal made at the same point
+/// of the same file for another reason does (no colour table): the decoder's own reads of
+/// the request's file, and nothing for the refusal itself, which is made once a process
+/// and shared (a refusal made anew takes a decoder of its 32-byte file and its 8 KiB
+/// reader).
+#[test]
+fn a_gif_refusal_of_a_frame_of_no_pixels_does_not_make_its_refusal_again() {
+    let _window = window();
+    let gif = |table: bool| {
+        let mut file = b"GIF89a".to_vec();
+        file.extend(40_u16.to_le_bytes());
+        file.extend(50_u16.to_le_bytes());
+        if table {
+            file.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        } else {
+            file.extend([0, 0, 0]);
+        }
+        file.extend([0x2C, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0x3B]);
+        file
+    };
+    let refuse = |file: &[u8]| {
+        let frame = frame(file);
+        counted(|| ImageFrame::decode_all(std::slice::from_ref(&frame)))
+    };
+    let (empty, no_table) = (gif(true), gif(false));
+    // Warm both: the first refusal of a frame of no pixels in the process makes the
+    // shared refusal.
+    assert!(
+        refuse(&empty).0.is_err() && refuse(&no_table).0.is_err(),
+        "both refused"
+    );
+    let (_, refused) = refuse(&empty);
+    let (_, reference) = refuse(&no_table);
+    assert!(
+        refused.bytes <= reference.bytes + 1024,
+        "a refusal of a frame of no pixels takes {} bytes, a refusal at the same point {}",
+        refused.bytes,
+        reference.bytes
+    );
+}
+
+/// Every transparency policy. The `match` stops compiling when a policy is added, so the
+/// list beside it cannot be left short.
+fn every_policy() -> [TransparencyPolicy; 3] {
+    let policies = [
+        TransparencyPolicy::KeepAlpha,
+        TransparencyPolicy::CompositeOverWhite,
+        TransparencyPolicy::DropAlpha,
+    ];
+    for policy in policies {
+        match policy {
+            TransparencyPolicy::KeepAlpha
+            | TransparencyPolicy::CompositeOverWhite
+            | TransparencyPolicy::DropAlpha => {}
+        }
+    }
+    policies
+}
+
+/// A 1024x768 GIF of one frame at (`left`, `top`), `width` by `height`, of 16 colours,
+/// index 0 transparent, interlaced or not.
+fn placed_gif(left: u16, top: u16, width: u16, height: u16, interlaced: bool) -> Vec<u8> {
+    let palette: Vec<u8> = (0..16_u8)
+        .flat_map(|index| [index * 16, !index, index ^ 0x5A])
+        .collect();
+    let mut out = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut out, 1024, 768, &palette).expect("a screen");
+    let pixels = usize::from(width) * usize::from(height);
+    let frame = gif::Frame {
+        left,
+        top,
+        width,
+        height,
+        transparent: Some(0),
+        interlaced,
+        buffer: std::borrow::Cow::Owned((0..pixels).map(|pixel| (pixel % 16) as u8).collect()),
+        ..gif::Frame::default()
+    };
+    encoder.write_frame(&frame).expect("a frame");
+    drop(encoder);
+    out
+}
+
+/// The most bytes of buffers of [`LARGE`] bytes or more the calling thread holds at once
+/// while `work` runs, over what it held before, with the pool trimmed first.
+fn peak_large_bytes(work: impl FnOnce()) -> usize {
+    use common::counting_alloc::HELD_BYTES;
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let [held, _] = HELD_BYTES.get();
+    HELD_BYTES.set([held, held]);
+    work();
+    let [_, most] = HELD_BYTES.get();
+    most - held
+}
+
+/// A GIF's decode holds, at its peak, no more bytes of large buffers than the `image`
+/// crate's decoder and the policy after it hold for the same file, and no more than that
+/// decoder reserves against the allocation limit, under each policy, for a whole frame, a
+/// frame of whole rows between blank rows and a frame apart from the screen, each
+/// interlaced and not. The `image` crate's decoder holds the RGBA screen (a buffer of the
+/// pool's class), the frame's own RGBA buffer where it reads the frame apart, the `gif`
+/// crate's index scratch (all of a frame's indices where the frame is not interlaced: a
+/// byte a pixel beyond its reservation) and the flattened copy where the policy drops
+/// alpha; its reservation is the screen's RGBA image, as the pool holds it, and the
+/// frame's where it is read apart.
+#[test]
+fn a_gif_decode_holds_no_more_than_the_image_decoder_and_its_reservation() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the peak is the calling thread's: this test must own the process's mode"
+    );
+    let screen_pixels = 1024 * 768;
+    for (name, (left, top, width, height), interlaced) in [
+        ("whole", (0, 0, 1024, 768), false),
+        ("whole interlaced", (0, 0, 1024, 768), true),
+        ("rows", (0, 100, 1024, 500), false),
+        ("rows interlaced", (0, 100, 1024, 500), true),
+        ("apart", (10, 20, 800, 500), false),
+        ("apart interlaced", (10, 20, 800, 500), true),
+    ] {
+        let file = placed_gif(left, top, width, height, interlaced);
+        let frame_pixels = usize::from(width) * usize::from(height);
+        let apart = name.starts_with("apart");
+        // What the decoder reserves, as the pool holds the screen's share (a buffer of its
+        // class).
+        let reserved = buffer_pool::allocation_capacity(4 * screen_pixels)
+            + if apart { 4 * frame_pixels } else { 0 };
+        for policy in every_policy() {
+            let decoded = Arc::new(
+                ImageFrame::encoded(
+                    Bytes::copy_from_slice(&file),
+                    ImageDetail::Auto,
+                    ImageSource::InlineBytes,
+                    String::new(),
+                    ImageSize::new(1024, 768),
+                    None,
+                )
+                .with_transparency(policy),
+            );
+            let ours = peak_large_bytes(|| {
+                ImageFrame::decode_all(std::slice::from_ref(&decoded)).expect("decodes");
+            });
+            drop(decoded);
+            // The general arm's road through the `image` crate's decoder, with the buffers it
+            // takes: the RGBA screen from the pool (a buffer of the pool's class), the
+            // decoder's own, and the flattened copy (from the pool for the composite, a plain
+            // vector for alpha dropped).
+            let theirs = peak_large_bytes(|| {
+                use image::ImageDecoder as _;
+                let decoder = ImageReader::new(Cursor::new(&file))
+                    .with_guessed_format()
+                    .expect("format")
+                    .into_decoder()
+                    .expect("a decoder");
+                let total = usize::try_from(decoder.total_bytes()).expect("a size");
+                let mut screen = vec![0_u8; buffer_pool::allocation_capacity(total)];
+                decoder.read_image(&mut screen[..total]).expect("decodes");
+                let flattened = match policy {
+                    TransparencyPolicy::KeepAlpha => Vec::new(),
+                    TransparencyPolicy::CompositeOverWhite => {
+                        vec![0_u8; buffer_pool::allocation_capacity(3 * screen_pixels)]
+                    }
+                    TransparencyPolicy::DropAlpha => vec![0_u8; 3 * screen_pixels],
+                };
+                drop((screen, flattened));
+            });
+            assert!(
+                ours <= theirs && ours <= reserved,
+                "{name}, {policy:?}: the decode holds {ours} bytes at its peak, the image \
+                 decoder and the policy {theirs}, its reservation {reserved}"
+            );
+        }
+    }
+}
+
 /// The clip's output returns its buffer to the pool, as a sent request's does.
 fn returned(inputs: PreprocessedEncoderInputs) {
     match inputs.encoder_input {
@@ -701,16 +947,16 @@ fn a_clip_s_frames_allocate_what_they_allocate_today() {
 /// The four-frame clip's pins: the calls per resize row path and the large buffers
 /// of its preprocess. A path's count is recorded with the other rows forced off (a
 /// host without the vector unit records the plain loops' count as it stands). On
-/// x86-64 the kernels of the resize are built once for the clip, so a frame behind
-/// the first adds a handful of calls; on the other targets every frame builds its own
-/// kernel, four calls.
+/// x86-64 the clip takes the kernels of the resize from the process's kept sets, which
+/// the warm clip filled, so it builds none and a frame behind the first adds a handful
+/// of calls; on the other targets every frame builds its own kernel, four calls.
 const VIDEO_FRAMES: usize = 4;
 const VIDEO_CALLS: Calls = Calls {
     scalar: 41,
     neon: 37,
-    portable: 25,
-    avx2: 25,
-    avx512: 25,
+    portable: 21,
+    avx2: 21,
+    avx512: 21,
 };
 const VIDEO_LARGE: usize = 4;
 
@@ -1009,6 +1255,9 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let mut failures = Vec::new();
     println!("road | tensor bytes | calls, bytes with the storage | calls, bytes without it");
     for (road, run) in &roads {
+        // The process keeps the resize kernels of the sizes it meets a second time: a
+        // call ahead of the first keeps them, so both counted calls run over them.
+        drop(run());
         let first = run();
         let values = floats(&first).to_vec();
         let tensor = size_of_val(values.as_slice());
@@ -1079,6 +1328,82 @@ fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
     );
 }
 
+/// The Pillow-exact resize keeps the kernels of a size from the second time it meets it.
+/// The first call of a size builds its kernels for itself alone and makes the calls `main`
+/// makes for the resize (`FIRST_CALLS`, recorded on `main` per row path); the second builds
+/// the same kernels and keeps them, one call more, the block they are shared through; from
+/// the third on a call builds no kernel, fewer calls than the first. The counted calls
+/// follow a warm call of the transposed size, so the output's room and the pool are warm
+/// and the kernels are new to the process.
+/// The calls of the first resize of a size, per row path, as `main` makes them; a path
+/// this repository has no host to record on reads `None`.
+const FIRST_CALLS: FirstCalls = FirstCalls {
+    portable: Some(11),
+    avx2: Some(15),
+    avx512: None,
+    other: None,
+};
+
+/// A count per row path that may be unrecorded: the x86-64 arms, and every other path.
+struct FirstCalls {
+    portable: Option<usize>,
+    avx2: Option<usize>,
+    avx512: Option<usize>,
+    other: Option<usize>,
+}
+
+impl FirstCalls {
+    fn here(&self) -> Option<usize> {
+        match row_path() {
+            "portable" => self.portable,
+            "avx2" => self.avx2,
+            "avx512" => self.avx512,
+            _ => self.other,
+        }
+    }
+}
+
+#[test]
+fn a_size_keeps_its_kernels_on_its_second_call_and_builds_none_from_its_third() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let image = |width, height| {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x * y) % 239) as u8])
+        }))
+    };
+    // Sizes no other test resizes.
+    let (width, height, out_w, out_h) = (613, 419, 287, 203);
+    drop(resize_bicubic_pil(&image(height, width), out_h, out_w));
+    let source = image(width, height);
+    let calls = [(); 4].map(|()| {
+        counted(|| resize_bicubic_pil(&source, out_w, out_h))
+            .1
+            .calls
+    });
+    let [first, second, third, fourth] = calls;
+    if let Some(on_main) = FIRST_CALLS.here() {
+        assert_eq!(
+            first, on_main,
+            "calls {calls:?}: a size met once makes the calls it makes on main"
+        );
+    }
+    assert_eq!(
+        second,
+        first + 1,
+        "calls {calls:?}: keeping a set adds one call"
+    );
+    assert!(
+        third < first,
+        "calls {calls:?}: a kept set builds no kernel"
+    );
+    assert_eq!(fourth, third, "calls {calls:?}");
+}
+
 /// A batch whose crops outweigh its views, behind a sent batch whose returned storage holds
 /// either buffer, gives that storage to its crops: against a call that finds none it
 /// allocates one buffer less, the crops' own, so the buffer it allocates is the smaller.
@@ -1100,9 +1425,15 @@ fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
     // The views of the small images sent first return storage that holds the crops of
     // the next image, four or eight crops of 504 x 504 beside its one view.
     for (sent_images, width, height, crops) in [(2, 1024, 768, 4), (4, 1920, 1080, 8)] {
+        let next = pixels(width, height);
+        // The process keeps the resize kernels of the sizes it meets a second time: two
+        // calls ahead of the two counted ones keep them, so both counted calls run over
+        // them.
+        for _ in 0..2 {
+            drop(step3.preprocess(&[&next]).expect("preprocess"));
+        }
         // Nothing on the float pool's shelf ahead of the sent batch.
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        let next = pixels(width, height);
         let crops_bytes = crops * 3 * 504 * 504 * size_of::<f32>();
         let batch = vec![&small; sent_images];
         sent(step3.preprocess(&batch).expect("preprocess"));
@@ -1178,8 +1509,11 @@ fn a_pillow_resize_copies_no_rgb8_image() {
     for resize in [resize_bicubic_pil, resize_lanczos_pil, resize_bilinear_pil] {
         let mut counts = Vec::new();
         for image in [&rgb, &rgba] {
-            // Warm: the first pass pays for the thread-local scratch.
-            drop(resize(image, 320, 240));
+            // Warm: the first pass pays for the thread-local scratch, the second keeps
+            // the resize kernels.
+            for _ in 0..2 {
+                drop(resize(image, 320, 240));
+            }
             counts.push(counted(|| resize(image, 320, 240)).1);
         }
         assert_eq!(

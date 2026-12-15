@@ -1,7 +1,6 @@
-//! The leases' files, one a decider: the file a decider issues into and
-//! tells at, the doors and the sweep that reach every file, the ids across
-//! a rise of the term and a claim, a store laid for deciders, and the
-//! streak of lifecycle faults a store counts.
+//! Each decider has a lease file. Restore and gateway removal can leave ends queued for a busy
+//! decider's next take. A release queued first for the same lease prevents a second notice.
+//! Moving channel ends into a thread scope lets unwinding release the threads waiting on them.
 
 use super::*;
 
@@ -64,8 +63,7 @@ fn a_lease_is_told_issued_before_any_holder_ends_it() {
         parked
             .recv_timeout(PATIENCE)
             .expect("the first issue tells");
-        // A second issue past the first lease's deadline would end it: it
-        // waits for the turn, so it has swept nothing a moment later.
+        // The second issue must wait for the turn before sweeping the first lease.
         scope.spawn(move || {
             issue(t0 + Duration::from_secs(1), &|| ());
             done.send(()).expect("the case waits for the sweep");
@@ -80,15 +78,11 @@ fn a_lease_is_told_issued_before_any_holder_ends_it() {
     let mine = told.iter().filter(|(by, ..)| *by == me);
     let mine: Vec<_> = mine.map(|(_, lease, said)| (*lease, *said)).collect();
     let abandoned = Some(Said::Released(None, ReleaseReason::Abandoned));
-    // The second lease is due as it is filed: its own issue ends it, and
-    // tells it issued first.
+    // Even the second lease, already due at issue, must be announced before it expires.
     assert_eq!(mine, [(1, None), (2, None), (1, abandoned), (2, abandoned)]);
 }
 
-/// A store made for its deciders holds a file of leases each. A decider
-/// issues into its own file under its own turn and the id it mints names
-/// that file: what is handed of a lease is applied there, under that
-/// decider's name, while another decider's turn is held.
+/// A handed frame runs under the issuing decider's name even while another file's turn is held.
 #[test]
 fn a_decider_issues_into_its_own_file_and_a_leases_id_names_it() {
     static NAMES: Mutex<Vec<(LeaseId, Option<DecisionSlot>)>> = Mutex::new(Vec::new());
@@ -116,8 +110,6 @@ fn a_decider_issues_into_its_own_file_and_a_leases_id_names_it() {
     let (reached, parked) = mpsc::sync_channel(1);
     let (go, word) = mpsc::sync_channel::<()>(1);
     std::thread::scope(|scope| {
-        // The case's own ends go with it where it fails: the issuer's
-        // wait ends, and the case with it.
         let (parked, go) = (parked, go);
         let store = &store;
         // The third decider holds its own turn, parked in an issue's hook.
@@ -132,7 +124,6 @@ fn a_decider_issues_into_its_own_file_and_a_leases_id_names_it() {
             issued.expect("minted under the store's term");
         });
         parked.recv_timeout(PATIENCE).expect("the issue tells");
-        // The second's lease is read and ended at its own file meanwhile.
         let on_file = MemoryStore::get(store, gateway, second);
         assert_eq!(on_file.map(|record| record.lease.id), Some(second));
         store.hand(&Hand::new(gateway), second, GONE);
@@ -150,11 +141,6 @@ fn a_decider_issues_into_its_own_file_and_a_leases_id_names_it() {
     assert_eq!(MemoryStore::live(&store, gateway), 1);
 }
 
-/// A restore hands each lease's end to its file. Where the file's decider
-/// is at work the restore returns with the lease on file and nothing
-/// told: that decider tells the end once, at its next take. A frame
-/// handed ahead of the restore for a lease is told in its order, and the
-/// restore's end of that lease then tells nothing.
 #[test]
 fn a_restore_leaves_a_working_deciders_leases_to_its_next_take() {
     let now = Instant::now();
@@ -166,8 +152,6 @@ fn a_restore_leaves_a_working_deciders_leases_to_its_next_take() {
     let (look, asked) = mpsc::sync_channel::<()>(1);
     let (looked, seen) = mpsc::sync_channel(1);
     std::thread::scope(|scope| {
-        // The case's own ends go with it where it fails: the thread at
-        // work's wait ends, and the case with it.
         let (working, look, seen) = (working, look, seen);
         let store = &store;
         scope.spawn(move || {
@@ -184,10 +168,8 @@ fn a_restore_leaves_a_working_deciders_leases_to_its_next_take() {
         working
             .recv_timeout(PATIENCE)
             .expect("the thread is at work");
-        // A gateway's frame for the first lease, ahead of the restore.
         store.hand(&Hand::new(GatewayId(1)), ids[0], GONE);
         assert!(store.restore_from(cut));
-        // The restore is back: both leases stand and nothing is told.
         assert_eq!(MemoryStore::live(store, GatewayId(1)), 2);
         assert_eq!(told_ids(), []);
         look.send(())
@@ -203,9 +185,7 @@ fn a_restore_leaves_a_working_deciders_leases_to_its_next_take() {
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// While a decider is at work no other thread acts at its file: a
-/// stream's end, the sweep of the due leases and a door each find it at
-/// work under the turn and apply nothing. What waits is the decider's.
+/// A stream end, sweep or read must leave queued work to the busy decider.
 #[test]
 fn no_thread_acts_at_a_file_beside_the_thread_at_work() {
     let now = Instant::now();
@@ -214,8 +194,6 @@ fn no_thread_acts_at_a_file_beside_the_thread_at_work() {
     let (look, asked) = mpsc::sync_channel::<()>(1);
     let (looked, seen) = mpsc::sync_channel(1);
     std::thread::scope(|scope| {
-        // The case's own ends go with it where it fails: the thread at
-        // work's wait ends, and the case with it.
         let (working, look, seen) = (working, look, seen);
         let store = &store;
         scope.spawn(move || {
@@ -234,13 +212,11 @@ fn no_thread_acts_at_a_file_beside_the_thread_at_work() {
             .expect("the thread is at work");
         let hand = Hand::new(GatewayId(1));
         store.hand(&hand, ids[0], GONE);
-        // The stream's end, the sweep past every deadline and a door's read.
         store.hand_back(hand);
         let late = now + Duration::from_secs(60);
         assert!(MemoryStore::expire(store, late).is_empty());
         assert_eq!(MemoryStore::live(store, GatewayId(1)), 2);
         assert_eq!(told_ids(), []);
-        // The thread at work applies what was handed at its next look.
         look.send(())
             .expect("the thread at work waits for the word");
         assert_eq!(seen.recv_timeout(PATIENCE).expect("the look"), [(1, GONE)]);
@@ -248,11 +224,8 @@ fn no_thread_acts_at_a_file_beside_the_thread_at_work() {
     assert_eq!(MemoryStore::live(&store, GatewayId(1)), 1);
 }
 
-/// A decider that takes up its work waits out a hand that applies at its
-/// file. The hand found no thread at work, took the file's turn and tells
-/// a lease's event under the decider's name: the decider says it works,
-/// then takes that turn, so no thread tells under its name beside its
-/// first decision.
+/// The decider marks itself busy, then takes the turn to wait out any hand already notifying
+/// under its name before the first decision.
 #[test]
 fn a_decider_takes_up_its_work_behind_a_hand_that_tells_at_its_file() {
     type Ends = (mpsc::SyncSender<()>, mpsc::Receiver<()>);
@@ -270,7 +243,6 @@ fn a_decider_takes_up_its_work_behind_a_hand_that_tells_at_its_file() {
     MemoryStore::set_term(&store, 1);
     store.tell_through(parks);
     let (gateway, now) = (GatewayId(1), Instant::now());
-    // A lease on the second decider's file.
     let lease = {
         let _acting = DecisionSlot::new(1).enter();
         let record = booking(gateway, 0, a, now);
@@ -282,18 +254,13 @@ fn a_decider_takes_up_its_work_behind_a_hand_that_tells_at_its_file() {
     *ENDS.lock().expect("no case fails under it") = Some((reached, word));
     let (began, working) = mpsc::sync_channel(1);
     std::thread::scope(|scope| {
-        // The case's own ends go with it where it fails: the teller's
-        // wait ends, and the case with it.
         let (parked, go, working) = (parked, go, working);
         let store = &store;
-        // A hand finds no thread at work at the file: it takes the turn
-        // and stands in the tell of the frame it applies.
+        // The hand takes the idle file's turn and blocks in the notification.
         scope.spawn(move || store.hand(&Hand::new(gateway), lease, GONE));
-        // Bounded: where no tell is made the case fails, and does not
-        // wait on an end the teller holds.
+        // Bound the wait in case the notification never runs.
         let told = parked.recv_timeout(PATIENCE);
         told.expect("the hand's tell");
-        // The file's decider takes up its work behind that turn.
         scope.spawn(move || {
             let _acting = DecisionSlot::new(1).enter();
             let at_work = store.at_work();
@@ -309,9 +276,7 @@ fn a_decider_takes_up_its_work_behind_a_hand_that_tells_at_its_file() {
     assert_eq!(MemoryStore::live(&store, gateway), 0);
 }
 
-/// A full ring stops its hand until a holder applied: the thread at work
-/// at the file, which the hand yields to. No frame is dropped, and none is
-/// applied by the hand beside that thread.
+/// With a busy decider, the hand must yield on a full ring without dropping frames.
 #[test]
 fn a_full_ring_stops_its_hand_until_the_thread_at_work_applied() {
     let now = Instant::now();
@@ -322,11 +287,8 @@ fn a_full_ring_stops_its_hand_until_the_thread_at_work_applied() {
     let (looked, seen) = mpsc::sync_channel(1);
     let (handed, through) = mpsc::sync_channel(1);
     std::thread::scope(|scope| {
-        // The case's own ends go with it where it fails: the thread at
-        // work's wait ends, and the case with it.
         let (working, look, seen, through) = (working, look, seen, through);
         let (store, ids) = (&store, &ids);
-        // A thread at work that does not come by until it is asked.
         scope.spawn(move || {
             let at_work = store.at_work();
             began.send(()).expect("the case waits for the seat");
@@ -342,7 +304,6 @@ fn a_full_ring_stops_its_hand_until_the_thread_at_work_applied() {
         working
             .recv_timeout(PATIENCE)
             .expect("the thread is at work");
-        // A hand fills the ring and stops at the frame past it.
         scope.spawn(move || {
             let hand = Hand::new(GatewayId(1));
             for id in ids {
@@ -358,9 +319,7 @@ fn a_full_ring_stops_its_hand_until_the_thread_at_work_applied() {
             .expect("the thread at work waits for the word");
         let by_hand = through.recv_timeout(PATIENCE);
         let by_hand = by_hand.expect("the hand is through");
-        // The ring was the thread at work's to apply. The frame past it
-        // is that thread's too, or its hand's once the thread had left:
-        // every frame is told once, in the order it was handed.
+        // Only after the decider leaves may the hand apply the extra frame, still in order.
         let mut applied = seen.recv_timeout(PATIENCE).expect("the look");
         assert!(applied.len() >= MemoryStore::HANDOVER);
         applied.extend(by_hand);
@@ -369,9 +328,7 @@ fn a_full_ring_stops_its_hand_until_the_thread_at_work_applied() {
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// A file whose decider rests ends no lease at an issue: the sweep ends
-/// its leases past their dispatch deadline, each told under the file's
-/// decider. A file whose decider is at work is left to it.
+/// An idle file has no new issues to expire overdue leases. The sweep skips busy files.
 #[test]
 fn the_sweep_ends_a_resting_files_due_leases_under_its_deciders_name() {
     static NAMES: Mutex<Vec<(LeaseId, Option<DecisionSlot>)>> = Mutex::new(Vec::new());
@@ -402,11 +359,8 @@ fn the_sweep_ends_a_resting_files_due_leases_under_its_deciders_name() {
     let (began, working) = mpsc::sync_channel(1);
     let (leave, asked) = mpsc::sync_channel::<()>(1);
     std::thread::scope(|scope| {
-        // The case's own ends go with it where it fails: the decider's
-        // wait ends, and the case with it.
         let (working, leave) = (working, leave);
         let store = &store;
-        // The first decider is at work: the sweep leaves its file to it.
         scope.spawn(move || {
             let _acting = DecisionSlot::new(0).enter();
             let _at_work = store.at_work();
@@ -432,8 +386,6 @@ fn the_sweep_ends_a_resting_files_due_leases_under_its_deciders_name() {
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// A gateway's leases stand in the files of the deciders that issued them:
-/// its live count, its restore and its end reach every file.
 #[test]
 fn a_gateways_doors_reach_its_leases_in_every_file() {
     let store = hosted(MemoryStore::new()).with_decision_slots(3);
@@ -451,23 +403,18 @@ fn a_gateways_doors_reach_its_leases_in_every_file() {
     let doors: &MemoryStore = &store;
     assert_eq!((doors.live(ours), doors.live(theirs)), (3, 1));
     assert_eq!(in_flight(&store), [(a, 4)]);
-    // A restore keeps the leases its gateway presents, each in the file
-    // its id names, and ends the gateway's others in every file.
+    // Here restore ends the gateway's omitted leases across files and spares the other gateway.
     let kept = doors.get(ours, leases[2]).expect("on its decider's file");
     assert_eq!(doors.restore(ours, &[kept]), 1);
     let on_file = leases.map(|lease| doors.get(ours, lease).is_some());
     assert_eq!(on_file, [false, false, true]);
     assert_eq!(in_flight(&store), [(a, 2)]);
-    // The gateways' end takes each one's leases out of every file.
     assert_eq!(doors.drop_gateways(&[ours, theirs]), [1, 1]);
     assert_eq!(doors.get(theirs, other), None);
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// The start of a term the store follows raises the term on every file
-/// and tells the blocks, as the term's own door does: the table of a
-/// term that holds a lease is kept, and each file mints under the
-/// followed term. A start told again, or an older term's, raises nothing.
+/// Following a repeated or older term must not restart block allocation.
 #[test]
 fn a_followed_terms_start_raises_every_file_and_starts_the_blocks_under_it() {
     let standby = hosted(MemoryStore::new()).with_decision_slots(2);
@@ -494,10 +441,7 @@ fn a_followed_terms_start_raises_every_file_and_starts_the_blocks_under_it() {
     assert_eq!(term.term(), 7);
 }
 
-/// A lease's id names its file for as long as the lease can be on file. A
-/// frame for a lease of the term before reaches the file of the decider
-/// that issued it, behind a rise under which another decider claimed the
-/// same block.
+/// The same block can belong to different deciders in successive terms.
 #[test]
 fn a_lease_of_the_term_before_is_found_in_its_file_behind_a_rise() {
     static NAMES: Mutex<Vec<(LeaseId, Option<DecisionSlot>)>> = Mutex::new(Vec::new());
@@ -519,8 +463,6 @@ fn a_lease_of_the_term_before_is_found_in_its_file_behind_a_rise() {
         let lease = store.issue_decided(record, |_| ());
         lease.expect("minted under the store's term").id
     };
-    // The third decider claims the first block of term 1, the second
-    // decider the first block of term 2.
     let before = issue(2, 1);
     MemoryStore::set_term(&store, 2);
     let after = issue(1, 2);
@@ -539,8 +481,7 @@ fn a_lease_of_the_term_before_is_found_in_its_file_behind_a_rise() {
     assert_eq!(MemoryStore::live(&store, gateway), 0);
 }
 
-/// A streak of lifecycle calls that panicked says its first alone: each is
-/// counted, and a call that returns ends the streak.
+/// Every lifecycle panic counts. A normal return resets the streak.
 #[test]
 fn a_streak_of_lifecycle_faults_says_its_first_alone() {
     let store = hosted(MemoryStore::new());
@@ -552,12 +493,8 @@ fn a_streak_of_lifecycle_faults_says_its_first_alone() {
     assert_eq!(store.lifecycle_faults(), 3);
 }
 
-/// An id names its file for as long as its lease can be on file, so the
-/// doors that take an id from their caller file none whose file a later
-/// claim would name anew: an id of the store's term from a block no
-/// decider claimed, or of a term the store can still take. An id of a
-/// term before is filed by its block, and one of a claimed block in the
-/// file that claimed it. A store of one file takes every id, as it did.
+/// With one file every id is settled. With more files and a term within 31 bits, neither issue
+/// nor restore here files ids from unclaimed blocks of that term or terms that can still lead.
 #[test]
 fn a_door_files_no_id_whose_file_a_claim_would_name_anew() {
     let (gateway, now) = (GatewayId(1), Instant::now());
@@ -566,15 +503,11 @@ fn a_door_files_no_id_whose_file_a_claim_would_name_anew() {
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 3);
     let doors: &MemoryStore = &store;
-    // No decider minted under term 3 yet: its first block is no file's.
     assert_eq!(doors.issue(by_hand(3, 9)), Err(LeaseRefused::Unclaimed));
     assert_eq!(doors.issue(by_hand(4, 9)), Err(LeaseRefused::Unclaimed));
     assert_eq!(doors.restore(gateway, &[by_hand(3, 9), by_hand(4, 9)]), 0);
-    // An id of a term before names its file by its block: for good.
     assert_eq!(doors.issue(by_hand(2, 9)), Ok(()));
     assert!(doors.get(gateway, LeaseId(2 << 32 | 9)).is_some());
-    // The second decider claims the first block of term 3: an id of that
-    // block names its file, and the doors file it there.
     let minted = {
         let _acting = DecisionSlot::new(1).enter();
         let record = LeaseRecord {
@@ -591,18 +524,13 @@ fn a_door_files_no_id_whose_file_a_claim_would_name_anew() {
     store.hand(&hand, LeaseId(3 << 32 | 9), GONE);
     assert_eq!(doors.get(gateway, LeaseId(3 << 32 | 9)), None);
     assert_eq!(doors.live(gateway), 1);
-    // One file: every id names it.
     let one = hosted(MemoryStore::new());
     MemoryStore::set_term(&one, 3);
     assert_eq!(MemoryStore::issue(&one, by_hand(3, 9)), Ok(()));
     assert_eq!(MemoryStore::restore(&one, gateway, &[by_hand(4, 9)]), 1);
 }
 
-/// A door asks the file an id names once more under the turn it took. A
-/// door that waited for the first file's turn while a decider claimed the
-/// id's block files the lease in that decider's file, where its frames
-/// look for it. No hook says the door reached its wait, so the case gives
-/// it time: a door that came late reads the claimed byte and passes too.
+/// Recheck the file under its turn because a claim can redirect the id while the caller waits.
 #[test]
 fn a_door_that_waited_behind_a_claim_files_its_id_where_the_claim_named_it() {
     let (gateway, now) = (GatewayId(1), Instant::now());
@@ -614,14 +542,11 @@ fn a_door_that_waited_behind_a_claim_files_its_id_where_the_claim_named_it() {
         target: a,
         ..lease(gateway, 0, 3, now)
     };
-    // An id of the term's second block, which no decider claimed yet: it
-    // reads the first file.
+    // The unclaimed second block initially points to the first file.
     let by_hand = lease(gateway, 3 << 32 | 1 << 20 | 9, 3, now);
     let (reached, parked) = mpsc::sync_channel(1);
     let (go, word) = mpsc::sync_channel::<()>(1);
     let filed = std::thread::scope(|scope| {
-        // The first decider claims the first block and is parked under its
-        // turn, in its issue's tell.
         scope.spawn(move || {
             let _acting = DecisionSlot::new(0).enter();
             let issued = store.issue_decided(record, |_| {
@@ -631,10 +556,9 @@ fn a_door_that_waited_behind_a_claim_files_its_id_where_the_claim_named_it() {
             issued.expect("minted under the store's term");
         });
         parked.recv().expect("the issue tells");
-        // The door reads the first file and waits for its turn.
+        // No hook confirms the wait. A late caller can see the claim immediately and pass too.
         let door = scope.spawn(move || MemoryStore::issue(store, by_hand));
         std::thread::sleep(Duration::from_millis(200));
-        // The second decider claims the second block, the id's.
         let _acting = DecisionSlot::new(1).enter();
         let second = store.issue_decided(record, |_| ());
         go.send(()).expect("the issuer holds the other end");
@@ -645,10 +569,7 @@ fn a_door_that_waited_behind_a_claim_files_its_id_where_the_claim_named_it() {
     assert!(MemoryStore::get(store, gateway, by_hand.lease.id).is_some());
 }
 
-/// Once the store's term is past 31 bits no decider mints and no term
-/// leads the blocks anew, so the doors file every id where it reads its
-/// file: an id of the last term from a block no decider claimed, and an
-/// id of a term that never led here. A restore keeps both.
+/// Once minting stops beyond 31 bits, no later claim or rise can change an id's file.
 #[test]
 fn the_doors_file_every_id_once_the_term_is_past_31_bits() {
     let (gateway, now) = (GatewayId(1), Instant::now());
@@ -669,9 +590,7 @@ fn the_doors_file_every_id_once_the_term_is_past_31_bits() {
     assert!(on_file(unclaimed) && on_file(never));
 }
 
-/// The most deciders a host names each issue a first lease: every id is
-/// far below its term's mark, three quarters of the counter, so no count
-/// of deciders hands a term over at its first leases.
+/// Even at the decider limit, initial leases must not trigger handover at the three-quarter mark.
 #[test]
 fn the_first_leases_of_the_most_deciders_are_far_below_the_terms_mark() {
     let store = hosted(MemoryStore::new()).with_decision_slots(256);
@@ -692,8 +611,6 @@ fn the_first_leases_of_the_most_deciders_are_far_below_the_terms_mark() {
     assert_eq!(in_flight(&store), [(a, 256)]);
 }
 
-/// The files laid for a host's deciders keep the store's word to the
-/// engine and its fault count.
 #[test]
 fn the_files_laid_for_deciders_keep_the_word_and_the_fault_count() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -716,8 +633,7 @@ fn the_files_laid_for_deciders_keep_the_word_and_the_fault_count() {
     assert_eq!(HEARD.load(SeqCst), 1, "told through the word given before");
 }
 
-/// A store with a lease on file is not laid for deciders: the lease's
-/// file would go from under it.
+/// Reconfiguring the files would strand the lease.
 #[test]
 #[should_panic(expected = "a store's files are laid before a lease is filed")]
 fn a_store_with_a_lease_on_file_is_not_laid_for_deciders() {
@@ -727,8 +643,7 @@ fn a_store_with_a_lease_on_file_is_not_laid_for_deciders() {
     drop(store.with_decision_slots(2));
 }
 
-/// Nor is a store laid again with a lease on a later file: the guard
-/// reads every file, each under its own turn.
+/// The guard must check every file under its own turn.
 #[test]
 #[should_panic(expected = "a store's files are laid before a lease is filed")]
 fn a_store_with_a_lease_on_a_later_file_is_not_laid_again() {
@@ -736,8 +651,6 @@ fn a_store_with_a_lease_on_a_later_file_is_not_laid_again() {
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     {
-        // A thread that acts as the fourth decider files on the fourth
-        // file: the first file stays empty.
         let _acting = DecisionSlot::new(3).enter();
         let record = booking(GatewayId(1), 0, a, Instant::now());
         let issued = store.issue_decided(record, |_| ());
@@ -746,11 +659,7 @@ fn a_store_with_a_lease_on_a_later_file_is_not_laid_again() {
     drop(store.with_decision_slots(8));
 }
 
-/// A gateway's let-go hands each lease's end to a file whose decider is at
-/// work. The door returns with the leases on file and nothing told: that
-/// decider tells each end once, as expired, at its next take. A frame
-/// handed ahead of the let-go for a lease is told in its order, and the
-/// let-go's end of that lease then tells nothing.
+/// Gateway removal queues `Expired` for the busy decider.
 #[test]
 fn a_gateways_let_go_leaves_a_working_deciders_leases_to_its_next_take() {
     let now = Instant::now();
@@ -759,8 +668,6 @@ fn a_gateways_let_go_leaves_a_working_deciders_leases_to_its_next_take() {
     let (look, asked) = mpsc::sync_channel::<()>(1);
     let (looked, seen) = mpsc::sync_channel(1);
     std::thread::scope(|scope| {
-        // The case's own ends go with it where it fails: the thread at
-        // work's wait ends, and the case with it.
         let (working, look, seen) = (working, look, seen);
         let store = &store;
         scope.spawn(move || {
@@ -777,11 +684,9 @@ fn a_gateways_let_go_leaves_a_working_deciders_leases_to_its_next_take() {
         working
             .recv_timeout(PATIENCE)
             .expect("the thread is at work");
-        // A gateway's frame for the first lease, ahead of its let-go.
         store.hand(&Hand::new(GatewayId(1)), ids[0], GONE);
         let let_go = MemoryStore::drop_gateways(store, &[GatewayId(1)]);
         assert_eq!(let_go, [2]);
-        // The door is back: both leases stand and nothing is told.
         assert_eq!(MemoryStore::live(store, GatewayId(1)), 2);
         assert_eq!(told_ids(), []);
         look.send(())
@@ -794,8 +699,7 @@ fn a_gateways_let_go_leaves_a_working_deciders_leases_to_its_next_take() {
     });
     assert_eq!(MemoryStore::live(&store, GatewayId(1)), 0);
     assert_eq!(in_flight(&store), [(a, 0)]);
-    // Each lease left its place in the deadline queue behind, as a release
-    // does: a sweep past the deadline steps over both and ends nothing.
+    // As with release, the sweep must skip the queue entries left by these ends.
     assert!(MemoryStore::expire(&store, now + Duration::from_secs(6)).is_empty());
     assert_eq!(store.queued(), 0);
 }

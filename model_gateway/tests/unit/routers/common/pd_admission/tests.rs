@@ -6,7 +6,10 @@ use std::sync::{
 use axum::http::{header::RETRY_AFTER, StatusCode};
 use futures::future::join_all;
 use metrics_exporter_prometheus::PrometheusBuilder;
-use openai_protocol::model_card::ModelCard;
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+};
 use smg_worker::{
     identity::basic::{ConnectionMode, WorkerType},
     test_support::no_health_check,
@@ -273,6 +276,18 @@ async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
     assert_eq!(decode.pd_waiting_rooms(), 0, "a refusal takes no place");
 }
 
+#[tokio::test]
+async fn a_plan_wider_than_the_window_on_arrival_takes_no_place() {
+    let decode = decode_worker("grpc://wide-on-arrival:9000", Some(1));
+    let before = decode.pd_enqueue(1);
+    decode.pd_dequeue(before);
+
+    let refused = admit_alone(&decode, 2).await;
+
+    assert!(refused.is_err(), "two rooms never fit a window of one");
+    assert_eq!(decode.pd_enqueue(1), before + 1, "a place was taken");
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_a_503_increments_both_admission_shed_counters() {
     for (window, busy, never_fits, expected) in [
@@ -394,9 +409,10 @@ async fn a_freed_room_admits_the_waiting_request() {
         claimed.store(0, AtomicOrdering::SeqCst);
     };
     let gate = claim_within(Duration::from_secs(30), None, || {
-        claimed
-            .compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
-            .is_ok()
+        match claimed.compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst) {
+            Ok(_) => Try::Claimed,
+            Err(_) => Try::Full,
+        }
     });
 
     let ((), claim) = tokio::join!(free_a_room, gate);
@@ -404,11 +420,102 @@ async fn a_freed_room_admits_the_waiting_request() {
     assert_eq!(claim, Claim::Waited);
 }
 
+/// A one-rank load record that states `window`.
+fn stating(window: i32) -> WorkerLoadResponse {
+    WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            max_running_requests: window,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// A record that narrows the window while a request waits binds its claim,
+/// and the shed names the window it was refused under.
+#[tokio::test(start_paused = true)]
+async fn a_window_narrowed_while_a_request_waits_binds_its_claim() {
+    let decode = decode_worker("http://d-narrowed:8000", None);
+    decode.record_running_window(&stating(2));
+    let first = admit_alone(&decode, 1).await;
+    let _second = admit_alone(&decode, 1).await;
+
+    let narrow_then_free = async {
+        tokio::task::yield_now().await;
+        decode.record_running_window(&stating(1));
+        drop(first);
+    };
+    let (claim, ()) = tokio::join!(admit_alone(&decode, 1), narrow_then_free);
+
+    let body = json_of(claim.expect_err("one room held under a window of one")).await;
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(
+        message.ends_with("within its running window of 1"),
+        "{message:?}"
+    );
+}
+
+/// A waiting plan that a narrowed window can no longer fit is answered at
+/// once, as it would have been on arrival, not at the end of the wait.
+#[tokio::test(start_paused = true)]
+async fn a_plan_a_narrowed_window_cannot_fit_stops_waiting_at_once() {
+    let decode = decode_worker("http://d-narrowed-wide:8000", None);
+    decode.record_running_window(&stating(2));
+    let _held = admit_alone(&decode, 1).await;
+    let started = Instant::now();
+
+    let narrow = async {
+        tokio::task::yield_now().await;
+        decode.record_running_window(&stating(1));
+    };
+    let (refused, ()) = tokio::join!(admit_alone(&decode, 2), narrow);
+
+    let response = refused.expect_err("two rooms never fit a window of one");
+    assert!(
+        started.elapsed() < admission_wait(),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(decode.pd_waiting_rooms(), 0, "the place is given back");
+}
+
+/// A try is decided by the newest window it reads: a claim holds only if
+/// the window read after it is no narrower, else the try runs again on that
+/// reading, which may find the plan wider than the window.
+#[test]
+fn a_try_is_decided_by_the_newest_window_it_reads() {
+    for (held, rooms, readings, tried, window) in [
+        (0, 1, &[2, 2][..], Try::Claimed, 2),
+        (0, 1, &[2, 3][..], Try::Claimed, 2),
+        (0, 1, &[2, 1, 1][..], Try::Claimed, 1),
+        (1, 1, &[2, 1][..], Try::Full, 1),
+        (2, 1, &[2][..], Try::Full, 2),
+        (0, 2, &[2, 1][..], Try::Wider, 1),
+        (0, 2, &[1][..], Try::Wider, 1),
+    ] {
+        let decode = decode_worker("http://d-reread:8000", None);
+        assert!(decode.try_admit_pd(held, 2));
+        let mut reads = readings.iter().copied();
+        let place = Place::take(decode.as_ref(), rooms);
+        let decided = place.claim(rooms, || reads.next().expect("a reading"));
+        drop(place);
+        let claimed = matches!(tried, Try::Claimed);
+        assert_eq!(
+            (decided, decode.pd_admitted()),
+            ((tried, window), held + if claimed { rooms } else { 0 }),
+            "{held} held, {rooms} rooms, readings {readings:?}"
+        );
+        assert_eq!(reads.next(), None, "every reading is taken");
+    }
+}
+
 /// A window that never frees sheds at the deadline, not before it.
 #[tokio::test(start_paused = true)]
 async fn a_full_window_sheds_at_the_deadline() {
     let started = Instant::now();
-    let claim = claim_within(Duration::from_secs(30), None, || false).await;
+    let claim = claim_within(Duration::from_secs(30), None, || Try::Full).await;
     assert_eq!(claim, Claim::Refused);
     assert!(
         started.elapsed() >= Duration::from_secs(30),
@@ -421,15 +528,15 @@ async fn a_full_window_sheds_at_the_deadline() {
 #[tokio::test(start_paused = true)]
 async fn a_zero_wait_sheds_without_sleeping() {
     let started = Instant::now();
-    let claim = claim_within(Duration::ZERO, None, || false).await;
+    let claim = claim_within(Duration::ZERO, None, || Try::Full).await;
     assert_eq!(claim, Claim::Refused);
     assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
 /// A decode worker that reports no window is announced once, as a WARN,
 /// with the gauge at zero; one that reports a window publishes it.
-#[test]
-fn an_unreported_window_is_announced_and_published_as_zero() {
+#[tokio::test]
+async fn an_unreported_window_is_announced_and_published_as_zero() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
     use crate::observability::metrics::test_support::render_with_recorder;
@@ -444,9 +551,15 @@ fn an_unreported_window_is_announced_and_published_as_zero() {
             .filter(|line| line.contains("PD admission is off for this decode worker"))
             .collect();
         match warned.as_slice() {
-            [line] if line.contains("grpc://127.0.0.1:9907") => Ok(()),
+            [line]
+                if line.contains("grpc://127.0.0.1:9907")
+                    && line.contains("--disable-load-monitoring") =>
+            {
+                Ok(())
+            }
             _ => Err(format!(
-                "one warning, for the worker without a window, expected: {warned:?}"
+                "one warning, for the worker without a window, naming the flag under which \
+                 no record may come, expected: {warned:?}"
             )),
         }
     });
@@ -460,6 +573,57 @@ fn an_unreported_window_is_announced_and_published_as_zero() {
             .unwrap_or_else(|| panic!("no window gauge for {worker}:\n{rendered}"));
         assert!(line.ends_with(value), "{line}");
     }
+}
+
+/// A load record that states the window of a decode worker without a label
+/// moves its gauge from zero to that window.
+#[test]
+fn a_window_a_record_states_moves_the_gauge() {
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let decode = decode_worker("grpc://127.0.0.1:9910", None);
+    let rendered = render_with_recorder(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            announce_decode_window(decode.as_ref());
+            decode.record_running_window(&stating(8));
+            // The publisher, woken by the move, runs before this test resumes.
+            tokio::task::yield_now().await;
+        });
+    });
+    let line = rendered
+        .lines()
+        .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9910\""))
+        .unwrap_or_else(|| panic!("no window gauge:\n{rendered}"));
+    assert!(line.ends_with(" 8"), "{line}");
+}
+
+/// A rebuilt decode worker's gauge follows the window of the new object,
+/// which the gate reads, not that of the object it replaced.
+#[test]
+fn the_gauge_follows_the_window_of_a_rebuilt_decode() {
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let decode = decode_worker("grpc://127.0.0.1:9911", None);
+    let rendered = render_with_recorder(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            announce_decode_window(decode.as_ref());
+            let rebuilt: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&decode).build());
+            follow_rebuilt_decode_window(rebuilt.as_ref());
+            rebuilt.record_running_window(&stating(8));
+            tokio::task::yield_now().await;
+        });
+    });
+    let line = rendered
+        .lines()
+        .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9911\""))
+        .unwrap_or_else(|| panic!("no window gauge:\n{rendered}"));
+    assert!(line.ends_with(" 8"), "{line}");
 }
 
 /// Only decode workers carry the gate's window; a prefill worker without

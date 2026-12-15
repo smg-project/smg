@@ -1,17 +1,8 @@
-//! A worker's row as the log tells it, read back into the store's words: a
-//! row of a watch's page or of a snapshot, and a membership event whole. A
-//! standby reads its leader's rows here and a gateway's watcher reads its
-//! controller's. Both read one rule, so the two hold the same row, but
-//! for one fact: a gateway's watcher keeps the number its controller told
-//! of the row's runtime over its transport ([`followed_row`]), and a
-//! standby holds none, as its leader's own row does.
-//!
-//! A value this build cannot hold is refused by its path ([`Refused`]),
-//! never guessed.
-//!
-//! The cases of these items are a controller build's: they stand with the
-//! cases of `service::controller::workers::worker_wire`, the file that writes the
-//! rows read here.
+//! Standbys and gateway watchers share the decoding of worker snapshots, watch pages and
+//! membership events. See `followed_row` for the gateway's extra runtime and transport number.
+//! Refuse unrepresentable fields by path to avoid diverging from the leader. Reserved pairing
+//! fields and unknown HTTP versions have separate rules in [`told_row`].
+//! Tests live with the writer in `service::controller::workers::worker_wire`.
 
 use std::time::{Duration, Instant};
 
@@ -28,7 +19,6 @@ use crate::{
     },
 };
 
-/// A request field the door refuses: its path in the request, and why.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Refused {
     pub(crate) path: &'static str,
@@ -39,15 +29,12 @@ pub(crate) const fn refused(path: &'static str, why: &'static str) -> Refused {
     Refused { path, why }
 }
 
-/// The store's facts of the contract's block. The way to decide a
-/// constraint is a byte in the store: a wider number is refused by `path`,
-/// in a registration and in a told row alike.
+/// Registrations and told rows must both fit `decoding` into one byte.
 pub(crate) fn demand_facts(
     block: &proto::DemandFacts,
     path: &'static str,
 ) -> Result<DemandFacts<()>, Refused> {
-    // Every field by its name: one the contract gains stops the build here,
-    // so none passes unread.
+    // Keep this and the offer exhaustive so new fields break the build.
     let proto::DemandFacts {
         runtime,
         references,
@@ -68,19 +55,13 @@ pub(crate) fn demand_facts(
     })
 }
 
-/// The store's offer of the contract's block, in a registration and in a
-/// told row alike. A form this build does not know is refused by the path
-/// `handoff`: no reader can hold it. The connector and the contract are
-/// read as told, with no rule of their words: each is the store's text,
-/// compared whole and never parsed, and its one bound is the row's. So a
-/// row a leader's store took is a row its standby reads. An empty one
-/// states none.
+/// Registrations and told rows reject unknown forms at `handoff`. Treat connector and
+/// contract as opaque text bounded only by the row. Compare each whole and take empty
+/// as absent so the standby accepts the same text as the leader.
 pub(crate) fn offer(
     block: &proto::EncodeOffer,
     handoff: &'static str,
 ) -> Result<EncodeOffer, Refused> {
-    // Every field by its name: one the contract gains stops the build here,
-    // so none passes unread.
     let proto::EncodeOffer {
         handoff: form,
         producer,
@@ -115,13 +96,10 @@ const fn unknown(path: &'static str) -> Refused {
     refused(path, "a value this build does not know")
 }
 
-/// A count the wire carries wide and the store holds narrow.
 pub(crate) fn narrow(value: u32, path: &'static str) -> Result<u16, Refused> {
     u16::try_from(value).map_err(|_| refused(path, "past the store's width"))
 }
 
-/// The store's status of the wire's; `None` for a word this build does not
-/// know.
 fn told_status(status: i32) -> Option<WorkerStatus> {
     Some(match proto::WorkerStatus::try_from(status).ok()? {
         proto::WorkerStatus::Pending => WorkerStatus::Pending,
@@ -137,19 +115,10 @@ fn overloaded(health: u32) -> bool {
     health & proto::HealthFlag::Overloaded as u32 != 0
 }
 
-/// The store's row of the wire's, the standby's half of `row`: every fact
-/// the wire's row tells, as told, the admission instant `now` less the age
-/// the row crossed with. Of a pairing descriptor the wire's row tells the
-/// bootstrap port alone. The one fact it does not tell, the store's typed
-/// descriptor, stands at the store's default: no call states it in this
-/// build.
-///
-/// A value this build cannot hold (a status, a role, a scope or an encode
-/// handoff it does not know, a count past the store's width) is refused by
-/// its path: a standby that guessed would hold another row than its
-/// leader's. A fact's text is read as told, an encode offer's connector as
-/// a URL, a model id, a zone and a label are: the leader's store took it,
-/// and the reader asks no second rule of it.
+/// Subtract the admission age in milliseconds from `now`, falling back to `now` on underflow.
+/// Accept the leader's URL, model, zone and label text without a second validation.
+/// The wire's `PairingDescriptor` carries only the bootstrap port. No controller call
+/// supplies the store's typed descriptor, so leave it at its default.
 pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRow, Refused> {
     use proto::reachability::Scope;
     let status = told_status(told.status).ok_or_else(|| unknown("row.status"))?;
@@ -185,10 +154,8 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
         .health_policy
         .as_ref()
         .ok_or_else(|| unknown("row.health_policy"))?;
-    // Of a descriptor the leader tells the bootstrap port alone ([`row`]):
-    // one that tells more is of a build this one does not follow. A number
-    // the contract reserves is no field: the generated reader passes over
-    // it, so a row that states one reads as the row of its port alone.
+    // Reject extra decoded pairing data. The generated reader skips reserved field
+    // numbers, so those leave only the port to check.
     let port = told
         .pairing
         .as_ref()
@@ -259,8 +226,7 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
             .unwrap_or_default(),
         priority: told.priority,
         drain_settle_secs: told.drain_settle_secs,
-        // A number this build does not know reads as none found: the
-        // row's worker is dialed over HTTP/1.1.
+        // Unknown versions default to HTTP/1.1 on cleartext HTTP. HTTPS negotiates.
         http_version: match told.http_version() {
             proto::HttpVersion::Unspecified => HttpVersion::Unknown,
             proto::HttpVersion::Http11 => HttpVersion::Http11,
@@ -288,12 +254,9 @@ pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRo
     })
 }
 
-/// [`told_row`] as a gateway's watcher takes a row of its controller's:
-/// the row keeps the number the controller told of its runtime over its
-/// transport ([`WorkerFacts::wire_number`]), and zero where it told none.
-/// A request held to one runtime and transport is asked by that number.
-/// A standby reads no such number into its row: a controller derives it
-/// where it tells a row and where it decides.
+/// Unlike a standby, the watcher keeps the controller's [`WorkerFacts::wire_number`]
+/// (zero if absent) for requests restricted to a runtime and transport. The controller
+/// derives it when sending a row or deciding.
 #[cfg(feature = "follower")]
 pub(crate) fn followed_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRow, Refused> {
     let mut row = told_row(told, now)?;
@@ -301,9 +264,7 @@ pub(crate) fn followed_row(told: &proto::WorkerRow, now: Instant) -> Result<Work
     Ok(row)
 }
 
-/// [`told_change`] as a gateway's watcher takes an event of its
-/// controller's: the row the event tells keeps the number the controller
-/// told with it ([`followed_row`]).
+/// Apply the [`followed_row`] rule to any row returned by [`told_change`].
 #[cfg(feature = "follower")]
 pub(crate) fn followed_change(
     told: &proto::WorkerEvent,
@@ -321,10 +282,8 @@ pub(crate) fn followed_change(
     Ok((epoch, change, row))
 }
 
-/// A membership event of the leader's stream as a standby's store takes it
-/// ([`crate::store::MemoryStore::follow`]): the epoch, the change, and the
-/// row the write left where the event tells one. A resize crosses as a
-/// relabel; the store reads which it was from the widths.
+/// Return the epoch, change and any resulting row for [`crate::store::MemoryStore::follow`].
+/// A resize travels as a relabel. The store distinguishes them by their widths.
 pub(crate) fn told_change(
     told: &proto::WorkerEvent,
     now: Instant,
@@ -368,15 +327,13 @@ pub(crate) fn told_change(
                 None,
             )
         }
-        // The answer of a registration that states several ranks: no watch
-        // tells it, and a reader lets the stream go by its name.
+        // A multi-rank registration reply has no place on a watch. Abandon that stream.
         Some(Event::Ranks(_)) => {
             return Err(refused(
                 "membership.ranks",
                 "a registration's answer rides no watch",
             ));
         }
-        // A watch's own cases, and one this build does not know.
         Some(Event::Snapshot(_) | Event::Needs(_) | Event::SnapshotRequired(_)) | None => {
             return Err(unknown("membership.event"));
         }

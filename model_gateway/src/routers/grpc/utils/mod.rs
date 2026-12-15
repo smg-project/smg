@@ -1,5 +1,12 @@
 //! Shared utilities for gRPC routers.
 
+use std::{collections::VecDeque, sync::Arc};
+
+use llm_tokenizer::{stop::StopSequenceDecoder, traits::Tokenizer};
+use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent};
+
+use super::proto_wrapper::{ProtoGenerateComplete, ProtoGenerateStreamChunk, ProtoOutputLogProbs};
+
 mod chat_utils;
 pub(crate) mod isolation;
 mod logprobs;
@@ -50,13 +57,273 @@ pub use parsers::{
 };
 pub(crate) use parsers::{
     chat_reasoning_starts_in_rendered_prefill_for, messages_reasoning_starts_in_prefill_for,
-    ModelNames, Names, TagVocabulary, WorkerDecoding,
+    messages_user_thinking_for, resolve_user_thinking, ModelNames, Names, TagVocabulary,
+    WorkerDecoding,
 };
 pub(crate) use pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadRendezvous};
 #[cfg(test)]
 pub(crate) use prepared_tools::{forced_calls, prepare_tools, SERIAL as PREPARED_TOOLS_SERIAL};
 pub(crate) use prepared_tools::{ForcedCallKey, ForcedCalls, KeptCall};
 pub(crate) use stream_failure::{choice_mut, send_stream_failure, StreamFailure, StreamSource};
+
+pub(crate) enum StreamLogprobs<'a> {
+    View(ProtoOutputLogProbs<'a>),
+    Rows(Vec<ChatLogProbsContent>),
+}
+
+impl StreamLogprobs<'_> {
+    pub(crate) fn into_chat(
+        self,
+        tokenizer: &Arc<dyn Tokenizer>,
+        top: Option<u32>,
+    ) -> ChatLogProbs {
+        match self {
+            Self::View(view) => convert_proto_to_openai_logprobs(view, tokenizer, top),
+            Self::Rows(rows) => ChatLogProbs::Detailed {
+                content: Some(rows),
+                refusal: None,
+            },
+        }
+    }
+}
+
+/// A possible opener can hide a stop until a later chunk rules it out.
+/// Keep only the scores still waiting for that decision, in token order.
+#[derive(Default)]
+pub(crate) struct PendingLogprobs {
+    rows: Vec<(usize, ChatLogProbsContent)>,
+}
+
+impl PendingLogprobs {
+    /// A row is published only if it matches a token of its own chunk, once
+    /// that token is resolved. A chunk resolved whole, with nothing waiting
+    /// and one row per token in order, sends its list as received.
+    pub(crate) fn read<'a>(
+        &mut self,
+        chunk: &'a ProtoGenerateStreamChunk,
+        prior: usize,
+        decoder: &StopSequenceDecoder,
+        engine_stop_ids: &[u32],
+        tokenizer: &Arc<dyn Tokenizer>,
+        top: Option<u32>,
+    ) -> Option<StreamLogprobs<'a>> {
+        let Some(view) = chunk.output_logprobs() else {
+            return self.release(decoder);
+        };
+        let ids = chunk.token_ids();
+        if self.rows.is_empty()
+            && !decoder.is_stopped()
+            && decoder.tokens_resolved() >= prior + ids.len()
+            && view
+                .positions()
+                .map(|score| score.token_id)
+                .eq(ids.iter().copied())
+        {
+            return Some(StreamLogprobs::View(view));
+        }
+        let requested = Some(requested_alternatives(top));
+        let decode = token_decoder(tokenizer);
+        let mut positions = scored_positions(ids, view, prior, |id| {
+            decoder.stops_on_id(id) || engine_stop_ids.contains(&id)
+        });
+        if decoder.is_stopped() {
+            let kept = decoder.tokens_resolved().saturating_sub(prior);
+            positions.truncate(positions.partition_point(|&(_, at)| at < kept));
+        }
+        let mut rows = Vec::with_capacity(positions.len());
+        for &(row, _) in &positions {
+            logprobs::push_chat_rows(&mut rows, view, row..row + 1, requested, &decode);
+        }
+        let tokens = positions.iter().map(|&(_, at)| prior + at + 1);
+        self.rows.extend(tokens.zip(rows));
+        self.release(decoder)
+    }
+
+    pub(crate) fn release(
+        &mut self,
+        decoder: &StopSequenceDecoder,
+    ) -> Option<StreamLogprobs<'static>> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let through = decoder.tokens_resolved();
+        let count = self.rows.partition_point(|(at, _)| *at <= through);
+        let ready = (count != 0)
+            .then(|| StreamLogprobs::Rows(self.rows.drain(..count).map(|(_, row)| row).collect()));
+        if decoder.is_stopped() {
+            self.rows.clear();
+        }
+        ready
+    }
+}
+
+// A chunk's scores are its last run of rows equal to its IDs. TokenSpeed's
+// gRPC list is cut from a running list by count, so after a choice's first
+// chunk any other cut may hold earlier chunks' rows that IDs cannot tell
+// apart, and none is published. Any other list scores its own chunk and
+// follows the IDs in order, a repeated ID taking its last position. A last
+// stop ID no ID of the chunk takes scored a trimmed stop and is never published.
+fn scored_positions(
+    ids: &[u32],
+    scores: ProtoOutputLogProbs<'_>,
+    prior: usize,
+    stops_on: impl Fn(u32) -> bool,
+) -> Vec<(usize, usize)> {
+    let id_at = |row| scores.position(row).map(|score| score.token_id);
+    let whole_run = (0..=scores.len().saturating_sub(ids.len()))
+        .rev()
+        .find(|&start| {
+            ids.iter()
+                .enumerate()
+                .all(|(at, &id)| id_at(start + at) == Some(id))
+        });
+    if let Some(start) = whole_run {
+        return (0..ids.len()).map(|at| (start + at, at)).collect();
+    }
+    if prior > 0 && matches!(scores, ProtoOutputLogProbs::TokenSpeed(_)) {
+        return Vec::new();
+    }
+    let tail_end = match scores.len().checked_sub(1) {
+        Some(last) if id_at(last).is_some_and(|id| stops_on(id) && !ids.contains(&id)) => last,
+        _ => scores.len(),
+    };
+    let mut unmatched = ids.iter().enumerate().rev();
+    let mut found: Vec<_> = (0..tail_end)
+        .rev()
+        .map_while(|row| {
+            let id = id_at(row)?;
+            let (at, _) = unmatched.find(|&(_, &token)| token == id)?;
+            Some((row, at))
+        })
+        .collect();
+    found.reverse();
+    found
+}
+
+/// Like the engine, bill the whole chunk containing the stop. Publish only
+/// through the earliest possible match and count later chunks as tail once.
+#[derive(Default)]
+pub(crate) struct ChunkEnds {
+    latest: ChunkEnd,
+    unresolved: VecDeque<ChunkEnd>,
+    left_out: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ChunkEnd {
+    // Decoder positions and the abort tail count actual IDs, even on cumulative streams.
+    tokens: usize,
+    prompt: u32,
+    cached: u32,
+    completion: u32,
+    reasoning: u32,
+    /// Accepted and drafted speculative tokens, which only a Complete reports.
+    predictions: (u32, u32),
+}
+
+impl ChunkEnd {
+    pub(crate) fn input(self) -> (u32, u32) {
+        (self.prompt, self.cached)
+    }
+
+    pub(crate) fn output(self) -> (u32, u32) {
+        (self.completion, self.reasoning)
+    }
+
+    pub(crate) fn predictions(self) -> (u32, u32) {
+        self.predictions
+    }
+}
+
+impl ChunkEnds {
+    pub(crate) fn read(
+        &mut self,
+        chunk: &ProtoGenerateStreamChunk,
+        completion: u32,
+        decoder: &StopSequenceDecoder,
+        tail: &mut u64,
+    ) -> Option<ChunkEnd> {
+        if !decoder.rests_string_stops() && !decoder.is_stopped() {
+            return None;
+        }
+        let mut current = ChunkEnd {
+            tokens: self.latest.tokens + chunk.token_ids().len(),
+            prompt: chunk.prompt_tokens(),
+            cached: chunk.cached_tokens(),
+            completion,
+            reasoning: chunk.reasoning_tokens(),
+            predictions: (0, 0),
+        };
+        if !decoder.rests_string_stops() {
+            return Some(current);
+        }
+        // A worker's running count can lag the IDs it has already sent.
+        current.completion = completion.max(current.tokens as u32);
+        let resolved = decoder.tokens_resolved();
+        // An empty chunk cannot introduce a second end at the same token.
+        if self.latest.tokens >= resolved
+            && self.latest.tokens > self.unresolved.back().map_or(0, |end| end.tokens)
+        {
+            self.unresolved.push_back(self.latest);
+        }
+        self.latest = current;
+        Some(self.through(resolved, decoder.matched_stop().is_some(), tail))
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        decoder: &StopSequenceDecoder,
+        tail: &mut u64,
+    ) -> Option<ChunkEnd> {
+        let matched = decoder.matched_stop().is_some();
+        if !decoder.rests_string_stops() || (!matched && self.unresolved.is_empty()) {
+            return None;
+        }
+        Some(self.through(decoder.tokens_resolved(), matched, tail))
+    }
+
+    /// What a matched stop settles at once the Complete arrives: output
+    /// through the stop's chunk, never fewer than its IDs, with the Complete's
+    /// prompt and cache counts. The Complete's reasoning and prediction counts
+    /// stand too unless it counted output past that chunk.
+    pub(crate) fn settle(&self, through: ChunkEnd, complete: &ProtoGenerateComplete) -> ChunkEnd {
+        // A delta stream's Complete counts only its last delta.
+        let past = self.left_out
+            || (!complete.chunk_semantics().is_delta()
+                && complete.completion_tokens() > through.completion);
+        let mut settled = ChunkEnd {
+            prompt: complete.prompt_tokens(),
+            cached: complete.cached_tokens(),
+            ..through
+        };
+        if !past {
+            settled.reasoning = complete.reasoning_tokens();
+            settled.predictions = (
+                complete.spec_accepted_tokens(),
+                complete.spec_draft_tokens(),
+            );
+        }
+        settled
+    }
+
+    fn through(&mut self, resolved: usize, matched: bool, tail: &mut u64) -> ChunkEnd {
+        while self
+            .unresolved
+            .front()
+            .is_some_and(|end| end.tokens < resolved)
+        {
+            self.unresolved.pop_front();
+        }
+        let through = self.unresolved.front().copied().unwrap_or(self.latest);
+        if matched {
+            *tail += (self.latest.tokens - through.tokens) as u64;
+            self.left_out |= self.latest.tokens > through.tokens;
+            self.latest = through;
+            self.unresolved.clear();
+        }
+        through
+    }
+}
 
 /// The most tokens of a whole output decoded between two yields of
 /// [`decode_in_chunks`]. Measured on one runtime thread of a release build
@@ -109,7 +376,7 @@ pub(crate) async fn in_chunks<E>(
 pub(crate) fn warn_detokenize_recoveries(
     request_id: &str,
     index: u32,
-    decoder: &llm_tokenizer::StopSequenceDecoder,
+    decoder: &StopSequenceDecoder,
 ) {
     let recoveries = decoder.prefix_mismatches();
     if recoveries > 0 {

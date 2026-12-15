@@ -47,7 +47,7 @@ use super::{
     },
     regular::{
         stages::decisions::scoring::{DecisionPrompt, DecisionScoring},
-        symphony::{PromptReplay, Reading},
+        symphony::{PromptReplay, Reading, StopRest},
     },
     spec::{MessagesTools, ResponseSpec},
     utils::{Names, ParserResolver, WorkerDecoding},
@@ -1318,10 +1318,10 @@ pub(crate) struct ResponseState {
     /// Stop sequence decoder
     pub stop_decoder: Option<StopSequenceDecoder>,
 
-    /// String stops the engine will never match, reported by
-    /// `BackendClient::finalize_generate_request` during request building.
-    /// Response processing must trim these from output text; empty when the
-    /// engine matches stops server-side.
+    /// When set, the gateway matches string stops only outside thoughts.
+    pub stop_rest: Option<Arc<StopRest>>,
+
+    /// Stops removed by `BackendClient::finalize_generate_request`. Decoders read the request.
     pub router_stop_obligations: Vec<String>,
 
     /// Derived skip_special_tokens for streaming (set in preparation, read in response_processing).
