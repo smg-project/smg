@@ -4302,7 +4302,15 @@ fn sentencepiece_file(
         .collect::<Vec<_>>()
         .join(",");
     let merges_text: Vec<String> = list.iter().map(|(a, b)| format!("{a} {b}")).collect();
-    let file = serde_json::json!({
+    let file = sentencepiece_json(&vocab_text, &merges_text);
+    (file, vocab, list)
+}
+
+/// A Llama-class sentencepiece `tokenizer.json` with the given vocabulary
+/// entries and merges.
+#[cfg(not(feature = "tokenizers-v1"))]
+fn sentencepiece_json(vocab_text: &str, merges_text: &[String]) -> String {
+    serde_json::json!({
         "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
         "normalizer": {"type": "Sequence", "normalizers": [
             {"type": "Prepend", "prepend": "\u{2581}"},
@@ -4321,18 +4329,18 @@ fn sentencepiece_file(
     .replace(
         "\"VOCAB\"",
         &format!("{{{vocab_text}}},\"merges\":{}", Value::from(merges_text)),
-    );
-    (file, vocab, list)
+    )
 }
 
-/// A sentencepiece file's load seeds every entry with the ids main's road
-/// seeds it with (the merge of its characters over the table, read from the
-/// library's own model of the same file), whether the load walks the merges
-/// or not; it walks them on a vocabulary with one spelling an id and every id
-/// below its length, and on no other (an alias on a product or on a
-/// character's token, holes and an id past the length). Each entry the walk
-/// proves is seeded as itself on main's road, and a list in learned order
-/// proves some. `count` files a departure.
+/// A sentencepiece file's load walks the merges on a dense vocabulary with
+/// one spelling an id and every id below its length, and on no other (an
+/// alias on a product or on a character's token, or holes). For every dense
+/// kind, every entry is seeded with the ids main's road seeds it with (the
+/// merge of its characters over the table, read from the library's model of
+/// the same file), every proven entry is seeded as itself on main's road,
+/// and a list in learned order proves some. For alias and hole kinds, no
+/// walk runs and representative encoded ids match the library's model.
+/// `count` files a departure.
 #[cfg(not(feature = "tokenizers-v1"))]
 fn assert_sentencepiece_loads_seed_as_main(count: usize) {
     use SentencepieceFile::*;
@@ -4366,41 +4374,76 @@ fn assert_sentencepiece_loads_seed_as_main(count: usize) {
                 usize::from(one_spelling_an_id),
                 "{kind:?} {round}: walks"
             );
+            let reference = tokenizers::Tokenizer::from_file(path).expect("the library loads it");
             if !one_spelling_an_id {
-                // Not walked: the load runs main's seed. (The library's own
-                // model of such a file reads an id's spelling back as either
-                // alias, and the direct path declines it.)
+                // Not walked: the load runs main's seed. Compare encoded ids
+                // against the library rather than reverse-lookup seed entries
+                // (an aliased id has two spellings).
+                let aliases: Vec<String> = vocab
+                    .keys()
+                    .filter(|token| token.starts_with("QQ"))
+                    .cloned()
+                    .collect();
+                let products: Vec<String> = list
+                    .iter()
+                    .take(40)
+                    .map(|(a, b)| {
+                        let joined = format!("{a}{b}");
+                        joined
+                            .strip_prefix(WORD_MARKER)
+                            .unwrap_or(&joined)
+                            .replace(WORD_MARKER, " ")
+                    })
+                    .collect();
+                let joined_products = products
+                    .iter()
+                    .take(12)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let joined_aliases = aliases.join(" ");
+                for text in aliases
+                    .iter()
+                    .chain(products.iter())
+                    .chain([&joined_aliases, &joined_products])
+                {
+                    let ours =
+                        crate::traits::Encoder::encode(&tokenizer, text, false).expect("encodes");
+                    let theirs = reference.encode(text.as_str(), false).expect("encodes");
+                    assert_eq!(
+                        ours.token_ids(),
+                        theirs.get_ids(),
+                        "{kind:?} {round}: {text:?}"
+                    );
+                }
                 continue;
             }
-            let reference = tokenizers::Tokenizer::from_file(path).expect("the library loads it");
             let main = seeded(&reference);
             assert_eq!(native.seed.len(), main.seed.len(), "{kind:?} {round}");
             // What the load's walk proves of the file's merges: each proven
             // entry is seeded as itself on main's road too, and a list in
             // learned order proves some.
-            if one_spelling_an_id {
-                let pairs: Vec<[u32; 3]> = list
-                    .iter()
-                    .map(|(a, b)| [vocab[a], vocab[b], vocab[&format!("{a}{b}")]])
-                    .collect();
-                let proven =
-                    NativeEncoder::proven_entries(chars.table(), Some(chars), &pairs, vocab.len());
-                let mut held = 0;
-                for (entry, &id) in &vocab {
-                    if proven.holds(id) {
-                        held += 1;
-                        // A proven entry past the key's length is not seeded.
-                        let Some(key) = CharSymbols::entry_key(entry) else {
-                            continue;
-                        };
-                        let mut mains = Vec::new();
-                        assert!(main.seed.ids_into(key, &mut mains));
-                        assert_eq!(mains, [id], "{kind:?} {round}: {entry:?} proven");
-                    }
+            let pairs: Vec<[u32; 3]> = list
+                .iter()
+                .map(|(a, b)| [vocab[a], vocab[b], vocab[&format!("{a}{b}")]])
+                .collect();
+            let proven =
+                NativeEncoder::proven_entries(chars.table(), Some(chars), &pairs, vocab.len());
+            let mut held = 0;
+            for (entry, &id) in &vocab {
+                if proven.holds(id) {
+                    held += 1;
+                    // A proven entry past the key's length is not seeded.
+                    let Some(key) = CharSymbols::entry_key(entry) else {
+                        continue;
+                    };
+                    let mut mains = Vec::new();
+                    assert!(main.seed.ids_into(key, &mut mains));
+                    assert_eq!(mains, [id], "{kind:?} {round}: {entry:?} proven");
                 }
-                if matches!(kind, Learned | Unlisted) {
-                    assert!(held > 0, "{kind:?} {round}: nothing proven");
-                }
+            }
+            if matches!(kind, Learned | Unlisted) {
+                assert!(held > 0, "{kind:?} {round}: nothing proven");
             }
             for entry in vocab.keys() {
                 let Some(key) = CharSymbols::entry_key(entry) else {
@@ -4481,25 +4524,7 @@ fn a_sentencepiece_load_walks_from_whole_sample_merges_and_not_below() {
             .collect::<Vec<_>>()
             .join(",");
         let merges_text: Vec<String> = list.iter().map(|(a, b)| format!("{a} {b}")).collect();
-        let file = serde_json::json!({
-            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
-            "normalizer": {"type": "Sequence", "normalizers": [
-                {"type": "Prepend", "prepend": "\u{2581}"},
-                {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"}]},
-            "pre_tokenizer": null, "post_processor": null,
-            "decoder": {"type": "Sequence", "decoders": [
-                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
-                {"type": "ByteFallback"}, {"type": "Fuse"},
-                {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
-            "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>",
-                "continuing_subword_prefix": null, "end_of_word_suffix": null,
-                "fuse_unk": true, "byte_fallback": true, "vocab": "VOCAB"}
-        })
-        .to_string()
-        .replace(
-            "\"VOCAB\"",
-            &format!("{{{vocab_text}}},\"merges\":{}", Value::from(merges_text)),
-        );
+        let file = sentencepiece_json(&vocab_text, &merges_text);
         let dir = tempfile::TempDir::new().expect("a folder");
         let path = dir.path().join("tokenizer.json");
         std::fs::write(&path, file).expect("written");

@@ -1327,7 +1327,9 @@ fn the_sentencepiece_seed_takes_a_proven_entrys_ids_from_the_proof() {
     let (mut symbols, mut ids) = (Vec::new(), Vec::new());
     chars.merge("abcd", &mut symbols, &mut ids);
     assert_ne!(ids, [id], "abcd does not merge whole");
-    let every = WholeTokens(vec![u64::MAX; size.div_ceil(64)].into_boxed_slice());
+    let mut bits = vec![0u64; size.div_ceil(64)];
+    bits[id as usize / 64] |= 1 << (id % 64);
+    let only_abcd = WholeTokens(bits.into_boxed_slice());
     let seeded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         super::super::NativeEncoder::vocabulary_seed_proven::<true>(
             &model,
@@ -1335,7 +1337,7 @@ fn the_sentencepiece_seed_takes_a_proven_entrys_ids_from_the_proof() {
             &bytes_char_array(),
             chars.table(),
             Some(&chars),
-            &every,
+            &only_abcd,
             std::time::Instant::now(),
         )
     }));
@@ -1346,10 +1348,8 @@ fn the_sentencepiece_seed_takes_a_proven_entrys_ids_from_the_proof() {
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .unwrap_or_default();
-            assert!(
-                message.contains("proven but not the merge of its symbols"),
-                "{message}"
-            );
+            let expected = format!("entry {id} proven but not the merge of its symbols");
+            assert!(message.contains(&expected), "{message}");
         }
         Ok((seed, _, _)) => {
             let key = super::super::short_pieces::ShortPieceKey::of(b"abcd").expect("a key");
