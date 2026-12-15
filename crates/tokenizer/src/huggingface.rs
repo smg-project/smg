@@ -4648,12 +4648,21 @@ fn apply_deepseek_v4(
     // `developer` message is a system message, the request's tools ride on
     // the first system message, and a JSON `response_format` is a system
     // message of its own after the leading ones (`deepseek_api_request`).
-    let mut msgs: Vec<serde_json::Value> = messages.to_vec();
-    developer_as_system(&mut msgs);
+    // The conversation is borrowed unless the request changes it, as it was
+    // before these rewrites: a copy is made only for a developer message, the
+    // request's tools or a response format.
+    let mut msgs: Cow<'_, [serde_json::Value]> = Cow::Borrowed(messages);
+    if messages
+        .iter()
+        .any(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("developer"))
+    {
+        developer_as_system(msgs.to_mut());
+    }
     if let Some(with_tools) = inject_tools_into_messages(&msgs, params.tools) {
-        msgs = with_tools;
+        msgs = Cow::Owned(with_tools);
     }
     if let Some(format) = deepseek_api_response_format(params) {
+        let msgs = msgs.to_mut();
         let text = match format {
             DeepseekResponseFormat::JsonObject => DEEPSEEK_V4_JSON_OBJECT_PROMPT.to_string(),
             DeepseekResponseFormat::JsonSchema(schema) => format!(
