@@ -626,6 +626,9 @@ impl GossipController {
                         return Err(failed);
                     };
                     let mut members = read_state.read().clone();
+                    if probe.failure_voided(&members, &self.self_name) {
+                        return Err(failed);
+                    }
 
                     // Broadcast only the unreachable node's status is enough.
                     match members.remove(peer_name) {

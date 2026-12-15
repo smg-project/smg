@@ -1039,6 +1039,32 @@ fn a_waiting_namesake_takes_the_name_at_its_latest_sight_once_the_holder_is_gone
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A handover leaves a peer's newer discovery at a socket neither pod was seen at.
+#[test]
+fn a_handover_leaves_a_peers_discovery_at_another_socket() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let state = table_with_this_gateway_at("10.9.0.9:7000");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    for event in [Apply(blue.clone()), Apply(not_ready(green))] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let discovery = NodeState {
+        name: "r1".into(),
+        address: "10.1.0.3:7100".into(),
+        status: NodeStatus::Alive as i32,
+        version: 9,
+        metadata: HashMap::from([("discovered".to_owned(), Vec::new())]),
+    };
+    state
+        .write()
+        .insert(discovery.name.clone(), discovery.clone());
+    routers.apply_router_event(&Delete(blue), &config, &table, 7000);
+    assert_eq!(state.read()["r1"], discovery);
+}
+
 /// This gateway's own pod is never written, so it holds no name a namesake waits for,
 /// also when first listed before it has an IP.
 #[test]

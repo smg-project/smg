@@ -630,13 +630,14 @@ impl PodSight {
         }
     }
 
-    /// Whether the pod's end reaches a discovery at `address`: a socket of its sight or
-    /// `carried`. With neither, a deletion or replacement reaches it, as the watch knows
-    /// no socket of the pod to tell it from, but a termination, which carries the pod's
-    /// own, does not.
-    fn ends(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> bool {
+    /// Whether the pod's write reaches a discovery at `address`: a socket of its sight or
+    /// the one the write carries. With neither, a deletion or replacement reaches it, as
+    /// the watch knows no socket of the pod to tell it from, but a termination, which
+    /// carries the pod's own, does not.
+    fn reaches(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> bool {
         let (carried, terminating) = match write {
             Write::Terminating { socket, .. } => (socket.as_deref(), true),
+            Write::NotReady { socket, .. } => (socket.as_deref(), false),
             _ => (None, false),
         };
         let address = held.address.as_str();
@@ -984,6 +985,29 @@ impl<'a> Probe<'a> {
         (matches!(self.source, ProbeSource::Member) && is_live(self.target)).then_some(self.target)
     }
 
+    /// Whether a pod's end since the dial, at the dialed socket or under the probed name,
+    /// voids this probe's failure as it would its reply.
+    pub(crate) fn failure_voided(
+        &self,
+        table: &BTreeMap<String, NodeState>,
+        self_name: &str,
+    ) -> bool {
+        self.outlived(table, self_name, [self.target.name.as_str(); 2])
+    }
+
+    /// Whether a pod ended at the dialed socket or under one of `names` since the dial.
+    fn outlived(
+        &self,
+        table: &BTreeMap<String, NodeState>,
+        self_name: &str,
+        names: [&str; 2],
+    ) -> bool {
+        let ends_at_dial = self.members.get(self_name).map_or(0, |own| own.pod_ends);
+        table
+            .get(self_name)
+            .is_some_and(|own| pod_ended_since(own, ends_at_dial, &self.target.address, names))
+    }
+
     fn unchanged(&self, member: &NodeState) -> bool {
         self.members.get(&member.name).is_some_and(|seen| {
             seen.address == member.address
@@ -1005,7 +1029,6 @@ impl<'a> Probe<'a> {
         answer: &NodeUpdate,
     ) -> bool {
         let target = self.target;
-        let ends_at_dial = self.members.get(self_name).map_or(0, |own| own.pod_ends);
         let answered_as = answer.name.as_str();
         // Only an `Alive` answer can retire the probed target as an alias, so only it must
         // postdate the target's end too.
@@ -1014,10 +1037,7 @@ impl<'a> Probe<'a> {
             Some(probed) => [probed.name.as_str(), answered_as],
             None => [answered_as; 2],
         };
-        if table
-            .get(self_name)
-            .is_some_and(|own| pod_ended_since(own, ends_at_dial, &target.address, names))
-        {
+        if self.outlived(table, self_name, names) {
             return false;
         }
         if let Some(held) = table.get(&answer.name).filter(|held| !self.unchanged(held)) {
@@ -1246,7 +1266,7 @@ fn keep_held_alias(held: Option<&NodeState>, entry: &mut NodeState) {
 fn pod_ended(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> Option<NodeState> {
     let replaced = matches!(write, Write::Replaced(_));
     let ends = if is_discovered(held) {
-        PodSight::ends(own, held, write)
+        PodSight::reaches(own, held, write)
     } else {
         !replaced && is_live(held)
     };
@@ -1332,9 +1352,15 @@ fn ruled(
             };
             newer(table, own, &entry)?
         }
-        Write::NotReady { .. } => {
-            let held = held
-                .filter(|held| matches!(status_of(held), NodeStatus::Init | NodeStatus::Alive))?;
+        // Given a socket, a discovery away from it and every socket the watch saw the pod
+        // at is another pod's.
+        Write::NotReady { socket, .. } => {
+            let held = held.filter(|held| {
+                matches!(status_of(held), NodeStatus::Init | NodeStatus::Alive)
+                    && (socket.is_none()
+                        || !is_discovered(held)
+                        || PodSight::reaches(own, held, write))
+            })?;
             NodeState {
                 status: NodeStatus::Suspected as i32,
                 version: held.version.saturating_add(1),
