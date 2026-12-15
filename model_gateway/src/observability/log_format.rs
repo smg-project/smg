@@ -1,5 +1,5 @@
-//! With file and line numbers enabled, [`JsonLine`] matches `tracing_subscriber`'s
-//! `flatten_event` output byte for byte. [`TextLine`] matches the full format with ANSI on
+//! With file and line numbers enabled in `tracing_subscriber`, [`JsonLine`] matches
+//! `flatten_event` output byte for byte and [`TextLine`] matches the full format with ANSI on
 //! or off except for escaping. When sanitizing, escape CR and LF in values to keep events
 //! on one line and extend stock message and error escaping to other fields.
 //!

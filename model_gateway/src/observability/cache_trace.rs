@@ -237,8 +237,8 @@ fn encode_capped(mut value: Value, cap: Option<usize>) -> String {
     encoded
 }
 
-/// Keep the decision record. Replace each selection's candidate, score and gate lists with
-/// their lengths so a capped line still shows how much was omitted.
+/// Keep the decision record and mark it `capped`. Replace each selection's candidate, score
+/// and gate lists with counts under `elided`. Drop top-level gate lists without counting them.
 fn compact(value: &mut Value) {
     const LISTS: [&str; 3] = ["candidates", "scores", "gates"];
     if let Some(selections) = value.get_mut("selections").and_then(Value::as_array_mut) {

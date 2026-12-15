@@ -438,7 +438,7 @@ fn build_workspace_filter(level_filter: &str) -> String {
 
 type FilterLayer = Box<dyn Layer<Registry> + Send + Sync + 'static>;
 
-/// Validate with `EnvFilter` first. Use `Targets` only where the parsers agree.
+/// Callers must validate with `EnvFilter` first. Use `Targets` only where the parsers agree.
 /// Strip empty items as `EnvFilter` does. `Targets` treats them as match-all TRACE.
 /// Fall back for span or field syntax (literal targets in `Targets`) and empty levels
 /// (`target=` means TRACE in `EnvFilter` and ERROR in `Targets`).

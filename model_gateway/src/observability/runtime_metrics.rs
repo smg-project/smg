@@ -7,8 +7,8 @@
 //! A near-zero park rate with a high busy ratio suggests sustained overload.
 //! Compare `smg_tokio_workers` with the intended `TOKIO_WORKER_THREADS`.
 //!
-//! SMG builds without `tokio_unstable`. Busy duration is stable on 64-bit targets. Tokio 1.52
-//! requires unstable builder support for poll-time histograms. Enabling one would cost about
+//! SMG builds without `tokio_unstable`. Busy duration is stable on 64-bit targets. Tokio's
+//! builder requires `tokio_unstable` for poll-time histograms. Enabling one would cost about
 //! two `Instant::now()` calls per task poll, so it must be opt-in.
 
 use std::{
