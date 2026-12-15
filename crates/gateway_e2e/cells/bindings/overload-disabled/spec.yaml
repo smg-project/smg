@@ -1,0 +1,12 @@
+# Every request goes to one of two workers in turn, among those under the
+# host's overload thresholds. The binding switches those thresholds off,
+# so they veto no worker, and nothing is left to shed.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+    overload: { enabled: false, shed_when_all_vetoed: true }
