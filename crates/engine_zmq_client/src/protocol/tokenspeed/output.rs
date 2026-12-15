@@ -453,9 +453,9 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
                 && rate >= 0.
                 && (tokens == 0. || rate > 0.) => {}
         _ => {
-            return Err(serde::de::Error::custom(
-                "invalid estimated prefill work or decay rate",
-            ))
+            // An unusable routing estimate must not discard token outputs or finishes.
+            batch.estimated_running_prefill_tokens = None;
+            batch.estimated_prefill_token_rate = None;
         }
     }
     Ok(batch)
@@ -978,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn prefill_work_survives_load_only_frames_and_rejects_invalid_pairs() {
+    fn prefill_work_survives_load_only_frames_and_invalid_pairs_preserve_outputs() {
         let mut names = BASE_COLUMN_NAMES.to_vec();
         names.extend([
             FINISHED_STATUS_CODES,
@@ -989,13 +989,10 @@ mod tests {
             ESTIMATED_PREFILL_TOKEN_RATE,
         ]);
         let layout = layout_of(&names);
-        for (work, rate, valid) in [
-            (Some(3_000_000_000.), Some(8000.), true),
-            (Some(0.), Some(0.), true),
-            (None, None, true),
-            (Some(-1.), Some(8000.), false),
-            (Some(1.), None, false),
-            (Some(f64::NAN), Some(8000.), false),
+        for (work, rate) in [
+            (Some(3_000_000_000.), Some(8000.)),
+            (Some(0.), Some(0.)),
+            (None, None),
         ] {
             let batch = BatchTokenIDOutSlim {
                 estimated_running_prefill_tokens: work,
@@ -1004,14 +1001,24 @@ mod tests {
                 ..Default::default()
             };
             let bytes = rmp_serde::to_vec(&batch).unwrap();
-            let decoded = decode_slim_batch(&bytes, &layout);
-            assert_eq!(decoded.is_ok(), valid);
-            if valid {
-                let decoded = decoded.unwrap();
-                assert_eq!(decoded.estimated_running_prefill_tokens, work);
-                assert_eq!(decoded.estimated_prefill_token_rate, rate);
-                assert!(decoded.into_outputs().unwrap().is_empty());
-            }
+            assert_eq!(decode_slim_batch(&bytes, &layout).unwrap(), batch);
+        }
+        for (work, rate) in [
+            (Some(-1.), Some(8000.)),
+            (Some(1.), Some(-1.)),
+            (Some(1.), None),
+            (None, Some(8000.)),
+            (Some(f64::NAN), Some(8000.)),
+            (Some(1.), Some(f64::INFINITY)),
+            (Some(1.), Some(0.)),
+        ] {
+            let batch = BatchTokenIDOutSlim {
+                estimated_running_prefill_tokens: work,
+                estimated_prefill_token_rate: rate,
+                ..vector_batch()
+            };
+            let bytes = rmp_serde::to_vec(&batch).unwrap();
+            assert_eq!(decode_slim_batch(&bytes, &layout).unwrap(), vector_batch());
         }
     }
 

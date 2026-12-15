@@ -6042,6 +6042,7 @@ async fn a_sign_of_progress_noted_outside_the_wire_ends_the_silence_like_an_outp
 #[tokio::test]
 async fn with_no_prefill_allowance_a_long_prompt_is_given_up_on_at_the_window() {
     let (client, mut engine, _ns) = connect().await;
+    let mut updates = client.load_updates();
     let window = Duration::from_millis(400);
     client.set_silence_death_timeout(window);
     client.set_prefill_tokens_per_sec(0);
@@ -6060,6 +6061,10 @@ async fn with_no_prefill_allowance_a_long_prompt_is_given_up_on_at_the_window() 
     let elapsed = started.elapsed();
     assert!(elapsed >= window && elapsed < 3 * window, "{elapsed:?}");
     assert!(!client.is_alive());
+    tokio::time::timeout(TIMEOUT, updates.changed())
+        .await
+        .expect("watchdog wakes load subscribers")
+        .expect("client still owns the sender");
 }
 
 /// A long prompt withdrawn mid-prefill (its client gave up on it) leaves

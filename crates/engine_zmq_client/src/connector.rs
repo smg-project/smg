@@ -3567,6 +3567,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         registry.fail_all(Arc::new(Error::EngineCoreDead));
         drop(registry);
         self.inner.loads_moved();
+        self.inner.load_changed.send_replace(());
         Verdict::Dead
     }
 

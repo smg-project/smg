@@ -6,6 +6,7 @@ use futures::stream;
 use smg_grpc_client::common_proto::{EngineLoad, KvEventBatch};
 use smg_worker::connection::engine::LoadRecordStream;
 use tokio::sync::watch;
+use tonic::Status;
 
 use super::zmq_client::ZmqEngineClient;
 
@@ -18,16 +19,30 @@ struct ZmqLoads {
     sample: u64,
 }
 
+fn closed() -> Status {
+    Status::unavailable("ZMQ engine connection is closed")
+}
+
+pub(super) fn ensure_alive(client: &ZmqEngineClient) -> Result<(), Status> {
+    if client.is_alive() {
+        Ok(())
+    } else {
+        Err(closed())
+    }
+}
+
 impl ZmqLoads {
-    async fn next(&mut self) -> Option<KvEventBatch> {
+    async fn next(&mut self) -> Result<KvEventBatch, Status> {
         loop {
+            // Mark the version before checking liveness so a concurrent
+            // shutdown wakes changed(). Only consume updates for a new scan.
+            if self.pending.is_empty() {
+                self.updates.borrow_and_update();
+            }
+            ensure_alive(&self.client)?;
             if let Some(batch) = self.pending.pop_front() {
-                return Some(batch);
+                return Ok(batch);
             }
-            if !self.client.is_alive() {
-                return None;
-            }
-            self.updates.borrow_and_update();
             for (slot, &(rank, index)) in self.ranks.iter().enumerate() {
                 let Some((load, received_at)) = self.client.engine_load_observation(index) else {
                     continue;
@@ -70,29 +85,39 @@ impl ZmqLoads {
                     ..Default::default()
                 });
             }
-            if !self.pending.is_empty() {
-                continue;
-            }
-            if self.updates.changed().await.is_err() {
-                return None;
+            if self.pending.is_empty() {
+                self.updates.changed().await.map_err(|_| closed())?;
             }
         }
     }
 }
 
-pub(super) fn records(client: ZmqEngineClient, dp_rank: Option<usize>) -> LoadRecordStream {
+pub(super) fn records(
+    client: &ZmqEngineClient,
+    dp_rank: Option<usize>,
+) -> Result<LoadRecordStream, Status> {
+    ensure_alive(client)?;
+    if !client.has_load_heartbeat() {
+        return Err(Status::unimplemented(
+            "ZMQ engine has no idle load heartbeat",
+        ));
+    }
     let ranks = client.load_rank_indices(dp_rank);
     let updates = client.load_updates();
     let seen = vec![None; ranks.len()];
     let state = ZmqLoads {
-        client,
+        client: client.clone(),
         updates,
         ranks,
         seen,
         pending: VecDeque::new(),
         sample: 0,
     };
-    Box::pin(stream::unfold(state, |mut state| async move {
-        state.next().await.map(|batch| (Ok(batch), state))
-    }))
+    Ok(Box::pin(stream::try_unfold(
+        state,
+        |mut state| async move {
+            let batch = state.next().await?;
+            Ok(Some((batch, state)))
+        },
+    )))
 }

@@ -2177,6 +2177,12 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Only TokenSpeed continues to report load when idle. Other engines
+    /// rely on polling for freshness and must not arm the stream silence timer.
+    pub fn has_load_heartbeat(&self) -> bool {
+        matches!(self.backend, ZmqBackend::TokenSpeed(_))
+    }
+
     /// Notification that native load reports changed or the connection stopped.
     pub fn load_updates(&self) -> watch::Receiver<()> {
         match &self.backend {
@@ -2459,7 +2465,7 @@ impl ZmqEngineClient {
     fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
         self.observed_load(engine_index)
             .map(|(mut load, received_at)| {
-                load.sampled_at = Some(received_at);
+                load.sampled_at = self.has_load_heartbeat().then_some(received_at);
                 load
             })
     }

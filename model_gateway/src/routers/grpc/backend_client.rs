@@ -452,7 +452,10 @@ impl EngineConnection for BackendClient {
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         match self {
             Self::Grpc(client) => client.get_loads().await,
-            Self::Zmq(client) => Ok(client.get_loads_by_rank()),
+            Self::Zmq(client) => {
+                super::zmq_loads::ensure_alive(client)?;
+                Ok(client.get_loads_by_rank())
+            }
         }
     }
 
@@ -541,7 +544,7 @@ impl EngineConnection for BackendClient {
                 .subscribe_load_records()
                 .await
                 .map(|stream| Box::pin(stream) as LoadRecordStream),
-            Self::Zmq(client) => Ok(super::zmq_loads::records(client.clone(), dp_rank)),
+            Self::Zmq(client) => super::zmq_loads::records(client, dp_rank),
         }
     }
 }
