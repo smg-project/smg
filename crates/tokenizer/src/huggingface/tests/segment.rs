@@ -574,8 +574,12 @@ struct Fixtures {
     cases: Vec<Case>,
 }
 
+/// The encoder's budget line, as V4.1's chat templates write it.
+const EFFORT_LINE: &str =
+    "Reasoning Effort: {{ budget }} (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+
 /// A V4.1 chat template's effort map, as the checkpoint's revisions write
-/// it, around a budget line in the encoder's spelling.
+/// it, around the encoder's budget line.
 fn effort_template(map: &str) -> String {
     format!(
         "{{%- if reasoning_effort is not defined or reasoning_effort is none -%}}\
@@ -583,7 +587,7 @@ fn effort_template(map: &str) -> String {
          {{%- set effort_map = {map} -%}}\
          {{%- if reasoning_effort is string -%}}{{%- set budget = effort_map[reasoning_effort] -%}}\
          {{%- else -%}}{{%- set budget = reasoning_effort -%}}{{%- endif -%}}\
-         <｜System｜>Reasoning Effort: {{{{ budget }}}} (range 1-100)\n\n\
+         <｜System｜>{EFFORT_LINE}\
          {{%- for m in messages -%}}<｜User｜>{{{{ m.content }}}}{{%- endfor -%}}<｜Assistant｜>"
     )
 }
@@ -610,9 +614,11 @@ fn budget_written(tok: &HuggingFaceTokenizer, effort: Value) -> u8 {
 }
 
 /// `medium`, which no V4.1 encoder maps, renders the budget the active chat
-/// template writes for it, read again when the template is replaced; every
-/// other name keeps the effort table's budget. A template that writes no
-/// budget, or no template, leaves the table's.
+/// template writes for it, read again when the template is replaced, on the
+/// rescaled table whose numbers the templates carry; every other name keeps
+/// the effort table's budget. The template's budget is read from its render
+/// of a thinking turn, whatever else it writes there. A template that writes
+/// no budget, or no template, leaves the table's.
 #[test]
 fn medium_renders_the_budget_the_active_v41_template_writes() {
     let mut tok = v41_like(&ADDED);
@@ -630,13 +636,39 @@ fn medium_renders_the_budget_the_active_v41_template_writes() {
         "a one-digit budget"
     );
     tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Original);
+    tok.set_chat_template(effort_template(r#"{"low": 50, "medium": 9, "high": 75}"#))
+        .unwrap();
     assert_eq!(
         budget_written(&tok, json!("medium")),
-        9,
-        "under the original table"
+        50,
+        "the original table keeps high's"
     );
     assert_eq!(budget_written(&tok, json!("low")), 25);
     tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled);
+    let messages = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}";
+    for (template, case) in [
+        (
+            format!("{{%- set budget = {{'medium': 75}}[reasoning_effort] -%}}{EFFORT_LINE}{messages}"),
+            "a map of names alone",
+        ),
+        (
+            // Chat by default, unlike the released templates, and strict about
+            // the mode, as they are.
+            format!(
+                "{{%- set mode = thinking_mode if thinking_mode is defined else 'chat' -%}}\
+                 {{%- if mode not in ['chat', 'thinking'] -%}}{{{{ raise_exception('mode') }}}}{{%- endif -%}}\
+                 {{%- set budget = 75 -%}}{{%- if mode == 'thinking' -%}}{EFFORT_LINE}{{%- endif -%}}{messages}"
+            ),
+            "a budget line in thinking mode alone",
+        ),
+        (
+            format!("{{{{ strftime_now('%s.%f') }}}}{{%- set budget = 75 -%}}{EFFORT_LINE}{messages}"),
+            "a template that writes the time",
+        ),
+    ] {
+        tok.set_chat_template(template).unwrap();
+        assert_eq!(budget_written(&tok, json!("medium")), 75, "{case}");
+    }
     tok.set_chat_template("{%- for m in messages -%}{{ m.content }}{%- endfor -%}".to_string())
         .unwrap();
     assert_eq!(

@@ -4925,7 +4925,7 @@ impl ChatTemplateState {
     /// configuration that names it when the request declares tools, the
     /// processor's one of a checkpoint that ships it when the request
     /// declares none, else this one.
-    fn template_for_tools(&self, has_tools: bool) -> &Self {
+    pub(crate) fn template_for_tools(&self, has_tools: bool) -> &Self {
         let selected = if has_tools {
             &self.tool_use
         } else {

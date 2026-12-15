@@ -129,7 +129,8 @@ const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EffortTable {
     /// low 25, high 50, xhigh 75, max 100; `medium`, which this encoder
-    /// has no budget for, renders `high`'s.
+    /// has no budget for, renders `high`'s, whatever the active chat template
+    /// writes for it (the templates carry the rescaled numbers).
     Original,
     /// low 50, medium 62, high 75, max 100; `medium` renders 62 where the
     /// active chat template writes no budget of its own, and `xhigh` renders

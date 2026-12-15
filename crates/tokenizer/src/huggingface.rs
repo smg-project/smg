@@ -119,9 +119,10 @@ pub struct HuggingFaceTokenizer {
     /// `deepseek_v31`); resolved with the template and refreshed when the
     /// template is replaced.
     tools_block: bool,
-    /// V4.1's `medium` budget from the active template
-    /// ([`template_medium_budget`]); refreshed when the template is replaced.
-    medium_budget: Option<u8>,
+    /// V4.1's `medium` budgets from the active template, for a request
+    /// without tools and one with them ([`template_medium_budgets`]);
+    /// refreshed when the template is replaced.
+    medium_budgets: [Option<u8>; 2],
     /// What that renderer answers around a render when it has an encoder of
     /// its own ([`Renderer::profile`]), built once with it.
     profile: Option<RendererProfile>,
@@ -1717,9 +1718,7 @@ impl HuggingFaceTokenizer {
             .and_then(deepseek_v31::Checkpoint::load);
         let tools_block =
             deepseek_v31.is_some() && deepseek_v31::Checkpoint::renders_tools_block(&chat_template);
-        let medium_budget = matches!(renderer, Renderer::DeepseekV41(_))
-            .then(|| template_medium_budget(&chat_template))
-            .flatten();
+        let medium_budgets = template_medium_budgets(renderer, &chat_template);
         let byte_level =
             ByteLevelTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
         let pieces = PieceTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
@@ -1813,7 +1812,7 @@ impl HuggingFaceTokenizer {
             media_handling,
             deepseek_v31,
             tools_block,
-            medium_budget,
+            medium_budgets,
             response_template,
             eos_token_ids,
             profile: renderer.profile(),
@@ -2537,7 +2536,7 @@ impl HuggingFaceTokenizer {
             media_handling: Default::default(),
             deepseek_v31: None,
             tools_block: false,
-            medium_budget: None,
+            medium_budgets: [None; 2],
             profile: None,
             has_byte_fallback,
             byte_fallback_values,
@@ -3998,7 +3997,9 @@ impl HuggingFaceTokenizer {
                 apply_deepseek_v4(messages, &params).map(|marked| (marked, false))
             }
             Renderer::DeepseekV41(table) => {
-                apply_deepseek_v41(messages, &params, table, self.medium_budget)
+                // The budget of the template a request with tools would render through.
+                let medium_budget = self.medium_budgets[usize::from(params.tools.is_some())];
+                apply_deepseek_v41(messages, &params, table, medium_budget)
                     .map(|marked| (marked, false))
             }
         }
@@ -4334,7 +4335,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.template_answers().template_reads(name)
     }
 
-    /// Refresh media handling, the tools block and V4.1's `medium` budget
+    /// Refresh media handling, the tools block and V4.1's `medium` budgets
     /// only after a replacement template compiles successfully.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
         let glm_renderer = self
@@ -4376,9 +4377,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             });
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
-        self.medium_budget = matches!(self.renderer, Renderer::DeepseekV41(_))
-            .then(|| template_medium_budget(&self.chat_template))
-            .flatten();
+        self.medium_budgets = template_medium_budgets(self.renderer, &self.chat_template);
         Ok(())
     }
 }
@@ -4464,42 +4463,65 @@ fn detect_dsv41_effort_table(dir: &Path) -> deepseek_v41::EffortTable {
     }
 }
 
-/// The budget `template` writes for `reasoning_effort: "medium"`, found by
-/// rendering it rather than by matching its source: the budget whose render
-/// equals the `medium` render. No V4.1 encoder maps `medium` (DeepSeek's
-/// own refuses it), so the checkpoint's chat template is the one reference
-/// for it, and its revisions differ: 62 in DeepSeek-V4.1-Flash's, 75 in its
-/// 1017 and 1214 releases'. `None` (the effort table's budget stands) when
-/// the template writes no budget, refuses `medium` or is absent.
+/// V4.1's `medium` budgets from `template`, for a request without tools and
+/// one with them, each read from the template such a request would render
+/// through (`ChatTemplateState::template_for_tools`). Read only under the
+/// rescaled effort table, whose numbers the templates carry; `[None; 2]`
+/// (the table's budget stands) under the first encoder's table and for any
+/// other renderer.
+fn template_medium_budgets(renderer: Renderer, template: &ChatTemplateState) -> [Option<u8>; 2] {
+    if !matches!(
+        renderer,
+        Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled)
+    ) {
+        return [None; 2];
+    }
+    let budgets =
+        [false, true].map(|tools| template_medium_budget(template.template_for_tools(tools)));
+    debug!(
+        ?budgets,
+        "DeepSeek V4.1 `medium` budgets from the chat template, without and with tools \
+         (None: the effort table's)"
+    );
+    budgets
+}
+
+/// The budget `template` writes for `reasoning_effort: "medium"`: the number
+/// in the encoder's own effort line ([`deepseek_v41::REASONING_EFFORT_TEMPLATE`])
+/// where the template's render of a thinking `medium` turn writes it. No V4.1
+/// encoder maps `medium` (DeepSeek's own refuses it), so the checkpoint's chat
+/// template is the one reference for it, and its revisions differ: 62 in
+/// DeepSeek-V4.1-Flash's, 75 in its 1017 and 1214 releases'. `None` (the
+/// effort table's budget stands) when the template refuses `medium`, writes
+/// no such line, or a budget outside 1 to 100.
 fn template_medium_budget(template: &ChatTemplateState) -> Option<u8> {
-    let messages = [serde_json::json!({"role": "user", "content": "probe"})];
-    let render = |effort: serde_json::Value| {
-        let kwargs = HashMap::from([("reasoning_effort".to_string(), effort)]);
-        template
-            .apply(
-                &messages,
-                ChatTemplateParams {
-                    add_generation_prompt: true,
-                    template_kwargs: Some(&kwargs),
-                    ..Default::default()
-                },
-            )
-            .ok()
-    };
-    let medium = render("medium".into())?;
-    let (one, two) = (render(1.into())?, render(2.into())?);
-    // Budgets 1 and 2 differ first where the template writes the budget.
-    let at = one.bytes().zip(two.bytes()).position(|(a, b)| a != b)?;
-    let digits: String = medium
-        .get(at..)?
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    let budget = digits
+    let (before, after) = deepseek_v41::REASONING_EFFORT_TEMPLATE.split_once("{budget}")?;
+    // A thinking turn, in each spelling V4.1's templates take: `thinking_mode`
+    // and its `thinking` and `enable_thinking` aliases. (`params.thinking`
+    // would set the toggle the template's source suggests, `thinking_mode:
+    // "enabled"` here, which these templates refuse.)
+    let kwargs = HashMap::from([
+        ("reasoning_effort".to_string(), "medium".into()),
+        ("thinking_mode".to_string(), "thinking".into()),
+        ("thinking".to_string(), true.into()),
+        ("enable_thinking".to_string(), true.into()),
+    ]);
+    let rendered = template
+        .apply(
+            &[serde_json::json!({"role": "user", "content": "probe"})],
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: Some(&kwargs),
+                ..Default::default()
+            },
+        )
+        .ok()?;
+    let line = &rendered[rendered.find(before)? + before.len()..];
+    let (budget, _) = line.split_once(after.trim_end())?;
+    budget
         .parse::<u8>()
         .ok()
-        .filter(|b| (1..=100).contains(b))?;
-    (render(budget.into())? == medium).then_some(budget)
+        .filter(|budget| (1..=100).contains(budget))
 }
 
 // ---------------------------------------------------------------------------

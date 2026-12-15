@@ -684,7 +684,7 @@ DEFAULT_REASONING_EFFORT = "high""#;
             "{%- set effort_map = {'low': 50, 'medium': 75, 'high': 75, 'max': 100} -%}\
              {%- set effort = reasoning_effort if reasoning_effort is defined else 'high' -%}\
              {%- set budget = effort_map[effort] if effort is string else effort -%}\
-             Reasoning Effort: {{ budget }} (range 1-100)\n\n\
+             Reasoning Effort: {{ budget }} (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
              {%- for m in messages -%}{{ m.content }}{%- endfor -%}",
         )
         .unwrap();
@@ -696,6 +696,45 @@ DEFAULT_REASONING_EFFORT = "high""#;
         let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
         let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
         assert!(out.contains("Reasoning Effort: 62 (range"), "{out}");
+    }
+
+    /// A request with tools renders `medium` as the budget of the checkpoint's
+    /// template for tools (`tool_use` in `tokenizer_config.json`), the one such
+    /// a request would render through; a request without tools, the default's.
+    #[test]
+    fn v41_medium_with_tools_renders_the_budget_of_the_template_for_tools() {
+        let template = |medium: u8| {
+            format!(
+                "{{%- set budget = {{'medium': {medium}}}[reasoning_effort] -%}}\
+                 Reasoning Effort: {{{{ budget }}}} (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
+                 {{%- for m in messages -%}}{{{{ m.content }}}}{{%- endfor -%}}"
+            )
+        };
+        let (tmp, tok) = write_v41_model_dir(None);
+        let config = json!({"chat_template": [
+            {"name": "default", "template": template(75)},
+            {"name": "tool_use", "template": template(40)},
+        ]});
+        fs::write(tmp.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let kwargs = HashMap::from([("reasoning_effort".to_string(), json!("medium"))]);
+        let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
+        assert!(out.contains("Reasoning Effort: 75 (range"), "{out}");
+        let tools = [json!({"type": "function", "function": {
+            "name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}
+        }})];
+        let out = tokenizer
+            .apply_chat_template(
+                &[json!({"role": "user", "content": "q"})],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(out.contains("Reasoning Effort: 40 (range"), "{out}");
     }
 
     #[test]
