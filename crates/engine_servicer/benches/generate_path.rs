@@ -142,7 +142,13 @@ impl Wire {
                 }
             }
             Self::Sglang => sglang_ready_response(),
-            Self::Vllm | Self::TokenSpeed => default_ready_response(),
+            // A release before the stop-id cap: the shell's
+            // `VLLM_MAX_STOP_TOKEN_IDS` is not read.
+            Self::Vllm => EngineCoreReadyResponse {
+                vllm_version: "0.33.0".to_string(),
+                ..default_ready_response()
+            },
+            Self::TokenSpeed => default_ready_response(),
         }
     }
 }

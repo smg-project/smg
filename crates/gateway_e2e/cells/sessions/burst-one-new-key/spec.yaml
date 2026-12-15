@@ -1,0 +1,16 @@
+# Round-robin with a sessions rule that puts no cap on a key's requests in
+# flight on its worker.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    inflight_cap: 65535
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky

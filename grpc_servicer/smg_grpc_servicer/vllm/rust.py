@@ -43,6 +43,7 @@ import ast
 import asyncio
 import dataclasses
 import glob
+import importlib
 import importlib.util
 import inspect
 import ipaddress
@@ -1114,6 +1115,17 @@ _DP_RENDEZVOUS_OPTIONAL = (
 )
 
 
+def _binding_takes(server_class: str, keyword: str) -> bool:
+    """Whether the installed ``smg.servicer`` binding's ``server_class``
+    constructor takes ``keyword``: a binding older than this package may not."""
+    constructor = getattr(importlib.import_module("smg.servicer"), server_class)
+    try:
+        inspect.signature(constructor).bind_partial(**{keyword: None})
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _needs_dp_rendezvous(vllm_config: Any) -> bool:
     """Whether multi-node DP ranks coordinate via a shared process group.
 
@@ -1381,7 +1393,11 @@ class VllmLauncher(RustLauncher):
         )
         extras: dict[str, Any] = {"media_processor": self.media, "smg_media_processor": smg_media}
         if self.multinode_launch is not None:
-            _, config = self.multinode_launch
+            ns, config = self.multinode_launch
+            # Only these ranks inherit this process's environment. A binding
+            # that does not take the count predates the cap it bounds.
+            if _binding_takes(self.server_class, "data_parallel_size_local"):
+                extras["data_parallel_size_local"] = ns.data_parallel_size_local
             if _needs_dp_rendezvous(config):
                 extras["parallel_config"] = _dp_rendezvous_config(config)
         return extras
