@@ -156,7 +156,8 @@ impl Bed {
     }
 
     /// What the gateway last read of a worker's load report, or `None`
-    /// where it has read none yet (of a gRPC worker, none pushed).
+    /// where it has read none yet or, of a gRPC worker, where its last
+    /// report came from a fallback poll and not from its stream.
     pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
         let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
         Ok(load_of(&list, &worker.url))
