@@ -1,9 +1,7 @@
 shows: On each generation route, a streamed request held past its queue's timeout gets 429 policy_hold_timeout as a JSON answer, before any event, and reaches no worker.
 
 workers:
-  # One decode pass every 250 ms: a request of N output tokens runs N passes.
   - name: a
-    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
   # Until the load limit counts the worker: see the README (#11676).
