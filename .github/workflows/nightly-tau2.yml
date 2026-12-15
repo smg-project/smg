@@ -166,25 +166,22 @@ jobs:
                "max_model_len": "auto", "num_tasks": 0, "run_timeout": "5400"},
               # Blackwell legs (B200). Models pre-staged on NVMe at /raid/models/<id>.
               # Concurrent TP=4 per arm (0-3 + 4-7); num_tasks-capped.
-              # DeepSeek-V4.1-Flash is ~765GB on disk (552B backbone + 196B int8 Engram,
-              # all GPU-resident), so it outgrows a TP=4 half-node and runs SEQUENTIAL
-              # on the whole node. SMG uses the deepseek_v4.1 table
-              # + native renderer (#2524/#2525/#2527). vLLM: V4.1 landed in 0.30.0
-              # (vllm-project/vllm#56208 + #56228 + #56214, 2026-09-10/11), so the CI
-              # pin now has it. This leg still installs the per-commit main wheel it
-              # was validated on (vllm_commit below); moving it onto the release pin
-              # is a separate change that needs a run on this leg.
+              # DeepSeek-V4.1-Flash-1214 is 510GB on disk and its vLLM recipe asks for
+              # at least 614GB of GPU memory, most of a TP=4 half-node, so it runs
+              # SEQUENTIAL on the whole node. SMG uses the deepseek_v4.1 table
+              # + native renderer (#2524/#2525/#2527). vLLM 0.35.0 is the first release
+              # whose encoder matches 1214's (see nightly-bfcl.yml).
               {"name": "deepseek-v4.1", "runner": "blackwell", "tp": 8,
                "gpu_a": "0,1,2,3,4,5,6,7", "gpu_b": "",  # sequential: arm B reuses GPU_A (whole node)
-               "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+               "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
                "vllm_tool": "deepseek_v41", "vllm_reason": "deepseek_v41",
                "smg_tool": "deepseek_v4.1", "smg_reason": "",
                # No kv-cache/block-size flags: vLLM's V4.1 path resolves both itself
                # (see nightly-bfcl.yml).
                "vllm_extra": "--tokenizer-mode deepseek_v41 --trust-remote-code",
-               # Per-commit vLLM main wheel; see nightly-bfcl.yml for why.
-               "vllm_commit": "a31ec3a68bbbedd4b5d59490c762bcf32abf1a17",
-               "vllm_version": "0.29.1rc1.dev185+ga31ec3a68",
+               # vLLM 0.35.0 from its commit's wheel index; see nightly-bfcl.yml for why.
+               "vllm_commit": "4cc0dd4cb95e7cbe783e2532778520cfda95b914",
+               "vllm_version": "0.35.0",
                "gpu_mem": "0.90", "startup_timeout": "3600", "model_cache": "/raid/models",
                "arm_mode": "sequential", "max_model_len": "auto", "num_tasks": 30,
                # 20m/domain = ~1h/arm, arms serial; the V4 leg hung here before.
@@ -202,7 +199,7 @@ jobs:
                "max_model_len": "auto", "num_tasks": 30, "run_timeout": "5400"},
               # GLM-5.3-Flash (~306GiB FP8) fits a TP=4 half-node, so it runs concurrent,
               # unlike the whole-node GLM-5.2-FP8 leg it replaces. Flags per the vLLM
-              # recipe; per-commit main wheel shared with deepseek-v4.1 (see nightly-bfcl.yml).
+              # recipe; per-commit main wheel (see nightly-bfcl.yml).
               {"name": "glm-5.3-flash", "runner": "blackwell", "tp": 4,
                "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
                "model": "zai-org/GLM-5.3-Flash",

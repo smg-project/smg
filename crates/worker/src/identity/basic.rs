@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -1305,8 +1305,23 @@ impl BasicWorker {
         self.circuit_breaker.load().config().clone()
     }
 
-    fn update_running_requests_metrics(&self, load: usize) {
-        Metrics::set_worker_requests_active(&self.metric_handles, load);
+    /// Writes the running-request gauge. A writer that read the count before
+    /// another's change can store after that change's own store, so each
+    /// reads the count again and stores until the one it stored is the count.
+    /// The fence keeps the store from settling after that read, which would
+    /// let a change made between the two store its own count first.
+    fn update_running_requests_metrics(&self, runtime: &WorkerRuntime) {
+        fence(Ordering::SeqCst);
+        let mut stored = runtime.load();
+        loop {
+            Metrics::set_worker_requests_active(&self.metric_handles, stored);
+            fence(Ordering::SeqCst);
+            let current = runtime.load();
+            if current == stored {
+                return;
+            }
+            stored = current;
+        }
     }
 
     /// Whether `status` is in the retryable set of the settings, asked of
@@ -1911,14 +1926,14 @@ impl Worker for BasicWorker {
     fn increment_load(&self) {
         let runtime = self.runtime.load();
         runtime.increment_load();
-        self.update_running_requests_metrics(runtime.load());
+        self.update_running_requests_metrics(&runtime);
     }
 
     fn try_increment_load(&self, max: usize) -> bool {
         let runtime = self.runtime.load();
         let incremented = runtime.try_increment_load(max);
         if incremented {
-            self.update_running_requests_metrics(runtime.load());
+            self.update_running_requests_metrics(&runtime);
         }
         incremented
     }
@@ -1931,7 +1946,7 @@ impl Worker for BasicWorker {
                 "Attempted to decrement load counter that is already at 0"
             );
         }
-        self.update_running_requests_metrics(runtime.load());
+        self.update_running_requests_metrics(&runtime);
     }
 
     fn try_admit_pd(&self, count: usize, window: usize) -> bool {
