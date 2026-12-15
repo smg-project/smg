@@ -1179,6 +1179,27 @@ impl MergeTable {
     /// symbol here, as under the byte merge.
     #[inline(never)]
     pub(super) fn merge_preformed(&self, piece: &[u8], ids: &mut Vec<u32>) -> bool {
+        // Every symbol takes at least one byte of the piece, so a piece of
+        // at most `SHORT_PIECE_SMALL` bytes fits a segment of that many
+        // symbols and never outgrows it.
+        if piece.len() <= SHORT_PIECE_SMALL {
+            self.merge_preformed_in::<SHORT_PIECE_SMALL>(piece, ids)
+        } else {
+            self.merge_preformed_in::<SHORT_PIECE_SYMBOLS>(piece, ids)
+        }
+    }
+
+    /// [`Self::merge_preformed`] over a segment of `N` symbols: a segment
+    /// is read only below its count of symbols, so its size bounds what it
+    /// holds and nothing else.
+    #[inline(always)]
+    fn merge_preformed_in<const N: usize>(&self, piece: &[u8], ids: &mut Vec<u32>) -> bool {
+        // A piece takes the smallest segment that holds all of its bytes.
+        debug_assert!(
+            (N == SHORT_PIECE_SMALL) == (piece.len() <= SHORT_PIECE_SMALL),
+            "a piece of {} bytes in a segment of {N}",
+            piece.len()
+        );
         debug_assert!(
             !self.lacks_a_token_for(piece),
             "a piece holding a byte the table has no token for is the model's"
@@ -1187,7 +1208,7 @@ impl MergeTable {
         if pre.is_empty() || !pre.pays_off(piece) {
             return false;
         }
-        let mut segment = [0u32; SHORT_PIECE_SYMBOLS];
+        let mut segment = [0u32; N];
         let mut n = 0usize;
         let mut overflow = false;
         let mut start = 0usize;
@@ -1267,7 +1288,7 @@ impl MergeTable {
     #[inline(always)]
     fn merge_segment(
         &self,
-        segment: &[u32; SHORT_PIECE_SYMBOLS],
+        segment: &[u32],
         n: usize,
         overflow: bool,
         bytes: &[u8],
@@ -1394,13 +1415,8 @@ impl MergeTable {
 /// Appends `symbol` to a segment of [`MergeTable::merge_preformed`], or
 /// marks the segment as outgrown.
 #[inline(always)]
-fn push_symbol(
-    segment: &mut [u32; SHORT_PIECE_SYMBOLS],
-    n: &mut usize,
-    overflow: &mut bool,
-    symbol: u32,
-) {
-    if *n < SHORT_PIECE_SYMBOLS {
+fn push_symbol(segment: &mut [u32], n: &mut usize, overflow: &mut bool, symbol: u32) {
+    if *n < segment.len() {
         segment[*n] = symbol;
         *n += 1;
     } else {

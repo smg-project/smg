@@ -2037,6 +2037,59 @@ fn a_rank_vocabulary_pre_forms_its_characters() {
     }
 }
 
+/// A piece of every length from 0 to 600 bytes merges to the model's ids,
+/// whichever segment it takes: 32 symbols up to 32 bytes, 128 beyond (the
+/// segment chosen is checked where it is chosen, under debug assertions).
+/// The pieces mix ASCII, a character that pre-forms (`中`, three bytes, one
+/// symbol) and one that does not (`é`, two bytes, two symbols), so that a
+/// piece at the border holds as many symbols as bytes, fewer, or far fewer,
+/// and a piece of 33 bytes can hold 33 symbols in 11 characters.
+#[test]
+fn a_pre_formed_piece_of_every_length_merges_to_the_models_ids() {
+    let (_, alphabet) = alphabet_vocab();
+    let zhong = mapped(&alphabet, "中".as_bytes());
+    let [e4, b8, ad] = [0, 1, 2].map(|i| zhong.chars().nth(i).expect("a byte").to_string());
+    let e4b8 = format!("{e4}{b8}");
+    let bpe = model_with(
+        &[(&e4, &b8), (&e4b8, &ad), (&zhong, &zhong)].map(|(a, b)| (a.as_str(), b.as_str())),
+        false,
+    );
+    let table = table_of(&bpe);
+    assert_eq!(table.preformed_characters(), 1);
+    let mut empty = Vec::new();
+    assert!(!table.merge_preformed(b"", &mut empty) && empty.is_empty());
+    let units: [&[u8]; 3] = [b"a", "中".as_bytes(), "é".as_bytes()];
+    for len in 0..=600usize {
+        for pattern in [&[1usize][..], &[1, 0], &[2, 1], &[1, 2, 0], &[2]] {
+            let mut piece = Vec::new();
+            let mut at = 0;
+            while piece.len() < len {
+                let unit = units[pattern[at % pattern.len()]];
+                if piece.len() + unit.len() <= len {
+                    piece.extend_from_slice(unit);
+                } else {
+                    piece.push(b'a');
+                }
+                at += 1;
+            }
+            assert_eq!(piece.len(), len);
+            let (ids, _) = table_ids_preformed(&table, &piece);
+            assert_eq!(
+                ids,
+                model_ids(&bpe, &alphabet, &piece),
+                "{len} bytes, pattern {pattern:?}"
+            );
+        }
+    }
+    // At the border: 32 bytes of the character that pre-forms (with two
+    // bytes of ASCII) and 33 bytes of eleven that do not.
+    for piece in ["中".repeat(10) + "ab", "é".repeat(16), "é".repeat(16) + "a"] {
+        let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
+        assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
+        assert_eq!(answered, piece.contains('中'), "{piece}");
+    }
+}
+
 #[test]
 fn a_run_of_one_character_overflows_the_stack_arrays_and_a_pair_no_token_holds_is_cut() {
     // 中 pre-forms and (中, 中) merges: a run of n 中 is one segment of n
