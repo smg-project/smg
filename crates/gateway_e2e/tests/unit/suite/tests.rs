@@ -24,6 +24,7 @@ fn stand_ins(out: PathBuf) -> Settings {
         programs: Programs {
             gateway: PathBuf::from("true"),
             mock_worker: PathBuf::from("true"),
+            controller: Some(PathBuf::from("true")),
         },
         out,
         jobs: 1,
