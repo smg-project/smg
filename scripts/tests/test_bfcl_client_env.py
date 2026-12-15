@@ -105,7 +105,7 @@ def environment(
         ),
     )
     fake_uv.chmod(0o700)
-    # Exercise the real ci_retry wrapper without waiting its production10/20s.
+    # Exercise the real ci_retry wrapper without waiting for its production 10/20s.
     # This fixture replaces only the external sleep, and records every delay.
     fake_sleep = fake_uv.with_name("sleep")
     write(fake_sleep, '#!/bin/sh\nprintf \'%s\\n\' "$1" >> "$TEST_SLEEP_TRACE"\n')
