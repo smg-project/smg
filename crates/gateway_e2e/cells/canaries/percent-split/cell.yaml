@@ -14,7 +14,7 @@ expect:
   - received: { a: *requests }
   # Each request draws alone, so the share is binomial: 40 draws at 25%.
   # A fair draw falls outside 1 to 24 in about one run in 94,000.
-  # A canary that never decides, or one at 75%, falls outside.
+  # A canary that never decides falls outside; one at 75% does in all but about one run in 38.
   - metric:
       name: smg_worker_selection_total
       labels: { policy: next }
