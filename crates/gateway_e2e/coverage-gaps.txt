@@ -16,30 +16,17 @@ admissions.{}.scheduler.queues[].preemptible = before_first_byte
 admissions.{}.scheduler.queues[].preemptible = never
 admissions.{}.scheduler.queues[].reserved_share
 admissions.{}.scheduler.size
-admissions.{}.share
 admissions.{}.share = auto
 bindings[].canary.profile.{decode}
 bindings[].canary.profile.{encode}
 bindings[].canary.profile.{prefill}
-bindings[].canary.tenants
-bindings[].match.prompt_tokens.max
-bindings[].match.uncached_tokens
-bindings[].match.uncached_tokens.max
-bindings[].match.uncached_tokens.min
-bindings[].overload.enabled
-bindings[].override
-bindings[].override = allowed
-bindings[].override = locked
-bindings[].plan
 bindings[].plan = epd
 bindings[].plan = pd-pair
-bindings[].plan = single
 bindings[].profile.{decode}
 bindings[].profile.{encode}
 bindings[].profile.{prefill}
 explain
 explain.sample
-generation
 index
 index.{}.kind
 index.{}.kind = hash
@@ -60,7 +47,6 @@ plugins
 plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
-profiles.{}.filter[] = has-capacity
 profiles.{}.filter[] = has-room
 profiles.{}.filter[].has-room
 profiles.{}.filter[].has-room.capacity_per_worker
