@@ -11,6 +11,8 @@ pub(crate) mod frame_ranges;
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) mod told_rows;
 
+use std::time::Duration;
+
 #[cfg(any(feature = "follower", feature = "controller"))]
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 
@@ -23,6 +25,15 @@ pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Upgrade the controller first. It accepts its own version and the preceding one.
 pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
+
+/// Bounds each wait for the peer: an answer a loaded leader can give, a wait a blocking caller can
+/// afford. It covers the dial and each whole call; endpoint time-outs end at response headers.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+/// How often each side pings its peer: a channel a client dials, and each connection a
+/// controller's listener accepts. A peer that answers none within [`ANSWER_WAIT`] ends the
+/// connection's streams, a watch's wait or a gateway's session among them.
+pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
 #[cfg(any(feature = "follower", feature = "controller"))]
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/", env!("GRAND_CENTRAL_BUILD"));
