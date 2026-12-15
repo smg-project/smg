@@ -42,16 +42,14 @@ mod takeovers;
 mod unproven_list;
 mod word_to_leave;
 
-/// A door no thread listens behind, for a case of the door's caller. It
-/// stands in for the handle too: the door says while this lives.
+/// No listener thread runs here. Each query drains all pending words in order, even those it skips.
 pub(in crate::service::controller) struct Said {
-    /// The handle's part: the door holds these weakly.
+    /// Keep the sender alive because the notifier holds only a weak reference.
     _words: Arc<mpsc::Sender<Word>>,
     heard: mpsc::Receiver<Word>,
 }
 
 impl Said {
-    /// The door, and what is said through it.
     pub(in crate::service::controller) fn door() -> (ElectionNotifier, Self) {
         Self::with_clock(None)
     }
@@ -72,7 +70,6 @@ impl Said {
         (door, said)
     }
 
-    /// The terms said since the last call, in order.
     pub(in crate::service::controller) fn terms(&self) -> Vec<u64> {
         self.heard
             .try_iter()
@@ -83,8 +80,7 @@ impl Said {
             .collect()
     }
 
-    /// The successors' names said since the last call, in order: whether
-    /// each was this replica's own.
+    /// Whether each named successor was this replica.
     pub(in crate::service::controller) fn names(&self) -> Vec<bool> {
         self.heard
             .try_iter()
@@ -95,8 +91,7 @@ impl Said {
             .collect()
     }
 
-    /// The successors' names said since the last call, in order: whether
-    /// each was this replica's own, and the term and take it was said with.
+    /// For each named successor, return the same flag as `names` with its term and take.
     pub(in crate::service::controller) fn named(&self) -> Vec<(bool, u64, Take)> {
         self.heard
             .try_iter()
@@ -107,8 +102,7 @@ impl Said {
             .collect()
     }
 
-    /// The hand-overs said since the last call, in order: each one's
-    /// term, and whether its word asks the election for an answer.
+    /// Each hand-over's term and whether the sender requested an answer.
     pub(in crate::service::controller) fn hand_overs(&self) -> Vec<(u64, bool)> {
         self.heard
             .try_iter()
@@ -132,12 +126,9 @@ fn run(
     publish_end(&elector, standing, seen);
 }
 
-/// Polls `met` every few milliseconds. No instant has two open fences:
-/// at every poll the first fence is read, then the second, then the
-/// first again, each at its own instant, and the first open under one
-/// term on both sides of an open second is two open fences at the
-/// second's instant. One instant for both reads would call a hand-over
-/// between them two leaders: the taker's stamp lies after that instant.
+/// Read each fence at its own instant. A single timestamp can make a hand-over look
+/// like two leaders because the taker's stamp falls after that timestamp. An open second
+/// fence bracketed by the same open term on the first would establish overlap.
 fn wait_for(what: &str, fences: [&Fence; 2], met: impl Fn() -> bool) {
     let started = Instant::now();
     loop {
@@ -184,19 +175,11 @@ pub(in crate::service::controller) fn ended(running: Running) {
     }
 }
 
-/// How many times a case that bounds the loop on the real clock is made.
-/// A try whose bound fails where its witness says the host held this
-/// process says so and is made again. No witness passes a run: the last
-/// try stands whatever its witness says, so a loop that fails by itself
-/// fails each try, and the case.
 const TRIES: u32 = 3;
 
-/// A bound on the real clock that did not hold: the one failure a hold
-/// of the host explains, so the one [`unheld`] makes a try again for.
 struct Late(String);
 
-/// `assert!` for a bound on the real clock: the try unwinds as [`Late`]
-/// with no line of the panic hook's, and [`unheld`] says its words.
+/// Unwind as `Late` without running the panic hook so `unheld` can report the failure.
 macro_rules! bound {
     ($met:expr, $($said:tt)+) => {
         if !$met {
@@ -205,13 +188,10 @@ macro_rules! bound {
         }
     };
 }
-// The cases stand in child modules declared above: this line gives the
-// macro a path, and their `use super::*` takes it.
+// Expose the macro to earlier child modules through `use super::*`.
 use bound;
 
-/// A witness of the host's holds beside such a case: a thread that naps
-/// 5 ms at a time and keeps the longest it overslept. A host that holds
-/// this process holds its witness too.
+/// Estimate host delays by the longest excess over a 5 ms sleep beside the test.
 struct Witness {
     end: mpsc::Sender<()>,
     naps: thread::JoinHandle<Duration>,
@@ -220,9 +200,7 @@ struct Witness {
 impl Witness {
     fn start() -> Self {
         let (end, ended) = mpsc::channel();
-        // The first nap begins here, before the case can run, and each
-        // nap begins where the one before it ended: no instant of the
-        // case is outside a nap, the witness thread's own start with it.
+        // Start timing before spawning so consecutive intervals cover thread startup too.
         let mut began = Instant::now();
         let naps = thread::spawn(move || {
             let nap = Duration::from_millis(5);
@@ -230,8 +208,7 @@ impl Witness {
             loop {
                 let over = ended.recv_timeout(nap) != Err(mpsc::RecvTimeoutError::Timeout);
                 let woke = Instant::now();
-                // The nap its end cut short counts too: a case the host
-                // held can end before its witness wakes.
+                // Count the last interval even if the test ends before the witness wakes.
                 longest = longest.max(woke.duration_since(began).saturating_sub(nap));
                 if over {
                     return longest;
@@ -242,18 +219,14 @@ impl Witness {
         Self { end, naps }
     }
 
-    /// Ends the witness: the longest hold it saw.
     fn held(self) -> Duration {
         drop(self.end);
         self.naps.join().expect("the witness returns")
     }
 }
 
-/// Runs `case`, whose bounds on the real clock ([`bound!`]) leave the
-/// loop `room`. A host that holds this process longer breaks such a
-/// bound with no fault of the loop's, so a try whose bound fails where
-/// the witness saw a hold of half the room is made again, [`TRIES`] at
-/// most. No hold explains any other failure: it fails the case at once.
+/// Retry only a failed `bound!` when the witness saw a delay of at least half the
+/// test's timing margin (`room`). A delay never excuses a failure on the last try.
 fn unheld(name: &str, room: Duration, case: fn()) {
     for tried in 1..=TRIES {
         let witness = Witness::start();
@@ -315,8 +288,6 @@ impl LeaseBackend for FailsReleases {
     }
 }
 
-/// What the loop logged: the writer of a subscriber the case sets on the
-/// thread it runs the loop on.
 #[derive(Clone)]
 struct Logged(Arc<Mutex<Vec<u8>>>);
 
@@ -331,8 +302,7 @@ impl Write for Logged {
     }
 }
 
-/// Waits through `count` more looks at the least: the loop publishes once
-/// a look.
+/// Each look publishes once, so observing `count` changes covers at least that many looks.
 fn looks(stood: &mut watch::Receiver<ElectionObservation>, count: u32) {
     stood.borrow_and_update();
     let mut seen = 0;
@@ -355,15 +325,12 @@ fn followed(term: u64) -> Arc<MemoryStore> {
 
 const RETAKES: &str = "alone over its lease, tries again at its next step";
 
-/// How many lines of `text` hold `what`.
 fn lines_with(text: &str, what: &str) -> usize {
     text.lines().filter(|line| line.contains(what)).count()
 }
 
-/// What each line of `text` that holds `stepped down` says behind its last
-/// ` above=`, a line each: `None` for a line with no such text, else the
-/// run of digits there as a term. A line with no digit there fails the
-/// case. The identities of the cases that ask this hold no ` above=`.
+/// Test identities must omit ` above=`. A step-down line without that field yields
+/// `None`. If present, the last ` above=` must be followed immediately by digits.
 fn left_under(text: &str) -> Vec<Option<u64>> {
     text.lines()
         .filter(|line| line.contains("stepped down"))
@@ -375,8 +342,6 @@ fn left_under(text: &str) -> Vec<Option<u64>> {
         .collect()
 }
 
-/// A lease whose every write takes `takes` to store while `slow` is set,
-/// and when each began.
 struct WritesSlowly {
     lease: MemoryLease,
     takes: Duration,
@@ -406,11 +371,9 @@ impl LeaseBackend for WritesSlowly {
     }
 }
 
-/// The loop over `elector` on a thread of the case's own, under a
-/// subscriber that keeps its lines. A second subscriber stays registered
-/// beside it, for the reason a case of `log_lines` gives where it builds
-/// its own loop:
-/// `a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again`.
+/// The loop reports each take's term to its store.
+/// Keep a second dispatch registered so a thread without a subscriber cannot disable
+/// logging for the loop by reaching a callsite first.
 struct Looping {
     lines: Logged,
     stop: mpsc::Sender<Word>,
@@ -422,7 +385,6 @@ fn looping(elector: Elector, standing: watch::Sender<ElectionObservation>) -> Lo
     looping_over(elector, Arc::new(MemoryStore::new()), standing)
 }
 
-/// The same over `store`: the loop tells it each take's term.
 fn looping_over(
     elector: Elector,
     store: Arc<MemoryStore>,
@@ -431,9 +393,6 @@ fn looping_over(
     looping_behind(elector, store, standing, Vec::new())
 }
 
-/// The same with `ahead` on the loop's channel before its thread starts: the
-/// loop reads those words in their order, and no clock decides which step
-/// meets them.
 fn looping_behind(
     elector: Elector,
     store: Arc<MemoryStore>,
@@ -443,11 +402,9 @@ fn looping_behind(
     looping_on(elector, store, standing, ahead, false)
 }
 
-/// The same, with the channel `closed` behind `ahead` or left open. Closed,
-/// no sender is left when the thread starts: a loop that reads past those
-/// words finds the channel's end, as it does where the election's handle
-/// is dropped and no notifier holds the channel. Nothing can be sent to
-/// such a loop: [`Looping::ended`] waits it out.
+/// Queue `ahead` before starting the thread so the clock cannot decide which step sees each word.
+/// Closing the channel models dropping the handle with no notifier holding the sender.
+/// Use `Looping::ended` for a closed channel, since the retained sender reaches nobody.
 fn looping_on(
     elector: Elector,
     store: Arc<MemoryStore>,
@@ -467,8 +424,6 @@ fn looping_on(
         stop.send(word)
             .expect("the channel's other end stands here");
     }
-    // Closed, the sender the words went through is gone before the thread
-    // starts: the one kept beside the loop reaches nobody.
     let stop = if closed {
         drop(stop);
         mpsc::channel().0
@@ -489,18 +444,15 @@ fn looping_on(
 }
 
 impl Looping {
-    /// The lines so far hold `words`.
     fn said(&self, words: &str) -> bool {
         String::from_utf8_lossy(&self.lines.0.lock()).contains(words)
     }
 
-    /// How many of the lines so far hold `words`.
     fn count(&self, words: &str) -> usize {
         lines_with(&String::from_utf8_lossy(&self.lines.0.lock()), words)
     }
 
-    /// Waits out, bounded, the end of a loop that a stop on its channel
-    /// ended, or the channel's end: the whole text.
+    /// Wait for a queued stop or channel closure without sending another word.
     fn ended(self) -> String {
         until("the loop's end at its stop or its channel's end", || {
             self.thread.is_finished()
@@ -509,9 +461,7 @@ impl Looping {
         String::from_utf8(self.lines.0.lock().clone()).expect("the lines are text")
     }
 
-    /// Stops the loop, waits its end out, bounded, and counts the lines
-    /// that hold `words`; the whole text comes back for a failure's
-    /// message.
+    /// Return the full log alongside the count for failure messages.
     fn stopped_with(self, words: &str) -> (usize, String) {
         self.stop.send(Word::Stop).expect("the loop runs");
         until("the loop's end after its stop", || {
@@ -523,10 +473,7 @@ impl Looping {
     }
 }
 
-/// A lease in this process that a case can lose: after `lose` it holds
-/// no record, as a deleted object or a deleted file. Every write that
-/// lands is counted. A case can also say what the next looks find: one
-/// record stored before each read.
+/// Simulate deletion of a lease file or object. Count successful candidate writes.
 #[derive(Clone, Default)]
 struct Losable {
     lease: MemoryLease,
@@ -535,10 +482,9 @@ struct Losable {
     fails: Arc<AtomicBool>,
 }
 
-/// What another hand does to a [`Losable`] store ahead of the
-/// candidate's next calls, in order: the first waits for its call.
+/// Simulate a rival's actions in order. The front action waits for a matching call.
 enum Ahead {
-    /// Before a read: a record stored, or nothing at this read.
+    /// Before a read, `Some` replaces the record and `None` leaves it alone.
     Read(Option<LeaseRecord>),
     /// Before a write: a record stored, so the write comes back moved.
     Write(LeaseRecord),
@@ -549,9 +495,7 @@ impl Losable {
         self.lease.lose();
     }
 
-    /// A record no candidate wrote, stored over the one there. A live
-    /// holder's renewal can land between the read and the write, and
-    /// the write is then turned away: both are made again.
+    /// A renewal can race the conditional write, so retry the read and write together.
     fn put(&self, record: &LeaseRecord) {
         let mut lease = self.lease.clone();
         until("a record stored over the one there", || {
@@ -560,20 +504,16 @@ impl Losable {
         });
     }
 
-    /// Records no candidate wrote, stored one before each of the next
-    /// reads, in order.
     fn put_before_the_next_looks(&self, records: impl IntoIterator<Item = LeaseRecord>) {
         self.ahead(records.into_iter().map(|record| Ahead::Read(Some(record))));
     }
 
-    /// What another hand does ahead of the next calls, in order.
     fn ahead(&self, steps: impl IntoIterator<Item = Ahead>) {
         self.ahead.lock().extend(steps);
     }
 
-    /// Every write fails from here as a store that is away, and stores
-    /// nothing, until a case says otherwise: but a write the script
-    /// names ([`Ahead::Write`]) is answered by the store it left.
+    /// While enabled, unscripted writes fail without storing. An `Ahead::Write` still
+    /// gets the lease's answer after the rival writes.
     fn fail_writes(&self, fail: bool) {
         self.fails.store(fail, Ordering::SeqCst);
     }
@@ -610,8 +550,6 @@ impl LeaseBackend for Losable {
                 _ => None,
             }
         };
-        // A write the script names is answered by the store it left,
-        // whatever the failing mode: a case scripts a step in one call.
         if let Some(Ahead::Write(rival)) = next {
             self.put(&rival);
         } else if self.fails.load(Ordering::SeqCst) {
@@ -632,8 +570,7 @@ impl LeaseBackend for Losable {
     }
 }
 
-/// The order of the design's settings at a fifth of their size, with a
-/// short period.
+/// One fifth of the default duration and deadline, with a short renewal period.
 fn brisk() -> ElectionSettings {
     ElectionSettings {
         duration: Duration::from_millis(600),
@@ -642,9 +579,7 @@ fn brisk() -> ElectionSettings {
     }
 }
 
-/// A renew period of a minute, past the bound of every wait of a case:
-/// after its first step nothing reads the lease but the case's own
-/// word or stop.
+/// The minute between renewals exceeds the test waits, isolating steps triggered by words.
 fn unhurried() -> ElectionSettings {
     ElectionSettings {
         duration: Duration::from_secs(180),

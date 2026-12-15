@@ -1,11 +1,8 @@
-//! A take over a store whose log followed a term: a take under that term, at
-//! it and above it, a store that followed it as a standby, the last term and
-//! the one below it, and the next take of a replica alone.
+//! If the log followed a term at or above the take, another replica led that term.
 
 use super::*;
 
-/// A lease that reads, at each release's write, whom the standing names
-/// and the term the released record states.
+/// Capture the published holder as each release write begins, before the lease changes.
 struct SeesStanding {
     lease: MemoryLease,
     stood: watch::Receiver<ElectionObservation>,
@@ -34,10 +31,8 @@ impl LeaseBackend for SeesStanding {
     }
 }
 
-/// A store that followed `term` as a standby's does: the start of a
-/// leader's term, applied at the place the applier holds for it. The log
-/// follows the term and the store's own term rises to it, where a restart
-/// of the log alone leaves the store's term to the take.
+/// Following under the applier's position raises the store term too. Restarting only
+/// the log leaves the store term for the take.
 fn followed_as_a_standby(term: u64) -> Arc<MemoryStore> {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     let at = Position { seq: 1, term };
@@ -49,12 +44,9 @@ fn followed_as_a_standby(term: u64) -> Arc<MemoryStore> {
     store
 }
 
-/// A take of term 1 over `store`, whose log followed `followed_term`, a
-/// term at or above it: another replica led that term, and the take starts
-/// none in the log. The loop leaves the lease in the take's own step, ahead
-/// of the standing, and the release states the higher of the two terms. The
-/// next take is `next`, above the followed term, and the log leads it. One
-/// warning says the take, and the leave's line says the term `said`.
+/// If a higher term fits, step down before publishing the result of this election step.
+/// Release under the greater of the acquired and followed terms. At equality, pass no
+/// term to the elector because a holder told its own term stays.
 fn a_take_under_a_followed_term_is_left(
     store: Arc<MemoryStore>,
     followed_term: u64,
@@ -72,26 +64,20 @@ fn a_take_under_a_followed_term_is_left(
     let candidate =
         Elector::new(Box::new(lease), name, brisk()).expect("the settings are in order");
     let looping = looping_over(candidate, Arc::clone(&store), standing);
-    // No standing names the take of term 1: the first one that names this
-    // replica is the next take's, one lease duration after the leave.
+    // After stepping down, this candidate must wait one lease duration before taking again.
     until("the take above the followed term", || {
         stood.borrow().holder == name
     });
     assert_eq!(stood.borrow().term, next);
     assert_eq!(store.term(), next);
     assert_eq!(store.followed(), None);
-    // One release so far, the leave's: under the followed term, written
-    // while the standing named nobody.
     assert_eq!(*releases.lock(), [(String::new(), followed_term)]);
     until("the line of the lead", || looping.said(": leading"));
     let (warned, text) = looping.stopped_with("started no term");
     assert_eq!(warned, 1, "{text}");
     let count = |what: &str| lines_with(&text, what);
     assert_eq!(count(&format!("followed={followed_term}")), 1, "{text}");
-    // One leave, and its line names the term said or none.
     assert_eq!(left_under(&text), [said], "{text}");
-    // The take that was left says no lead and no wait for one: the next
-    // take leads, once.
     assert_eq!(count(": leading"), 1, "{text}");
     assert_eq!(count("no holder to wait for"), 0, "{text}");
 }
@@ -106,29 +92,20 @@ fn a_take_at_the_term_its_log_followed_is_left_with_no_term_said() {
     a_take_under_a_followed_term_is_left(followed(1), 1, None, 2);
 }
 
-/// A take under a term its store followed as a standby is left as one over
-/// a log that was restarted is. The store stands at the followed term, and
-/// a lower take does not lower it: the loop reads the followed term off the
-/// log, whatever term the store holds.
+/// A lower take cannot lower the store term. The log still determines which term was followed.
 #[test]
 fn a_take_under_a_term_its_store_followed_as_a_standby_is_left() {
     a_take_under_a_followed_term_is_left(followed_as_a_standby(5), 5, Some(5), 6);
 }
 
-/// A take under the term below the last one, which its log followed, is
-/// left: the last term is still there to take, and the next take is it. The
-/// loop asks the elector's rule for the followed term itself, never for the
-/// term above it.
+/// Check the followed term itself. Checking its successor would rule out the last valid take.
 #[test]
 fn a_take_under_the_term_below_the_last_one_is_left_for_the_last_term() {
     let below = TERM_CEILING - 2;
     a_take_under_a_followed_term_is_left(followed(below), below, Some(below), below + 1);
 }
 
-/// No other candidate can take a lease the elector made itself. So the
-/// step behind a take that started no term in the log follows at once, a
-/// renew period of a minute ahead of the clock's next step, and takes
-/// above the term the log followed.
+/// A private lease has no rival, so a retry need not wait for the minute-long renewal period.
 #[test]
 fn a_replica_alone_takes_again_at_once_above_the_term_its_log_followed() {
     let name = "a@127.0.0.1:1";
@@ -148,10 +125,6 @@ fn a_replica_alone_takes_again_at_once_above_the_term_its_log_followed() {
     assert_eq!(text.matches(": leading").count(), 1, "{text}");
 }
 
-/// The same at the take's own term. The log followed term 1, the first
-/// take's: no term is said to the elector, and the leave is the replica's
-/// own. The next step follows at once all the same, a renew period of a
-/// minute ahead of the clock's next step, and takes term 2.
 #[test]
 fn a_replica_alone_takes_again_at_once_at_the_term_its_log_followed() {
     let name = "a@127.0.0.1:1";
@@ -172,15 +145,8 @@ fn a_replica_alone_takes_again_at_once_at_the_term_its_log_followed() {
     assert_eq!(text.matches(": leading").count(), 1, "{text}");
 }
 
-/// A take over a store whose log followed the last term: the next take
-/// would stand above that term, and none is left. The election refuses the
-/// followed term by the elector's rule, as a word of that term is refused.
-/// The replica keeps the lease as it stands: the standing names it, its
-/// log leads no term, and a second warning says so. Its fence stays closed
-/// past the renew deadline: it leads nothing. No release is written
-/// before the stop's. `released` is the term the lease was released under
-/// before the take: the take is the term above it, and term 1 over no
-/// record.
+/// With no successor to the followed term, the loop keeps the lease until stop.
+/// The standing names the holder, but its log starts no term and renewals cannot open the fence.
 fn a_take_under_the_last_term_keeps_its_lease(released: Option<u64>) {
     let name = "b@127.0.0.1:2";
     let last = TERM_CEILING - 1;
@@ -208,8 +174,7 @@ fn a_take_under_the_last_term_keeps_its_lease(released: Option<u64>) {
         Elector::new(Box::new(lease), name, brisk()).expect("the settings are in order");
     let looping = looping_over(candidate, Arc::clone(&store), standing);
     until("the take", || stood.borrow().holder == name);
-    // Thirty looks a renew period apart: past the 400 ms deadline of a
-    // take that waits to lead.
+    // Thirty looks span more than the 400 ms a take would normally wait to lead.
     looks(&mut stood, 30);
     assert_eq!(
         *stood.borrow(),
@@ -230,25 +195,17 @@ fn a_take_under_the_last_term_keeps_its_lease(released: Option<u64>) {
     assert_eq!(text.matches(": leading").count(), 0, "{text}");
 }
 
-/// A followed term above the take's that leaves the election none to take
-/// keeps the replica on its lease.
 #[test]
 fn a_followed_term_that_leaves_none_to_take_keeps_the_replica_on_its_lease() {
     a_take_under_the_last_term_keeps_its_lease(None);
 }
 
-/// A take at the last term, the very term its log followed, keeps the
-/// replica on its lease too. The elector is said no term at the take's
-/// own, so the loop asks the elector's rule itself: a lease left there
-/// could be taken by no replica again.
+/// Even at equality the loop must check whether any replica could retake a released lease.
 #[test]
 fn a_take_at_the_last_term_its_log_followed_keeps_the_replica_on_its_lease() {
     a_take_under_the_last_term_keeps_its_lease(Some(TERM_CEILING - 2));
 }
 
-/// A take above the term its log followed starts its term in the log: the
-/// loop leaves nothing, and says nothing of the log. The lease was released
-/// under term 7 before the take, so the take is term 8.
 #[test]
 fn a_take_above_the_term_its_log_followed_leaves_nothing() {
     let name = "b@127.0.0.1:2";
@@ -283,8 +240,6 @@ fn a_take_above_the_term_its_log_followed_leaves_nothing() {
     assert_eq!(text.matches("stepped down").count(), 0, "{text}");
 }
 
-/// A hand-over under the term this replica held before is no word to the
-/// lease it keeps under a term its log did not start: the lease stands.
 #[test]
 fn a_hand_over_of_the_term_held_before_leaves_a_kept_lease_alone() {
     let name = "b@127.0.0.1:2";
@@ -299,13 +254,11 @@ fn a_hand_over_of_the_term_held_before_leaves_a_kept_lease_alone() {
     );
     let mut candidate =
         Elector::new(Box::new(lease.clone()), name, brisk()).expect("the settings are in order");
-    // Term 2 taken and released: the fence keeps its term.
     let tick = candidate.tick(Instant::now()).expect("the take");
     assert_eq!(tick, TickOutcome::Acquired { term: 2 });
     assert!(candidate.release().expect("a release"));
     assert_eq!(candidate.fence().term(), 2);
-    // Term 3 over a log that followed the last term: kept, and the word
-    // under term 2 is read behind that take.
+    // Process the term 2 hand-over after taking term 3, which the log cannot start.
     let store = followed(TERM_CEILING - 1);
     let (standing, mut stood) = watch::channel(ElectionObservation::default());
     let words = vec![Word::HandOver(2, None)];
