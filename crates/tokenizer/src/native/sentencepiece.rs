@@ -719,4 +719,440 @@ mod tests {
         chars.merge("abcd", &mut symbols, &mut ids);
         assert_eq!(ids, [a, bc, d]);
     }
+
+    #[test]
+    fn merge_raw_and_bytes_match_vocabulary_lookup_across_all_borders() {
+        use tokenizers::{
+            models::bpe::{Merges, Vocab, BPE},
+            normalizers::Replace,
+            AddedToken, Tokenizer as HfTokenizer,
+        };
+
+        use crate::{huggingface::HuggingFaceTokenizer, traits::Encoder};
+
+        let build_vocab = |with_marker: bool| -> (Vocab, Merges) {
+            let mut vocab = Vocab::default();
+            let mut add = |token: &str| {
+                let id = vocab.len() as u32;
+                vocab.entry(token.to_owned()).or_insert(id);
+            };
+            add("<unk>");
+            for byte in 0..=255u8 {
+                add(&format!("<0x{byte:02X}>"));
+            }
+            // Literal ASCII space gets its own distinct id so reading spaces
+            // from `ascii` instead of `raw_ascii` yields the wrong id.
+            add(" ");
+            for b in b'a'..=b'z' {
+                add(&(b as char).to_string());
+            }
+            // Non-ASCII single-character tokens across 2-, 3-, and 4-byte UTF-8
+            // (26 entries -> cap 64 in BeyondTable with multi-step probe chains).
+            let non_ascii = [
+                'é', 'è', 'ê', 'ñ', 'ß', 'Я', 'Ж', 'Ω', 'λ', 'ش', 'ع', 'א', '漢', '字', 'の', 'あ',
+                '한', '글', 'क', 'ख', 'ก', 'ข', '€', '😀', '𐐷', '𝄞',
+            ];
+            for c in non_ascii {
+                add(&c.to_string());
+            }
+            if with_marker {
+                add(&WORD_MARKER.to_string());
+            }
+            let mut merge_list: Vec<(&str, &str)> = vec![
+                ("a", "b"),
+                ("c", "d"),
+                ("é", "漢"),
+                ("漢", "😀"),
+                ("😀", "a"),
+            ];
+            if with_marker {
+                merge_list.push(("\u{2581}", "a"));
+                merge_list.push(("\u{2581}", "é"));
+                merge_list.push(("\u{2581}", "漢"));
+                merge_list.push(("\u{2581}", "😀"));
+                merge_list.push(("\u{2581}", "\u{2581}"));
+            }
+            for &(l, r) in &merge_list {
+                add(&format!("{l}{r}"));
+            }
+            let merges: Merges = merge_list
+                .iter()
+                .map(|&(l, r)| (l.to_owned(), r.to_owned()))
+                .collect();
+            (vocab, merges)
+        };
+
+        let reference_merge = |vocab: &Vocab, chars: &CharSymbols, piece: &str| -> Vec<u32> {
+            let mut syms = Vec::new();
+            for c in piece
+                .chars()
+                .map(|c| if c == ' ' { WORD_MARKER } else { c })
+            {
+                let s = c.to_string();
+                if let Some(&id) = vocab.get(&s) {
+                    syms.push(id);
+                } else {
+                    for &b in s.as_bytes() {
+                        syms.push(vocab[&format!("<0x{b:02X}>")]);
+                    }
+                }
+            }
+            let mut ids = Vec::new();
+            chars.table().merge_symbols(&syms, &mut ids);
+            ids
+        };
+
+        for with_marker in [true, false] {
+            let (vocab, merges) = build_vocab(with_marker);
+            let bpe = BPE::builder()
+                .vocab_and_merges(vocab.clone(), merges)
+                .byte_fallback(true)
+                .unk_token("<unk>".to_owned())
+                .build()
+                .expect("a byte-fallback BPE");
+            let model = ModelWrapper::BPE(bpe);
+            let chars = CharSymbols::from_model(&model, Marker::Never, None)
+                .expect("the sentencepiece path");
+
+            let mut cases: Vec<String> = vec![String::new(), " ".to_owned()];
+            for &n in &[1usize, 2, 31, 32, 33, 4_096] {
+                let sp = " ".repeat(n);
+                cases.push(sp.clone());
+                cases.push(format!("{sp}ab"));
+                cases.push(format!("ab{sp}"));
+                cases.push(format!("a{sp}b"));
+            }
+            for ch in [
+                "é",
+                "Я",
+                "漢",
+                "€",
+                "\u{2581}",
+                "😀",
+                "𐐷",
+                "\u{E000}",
+                "\u{10FFFE}",
+            ] {
+                cases.push(format!("{ch} "));
+                cases.push(format!(" {ch}"));
+                cases.push(format!(" {ch} "));
+                cases.push(format!("a{ch} b{ch}"));
+            }
+            // Exact stack-buffer border (31, 32, 33 symbols) for ASCII, spaces,
+            // non-ASCII, and byte-fallback inputs (missing '!', '\x00', '\u{E000}').
+            for &n in &[31usize, 32, 33] {
+                cases.push("a".repeat(n));
+                cases.push(format!(" {}", "a".repeat(n - 1)));
+                cases.push("!".repeat(n));
+                cases.push("\x00".repeat(n));
+                cases.push("é".repeat(n));
+                cases.push("漢".repeat(n));
+                cases.push("😀".repeat(n));
+                cases.push("\u{E000}".repeat(n));
+                // Non-ASCII character straddling bytes 31..33
+                cases.push(format!("{}é", "a".repeat(n - 2)));
+                cases.push(format!("{}漢", "a".repeat(n - 3)));
+                cases.push(format!("{}😀", "a".repeat(n - 4)));
+                cases.push(format!("{}\u{E000}", "a".repeat(n - 3)));
+            }
+            // Every non-ASCII vocabulary token plus absent adjacent codepoints.
+            for c in [
+                'é', 'è', 'ê', 'ñ', 'ß', 'Я', 'Ж', 'Ω', 'λ', 'ش', 'ع', 'א', '漢', '字', 'の', 'あ',
+                '한', '글', 'क', 'ख', 'ก', 'ข', '€', '😀', '𐐷', '𝄞',
+            ] {
+                cases.push(c.to_string());
+                if let Some(next) = char::from_u32(u32::from(c) + 1) {
+                    cases.push(format!(" {next} "));
+                }
+            }
+
+            let mut scratch = Vec::new();
+            for case in &cases {
+                let expected = reference_merge(&vocab, &chars, case);
+                let mut got_str = Vec::new();
+                chars.merge_raw(case, &mut scratch, &mut got_str);
+                assert_eq!(
+                    got_str, expected,
+                    "merge_raw mismatch (with_marker={with_marker}) on {case:?}"
+                );
+                let mut got_bytes = Vec::new();
+                chars.merge_raw_bytes(case.as_bytes(), &mut scratch, &mut got_bytes);
+                assert_eq!(
+                    got_bytes, expected,
+                    "merge_raw_bytes mismatch (with_marker={with_marker}) on {case:?}"
+                );
+            }
+
+            // Malformed UTF-8 bytes fall back to lossy decoding safely.
+            for bad in [
+                &[0x80u8][..],
+                &[b' ', 0xFF, b'a'][..],
+                &[0xC2, b'a'][..],
+                &[0xE2, 0x96][..],
+            ] {
+                let lossy = String::from_utf8_lossy(bad);
+                let expected = reference_merge(&vocab, &chars, &lossy);
+                let mut got = Vec::new();
+                chars.merge_raw_bytes(bad, &mut scratch, &mut got);
+                assert_eq!(
+                    got, expected,
+                    "merge_raw_bytes malformed fallback mismatch on {bad:?}"
+                );
+            }
+        }
+
+        // User-defined and added tokens beside spaces match HuggingFace end-to-end.
+        let (vocab, merges) = build_vocab(true);
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .byte_fallback(true)
+            .unk_token("<unk>".to_owned())
+            .build()
+            .expect("a byte-fallback BPE");
+        let mut hf = HfTokenizer::new(bpe);
+        hf.with_normalizer(Some(Replace::new(" ", "\u{2581}").expect("replace")))
+            .expect("normalizer");
+        hf.add_tokens([AddedToken::from("<user>", false)])
+            .expect("added token");
+        hf.add_special_tokens([AddedToken::from("<|bos|>", true)])
+            .expect("special token");
+        let native = HuggingFaceTokenizer::from_tokenizer(hf.clone());
+        for text in [
+            "",
+            " ",
+            " <user> ",
+            "<|bos|> ab <user> é 漢 😀",
+            &format!(
+                "{}<user>{}<|bos|>{}",
+                " ".repeat(31),
+                " ".repeat(32),
+                " ".repeat(33)
+            ),
+        ] {
+            let got = native
+                .encode(text, false)
+                .expect("native encode")
+                .into_token_ids();
+            let exp = hf.encode(text, false).expect("hf encode");
+            assert_eq!(
+                got.as_slice(),
+                exp.get_ids(),
+                "added-token mismatch on {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn beyond_table_wrap_collisions_borders_and_raw_ascii_extremes() {
+        use tokenizers::models::bpe::{Merges, Vocab, BPE};
+
+        let slot_of = |code: u32, shift: u32| (code.wrapping_mul(0x9E37_79B1) >> shift) as usize;
+        let find_codes_at = |target_slot: usize, shift: u32, count: usize| -> Vec<u32> {
+            let mut out = Vec::with_capacity(count);
+            for code in 0x0080u32..=0x0010_FFFF {
+                if char::from_u32(code).is_some() && slot_of(code, shift) == target_slot {
+                    out.push(code);
+                    if out.len() == count {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                out.len(),
+                count,
+                "enough Unicode scalars hash to slot {target_slot}"
+            );
+            out
+        };
+
+        // 1. Smallest tables: 0 entries and 1 entry (cap = 16, mask = 15, shift = 28).
+        let empty = BeyondTable::from_pairs(&[]);
+        assert_eq!(empty.slots.len(), 16);
+        assert_eq!(empty.mask, 15);
+        assert_eq!(empty.shift, 28);
+        assert_eq!(empty.bytes(), 16 * size_of::<u64>());
+        assert_eq!(empty.values().count(), 0);
+        assert_eq!(empty.get(0x0080), NO_ID);
+        assert_eq!(empty.get(0x0010_FFFF), NO_ID);
+        assert_eq!(empty.get(u32::from(WORD_MARKER)), NO_ID);
+
+        let one = BeyondTable::from_pairs(&[(0x0080, 77)]);
+        assert_eq!(one.slots.len(), 16);
+        assert_eq!(one.get(0x0080), 77);
+        assert_eq!(one.get(0x0081), NO_ID);
+        assert_eq!(one.values().collect::<Vec<_>>(), [77]);
+
+        // 2. Last-slot hit, wrap past last slot, and collision ending in last slot
+        // (kills P1: `(at + 1) % self.mask` and `at == self.mask => NO_ID`).
+        let shift = 28u32;
+        let last_slot = 15usize;
+        let pen_slot = 14usize;
+        let at_last = find_codes_at(last_slot, shift, 4);
+        let at_pen = find_codes_at(pen_slot, shift, 3);
+
+        // (a) Probe starts at last slot (15), hits in 15, and wraps through 0 and 1.
+        let wrap_pairs = [(at_last[0], 101), (at_last[1], 102), (at_last[2], 103)];
+        let wrap_tbl = BeyondTable::from_pairs(&wrap_pairs);
+        assert_eq!(wrap_tbl.mask, last_slot);
+        assert_eq!(
+            wrap_tbl.slots[last_slot],
+            (u64::from(at_last[0]) << 32) | 101
+        );
+        assert_eq!(wrap_tbl.slots[0], (u64::from(at_last[1]) << 32) | 102);
+        assert_eq!(wrap_tbl.slots[1], (u64::from(at_last[2]) << 32) | 103);
+        for &(code, id) in &wrap_pairs {
+            assert_eq!(wrap_tbl.get(code), id, "wrap lookup failed for {code:#x}");
+        }
+        assert_eq!(
+            wrap_tbl.get(at_last[3]),
+            NO_ID,
+            "miss starting at last slot"
+        );
+
+        // (b) Probe starts at penultimate slot (14) and ends in last slot (15).
+        let end_last = BeyondTable::from_pairs(&[(at_pen[0], 201), (at_pen[1], 202)]);
+        assert_eq!(end_last.slots[pen_slot], (u64::from(at_pen[0]) << 32) | 201);
+        assert_eq!(
+            end_last.slots[last_slot],
+            (u64::from(at_pen[1]) << 32) | 202
+        );
+        assert_eq!(end_last.get(at_pen[0]), 201);
+        assert_eq!(end_last.get(at_pen[1]), 202);
+        assert_eq!(end_last.get(at_pen[2]), NO_ID);
+
+        // 3. Full collision run (10 keys in a 16-slot table) wrapping from 14 through 15..7.
+        let run11 = find_codes_at(pen_slot, shift, 11);
+        let run_pairs: Vec<(u32, u32)> = run11[..10]
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, 300 + i as u32))
+            .collect();
+        let run_tbl = BeyondTable::from_pairs(&run_pairs);
+        assert_eq!(run_tbl.slots.len(), 16);
+        for &(code, id) in &run_pairs {
+            assert_eq!(run_tbl.get(code), id, "collision run hit for {code:#x}");
+        }
+        assert_eq!(run_tbl.get(run11[10]), NO_ID, "collision run miss");
+        assert_eq!(run_tbl.values().count(), 10);
+
+        // 4. Duplicate key overwrite, boundary scalars U+0080 / U+FFFF / U+10FFFF,
+        // and low-bit / high-id values near EMPTY (u64::MAX), including a colliding
+        // entry whose low 32 bits equal u32::MAX - 1 / u32::MAX so a probe must step
+        // past it without treating its low bits as EMPTY.
+        let border_pairs = [
+            (0x0080, 10),
+            (0x0080, 0),                 // overwrite with id 0
+            (0x0000_FFFF, u32::MAX - 1), // key matches EMPTY low 16 bits, id = u32::MAX - 1
+            (0x0010_FFFF, 0x7FFF_FFFF),  // max Unicode scalar
+            (at_pen[0], u32::MAX - 1),   // collides with at_pen[1], high low-32-bit payload
+            (at_pen[1], 42),
+        ];
+        let border_tbl = BeyondTable::from_pairs(&border_pairs);
+        assert_eq!(border_tbl.get(0x0080), 0);
+        assert_eq!(border_tbl.get(0x0000_FFFF), u32::MAX - 1);
+        assert_eq!(border_tbl.get(0x0010_FFFF), 0x7FFF_FFFF);
+        assert_eq!(border_tbl.get(at_pen[0]), u32::MAX - 1);
+        assert_eq!(border_tbl.get(at_pen[1]), 42);
+        assert_eq!(border_tbl.get(0x0000_FFFE), NO_ID);
+        assert_eq!(border_tbl.get(0x0010_FFFE), NO_ID);
+        assert_eq!(border_tbl.values().count(), 5);
+
+        // 5. Full raw_ascii (all 128 bytes 0..=127) + U+0080 & U+10FFFF end-to-end
+        // through CharSymbols::from_model, merge_raw, and merge_raw_bytes,
+        // including a vocabulary whose non-ASCII tokens land in BeyondTable's last slot.
+        let mut vocab = Vocab::default();
+        let mut add = |token: &str| -> u32 {
+            let id = vocab.len() as u32;
+            vocab.entry(token.to_owned()).or_insert(id);
+            id
+        };
+        add("<unk>");
+        let mut byte_ids = [0u32; 256];
+        for b in 0..=255u8 {
+            byte_ids[usize::from(b)] = add(&format!("<0x{b:02X}>"));
+        }
+        // Present ASCII characters at exact 0x00, 0x20 (literal space), 'a', and 0x7F;
+        // every other ASCII byte (0x01, '!', 0x7E, ...) must resolve via byte fallback.
+        let nul_id = add("\x00");
+        let lit_space_id = add(" ");
+        let a_id = add("a");
+        let del_id = add("\x7f");
+        let marker_id = add(&WORD_MARKER.to_string());
+        assert_ne!(lit_space_id, marker_id);
+
+        // Place U+0080, U+FFFF, U+10FFFF, and the 3 last-slot colliding scalars
+        // in the vocabulary (7 non-ASCII entries -> cap 16, mask 15, shift 28).
+        let u80_id = add("\u{0080}");
+        let uffff_id = add("\u{FFFF}");
+        let umax_id = add("\u{10FFFF}");
+        let last_ids: Vec<(char, u32)> = at_last[..3]
+            .iter()
+            .map(|&code| {
+                let ch = char::from_u32(code).expect("valid scalar");
+                (ch, add(&ch.to_string()))
+            })
+            .collect();
+        let miss_last_ch = char::from_u32(at_last[3]).expect("valid scalar");
+
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, Merges::new())
+            .byte_fallback(true)
+            .unk_token("<unk>".to_owned())
+            .build()
+            .expect("byte-fallback BPE");
+        let model = ModelWrapper::BPE(bpe);
+        let chars =
+            CharSymbols::from_model(&model, Marker::Never, None).expect("sentencepiece path");
+        assert_eq!(chars.beyond.mask, 15);
+
+        let mut scratch = Vec::new();
+        for b in 0..128u8 {
+            let expected = match b {
+                0x00 => nul_id,
+                b' ' => marker_id,
+                b'a' => a_id,
+                0x7F => del_id,
+                other => byte_ids[usize::from(other)],
+            };
+            let s = (b as char).to_string();
+            let (mut g1, mut g2) = (Vec::new(), Vec::new());
+            chars.merge_raw(&s, &mut scratch, &mut g1);
+            chars.merge_raw_bytes(&[b], &mut scratch, &mut g2);
+            assert_eq!(g1, [expected], "merge_raw ASCII byte {b:#04x}");
+            assert_eq!(g2, [expected], "merge_raw_bytes ASCII byte {b:#04x}");
+        }
+
+        // Verify U+0080, U+FFFF, U+10FFFF, and every last-slot / wrapped key + miss
+        // through merge_raw and merge_raw_bytes.
+        for &(ch, expected_id) in &[
+            ('\u{0080}', u80_id),
+            ('\u{FFFF}', uffff_id),
+            ('\u{10FFFF}', umax_id),
+            last_ids[0],
+            last_ids[1],
+            last_ids[2],
+        ] {
+            let piece = format!("\x7f {ch}\x00");
+            let expected = [del_id, marker_id, expected_id, nul_id];
+            let (mut g1, mut g2) = (Vec::new(), Vec::new());
+            chars.merge_raw(&piece, &mut scratch, &mut g1);
+            chars.merge_raw_bytes(piece.as_bytes(), &mut scratch, &mut g2);
+            assert_eq!(g1, expected, "merge_raw border scalar {ch:?}");
+            assert_eq!(g2, expected, "merge_raw_bytes border scalar {ch:?}");
+        }
+
+        // Absent scalar hashing to last slot falls back to its UTF-8 byte tokens.
+        let mut utf8 = [0u8; 4];
+        let miss_str = miss_last_ch.encode_utf8(&mut utf8);
+        let expected_miss: Vec<u32> = miss_str
+            .as_bytes()
+            .iter()
+            .map(|&b| byte_ids[usize::from(b)])
+            .collect();
+        let (mut g1, mut g2) = (Vec::new(), Vec::new());
+        chars.merge_raw(miss_str, &mut scratch, &mut g1);
+        chars.merge_raw_bytes(miss_str.as_bytes(), &mut scratch, &mut g2);
+        assert_eq!(g1, expected_miss, "absent last-slot scalar merge_raw");
+        assert_eq!(g2, expected_miss, "absent last-slot scalar merge_raw_bytes");
+    }
 }
