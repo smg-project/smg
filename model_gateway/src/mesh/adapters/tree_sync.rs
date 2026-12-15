@@ -19,7 +19,6 @@
 //! reach into the gossip controller directly.
 
 use std::{
-    cmp::Reverse,
     collections::{BTreeMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -466,11 +465,12 @@ struct CoalescedDelta {
     seq: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CoalesceOutcome {
-    Queued,
-    QueueFull,
-    CompletingFull,
+impl CoalescedDelta {
+    fn refresh(&mut self, next_seq: &mut u64) {
+        self.replay_hops = 0;
+        self.seq = *next_seq;
+        *next_seq = next_seq.wrapping_add(1);
+    }
 }
 
 type CoalescedKey = (u64, String, u64);
@@ -503,6 +503,9 @@ struct RepairProgress {
     next_coalesced_seq: u64,
     /// True while terminal page application and coalesced replay are draining this slot.
     completing: bool,
+    /// Bounded overflow admitted while `completing` is true and `coalesced_deltas` is at cap,
+    /// drained back into `coalesced_deltas` at terminal handoff without blocking `td:`.
+    completing_overflow: Vec<CoalescedDelta>,
 }
 
 impl RepairProgress {
@@ -520,6 +523,7 @@ impl RepairProgress {
             coalesced_hashes: HashSet::new(),
             next_coalesced_seq: 0,
             completing: false,
+            completing_overflow: Vec::new(),
         }
     }
 
@@ -546,32 +550,38 @@ impl RepairProgress {
         progress
     }
 
-    fn push_coalesced_delta(&mut self, delta: &TreeDelta) -> CoalesceOutcome {
-        if let Some(existing) = self.coalesced_deltas.iter_mut().find(|existing| {
-            existing.delta.node_hash == delta.node_hash
-                && existing.delta.worker_url == delta.worker_url
-        }) {
-            existing.replay_hops = 0;
+    fn push_coalesced_delta(&mut self, delta: &TreeDelta) -> bool {
+        let same_pair = |q: &&mut CoalescedDelta| {
+            q.delta.node_hash == delta.node_hash && q.delta.worker_url == delta.worker_url
+        };
+        if let Some(existing) = self.coalesced_deltas.iter_mut().find(same_pair) {
             existing.revision = existing.revision.wrapping_add(1);
-            return CoalesceOutcome::Queued;
+            return true;
         }
-        if self.coalesced_deltas.len() >= MAX_COALESCED_DELTAS_PER_REPAIR {
-            return if self.completing {
-                CoalesceOutcome::CompletingFull
-            } else {
-                CoalesceOutcome::QueueFull
-            };
-        }
+        let target_buf = if self.coalesced_deltas.len() < MAX_COALESCED_DELTAS_PER_REPAIR {
+            self.coalesced_hashes.insert(delta.node_hash);
+            &mut self.coalesced_deltas
+        } else if self.completing {
+            if let Some(existing) = self.completing_overflow.iter_mut().find(same_pair) {
+                existing.revision = existing.revision.wrapping_add(1);
+                return true;
+            }
+            if self.completing_overflow.len() >= MAX_COALESCED_DELTAS_PER_REPAIR {
+                return false;
+            }
+            &mut self.completing_overflow
+        } else {
+            return false;
+        };
         let seq = self.next_coalesced_seq;
         self.next_coalesced_seq = seq.wrapping_add(1);
-        self.coalesced_hashes.insert(delta.node_hash);
-        self.coalesced_deltas.push(CoalescedDelta {
+        target_buf.push(CoalescedDelta {
             delta: delta.clone(),
             replay_hops: 0,
             revision: 0,
             seq,
         });
-        CoalesceOutcome::Queued
+        true
     }
 
     fn retain_coalesced_deltas(&mut self, mut keep: impl FnMut(&mut CoalescedDelta) -> bool) {
@@ -647,8 +657,6 @@ pub struct TreeSyncAdapter {
     /// buffered-delta replay so neither a pre-purge snapshot nor a
     /// concurrently completing repair can resurrect a removed worker.
     replay_purge_lock: Mutex<()>,
-    #[cfg(test)]
-    completing_full_waits: AtomicU64,
     node_name: String,
     /// Keeps the drain registration alive; dropping it unregisters
     /// from the mesh. `OnceLock` guards against a second `start`.
@@ -749,8 +757,6 @@ impl TreeSyncAdapter {
                 id => id,
             },
             replay_purge_lock: Mutex::new(()),
-            #[cfg(test)]
-            completing_full_waits: AtomicU64::new(0),
             node_name,
             drain_handle: OnceLock::new(),
         })
@@ -1195,44 +1201,30 @@ impl TreeSyncAdapter {
         (applied, missed)
     }
 
-    fn wait_after_completing_full(&self, model_id: &str, d: &TreeDelta) -> bool {
-        #[cfg(test)]
-        self.completing_full_waits.fetch_add(1, Ordering::Release);
-        drop(self.replay_purge_lock.lock());
-        !self
-            .tree
-            .apply_known_remote_insert(model_id, d.tree_kind, d.node_hash, &d.worker_url)
-            && !matches!(
-                self.tree.tree_seed_state(model_id, d.tree_kind),
-                TreeSeedState::NoPolicy
-            )
-    }
-
     /// Issue a `tree:req:` repair for an unknown hash, coalescing in-flight
     /// misses per `(model_id, tree_kind)` for completion replay.
     fn request_repair_for_unknown_hash(&self, model_id: &str, delta: &TreeDelta) {
-        while !self.try_request_repair_for_unknown_hash(model_id, delta) {
-            if !self.wait_after_completing_full(model_id, delta) {
-                return;
-            }
-        }
-    }
-
-    fn try_request_repair_for_unknown_hash(&self, model_id: &str, delta: &TreeDelta) -> bool {
         let tree_kind = delta.tree_kind;
         let node_hash = delta.node_hash;
+        let log_coalesce = |queued: bool, msg: &'static str| {
+            if queued {
+                trace!(model_id, kind = ?tree_kind, hash = node_hash, "{msg}");
+            } else {
+                debug!(
+                    model_id,
+                    kind = ?tree_kind,
+                    hash = node_hash,
+                    "coalescing queue full; dropping unknown-hash trigger",
+                );
+            }
+        };
         let key = (model_id.to_string(), tree_kind);
         if let Some(mut progress) = self.outstanding_repairs.get_mut(&key) {
-            if progress.push_coalesced_delta(delta) == CoalesceOutcome::CompletingFull {
-                return false;
-            }
-            trace!(
-                model_id,
-                kind = ?tree_kind,
-                hash = node_hash,
+            log_coalesce(
+                progress.push_coalesced_delta(delta),
                 "repair already in flight, coalescing unknown-hash trigger",
             );
-            return true;
+            return;
         }
 
         let alive = self.peers.alive_peers();
@@ -1243,7 +1235,7 @@ impl TreeSyncAdapter {
                 hash = node_hash,
                 "no alive peers to request repair from; will retry on next unknown delta",
             );
-            return true;
+            return;
         };
 
         let request = TreeRepairRequest {
@@ -1260,7 +1252,7 @@ impl TreeSyncAdapter {
         let Some(bytes) = encode(&request, |err| {
             warn!(model_id, %err, "failed to serialize tree repair request");
         }) else {
-            return true;
+            return;
         };
 
         // Claim the `(model_id, tree_kind)` slot before publishing so concurrent
@@ -1268,17 +1260,11 @@ impl TreeSyncAdapter {
         // initiating delta in case the responder only holds a sibling policy).
         match self.outstanding_repairs.entry(key) {
             Entry::Occupied(mut occupied) => {
-                if occupied.get_mut().push_coalesced_delta(delta) == CoalesceOutcome::CompletingFull
-                {
-                    return false;
-                }
-                trace!(
-                    model_id,
-                    kind = ?tree_kind,
-                    hash = node_hash,
+                log_coalesce(
+                    occupied.get_mut().push_coalesced_delta(delta),
                     "repair started concurrently, coalescing unknown-hash trigger",
                 );
-                return true;
+                return;
             }
             Entry::Vacant(vacant) => {
                 vacant.insert(RepairProgress::with_trigger_delta(
@@ -1302,7 +1288,6 @@ impl TreeSyncAdapter {
             session_id = %request.session_id,
             "sent tree repair request",
         );
-        true
     }
 
     /// Decode an incoming `tree:page:`, validate against `(session_id, model_id, tree_kind)`,
@@ -1422,28 +1407,46 @@ impl TreeSyncAdapter {
                             if exact {
                                 return false;
                             }
-                            q.seq = next_seq;
-                            next_seq = next_seq.wrapping_add(1);
+                            q.refresh(&mut next_seq);
+                            return true;
                         }
-                        if match_coalesced(&missed_keys, q) == Some(true) {
-                            if q.delta.node_hash == trigger_hash
-                                || q.replay_hops >= MAX_COALESCED_REPLAY_HOPS
-                            {
-                                return false;
+                        if let Some(exact) = match_coalesced(&missed_keys, q) {
+                            let exhausted = q.delta.node_hash == trigger_hash
+                                || q.replay_hops >= MAX_COALESCED_REPLAY_HOPS;
+                            if exhausted {
+                                if exact {
+                                    return false;
+                                }
+                                q.refresh(&mut next_seq);
+                            } else {
+                                q.replay_hops += 1;
                             }
-                            q.replay_hops += 1;
                         }
                         true
                     });
                     progress.next_coalesced_seq = next_seq;
-                    // Rescue final-hop misses first; otherwise schedule by preserved admission seq.
-                    let key_of = |q: &CoalescedDelta| {
-                        (Reverse(q.replay_hops >= MAX_COALESCED_REPLAY_HOPS), q.seq)
-                    };
+                    for q in std::mem::take(&mut progress.completing_overflow) {
+                        if !has_policy {
+                            break;
+                        }
+                        if progress.coalesced_deltas.len() >= MAX_COALESCED_DELTAS_PER_REPAIR {
+                            debug!(
+                                model_id = %page.model_id,
+                                kind = ?page.tree_kind,
+                                hash = q.delta.node_hash,
+                                "coalescing queue full after terminal cleanup; dropping overflow trigger",
+                            );
+                            continue;
+                        }
+                        progress.coalesced_hashes.insert(q.delta.node_hash);
+                        progress.coalesced_deltas.push(q);
+                    }
+                    // Monotonic `seq` preserves FIFO fairness across duplicates and
+                    // implies `a.seq < b.seq => a.replay_hops >= b.replay_hops`.
                     let next = progress
                         .coalesced_deltas
                         .iter()
-                        .min_by_key(|q| key_of(q))
+                        .min_by_key(|q| q.seq)
                         .map(|q| q.delta.node_hash);
                     match (next, target) {
                         (Some(hash), Some(target)) => {
@@ -1508,8 +1511,7 @@ impl TreeSyncAdapter {
                             match match_coalesced(&applied_keys, q) {
                                 Some(true) => false,
                                 Some(false) => {
-                                    q.seq = next_seq;
-                                    next_seq = next_seq.wrapping_add(1);
+                                    q.refresh(&mut next_seq);
                                     true
                                 }
                                 None => true,
@@ -1679,6 +1681,7 @@ impl TreeSyncAdapter {
                         coalesced_hashes,
                         next_coalesced_seq,
                         completing: false,
+                        completing_overflow: Vec::new(),
                     };
                     true
                 });

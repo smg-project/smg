@@ -2387,7 +2387,17 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
     *g2.apply_gate.lock() = Some(gt2.clone());
     let dup = [(0xC000, tw), (0xDEAD, tw), (0xBEEF, tw)];
     run(&ca2, c_sid, false, &gt2, &|| send_t(&ca2, &dup));
-    let rp = ca2.outstanding_repairs.get(&k).unwrap();
+    macro_rules! rp_of {
+        ($a:expr) => {
+            $a.outstanding_repairs.get(&k).unwrap()
+        };
+    }
+    let gate_on = |g: &Arc<MockTreeHandle>, h| {
+        let gt = Arc::new(WalkGate::default());
+        *g.insert_gate.lock() = Some((h, gt.clone()));
+        gt
+    };
+    let rp = rp_of!(ca2);
     let cd = &rp.coalesced_deltas;
     let q2: HashSet<_> = cd.iter().map(|q| q.delta.node_hash).collect();
     assert!(
@@ -2404,87 +2414,79 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
     for h in [0xE1, 0xE3] {
         g3.mark_known("glm-5", tk, h);
     }
-    let gt3 = Arc::new(WalkGate::default());
-    *g3.insert_gate.lock() = Some((0xE2, gt3.clone()));
+    let gt3 = gate_on(&g3, 0xE2);
     run(&ca3, sid3, false, &gt3, &|| {
         g3.known.remove(&("glm-5".into(), tk, 0xE1));
         send_t(&ca3, &[(0xE1, tw)]);
     });
-    let rp3 = ca3.outstanding_repairs.get(&k).unwrap();
-    let q3: Vec<_> = rp3
+    let q3: Vec<_> = rp_of!(ca3)
         .coalesced_deltas
         .iter()
         .map(|q| (q.delta.node_hash, q.revision))
         .collect();
     assert_eq!(q3, vec![(0xE1, 1), (0xE2, 0)]);
+    let drain_seq = |m: &MeshKV, g: &Arc<MockTreeHandle>, a: &TreeSyncAdapter, hs: &[u64]| {
+        for &h in hs {
+            let req = next_repair_req(m).unwrap();
+            assert_eq!(req.reason, RepairReason::UnknownHash(h));
+            g.mark_known("glm-5", tk, h);
+            p0(a, req.session_id, true);
+        }
+        assert!(a.outstanding_repairs.is_empty());
+    };
     let (m4, g4, ca4) = mk();
     send_t(&ca4, &[(0xF1, tw), (0xF2, tw)]);
     let sid4 = next_repair_req(&m4).unwrap().session_id;
-    let mut e4 = ca4.outstanding_repairs.get_mut(&k).unwrap();
-    e4.coalesced_deltas[1].replay_hops = MAX_COALESCED_REPLAY_HOPS - 1;
-    drop(e4);
+    ca4.outstanding_repairs
+        .get_mut(&k)
+        .unwrap()
+        .coalesced_deltas[1]
+        .replay_hops = MAX_COALESCED_REPLAY_HOPS - 1;
     g4.mark_known("glm-5", tk, 0xF1);
-    let gt4 = Arc::new(WalkGate::default());
-    *g4.insert_gate.lock() = Some((0xF2, gt4.clone()));
+    let gt4 = gate_on(&g4, 0xF2);
     run(&ca4, sid4, true, &gt4, &|| {
         g4.known.remove(&("glm-5".into(), tk, 0xF1));
         send_t(&ca4, &[(0xF1, tw), (0xF3, tw)]);
     });
-    for h in [0xF2, 0xF3, 0xF1] {
-        let req = next_repair_req(&m4).unwrap();
-        assert_eq!(req.reason, RepairReason::UnknownHash(h));
-        g4.mark_known("glm-5", tk, h);
-        p0(&ca4, req.session_id, true);
-    }
-    assert!(ca4.outstanding_repairs.is_empty());
+    drain_seq(&m4, &g4, &ca4, &[0xF2, 0xF3, 0xF1]);
     let (m5, g5, ca5) = mk();
     let full_256: Vec<_> = (0..cap).map(|i| (0xD000 + i as u64, tw)).collect();
     send_t(&ca5, &full_256);
     let sid5 = next_repair_req(&m5).unwrap().session_id;
+    send_t(&ca5, &[(0xBEEF_0258, tw)]);
+    assert_eq!(rp_of!(ca5).coalesced_deltas.len(), cap);
     for &(h, _) in &full_256 {
         g5.mark_known("glm-5", tk, h);
     }
-    let gt5 = Arc::new(WalkGate::default());
-    *g5.insert_gate.lock() = Some((0xD000 + (cap - 1) as u64, gt5.clone()));
-    std::thread::scope(|s| {
-        let bg = s.spawn(|| {
-            let _ex = MarkEnded(gt5.clone());
-            p0(&ca5, sid5, true);
-        });
-        let _rel = LetGoOnDrop(gt5.clone());
-        gt5.wait_entered();
-        let mut d257 = delta(0xBEEF_0257, tw);
-        d257.tree_kind = tk;
-        let mut e5 = ca5.outstanding_repairs.get_mut(&k).unwrap();
-        let out = e5.push_coalesced_delta(&d257);
-        drop(e5);
-        assert_eq!(out, CoalesceOutcome::CompletingFull);
-        let h2 = s.spawn(|| send_t(&ca5, &[(0xBEEF_0257, tw)]));
-        let dl = Instant::now() + Duration::from_secs(5);
-        while ca5.completing_full_waits.load(Ordering::Acquire) == 0 {
-            assert!(Instant::now() < dl);
-            std::thread::yield_now();
-        }
-        gt5.let_go_all();
-        bg.join().unwrap();
-        h2.join().unwrap();
+    let gt5 = gate_on(&g5, 0xD000 + (cap - 1) as u64);
+    run(&ca5, sid5, true, &gt5, &|| {
+        send_t(&ca5, &[(0xBEEF_0257, tw), (0xBEEF_0257, tw)]);
+        assert_eq!(rp_of!(ca5).completing_overflow.len(), 1);
     });
     let r5 = next_repair_req(&m5).unwrap();
-    assert_eq!(r5.reason, RepairReason::UnknownHash(0xBEEF_0257));
+    assert!(
+        r5.reason == RepairReason::UnknownHash(0xBEEF_0257)
+            && rp_of!(ca5).completing_overflow.is_empty()
+    );
     let (m6, g6, ca6) = mk();
-    send_t(&ca6, &[(0xA0, tw), (0xA1, tw), (0xA2, tw), (0xA3, tw)]);
+    send_t(
+        &ca6,
+        &[(0xA0, tw), (0xA1, tw), (0xA2, tw), (0xA3, tw), (0xA4, tw)],
+    );
     let sid6 = next_repair_req(&m6).unwrap().session_id;
     deliv(&ca6, sid6, 0, Vec::new(), true);
-    let req_a = next_repair_req(&m6).unwrap();
-    assert_eq!(req_a.reason, RepairReason::UnknownHash(0xA1));
-    send_t(&ca6, &[(0xA2, tw), (0xA4, tw)]);
-    g6.mark_known("glm-5", tk, 0xA1);
-    p0(&ca6, req_a.session_id, true);
-    for h in [0xA2, 0xA3, 0xA4] {
+    for (exp, extra) in [(0xA1, 0xA5), (0xA2, 0xA6)] {
         let req = next_repair_req(&m6).unwrap();
-        assert_eq!(req.reason, RepairReason::UnknownHash(h));
-        g6.mark_known("glm-5", tk, h);
+        assert_eq!(req.reason, RepairReason::UnknownHash(exp));
+        send_t(&ca6, &[(0xA3, tw), (extra, tw)]);
+        g6.mark_known("glm-5", tk, exp);
         p0(&ca6, req.session_id, true);
     }
-    assert!(ca6.outstanding_repairs.is_empty());
+    drain_seq(&m6, &g6, &ca6, &[0xA3, 0xA5, 0xA6]);
+    let (m7, g7, ca7) = mk();
+    send_t(&ca7, &[(0xB0, tw), (0xB1, tw), (0xB2, tw), (0xB3, tw)]);
+    let sid7 = next_repair_req(&m7).unwrap().session_id;
+    let gt7 = gate_on(&g7, 0xB3);
+    run(&ca7, sid7, true, &gt7, &|| send_t(&ca7, &[(0xB0, tw)]));
+    drain_seq(&m7, &g7, &ca7, &[0xB1, 0xB2, 0xB3, 0xB0]);
 }
