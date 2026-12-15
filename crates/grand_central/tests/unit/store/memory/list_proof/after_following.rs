@@ -176,7 +176,9 @@ fn a_followed_event_proves_the_list_only_where_the_replica_then_stands_in_its_le
                 Take => take(3),
             }
         }
-        take(3);
+        // A term above every one the steps raised: the journal takes it as its lead.
+        take(4);
+        assert!(log.leads(4).is_ok(), "{steps:?}");
         standby.lead_opened(taken);
         found.push((steps, read(&standby, taken)));
         expected.push((steps, word));
