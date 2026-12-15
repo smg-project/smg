@@ -1,4 +1,4 @@
-//! Keep-alives protect silent SSE streams from idle proxy timeouts during long prefills.
+//! Keep-alive frames protect silent SSE streams from idle proxy timeouts during long prefills.
 //! Run the request on wall time, then pause Tokio's clock at the headers for exact timing.
 //! Resume shortly before the engine responds because its frames cross a real socket.
 
@@ -198,7 +198,7 @@ async fn an_interval_of_zero_sends_nothing_through_the_silence() {
         keep_alives(arrivals, chat.keep_alive).is_empty(),
         "a keep-alive with the interval at zero: {arrivals:#?}"
     );
-    // With keep-alives disabled, chat's first frame is due at the end of the engine's silence.
+    // With keep-alive frames disabled, chat's first frame is due at the end of the engine's silence.
     let first = arrivals
         .first()
         .unwrap_or_else(|| {
