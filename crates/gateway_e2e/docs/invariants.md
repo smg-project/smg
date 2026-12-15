@@ -36,7 +36,7 @@ Those are `/workers` and `/readiness`, and a send on one of them is not counted 
 A send that names a worker goes past the gateway and is not counted.
 The rows sum to the requests the script sent the gateway.
 A placed request, one held then placed, one refused and one shed each count once.
-The unit tests `answers_that_sum_to_one_less_than_the_sends_are_one_finding` and `a_send_is_counted_under_whatever_label_its_route_takes` trip it.
+The unit tests `answers_that_sum_to_one_less_than_the_sends_are_one_finding`, `an_answer_where_the_script_sent_nothing_is_a_finding` and `a_send_is_counted_under_whatever_label_its_route_takes` trip it.
 
 The `smg_policy_admission_requests_total` family counts only the requests of a held band.
 So it cannot sum to every request, and this rule does not read it.
