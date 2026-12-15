@@ -627,10 +627,12 @@ mod tests {
             table_for("thinkingmachines/Inkling-2-Small-MXFP8"),
             Some(Table::Inkling2)
         );
-        assert_eq!(
-            table_for("deepseek-ai/DeepSeek-V4.1-Flash-1017"),
-            Some(Table::DeepSeekV4_1)
-        );
+        for v4_1 in [
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        ] {
+            assert_eq!(table_for(v4_1), Some(Table::DeepSeekV4_1), "{v4_1}");
+        }
         // DeepSeek-V4-Pro ships the V4-Flash group's encoder, tokenizer and configuration files:
         // the V4 table, by the member's name alone as well.
         for v4 in ["deepseek-ai/DeepSeek-V4-Pro", "deepseek-v4-pro"] {
