@@ -79,7 +79,8 @@ pub struct SglangLayout {
     /// leaves the payload as an auxiliary frame; false (a plugin that declares
     /// nothing) keeps every tensor inline, as SGLang's own encoder writes it.
     pub tensor_aux_frames: bool,
-    /// The release's generate request, from the version the plugin reports.
+    /// The release's generate request, from the order the plugin declares,
+    /// else from the version it reports.
     pub generate: GenerateLayout,
 }
 
@@ -800,13 +801,12 @@ mod tests {
 
     /// Declares what a plugin of SGLang 0.5.19 or later declares besides the
     /// generate request, so the handshake compares every struct this wire
-    /// sends. Each is the part of 0.5.21's order that 0.5.19 and 0.5.20 share:
-    /// 26 sampling slots, 15 embedding slots, 9 processor output slots and the
-    /// whole data item.
-    fn declare_the_other_structs(ready: &mut EngineCoreReadyResponse) {
+    /// sends: the release's own embedding order, and the part of 0.5.21's
+    /// other orders that 0.5.19 and 0.5.20 share (26 sampling slots, 9
+    /// processor output slots, the whole data item).
+    fn declare_the_other_structs(ready: &mut EngineCoreReadyResponse, embedding: &[&str]) {
         use crate::protocol::sglang::{
-            multimodal::recorded as multimodal, request::recorded as request,
-            sampling::recorded as sampling,
+            multimodal::recorded as multimodal, sampling::recorded as sampling,
         };
         let names = |fields: &[&str]| fields.iter().map(|f| f.to_string()).collect::<Vec<_>>();
         ready.positional_layouts.extend([
@@ -816,7 +816,7 @@ mod tests {
             ),
             (
                 TOKENIZED_EMBEDDING_REQ_INPUT_TAG.to_string(),
-                names(&request::EMBEDDING_FIELDS_0_5_21[..15]),
+                names(embedding),
             ),
             (
                 MULTIMODAL_PROCESSOR_OUTPUT_NAME.to_string(),
@@ -874,35 +874,40 @@ mod tests {
     #[test]
     fn each_supported_release_is_sent_the_cache_partition_at_its_own_slots() {
         use crate::protocol::sglang::request::recorded;
-        for (version, fields, golden) in [
+        for (version, fields, embedding, golden) in [
             (
                 "0.5.19",
                 &recorded::GENERATE_FIELDS_0_5_19[..],
+                &recorded::EMBEDDING_FIELDS_0_5_19[..],
                 GOLDEN_0_5_19,
             ),
             (
                 "0.5.20",
                 &recorded::GENERATE_FIELDS_0_5_20[..],
+                &recorded::EMBEDDING_FIELDS_0_5_19[..],
                 GOLDEN_0_5_20,
             ),
             (
                 "0.5.21",
                 &recorded::GENERATE_FIELDS_0_5_21[..],
+                &recorded::EMBEDDING_FIELDS_0_5_21[..],
                 GOLDEN_0_5_21,
             ),
             (
                 "0.5.22",
                 &recorded::GENERATE_FIELDS_0_5_22[..],
+                &recorded::EMBEDDING_FIELDS_0_5_22[..],
                 GOLDEN_0_5_21,
             ),
             (
                 "0.5.23",
                 &recorded::GENERATE_FIELDS_0_5_23[..],
+                &recorded::EMBEDDING_FIELDS_0_5_22[..],
                 GOLDEN_0_5_21,
             ),
         ] {
             let mut ready = release_ready(version, fields);
-            declare_the_other_structs(&mut ready);
+            declare_the_other_structs(&mut ready, embedding);
             assert!(SglangProtocol::check_layouts(&ready).is_ok(), "{version}");
             let (payload, _) = SglangProtocol::encode_add(
                 &SglangRequest::Generate(partitioned_request()),
@@ -940,7 +945,8 @@ mod tests {
         assert_eq!(encode("0.5.19"), encode("0.5.21"));
     }
 
-    /// A release before 0.5.19, or a version that is not one, is refused at
+    /// A plugin that declares no generate order is placed by its version: a
+    /// release before 0.5.19, or a version that is not one, is refused at
     /// connect with the supported releases named.
     #[test]
     fn a_release_before_0_5_19_is_refused_at_connect() {
@@ -960,6 +966,19 @@ mod tests {
             assert!(error.contains("SGLang 0.5.19 or later"), "{error}");
             assert!(error.contains(reported), "{error}");
         }
+    }
+
+    /// A declared order that a release newer than it fits wins over the
+    /// version: 0.5.24 reporting 0.5.19's order is sent 0.5.19's layout.
+    #[test]
+    fn a_declared_order_wins_over_a_recognized_release() {
+        use crate::protocol::sglang::request::recorded;
+        let ready = release_ready("0.5.24", &recorded::GENERATE_FIELDS_0_5_19);
+        assert!(SglangProtocol::check_layouts(&ready).is_ok());
+        assert_eq!(
+            SglangProtocol::read_layout(&ready).generate,
+            GenerateLayout::Before0_5_21
+        );
     }
 
     /// A release after 0.5.23 is sent the current layout and checked by the

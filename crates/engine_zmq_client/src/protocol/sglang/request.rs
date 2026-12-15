@@ -136,7 +136,8 @@ pub const GENERATE_WIRE_FIELDS_BEFORE_0_5_21: [&str; 44] = [
 ];
 
 /// The field order of [`TokenizedGenerateReqInput`] in the SGLang release a
-/// scheduler runs, read from the version its plugin reports.
+/// scheduler runs: the one its plugin's declared order opens with, else the
+/// one its reported version has.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GenerateLayout {
     /// SGLang 0.5.19 and 0.5.20: [`GENERATE_WIRE_FIELDS_BEFORE_0_5_21`].
@@ -1181,6 +1182,26 @@ pub(crate) mod recorded {
         "lora_name",
     ];
 
+    /// SGLang 0.5.19 and 0.5.20's embedding request: 0.5.21 inserted
+    /// `token_indices_to_pool` before `time_stats`.
+    pub(crate) const EMBEDDING_FIELDS_0_5_19: [&str; 15] = [
+        "rid",
+        "http_worker_ipc",
+        "input_text",
+        "input_ids",
+        "mm_inputs",
+        "token_type_ids",
+        "sampling_params",
+        "lora_id",
+        "positional_embed_overrides",
+        "routed_dp_rank",
+        "priority",
+        "dimensions",
+        "return_pooled_hidden_states",
+        "multi_item_delimiter_indices",
+        "time_stats",
+    ];
+
     /// SGLang 0.5.21's embedding request.
     pub(crate) const EMBEDDING_FIELDS_0_5_21: [&str; 16] = [
         "rid",
@@ -1378,7 +1399,11 @@ mod tests {
             assert!(release.starts_with(&GENERATE_WIRE_FIELDS_BEFORE_0_5_21));
         }
         assert!(GENERATE_WIRE_FIELDS_BEFORE_0_5_21[..42] == GENERATE_WIRE_FIELDS[..42]);
-        for release in [&EMBEDDING_FIELDS_0_5_21[..], &EMBEDDING_FIELDS_0_5_22[..]] {
+        for release in [
+            &EMBEDDING_FIELDS_0_5_19[..],
+            &EMBEDDING_FIELDS_0_5_21[..],
+            &EMBEDDING_FIELDS_0_5_22[..],
+        ] {
             assert!(release.starts_with(&EMBEDDING_WIRE_FIELDS));
         }
     }
