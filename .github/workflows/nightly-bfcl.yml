@@ -212,6 +212,11 @@ jobs:
                # vLLM 0.35.0 from its commit's index (wheels.vllm.ai/<commit>): the
                # first release carrying #68468. Both arms get the same wheel, so the
                # A/B stays engine-identical. Drop once the CI pin reaches 0.35.0.
+               # Arm B runs the Rust servicer (no --servicer-impl; the default),
+               # which talks to the engine over ZMQ without vLLM's frontend checks:
+               # a request with over 128 stop ids (VLLM_MAX_STOP_TOKEN_IDS) kills
+               # the engine until #12165 lands. BFCL sends none. First 0.35.0 run
+               # of that servicer: if arm B fails, check it before the 1214 frontend.
                "vllm_commit": "4cc0dd4cb95e7cbe783e2532778520cfda95b914",
                "vllm_version": "0.35.0",
                # 510GB load + first-run JIT kernels on a new arch: generous ceiling.
