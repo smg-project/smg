@@ -20,6 +20,7 @@ use crate::{
     worker_host::kv_cursor::{RankCursor, GAP_CLEAR_THRESHOLD},
 };
 
+mod new_life;
 mod reference;
 
 const MODEL: &str = "m";
