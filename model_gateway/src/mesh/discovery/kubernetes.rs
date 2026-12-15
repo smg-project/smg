@@ -125,7 +125,8 @@ struct WatchedPod {
     terminating: bool,
     /// Seen at a socket since its UID was first seen.
     has_socket: bool,
-    /// The latest sight of each pod of this name in another namespace.
+    /// Sights of pods of this name in other namespaces, in order: a new one at each
+    /// change of a pod's UID or socket, else the latest replaced.
     namesakes: Vec<Pod>,
 }
 
@@ -254,10 +255,17 @@ impl RouterPods {
             .get_mut(name)
             .filter(|held| held.namespace != *namespace)
         {
+            let latest = holder
+                .namesakes
+                .iter()
+                .rposition(|seen| seen.metadata.namespace == *namespace)
+                .filter(|&at| holder.namesakes[at].metadata.uid.as_ref() == Some(uid));
             if matches!(event, Event::Delete(_)) {
-                holder
-                    .namesakes
-                    .retain(|seen| seen.metadata.uid.as_ref() != Some(uid));
+                if latest.is_some() {
+                    holder
+                        .namesakes
+                        .retain(|seen| seen.metadata.namespace != *namespace);
+                }
                 return;
             }
             warn!(
@@ -266,10 +274,15 @@ impl RouterPods {
                 namespace.as_deref().unwrap_or_default(),
                 holder.namespace.as_deref().unwrap_or_default()
             );
-            holder
-                .namesakes
-                .retain(|seen| seen.metadata.namespace != *namespace);
-            holder.namesakes.push(pod.clone());
+            // Replayed when the name is handed on, so the pod's end at each socket and its
+            // replacements reach the mesh as if it had held the name.
+            let same_sight = latest.filter(|&at| {
+                pod_socket(&holder.namesakes[at], name, config, default_mesh_port) == socket
+            });
+            match same_sight {
+                Some(at) => holder.namesakes[at].clone_from(pod),
+                None => holder.namesakes.push(pod.clone()),
+            }
             return;
         }
         let replaced = self.by_name.get(name).is_some_and(|old| old.uid != *uid);

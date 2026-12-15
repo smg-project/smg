@@ -1065,6 +1065,57 @@ fn a_handover_leaves_a_peers_discovery_at_another_socket() {
     assert_eq!(state.read()["r1"], discovery);
 }
 
+/// A namesake takes the name with what it did while waiting: a peer's discovery at its
+/// first socket ends when it replaces its pod there, or when it goes after a port change.
+#[test]
+fn a_namesake_takes_the_name_with_each_sight_it_had_while_waiting() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let green = not_ready(green);
+    let mut replaced = green.clone();
+    replaced.metadata.uid = Some("uid-green-before".into());
+    let mut moved = green.clone();
+    moved
+        .metadata
+        .annotations
+        .get_or_insert_with(Default::default)
+        .insert(config.router_mesh_port_annotation.clone(), "7200".into());
+    let rows = [
+        (
+            "a pod it replaced",
+            vec![Apply(replaced), Apply(green.clone())],
+            vec![],
+        ),
+        (
+            "a socket it left",
+            vec![Apply(green), Apply(moved.clone())],
+            vec![Delete(moved)],
+        ),
+    ];
+    for (what, waiting, after) in rows {
+        let state = table_with_this_gateway_at("10.9.0.9:7000");
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        routers.apply_router_event(&Apply(blue.clone()), &config, &table, 7000);
+        let discovery = NodeState {
+            name: "r1".into(),
+            address: "10.1.0.2:7100".into(),
+            status: NodeStatus::Alive as i32,
+            version: 9,
+            metadata: HashMap::from([("discovered".to_owned(), Vec::new())]),
+        };
+        state.write().insert(discovery.name.clone(), discovery);
+        let handover = [Delete(blue.clone())];
+        for event in waiting.into_iter().chain(handover).chain(after) {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        let held = state.read()["r1"].clone();
+        let held = (status_of(&held), held.address.as_str());
+        assert_eq!(held, (NodeStatus::Down, "10.1.0.2:7100"), "{what}");
+    }
+}
+
 /// This gateway's own pod is never written, so it holds no name a namesake waits for,
 /// also when first listed before it has an IP.
 #[test]

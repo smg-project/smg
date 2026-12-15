@@ -449,8 +449,9 @@ const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
 const POD_SEEN: &str = "pod-seen:";
 // How many pod ends this node has seen, and the trace of each of the latest. No reply
 // to a probe sent before a pod's end counts if it was sent to one of the pod's sockets
-// or names or came under one of its names, a join's included, and no gossiped version
-// has to move for it.
+// or came under one of its names, a join's included. Nor does an `Alive` reply to a
+// probe of one of its names, or the failure of a probe sent to its sockets or names.
+// No gossiped version has to move for it.
 const POD_ENDS: &str = "pod-ends";
 const POD_ENDED: &str = "pod-ended:";
 // A probe lasts about a round: one that outlives more pod ends than this is refused.
@@ -609,7 +610,8 @@ impl PodSight {
     }
 
     /// Adds `member`, which answered at `dialed`, to the names of each pod the watch saw
-    /// there last. A terminating pod yields to one there that is not: its successor.
+    /// there last. A terminating pod yields to one there that is not, its successor, and
+    /// gives up the name to it.
     fn answered(own: &mut NodeState, dialed: &str, member: &str) {
         let seen_there: Vec<(String, Self)> = own
             .metadata
@@ -623,8 +625,12 @@ impl PodSight {
             .any(|(_, sight)| sight.phase != PodPhase::Terminating);
         for (pod, mut sight) in seen_there {
             let yields = succeeded && sight.phase == PodPhase::Terminating;
-            if pod != member && !yields && !sight.trace.has_name(member) {
-                sight.trace.names.push(member.to_owned());
+            let claims = pod != member && !yields;
+            if sight.trace.has_name(member) != claims {
+                sight.trace.names.retain(|named| named != member);
+                if claims {
+                    sight.trace.names.push(member.to_owned());
+                }
                 sight.write(own, &pod);
             }
         }

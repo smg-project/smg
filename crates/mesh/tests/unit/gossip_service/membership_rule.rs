@@ -1072,6 +1072,22 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         let reply = answer("r2", ELSEWHERE, NodeStatus::Leaving);
         GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
     };
+    let name_its_successor_answers_as_counts: Row = || {
+        let (state, members, _) = watched_pod();
+        members.pod_terminating("r1", Some(POD.into()));
+        let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
+        let joined = answer("r2", ELSEWHERE, NodeStatus::Alive);
+        let join = Probe::join(&seed, &state.read());
+        GossipController::record_in_table(&state, "m", &join, &joined).expect("joined");
+        members.pod_ready("r2", POD.into());
+        let join = Probe::join(&seed, &state.read());
+        GossipController::record_in_table(&state, "m", &join, &joined).expect("rejoined");
+        let r2 = state.read()["r2"].clone();
+        let pending = Probe::start(&r2, &state.read(), "m");
+        members.pod_deleted("r1");
+        let reply = answer("r2", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
     let pod_report_of_name_answered_as_stands: Row = || {
         let (state, members, pod) = watched_pod();
         confirm(&state, &pod, "r2", ELSEWHERE);
@@ -1193,6 +1209,10 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         (
             "a member joined at its socket while it terminates",
             member_joined_at_terminating_socket_void,
+        ),
+        (
+            "a name its successor answers as since",
+            name_its_successor_answers_as_counts,
         ),
         (
             "another member's leave at its discovery elsewhere",
