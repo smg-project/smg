@@ -17,7 +17,13 @@ async fn says(bed: &Bed, first: u64, ends: &[(u16, Class)], served: WorkerId) {
         session.send(frame(1, Some(Frame::Completed(ended)))).await;
     }
     session.send(hello(GATEWAY)).await;
-    assert_eq!(session.status().await.0, Code::FailedPrecondition);
+    assert_eq!(
+        session.status().await,
+        (
+            Code::FailedPrecondition,
+            "a session stands on this stream: a second Hello needs a new stream".to_owned()
+        )
+    );
 }
 
 fn passes(bed: &Bed, served: WorkerId) -> bool {
@@ -31,8 +37,9 @@ fn passes(bed: &Bed, served: WorkerId) -> bool {
 
 const FAILED: (u16, Class) = (500, Class::ServerError);
 
-/// Four failed ends of one session leave the breaker closed. A gateway that connects again
-/// counts from nothing: its first failed end is the fifth in a row, and opens it by itself.
+/// Six failed ends of one session leave the breaker closed: it counts at most four. A gateway
+/// that connects again counts from nothing: its first failed end is the fifth in a row, and opens
+/// it by itself.
 #[tokio::test]
 async fn a_gateway_that_connects_again_opens_a_breaker_by_itself() {
     let mut bed = bed(PATIENT).await;
@@ -47,9 +54,9 @@ async fn a_gateway_that_connects_again_opens_a_breaker_by_itself() {
         WireModes::HTTP,
     );
 
-    says(&bed, 1, &[FAILED; 4], served).await;
-    assert!(passes(&bed, served), "one session's four open no breaker");
-    says(&bed, 5, &[FAILED], served).await;
+    says(&bed, 1, &[FAILED; 6], served).await;
+    assert!(passes(&bed, served), "one session's six open no breaker");
+    says(&bed, 7, &[FAILED], served).await;
     assert!(
         !passes(&bed, served),
         "the next session's first is the fifth"

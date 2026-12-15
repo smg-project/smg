@@ -1552,7 +1552,17 @@ async fn a_link_with_only_an_acknowledged_generation_does_not_guess_the_settings
 }
 
 const BREAKER: gateway_veto::Kind = gateway_veto::Kind::Breaker;
+const LIVENESS: gateway_veto::Kind = gateway_veto::Kind::Liveness;
 const HALF_MINUTE: Duration = Duration::from_secs(30);
+
+fn veto_frame(worker: u64, kind: gateway_veto::Kind, for_micros: u32) -> gateway_frame::Frame {
+    gateway_frame::Frame::Veto(GatewayVeto {
+        worker_id: worker,
+        kind: kind.into(),
+        for_micros,
+        clear: for_micros == 0,
+    })
+}
 
 /// Seats a session on `link` whose welcome has not come, as a redial does
 /// past its dial, and answers its seat beside the frames it sends: its

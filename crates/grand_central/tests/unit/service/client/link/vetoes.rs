@@ -3,17 +3,6 @@
 
 use super::*;
 
-const LIVENESS: gateway_veto::Kind = gateway_veto::Kind::Liveness;
-
-fn veto_frame(worker: u64, kind: gateway_veto::Kind, for_micros: u32) -> gateway_frame::Frame {
-    gateway_frame::Frame::Veto(GatewayVeto {
-        worker_id: worker,
-        kind: kind.into(),
-        for_micros,
-        clear: for_micros == 0,
-    })
-}
-
 /// Positive durations clamp to 1 through `u32::MAX` microseconds. Only zero lifts a veto.
 #[tokio::test]
 async fn a_veto_rides_the_session_that_stands_and_a_zero_length_lifts_it() {
