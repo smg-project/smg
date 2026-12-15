@@ -1,0 +1,91 @@
+shows: A keyed request that finds every worker full is held, and placed on its pinned worker once that worker has room.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the workers: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Past the gateway: 32 passes fill `b` for 8 seconds.
+  - send:
+      as: b-busy
+      to: b
+      open: true
+      body: { model: mock-model, max_tokens: 32, messages: [{ role: user, content: hello }] }
+  # The use over the two workers' limits of 1: `b` runs a request.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+      within_ms: 2000
+  # `b` runs a request, so the filter passes over it: the key's first request
+  # pins it to `a`, which its prefill and 14 passes fill for 3.5 seconds.
+  - send:
+      as: a-busy
+      open: true
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 15, messages: [{ role: user, content: hello }] }
+  # `a` runs it too. A report read before it ran would clear the send and
+  # show `a` free, and let the next request through.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
+      within_ms: 2000
+  # Both workers are full: the key's request is held until `a` has room.
+  - send:
+      as: held
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Both workers idle again: the key still follows its pin.
+  - until:
+      report_read: { worker: b, running: 0 }
+  - send:
+      as: after
+      count: 2
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  # Held, it waits out what is left of the 3.5 seconds of `a-busy`: 1.5 at
+  # the least, since it was sent within 2. It is then placed within a second,
+  # the engine's look for room. Placed on `b`, it would wait out its 8 seconds.
+  - answers:
+      of: held
+      status: 200
+      worker: { a: 1 }
+      took_ms: { min: 1000, max: 6000 }
+  # Round-robin alone would split these between the two idle workers.
+  - answers: { of: after, status: 200, worker: { a: 2 } }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: turn }
+      is: 1
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1
+  # The rule read the key of each placement: `a-busy`, `held` once it is
+  # placed, and `after`. While `b` runs, the filter leaves only `a`, so this
+  # count is what says the held request kept its key.
+  - metric:
+      name: smg_routing_key_source_total
+      labels: { source: header }
+      is: 4
