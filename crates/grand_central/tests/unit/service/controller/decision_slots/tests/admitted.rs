@@ -1,9 +1,5 @@
-//! The cases of an admission that is on under a controller's deciders. A
-//! request of a held band is judged and counted at its decision, and a
-//! pair at its prefill. The load limits read each publication of the load
-//! monitor. Under a limit of tokens, a decode call's issue that its
-//! decider takes back leaves the word of its pair's charge with the
-//! decode, chosen again.
+//! For requests at held priorities, the controller checks admission and records
+//! the result at decision time. A pair counts at prefill.
 
 use super::*;
 use crate::{
@@ -14,10 +10,8 @@ use crate::{
     service::controller::Controller,
 };
 
-/// A document of generation 1 whose `bindings` name the admission `batch`:
-/// on under `count-only` with `load_limit` under `role`, and holding
-/// band 0 and every band under it. It is validated over the catalog a
-/// controller serves.
+/// `bindings` names `batch`. Its queue covers priority 0 and below.
+/// In count-only mode a request counted as `would-hold` can still be placed.
 pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> AppliedSpec {
     let document = format!(
         r#"{{
@@ -44,11 +38,7 @@ pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> Applied
         .expect("a controller's catalog takes an admission under count-only")
 }
 
-/// A controller answers no request, so it says no word of a `refusal`
-/// block, whatever catalog it is handed. Over the catalog a controller
-/// serves, a document whose admission that is on writes one is refused at
-/// the block's path, as under any host that answers by none: over the
-/// stock catalog, and over one that came saying the word.
+/// The controller disables `refusal` even if the registry supports it. It sends no client response.
 #[test]
 fn a_controllers_catalog_refuses_a_written_refusal_block() {
     use crate::document::spec::SpecError;
@@ -75,8 +65,7 @@ fn a_controllers_catalog_refuses_a_written_refusal_block() {
     }
 }
 
-/// What the bed's admission counted of band 0: the requests that passed,
-/// then those it would hold.
+/// Priority 0 counts as `[passed, would_hold]`.
 fn judged(bed: &Bed) -> [u64; 2] {
     let mut judged = [0; 2];
     bed.store.deciding(|world| {
@@ -91,8 +80,7 @@ fn judged(bed: &Bed) -> [u64; 2] {
     judged
 }
 
-/// The workers the admission's one load limit counts: none ahead of its list's
-/// first ask.
+/// The single load limit counts no workers until the first request for its list.
 fn counted(bed: &Bed) -> u32 {
     let mut workers = 0;
     bed.store.deciding(|world| {
@@ -103,17 +91,7 @@ fn counted(bed: &Bed) -> u32 {
     workers
 }
 
-/// The serve's task tells the store's engine each publication of the load
-/// monitor ([`frame_loads::tell_engine`]), and an admission's load limits read
-/// it. The load limit here reads each worker's running requests.
-///
-/// The first frame enters the three workers under a snapshot that holds no
-/// report. The load limit counts none of them, and the frame is counted
-/// `would-hold` and placed all the same. The monitor then publishes a
-/// report of each. The task tells the engine, the load limit counts the three,
-/// and the next frame is counted `passed`. No decision restates a load limit
-/// behind its list's first ask: with no task the second frame is counted
-/// `would-hold` too.
+/// Later asks do not refresh the limit. Without `tell_engine` both count as `would-hold`.
 #[tokio::test]
 async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let load_limit =
@@ -157,10 +135,7 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
         .expect("it ended by itself");
 }
 
-/// A pair's frame is judged at its prefill, by the engine's own pair
-/// decision, which a controller's decider runs. The load limit reads the sends
-/// to the prefills alone. It counts the role's worker with no report, and
-/// the pair passes and is placed.
+/// A limit on prefill sends alone counts the prefill worker even without a load report.
 #[tokio::test]
 async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
     let load_limit = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
@@ -178,10 +153,6 @@ async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
     assert_eq!(judged(&bed), [1, 0]);
 }
 
-/// A document of generation 1 whose pair binding names the admission
-/// `batch`: on with no load limit, under one limit of sixty tokens a
-/// minute by admission, in `enforce`. It is validated over the catalog a
-/// controller serves.
 fn limiting_pairs() -> AppliedSpec {
     let document = r#"{
           "apiVersion": "smg.policy/v1",
@@ -208,8 +179,6 @@ fn limiting_pairs() -> AppliedSpec {
 #[tokio::test]
 async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
     let mut bed = bed(Some(limiting_pairs()), true, (1, 8), []);
-    // The words that the engine in force keeps, and how many of them are a
-    // pair's whose decode stands chosen.
     let words = |bed: &Bed| {
         bed.store.deciding(|world| {
             let admitted = world.spec().engine().admitted();
@@ -217,8 +186,6 @@ async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
             (kept_words(admitted), chosen_words(admitted))
         })
     };
-    // A pair of forty tokens, asked with its decode later, and its prefill
-    // dispatched.
     let mut asked = pair_frame(1, true);
     asked.body_tokens = 40;
     let answer = bed.ask(asked).await;
@@ -228,8 +195,7 @@ async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
     let prefill = sent(Side::Prefill);
     assert!(bed.store.dispatched(GATEWAY, LeaseId(id), prefill, at));
     assert_eq!(words(&bed), (1, 1), "the decode stands chosen");
-    // The call's answer does not leave: the fence moved under its
-    // decision, and its decider takes the issue back.
+    // The fence moves during the call, so the decider withdraws the newly issued decode.
     let steps = [Step::At(Duration::ZERO), Step::At(FENCED)];
     bed.script.steps.lock().extend(steps);
     let answer = bed.ask(call(1, id)).await;
