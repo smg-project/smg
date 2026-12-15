@@ -7,24 +7,28 @@ workers:
 
 script:
   # `a` is over the KV usage threshold of 0.8 with no request waiting, so
-  # least-load scores it far above `b` and `c`, which each report a
-  # million prompt tokens queued. Drawn, `a` would win its pair.
-  - state_load: { worker: a, load: { token_usage: 0.9 } }
+  # least-load scores it far above `b` and `c`, which report a million and
+  # two million prompt tokens queued. Drawn, `a` would win its pair, and a
+  # veto after the draw would leave `c` the pick of an `a`, `c` pair.
+  # The picker takes the loads from a feed behind the list the wait reads,
+  # so `b` and `c` are stated first: the poll that finds `a` over comes an
+  # interval after theirs, and the picker holds theirs by then.
   - state_load: { worker: b, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
-  - state_load: { worker: c, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
-  - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - state_load: { worker: c, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 2000000 } }
   - until:
       report_read: { worker: b, waiting: 1 }
   - until:
       report_read: { worker: c, waiting: 1 }
+  - state_load: { worker: a, load: { token_usage: 0.9 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
   - send: { as: draws, count: 60 }
 
 expect:
-  # Two pairs of three hold `a`: forty of sixty, were it drawn. The pair
-  # left, `b` and `c`, ties and splits at random.
-  - answers: { of: draws, status: 200, worker: { b: { min: 10 }, c: { min: 10 } } }
-  - received: { a: 0, b: { min: 10 }, c: { min: 10 } }
+  # Drawn among the eligible `b` and `c` alone, every pair is that pair
+  # and `b`, the lighter, wins each of the sixty.
+  - answers: { of: draws, status: 200, worker: { b: 60 } }
+  - received: { a: 0, b: 60, c: 0 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: two }

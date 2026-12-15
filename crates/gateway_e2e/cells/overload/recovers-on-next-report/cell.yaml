@@ -10,10 +10,11 @@ script:
       metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
   - send: { as: over, count: 4 }
   # Seven waiting requests, one under the default threshold of eight: the
-  # veto is judged again at each report, so it lifts with this one.
+  # veto is judged at each report, before the gateway lists it, so it lifts
+  # with the report this wait reads.
   - state_load: { worker: a, load: { num_waiting_reqs: 7 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: a, waiting: 7 }
   - send: { as: back, count: 4 }
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
   - until:

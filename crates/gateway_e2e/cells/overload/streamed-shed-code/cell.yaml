@@ -50,3 +50,9 @@ expect:
       name: smg_worker_overload_shed_total
       labels: { stage: selection }
       is: 5
+  # Each served stream ends cleanly, one success at its end: a stream cut
+  # by the worker is a failure and no success. The sheds reach no worker.
+  - metric:
+      name: smg_worker_cb_outcomes_total
+      labels: { outcome: success }
+      is: 2

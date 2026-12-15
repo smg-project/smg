@@ -23,7 +23,7 @@ script:
 
 expect:
   - answers: { of: one-over, status: 200, worker: { b: 4 } }
-  - answers: { of: both-over, status: 200, worker: { a: 3, b: 3 } }
+  - answers: { of: both-over, status: 200, worker: { a: 3, b: 3 }, in_turn: true }
   - answers: { of: none-over, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
   - received: { a: 5, b: 9 }
   # Six of the both-over requests, no more: a request with a worker under

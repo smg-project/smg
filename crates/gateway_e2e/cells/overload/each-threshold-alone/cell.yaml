@@ -21,10 +21,10 @@ script:
   - send: { as: usage, count: 4 }
   # The active usage stands in for the usage where a report states it: a
   # usage of 0.9 under an active usage of 0.1 vetoes nothing. The waiting
-  # count of one tells this report apart.
+  # count of one tells this report apart from the one before it.
   - state_load: { worker: a, load: { num_waiting_reqs: 1, token_usage: 0.9, active_token_usage: 0.1 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: a, waiting: 1 }
   - send: { as: active-under, count: 4 }
   - state_load: { worker: a, load: { token_usage: 0.1, active_token_usage: 0.8 } }
   - until:
