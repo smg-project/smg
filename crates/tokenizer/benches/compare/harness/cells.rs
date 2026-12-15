@@ -582,7 +582,7 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
     // The step samples: separate streams of the same ids, each step timed on its own. These streams carry
     // the clock reads, so they give the time of a step and stay out of the stepped figure.
     // Their sample buffer is written once before them: a non-zero fill, then cleared (a zeroed allocation
-    // does not touch its pages), so no step times the first write into its own sample. `--rawbuf 1` keeps
+    // does not touch its pages), so no push takes a page fault between two timed steps. `--rawbuf 1` keeps
     // an untouched allocation for a comparison; the cell says which form ran (sample_buf) and how many
     // minor page faults the sampled streams took (step_faults). inc_faults is the faults of the streams
     // timed whole, which write no sample.
