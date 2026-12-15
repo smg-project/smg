@@ -1,0 +1,33 @@
+shows: Under has-capacity and best-with-temperature the worker at the overload threshold is never drawn though its queue holds no tokens, and the two kept are both drawn.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # `b` states no queued tokens, `a` one million and `c` two million.
+  # `b`'s eight waiting reach the default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 1 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 8 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 2 }
+  - send: { as: draws, count: 400 }
+
+expect:
+  # Scores 1 and 0 at temperature 1 weigh `c` at 1 / (1 + e), about 108
+  # of 400. The bounds lie over four standard deviations off.
+  - answers:
+      of: draws
+      status: 200
+      worker: { a: { min: 255 }, b: 0, c: { min: 70 } }
+  - received: { a: { min: 255 }, b: 0, c: { min: 70 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: tempered }
+      is: 400
