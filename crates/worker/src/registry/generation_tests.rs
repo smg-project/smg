@@ -6,12 +6,26 @@
 //! membership change.
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
+    fmt,
     sync::Weak,
 };
 
+use async_trait::async_trait;
+
 use super::*;
-use crate::test_support::ready_worker;
+use crate::{
+    connection::engine::EngineConnection,
+    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    identity::{
+        basic::{ConnectionMode, WorkerMetadata},
+        error::WorkerResult,
+    },
+    runtime::WorkerRuntime,
+    test_support::ready_worker,
+    worker::{WorkerStatus, WorkerType},
+};
 
 /// The registry and the model a case watches.
 type Watched = (Weak<WorkerRegistry<Counted>>, &'static str);
@@ -62,6 +76,575 @@ fn a_changed_card() -> Vec<ModelCard> {
 }
 
 #[test]
+fn the_first_global_read_after_a_write_builds_nothing() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let check = |expected| {
+        let before = BUILT.get();
+        let global = registry.global_generation();
+        assert_eq!(global.members().len(), expected);
+        assert_eq!(BUILT.get() - before, 0, "built on the first read");
+        assert!(Arc::ptr_eq(&global, &registry.generation(UNKNOWN_MODEL_ID)));
+    };
+    let first = ready_worker("http://a:8000", "m");
+    let id = registry.register(Arc::clone(&first)).expect("register");
+    check(1);
+    assert!(registry.refresh_models(&first, a_changed_card()));
+    check(1);
+    assert!(registry.replace(&id, ready_worker("http://a:8000", "n")));
+    check(1);
+    registry.publish_again();
+    check(1);
+    registry.remove(&id).expect("remove");
+    check(0);
+}
+
+#[test]
+fn a_batch_publishes_one_fleet_before_releasing_its_events() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let mut events = registry.subscribe_events();
+    let before = BUILT.get();
+    let (first, second) = registry.batch_membership(2, || {
+        let first = registry
+            .register(ready_worker("http://a:8000", "m"))
+            .expect("register first");
+        let second = registry
+            .register(ready_worker("http://b:8000", "n"))
+            .expect("register second");
+        assert!(events.is_empty());
+        assert!(registry.global_generation().members().is_empty());
+        (first, second)
+    });
+    assert_eq!(BUILT.get() - before, 3, "two models and one fleet");
+    assert_eq!(registry.global_generation().members().len(), 2);
+    for id in [&first, &second] {
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WorkerEvent::Registered { worker_id, .. }) if &worker_id == id
+        ));
+    }
+    let third = registry.batch_membership(2, || {
+        let third = registry
+            .register(ready_worker("http://c:8000", "m"))
+            .expect("register third");
+        registry.remove(&first).expect("remove first");
+        assert!(events.is_empty());
+        third
+    });
+    assert!(matches!(
+        events.try_recv(),
+        Ok(WorkerEvent::Registered { worker_id, .. }) if worker_id == third
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(WorkerEvent::Removed { worker_id, .. }) if worker_id == first
+    ));
+    assert_eq!(registry.global_generation().members().len(), 2);
+    assert!(events.is_empty());
+}
+
+#[test]
+fn inside_a_batch_only_a_replacement_publishes_at_once() {
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    type Write = fn(&WorkerRegistry<Members>, &WorkerId);
+    // Each write, and whether the fleet shows it before the batch ends.
+    let cases: [(&str, Write, bool); 4] = [
+        (
+            "a worker entering",
+            |registry, _| {
+                let plain = ready_worker("http://b:8000", "m");
+                registry.register(plain).expect("registered");
+            },
+            false,
+        ),
+        (
+            "a worker entering with a new alias",
+            |registry, _| {
+                let aliased = worker_with_model_aliases(
+                    "http://b:8000",
+                    "m",
+                    &["alias"],
+                    WorkerType::Regular,
+                );
+                registry.register(aliased).expect("registered");
+            },
+            false,
+        ),
+        (
+            "a worker leaving",
+            |registry, id| {
+                registry.remove(id).expect("removed");
+            },
+            false,
+        ),
+        (
+            "a worker replaced in another role",
+            |registry, id| {
+                let decode =
+                    worker_with_model_aliases("http://a:8000", "m", &[], WorkerType::Decode);
+                assert!(registry.replace(id, decode));
+            },
+            true,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, write, at_once) in cases {
+        let registry = WorkerRegistry::<Members>::new();
+        let id = registry
+            .register(ready_worker("http://a:8000", "m"))
+            .expect("standing");
+        let shown = || {
+            let fleet = registry.global_generation();
+            let live = registry.get_all();
+            fleet.members().len() == live.len()
+                && live
+                    .iter()
+                    .all(|worker| fleet.members().iter().any(|m| Arc::ptr_eq(m, worker)))
+        };
+        let (inside, alias_ahead) = registry.batch_membership(2, || {
+            write(&registry, &id);
+            let shows = shown();
+            (
+                shows,
+                !shows && registry.resolve_model_alias("alias").is_some(),
+            )
+        });
+        if inside != at_once || alias_ahead || !shown() {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The fleet's count is the models of the published fleet and of the workers
+/// a batch holds back from it, as is a body edit; the index's count is its keys.
+#[test]
+fn each_model_count_is_the_models_of_the_state_it_counts() {
+    use std::thread;
+
+    use crate::test_support::Members;
+
+    type Write = fn(&WorkerRegistry<Members>, &[WorkerId]);
+    // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`. Each
+    // case states (fleet's models, index's models, a held-back body edit)
+    // inside the batch and after it.
+    let cases: [(&str, Write, [(usize, usize, bool); 2]); 8] = [
+        (
+            "a model's last worker leaving",
+            |registry, ids| {
+                registry.remove(&ids[2]).expect("removed");
+            },
+            [(2, 1, false), (1, 1, false)],
+        ),
+        (
+            "another worker of a model the fleet shows",
+            |registry, _| {
+                let replica = ready_worker("http://d:8000", "m");
+                registry.register(replica).expect("registered");
+            },
+            [(2, 2, false), (2, 2, false)],
+        ),
+        (
+            "a model emptied and served again",
+            |registry, ids| {
+                registry.remove(&ids[2]).expect("removed");
+                let again = ready_worker("http://d:8000", "n");
+                registry.register(again).expect("registered");
+            },
+            [(2, 2, false), (2, 2, false)],
+        ),
+        (
+            "another writer emptying a model the batch left",
+            |registry, ids| {
+                let a = registry.get(&ids[0]).expect("a");
+                // The other writer's removal, published before the batch's.
+                thread::scope(|threads| {
+                    threads.spawn(|| {
+                        let update = registry.global_routing_update.lock();
+                        registry.workers.remove(&ids[0]);
+                        registry.membership_changed(update, None, false);
+                    });
+                });
+                registry.remove(&ids[1]).expect("removed");
+                thread::scope(|threads| {
+                    threads.spawn(|| registry.remove_worker_from_model_index("m", &a));
+                });
+            },
+            [(2, 1, false), (1, 1, false)],
+        ),
+        (
+            "a new model's first worker entering",
+            |registry, _| {
+                let new = ready_worker("http://d:8000", "o");
+                registry.register(new).expect("registered");
+            },
+            [(3, 3, false), (3, 3, false)],
+        ),
+        (
+            "a worker that edits the body beside workers that edit none",
+            |registry, _| {
+                let rank = crate::test_support::BasicWorkerBuilder::new("http://d:8000")
+                    .dp_config(0, 2)
+                    .model(ModelCard::new("m"))
+                    .health_config(crate::test_support::no_health_check())
+                    .build();
+                rank.set_status(WorkerStatus::Ready);
+                registry.register(Arc::new(rank)).expect("registered");
+            },
+            [(2, 2, true), (2, 2, false)],
+        ),
+        (
+            "a worker whose refreshed cards left out its model leaving",
+            |registry, ids| {
+                let c = registry.get(&ids[2]).expect("c");
+                registry.refresh_models(&c, vec![ModelCard::new("m")]);
+                registry.remove(&ids[2]).expect("removed");
+            },
+            [(2, 1, false), (1, 1, false)],
+        ),
+        (
+            "an untagged worker whose refreshed cards name a model",
+            |registry, _| {
+                let untagged = ready_worker("http://d:8000", UNKNOWN_MODEL_ID);
+                registry
+                    .register(Arc::clone(&untagged))
+                    .expect("registered");
+                registry.refresh_models(&untagged, vec![ModelCard::new("m")]);
+            },
+            [(3, 3, false), (3, 3, false)],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, write, expected) in cases {
+        let registry = WorkerRegistry::<Members>::new();
+        let ids: Vec<WorkerId> = [
+            ("http://a:8000", "m"),
+            ("http://b:8000", "m"),
+            ("http://c:8000", "n"),
+        ]
+        .into_iter()
+        .map(|(url, model)| {
+            registry
+                .register(ready_worker(url, model))
+                .expect("standing")
+        })
+        .collect();
+        let counts = || {
+            (
+                registry.model_count(),
+                registry.indexed_model_count(),
+                registry.fleet_and_held_back_body_edit().1,
+            )
+        };
+        let inside = registry.batch_membership(2, || {
+            write(&registry, &ids);
+            counts()
+        });
+        let found = [inside, counts()];
+        if found != expected {
+            wrong.push((case, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A refresh writes a worker's cards under the publication lock, so a fleet
+/// build that holds it reads one list for its count and its value.
+#[test]
+fn a_refresh_writes_the_cards_under_the_publication_lock() {
+    use crate::test_support::Members;
+
+    let registry = Box::leak(Box::new(WorkerRegistry::<Members>::new()));
+    let watched = Arc::new(WritesCards {
+        inner: ready_worker("http://a:8000", "m"),
+        registry,
+        written_under_lock: parking_lot::Mutex::new(None),
+    });
+    let worker = Arc::clone(&watched) as Arc<dyn Worker>;
+    registry.register(Arc::clone(&worker)).expect("registered");
+
+    assert!(registry.refresh_models(&worker, vec![ModelCard::new("n")]));
+    assert_eq!(*watched.written_under_lock.lock(), Some(true));
+    assert_eq!(registry.model_count(), 2, "primary `m` and the card `n`");
+}
+
+/// A batch publishing between the two reads leaves its body edit in the
+/// flag or in the fleet read.
+#[test]
+fn a_fleet_read_beside_its_flag_keeps_a_body_edit_published_between_them() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    registry
+        .register(ready_worker("http://a:8000", "m"))
+        .expect("standing");
+    let rank = crate::test_support::BasicWorkerBuilder::new("http://b:8000")
+        .dp_config(0, 2)
+        .model(ModelCard::new("m"))
+        .health_config(crate::test_support::no_health_check())
+        .build();
+    rank.set_status(WorkerStatus::Ready);
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+
+    let (fleet, held_back) = thread::scope(|scope| {
+        let read = registry.batch_membership(2, || {
+            registry.register(Arc::new(rank)).expect("registered");
+            registry.transition_test_hooks.lock().between_fleet_reads = Some((reached, paused));
+            let read = scope.spawn(|| registry.fleet_and_held_back_body_edit());
+            at_pause
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the read pauses between its two reads");
+            read
+        });
+        resume.send(()).expect("the read waits");
+        read.join().expect("the read ends")
+    });
+    assert!(held_back || fleet.members().len() == 2);
+}
+
+/// A worker that records whether its registry's publication lock was held
+/// at its last card write.
+struct WritesCards {
+    inner: Arc<dyn Worker>,
+    registry: &'static WorkerRegistry<crate::test_support::Members>,
+    written_under_lock: parking_lot::Mutex<Option<bool>>,
+}
+
+impl fmt::Debug for WritesCards {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.inner, f)
+    }
+}
+
+#[async_trait]
+impl Worker for WritesCards {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.inner.routing_key_inflight(routing_key)
+    }
+
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.inner.increment_routing_key_load(routing_key);
+    }
+
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.inner.decrement_routing_key_load(routing_key);
+    }
+
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+
+    fn metadata(&self) -> &WorkerMetadata {
+        self.inner.metadata()
+    }
+
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+
+    fn models(&self) -> Vec<ModelCard> {
+        self.inner.models()
+    }
+
+    fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+        self.inner.any_model(pred)
+    }
+
+    fn set_models(&self, models: Vec<ModelCard>) {
+        *self.written_under_lock.lock() = Some(self.registry.global_routing_update.is_locked());
+        self.inner.set_models(models);
+    }
+}
+
+#[test]
+fn a_batch_publishes_completed_writes_even_on_early_return() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let mut events = registry.subscribe_events();
+    let result = registry.batch_membership(2, || {
+        for _ in 0..2 {
+            registry.register(ready_worker("http://a:8000", "m"))?;
+        }
+        Some(())
+    });
+    assert_eq!(result, None);
+    assert_eq!(registry.global_generation().members().len(), 1);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(WorkerEvent::Registered { .. })
+    ));
+    registry
+        .register(ready_worker("http://b:8000", "n"))
+        .expect("next registration");
+    assert_eq!(registry.global_generation().members().len(), 2);
+}
+
+#[test]
+fn a_batch_publishes_its_new_aliases_with_one_fleet() {
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = WorkerRegistry::<Members>::new();
+    let models = ["m", "n", "o"];
+    let alias = |model: &str| format!("{model}-alias");
+    let before = registry.fleet_builds();
+    registry.batch_membership(models.len(), || {
+        for model in models {
+            let (url, name) = (format!("http://{model}:8000"), alias(model));
+            let worker =
+                worker_with_model_aliases(&url, model, &[name.as_str()], WorkerType::Regular);
+            registry.register(worker).expect("registered");
+        }
+    });
+    assert_eq!(registry.fleet_builds() - before, 1);
+    for model in models {
+        assert_eq!(
+            registry.resolve_model_alias(&alias(model)).as_deref(),
+            Some(model)
+        );
+    }
+}
+
+#[test]
+fn a_held_alias_whose_worker_left_in_the_batch_never_resolves() {
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = WorkerRegistry::<Members>::new();
+    registry
+        .register(ready_worker("http://a:8000", "m"))
+        .expect("plain");
+    registry.batch_membership(2, || {
+        let aliased =
+            worker_with_model_aliases("http://b:8000", "m", &["alias"], WorkerType::Regular);
+        let id = registry.register(aliased).expect("aliased");
+        registry.remove(&id).expect("removed");
+    });
+    assert_eq!(registry.resolve_model_alias("alias"), None);
+}
+
+#[test]
+fn a_writer_outside_a_batch_publishes_every_preceding_change() {
+    use std::thread;
+
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let mut events = registry.subscribe_events();
+    registry.batch_membership(2, || {
+        let first = registry
+            .register(ready_worker("http://a:8000", "m"))
+            .expect("first");
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                registry
+                    .transition_status(&first, WorkerStatus::NotReady)
+                    .expect("change status");
+                assert_eq!(registry.global_generation().members().len(), 1);
+                registry.remove(&first).expect("remove first");
+                assert!(registry.global_generation().members().is_empty());
+            });
+        });
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WorkerEvent::Registered { .. })
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WorkerEvent::StatusChanged { .. })
+        ));
+        assert!(matches!(events.try_recv(), Ok(WorkerEvent::Removed { .. })));
+        registry
+            .register(ready_worker("http://b:8000", "m"))
+            .expect("second");
+    });
+    assert_eq!(
+        registry.global_generation().members()[0].url(),
+        "http://b:8000"
+    );
+}
+
+#[test]
 fn every_publish_builds_one_value() {
     let start = BUILT.get();
     let built = || BUILT.get() - start;
@@ -70,26 +653,26 @@ fn every_publish_builds_one_value() {
 
     let first = ready_worker("http://a:8000", "m");
     let first_id = registry.register(Arc::clone(&first)).unwrap();
-    assert_eq!(built(), 2, "a model's first member");
+    assert_eq!(built(), 3, "the model and the global generation");
     let second_id = registry
         .register(ready_worker("http://b:8000", "m"))
         .unwrap();
-    assert_eq!(built(), 3, "a member joins");
+    assert_eq!(built(), 5, "a member joins");
 
     registry.global_generation();
-    assert_eq!(built(), 4, "the global generation, at its first read");
+    assert_eq!(built(), 5, "the global generation is already built");
     registry.global_generation();
-    assert_eq!(built(), 4, "and at no later read while membership stands");
+    assert_eq!(built(), 5, "later reads also reuse it");
 
     assert!(registry.refresh_models(&first, a_changed_card()));
-    assert_eq!(built(), 5, "a refresh that changes a card");
+    assert_eq!(built(), 7, "a refresh that changes a card");
     assert!(registry.replace(&first_id, ready_worker("http://a:8000", "m")));
-    assert_eq!(built(), 6, "a property rebuild");
+    assert_eq!(built(), 9, "a property rebuild");
 
     registry.remove(&second_id).unwrap();
-    assert_eq!(built(), 7, "a member leaves");
+    assert_eq!(built(), 11, "a member leaves");
     registry.remove(&first_id).unwrap();
-    assert_eq!(built(), 8, "the last member leaves");
+    assert_eq!(built(), 13, "the last member leaves");
 }
 
 #[test]
@@ -132,16 +715,16 @@ fn a_replaced_value_falls_once_its_write_let_the_index_go() {
         .unwrap();
     assert_eq!(
         STANDING.get() - standing,
-        2,
-        "the empty one and the model's"
+        3,
+        "the empty, model and global generations"
     );
     assert!(registry.refresh_models(&first, a_changed_card()));
     registry.remove(&second_id).unwrap();
-    assert_eq!(STANDING.get() - standing, 2);
+    assert_eq!(STANDING.get() - standing, 3);
     registry.remove(&first_id).unwrap();
     assert_eq!(
         STANDING.get() - standing,
-        1,
+        2,
         "the model's went with its entry"
     );
 
@@ -188,61 +771,32 @@ fn the_model_less_generation_carries_a_value_like_any_other() {
 }
 
 #[test]
-fn the_global_epoch_wrap_keeps_the_live_generation() {
+fn publishing_all_models_again_builds_one_global_value_over_the_same_list() {
     let registry = WorkerRegistry::<Counted>::new();
-    registry
-        .register(ready_worker("http://a:8000", "m"))
-        .unwrap();
-    registry
-        .global_epoch
-        .store(usize::MAX - 2, Ordering::Relaxed);
-
-    registry
-        .register(ready_worker("http://b:8000", "m"))
-        .unwrap();
-    let before_wrap = registry.global_generation();
-    let mut before_urls: Vec<_> = before_wrap.members().iter().map(|w| w.url()).collect();
-    before_urls.sort_unstable();
-    assert_eq!(before_urls, ["http://a:8000", "http://b:8000"]);
-
-    registry
-        .register(ready_worker("http://c:8000", "m"))
-        .unwrap();
-    let after_wrap = registry.global_generation();
-    let mut after_urls: Vec<_> = after_wrap.members().iter().map(|w| w.url()).collect();
-    after_urls.sort_unstable();
-    assert_eq!(
-        after_urls,
-        ["http://a:8000", "http://b:8000", "http://c:8000"]
-    );
+    for model in ["m", "n", "o"] {
+        registry
+            .register(ready_worker(&format!("http://{model}:8000"), model))
+            .expect("registered");
+    }
+    let old = registry.global_generation();
+    let before = BUILT.get();
+    registry.publish_again();
+    assert_eq!(BUILT.get() - before, 4, "three models and one global value");
+    let new = registry.global_generation();
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(Arc::ptr_eq(old.members(), new.members()));
 }
 
 #[test]
 fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
-    let standing = STANDING.get();
     let registry = WorkerRegistry::<Counted>::new();
     registry
         .register(ready_worker("http://a:8000", "m"))
-        .unwrap();
-    assert_eq!(
-        STANDING.get() - standing,
-        2,
-        "the empty one and the model's"
-    );
-
-    drop(registry.global_generation());
-    assert_eq!(
-        STANDING.get() - standing,
-        3,
-        "the model-less one stands once it is read"
-    );
-
+        .expect("first");
+    let previous = Arc::downgrade(&registry.global_generation());
+    assert!(previous.upgrade().is_some());
     registry
         .register(ready_worker("http://b:8000", "m"))
-        .unwrap();
-    assert_eq!(
-        STANDING.get() - standing,
-        2,
-        "and falls at the change, with no read of it to come"
-    );
+        .expect("second");
+    assert!(previous.upgrade().is_none());
 }
