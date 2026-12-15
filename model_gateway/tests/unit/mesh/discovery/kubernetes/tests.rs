@@ -1039,7 +1039,8 @@ fn a_waiting_namesake_takes_the_name_at_its_latest_sight_once_the_holder_is_gone
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// This gateway's own pod is never written, so it holds no name a namesake waits for.
+/// This gateway's own pod is never written, so it holds no name a namesake waits for,
+/// also when first listed before it has an IP.
 #[test]
 fn this_gateways_own_pod_leaves_its_name_to_a_namesake() {
     use Event::{Apply, Delete};
@@ -1047,7 +1048,27 @@ fn this_gateways_own_pod_leaves_its_name_to_a_namesake() {
 
     let (config, blue, green) = router_namesakes();
     let at_green = Some((Alive, "10.1.0.2:7100".to_owned()));
-    for own in [blue.clone(), not_ready(blue)] {
+    let mut without_ip = blue.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let green_waits = vec![None, at_green.clone(), at_green.clone()];
+    let rows = [
+        (
+            blue.clone(),
+            vec![Delete(blue.clone())],
+            vec![at_green.clone(); 2],
+        ),
+        (
+            not_ready(blue.clone()),
+            vec![Delete(not_ready(blue.clone()))],
+            vec![at_green; 2],
+        ),
+        (
+            without_ip,
+            vec![Apply(blue.clone()), Delete(blue)],
+            green_waits,
+        ),
+    ];
+    for (own, later, expected) in rows {
         let state = ClusterState::default();
         let this_gateway = NodeState {
             name: "this-gateway".into(),
@@ -1061,14 +1082,14 @@ fn this_gateways_own_pod_leaves_its_name_to_a_namesake() {
             .insert(this_gateway.name.clone(), this_gateway);
         let table = members(&state);
         let mut routers = RouterPods::default();
-        routers.apply_router_event(&Apply(own.clone()), &config, &table, 7000);
+        routers.apply_router_event(&Apply(own), &config, &table, 7000);
         let mut held = Vec::new();
-        for event in [Apply(green.clone()), Delete(own)] {
+        for event in [Apply(green.clone())].into_iter().chain(later) {
             routers.apply_router_event(&event, &config, &table, 7000);
             let r1 = state.read().get("r1").cloned();
             held.push(r1.map(|r1| (status_of(&r1), r1.address)));
         }
-        assert_eq!(held, [at_green.clone(), at_green.clone()]);
+        assert_eq!(held, expected);
     }
 }
 
@@ -1137,7 +1158,7 @@ fn a_holder_seen_at_this_gateways_own_socket_ends_only_as_it_would_anywhere() {
     }
 }
 
-/// An alias bound at a waiting namesake's socket names an earlier pod, so it ends when the namesake takes the name.
+/// An alias at a waiting namesake's socket names an earlier pod, so it ends when the name is handed on.
 #[test]
 fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
     use Event::{Apply, Delete};
@@ -1145,34 +1166,56 @@ fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
     let (config, blue, green) = router_namesakes();
     let mut green_before = green.clone();
     green_before.metadata.uid = Some("uid-green-before".into());
-    let state = table_with_this_gateway_at("10.9.0.9:7000");
-    let table = members(&state);
-    let mut routers = RouterPods::default();
-    routers.apply_router_event(&Apply(blue.clone()), &config, &table, 7000);
-    let alias = NodeState {
-        name: "r1".into(),
-        address: "10.1.0.2:7100".into(),
-        status: NodeStatus::Down as i32,
-        version: 5,
-        metadata: HashMap::from([("discovered".to_owned(), b"old".to_vec())]),
-    };
-    let old = NodeState {
-        name: "old".into(),
-        address: "10.1.0.3:7100".into(),
-        status: NodeStatus::Alive as i32,
-        version: 1,
-        ..NodeState::default()
-    };
-    state
-        .write()
-        .extend([("r1".into(), alias), ("old".into(), old)]);
-    for event in [Apply(green_before), Apply(green), Delete(blue)] {
-        routers.apply_router_event(&event, &config, &table, 7000);
+    let mut without_ip = blue.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let rows = [
+        (
+            "blue deleted",
+            "10.9.0.9:7000",
+            blue.clone(),
+            Delete(blue.clone()),
+        ),
+        (
+            "blue this gateway's",
+            "10.1.0.1:7100",
+            without_ip,
+            Apply(blue),
+        ),
+    ];
+    for (what, this_gateway, first_sight, handover) in rows {
+        let state = table_with_this_gateway_at(this_gateway);
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        routers.apply_router_event(&Apply(first_sight), &config, &table, 7000);
+        let alias = NodeState {
+            name: "r1".into(),
+            address: "10.1.0.2:7100".into(),
+            status: NodeStatus::Down as i32,
+            version: 5,
+            metadata: HashMap::from([("discovered".to_owned(), b"old".to_vec())]),
+        };
+        let old = NodeState {
+            name: "old".into(),
+            address: "10.1.0.3:7100".into(),
+            status: NodeStatus::Alive as i32,
+            version: 1,
+            ..NodeState::default()
+        };
+        state
+            .write()
+            .extend([("r1".into(), alias), ("old".into(), old)]);
+        for event in [Apply(green_before.clone()), Apply(green.clone()), handover] {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        let held = state.read()["r1"].clone();
+        assert_eq!(
+            (
+                status_of(&held),
+                held.address.as_str(),
+                &held.metadata["discovered"][..]
+            ),
+            (NodeStatus::Alive, "10.1.0.2:7100", &b""[..]),
+            "{what}"
+        );
     }
-    let held = state.read()["r1"].clone();
-    assert_eq!(
-        (status_of(&held), held.address.as_str()),
-        (NodeStatus::Alive, "10.1.0.2:7100")
-    );
-    assert!(held.metadata["discovered"].is_empty());
 }

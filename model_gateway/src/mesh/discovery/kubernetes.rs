@@ -123,6 +123,8 @@ struct WatchedPod {
     listed: bool,
     /// Seen with a deletion timestamp, and already reported deleted once.
     terminating: bool,
+    /// Seen at a socket since its UID was first seen.
+    has_socket: bool,
     /// The latest sight of each pod of this name in another namespace.
     namesakes: Vec<Pod>,
 }
@@ -134,6 +136,7 @@ impl WatchedPod {
             namespace,
             listed: true,
             terminating: false,
+            has_socket: false,
             namesakes: Vec::new(),
         }
     }
@@ -228,11 +231,17 @@ impl RouterPods {
             return;
         };
         let socket = pod_socket(pod, name, config, default_mesh_port);
-        let holds_name = self.by_name.get(name).is_some_and(|held| held.uid == *uid);
-        // A pod at this gateway's own socket, such as this gateway's own, takes no
-        // name and waits for none. The pod holding the name is followed there as anywhere.
-        if !holds_name && socket.is_some_and(|socket| members.is_own_address(&socket.to_string())) {
-            if let Some(holder) = self.by_name.get_mut(name) {
+        let holder = self.by_name.get(name).filter(|held| held.uid == *uid);
+        // A pod first seen at this gateway's own socket, such as this gateway's own, takes
+        // no name and waits for none, and hands on a name it took before it had a socket.
+        // A pod seen first at another socket is followed there as anywhere.
+        if !holder.is_some_and(|held| held.has_socket)
+            && socket.is_some_and(|socket| members.is_own_address(&socket.to_string()))
+        {
+            if holder.is_some() {
+                members.pod_replaced(name);
+                self.hand_on(name, config, members, default_mesh_port);
+            } else if let Some(holder) = self.by_name.get_mut(name) {
                 holder
                     .namesakes
                     .retain(|seen| seen.metadata.uid.as_ref() != Some(uid));
@@ -282,6 +291,7 @@ impl RouterPods {
                 .by_name
                 .entry(name.to_owned())
                 .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
+            ending.has_socket = (ending.has_socket && !replaced) || socket.is_some();
             if replaced {
                 members.pod_replaced(name);
                 ending.uid.clone_from(uid);
@@ -301,6 +311,7 @@ impl RouterPods {
             .by_name
             .entry(name.to_owned())
             .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
+        held.has_socket = (held.has_socket && !replaced) || socket.is_some();
         held.uid.clone_from(uid);
         held.listed = true;
         held.terminating = false;
@@ -311,9 +322,21 @@ impl RouterPods {
         log_pod_change(name, written);
     }
 
-    /// Ends the deleted pod that holds `name`. Its namesakes are seen again in
-    /// order, so the first takes the name as a new pod of that name.
+    /// Ends the deleted pod that holds `name` and hands the name on.
     fn withdraw(
+        &mut self,
+        name: &str,
+        config: &MeshDiscoveryConfig,
+        members: &MemberTable,
+        default_mesh_port: u16,
+    ) {
+        log_pod_change(name, members.pod_deleted(name));
+        self.hand_on(name, config, members, default_mesh_port);
+    }
+
+    /// Stops following the pod that holds `name`. Its namesakes are seen again in
+    /// order, so the first takes the name as a new pod of that name.
+    fn hand_on(
         &mut self,
         name: &str,
         config: &MeshDiscoveryConfig,
@@ -325,7 +348,6 @@ impl RouterPods {
             .remove(name)
             .map(|pod| pod.namesakes)
             .unwrap_or_default();
-        log_pod_change(name, members.pod_deleted(name));
         if !namesakes.is_empty() {
             members.pod_replaced(name);
         }
