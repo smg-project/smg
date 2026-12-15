@@ -154,9 +154,10 @@ struct InFlight<O> {
     /// takes the id itself).
     id: FrameStr,
     prompt_tokens: u64,
-    /// Whether this registration's Add frame has been queued to the FIFO input
-    /// writer; prevents a late engine output for a prior cancelled request with
-    /// the same id from being routed to or retiring an unsent retry.
+    /// Whether the input writer has admitted this registration's Add frame
+    /// right before `send_message`; prevents a late engine output for a prior
+    /// cancelled request with the same id from being routed to or retiring an
+    /// unadmitted retry.
     queued_for_engine: bool,
     handed: bool,
     started: bool,
@@ -420,8 +421,8 @@ impl<O: EngineOutput> RequestRegistry<O> {
         }
     }
 
-    /// Whether `request_id` is registered and has already been queued for the
-    /// engine (false for unknown ids and for unsent same-id retries).
+    /// Whether `request_id` is registered and has already been admitted by the
+    /// input writer (false for unknown ids and for unadmitted same-id retries).
     fn is_queued_for_engine(&self, request_id: &str) -> bool {
         self.requests
             .get(request_id)
@@ -429,7 +430,8 @@ impl<O: EngineOutput> RequestRegistry<O> {
     }
 
     /// Remove finished/aborted request ids reported out-of-band by the engine,
-    /// skipping any unsent same-id retry whose Add frame has not been queued yet.
+    /// skipping any unadmitted same-id retry whose Add frame has not been
+    /// admitted by the input writer yet.
     fn remove_queued<'a>(&mut self, request_ids: impl IntoIterator<Item = &'a str>) {
         for request_id in request_ids {
             if self.is_queued_for_engine(request_id) {
@@ -559,13 +561,16 @@ struct PendingAbort {
     /// abort so an older writer acknowledgement cannot stamp a newer
     /// cancellation of the same id.
     abort_gen: u64,
+    /// Earliest reservation `seq` across unreconciled cancellations of this id;
+    /// gives a safe causal lower bound when a same-id retry finishes.
+    earliest_seq: u64,
     /// Per-rank sequence stamped once the abort frame is queued to the FIFO
     /// input writer (`u64::MAX` while the abort frame is still being enqueued).
     abort_seq: u64,
     /// Instant of the abort (or latest nonterminal output observed for it).
     aborted_at: Instant,
-    /// Instant the input writer began handing the abort frame to zeromq
-    /// (`None` while queued behind a blocked writer); required before a
+    /// Instant captured right after `send_message` hands the abort frame to
+    /// zeromq (`None` while queued behind a blocked writer); required before a
     /// stats-only `(0, 0)` snapshot can reconcile the abort.
     admitted_at: Option<Instant>,
     /// Overflow epoch when this abort collapsed into `pending_aborts_overflow`
@@ -680,17 +685,22 @@ impl RankAccounting {
     fn record_abort(
         &mut self,
         request_id: &str,
+        entry_seq: u64,
         was_transfer_backed: bool,
         now: Instant,
     ) -> AbortRecorded {
         self.next_abort_gen = self.next_abort_gen.saturating_add(1);
         let abort_gen = self.next_abort_gen;
-        self.last_idle_report_at = None;
         let (recorded, overflow_epoch) = if self.pending_aborts.len() < MAX_PENDING_ABORTS_PER_RANK
             || self.pending_aborts.contains_key(request_id)
         {
+            let earliest_seq = self
+                .pending_aborts
+                .get(request_id)
+                .map_or(entry_seq, |prev| prev.earliest_seq.min(entry_seq));
             let pending = PendingAbort {
                 abort_gen,
+                earliest_seq,
                 abort_seq: u64::MAX,
                 aborted_at: now,
                 admitted_at: None,
@@ -702,6 +712,7 @@ impl RankAccounting {
             let epoch = self.overflow_epoch;
             let pending = PendingAbort {
                 abort_gen,
+                earliest_seq: entry_seq,
                 abort_seq: u64::MAX,
                 aborted_at: now,
                 admitted_at: None,
@@ -720,6 +731,7 @@ impl RankAccounting {
                     request_id.to_string(),
                     PendingAbort {
                         abort_gen,
+                        earliest_seq: entry_seq,
                         abort_seq: u64::MAX,
                         aborted_at: now,
                         admitted_at: None,
@@ -1340,7 +1352,8 @@ impl<P: EngineProtocol> ClientInner<P> {
         let mut retains_kv = batch_retains_kv;
         for (request_id, via_normal_completion) in finished {
             any_finished = true;
-            let had_tracked_abort = rank.pending_aborts.remove(request_id).is_some();
+            let aborted_entry = rank.pending_aborts.remove(request_id);
+            let had_tracked_abort = aborted_entry.is_some();
             let handed_entry = if rank.inflight.get(request_id).is_some_and(|e| e.handed) {
                 rank.inflight.remove(request_id)
             } else {
@@ -1361,10 +1374,13 @@ impl<P: EngineProtocol> ClientInner<P> {
                                     && marker.overflow_epoch == Some(rank.overflow_epoch))
                         });
                     finished_from_inflight = finished_from_inflight.saturating_add(1);
-                    // Only advance `highest_finished_seq` when no unreconciled
-                    // tracked abort of the same id makes attribution ambiguous.
-                    if !had_tracked_abort {
-                        rank.highest_finished_seq = rank.highest_finished_seq.max(entry.seq);
+                    // Fail closed while overflow drops per-id attribution;
+                    // otherwise use the earliest unreconciled submission seq
+                    // for this id as a safe causal lower bound.
+                    if rank.pending_aborts_overflow.is_none() {
+                        let finished_seq = aborted_entry
+                            .map_or(entry.seq, |pending| entry.seq.min(pending.earliest_seq));
+                        rank.highest_finished_seq = rank.highest_finished_seq.max(finished_seq);
                     }
                     entry.retains_kv || prior_unreconciled
                 }
@@ -1385,7 +1401,14 @@ impl<P: EngineProtocol> ClientInner<P> {
                 rank.last_idle_report_at
                     .map_or(received_at, |prev| prev.max(received_at)),
             );
-        } else {
+        } else if !handed_empty
+            || live_aborted
+            || any_finished
+            || any_nonterminal
+            || raw_counts.is_some()
+        {
+            // Preserve the cached idle report across control-only batches
+            // (utility replies / wave notices with `load: None` and no outputs).
             rank.last_idle_report_at = None;
         }
         // Reconcile pending aborts only when no handed request remains in
@@ -1452,7 +1475,8 @@ impl<P: EngineProtocol> ClientInner<P> {
             if await_engine_ack {
                 rank.confirmed_idle = false;
                 rank.pending_idle_confirm = false;
-                recorded = rank.record_abort(request_id, entry.retains_kv, Instant::now());
+                recorded =
+                    rank.record_abort(request_id, entry.seq, entry.retains_kv, Instant::now());
             }
         }
         if rank.inflight.is_empty() {
@@ -1526,19 +1550,25 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// `registry -> routing` lock order), keyed by `(seq, attempt)` so a stale
     /// rolled-back Add frame cannot mark a newer same-ID retry admitted.
     fn mark_admitted(&self, engine_id: &EngineId, request_id: &str, seq: u64, attempt: u64) {
-        let mut registry = self.registry.lock();
-        registry.mark_queued(request_id, attempt);
-        if let Some(index) = engine_id.engine_index() {
-            if let Some(rank) = self.routing.lock().ranks.get_mut(&index) {
-                if let Some(entry) = rank.inflight.get_mut(request_id) {
-                    if entry.seq == seq {
-                        entry.handed = true;
-                        rank.confirmed_idle = false;
-                        rank.pending_idle_confirm = false;
-                        rank.last_idle_report_at = None;
+        let mut cleared_idle = false;
+        {
+            let mut registry = self.registry.lock();
+            registry.mark_queued(request_id, attempt);
+            if let Some(index) = engine_id.engine_index() {
+                if let Some(rank) = self.routing.lock().ranks.get_mut(&index) {
+                    if let Some(entry) = rank.inflight.get_mut(request_id) {
+                        if entry.seq == seq {
+                            entry.handed = true;
+                            cleared_idle = std::mem::replace(&mut rank.confirmed_idle, false);
+                            rank.pending_idle_confirm = false;
+                            rank.last_idle_report_at = None;
+                        }
                     }
                 }
             }
+        }
+        if cleared_idle {
+            self.loads_moved();
         }
     }
 
@@ -3416,7 +3446,6 @@ async fn run_input_writer<P: EngineProtocol>(
             {
                 inner.mark_admitted(&frame.engine_id, request_id, seq, attempt);
             }
-            let write_started = Instant::now();
             send_message(
                 &mut input_send,
                 &frame.engine_id,
@@ -3428,8 +3457,8 @@ async fn run_input_writer<P: EngineProtocol>(
                     .map(|bytes| credit.wrap(bytes))
                     .collect(),
             )
-            .await
-            .map(|()| write_started)
+            .await?;
+            Ok::<Instant, Error>(Instant::now())
         };
         let result = tokio::time::timeout(death_timeout, write).await;
         drop(frame.retained);
@@ -3449,13 +3478,13 @@ async fn run_input_writer<P: EngineProtocol>(
                 return;
             }
         };
-        if let Ok(write_started) = result {
+        if let Ok(admitted_at) = result {
             if let Some(InputAck::Abort {
                 request_id,
                 recorded,
             }) = frame.ack
             {
-                inner.mark_abort_admitted(&frame.engine_id, &request_id, recorded, write_started);
+                inner.mark_abort_admitted(&frame.engine_id, &request_id, recorded, admitted_at);
             }
         }
         let result = result.map(|_| ());

@@ -2394,9 +2394,9 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         "stale writer ack for earlier abort must not stamp newer same-ID cancellation"
     );
     // Matching ack from second abort reconciles immediately against a racing
-    // `(0, 0)` snapshot captured after `write_started` without needing a
-    // second idle heartbeat.
-    let write_started = Instant::now();
+    // `(0, 0)` snapshot even if a control-only batch (no load/outputs, e.g.
+    // utility reply or wave notice) arrives before `mark_abort_admitted`.
+    let admitted_at = Instant::now();
     let racing_idle = send_batch_and_wait_kv(
         &mut engines[0],
         &client,
@@ -2414,13 +2414,24 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     )
     .await;
     assert_eq!(racing_idle.active_kv_usage, None);
+    client.inner.release_finished(
+        BatchAccounting {
+            engine_index: 0,
+            held: true,
+            batch_retains_kv: false,
+            raw_counts: None,
+            received_at: Instant::now(),
+        },
+        std::iter::empty(),
+        std::iter::empty(),
+    );
     client
         .inner
-        .mark_abort_admitted(&engine_id, "dup-x", rec_new, write_started);
+        .mark_abort_admitted(&engine_id, "dup-x", rec_new, admitted_at);
     assert_eq!(
         client.engine_load(0).unwrap().active_kv_usage,
         Some(0.0),
-        "mark_abort_admitted must reconcile a (0, 0) report that raced publication"
+        "mark_abort_admitted must reconcile a racing (0, 0) report preserved across control-only batches"
     );
     drop(first_x);
     match tokio::time::timeout(TIMEOUT, engines[0].recv())
@@ -2632,6 +2643,118 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
             .kv_pinned_by_transfer,
         "unrelated abort overflow must not resurrect a reconciled transfer marker"
     );
+
+    // Clear overflow via stats-only `(0, 0)` before testing same-ID lower-bound
+    // sequence advancement and stale `(seq, attempt)` admission rejection.
+    let cleared_ovf = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.31,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.31,
+    )
+    .await;
+    assert_eq!(cleared_ovf.active_kv_usage, Some(0.0));
+
+    // 5. Same-ID retry whose earlier cancellation ALSO postdated older abort A
+    // advances `highest_finished_seq` to `earliest_seq` and reconciles A.
+    let req_old_a = client.submit(request_for("lb-a", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    client.abort(&engine_id, "lb-a").await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    drop(req_old_a);
+    let _ = engines[0].recv().await.unwrap();
+
+    let req_lb_x1 = client.submit(request_for("lb-x", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    client.abort(&engine_id, "lb-x").await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    drop(req_lb_x1);
+    let _ = engines[0].recv().await.unwrap();
+
+    let mut req_lb_x2 = client.submit(request_for("lb-x", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let lb_x2_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "lb-x".into(),
+            new_token_ids: vec![12],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.30,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&lb_x2_done).unwrap())])
+        .await
+        .unwrap();
+    while req_lb_x2.next().await.is_some() {}
+    assert_eq!(
+        client.engine_load(0).unwrap().active_kv_usage,
+        Some(0.0),
+        "same-ID retry whose earliest cancelled seq postdates A must reconcile A"
+    );
+
+    // 6. Stale `(seq, attempt)` from a rolled-back Add must not mark a newer
+    // same-ID retry admitted in either `registry` or `routing`.
+    let (_, stale_seq) = client
+        .inner
+        .select_engine(Some(0), "stale-add", false)
+        .unwrap();
+    client.inner.release_one(&engine_id, "stale-add", false);
+    let (_retry_rx, retry_attempt) = {
+        let mut reg = client.inner.registry.lock();
+        let rx = reg.register("stale-add".to_string(), 1, false).unwrap();
+        let attempt = reg.attempt_of("stale-add");
+        (rx, attempt)
+    };
+    let (_, retry_seq) = client
+        .inner
+        .select_engine(Some(0), "stale-add", false)
+        .unwrap();
+    client.inner.mark_admitted(
+        &engine_id,
+        "stale-add",
+        stale_seq,
+        retry_attempt.saturating_sub(1),
+    );
+    assert!(
+        !client
+            .inner
+            .registry
+            .lock()
+            .is_queued_for_engine("stale-add"),
+        "stale attempt must not flip queued_for_engine on newer retry"
+    );
+    assert!(
+        !client.inner.routing.lock().ranks[&0].inflight["stale-add"].handed,
+        "stale seq must not flip handed on newer retry"
+    );
+    client
+        .inner
+        .mark_admitted(&engine_id, "stale-add", retry_seq, retry_attempt);
+    assert!(client
+        .inner
+        .registry
+        .lock()
+        .is_queued_for_engine("stale-add"));
+    assert!(client.inner.routing.lock().ranks[&0].inflight["stale-add"].handed);
+    client.inner.release_one(&engine_id, "stale-add", false);
+    client.inner.registry.lock().remove_all(["stale-add"]);
 }
 
 #[tokio::test]
