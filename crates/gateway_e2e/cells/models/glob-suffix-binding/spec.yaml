@@ -1,0 +1,13 @@
+# The glob *-chat takes a model whose id ends in -chat; every other model
+# falls to the catch-all listed after it.
+apiVersion: smg.policy/v1
+profiles:
+  chat:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*-chat" }
+    profile: chat
+  - match: { model: "*" }
+    profile: rest

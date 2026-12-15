@@ -1,0 +1,10 @@
+# Requests go to two workers in turn, among the workers the filter
+# `not-overloaded` keeps: those under the host's overload thresholds.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
