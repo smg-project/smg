@@ -4481,6 +4481,21 @@ impl WorkerSelectionStage {
             return Err(EpdSelectionFailure::CachePartitionUnsupported(partition));
         }
         if no_encoder {
+            // An encode pool whose every capable worker is refused by its
+            // certificate is not over: no load keeps a request from it. The
+            // roles' own verdicts answer, and the encoders' says so
+            // (`placement::no_trusted_workers`).
+            if matches!(again, Some(Err(EngineMiss::Saturated))) {
+                let mut encoders = registered_encode
+                    .iter()
+                    .filter(|worker| capable(worker))
+                    .peekable();
+                if encoders.peek().is_some()
+                    && encoders.all(|worker| worker.peer_refusal().is_some())
+                {
+                    return Err(EpdSelectionFailure::Unavailable);
+                }
+            }
             if let Some(Err(miss @ EngineMiss::Saturated)) = again {
                 return Err(EpdSelectionFailure::Placement(miss.into_failure(model_id)));
             }

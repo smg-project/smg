@@ -342,6 +342,39 @@ fn a_pinned_runtime_cannot_turn_a_missing_decode_into_an_overload_refusal() {
     }
 }
 
+/// An encode pool whose one encoder is refused by its certificate is not
+/// answered as an overload. The encoder is ready still, in the moment
+/// before the rules take it out, and over: the engine sheds the request as
+/// saturated. The answer is the role's own, 503 `no_trusted_workers`, and
+/// no overload shed is counted.
+#[tokio::test]
+async fn an_encode_pool_refused_whole_is_not_answered_as_an_overload() {
+    use smg_worker::test_support::RefusedEngine;
+
+    let (stage, registry) = overload_stage(true);
+    let refused =
+        BasicWorkerBuilder::carrying(&worker_at(&registry, 9160)).engine_connection(RefusedEngine);
+    registry.register_or_replace(Arc::new(refused.build()));
+    let encoder = worker_at(&registry, 9160);
+    encoder.set_status(WorkerStatus::Ready);
+    assert!(registry.set_worker_overloaded(&encoder, true));
+    let body = serde_json::json!({"model": MODEL, "text": "Hello", "cache_salt": ""});
+    let mut ctx = prepared_ctx_of(Arc::clone(&registry), None, body);
+    ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let answer = stage
+        .execute(&mut ctx)
+        .await
+        .expect_err("an encode pool nobody trusts");
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        placement::NO_TRUSTED_WORKERS_CODE
+    );
+    assert_eq!(selection_sheds(&recorder.handle().render()), None);
+}
+
 #[tokio::test]
 async fn an_encode_overload_refusal_reaches_the_client_and_counts_once() {
     use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
