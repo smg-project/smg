@@ -1,0 +1,11 @@
+# Each request goes to the better scored of two workers drawn among those
+# under the host's overload thresholds.
+apiVersion: smg.policy/v1
+profiles:
+  two:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: power-of-two
+bindings:
+  - match: { model: "*" }
+    profile: two
