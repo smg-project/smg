@@ -298,7 +298,9 @@ impl WorkerSyncAdapter {
     /// so overlap with a concurrent live event is fine.
     fn backfill_existing(&self) {
         self.refresh_membership();
-        self.backfill_keys(self.workers.keys(""));
+        let keys = self.workers.keys("");
+        self.worker_registry
+            .batch_membership(keys.len(), || self.backfill_keys(keys));
     }
 
     /// Dead owners' keys go first: a dead key may remove the import at a URL
@@ -348,25 +350,29 @@ impl WorkerSyncAdapter {
         // to test membership, and feeds the backfill below so the
         // namespace is scanned once per pass.
         let live: HashSet<String> = self.workers.keys("").into_iter().collect();
-        for (id, worker) in self.worker_registry.get_all_with_ids() {
-            let key = format!("{PREFIX}{}", id.as_str());
-            if live.contains(&key) {
-                continue;
+        let registered = self.worker_registry.get_all_with_ids();
+        let writes = live.len() + registered.len();
+        self.worker_registry.batch_membership(writes, || {
+            for (id, worker) in registered {
+                let key = format!("{PREFIX}{}", id.as_str());
+                if live.contains(&key) {
+                    continue;
+                }
+                // A local-only worker has no key to restore.
+                if matches!(
+                    self.publication(&id, &worker),
+                    Publication::Private | Publication::HostLocal
+                ) {
+                    continue;
+                }
+                // Missing backing key: same handling as a live tombstone
+                // event — imports are removed, locally-owned state is
+                // re-asserted. What a tombstone vacates, the backfill below
+                // refills from the live keys.
+                self.sync_key_from_store(&key, id.as_str());
             }
-            // A local-only worker has no key to restore.
-            if matches!(
-                self.publication(&id, &worker),
-                Publication::Private | Publication::HostLocal
-            ) {
-                continue;
-            }
-            // Missing backing key: same handling as a live tombstone
-            // event — imports are removed, locally-owned state is
-            // re-asserted. What a tombstone vacates, the backfill below
-            // refills from the live keys.
-            self.sync_key_from_store(&key, id.as_str());
-        }
-        self.backfill_keys(live);
+            self.backfill_keys(live);
+        });
     }
 
     /// Bring the registry in line with the store's current state for one
