@@ -1,21 +1,14 @@
 admissions.{}.load_limits.{decode}
 admissions.{}.load_limits.{encode}
 admissions.{}.load_limits.{prefill}
-admissions.{}.load_limits.{}[].headroom_percent
-admissions.{}.load_limits.{}[].limit = load.max_running
-admissions.{}.load_limits.{}[].reopen_at_percent
-admissions.{}.rate_limits[].mode = count-only
 admissions.{}.scheduler.queues[].can_preempt
 admissions.{}.scheduler.queues[].order = best-fit
-admissions.{}.scheduler.queues[].order = fifo
 admissions.{}.scheduler.queues[].order = first-fit
 admissions.{}.scheduler.queues[].order = smallest-first
 admissions.{}.scheduler.queues[].preemptible
 admissions.{}.scheduler.queues[].preemptible = always
 admissions.{}.scheduler.queues[].preemptible = before_first_byte
 admissions.{}.scheduler.queues[].preemptible = never
-admissions.{}.scheduler.queues[].reserved_share
-admissions.{}.scheduler.size
 admissions.{}.share = auto
 bindings[].canary.profile.{decode}
 bindings[].canary.profile.{encode}
