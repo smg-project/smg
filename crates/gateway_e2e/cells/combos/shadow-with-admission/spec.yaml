@@ -1,0 +1,19 @@
+# A shadow decides beside every live decision of a binding whose admission
+# passes 10 requests a minute, enforced. The bucket starts full.
+apiVersion: smg.policy/v1
+profiles:
+  live:
+    pick: round-robin
+  twin:
+    pick: passthrough
+admissions:
+  rpm:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 10
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: live
+    shadow: twin
+    admission: rpm

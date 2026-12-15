@@ -1,0 +1,23 @@
+# A canary by a header beside one budget of 3 requests a minute for the
+# whole admission, enforced. The bucket starts full.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+profiles:
+  stable:
+    pick: passthrough
+  next:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 3
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    admission: rpm
+    canary:
+      profile: next
+      header: { name: x-canary, values: ["on"] }

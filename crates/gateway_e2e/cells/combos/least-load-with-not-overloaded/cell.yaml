@@ -1,0 +1,41 @@
+shows: The worker with no queue but its KV cache over the overload threshold is vetoed, so the next least loaded worker takes every request.
+
+gateway:
+  # The threshold is low enough that least-load's own KV penalty does not
+  # rule a out first: only the veto keeps it from the requests.
+  args: [--worker-overload-token-usage, "0.5"]
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # a runs the least but its cache is over the threshold; c runs far more
+  # than b.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.6 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0, token_usage: 0.1 } }
+  - state_load: { worker: c, load: { num_running_reqs: 30, num_waiting_reqs: 0, token_usage: 0.1 } }
+  # The report that counts one running request states the cache too.
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  - until:
+      report_read: { worker: c, running: 30 }
+  - send: { as: chats, count: 6 }
+
+expect:
+  # The estimated wait is each running request's 1024 tokens over 2000 a
+  # second, plus 0.15 * k / (1 - k) for a cache share k: a 0.74 s, b 1.04 s,
+  # c 15.4 s. Without the veto a is the first pick, and each chat booked
+  # against its worker until the next report sends about half to a.
+  - answers:
+      of: chats
+      status: 200
+      worker: { b: 6 }
+  - received: { a: 0, b: 6, c: 0 }
+  - metric:
+      name: smg_workers_overloaded
+      labels: { model: mock-model }
+      is: 1

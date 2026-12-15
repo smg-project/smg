@@ -1,0 +1,76 @@
+shows: A key whose pinned worker is at its load limit is placed at once on the worker with room, not held for its own.
+
+workers:
+  # One decode pass every 250 ms: a request of 20 output tokens runs 5 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+  - name: b
+
+script:
+  # Until the load limit counts the workers: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # b at its limit, so the key's first request pins it to a.
+  - state_load: { worker: b, load: { num_running_reqs: 1 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+  - send:
+      as: first
+      open: true
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 20, messages: [{ role: user, content: hello }] }
+  # The engine's own count, not the worker's report, is what the limit
+  # judges: both workers full, then b has room again while `first` runs.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  - state_load: { worker: b, load: { num_running_reqs: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+  - send:
+      as: second
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Held for a, it would wait out the rest of `first`'s 5 seconds.
+  - answers:
+      of: second
+      status: 200
+      worker: { b: 1 }
+      took_ms: { max: 1000 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 0
+  # The session table holds the key: a gateway that ignored it holds none.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1

@@ -1,0 +1,11 @@
+# The worker of the shortest estimated wait, among those under the host's
+# overload thresholds.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default
