@@ -182,6 +182,7 @@ fn a_take_under_the_last_term_keeps_its_lease(released: Option<u64>) {
             holder: name.to_owned(),
             term: taken,
             looked: true,
+            takeovers: [u64::from(released.is_some()), 0],
         }
     );
     assert_eq!(store.term(), taken);

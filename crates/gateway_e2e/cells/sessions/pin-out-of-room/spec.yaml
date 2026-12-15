@@ -1,0 +1,19 @@
+# Round-robin among the workers with room, at most 4 requests waiting in
+# their own queue, with a sessions rule over it.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.queued: 1 }
+          capacity_per_worker: 4
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: { model: "*" }
+    profile: default
+    sessions: sticky

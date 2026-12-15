@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use reqwest::{header::CONTENT_TYPE, RequestBuilder, Response};
+use reqwest::{header::CONTENT_TYPE, Body, Request, RequestBuilder, Response};
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};
 
@@ -53,19 +53,30 @@ const END_GRACE: Duration = Duration::from_millis(250);
 /// event that is no JSON, states an error or is longer than is kept, is an
 /// error that names it: a request that was
 /// refused or that failed did not stand open, and no entry reads its
-/// answer. An answer whose body is JSON is one whole answer, not a stream:
-/// it is read up to `ANSWER_KEPT` bytes and held to the same error fields
-/// as an event.
+/// answer. A request that asks for a stream fails too when its answer is
+/// no event stream. An answer whose body is JSON is one whole answer, not
+/// a stream: it is read up to `ANSWER_KEPT` bytes and held to the same
+/// error fields as an event.
 pub(super) async fn held_open(name: String, number: usize, request: RequestBuilder) -> Result<()> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
-    let mut response = request.send().await.with_context(|| ended("no answer"))?;
+    let (client, request) = request.build_split();
+    let request = request.with_context(|| ended("no answer"))?;
+    let streamed = asks_stream(&request);
+    let mut response = client
+        .execute(request)
+        .await
+        .with_context(|| ended("no answer"))?;
     let status = response.status();
     ensure!(status.is_success(), ended(&format!("status {status}")));
+    ensure!(
+        !streamed || is_of_type(&response, "text/event-stream"),
+        ended("an answer that is no event stream")
+    );
     let cut = || ended("its answer cut");
     let path = response.url().path();
     let last = LAST_EVENTS.iter().find(|(route, _)| *route == path);
     let last = last.map(|(_, last)| *last);
-    if is_json(&response) {
+    if is_of_type(&response, "application/json") {
         let mut body = Vec::new();
         while let Some(part) = response.chunk().await.with_context(cut)? {
             ensure!(
@@ -237,15 +248,19 @@ fn fails(answer: &Value) -> bool {
         || choices.is_some_and(|choices| choices.iter().any(failed))
 }
 
-/// Whether an answer's body is JSON, by its content type.
-fn is_json(response: &Response) -> bool {
-    let kind = response.headers().get(CONTENT_TYPE);
-    kind.and_then(|kind| kind.to_str().ok())
-        .is_some_and(|kind| {
-            kind.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("application/json")
-        })
+/// Whether a request's body is JSON whose `stream` is true.
+fn asks_stream(request: &Request) -> bool {
+    let body = request.body().and_then(Body::as_bytes);
+    let body = body.and_then(|body| serde_json::from_slice::<Value>(body).ok());
+    body.is_some_and(|body| body["stream"] == true)
+}
+
+/// Whether an answer's content type is `kind`, whatever its parameters.
+fn is_of_type(response: &Response, kind: &str) -> bool {
+    let value = response.headers().get(CONTENT_TYPE);
+    value
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with(kind))
 }
 
 /// Ends the requests that are still open, and fails for one that had ended
