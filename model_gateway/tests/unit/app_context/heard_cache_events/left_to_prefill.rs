@@ -1,33 +1,24 @@
-//! A held prefix lowers the send charged to a worker. A cold prompt fills the same worker.
+//! With four of eight blocks cached, the in-flight send costs four blocks and leaves room
+//! for another request. A cold send costs all eight, so the controller counts the next
+//! request as `would-hold` under `count-only`.
 
 use super::*;
 
-/// The tokens that the case's load limit takes a worker: eight blocks. The
-/// send of a prompt of eight blocks leaves the worker room where the
-/// worker holds half of them, and brings it to its limit where nobody
-/// holds a part.
+/// Per-worker limit in uncached tokens.
 const ROOM: usize = 8 * BLOCK;
 
-/// The tokens of a prompt of the case behind the held ones: four blocks,
-/// so a prompt is eight blocks, half of them held.
+/// Tokens after the cached prefix.
 const MORE: usize = 4 * BLOCK;
 
-/// The tokens of output that a kept generation asks for. The engine
-/// writes one a pass, so the generation outlasts its round.
+/// Output tokens requested to keep the generation in flight for the round.
 const LONG: u32 = 4_000;
 
-/// The most rounds in which a part of the case starts its kept generation.
 const ROUNDS: u32 = 8;
 
-/// The family of the series that counts how an admission judged a request.
 const JUDGED: &str = "smg_policy_admission_requests_total{";
 
-/// The labels under which the controller's page counts a request that its
-/// load limit has room for.
 const PASSED: &[&str] = &[r#"admission="batch""#, r#"result="passed""#];
 
-/// The labels under which the page counts a request that its load limit
-/// would hold: the admission stands under `count-only`.
 const WOULD_HOLD: &[&str] = &[r#"admission="batch""#, r#"result="would-hold""#];
 
 /// Keep sends counted across cache events by delaying report credit for a minute.
@@ -48,10 +39,8 @@ fn sizing_by_the_tokens_left() -> PolicySpec {
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// The prompt of [`HELD`] tokens that the case's worker holds, with
-/// [`MORE`] tokens behind them that no other prompt of the case shares:
-/// the first two of them tell `number`, under 64. Each id is a token of the
-/// case's tokenizer.
+/// Use distinct numbers below 64. Two mock token ids encode each number so the prompts
+/// share no cached block past the prefix.
 fn held_then(number: u32) -> Vec<u32> {
     let mut prompt = held_with(9, MORE);
     prompt[HELD] = 2 + number % 8;
@@ -80,22 +69,14 @@ impl Heard {
             .expect("the controller released the previous send");
     }
 
-    /// The requests that the controller's page counts as passed, and as
-    /// ones its load limit would hold.
     async fn judged(&self) -> (u64, u64) {
         let passed = self.counted(JUDGED, PASSED).await;
         (passed, self.counted(JUDGED, WOULD_HOLD).await)
     }
 
-    /// How the controller judges a generation of [`held_then`] of `number`
-    /// beside the one generation that a case keeps in flight: whether it
-    /// passes. The controller's operator first reads that generation's
-    /// lease alone, dispatched, two seconds at the most: `None` where it
-    /// does not, as where the gateway's own engine decided the kept
-    /// generation behind the route's wait. The page then counts one
-    /// request more as passed and none more as one the limit would hold,
-    /// or the one more as one the limit would hold. `None` where it counts
-    /// the generation neither way: the gateway's own engine decided it.
+    /// Wait for the kept generation's dispatched lease alone before sending the next request.
+    /// If the gateway decides locally, the kept generation may lack a controller lease
+    /// or the next request may move neither counter. Both make the round inconclusive.
     async fn judged_beside_the_kept_one(&self, number: u32) -> Option<bool> {
         let alone = |rows: &[LeaseRow]| matches!(rows, [row] if row.dispatched).then_some(());
         let what = "the kept generation's lease";
@@ -135,21 +116,6 @@ async fn judged_beside_a_kept_one(
     panic!("no round read a generation beside the kept one so: passes = {passes}");
 }
 
-/// The steps of the case, beside a controller that hears its worker.
-///
-/// The worker computes the prompt of [`HELD`] tokens and stores its four
-/// blocks, and the controller's index learns them. A long generation of a
-/// prompt that begins with them is then kept in flight: the limit counts
-/// its send at the four blocks left, and the worker stands under [`ROOM`].
-/// So the controller's page counts a generation beside it as passed: the
-/// kept prompt whole would bring the worker to its limit. The controller's
-/// engine reads a prompt's holders off a table that stands for a second,
-/// so a round that reads the held blocks as held nowhere is let go.
-///
-/// A long generation of a prompt of the same size that nobody holds is
-/// then kept in flight: its send counts its eight blocks, and the worker
-/// stands at [`ROOM`]. The page counts a generation beside it as one the
-/// limit would hold.
 async fn by_the_tokens_left_to_prefill(heard: Heard) {
     let heard = &heard;
     heard.stored(&held_with(1, 0)).await;

@@ -1175,6 +1175,14 @@ impl LoadLimits {
         self.unobservable_in_flight.load(Acquire) != 0 || self.unobservable_stale.load(Acquire) != 0
     }
 
+    fn unobservable_joined(&self) {
+        self.unobservable_in_flight.fetch_add(1, Release);
+    }
+
+    fn unobservable_left(&self) {
+        self.unobservable_in_flight.fetch_sub(1, Release);
+    }
+
     /// Whether a load limit of these reads the tokens left to prefill
     /// ([`LoadLimitRule::uncached`]): a request of such load limits is
     /// sized by its estimate of them, and each send to their first pool by
@@ -1419,13 +1427,14 @@ impl LoadLimits {
         }
     }
 
-    fn resized(&self, pool: usize) -> bool {
-        if self
-            .pools
+    fn sized_pool(&self, pool: usize) -> bool {
+        self.pools
             .get(pool)
             .is_some_and(|room| room.sizing.is_some())
-            && self.latch.load(SeqCst) & WAITS != 0
-        {
+    }
+
+    fn resized(&self, pool: usize) -> bool {
+        if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
             self.owes.store(true, SeqCst);
             return true;
         }
@@ -1561,17 +1570,19 @@ struct WorkerLoad {
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
 
 thread_local! {
-    /// Nesting depth of open [`WorkerLoad::begin_in_flight_tx`] brackets and
-    /// [`defer_in_flight_observers`] scopes on this thread. While nonzero,
-    /// [`InFlightMemberObserver`] defers callbacks instead of reading
-    /// `in_flight()` or invoking host wakeups inside a lock or transfer.
+    /// Nesting depth of open [`defer_in_flight_observers`] scopes on this
+    /// thread. While nonzero, [`InFlightMemberObserver`] defers callbacks
+    /// instead of reading `in_flight()` or invoking host wakeups inside a lock
+    /// or transfer.
     static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// Fast-path flag indicating whether `DEFERRED_IN_FLIGHT_OBSERVERS` has any
-    /// queued events so `InFlightTx::drop` avoids touching the `RefCell` when
-    /// no observer fired inside the transaction.
+    /// queued events so `ObserverDeferGuard::drop` avoids touching the
+    /// `RefCell` when no observer fired inside the scope.
     static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
     /// Observer callbacks deferred while `OBSERVER_DEFER_DEPTH > 0` on this
-    /// thread, drained once the outermost transfer / lock scope closes.
+    /// thread, drained when the outermost [`defer_in_flight_observers`] scope
+    /// closes. That scope must outlive any [`InFlightTx`] it wraps: a drain
+    /// inside an open change spins in [`WorkerLoad::in_flight`].
     static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
     /// `InProcess` wake ids whose `GuardHold::release_with` is currently
     /// running `worker.decrement_load()` on this thread, deferring observer
@@ -1626,7 +1637,8 @@ impl Drop for ObserverDeferGuard {
 }
 
 /// Defers [`InFlightMemberObserver`] execution on the current thread until the
-/// returned guard drops with zero open transfers and zero locks held.
+/// returned guard drops. Open it before, and drop it after, any [`InFlightTx`]
+/// it wraps.
 #[inline(always)]
 pub(super) fn defer_in_flight_observers() -> ObserverDeferGuard {
     OBSERVER_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
@@ -1691,8 +1703,7 @@ fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremen
 
 /// One change of `unsent_in_flight` under way, alone or beside one move of
 /// `worker.load()` ([`WorkerLoad::begin_in_flight_tx`]). Its drop ends the
-/// change (on unwind too) and drains any deferred observer callbacks once no
-/// outer defer scope remains open.
+/// change, on unwind too.
 pub(super) struct InFlightTx<'a>(&'a WorkerLoad);
 
 impl Drop for InFlightTx<'_> {
@@ -1700,26 +1711,17 @@ impl Drop for InFlightTx<'_> {
     fn drop(&mut self) {
         self.0.tx_epoch.fetch_add(1, SeqCst);
         self.0.tx_active.fetch_sub(1, SeqCst);
-        let should_drain = OBSERVER_DEFER_DEPTH.with(|depth| {
-            let next = depth.get().saturating_sub(1);
-            depth.set(next);
-            next == 0 && OBSERVER_HAS_DEFERRED.with(|has| has.replace(false))
-        });
-        if should_drain {
-            drain_deferred_in_flight_observers();
-        }
     }
 }
 
 impl WorkerLoad {
     /// Opens a change of `unsent_in_flight`, alone or beside one move of
     /// `worker.load()`: no read of [`Self::in_flight`] that overlaps it
-    /// returns. Only lock-free counters run inside the transaction; any
-    /// [`WorkerLoadObserver`] callbacks triggered while it is open are
-    /// deferred until the outermost transfer / defer scope closes.
+    /// returns. A caller that moves `worker.load()` inside it holds a
+    /// [`defer_in_flight_observers`] scope around it, so no
+    /// [`WorkerLoadObserver`] reads [`Self::in_flight`] on this thread first.
     #[inline(always)]
     pub(super) fn begin_in_flight_tx(&self) -> InFlightTx<'_> {
-        OBSERVER_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
         self.tx_active.fetch_add(1, SeqCst);
         // A read that sees a move of `worker.load()` made behind this, a
         // relaxed write, sees the open change too ([`Self::in_flight`]).
@@ -1967,6 +1969,7 @@ impl AheadState {
     pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
         let load = &self.0.member.load;
         let ended = {
+            let _defer = defer_in_flight_observers();
             let _tx = load.begin_in_flight_tx();
             let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
             if last
@@ -2077,9 +2080,7 @@ struct Member {
 impl Drop for Member {
     fn drop(&mut self) {
         if self.unobservable {
-            self.load_limits
-                .unobservable_in_flight
-                .fetch_sub(1, Release);
+            self.load_limits.unobservable_left();
         }
     }
 }
@@ -2211,10 +2212,7 @@ impl Held {
             let entries = &load_limits.hold.entries;
             let load = &since.load;
             let was = load.over.load(SeqCst);
-            let sized_pool = load_limits
-                .pools
-                .get(pool)
-                .is_some_and(|room| room.sizing.is_some());
+            let sized_pool = load_limits.sized_pool(pool);
             load.restating.fetch_add(1, SeqCst);
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
@@ -2414,7 +2412,7 @@ impl Held {
                 runtime.register_load_observer(obs)
             });
             if unobservable {
-                load_limits.unobservable_in_flight.fetch_add(1, Release);
+                load_limits.unobservable_joined();
             }
             self.of.push(Member {
                 load_limits: Arc::clone(load_limits),
