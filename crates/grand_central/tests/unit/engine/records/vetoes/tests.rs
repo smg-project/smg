@@ -1,7 +1,9 @@
-//! The classic router keeps a doubt of a worker on the worker's own
-//! object, in its one process, and selects no worker that carries one
-//! (`crates/worker/src/identity/basic.rs:438-443`). It keeps no veto of
-//! one gateway among several, and it has no stage that is shown its rows.
+//! The classic router skips workers whose own objects report a stall. It has no per-gateway
+//! vetoes or stages that see rows. Grand Central's built-in stages read row bits and masks.
+//! Plugins see row bits alone, so the engine declines masked rows under `written-rows` if a
+//! profile shows them to a plugin. If the live, canary or shadow profile shows rows, fold
+//! standing vetoes into the rows and clear the masks for every request on that binding.
+//! With all workers vetoed, the binding's rule decides. Held vetoes still exclude workers.
 
 use std::{sync::Arc, time::Instant};
 
@@ -28,13 +30,10 @@ use crate::{
 
 const MODEL: &str = "model-a";
 
-/// What a scope was shown when it last opened: each place whose own
-/// stalled bit was set, with its breaker bit.
+/// Stalled positions and their breaker flags when the scope last opened.
 type Seen = Arc<Mutex<Vec<(u32, bool)>>>;
 
-/// A filter of a host's own build that opens a scope over the rows, as
-/// a plugin's stage does. It keeps every row and notes the vetoes the
-/// rows themselves carried.
+/// Observe vetoes as a plugin would without filtering any rows.
 #[derive(Debug)]
 struct Shown(Seen);
 
@@ -65,8 +64,6 @@ impl Filter for Shown {
     }
 }
 
-/// The stages a document may name here: the crate's own, and one that
-/// is shown its rows. Beside them, what that stage last saw.
 fn catalog() -> (StageRegistry, Seen) {
     let seen = Seen::default();
     let noted = Arc::clone(&seen);
@@ -77,8 +74,6 @@ fn catalog() -> (StageRegistry, Seen) {
     (catalog, seen)
 }
 
-/// `document` as it stands, and with a stage that is shown its rows in
-/// every profile, beside what that stage last saw.
 fn with_a_shown_stage(mut document: PolicySpec) -> (AppliedSpec, AppliedSpec, Seen) {
     document.generation = 1;
     let plain = AppliedSpec::validate(&document).expect("the document validates");
@@ -109,8 +104,6 @@ fn single(seed: u64) -> RequestFacts<'static> {
     }
 }
 
-/// One decision over the records of `workers` under `spec`, for a
-/// request of `seed` whose host states `cx`.
 fn decided(
     spec: &AppliedSpec,
     workers: &[Arc<dyn Worker>],
@@ -123,7 +116,6 @@ fn decided(
     decide(spec.engine(), &pool, workers, &live, &mut single(seed), cx)
 }
 
-/// A request stated ahead, with the one list its host hands for it.
 struct Hands<'a>(Request<'a>, &'a PublishedList);
 
 impl RequestMaker for Hands<'_> {
@@ -142,17 +134,13 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// The places a decision names, in its order: none for a shed.
 fn places(decision: &Decision) -> Vec<u32> {
     decision.pick().map_or_else(Vec::new, |pick| {
         pick.targets.iter().map(|target| target.position).collect()
     })
 }
 
-/// Under a profile that shows its rows to no plugin the records stand
-/// as written and the mask stays beside them: the crate's own stages
-/// read both. Under one that shows them, the records carry the bits
-/// and no mask is left. A place past the list's end names no record.
+/// Writing a held veto sets both bits. Places outside the list have no row to mark.
 #[test]
 fn the_vetoes_are_written_for_a_profile_that_shows_its_rows_and_for_no_other() {
     let (plain, shown, _) = with_a_shown_stage(preset("random"));
@@ -173,11 +161,6 @@ fn the_vetoes_are_written_for_a_profile_that_shows_its_rows_and_for_no_other() {
     assert_eq!(bits(&rows), [free, doubted, free, held]);
 }
 
-/// A standing veto its host states beside the records is written into
-/// them for a profile that shows its rows: the stage is shown each
-/// vetoed record's own stalled bit, with the breaker bit where the
-/// veto holds. The request is decided, and it is handed no vetoed
-/// worker. Before, the engine declined it under `written-rows`.
 #[test]
 fn a_veto_beside_rows_a_plugin_is_shown_is_written_into_them() {
     let (_, shown, seen) = with_a_shown_stage(preset("random"));
@@ -196,18 +179,12 @@ fn a_veto_beside_rows_a_plugin_is_shown_is_written_into_them() {
         );
         assert_eq!(*seen.lock(), [(1, false), (3, true)], "seed {seed}");
     }
-    // Under no veto the stage is shown none.
     let free = places(&decided(&shown, &workers, 0, &Constraints::default()));
     assert!(!free.is_empty(), "a pick");
     assert!(seen.lock().is_empty());
 }
 
-/// Records with the vetoes written into them are decided as the same
-/// records with the mask beside them: under each stock policy, a
-/// document whose stage is shown its rows names the workers the stock
-/// document names, for the same request under the same vetoes. Where
-/// every worker is vetoed the binding's rule for such a pool decides
-/// in both, and it never hands a worker whose veto holds.
+/// Use the same preset for both engines so their rotations start in step.
 #[test]
 fn rows_written_under_a_veto_are_decided_as_the_mask_beside_them_is() {
     let masks: [(&[u32], &[u32]); 4] = [
@@ -218,7 +195,6 @@ fn rows_written_under_a_veto_are_decided_as_the_mask_beside_them_is() {
     ];
     for policy in PRESETS {
         for (stalled, held) in masks {
-            // Two engines made alike, so a rotation turns alike.
             let (plain, shown, _) = with_a_shown_stage(preset(policy));
             let workers = fleet(4);
             let cx = Constraints {
@@ -238,10 +214,7 @@ fn rows_written_under_a_veto_are_decided_as_the_mask_beside_them_is() {
     }
 }
 
-/// A decision followed by its binding's shadow takes the vetoes written
-/// too: the live profile, which shows its rows, decides under the
-/// veto. The shadow profile, the stock one, reads the same records
-/// under the same constraints and names the same first worker.
+/// The stock shadow must agree on the first worker given the same rows and constraints.
 #[test]
 fn a_decision_with_a_shadow_behind_it_is_decided_under_a_veto_too() {
     let (catalog, seen) = catalog();
@@ -268,7 +241,6 @@ fn a_decision_with_a_shadow_behind_it_is_decided_under_a_veto_too() {
     for seed in 0..16 {
         let shadow = engine.shadow_for(MODEL, Phase::Single);
         let (at, rows) = shadow.expect("the binding names a shadow");
-        // The request of this case lends its shadow nothing.
         let lends: with_shadow::Lends<'_> = &|_| None;
         let shadow = (at, rows, lends);
         let live = Live::at(engine, &clock, Instant::now(), None, None);
@@ -288,10 +260,6 @@ fn a_decision_with_a_shadow_behind_it_is_decided_under_a_veto_too() {
     }
 }
 
-/// The engine over worker lists decides a request whose host states a
-/// standing veto, under a document with a stage that is shown its
-/// rows, at both kinds of entry: a pick that names no vetoed worker,
-/// where both declined it under `written-rows`.
 #[test]
 fn a_request_under_a_veto_is_decided_over_a_list_at_both_kinds_of_entry() {
     let (_, shown, seen) = with_a_shown_stage(preset("random"));
@@ -329,10 +297,7 @@ fn a_request_under_a_veto_is_decided_over_a_list_at_both_kinds_of_entry() {
     }
 }
 
-/// `document` with a canary of `percent` in a hundred on its one binding:
-/// the stock `random` profile with a stage that is shown its rows, under a
-/// name that sorts behind every preset's own. Beside it, what that stage
-/// last saw.
+/// Both the canary and shadow use `zz-next` to sort after each preset's own profile.
 fn with_a_shown_canary(mut document: PolicySpec, percent: u8) -> (AppliedSpec, Seen) {
     document.generation = 1;
     let (catalog, seen) = catalog();
@@ -347,13 +312,6 @@ fn with_a_shown_canary(mut document: PolicySpec, percent: u8) -> (AppliedSpec, S
     (spec.expect("the catalog holds the stage"), seen)
 }
 
-/// A request its binding's canary takes under a standing veto stated
-/// beside the records is decided, where the canary's profile shows its
-/// rows: the veto is written into the records, the stage is shown each
-/// vetoed record's own bits, and no vetoed worker is handed. The binding's
-/// own profile shows its rows to no stage here. Before, a canary profile
-/// showed none, and the engine declines a profile that shows its rows
-/// over a mask beside them.
 #[test]
 fn a_veto_beside_rows_a_canarys_plugin_is_shown_is_written_into_them() {
     let (spec, seen) = with_a_shown_canary(preset("round_robin"), 100);
@@ -380,13 +338,6 @@ fn a_veto_beside_rows_a_canarys_plugin_is_shown_is_written_into_them() {
     }
 }
 
-/// Once a binding's canary profile shows its rows, a standing veto is
-/// written into the records of every request of the binding, those its
-/// own profile decides too. That profile decides the same over them:
-/// under each stock policy, the document with such a canary names the
-/// workers the stock document names, for the same request under the same
-/// vetoes. Where every worker is vetoed the binding's rule for such a
-/// pool decides in both.
 #[test]
 fn a_bindings_own_profile_decides_the_same_once_its_canary_shows_its_rows() {
     let masks: [(&[u32], &[u32]); 4] = [
@@ -397,7 +348,6 @@ fn a_bindings_own_profile_decides_the_same_once_its_canary_shows_its_rows() {
     ];
     for policy in PRESETS {
         for (stalled, held) in masks {
-            // Two engines made alike, so a rotation turns alike.
             let mut plain = preset(policy);
             plain.generation = 1;
             let plain = AppliedSpec::validate(&plain).expect("the document validates");
@@ -423,9 +373,6 @@ fn a_bindings_own_profile_decides_the_same_once_its_canary_shows_its_rows() {
     }
 }
 
-/// `document` with a shadow on its one binding: the stock `random` profile
-/// with a stage that is shown its rows, under a name that sorts behind
-/// every preset's own. Beside it, what that stage last saw.
 fn with_a_shown_shadow(mut document: PolicySpec) -> (AppliedSpec, Seen) {
     document.generation = 1;
     let (catalog, seen) = catalog();
@@ -438,12 +385,7 @@ fn with_a_shown_shadow(mut document: PolicySpec) -> (AppliedSpec, Seen) {
     (spec.expect("the catalog holds the stage"), seen)
 }
 
-/// A standing veto stated beside the records is written into them for a
-/// binding whose shadow profile shows its rows, where its own profile shows
-/// none: the shadow is asked under the veto, its stage is shown each
-/// vetoed record's own bits, and the live decision names no vetoed worker.
-/// The request states the widest budget, as its host shows a request that
-/// states none. Before, a shadow profile showed its rows to no stage.
+/// The in-process host supplies the widest budget when the request specifies none.
 #[test]
 fn a_veto_beside_rows_a_shadows_plugin_is_shown_is_written_into_them() {
     let (spec, seen) = with_a_shown_shadow(preset("round_robin"));
@@ -459,7 +401,6 @@ fn a_veto_beside_rows_a_shadows_plugin_is_shown_is_written_into_them() {
     for seed in 0..32 {
         let shadow = engine.shadow_for(MODEL, Phase::Single);
         let (at, rows) = shadow.expect("the binding names a shadow");
-        // The request of this case lends its shadow nothing.
         let lends: with_shadow::Lends<'_> = &|_| None;
         let shadow = (at, rows, lends);
         let live = Live::at(engine, &clock, Instant::now(), None, None);
@@ -480,12 +421,6 @@ fn a_veto_beside_rows_a_shadows_plugin_is_shown_is_written_into_them() {
     }
 }
 
-/// Once a binding's shadow profile shows its rows, a standing veto is
-/// written into the records its own profile decides over. That profile
-/// decides the same over them: under each stock policy, the document with
-/// such a shadow names the workers the stock document names, for the same
-/// request under the same vetoes. Where every worker is vetoed the
-/// binding's rule for such a pool decides in both.
 #[test]
 fn a_bindings_own_profile_decides_the_same_once_its_shadow_shows_its_rows() {
     let masks: [(&[u32], &[u32]); 4] = [
@@ -496,7 +431,6 @@ fn a_bindings_own_profile_decides_the_same_once_its_shadow_shows_its_rows() {
     ];
     for policy in PRESETS {
         for (stalled, held) in masks {
-            // Two engines made alike, so a rotation turns alike.
             let mut plain = preset(policy);
             plain.generation = 1;
             let plain = AppliedSpec::validate(&plain).expect("the document validates");
