@@ -1,4 +1,4 @@
-shows: Streamed Messages requests that find the load limit crossed are held, placed in turn as room frees, and each stream is delivered whole.
+shows: Streamed Messages requests that find the load limit crossed are held, placed in the order they came as room frees, and each stream is delivered whole.
 
 workers:
   # One decode pass every 250 ms: a request of N output tokens runs N passes.
@@ -6,10 +6,11 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
-  # Until the load limit counts the worker: see the README (#11676).
+  # Until the load limit counts the worker: see the README (#11676). It
+  # goes in band 100, which no count of the cell reads.
   - send:
       as: prime
-      headers: { x-smg-priority: bulk }
+      headers: { x-smg-priority: interactive }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   - until:
       metric:
@@ -21,41 +22,54 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 0
-  # 12 passes of 250 ms: this request fills the load limit for 3 seconds.
+  # 24 passes of 250 ms: this request fills the load limit for 6 seconds.
   - send:
       as: ahead
       open: true
       path: /v1/messages
-      body: { model: mock-model, max_tokens: 12, messages: [{ role: user, content: hello }], stream: true }
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }], stream: true }
   - until:
       report_read: { worker: a, running: 1 }
       within_ms: 2000
-  # Held and open: the harness fails the cell on a stream of it that ends
-  # short of message_stop.
+  # Held and open, as `after` is: the harness fails the cell on a stream of
+  # either that holds an error event or ends short of message_stop. The
+  # bands tell the two turns apart.
   - send:
       as: behind
       open: true
       held: true
       path: /v1/messages
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }], stream: true }
   - until:
-      metric:
-        name: smg_policy_admission_held
-        labels: { admission: gate }
-        is: 1
-  # Held behind `behind` in the one queue, and read to its end: a stream
-  # the gateway left open or cut fails its answer. Its answer comes a
-  # decode pass after `behind` ended, so `behind` is read before the end.
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
   - send:
       as: after
+      open: true
+      held: true
       path: /v1/messages
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
-  # Both tickets end as turns: placed, not refused.
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 2 }
+  # `ahead` ends after 6 seconds; the ticket held first goes first.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "-100", end: turn }
+        is: 1
+      within_ms: 15000
+  # `behind` runs 2 seconds, so `after` has had no turn yet.
   - until:
       metric:
         name: smg_policy_admission_tickets_total
         labels: { admission: gate, band: "0", end: turn }
-        is: 2
+        is: 0
+      within_ms: 1000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
   - until:
       metric:
         name: smg_policy_admission_load_limit_use_ratio
@@ -67,17 +81,18 @@ script:
         labels: { worker: "${a}" }
         is: 0
       within_ms: 2000
+  # Each of the three streams went out in full, a 200 whose body did not
+  # fail, so the harness reads it to its end rather than ending it open.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/messages, status_code: "200", error_code: "" }
+        is: 3
 
 expect:
   - answers:
       of: prime
       status: 200
-  - answers:
-      of: after
-      status: 200
-      worker: { a: 1 }
-      headers:
-        content-type: "text/event-stream"
   # Behind a held send only the counts a decision moves are read.
   - metric:
       name: smg_policy_admission_requests_total
@@ -86,4 +101,8 @@ expect:
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: held }
-      is: 2
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: held }
+      is: 1

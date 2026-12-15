@@ -1,9 +1,12 @@
 # One worker may carry one request: its running requests, and the sends no
 # report shows yet. The scheduler holds what finds no room, in one queue
-# that takes every band.
+# that takes every band in order of arrival. A caller may ask up to band
+# 100.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 5000
+tenants:
+  "*": { max_priority: 100 }
 profiles:
   default:
     pick: round-robin

@@ -43,3 +43,7 @@ expect:
       status: 200
       worker: { a: 2, b: 2 }
       in_turn: true
+  # One entry for each key: a route that read both keys as one leaves one.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 2

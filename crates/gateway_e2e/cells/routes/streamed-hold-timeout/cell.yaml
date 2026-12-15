@@ -21,15 +21,12 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 0
-  # 100 passes of 250 ms: this request fills the load limit for 25 seconds,
-  # past the four timeouts of the requests behind it.
-  - send:
-      as: ahead
-      open: true
-      body: { model: mock-model, max_tokens: 100, messages: [{ role: user, content: hello }] }
+  # A stated running request fills the limit from here on. With no open
+  # send the gateway reads each body before it holds it, so it sees
+  # `stream: true`.
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
-      within_ms: 2000
   - send:
       as: chat
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
@@ -45,10 +42,6 @@ script:
       as: messages
       path: /v1/messages
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
-  # The request ahead ends: nothing runs at the script's end.
-  - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
-      within_ms: 25000
 
 expect:
   - answers:
@@ -89,7 +82,11 @@ expect:
         content-type: "application/json"
         retry-after: { min: 1, max: 5 }
       took_ms: { min: 2000, max: 5000 }
-  - received: { a: 2 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 5
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: held }

@@ -5,8 +5,8 @@ workers:
   - name: b
 
 script:
-  # Counts of 2, 4 and 8, the canary's and stable's sends apart: a canary
-  # that took the wrong requests would move a total.
+  # Counts of 2, 4, 8 and 16, the canary's and stable's sends apart: a
+  # canary that took the wrong requests would move a total.
   - send:
       as: canary
       count: 2
