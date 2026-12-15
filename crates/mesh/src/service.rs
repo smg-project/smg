@@ -485,8 +485,9 @@ fn pod_ended_since(own: &NodeState, ends_at_dial: u64, socket: &str) -> bool {
 }
 
 /// The pod `name` as this node's watch sees it: whether Ready, and its sockets, the
-/// watch's own first, empty when unknown, then each address its member gave in an
-/// answer from there. Written as a byte for Ready, then the sockets space-separated.
+/// watch's latest first, empty when unknown. They are each socket the watch saw it at,
+/// each address its member gave in an answer from the latest, and each address its end
+/// withdrew a member at. Written as a byte for Ready, then the sockets space-separated.
 struct PodSight {
     ready: bool,
     sockets: Vec<String>,
@@ -517,24 +518,44 @@ impl PodSight {
             sockets: vec![String::new()],
         });
         sight.ready = ready;
-        if let (Some(seen), Some(socket)) = (sight.sockets.first_mut(), socket) {
-            socket.clone_into(seen);
+        if let Some(socket) = socket.filter(|socket| *socket != sight.socket()) {
+            sight.sockets.retain(|at| !at.is_empty() && at != socket);
+            sight.sockets.insert(0, socket.to_owned());
         }
         sight
+    }
+
+    fn add(&mut self, address: &str) {
+        if !self.sockets.iter().any(|at| at == address) {
+            self.sockets.push(address.to_owned());
+        }
     }
 
     fn socket(&self) -> &str {
         self.sockets.first().map_or("", String::as_str)
     }
 
-    /// Binds `address`, given in an answer from the pod `target`'s socket, to that pod.
-    fn answered(own: &mut NodeState, target: &NodeState, address: &str) {
-        let Some(mut sight) = Self::read(own, &target.name) else {
-            return;
+    /// Binds `address`, given in an answer from `dialed`, to the pod `name` if the
+    /// watch saw it there last.
+    fn answered(own: &mut NodeState, name: &str, dialed: &str, address: &str) {
+        if let Some(mut sight) = Self::read(own, name).filter(|sight| sight.socket() == dialed) {
+            sight.add(address);
+            sight.write(own, name);
+        }
+    }
+
+    /// Whether the pod's end reaches `address`: a socket of its sight or `carried`. With
+    /// neither, a deletion or replacement reaches it, as the watch knows no socket of
+    /// the pod to tell it from, but a termination, which carries the pod's own, does not.
+    fn ends(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> bool {
+        let (carried, terminating) = match write {
+            Write::Terminating { socket, .. } => (socket.as_deref(), true),
+            _ => (None, false),
         };
-        if sight.socket() == target.address && !sight.sockets.iter().any(|at| at == address) {
-            sight.sockets.push(address.to_owned());
-            sight.write(own, &target.name);
+        let address = held.address.as_str();
+        match own.and_then(|own| Self::read(own, &held.name)) {
+            Some(sight) => carried == Some(address) || sight.sockets.iter().any(|at| at == address),
+            None => carried.map_or(!terminating, |socket| socket == address),
         }
     }
 
@@ -677,7 +698,9 @@ fn note_probe_address(
                     SocketReports::checked(own, key);
                 }
             }
-            PodSight::answered(own, probe.target, &answer.address);
+            for pod in [&probe.target.name, &answer.name] {
+                PodSight::answered(own, pod, &probe.target.address, &answer.address);
+            }
         }
         // A ready pod at this node's own address ends its pod's report alone.
         Write::Ready { .. } => {
@@ -702,10 +725,18 @@ fn note_probe_address(
         // so an earlier probe's failure consumes none. A terminating pod's sight stands,
         // so its removal ends it at the same sockets.
         Write::Terminating { .. } | Write::Deleted(_) | Write::Replaced(_) => {
+            let withdrawn = accepted.map(|entry| entry.address.as_str());
             if let Write::Terminating { socket, .. } = write {
-                PodSight::seen(own, name, false, socket.as_deref()).write(own, name);
+                let mut sight = PodSight::seen(own, name, false, socket.as_deref());
+                if let Some(at) = withdrawn {
+                    sight.add(at);
+                }
+                sight.write(own, name);
             }
-            let ended_at = PodSight::ends_at(own, name, held_at.as_deref());
+            let mut ended_at = PodSight::ends_at(own, name, held_at.as_deref());
+            if let Some(at) = withdrawn.filter(|at| !ended_at.iter().any(|ended| ended == at)) {
+                ended_at.push(at.to_owned());
+            }
             for socket in &ended_at {
                 note_pod_end(own, socket);
             }
@@ -1125,14 +1156,7 @@ fn keep_held_alias(held: Option<&NodeState>, entry: &mut NodeState) {
 fn pod_ended(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> Option<NodeState> {
     let replaced = matches!(write, Write::Replaced(_));
     let ends = if is_discovered(held) {
-        let sight = own.and_then(|own| PodSight::read(own, &held.name));
-        let carried = match write {
-            Write::Terminating { socket, .. } => socket.as_deref(),
-            _ => None,
-        };
-        carried
-            .or_else(|| sight.as_ref().map(PodSight::socket))
-            .is_none_or(|socket| socket == held.address)
+        PodSight::ends(own, held, write)
     } else {
         !replaced && is_live(held)
     };

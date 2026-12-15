@@ -1417,8 +1417,8 @@ mod membership_rule {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
-    /// A pod's sockets are where the watch saw it, Ready or not, and where its member
-    /// answered from there; they stand from its first sight until the watch reports it gone.
+    /// A pod's sockets are where the watch saw it, Ready or not, where its member answered
+    /// from, and where its end withdrew a member; they stand until the watch reports it gone.
     #[test]
     fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         type Row = fn() -> bool;
@@ -1483,8 +1483,67 @@ mod membership_rule {
             let late = answer("r1", POD, NodeStatus::Leaving);
             GossipController::record_in_table(&state, "m", &pending, &late).is_none()
         };
+        let left_socket_alias_ends: Row = || {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "old", ELSEWHERE);
+            members.pod_not_ready("r1", Some(ANOTHER_POD.into()));
+            members.pod_replaced("r1");
+            let held = state.read()["r1"].clone();
+            held.metadata[DISCOVERED].is_empty()
+        };
+        let joined_member_address_void: Row = || {
+            let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+            let members = MemberTable::new(Arc::clone(&state), "m");
+            members.pod_not_ready("r1", Some(POD.into()));
+            let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
+            let join = Probe::join(&seed, &state.read());
+            let joined = answer("r1", ELSEWHERE, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &join, &joined).expect("joined");
+            let member = state.read()["r1"].clone();
+            let pending = Probe::start(&member, &state.read(), "m");
+            members.pod_replaced("r1");
+            members.pod_not_ready("r1", None);
+            let old = answer("r1", ELSEWHERE, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &old).is_none()
+        };
+        let withdrawn_member_join_void: Row = || {
+            let (state, members, _) = watched_pod();
+            let member = NodeState {
+                version: 9,
+                ..entry("r1", ELSEWHERE, NodeStatus::Alive, None)
+            };
+            gossip(&state, "m").merge_state(vec![member]);
+            members.pod_terminating("r1", Some(POD.into()));
+            let seed = entry("init_peer", ELSEWHERE, NodeStatus::Suspected, None);
+            let pending = Probe::join(&seed, &state.read());
+            members.pod_deleted("r1");
+            let old = answer("r1", ELSEWHERE, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &old).is_none()
+        };
+        let socketless_termination_stands: Row = || {
+            let (state, members, _) = watched_pod();
+            let newer = NodeState {
+                version: 9,
+                ..entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""))
+            };
+            gossip(&state, "m").merge_state(vec![newer.clone()]);
+            members.pod_replaced("r1");
+            members.pod_terminating("r1", None);
+            let held = state.read()["r1"].clone();
+            held == newer
+        };
         let wrong: Vec<&str> = [
             ("a discovery elsewhere over termination", elsewhere_stands),
+            (
+                "a discovery elsewhere over a socketless termination",
+                socketless_termination_stands,
+            ),
+            ("an alias at a socket the pod left", left_socket_alias_ends),
+            ("a joined member's address", joined_member_address_void),
+            (
+                "a member a termination withdrew elsewhere",
+                withdrawn_member_join_void,
+            ),
             (
                 "a probe of a pod first seen not ready",
                 first_seen_not_ready,
