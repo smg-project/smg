@@ -1,0 +1,40 @@
+shows: A bucket that holds burst_s of its rate refills to that size and no more, so after a long wait exactly the burst passes.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: first, count: 3 }
+  # Three seconds refill three requests at one a second, but the bucket
+  # holds two.
+  - wait: { ms: 3000 }
+  - send: { as: refilled, count: 4 }
+
+expect:
+  # A full bucket holds 2 requests: the third finds it empty.
+  - answers:
+      of: first
+      status: { 200: 2, 429: 1 }
+      worker: { a: 2 }
+  # The refill stops at the bucket's 2. With no bound it would pass 3.
+  - answers:
+      of: refilled
+      status: { 200: 2, 429: 2 }
+      worker: { a: 2 }
+  # One a second: the next request's refill is a second away.
+  - answers:
+      of: refilled
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: "1"
+  - received: { a: 4 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: burst, result: passed }
+      is: 4
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: burst, result: refused, amount: requests }
+      is: 3
