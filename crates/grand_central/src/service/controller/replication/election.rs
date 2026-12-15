@@ -844,10 +844,12 @@ enum Streak {
 
 /// Call [`MemoryStore::lead_taken`] before raising the term so any rows present at the first
 /// take must belong to earlier leaders. Raise the term before stamping the fence so the log
-/// rejects the old leader's snapshots and events.
+/// rejects the old leader's snapshots and events. Let go of the engine's tickets before the
+/// rise too, so no ticket asked under the new term is let go.
 /// Return false if the log already followed this term or higher.
 pub(super) fn taken(store: &MemoryStore, term: u64) -> bool {
     store.lead_taken();
+    store.with_snapshot(|world| world.front().lead_taken());
     store.set_term(term);
     store.followed().is_none()
 }

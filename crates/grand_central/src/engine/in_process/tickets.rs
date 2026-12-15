@@ -3287,6 +3287,22 @@ impl Tickets {
         true
     }
 
+    /// A take of the lead: every ticket on file leaves as given up, as a replica that never led
+    /// holds none; one asked again keeps its number ([`Self::admit`]). `false` as [`Self::let_go`].
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn lead_taken(&self, rooms: &impl Rooms, now: Instant) -> bool {
+        let deferred = {
+            let mut file = self.file.lock();
+            if rooms.number() < file.under {
+                return false;
+            }
+            let earlier = file.tickets.keys().copied().collect();
+            file.leave_as_given_up(earlier, rooms, now)
+        };
+        self.seek_all(deferred, now);
+        true
+    }
+
     /// Ticket `id` reached its timeout: it leaves the file, and the answer is its refusal's
     /// retry hint, from the terms in force (or those it was issued under, where its room is
     /// gone). `None` if it no longer waits: its turn came first, or it left.
@@ -3720,6 +3736,13 @@ impl InProcess {
             self.tickets
                 .let_go_unless(gateway, &*self.in_force(), now, &replaced)
         });
+    }
+
+    /// [`Tickets::lead_taken`], asked until one ask reads the spec in force.
+    #[cfg(feature = "controller")]
+    pub(crate) fn lead_taken(&self) {
+        let now = Instant::now();
+        until_taken(|| self.tickets.lead_taken(&*self.in_force(), now));
     }
 
     /// [`InProcess::close_admission`]. The first close logs one line with the tickets it ended,
