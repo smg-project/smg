@@ -583,7 +583,9 @@ async fn a_load_from_files_parses_off_the_runtime_thread() {
     factory::create_tokenizer_with_chat_template(source, None).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
-    load_from_source(source, None, None).await.unwrap();
+    load_from_source(source, None, None, ChatRenderer::Auto)
+        .await
+        .unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
@@ -605,6 +607,67 @@ async fn a_load_from_a_workers_bundle_parses_off_the_runtime_thread() {
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
+/// `--chat-renderer` reaches the tokenizer a load returns: a DeepSeek V4.1
+/// checkpoint that ships a chat template renders with its encoder under
+/// `auto` and through the template under `template`; `encoder` refuses a
+/// checkpoint the tokenizer has no encoder for. Each tokenizer is dropped
+/// before the next load, so no load is handed a shared one.
+#[tokio::test]
+async fn the_chat_renderer_choice_reaches_the_loaded_tokenizer() {
+    let dir = test_support::tokenizer_dir();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}",
+    )
+    .unwrap();
+    let source = dir.path().to_str().unwrap();
+    let render = |tokenizer: &Arc<dyn Tokenizer>| {
+        tokenizer
+            .apply_chat_template(
+                &[serde_json::json!({"role": "user", "content": "q"})],
+                llm_tokenizer::chat_template::ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    {
+        let tokenizer = load_from_source(source, None, None, ChatRenderer::Auto)
+            .await
+            .unwrap();
+        assert!(render(&tokenizer).contains("Reasoning Effort: 75"));
+    }
+    {
+        let tokenizer = load_from_source(source, None, None, ChatRenderer::Template)
+            .await
+            .unwrap();
+        assert_eq!(render(&tokenizer), "[user]q");
+    }
+
+    let plain = test_support::tokenizer_dir();
+    let error = load_from_source(
+        plain.path().to_str().unwrap(),
+        None,
+        None,
+        ChatRenderer::Encoder,
+    )
+    .await
+    .err()
+    .expect("no encoder for this checkpoint");
+    assert!(error.to_string().contains("no prompt encoder"), "{error}");
+    // A refusal is a configuration error: typed, so the load skips the
+    // workers' bundles of the same checkpoint, and its message is what the
+    // step's retry rule refuses to retry.
+    assert!(error.is::<ChatRendererRefused>(), "{error:?}");
+    assert!(error.to_string().starts_with(ChatRendererRefused::PREFIX));
+}
+
 /// A load that panics on the pool unwinds the step's task, as it did when
 /// it ran there: it is not turned into a failed load the step retries.
 #[tokio::test]
@@ -617,7 +680,7 @@ async fn a_load_that_panics_on_the_pool_unwinds_its_step() {
 /// did before: the hub is not asked for it.
 #[tokio::test]
 async fn a_path_that_is_not_there_fails_as_it_did_on_the_runtime() {
-    let error = load_from_source("/no/such/tokenizer", None, None)
+    let error = load_from_source("/no/such/tokenizer", None, None, ChatRenderer::Auto)
         .await
         .err()
         .expect("nothing stands at the path");
@@ -962,8 +1025,12 @@ async fn a_released_load_and_an_untrusted_load_of_one_directory_hold_two_tokeniz
     let dir = test_support::tokenizer_dir();
     let source = dir.path().to_str().unwrap();
 
-    let released = load_from_source(source, None, None).await.unwrap();
-    let untrusted = load_from_source(source, None, Some(false)).await.unwrap();
+    let released = load_from_source(source, None, None, ChatRenderer::Auto)
+        .await
+        .unwrap();
+    let untrusted = load_from_source(source, None, Some(false), ChatRenderer::Auto)
+        .await
+        .unwrap();
 
     assert!(!Arc::ptr_eq(&released, &untrusted));
 }

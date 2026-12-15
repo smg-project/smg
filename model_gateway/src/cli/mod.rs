@@ -8,7 +8,8 @@ pub(crate) mod value;
 
 use std::{io, path::PathBuf, process::ExitCode};
 
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{builder::TypedValueParser as _, ArgAction, Parser, Subcommand, ValueEnum};
+use llm_tokenizer::ChatRenderer;
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use smg_grand_central::document::{FilterSpec, PickSpec, PolicySpec, ScoreSpec};
 use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
@@ -1734,6 +1735,23 @@ struct ModelArgs {
     /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
     #[arg(long, help_heading = "Tokenizer")]
     trust_remote_code: bool,
+
+    /// What renders chat prompts: `auto` uses the model's own prompt encoder
+    /// where SMG has one (DeepSeek V3.2/V4/V4.1, Kimi K2.5/K3, Inkling2,
+    /// GLM-5.3; for DeepSeek, the prompt DeepSeek's API serves) and the chat
+    /// template otherwise; `encoder` requires the encoder; `template` renders
+    /// through the chat template (--chat-template or the checkpoint's). Under
+    /// `auto`, --chat-template does not reach a checkpoint the encoder renders.
+    /// One choice for every model the gateway loads: `encoder` refuses a model
+    /// without an encoder and `template` one without a template
+    #[arg(
+        long,
+        default_value = "auto",
+        value_parser = clap::builder::PossibleValuesParser::new(ChatRenderer::ALL.map(ChatRenderer::as_str))
+            .map(|value| value.parse::<ChatRenderer>().expect("a listed value parses")),
+        help_heading = "Tokenizer"
+    )]
+    chat_renderer: ChatRenderer,
 
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
@@ -3826,6 +3844,25 @@ mod tests {
                 "{flag} {bad} should be rejected"
             );
         }
+    }
+
+    /// `--chat-renderer` takes `auto` (the default), `encoder` or
+    /// `template` into the routing configuration and refuses any other value
+    /// at parse time.
+    #[test]
+    fn chat_renderer_flows_into_router_config() {
+        for (flags, renderer) in [
+            (&[][..], ChatRenderer::Auto),
+            (&["--chat-renderer", "auto"][..], ChatRenderer::Auto),
+            (&["--chat-renderer", "encoder"][..], ChatRenderer::Encoder),
+            (&["--chat-renderer", "template"][..], ChatRenderer::Template),
+        ] {
+            let config = cli_args_from(flags)
+                .to_router_config(vec![], vec![])
+                .expect("the routing configuration");
+            assert_eq!(config.chat_renderer, renderer, "{flags:?}");
+        }
+        assert!(Cli::try_parse_from(["smg", "--chat-renderer", "jinja"]).is_err());
     }
 
     /// The PD admission wait is a router-only setting and must flow into

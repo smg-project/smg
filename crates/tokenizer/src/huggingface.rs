@@ -58,9 +58,9 @@ use crate::{
     python_chat::PythonChatRenderer,
     token_text::TokenTextTable,
     traits::{
-        append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
-        Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
-        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
+        append_step_text, AppendedStep, ChatRenderer, ChatTemplateOutput, DecodeStep, Decoder,
+        EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
+        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
     unigram::UnigramEncoder,
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -108,6 +108,9 @@ pub struct HuggingFaceTokenizer {
     eos_token_ids: Vec<TokenIdType>,
     /// Which renderer applies chat templates for this model.
     renderer: Renderer,
+    /// The renderer the operator chose ([`TokenizerTrait::select_chat_renderer`]),
+    /// kept so a replaced template re-selects within the choice.
+    chat_renderer: ChatRenderer,
     /// Checkpoint identity and media policy resolved when binding the template.
     glm: Option<glm::Checkpoint>,
     media_handling: MediaHandling,
@@ -1810,6 +1813,7 @@ impl HuggingFaceTokenizer {
             response_template,
             eos_token_ids,
             profile: renderer.profile(),
+            chat_renderer: ChatRenderer::Auto,
             renderer,
             has_byte_fallback,
             byte_fallback_values,
@@ -2531,6 +2535,7 @@ impl HuggingFaceTokenizer {
             deepseek_v31: None,
             tools_block: false,
             profile: None,
+            chat_renderer: ChatRenderer::Auto,
             has_byte_fallback,
             byte_fallback_values,
             end_reads_through_stages,
@@ -4366,7 +4371,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                     Some(marks::marked_special_tokens(&self.special_tokens));
             }
         }
-        if self.glm.is_some() {
+        if self.glm.is_some() && self.chat_renderer != ChatRenderer::Template {
             self.renderer = glm_renderer.map_or(Renderer::Jinja, Renderer::Glm53);
             self.profile = self.renderer.profile();
         }
@@ -4380,6 +4385,36 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
         Ok(())
     }
+
+    /// [`ChatRenderer::Template`] renders through the Jinja template the load
+    /// bound (the checkpoint's or the one given in its place), even for a
+    /// checkpoint with the model's encoder; [`ChatRenderer::Encoder`] keeps
+    /// the encoder the load picked and refuses a checkpoint without one.
+    fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
+        match renderer {
+            ChatRenderer::Auto => {}
+            ChatRenderer::Encoder => {
+                if matches!(self.renderer, Renderer::Jinja) {
+                    return Err(Error::msg(
+                        "chat renderer `encoder`: the tokenizer has no prompt encoder for this \
+                         checkpoint (its config.json names no architecture it has one for)",
+                    ));
+                }
+            }
+            ChatRenderer::Template => {
+                if !self.chat_template.has_jinja() {
+                    return Err(Error::msg(
+                        "chat renderer `template`: the checkpoint has no chat template and \
+                         none was given (--chat-template)",
+                    ));
+                }
+                self.renderer = Renderer::Jinja;
+                self.profile = self.renderer.profile();
+            }
+        }
+        self.chat_renderer = renderer;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4388,12 +4423,15 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 /// Inspect the sibling `config.json` to decide which chat-template renderer to
 /// use. A missing or malformed file falls back to [`Renderer::Jinja`] without
 /// erroring (debug-logged), preserving backward compatibility for every model
-/// not in the architecture list. `has_chat_template` says whether the
-/// checkpoint (its configuration or a template file) or the operator gave a
-/// chat template: the DeepSeek V4 port stands in for the encoder module those
-/// checkpoints ship in place of one, so a checkpoint of that architecture
-/// with a template renders through the template, as the engine's own
-/// renderer does.
+/// not in the architecture list. The architecture alone decides, as it does
+/// in vLLM's and SGLang's servers: a checkpoint with the model's encoder
+/// renders with it whatever chat template it carries or is given, and
+/// [`ChatRenderer::Template`] is the operator's way to the template.
+/// `has_chat_template` (the checkpoint's configuration, a template file
+/// beside it, or the operator's) only names the case worth a warning: the
+/// DeepSeek V4 checkpoints ship no template, so a V4-architecture checkpoint
+/// with one (`HuggingFaceTB/nanowhale-100m`, which writes DeepSeek-V3's turn
+/// format) may have been trained on it.
 fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer {
     let path = dir.join("config.json");
     if !path.exists() {
@@ -4439,11 +4477,12 @@ fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer 
     }
     if arch_strs.contains(&"DeepseekV4ForCausalLM") {
         if has_chat_template {
-            debug!(
+            info!(
                 ?path,
-                "DeepseekV4 architecture with a chat template of its own; using Jinja renderer"
+                "DeepseekV4 architecture with a chat template: under --chat-renderer auto the \
+                 V4 encoder renders its prompts, and --chat-renderer template renders through \
+                 the template instead"
             );
-            return Renderer::Jinja;
         }
         debug!(?path, "selected DeepseekV4 chat-template renderer");
         return Renderer::DeepseekV4;

@@ -79,6 +79,56 @@ pub enum ToolTurn<'a> {
     Other,
 }
 
+/// What renders a checkpoint's chat prompts: the model's own prompt encoder,
+/// where the tokenizer has a port of it (DeepSeek V3.2, V4 and V4.1,
+/// Inkling2, GLM-5.3, Kimi K2.5 and K3), or the Jinja chat template.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRenderer {
+    /// The model's own prompt encoder where the tokenizer has one, the chat
+    /// template otherwise. For DeepSeek's checkpoints the encoder is what
+    /// DeepSeek's API serves.
+    #[default]
+    Auto,
+    /// The model's own prompt encoder; a checkpoint without one is refused.
+    Encoder,
+    /// The Jinja chat template (the checkpoint's, or the one given in its
+    /// place), even where the tokenizer has the model's encoder; a checkpoint
+    /// without a template is refused.
+    Template,
+}
+
+impl ChatRenderer {
+    /// Every value, in the order `--help` lists them.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Encoder, Self::Template];
+
+    /// The value as the configuration and the command line spell it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Encoder => "encoder",
+            Self::Template => "template",
+        }
+    }
+}
+
+impl std::fmt::Display for ChatRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ChatRenderer {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|renderer| renderer.as_str() == value)
+            .ok_or_else(|| format!("{value:?} is not a chat renderer: auto, encoder or template"))
+    }
+}
+
 /// Renderer behaviours the gateway mirrors when it prepares a request, so
 /// the rendered prompt and the request handling never disagree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1128,6 +1178,21 @@ pub trait Tokenizer: Encoder + Decoder {
         Err(anyhow::anyhow!(
             "set_chat_template is not supported by this tokenizer"
         ))
+    }
+
+    /// Render chat prompts with `renderer`, chosen once, right after the
+    /// tokenizer loads ([`ChatRenderer::Auto`] keeps what the load picked).
+    /// Refuses [`ChatRenderer::Encoder`] for a checkpoint the tokenizer has
+    /// no encoder for and [`ChatRenderer::Template`] for one without a chat
+    /// template. The default answers a tokenizer that renders through its
+    /// template alone.
+    fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
+        match renderer {
+            ChatRenderer::Auto | ChatRenderer::Template => Ok(()),
+            ChatRenderer::Encoder => Err(anyhow::anyhow!(
+                "chat renderer `encoder`: this tokenizer has no prompt encoder of the model's own"
+            )),
+        }
     }
 
     /// The largest id the tokenizer knows, added tokens included, as vLLM's

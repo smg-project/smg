@@ -201,6 +201,24 @@ gateway's request schema.
 - The tokenizer wrapper stores both the template string and its detected content format so callers
   can pre-transform message content correctly.
 
+### Encoder or template (`ChatRenderer`, `--chat-renderer`)
+
+Where the tokenizer has a port of a model's own prompt encoder (DeepSeek V3.2, V4 and V4.1,
+Kimi K2.5 and K3, Inkling2, GLM-5.3), `config.json`'s architecture selects it, whatever chat
+template the checkpoint ships or the operator gives: for DeepSeek's checkpoints that is the
+prompt DeepSeek's API serves. `Tokenizer::select_chat_renderer` changes that once, right after
+the load, and the gateway calls it with `--chat-renderer`:
+
+| Choice | Renders with |
+|---|---|
+| `auto` (default) | the model's encoder where the tokenizer has one, the chat template otherwise |
+| `encoder` | the model's encoder; a checkpoint without one is refused at load |
+| `template` | the Jinja chat template (`--chat-template` or the checkpoint's); a checkpoint without one is refused at load |
+
+A DeepSeek V4-architecture checkpoint that ships a template of its own (`HuggingFaceTB/nanowhale-100m`
+writes DeepSeek-V3's turns there) renders with the V4 encoder under `auto`, as vLLM's and SGLang's
+servers render it, and the load logs a warning naming `--chat-renderer template`.
+
 ### Python chat renderer fallback
 
 For text requests to `/v1/chat/completions`, SMG selects the renderer when

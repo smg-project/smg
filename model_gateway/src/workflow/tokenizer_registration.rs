@@ -10,7 +10,7 @@ use llm_tokenizer::{
     chat_template::ChatTemplateLoadError,
     factory,
     registry::{LoadOutcome, TokenizerRegistry},
-    traits::Tokenizer,
+    traits::{ChatRenderer, Tokenizer},
 };
 use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
@@ -310,8 +310,11 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         }
     }
 
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !matches!(
+            error,
+            WorkflowError::StepFailed { message, .. } if message.starts_with(ChatRendererRefused::PREFIX)
+        )
     }
 }
 
@@ -335,11 +338,21 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
+    let base_tokenizer = match load_from_source(
+        source,
+        chat_template,
+        trust_remote_code,
+        config.chat_renderer,
+    )
+    .await
+    {
         Ok(tok) => tok,
         Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
             return Err(error.to_string())
         }
+        // A checkpoint the choice refuses is refused in a worker's bundle of
+        // it too: no fallback, and the step does not retry it.
+        Err(error) if error.is::<ChatRendererRefused>() => return Err(error.to_string()),
         Err(local_err) => {
             debug!(
                     "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
@@ -365,6 +378,7 @@ async fn load_from_source(
     source: &str,
     chat_template: Option<&str>,
     trust_remote_code: Option<bool>,
+    chat_renderer: ChatRenderer,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let read = {
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
@@ -372,14 +386,15 @@ async fn load_from_source(
     };
     tokenizer_shares::shares(trust_remote_code)
         .load(read, || async move {
-            match trust_remote_code {
+            let tokenizer = match trust_remote_code {
                 Some(trust) => {
                     factory::create_registered_tokenizer(source, chat_template, trust).await
                 }
                 None => {
                     factory::create_tokenizer_async_with_chat_template(source, chat_template).await
                 }
-            }
+            }?;
+            select_chat_renderer(tokenizer, chat_renderer)
         })
         .await
 }
@@ -667,6 +682,8 @@ async fn install_bundle(
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
     .await?;
+    let tokenizer = select_chat_renderer(tokenizer, app_context.router_config.chat_renderer)
+        .map_err(|e| e.to_string())?;
     if let Some(cfg) = mm_config {
         app_context
             .multimodal_config_registry
@@ -678,6 +695,41 @@ async fn install_bundle(
         );
     }
     Ok(tokenizer)
+}
+
+/// The operator's `--chat-renderer` on a tokenizer just loaded, before it is
+/// shared or cached: `auto` keeps what the load picked; another choice needs
+/// the only handle on it, which a fresh load is.
+fn select_chat_renderer(
+    mut tokenizer: Arc<dyn Tokenizer>,
+    chat_renderer: ChatRenderer,
+) -> anyhow::Result<Arc<dyn Tokenizer>> {
+    if chat_renderer != ChatRenderer::Auto {
+        let refused = |reason: String| ChatRendererRefused {
+            chat_renderer,
+            reason,
+        };
+        Arc::get_mut(&mut tokenizer)
+            .ok_or_else(|| refused("the loaded tokenizer is shared".to_string()))?
+            .select_chat_renderer(chat_renderer)
+            .map_err(|error| refused(format!("{error:#}")))?;
+    }
+    Ok(tokenizer)
+}
+
+/// The operator's `--chat-renderer` refused for a checkpoint: a configuration
+/// error that no other source of the same checkpoint and no retry can mend.
+#[derive(Debug, thiserror::Error)]
+#[error("--chat-renderer {chat_renderer}: {reason}")]
+struct ChatRendererRefused {
+    chat_renderer: ChatRenderer,
+    reason: String,
+}
+
+impl ChatRendererRefused {
+    /// How every refusal's message begins, so the step's retry rule can tell
+    /// it from a load that may succeed on another attempt.
+    const PREFIX: &'static str = "--chat-renderer ";
 }
 
 /// Propagate a panic to the caller so the engine ends the attempt without retrying.
