@@ -104,7 +104,7 @@ mod wide_pieces;
 
 use learned_pieces::LearnedPieces;
 use long_entries::LongEntryFilter;
-use merge::{ByteTokens, MergeTable, WholeTokens};
+use merge::{ByteTokens, MergeTable, WholeTokens, WHOLE_SAMPLE};
 use nfc::NfcQuick;
 use pattern::Pattern;
 use sentencepiece::{CharSymbols, Marker, WORD_MARKER};
@@ -2595,20 +2595,29 @@ impl NativeEncoder {
     /// that gives one id two spellings would hand the seed either, and the
     /// alias would take the product's id instead of the merge of its own
     /// bytes.
+    ///
+    /// On the sentencepiece path the leaves are the characters' tokens, and
+    /// the seed merges an entry from its characters (`CharSymbols::merge`):
+    /// with one spelling an id, a proven entry's leaves are its characters'
+    /// tokens, and an entry with a character that has no token is never
+    /// proven (its bytes' tokens take no merge, see `sentencepiece`). The
+    /// first merges are not sampled there: a converted sentencepiece list
+    /// may start with merges of long runs of one character (Gemma's does),
+    /// which build on nothing before them; the walk's stop after a
+    /// window that proves little bounds what a list in no order costs.
     pub(crate) fn walks_merges(&self, read: Option<&ReadBpe>) -> bool {
-        let Some(table) = self.merges.as_ref().filter(|table| !table.ignore_merges) else {
+        let Some(read) = read.filter(|read| read.dense) else {
             return false;
         };
-        self.chars.is_none()
-            && read
-                .filter(|read| read.dense)
-                .and_then(|read| {
-                    read.pairs
-                        .get()
-                        .as_deref()
-                        .map(|merges| table.merges_build_up(merges))
-                })
-                .unwrap_or(false)
+        let merges = read.pairs.get();
+        let Some(merges) = merges.as_deref() else {
+            return false;
+        };
+        match (self.chars.as_deref(), self.merges.as_ref()) {
+            (Some(_), _) => merges.len() >= WHOLE_SAMPLE,
+            (None, Some(table)) => !table.ignore_merges && table.merges_build_up(merges),
+            (None, None) => false,
+        }
     }
 
     /// The vocabulary's own pieces with their ids, the table every thread
@@ -2635,37 +2644,57 @@ impl NativeEncoder {
     ///
     /// `walk`: the file's merges in rank order, taken out of its read where
     /// [`Self::walks_merges`] holds, for the walk that proves which entries
-    /// they merge whole.
+    /// they merge whole; freed once walked, before the seed's own tables.
     pub(crate) fn seed_vocabulary(
         &mut self,
         model: &ModelWrapper,
         listing: Option<&Listing>,
-        walk: Option<&[[u32; 3]]>,
+        walk: Option<Box<[[u32; 3]]>>,
     ) {
         let (alphabet, merges, chars) =
             (&self.alphabet, self.merges.as_ref(), self.chars.as_deref());
         // A listing is the whole vocabulary. The seed's logged time starts
         // before the walk, which is part of this seed.
-        let whole = merges.zip(walk).map(|(table, walk)| {
-            // The proof holds only over the table's own merges, on the
-            // byte-level path without `ignore_merges` (`walks_merges`).
-            debug_assert!(chars.is_none() && !table.ignore_merges);
+        let table = chars.map_or(merges, |chars| Some(chars.table()));
+        let whole = table.zip(walk).map(|(table, walk)| {
+            // The proof holds only over the table's own merges, without
+            // `ignore_merges` (`walks_merges`).
+            debug_assert!(!table.ignore_merges);
             debug_assert_eq!(walk.len(), table.merges());
             let started = Instant::now();
-            let whole = table.tokens_merged_whole(
-                walk,
-                listing.map_or_else(|| model.get_vocab_size(), |listing| listing.len() as usize),
-            );
-            (whole, started)
+            let tokens =
+                listing.map_or_else(|| model.get_vocab_size(), |listing| listing.len() as usize);
+            (Self::proven_entries(table, chars, &walk, tokens), started)
         });
-        (self.seed, self.seed_covers_short_entries, self.long_entries) = match (merges, &whole) {
-            (Some(table), Some((whole, started))) => {
-                Self::vocabulary_seed_proven(model, listing, alphabet, table, whole, *started)
-            }
+        (self.seed, self.seed_covers_short_entries, self.long_entries) = match (table, &whole) {
+            (Some(table), Some((whole, started))) => match chars {
+                Some(_) => Self::vocabulary_seed_proven::<true>(
+                    model, listing, alphabet, table, chars, whole, *started,
+                ),
+                None => Self::vocabulary_seed_proven::<false>(
+                    model, listing, alphabet, table, None, whole, *started,
+                ),
+            },
             _ => Self::vocabulary_seed(model, listing, alphabet, merges, chars),
         };
         self.misses_wait =
             Self::merges_every_short_piece(self.merges.as_ref(), self.seed_covers_short_entries);
+    }
+
+    /// The entries of `0..tokens` that `walk` (the file's merges, the ones
+    /// `table` was made of) proves to merge whole, the leaves being the
+    /// characters' tokens on the sentencepiece path (`chars`) and the bytes'
+    /// tokens on the byte-level one.
+    fn proven_entries(
+        table: &MergeTable,
+        chars: Option<&CharSymbols>,
+        walk: &[[u32; 3]],
+        tokens: usize,
+    ) -> WholeTokens {
+        match chars {
+            Some(chars) => table.tokens_merged_whole(walk, tokens, chars.char_tokens()),
+            None => table.tokens_merged_whole(walk, tokens, table.byte_tokens()),
+        }
     }
 
     /// On the sentencepiece path, whose encode reads no model, the merges'
@@ -2954,10 +2983,12 @@ impl NativeEncoder {
         (table, covers_short, filter)
     }
 
-    /// [`Self::vocabulary_seed`] on the byte-level path over `table`, where
-    /// the walk proved `whole` of the file's merges: a proven entry is seeded
-    /// with its own id, any other merged over the table as there; the seed
-    /// holds the same entries with the same ids, inserted in the same order.
+    /// [`Self::vocabulary_seed`] over `merges`, the table of the path (the
+    /// sentencepiece path's own where `chars` is set, which `SENTENCEPIECE`
+    /// says), where the walk proved
+    /// `whole` of the file's merges: a proven entry is seeded with its own
+    /// id, any other merged as there; the seed holds the same entries with
+    /// the same ids, inserted in the same order.
     ///
     /// Two plain functions rather than one body shared by both seeds: one
     /// shared body measures slower on load, on the loads that walk and on
@@ -2965,14 +2996,18 @@ impl NativeEncoder {
     ///
     /// `started`: when the walk began, so that the logged time covers the
     /// walk and the seed.
-    fn vocabulary_seed_proven(
+    fn vocabulary_seed_proven<const SENTENCEPIECE: bool>(
         model: &ModelWrapper,
         listing: Option<&Listing>,
         alphabet: &[char; 256],
         merges: &MergeTable,
+        chars: Option<&CharSymbols>,
         whole: &WholeTokens,
         started: Instant,
     ) -> (ShortPieceTable, bool, Option<LongEntryFilter>) {
+        // One body, compiled once for each path: the byte-level one holds
+        // none of the sentencepiece path's code.
+        let chars = if SENTENCEPIECE { chars } else { None };
         let ModelWrapper::BPE(bpe) = model else {
             return (ShortPieceTable::for_entries(0), false, None);
         };
@@ -2988,25 +3023,34 @@ impl NativeEncoder {
         // has no size.
         let vocab_size =
             listing.map_or_else(|| bpe.get_vocab_size(), |listing| listing.len() as usize);
-        // The ids of one entry (`piece` its raw bytes): its own id where the
-        // walk proved it, else the merge of its bytes over the table.
-        let ids_of = |id: u32, piece: &[u8], scratch: &mut SeedScratch| {
-            if merges.lacks_a_token_for(piece) {
+        // The ids of one entry (`piece` its raw bytes on the byte-level
+        // path): its own id where the walk proved it, else the merge of its
+        // bytes over the table, or of its characters on the sentencepiece
+        // path.
+        let ids_of = |id: u32, entry: &str, piece: &[u8], scratch: &mut SeedScratch| {
+            let merge_entry = |scratch: &mut SeedScratch| {
+                if let (true, Some(chars)) = (SENTENCEPIECE, chars) {
+                    chars.merge(entry, &mut scratch.symbols, &mut scratch.ids);
+                } else {
+                    merges.merge(piece, &mut scratch.ids);
+                }
+            };
+            if !SENTENCEPIECE && merges.lacks_a_token_for(piece) {
                 return None;
             }
             scratch.ids.clear();
             if whole.holds(id) {
                 if cfg!(debug_assertions) {
-                    merges.merge(piece, &mut scratch.ids);
+                    merge_entry(scratch);
                     debug_assert_eq!(
                         scratch.ids,
                         [id],
-                        "entry {id} proven but not the merge of its bytes"
+                        "entry {id} proven but not the merge of its symbols"
                     );
                 }
                 return Some(SeededIds::of(&[id]));
             }
-            merges.merge(piece, &mut scratch.ids);
+            merge_entry(scratch);
             (scratch.ids.len() <= SHORT_PIECE_MAX_BYTES).then(|| SeededIds::of(&scratch.ids))
         };
         // One id's read: `None` for an id that is no entry, else the seeded
@@ -3022,6 +3066,10 @@ impl NativeEncoder {
                 }
             };
             let seeded = (|| {
+                if chars.is_some() {
+                    let key = CharSymbols::entry_key(entry)?;
+                    return Some(Seeded::Short(key, ids_of(id, entry, &[], scratch)?));
+                }
                 let mut piece = [0u8; SHORT_PIECE_MAX_BYTES];
                 let mut len = 0;
                 // The bytes of an entry past the key's length, with the
@@ -3043,7 +3091,7 @@ impl NativeEncoder {
                     return Some(Seeded::Long(long.into_boxed_slice()));
                 }
                 let key = ShortPieceKey::of(&piece[..len])?;
-                let ids = ids_of(id, &piece[..len], scratch)?;
+                let ids = ids_of(id, entry, &piece[..len], scratch)?;
                 Some(Seeded::Short(key, ids))
             })();
             Some(seeded)
@@ -3060,11 +3108,19 @@ impl NativeEncoder {
         // gives without a merge: a short piece has no more characters than
         // its key has bytes.
         let mut table = match listing {
-            Some(listing) => {
-                ShortPieceTable::for_entries(listing.count(SHORT_PIECE_MAX_BYTES, |entry| {
+            Some(listing) => ShortPieceTable::for_entries(if chars.is_some() {
+                // As `vocabulary_seed` counts them.
+                let extra = WORD_MARKER.len_utf8() - 1;
+                listing.count(SHORT_PIECE_MAX_BYTES, |entry| {
+                    !entry.contains(' ')
+                        && entry.len() - extra * entry.matches(WORD_MARKER).count()
+                            <= SHORT_PIECE_MAX_BYTES
+                })
+            } else {
+                listing.count(SHORT_PIECE_MAX_BYTES, |entry| {
                     entry.chars().nth(SHORT_PIECE_MAX_BYTES).is_none()
-                }))
-            }
+                })
+            }),
 
             // No count before the pass: the table starts small and grows
             // in place, in a reservation for the whole vocabulary, its only
@@ -3166,7 +3222,7 @@ impl NativeEncoder {
         for bytes in &long_entries {
             filter.insert(bytes);
         }
-        let filter = covers.then_some(filter);
+        let filter = (covers && chars.is_none()).then_some(filter);
         tracing::debug!(
             entries = table.len(),
             slots = table.slots(),

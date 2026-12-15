@@ -1277,7 +1277,7 @@ fn stripped_added_tokens_take_their_whitespace_as_tokenizers_does() {
 /// answers, the empty range leaving the matcher's clamp where it was, so a
 /// later token's widening reaches into no earlier range.
 #[test]
-fn a_whitespace_token_inside_a_neighbours_whitespace_emits_no_id() {
+fn a_whitespace_token_inside_a_neighbors_whitespace_emits_no_id() {
     let mut state = 0x57A1_57A1_0000_0002u64;
     let shape = shapes()
         .into_iter()
@@ -2435,7 +2435,7 @@ fn a_batch_takes_the_direct_path_input_by_input() {
         // Under a normalizer, one input not in its form sits in the middle
         // of the batch (a mark to compose under either form, a ligature to
         // spell out under NFKC): it is normalized and encoded on the direct
-        // path like its neighbours.
+        // path like its neighbors.
         if shape.normalizer != Normalizer::None {
             texts.insert(texts.len() / 2, "e\u{301}\u{FB01}".to_string());
         }
@@ -3930,7 +3930,7 @@ fn the_seed_with_the_proof_holds_what_the_seed_without_it_holds() {
         }
         proved += 1;
         let mut native = NativeEncoder::from_tokenizer(&tokenizer).expect("native path");
-        native.seed_vocabulary(tokenizer.get_model(), None, Some(&merges));
+        native.seed_vocabulary(tokenizer.get_model(), None, Some(merges.into_boxed_slice()));
         assert_eq!(native.seed.len(), plain.seed.len(), "{}", shape.name);
         assert_eq!(
             native.seed_covers_short_entries, plain.seed_covers_short_entries,
@@ -4143,6 +4143,285 @@ fn an_alias_on_a_proven_id_encodes_as_the_merge_of_its_own_bytes() {
             "round {round}: walked"
         );
     }
+}
+
+/// How a generated sentencepiece file departs from a trainer's.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[derive(Clone, Copy, Debug)]
+enum SentencepieceFile {
+    /// Merges in learned order, the vocabulary in id order.
+    Learned,
+    /// The vocabulary written out of id order (the model is built as the
+    /// section is read rather than listed).
+    Unlisted,
+    /// The merges reversed.
+    Reversed,
+    /// The merges shuffled.
+    Shuffled,
+    /// Earlier pairs listed again at the end (the table keeps a pair at its
+    /// later rank).
+    Relisted,
+    /// A second merge for an entry an earlier merge forms (`x` + `yz` for
+    /// `xy` + `z`).
+    TwoMerges,
+    /// Entries no merge forms, among them spellings of merged halves.
+    Unreachable,
+    /// A second spelling on the id of a merge's product.
+    AliasOnProduct,
+    /// A second spelling on the id of a character's token.
+    AliasOnCharacter,
+    /// Ids with holes and one past the vocabulary's length.
+    Holes,
+}
+
+/// A sentencepiece-style file: byte tokens, the marker and the characters
+/// of a random marked text as tokens (but `BYTE_FALLBACK_CHARS`, which fall
+/// back to their bytes), merges learned over that text (each joins two
+/// neighbors of the text as merged so far), then `kind`'s departure. The
+/// Llama class's pipeline. Returns the file, its vocabulary and its merges.
+#[cfg(not(feature = "tokenizers-v1"))]
+fn sentencepiece_file(
+    state: &mut u64,
+    merges: usize,
+    kind: SentencepieceFile,
+) -> (
+    String,
+    std::collections::BTreeMap<String, u32>,
+    Vec<(String, String)>,
+) {
+    use std::collections::btree_map;
+
+    let mut vocab = std::collections::BTreeMap::new();
+    let mut next = 0u32;
+    let mut add = |vocab: &mut std::collections::BTreeMap<String, u32>, token: String| {
+        if let btree_map::Entry::Vacant(slot) = vocab.entry(token) {
+            slot.insert(next);
+            next += 1;
+        }
+    };
+    for token in ["<unk>", "<s>", "</s>"] {
+        add(&mut vocab, token.to_owned());
+    }
+    for byte in 0..=255u8 {
+        add(&mut vocab, format!("<0x{byte:02X}>"));
+    }
+    add(&mut vocab, WORD_MARKER.to_string());
+    let text = random_text(state, merges * 12, &[]).replace(' ', "\u{2581}");
+    for c in text.chars() {
+        if !BYTE_FALLBACK_CHARS.contains(&c) {
+            add(&mut vocab, c.to_string());
+        }
+    }
+    let mut symbols: Vec<String> = text.chars().map(String::from).collect();
+    let mut list: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut tries = 0;
+    while list.len() < merges && symbols.len() > 1 && tries < merges * 50 {
+        tries += 1;
+        let at = pseudo_random(state) as usize % (symbols.len() - 1);
+        let (a, b) = (symbols[at].clone(), symbols[at + 1].clone());
+        if !vocab.contains_key(&a) || !vocab.contains_key(&b) {
+            continue;
+        }
+        let joined = format!("{a}{b}");
+        if seen.insert((a.clone(), b.clone())) && !vocab.contains_key(&joined) {
+            add(&mut vocab, joined.clone());
+            list.push((a, b));
+        }
+        if vocab.contains_key(&joined) {
+            symbols[at] = joined;
+            symbols.remove(at + 1);
+        }
+    }
+    let shuffle = |list: &mut Vec<(String, String)>, state: &mut u64| {
+        for at in (1..list.len()).rev() {
+            list.swap(at, pseudo_random(state) as usize % (at + 1));
+        }
+    };
+    match kind {
+        SentencepieceFile::Reversed => list.reverse(),
+        SentencepieceFile::Shuffled => shuffle(&mut list, state),
+        SentencepieceFile::Relisted => {
+            for _ in 0..list.len() / 10 {
+                let again = list[pseudo_random(state) as usize % list.len()].clone();
+                list.push(again);
+            }
+        }
+        SentencepieceFile::TwoMerges => {
+            let products: Vec<(String, String)> = list.clone();
+            for (a, b) in products {
+                let mut chars = a.chars();
+                let (Some(x), rest) = (chars.next(), chars.as_str()) else {
+                    continue;
+                };
+                let tail = format!("{rest}{b}");
+                if !rest.is_empty() && vocab.contains_key(&tail) {
+                    list.push((x.to_string(), tail));
+                }
+            }
+        }
+        SentencepieceFile::Unreachable => {
+            let products: Vec<String> = list.iter().map(|(a, b)| format!("{b}{a}")).collect();
+            for joined in products.into_iter().take(40) {
+                add(&mut vocab, joined);
+            }
+        }
+        SentencepieceFile::AliasOnProduct => {
+            for (k, (a, b)) in list.clone().iter().enumerate().take(30) {
+                let id = vocab[&format!("{a}{b}")];
+                vocab.insert(format!("QQ{k}"), id);
+            }
+        }
+        SentencepieceFile::AliasOnCharacter => {
+            let character = vocab
+                .iter()
+                .find(|(token, _)| token.chars().count() == 1 && !token.starts_with('<'))
+                .map(|(_, &id)| id)
+                .expect("a character's token");
+            vocab.insert("QQ".to_owned(), character);
+        }
+        SentencepieceFile::Holes => {
+            for id in vocab.values_mut() {
+                if *id > 300 {
+                    *id = *id * 2 + 1;
+                }
+            }
+            let past = vocab.len() as u32 * 4;
+            vocab.insert("QQ".to_owned(), past);
+        }
+        SentencepieceFile::Learned | SentencepieceFile::Unlisted => {}
+    }
+    let mut entries: Vec<(&String, &u32)> = vocab.iter().collect();
+    entries.sort_by_key(|&(_, id)| *id);
+    if matches!(kind, SentencepieceFile::Unlisted) {
+        entries.reverse();
+    }
+    let vocab_text = entries
+        .iter()
+        .map(|(token, id)| format!("{}:{id}", Value::from(token.as_str())))
+        .collect::<Vec<_>>()
+        .join(",");
+    let merges_text: Vec<String> = list.iter().map(|(a, b)| format!("{a} {b}")).collect();
+    let file = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": {"type": "Sequence", "normalizers": [
+            {"type": "Prepend", "prepend": "\u{2581}"},
+            {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"}]},
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+        "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>",
+            "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": true, "byte_fallback": true, "vocab": "VOCAB"}
+    })
+    .to_string()
+    .replace(
+        "\"VOCAB\"",
+        &format!("{{{vocab_text}}},\"merges\":{}", Value::from(merges_text)),
+    );
+    (file, vocab, list)
+}
+
+/// A sentencepiece file's load seeds every entry with the ids main's road
+/// seeds it with (the merge of its characters over the table, read from the
+/// library's own model of the same file), whether the load walks the merges
+/// or not; it walks them on a vocabulary with one spelling an id and every id
+/// below its length, and on no other (an alias on a product or on a
+/// character's token, holes and an id past the length). Each entry the walk
+/// proves is seeded as itself on main's road, and a list in learned order
+/// proves some. `count` files a departure.
+#[cfg(not(feature = "tokenizers-v1"))]
+fn assert_sentencepiece_loads_seed_as_main(count: usize) {
+    use SentencepieceFile::*;
+    let mut state = 0x5EED_5E7D_0000_0001u64;
+    for kind in [
+        Learned,
+        Unlisted,
+        Reversed,
+        Shuffled,
+        Relisted,
+        TwoMerges,
+        Unreachable,
+        AliasOnProduct,
+        AliasOnCharacter,
+        Holes,
+    ] {
+        for round in 0..count {
+            let merges = [40, 300, 900][round % 3];
+            let (file, vocab, list) = sentencepiece_file(&mut state, merges, kind);
+            let dir = tempfile::TempDir::new().expect("a folder");
+            let path = dir.path().join("tokenizer.json");
+            std::fs::write(&path, file).expect("written");
+            let path = path.to_str().expect("a path");
+            let tokenizer = HuggingFaceTokenizer::from_file(path).expect("loads");
+            let native = tokenizer.native_encoder().expect("the direct path");
+            let chars = native.chars.as_deref().expect("the sentencepiece path");
+            let walked = chars.table().walks.load(Ordering::Relaxed);
+            let one_spelling_an_id = !matches!(kind, AliasOnProduct | AliasOnCharacter | Holes);
+            assert_eq!(
+                walked,
+                usize::from(one_spelling_an_id),
+                "{kind:?} {round}: walks"
+            );
+            if !one_spelling_an_id {
+                // Not walked: the load runs main's seed. (The library's own
+                // model of such a file reads an id's spelling back as either
+                // alias, and the direct path declines it.)
+                continue;
+            }
+            let reference = tokenizers::Tokenizer::from_file(path).expect("the library loads it");
+            let main = seeded(&reference);
+            assert_eq!(native.seed.len(), main.seed.len(), "{kind:?} {round}");
+            // What the load's walk proves of the file's merges: each proven
+            // entry is seeded as itself on main's road too, and a list in
+            // learned order proves some.
+            if one_spelling_an_id {
+                let pairs: Vec<[u32; 3]> = list
+                    .iter()
+                    .map(|(a, b)| [vocab[a], vocab[b], vocab[&format!("{a}{b}")]])
+                    .collect();
+                let proven =
+                    NativeEncoder::proven_entries(chars.table(), Some(chars), &pairs, vocab.len());
+                let mut held = 0;
+                for (entry, &id) in &vocab {
+                    if proven.holds(id) {
+                        held += 1;
+                        // A proven entry past the key's length is not seeded.
+                        let Some(key) = CharSymbols::entry_key(entry) else {
+                            continue;
+                        };
+                        let mut mains = Vec::new();
+                        assert!(main.seed.ids_into(key, &mut mains));
+                        assert_eq!(mains, [id], "{kind:?} {round}: {entry:?} proven");
+                    }
+                }
+                if matches!(kind, Learned | Unlisted) {
+                    assert!(held > 0, "{kind:?} {round}: nothing proven");
+                }
+            }
+            for entry in vocab.keys() {
+                let Some(key) = CharSymbols::entry_key(entry) else {
+                    continue;
+                };
+                let (mut ours, mut mains) = (Vec::new(), Vec::new());
+                assert_eq!(
+                    native.seed.ids_into(key, &mut ours),
+                    main.seed.ids_into(key, &mut mains),
+                    "{kind:?} {round}: {entry:?}"
+                );
+                assert_eq!(ours, mains, "{kind:?} {round}: {entry:?}");
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_sentencepiece_load_seeds_every_entry_as_main_does() {
+    assert_sentencepiece_loads_seed_as_main(6);
 }
 
 /// The byte-level alphabet as vocabulary entries: each byte's character

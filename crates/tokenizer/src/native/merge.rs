@@ -904,8 +904,8 @@ impl MergeTable {
     /// that merge whole; it holds none that does not.
     ///
     /// The proof is the one [`Self::from_ranks`] runs. A merge `(a, b)` of
-    /// rank `r` proves its product when each half is a byte's token or was
-    /// proven at a rank under `r`, and no pair across the cut merges first.
+    /// rank `r` proves its product when each half is a leaf (see below) or
+    /// was proven at a rank under `r`, and no pair across the cut merges first.
     /// Within each half the merges run in rising rank (every merge of a
     /// proven token ranks over the merges that formed its halves, so the
     /// least pair the merge can take next ranks over the one it took), and
@@ -926,17 +926,30 @@ impl MergeTable {
     /// order prove next to nothing). A stop keeps what the walk proved
     /// before it. Holds `tokens` ids of state while it runs; the answer is a
     /// bit per token.
+    ///
+    /// `leaves` are the tokens a piece starts from: the bytes' tokens on the
+    /// byte-level path ([`Self::byte_tokens`]), the characters' tokens on
+    /// the sentencepiece path (`CharSymbols::char_tokens`). A proven
+    /// token's halves, taken apart down to leaves, spell it (each product is
+    /// the vocabulary's entry for its halves' spellings joined), so on a
+    /// vocabulary with one spelling an id the leaves are the symbols the
+    /// merge of its spelling starts from.
     #[inline(never)]
-    pub(super) fn tokens_merged_whole(&self, merges: &[[u32; 3]], tokens: usize) -> WholeTokens {
-        // A token's state: unset, a byte's token, or two over the rank of
-        // the merge that proved it (zero for unset, so that the list is a
-        // zeroed allocation rather than a fill).
+    pub(super) fn tokens_merged_whole(
+        &self,
+        merges: &[[u32; 3]],
+        tokens: usize,
+        leaves: impl Iterator<Item = u32>,
+    ) -> WholeTokens {
+        // A token's state: unset, a leaf, or two over the rank of the merge
+        // that proved it (zero for unset, so that the list is a zeroed
+        // allocation rather than a fill).
         const UNSET: u32 = 0;
         const BYTE: u32 = 1;
         #[cfg(test)]
         self.walks.fetch_add(1, super::Ordering::Relaxed);
         let mut formed = vec![UNSET; tokens];
-        for &id in &self.byte_ids {
+        for id in leaves {
             if let Some(state) = formed.get_mut(id as usize) {
                 *state = BYTE;
             }
@@ -1048,6 +1061,11 @@ impl MergeTable {
             })
             .count();
         built >= WHOLE_SAMPLE_BUILT
+    }
+
+    /// The tokens of the bytes, the leaves of the byte-level walk.
+    pub(super) fn byte_tokens(&self) -> impl Iterator<Item = u32> + '_ {
+        self.byte_ids.iter().copied()
     }
 
     /// Reads one word of every line of the table, the buckets first, then
