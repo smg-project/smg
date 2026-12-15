@@ -1304,11 +1304,7 @@ fn decoder_chain(mut tokenizer: &dyn TokenizerTrait) -> Result<Option<DecoderCha
     let Some(hf) = tokenizer.as_any().downcast_ref::<HuggingFaceTokenizer>() else {
         return Ok(None);
     };
-    let pipeline = hf.tokenizers_pipeline();
-    match DecoderChain::new(pipeline) {
-        None if pipeline.get_decoder().is_some() => Err(()),
-        chain => Ok(chain),
-    }
+    hf.decoder_chain().map_err(|_| ())
 }
 
 #[derive(Default)]
@@ -1643,7 +1639,7 @@ async fn token_boundaries<'a>(
             DecoderWindows::default(),
         )));
     }
-    // Inspecting the chain can build a deferred tokenizer model.
+    // Replaying the decode of every id is blocking work.
     ends.truncate(1);
     let ids = ids.to_vec();
     let tokenizer = Arc::clone(tokenizer);
