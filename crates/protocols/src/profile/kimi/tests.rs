@@ -594,6 +594,81 @@ fn a_cycle_outlasts_a_choice_that_spends_the_work() {
     assert!(served.is_empty(), "served: {served:?}");
 }
 
+/// Costly or forbidden work beside a mandatory cycle does not hide it.
+#[test]
+fn a_mandatory_cycle_is_found_beside_costly_work() {
+    let twelve_choices = json!({"type": "object", "allOf": vec![json!({"anyOf": [{}, {}]}); 12]});
+    let sorted_clauses = json!({"type": "array",
+                                "allOf": vec![json!({"items": {}, "contains": {}}); 32]});
+    let names: Map<String, Value> = (0..200).map(|i| (format!("p{i}"), json!({}))).collect();
+    let partners: Map<String, Value> = (0..200)
+        .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
+        .collect();
+    let mut served = Vec::new();
+    for (shape, schema) in [
+        (
+            "a recursive prefix the only match, beside many sibling choices",
+            json!({"type": "array", "prefixItems": [{"anyOf": [{"$ref": "#"}, {"type": "null"}]}],
+                   "items": {"type": "null"}, "contains": {"type": "array"},
+                   "allOf": vec![json!({"anyOf": [{}, {}]}); 32]}),
+        ),
+        (
+            "a tail that must match the root, behind a prefix of costly match clauses",
+            json!({"type": "array", "prefixItems": [sorted_clauses],
+                   "contains": {"$ref": "#"}, "minContains": 2}),
+        ),
+        (
+            "a sole recursive name beside a costly name the object forbids",
+            json!({"type": "object", "minProperties": 1,
+                   "properties": {"next": {"$ref": "#"}}, "additionalProperties": false,
+                   "allOf": [{"properties": {"blocked": twelve_choices}}]}),
+        ),
+        (
+            "an odd size that pairs of names reach only with a recursive extra name",
+            json!({"type": "object", "minProperties": 169, "maxProperties": 169,
+                   "properties": names, "dependentRequired": partners,
+                   "additionalProperties": {"$ref": "#"}}),
+        ),
+    ] {
+        if endless_schemas(&[&schema]) != [true] {
+            served.push(shape);
+        }
+    }
+    assert!(served.is_empty(), "served: {served:?}");
+}
+
+/// A position every placement holds declares its schema, however the
+/// clauses that force it are written.
+#[test]
+fn a_position_every_placement_holds_declares_its_schema() {
+    let link = json!({"type": "object", "properties": {"tail": {"$ref": "#/$defs/Link"}},
+                      "required": ["tail"]});
+    let one_null = |clause: Value| {
+        json!({"type": "array", "minItems": 2, "maxItems": 2,
+               "items": {"type": ["object", "null"],
+                         "properties": {"link": {"$ref": "#/$defs/Link"}}},
+               "contains": {"type": "null"}, "maxContains": 1,
+               "allOf": [clause], "$defs": {"Link": link}})
+    };
+    let mut served = Vec::new();
+    for (shape, schema) in [
+        ("one clause", one_null(json!({}))),
+        (
+            "the clause twice",
+            one_null(json!({"contains": {"type": "null"}, "maxContains": 1})),
+        ),
+        (
+            "the clause written two ways",
+            one_null(json!({"contains": {"const": null}, "maxContains": 1})),
+        ),
+    ] {
+        if endless_schemas(&[&schema]) != [true] {
+            served.push(shape);
+        }
+    }
+    assert!(served.is_empty(), "served: {served:?}");
+}
+
 /// Comparing the two names would read a megabyte at every branch.
 #[test]
 fn long_required_names_under_many_branches_are_ordered_without_reading_them() {

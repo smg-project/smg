@@ -630,7 +630,7 @@ struct NodeToRead<'a> {
 #[derive(Clone)]
 enum Deferred<'a> {
     Branches(NodeToRead<'a>, Vec<Rc<Branches<'a>>>),
-    Properties(usize, ObjectFields<'a>),
+    Properties(usize, Box<ObjectFields<'a>>),
     Counts(usize, Positions<'a>),
     Array(usize, Positions<'a>),
 }
@@ -645,8 +645,8 @@ struct SchemaNode {
     impossible: bool,
     needs: Vec<usize>,
     alternatives: Vec<Requirement>,
-    /// A name or position these count alone, by one clause or by weight may
-    /// carry more constraints, so they prove cycles but declare nothing.
+    /// A name or position counted alone may carry more constraints, so
+    /// these prove cycles but declare nothing.
     counts: Vec<Requirement>,
     optional: Vec<usize>,
 }
@@ -667,6 +667,8 @@ struct ObjectFields<'a> {
     required: IndexSet<usize>,
     dependencies: Dependencies,
     fields: IndexMap<Property, Vec<&'a Value>>,
+    /// The node a name's count read, reused while the rules add nothing to it.
+    counted_nodes: HashMap<Property, usize>,
     rules: Vec<&'a Keywords>,
     minimum: u64,
     maximum: u64,
@@ -704,6 +706,14 @@ impl Positions<'_> {
             max => max - before,
         };
         (before, room)
+    }
+
+    /// Matching a single clause is counted alone; several combine.
+    fn matching_phase(&self) -> Phase {
+        match self.matches.len() {
+            1 => Phase::Counts,
+            _ => Phase::Choices,
+        }
     }
 }
 
@@ -791,9 +801,9 @@ impl<'a> SchemaGraph<'a> {
             };
             match task {
                 Deferred::Branches(node, lists) => self.alternatives(node, lists),
-                Deferred::Properties(id, fields) => self.property_choices(id, fields),
+                Deferred::Properties(id, fields) => self.property_choices(id, *fields),
                 Deferred::Counts(id, slots) => self.clause_counts(id, &slots).map(|()| {
-                    self.defer(Phase::Choices, Deferred::Array(id, slots));
+                    self.defer(slots.matching_phase(), Deferred::Array(id, slots));
                 }),
                 Deferred::Array(id, slots) => self.array_choices(id, slots),
             }?;
@@ -923,10 +933,53 @@ impl<'a> SchemaGraph<'a> {
             ARRAY => self.array(index, &parts, nonempty)?,
             _ => {}
         }
+        let lists = self.record_forced_branches(&next, lists)?;
         if !lists.is_empty() {
             self.defer(Phase::Choices, Deferred::Branches(next, lists));
         }
         Ok(())
+    }
+
+    /// A list the value already meets asks nothing more, and one with no branch
+    /// or a single branch of the value's kinds is no choice: it is recorded
+    /// now. The lists left are choices.
+    fn record_forced_branches(
+        &mut self,
+        node: &NodeToRead<'a>,
+        lists: Vec<Rc<Branches<'a>>>,
+    ) -> WalkResult<Vec<Rc<Branches<'a>>>> {
+        let mut choices = Vec::with_capacity(lists.len());
+        for list in lists {
+            self.spend(node.schemas.len())?;
+            if node
+                .schemas
+                .iter()
+                .any(|&s| list.contains_key(&from_ref(s)))
+            {
+                continue;
+            }
+            let mut fitting = Vec::with_capacity(2);
+            for &branch in list.values() {
+                self.spend(1)?;
+                if node.named & self.bounds_of(branch).kinds.possible != 0 {
+                    fitting.push(branch);
+                    if fitting.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            match fitting.as_slice() {
+                [] => self.nodes[node.index].impossible = true,
+                &[branch] => {
+                    let mut schemas = node.schemas.clone();
+                    schemas.push(branch);
+                    let child = self.id(&schemas, node.named, &node.excluded)?;
+                    self.nodes[node.index].needs.push(child);
+                }
+                _ => choices.push(list),
+            }
+        }
+        Ok(choices)
     }
 
     fn array(&mut self, owner: usize, parts: &[&'a Keywords], minimum: u64) -> WalkResult {
@@ -1231,7 +1284,8 @@ impl<'a> SchemaGraph<'a> {
     }
 
     /// Tail positions are interchangeable: every minimum they must still meet
-    /// is counted by weight, each match capped by the clauses it adds to.
+    /// is counted by weight, each match capped by the clauses it adds to. Each
+    /// option settles every clause, so one no placement avoids is declared.
     fn tail_counts(&mut self, owner: usize, positions: &Positions<'a>) -> WalkResult {
         let (before, room) = positions.tail();
         let clauses = &positions.matches;
@@ -1261,7 +1315,7 @@ impl<'a> SchemaGraph<'a> {
         for (minimum, choices) in minima.zip(counted) {
             let needed = minimum.saturating_sub(before);
             if needed > 0 {
-                self.nodes[owner].counts.push((needed, choices));
+                self.nodes[owner].alternatives.push((needed, choices));
             }
         }
         Ok(())
@@ -1430,16 +1484,26 @@ impl<'a> SchemaGraph<'a> {
                 _ if has_patterns => Phase::Expansions,
                 _ => Phase::Counts,
             };
-            self.defer(phase, Deferred::Properties(owner, object));
+            self.defer(phase, Deferred::Properties(owner, Box::new(object)));
         }
         Ok(())
     }
 
-    /// Rules, dependencies and groups only narrow this count of each name alone.
-    fn name_count(&mut self, owner: usize, object: &ObjectFields<'a>) -> WalkResult {
+    /// A name a closed part forbids is no choice. Other rules, dependencies
+    /// and groups only narrow this count of each name alone.
+    fn name_count(&mut self, owner: usize, object: &mut ObjectFields<'a>) -> WalkResult {
+        let closed: Vec<_> = (object.rules.iter().copied())
+            .filter(|rule| matches!(additional(rule), Some(Value::Bool(false))))
+            .collect();
         let mut choices = Vec::with_capacity(object.fields.len() + 1);
-        for schemas in object.fields.values() {
-            choices.push((self.id(schemas, ANY, &[])?, 1));
+        for (name, schemas) in &object.fields {
+            let mut forbidden = Vec::new();
+            self.apply_rules(name, &mut forbidden, &closed)?;
+            if !forbidden.iter().any(|s| matches!(s, Value::Bool(false))) {
+                let child = self.id(schemas, ANY, &[])?;
+                object.counted_nodes.insert(name.clone(), child);
+                choices.push((child, 1));
+            }
         }
         let rules = object.rules.iter();
         let defaults: Vec<_> = rules.filter_map(|rule| additional(rule)).collect();
@@ -1500,7 +1564,8 @@ impl<'a> SchemaGraph<'a> {
         let minimum = object.minimum;
         if minimum > 0 && !object.counted {
             object.counted = true;
-            self.name_count(owner, &object)?;
+            self.name_count(owner, &mut object)?;
+            let object = Box::new(object);
             self.defer(Phase::Expansions, Deferred::Properties(owner, object));
             return Ok(());
         }
@@ -1510,10 +1575,15 @@ impl<'a> SchemaGraph<'a> {
         let mut named = IndexMap::new();
         let mut choices = Vec::new();
         for (name, mut schemas) in object.fields {
-            let declared = !schemas.is_empty();
+            let (declared, before) = (!schemas.is_empty(), schemas.len());
             self.apply_rules(&name, &mut schemas, &object.rules)?;
+            let counted =
+                (object.counted_nodes.get(&name).copied()).filter(|_| schemas.len() == before);
             if let Property::Named(id) = name {
-                let child = self.id(&schemas, ANY, &[])?;
+                let child = match counted {
+                    Some(child) => child,
+                    None => self.id(&schemas, ANY, &[])?,
+                };
                 if declared {
                     self.nodes[owner].optional.push(child);
                 }
@@ -1626,10 +1696,6 @@ impl<'a> SchemaGraph<'a> {
             self.nodes[index].alternatives.push((1, kinds));
         }
         for list in lists {
-            self.spend(schemas.len())?;
-            if schemas.iter().any(|&s| list.contains_key(&from_ref(s))) {
-                continue;
-            }
             let mut taken = Vec::new();
             for &branch in list.values() {
                 self.spend(1)?;
