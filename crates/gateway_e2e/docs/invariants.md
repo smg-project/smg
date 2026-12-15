@@ -48,3 +48,7 @@ It caps no single worker.
 An arrival passes while the admission is open, before its pick books a worker, so a burst can pass together.
 The profile may also pick a worker over its limit while another has room.
 So a worker may run past its limit under a gateway that works as designed, and no rule bounds its peak.
+
+The gateway's `--max-concurrent-requests` counts the gateway's permits, not a worker's requests.
+A client that cuts its request frees the permit at once, while the worker may still run the request.
+A bound that only one cell keeps belongs in that cell's own `peak` expectation, which the harness does not run yet.
