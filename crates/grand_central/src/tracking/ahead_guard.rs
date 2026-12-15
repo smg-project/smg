@@ -6,8 +6,9 @@ use smg_worker::identity::basic::GuardKept;
 
 use crate::engine::{framework::admission::AheadState, in_process::InProcess, view::WorkerId};
 
-/// Release-side handle kept on a [`Placed::ahead`](super::Placed::ahead)
-/// guard of an unsent single placement under `sent.in_flight`. Paired with
+/// Release-side handle kept on a [`Placed::ahead`](super::Placed::ahead) or
+/// [`Placement::guard_ahead`](super::Placement::guard_ahead) guard of an
+/// unsent single placement under `sent.in_flight`. Paired with
 /// its booking, its release runs the guard's load decrement and, where it is
 /// the booking's last `ahead()` guard and the booking still stands unsent,
 /// moves the booking's unit back in the same change, ahead of any completion
