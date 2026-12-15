@@ -720,4 +720,80 @@ mod tests {
             }
         }
     }
+
+    /// The 14-pixel fast arm of `split_rows_short` against the portable scalar
+    /// split at every border:
+    /// - one 14x14 patch;
+    /// - canvases whose row count is not a multiple of 14 (1, 2, 3, 5, 13, 15, 29);
+    /// - the last row of the last patch with 42, 47 and 48 bytes from its start
+    ///   (0, 5 and 6 bytes behind the last pixel) and with 42, 47 and 48 bytes
+    ///   behind the last pixel, checking both the bytes and whether the cold
+    ///   eight-pixel fallback ran;
+    /// - every other run length `split_rows_short` serves (8..=15) at tight and
+    ///   wide strides against the scalar split.
+    #[test]
+    fn short_row_split_14_borders_and_other_short_runs_equal_scalar() {
+        let vector = RgbSplitter::detect();
+        let scalar = RgbSplitter::scalar();
+        let kernels =
+            cfg!(all(target_arch = "x86_64", not(target_feature = "avx2"))) && vector.is_vector();
+
+        let check = |pixels: &[u8], stride: usize, rows: usize, run: usize, label: &str| {
+            let n = rows * run;
+            let (mut vr, mut vg, mut vb) = (vec![0xA5u8; n], vec![0xA5u8; n], vec![0xA5u8; n]);
+            let (mut sr, mut sg, mut sb) = (vec![0x5Au8; n], vec![0x5Au8; n], vec![0x5Au8; n]);
+            let before = split_counts();
+            vector.split_rows_short(pixels, stride, &mut vr, &mut vg, &mut vb, run);
+            let after = split_counts();
+            scalar.split_rows_short(pixels, stride, &mut sr, &mut sg, &mut sb, run);
+            assert!(
+                vr == sr && vg == sg && vb == sb,
+                "{label}: vector planes differ from scalar"
+            );
+            after.eight_steps - before.eight_steps
+        };
+
+        // 1) One 14x14 patch (exact fit, 0 trailing bytes behind the last pixel)
+        //    and canvases whose row count is not a multiple of 14.
+        for rows in [1usize, 2, 3, 5, 13, 14, 15, 29] {
+            for stride in [14usize, 15, 16, 27] {
+                let min_len = 3 * ((rows - 1) * stride + 14);
+                // Trailing bytes behind the last row's 42 bytes:
+                // 0 -> 42 bytes from last row's start (tail),
+                // 5 -> 47 bytes from last row's start (tail),
+                // 6 -> 48 bytes from last row's start (16-pixel fast path),
+                // plus 42, 47 and 48 extra bytes behind the last pixel.
+                for extra in [0usize, 5, 6, 42, 47, 48] {
+                    let pixels: Vec<u8> = (0..min_len + extra)
+                        .map(|i| (i.wrapping_mul(41) % 251) as u8)
+                        .collect();
+                    let label = format!("rows={rows} stride={stride} extra={extra}");
+                    let eight_steps = check(&pixels, stride, rows, 14, &label);
+                    if kernels {
+                        let expected_tail = usize::from(extra < 6) * 2;
+                        assert_eq!(eight_steps, expected_tail, "{label}: eight_steps");
+                    }
+                }
+            }
+        }
+
+        // 2) Every other run length split_rows_short serves (8..=15) stays equal
+        //    to scalar and keeps its eight-pixel step counts.
+        for run in SHORT_RUN..WHOLE_RUN {
+            for rows in [1usize, 5, 14] {
+                for stride in [run, run + 11] {
+                    let len = 3 * ((rows - 1) * stride + run);
+                    let pixels: Vec<u8> = (0..len + 48)
+                        .map(|i| (i.wrapping_mul(53) % 241) as u8)
+                        .collect();
+                    let label = format!("run={run} rows={rows} stride={stride}");
+                    let eight_steps = check(&pixels, stride, rows, run, &label);
+                    if kernels && run != 14 {
+                        let per_row = if run > SHORT_RUN { 2 } else { 1 };
+                        assert_eq!(eight_steps, rows * per_row, "{label}: eight_steps");
+                    }
+                }
+            }
+        }
+    }
 }
