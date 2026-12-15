@@ -2010,12 +2010,6 @@ fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library(
     }
 }
 
-/// Prints the text of `known.rs` below its marker (`known_lists`), the
-/// lists that amend what the classes give, read off the library.
-///
-/// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture`
-/// and replace everything below the file's marker line with the lines the
-/// output holds between the lines `// BEGIN` and `// END`, not those two.
 /// A one-byte ASCII word that the whole-word lookup has just missed leaves
 /// the split no shorter prefix to try (`len == 0` in `pieces_from`): the word
 /// is the unknown token, as in the library. The arm is reached from the
@@ -2059,6 +2053,12 @@ fn one_byte_word_missing_from_the_vocabulary_is_the_unknown_token() {
     }
 }
 
+/// Prints the text of `known.rs` below its marker (`known_lists`), the
+/// lists that amend what the classes give, read off the library.
+///
+/// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture`
+/// and replace everything below the file's marker line with the lines the
+/// output holds between the lines `// BEGIN` and `// END`, not those two.
 #[test]
 #[ignore = "prints the lists of wordpiece/known.rs"]
 #[expect(clippy::print_stdout)]
