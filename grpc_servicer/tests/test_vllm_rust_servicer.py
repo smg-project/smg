@@ -1072,7 +1072,7 @@ def test_model_info_with_scalar_eos_and_no_generation_config():
 # ---------------------------------------------------------------------------
 
 
-def _stub_frontend_args(monkeypatch):
+def _stub_frontend_args(monkeypatch, module="vllm.entrypoints.launchers.cli_args"):
     @dataclasses.dataclass
     class FrontendArgs:
         host: str | None = None
@@ -1082,8 +1082,11 @@ def _stub_frontend_args(monkeypatch):
 
     _install(monkeypatch, "vllm")
     _install(monkeypatch, "vllm.entrypoints")
-    _install(monkeypatch, "vllm.entrypoints.launchers")
-    _install(monkeypatch, "vllm.entrypoints.launchers.cli_args", FrontendArgs=FrontendArgs)
+    if module != "vllm.entrypoints.common.cli_args":
+        # A layout without the 0.33+ module: the import falls through to `module`.
+        monkeypatch.setitem(sys.modules, "vllm.entrypoints.common.cli_args", None)
+    _install(monkeypatch, module.rpartition(".")[0])
+    _install(monkeypatch, module, FrontendArgs=FrontendArgs)
 
 
 def _stub_engine_exceptions(monkeypatch):
@@ -1124,6 +1127,33 @@ def test_headless_namespace_is_built_from_the_parsed_args_not_argv(monkeypatch):
     assert ns.host == "127.0.0.1" and ns.port == 50051
     # The launcher's own namespace is not mutated.
     assert not hasattr(args, "headless")
+
+
+def test_frontend_defaults_come_from_the_vllm_0_33_module(monkeypatch):
+    """vLLM 0.33+ keeps `FrontendArgs` in `vllm.entrypoints.common.cli_args`;
+    the frontend fields `run_headless` reads still get their defaults."""
+    _stub_frontend_args(monkeypatch, module="vllm.entrypoints.common.cli_args")
+    ns = argparse.Namespace(model="org/m", port=50051)
+    rust._fill_frontend_defaults(ns)
+    assert ns.reasoning_parser_plugin == "" and ns.middleware == []
+    assert ns.host is None and ns.port == 50051
+
+
+def test_headless_namespace_sets_the_client_handshake_address(monkeypatch):
+    """vLLM 0.34+ `run_headless` reads `headless_client_handshake_address`,
+    which only the `vllm serve` parser defines: a namespace without it gets
+    upstream's default `None`; a value already parsed is kept."""
+    _stub_frontend_args(monkeypatch, module="vllm.entrypoints.common.cli_args")
+    args = argparse.Namespace(model="org/m")
+    ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
+    assert ns.headless_client_handshake_address is None
+    assert not hasattr(args, "headless_client_handshake_address")
+
+    args = argparse.Namespace(
+        model="org/m", headless_client_handshake_address="tcp://10.0.0.1:5555"
+    )
+    ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
+    assert ns.headless_client_handshake_address == "tcp://10.0.0.1:5555"
 
 
 def test_headless_namespace_from_the_vllm_serve_grpc_form(monkeypatch):

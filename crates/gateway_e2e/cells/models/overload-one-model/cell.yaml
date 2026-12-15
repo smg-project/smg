@@ -1,0 +1,40 @@
+shows: Where every worker of one model is overloaded, that model's requests are shed with 503 while the other model's idle worker serves its own.
+
+workers:
+  - name: plain-1
+  - name: plain-2
+  - name: code
+    args: [--model, code-model]
+
+script:
+  # Eight waiting requests reach the gateway's default threshold of
+  # --worker-overload-waiting-requests: both workers of mock-model state
+  # they are overloaded.
+  - state_load: { worker: plain-1, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: plain-2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: plain-1, running: 1, waiting: 8 }
+  - until:
+      report_read: { worker: plain-2, running: 1, waiting: 8 }
+  - send: { as: plain-model, count: 2 }
+  - send:
+      as: code-model
+      count: 2
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: plain-model
+      status: 503
+      code: worker_overload_protection_shed
+      headers:
+        # The load-poll interval, 100 ms under the harness, in whole seconds.
+        retry-after: "1"
+  # The veto is of the worker, so it does not reach another model's pool.
+  - answers: { of: code-model, status: 200, worker: { code: 2 } }
+  - received: { plain-1: 0, plain-2: 0, code: 2 }
+  # No request stays open, so the gateway reads the body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 4

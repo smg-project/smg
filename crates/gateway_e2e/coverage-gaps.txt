@@ -20,13 +20,6 @@ bindings[].profile.{encode}
 bindings[].profile.{prefill}
 explain
 explain.sample
-index
-index.{}.kind
-index.{}.kind = hash
-index.{}.kind = tree
-index.{}.max_size
-index.{}.sweep_s
-index.{}.ttl_s
 plans
 plans.pd-pair
 plans.pd-pair.decode
@@ -96,8 +89,6 @@ signals.{}.across_ranks = max
 signals.{}.across_ranks = mean
 signals.{}.across_ranks = min
 signals.{}.across_ranks = sum
-view.block_size
-view.boundaries
 view.engines
 view.max_block_hashes
 view.runtimes

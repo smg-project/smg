@@ -1,0 +1,36 @@
+shows: A canary of 25 percent decides a share of forty unkeyed requests within the draw's bounds, and the binding's own profile decides the rest.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: chats, count: &requests 40 }
+
+expect:
+  - answers:
+      of: chats
+      status: 200
+      worker: { a: *requests }
+  - received: { a: *requests }
+  # Each request draws alone, so the share is binomial: 40 draws at 25%.
+  # A fair draw falls outside 1 to 24 in about one run in 94,000.
+  # A canary that never decides, or one at 75%, falls outside.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      min: 1
+      max: 24
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      min: 16
+      max: 39
+  # Each request is decided once, by one of the two profiles.
+  - metric:
+      name: smg_worker_selection_total
+      is: *requests
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: *requests

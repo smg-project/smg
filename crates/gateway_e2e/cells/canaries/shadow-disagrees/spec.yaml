@@ -1,0 +1,13 @@
+# The live profile reads no load and takes both workers in turn; its
+# shadow, twin, filters out the overloaded worker.
+apiVersion: smg.policy/v1
+profiles:
+  live:
+    pick: round-robin
+  twin:
+    filter: [not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: live
+    shadow: twin
