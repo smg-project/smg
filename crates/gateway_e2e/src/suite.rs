@@ -21,7 +21,7 @@ use crate::{
     cell::{self, Loaded, CELL_FILE},
     expect,
     files::{self, new_folder},
-    http,
+    http, invariants,
     script::{self, Seen},
 };
 
@@ -428,11 +428,15 @@ async fn findings(
     files::make_way(&dir.join(SEEN_FILE))?;
     let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
     let seen = script::run(&cell.cell, &mut bed, client).await;
-    let findings = seen.and_then(|seen| {
-        write_seen(dir, &seen)?;
-        let fill = |text: &str| script::fill(text, None, &bed);
-        Ok(expect::check(&cell.cell.expect, &seen, &fill))
-    });
+    let findings = match seen.and_then(|seen| write_seen(dir, &seen).map(|()| seen)) {
+        Ok(seen) => {
+            let fill = |text: &str| script::fill(text, None, &bed);
+            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
+            findings.extend(invariants::check(cell, &seen, &bed, client).await);
+            Ok(findings)
+        }
+        Err(error) => Err(error),
+    };
     bed.stop().await;
     findings
 }
