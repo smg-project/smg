@@ -76,15 +76,8 @@ fn usage(engine: &InProcess) -> Vec<(u32, f64, f64)> {
     limits
 }
 
-/// The rows of [`usage`] that count a worker: a model nobody serves keeps rows of none.
-fn counting(engine: &InProcess) -> Vec<(u32, f64, f64)> {
-    let mut rows = usage(engine);
-    rows.retain(|(workers, ..)| *workers != 0);
-    rows
-}
-
 #[tokio::test(start_paused = true)]
-async fn unserved_models_leave_one_list_each_however_often_they_are_asked() {
+async fn unserved_models_leave_no_lists_or_load_limits_behind() {
     for shed in [false, true] {
         let (registry, policies, feed) = gateway(&[], &flags_spec(shed));
         let empty = registry.get_routing_snapshot(MODEL);
@@ -98,13 +91,9 @@ async fn unserved_models_leave_one_list_each_however_often_they_are_asked() {
                 PlacementFailure::NoCandidates
             ));
         }
-        assert_eq!(
-            Arc::weak_count(empty.pool(POOL)),
-            before + 2,
-            "one entry of the empty list for each of the two models"
-        );
+        assert_eq!(Arc::weak_count(empty.pool(POOL)), before);
         let engine = policies.engine().expect("the gateway's engine");
-        assert!(usage(engine).iter().all(|(workers, ..)| *workers == 0));
+        assert!(usage(engine).is_empty());
 
         let worker = pd_registry(&[("http://w:1", WorkerType::Regular, None)]).get_all()[0].clone();
         registry
@@ -113,7 +102,7 @@ async fn unserved_models_leave_one_list_each_however_often_they_are_asked() {
         feed.publish(&reports(&[("http://w:1", 2)]));
         until("both limits count the new worker", || {
             ask(&registry, &policies, None).is_ok()
-                && counting(engine) == [(1, 2.0, 8.0), (1, 100.0, 800.0)]
+                && usage(engine) == [(1, 2.0, 8.0), (1, 100.0, 800.0)]
         })
         .await;
     }

@@ -211,6 +211,10 @@ impl PoolMembers {
         let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
             return (None, false);
         };
+        // An empty pool has no verdicts. Only a scheduler needs its membership.
+        if self.workers.is_empty() && !admitted.schedules(admission) {
+            return (None, false);
+        }
         let Some(load_limits) = admitted.load_limits(admission, model) else {
             return (None, false);
         };

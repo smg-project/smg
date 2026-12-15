@@ -389,7 +389,7 @@ async fn routing_key_override_buffers_and_prefers_header_over_fresh_rids() {
     let mut config = base_config(64 * 1024 * 1024);
     config.disable_retries = true;
     config.policy = PolicyConfig::RoundRobin;
-    config.worker_overload_shed = true;
+    config.worker_overload_protection = false;
     config.routing_key_override.enabled = true;
     config.health_check.disable_health_check = true;
     let ctx = AppTestContext::new_with_config(config, vec![]).await;

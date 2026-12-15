@@ -3125,6 +3125,13 @@ impl Admitted {
         self.valid_through.store(0, Release);
     }
 
+    /// Whether `admission` holds requests of some band in a queue.
+    pub(crate) fn schedules(&self, admission: usize) -> bool {
+        self.admissions
+            .get(admission)
+            .is_some_and(|of| of.bands.0 <= of.bands.1)
+    }
+
     /// The load limits of `admission` for `model`, made at the model's first
     /// ask: an admission keeps its load limits' counts for each model.
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
