@@ -12,7 +12,7 @@ fn a_draw_of_two_reads_no_report_but_the_two_it_draws() {
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let queued: Vec<i32> = (0..64).map(|at| at * 10).collect();
     let (loads, _) = reports(&queued, Duration::from_millis(5));
-    for seed in 1..=32 {
+    for seed in 1..=200 {
         let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
         let mut facts = RequestFacts { seed, ..single() };
         let cx = Constraints::default();
