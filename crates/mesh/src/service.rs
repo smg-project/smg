@@ -552,8 +552,8 @@ enum PodPhase {
 }
 
 /// The pod `name` as this node's watch sees it: its phase, each socket the watch saw it
-/// at, and each other name that answered at the latest before it terminated. Only the
-/// sockets claim a discovery.
+/// at, and each other name that answered at the latest while no successor was seen
+/// there. Only the sockets claim a discovery.
 struct PodSight {
     phase: PodPhase,
     trace: PodTrace,
@@ -609,23 +609,24 @@ impl PodSight {
     }
 
     /// Adds `member`, which answered at `dialed`, to the names of each pod the watch saw
-    /// there last, unless it terminates: its successor may answer there.
+    /// there last. A terminating pod yields to one there that is not: its successor.
     fn answered(own: &mut NodeState, dialed: &str, member: &str) {
-        let answered_as: Vec<(String, Self)> = own
+        let seen_there: Vec<(String, Self)> = own
             .metadata
             .keys()
             .filter_map(|key| key.strip_prefix(POD_SEEN))
-            .filter(|&pod| pod != member)
             .filter_map(|pod| Some((pod.to_owned(), Self::read(own, pod)?)))
-            .filter(|(_, sight)| {
-                sight.phase != PodPhase::Terminating
-                    && sight.socket() == dialed
-                    && !sight.trace.has_name(member)
-            })
+            .filter(|(_, sight)| sight.socket() == dialed)
             .collect();
-        for (pod, mut sight) in answered_as {
-            sight.trace.names.push(member.to_owned());
-            sight.write(own, &pod);
+        let succeeded = seen_there
+            .iter()
+            .any(|(_, sight)| sight.phase != PodPhase::Terminating);
+        for (pod, mut sight) in seen_there {
+            let yields = succeeded && sight.phase == PodPhase::Terminating;
+            if pod != member && !yields && !sight.trace.has_name(member) {
+                sight.trace.names.push(member.to_owned());
+                sight.write(own, &pod);
+            }
         }
     }
 
@@ -1006,7 +1007,10 @@ impl<'a> Probe<'a> {
         let target = self.target;
         let ends_at_dial = self.members.get(self_name).map_or(0, |own| own.pod_ends);
         let answered_as = answer.name.as_str();
-        let names = match self.member_target() {
+        // Only an `Alive` answer can retire the probed target as an alias, so only it must
+        // postdate the target's end too.
+        let retires = answer.status() == NodeStatus::Alive;
+        let names = match self.member_target().filter(|_| retires) {
             Some(probed) => [probed.name.as_str(), answered_as],
             None => [answered_as; 2],
         };

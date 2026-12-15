@@ -1679,6 +1679,33 @@ mod membership_rule {
             write_member(&mut state.write(), "m", failed);
             reported(&state).is_some()
         };
+        let member_joined_at_terminating_socket_void: Row = || {
+            let (state, members, _) = watched_pod();
+            members.pod_terminating("r1", Some(POD.into()));
+            let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
+            let join = Probe::join(&seed, &state.read());
+            let joined = answer("a", ELSEWHERE, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &join, &joined).expect("joined");
+            let a = state.read()["a"].clone();
+            let pending = Probe::start(&a, &state.read(), "m");
+            members.pod_deleted("r1");
+            let late = answer("a", ELSEWHERE, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+        };
+        let another_members_leave_at_its_discovery_counts: Row = || {
+            let state = table(&[
+                &entry("m", OWN, NodeStatus::Alive, None),
+                &entry("b", ELSEWHERE, NodeStatus::Alive, None),
+            ]);
+            let members = MemberTable::new(Arc::clone(&state), "m");
+            members.pod_not_ready("r1", Some(POD.into()));
+            let discovery = entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""));
+            gossip(&state, "m").merge_state(vec![discovery.clone()]);
+            let pending = Probe::start(&discovery, &state.read(), "m");
+            members.pod_deleted("r1");
+            let leave = answer("b", ELSEWHERE, NodeStatus::Leaving);
+            GossipController::record_in_table(&state, "m", &pending, &leave).is_some()
+        };
         let name_holding_a_newline_void: Row = || {
             let (state, members, pod) = watched_pod();
             confirm(&state, &pod, "blue\nwest", ELSEWHERE);
@@ -1738,6 +1765,14 @@ mod membership_rule {
             (
                 "a successor's name at a terminating pod's socket",
                 successors_name_at_terminating_socket_counts,
+            ),
+            (
+                "a member joined at its socket while it terminates",
+                member_joined_at_terminating_socket_void,
+            ),
+            (
+                "another member's leave at its discovery elsewhere",
+                another_members_leave_at_its_discovery_counts,
             ),
             (
                 "a pod report of a name it answered as",

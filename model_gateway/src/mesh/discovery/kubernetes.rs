@@ -370,7 +370,7 @@ fn log_pod_change(name: &str, written: Option<Written>) {
         let how = match status_of(&node) {
             NodeStatus::Alive => format!("a ready pod at {}", node.address),
             NodeStatus::Suspected => "a pod not ready".to_owned(),
-            _ => "a deleted pod".to_owned(),
+            _ => "a pod gone or replaced".to_owned(),
         };
         let was = was(held.as_ref(), &node.address);
         info!(
