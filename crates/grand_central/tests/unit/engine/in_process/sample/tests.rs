@@ -1,4 +1,8 @@
-//! The cases of the decisions an engine keeps under `explain.sample`.
+//! With `explain.sample` set to N above zero, each thread keeps every Nth identifiable
+//! decision in these single-request cases. A nonempty request ID wins. Otherwise use
+//! the host's ID, reading its named header only if sampling is enabled and the host
+//! left `explain_id` unset. An empty result neither advances the count nor creates a record.
+//! A lone pick uses the caller's timestamp if supplied, otherwise the time it was kept.
 
 use std::{
     cell::Cell,
@@ -36,15 +40,12 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
-/// The engine of `document`, as its host holds it: for the life of the
-/// process.
 fn hosted(document: &PolicySpec) -> &'static InProcess {
     let spec = AppliedSpec::validate(document).expect("the document validates");
     Box::leak(Box::new(InProcess::new(spec)))
 }
 
-/// The preset `name` under a document that keeps every `sample`th decision,
-/// and none where `sample` is zero.
+/// Zero disables sampling.
 fn sampling(name: &str, sample: u32) -> PolicySpec {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
@@ -52,10 +53,8 @@ fn sampling(name: &str, sample: u32) -> PolicySpec {
     document
 }
 
-/// The preset `round_robin` under a document that takes a word on a lease
-/// and keeps every `sample`th decision. Another model's binding, ahead of
-/// this model's, names a profile that takes a lease's words: the document
-/// takes them, and this model's place stays one pick's.
+/// The earlier binding enables lease notifications for send counts across the spec
+/// while leaving this model's placement to a single pick.
 fn noting(sample: u32) -> PolicySpec {
     let mut document = sampling("round_robin", sample);
     let loads = PolicySpec::preset("least_load").expect("a built-in preset");
@@ -67,8 +66,7 @@ fn noting(sample: u32) -> PolicySpec {
     document
 }
 
-/// One request that states `id`, placed over `members`, the published form
-/// of `list`: the place in the list of the worker its placement names.
+/// `members` is the published form of `list`.
 fn placed(
     engine: &'static InProcess,
     list: &[Arc<dyn Worker>],
@@ -86,11 +84,7 @@ fn placed(
     at.expect("a worker of the list")
 }
 
-/// A sample changes no answer. Under `round_robin` the workers picked over
-/// six rounds of a list are the ones a document that keeps no sample picks,
-/// in the same order, whether the document keeps every request, every
-/// third or every seventh: a kept request takes one turn of its pool, as
-/// every other does.
+/// A sampled round-robin request still takes exactly one turn.
 #[test]
 fn a_sample_changes_no_answer() {
     let turns = |sample: u32| {
@@ -117,11 +111,7 @@ fn a_sample_changes_no_answer() {
     }
 }
 
-/// Every Nth plain request of a place one pick decides is kept as the pick
-/// it was, and found by the id its caller stated: the decision that names
-/// the worker the request was placed on alone, a drawn pick's trace with no
-/// survivor counted, under the binding and the profile that picked, dated
-/// when it was kept. The answer is still a place: no lease takes an id.
+/// Here no lease ID is needed for either the plain or the route-filtered pick.
 #[test]
 fn a_kept_place_is_the_pick_as_it_was_taken() {
     let engine = hosted(&sampling("round_robin", 2));
@@ -158,11 +148,6 @@ fn a_kept_place_is_the_pick_as_it_was_taken() {
     );
 }
 
-/// A ruled request that was held to the workers its route's rule takes
-/// is one pick among them, and is kept as that pick: every second such
-/// request over three workers with the first refused leaves a record that
-/// names the worker the request was placed on alone, a worker the rule
-/// takes. The answer is still a place: no lease takes an id.
 #[test]
 fn a_request_held_to_its_rules_workers_is_kept_as_the_pick_it_was() {
     let engine = hosted(&sampling("round_robin", 2));
@@ -195,9 +180,6 @@ fn a_request_held_to_its_rules_workers_is_kept_as_the_pick_it_was() {
     );
 }
 
-/// A place kept for a caller that states an instant is dated at that
-/// instant, not at the moment it is kept. A host that took its request a
-/// millisecond ago hands that instant, and the record of the place holds it.
 #[test]
 fn a_kept_place_is_dated_at_the_instant_its_caller_states() {
     let engine = hosted(&sampling("round_robin", 1));
@@ -212,10 +194,7 @@ fn a_kept_place_is_dated_at_the_instant_its_caller_states() {
     assert_eq!(record.at, taken, "the instant its caller stated");
 }
 
-/// A kept place names its worker by the rank that worker's registration
-/// states, as a noted pick names it: over three ranks of one data-parallel
-/// engine, listed out of their order, each record's target holds the rank
-/// of the worker its request was placed on.
+/// As for a noted pick, use the registered rank even when it differs from the list position.
 #[test]
 fn a_kept_place_names_the_rank_its_worker_registered() {
     const RANKS: [u16; 3] = [2, 0, 1];
@@ -244,9 +223,6 @@ fn a_kept_place_names_the_rank_its_worker_registered() {
     }
 }
 
-/// A request that states no id is not counted and not kept: the requests
-/// that state one are counted among themselves, and no record is found
-/// under no id.
 #[test]
 fn a_request_that_states_no_id_is_not_counted() {
     let engine = hosted(&sampling("round_robin", 2));
@@ -260,10 +236,6 @@ fn a_request_that_states_no_id_is_not_counted() {
     assert_eq!(engine.explained(b""), None);
 }
 
-/// A request that states no id of its own is counted and kept under the id
-/// its host states for it. One that states both is found by its own id
-/// and not by its host's. An empty id of its own is none. A request that
-/// has neither is not counted.
 #[test]
 fn a_request_with_no_id_is_found_by_the_id_its_host_states() {
     let engine = hosted(&sampling("round_robin", 2));
@@ -290,12 +262,8 @@ fn a_request_with_no_id_is_found_by_the_id_its_host_states() {
     assert_eq!(kept, [false, true, false, false, true]);
 }
 
-/// The header a host names for its id of a request, among headers that
-/// count the reads of that one name.
 const HOST_ID_HEADER: &str = "x-host-id";
 
-/// A request's headers as pairs, which count each read of
-/// [`HOST_ID_HEADER`].
 struct CountedHeaders<'a> {
     held: &'a [(&'a str, &'a str)],
     reads: Cell<usize>,
@@ -311,10 +279,6 @@ impl HeaderRead for CountedHeaders<'_> {
     }
 }
 
-/// A request whose host names a header for its id is kept under that
-/// header's value. Its own id wins over the header, and so does the id its
-/// host states by word. A request that states no id and whose headers hold
-/// no such header is not counted: it takes no step of the sample's count.
 #[test]
 fn a_request_with_no_id_is_found_by_the_header_its_host_names() {
     let engine = hosted(&sampling("round_robin", 1));
@@ -360,10 +324,6 @@ fn a_request_with_no_id_is_found_by_the_header_its_host_names() {
     assert_eq!(kept, [false, true, false]);
 }
 
-/// A host's id is read off the header the host names under a document
-/// that keeps a sample, and under no other. There it is read for a request
-/// that states no id, and not for one that states an id of its own or its
-/// host's by word.
 #[test]
 fn the_header_a_host_names_is_read_under_a_sample_alone() {
     let reads = |sample: u32, request_id: Option<&str>, explain_id: Option<&str>| {
@@ -391,11 +351,7 @@ fn the_header_a_host_names_is_read_under_a_sample_alone() {
     assert_eq!(reads(1, None, Some("host")), (0, false), "its host's word");
 }
 
-/// A place one pick decides, a noted place and a whole decision alike keep
-/// a request that states no id under its host's. The record names the
-/// worker the request was placed on. Each document is held to its road:
-/// whether one pick decides the place, and whether a stage or a count of
-/// sends of the document takes a word on a lease.
+/// The flags mark single-pick placement and lease events needed by a stage or send count.
 #[test]
 fn a_place_a_noted_place_and_a_whole_decision_are_kept_under_a_hosts_id() {
     let roads = [
@@ -423,10 +379,7 @@ fn a_place_a_noted_place_and_a_whole_decision_are_kept_under_a_hosts_id() {
     }
 }
 
-/// A kept decision's JSON form holds no fact of its request. A request
-/// placed with a session header that keys it and that the document's view
-/// shows its stages, a prompt, a tenant and its host's id is kept, and none
-/// of the four stands in what a host is handed to answer.
+/// Even a session header visible to stages and used as the routing key must stay out of the JSON.
 #[test]
 fn a_records_json_holds_no_fact_of_its_request() {
     let mut document = sampling("least_load", 1);
@@ -465,10 +418,7 @@ fn a_records_json_holds_no_fact_of_its_request() {
     assert!(written.contains("\"decision\""), "{written}");
 }
 
-/// A whole decision is kept as it was answered, a pick and a shed alike,
-/// dated at the decision's instant. The newest record under an id is the
-/// one read. The profile scores every worker of its list, so its request
-/// is made whatever a picker that draws for itself does with a plain one.
+/// Scoring every worker requires building the request even if a plain pick could skip it.
 #[test]
 fn a_whole_decision_is_kept_as_it_was_answered() {
     let engine = hosted(&sampling("least_load", 1));
@@ -488,8 +438,7 @@ fn a_whole_decision_is_kept_as_it_was_answered() {
     assert_eq!((record.binding, record.shadow), (Some(0), None));
     assert_eq!(asks.made.get(), 1, "the request is made once");
 
-    // A request whose host hands no list is shed, and its shed is kept
-    // under the same id: the newer of the two records is read.
+    // Lookup by ID must return the newest record, even when a shed follows a pick.
     let none = Asks::of(request(), None);
     let later = Instant::now();
     let shed = whole(&none, later);
@@ -498,10 +447,7 @@ fn a_whole_decision_is_kept_as_it_was_answered() {
     assert_eq!((record.decision, record.at), (shed, later));
 }
 
-/// A single's record holds what its binding's shadow said beside the
-/// decision: the word the engine counted for the binding. It holds the
-/// worker that shadow picked too, and its JSON form writes that worker in
-/// the trace.
+/// The recorded shadow verdict must agree with the binding's counter.
 #[test]
 fn a_singles_record_holds_what_its_shadow_said() {
     let mut document = sampling("power_of_two", 1);
@@ -529,10 +475,7 @@ fn a_singles_record_holds_what_its_shadow_said() {
     assert_eq!(*written, picked.0.to_string(), "{json}");
 }
 
-/// Under a document a count of sends of which takes a word on a lease and
-/// that keeps a sample, a place one pick decides is noted, and kept as it
-/// was noted: the record is the decision its lease was issued for, dated as
-/// the lease is. Each request takes one id and one turn of its pool.
+/// A noted pick shares the decision and timestamp of its lease.
 #[test]
 fn a_noted_place_is_kept_as_it_was_noted() {
     let engine = hosted(&noting(1));
@@ -564,12 +507,6 @@ fn a_noted_place_is_kept_as_it_was_noted() {
     }
 }
 
-/// Under a document a count of sends of which takes a word on a lease, a
-/// ruled request that was held to the workers its route's rule takes is
-/// noted as a plain one is: the decision its lease is issued for names the
-/// one worker picked, and the request is placed on it. Over three workers
-/// with the first refused, six such requests go to the two others turn
-/// about, and each one's record names its worker alone.
 #[test]
 fn a_request_held_to_its_rules_workers_is_noted_as_the_pick_it_was() {
     let engine = hosted(&noting(1));
@@ -597,11 +534,7 @@ fn a_request_held_to_its_rules_workers_is_noted_as_the_pick_it_was() {
     assert_eq!(turns, [2, 1, 2, 1, 2, 1], "turn about");
 }
 
-/// Under a document that keeps a sample and whose session table alone takes
-/// a word on a lease, a plain request of a place one pick decides is
-/// answered the place and counted toward the sample, as under a document
-/// that takes no word: its binding names no rule, so the table has no
-/// word for its pick. The pick is kept, and no lease takes an id.
+/// Only the session table needs lease notifications, and this binding has no session rule.
 #[test]
 fn a_place_is_kept_under_a_table_that_alone_takes_a_word() {
     let engine = hosted(&ruled_ahead(sampling("round_robin", 2)));
@@ -623,10 +556,7 @@ fn a_place_is_kept_under_a_table_that_alone_takes_a_word() {
     );
 }
 
-/// A plain request that is never made is asked its id through its maker,
-/// under a document that keeps a sample and under no other. A maker that
-/// does not answer is made for its id, once a request, and its place is
-/// still the answer. A request stated ahead answers with its own id.
+/// If the maker cannot supply the ID directly, sampling builds the plain request once for its ID.
 #[test]
 fn a_request_that_is_never_made_is_asked_its_id_under_a_sample_alone() {
     let placed_under = |sample: u32, requests: u32| {
@@ -647,10 +577,6 @@ fn a_request_that_is_never_made_is_asked_its_id_under_a_sample_alone() {
     assert_eq!(request().request_id(&engine.spec()), b"request");
 }
 
-/// The count is the calling thread's own, and it starts over under another
-/// document. Two threads that each place one request short of a sample
-/// keep none between them. A thread that places under a second engine
-/// starts over there, and starts over again when it comes back.
 #[test]
 fn the_count_is_each_threads_own_and_starts_over_under_another_document() {
     let engine = hosted(&sampling("round_robin", 3));
@@ -671,14 +597,11 @@ fn the_count_is_each_threads_own_and_starts_over_under_another_document() {
     });
     assert_eq!(kept(engine, &["x-1", "x-2", "y-1", "y-2"]), [false; 4]);
 
-    // This thread's third request is its sample.
     place(engine, &["z-1", "z-2", "z-3", "z-4", "z-5"]);
     let third = [false, false, true, false, false];
     assert_eq!(kept(engine, &["z-1", "z-2", "z-3", "z-4", "z-5"]), third);
 
-    // Two requests stand counted under the first engine. Under a second
-    // one the thread starts over, and back under the first it starts over
-    // again: the two it had counted there are gone.
+    // Switching back must discard the two requests counted before the switch.
     let other = hosted(&sampling("round_robin", 3));
     place(other, &["o-1", "o-2"]);
     assert_eq!(kept(other, &["o-1", "o-2"]), [false; 2]);
@@ -686,11 +609,7 @@ fn the_count_is_each_threads_own_and_starts_over_under_another_document() {
     assert_eq!(kept(engine, &["b-1", "b-2", "b-3"]), [false, false, true]);
 }
 
-/// The ring is the document's. A document put in force on the running
-/// engine starts with an empty ring: a decision kept under the document
-/// that stood is found no more. The calling thread's count starts over
-/// too: one request stood counted, and the second request under the new
-/// document is its sample all the same.
+/// Applying a new spec also resets the thread's count, even at the same sampling rate.
 #[test]
 fn a_document_put_in_force_starts_with_an_empty_ring() {
     let engine = hosted(&sampling("round_robin", 2));
@@ -715,10 +634,7 @@ fn a_document_put_in_force_starts_with_an_empty_ring() {
     assert_eq!(kept, [false, true]);
 }
 
-/// A plain request whose profile holds a scorer that its picker leaves
-/// unasked is one pick's, and is kept as that pick: the record names the
-/// one worker the request was placed on, at no score, as the record of a
-/// place under the preset does. No row was scored for it.
+/// The zero in the trace represents an unscored row.
 #[test]
 fn a_kept_place_under_a_scorer_left_unasked_names_its_worker_at_no_score() {
     let mut document = sampling("round_robin", 1);
