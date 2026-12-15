@@ -639,18 +639,45 @@ def _limit_options(options) -> dict[str, Any]:
     return {key: value for key, value in data.items() if value is not None}
 
 
+def _option_defaults(options) -> dict[str, Any]:
+    """The declared default of each field of a dataclass limit options object
+    (pydantic or stdlib); other shapes declare none."""
+    if not dataclasses.is_dataclass(options) or isinstance(options, type):
+        return {}
+    pydantic_fields = getattr(type(options), "__pydantic_fields__", None)
+    if pydantic_fields is not None:
+        return {
+            name: field.get_default(call_default_factory=True)
+            for name, field in pydantic_fields.items()
+            if not field.is_required()
+        }
+    defaults: dict[str, Any] = {}
+    for field in dataclasses.fields(options):
+        if field.default is not dataclasses.MISSING:
+            defaults[field.name] = field.default
+        elif field.default_factory is not dataclasses.MISSING:
+            defaults[field.name] = field.default_factory()
+    return defaults
+
+
 def resolved_mm_limits(mm_config) -> dict[str, dict[str, Any]]:
     """Per-modality prompt limits as vLLM validated them: the unset default under
     "*", then each configured modality's effective count (get_limit_per_prompt)
     plus its sibling options, omitting entries that only spell out the default,
     so equivalent --limit-mm-per-prompt spellings match and a real skew fails
-    closed."""
+    closed. A sibling option set to its declared default is dropped first, so an
+    option a vLLM version adds does not tell a spelled-out default from unset."""
     unset = {"count": mm_config.get_limit_per_prompt(_UNSET_MODALITY)}
     limits: dict[str, dict[str, Any]] = {"*": unset}
     configured = getattr(mm_config, "limit_per_prompt", None) or {}
     for modality in sorted(configured):
-        extra = _limit_options(configured[modality])
-        extra.pop("count", None)
+        options = configured[modality]
+        defaults = _option_defaults(options)
+        extra = {
+            name: value
+            for name, value in _limit_options(options).items()
+            if name != "count" and (name not in defaults or value != defaults[name])
+        }
         entry = {"count": mm_config.get_limit_per_prompt(modality), **extra}
         if entry != unset:
             limits[modality] = entry

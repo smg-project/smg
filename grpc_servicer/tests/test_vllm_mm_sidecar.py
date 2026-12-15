@@ -260,6 +260,30 @@ class TestFingerprintDerivation:
             "video": {"count": 2, "num_frames": 16},
         }
 
+    def test_option_spelled_at_its_default_resolves_like_unset(self):
+        # vLLM 0.35 added `allow_embeds` (default True) to every limit options class.
+        pydantic = pytest.importorskip("pydantic")
+        from pydantic.dataclasses import dataclass as pydantic_dataclass
+
+        @pydantic_dataclass
+        class _Options:
+            count: int = pydantic.Field(999, ge=0)
+            allow_embeds: bool = True
+
+        @dataclass
+        class _StdlibOptions:
+            count: int = 999
+            allow_embeds: bool = True
+
+        for options in (_Options, _StdlibOptions):
+            spelled_out = _MmConfig({"image": options(count=999, allow_embeds=True)})
+            assert mm_processor.resolved_mm_limits(spelled_out) == {"*": {"count": 999}}, options
+            refused = _MmConfig({"image": options(count=999, allow_embeds=False)})
+            assert mm_processor.resolved_mm_limits(refused) == {
+                "*": {"count": 999},
+                "image": {"count": 999, "allow_embeds": False},
+            }, options
+
     def test_resolved_limits_match_vllm(self):
         pytest.importorskip("vllm")
         from vllm.config import MultiModalConfig
