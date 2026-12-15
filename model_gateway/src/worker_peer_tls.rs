@@ -110,8 +110,11 @@ impl Waits {
     /// wait keeps for as long as it runs.
     ///
     /// The caller holds the worker's lock, and takes the worker out as it
-    /// lets go. A wait that looks at its worker meanwhile finds it ready
-    /// and refused still, and goes on ([`Counted::is_over`]).
+    /// lets go. A wait looks at its worker under the same lock
+    /// ([`Counted::is_over`]): it sees the worker as it was before this
+    /// step, or taken out. It never sees it between the two, where the
+    /// worker is ready still and a dial that passed may have cleared the
+    /// refusal.
     fn begins(self: &Arc<Self>, id: &WorkerId, worker: &Arc<dyn Worker>) -> Option<Counted> {
         let own = Arc::downgrade(worker);
         let mut waiting = self.waiting.lock();
@@ -167,40 +170,48 @@ impl Counted {
     /// would be undone.
     fn ends(&self) {
         self.ended.store(true, Ordering::Release);
-        if let Some(waits) = self.waits.upgrade() {
-            self.forget(&mut waits.waiting.lock());
-        }
+        self.forget();
     }
 
     /// Whether the wait for `worker` is over. One that is over is counted
     /// no more. One that put its worker back is over with that step
     /// ([`Self::ends`]).
     ///
-    /// While the rules live, the worker is looked at where the waits are
-    /// counted. Whoever takes it out after this look finds no wait, and
+    /// The worker is looked at under its lock, and a wait that is over is
+    /// counted no more in the same step. That lock is the one a worker is
+    /// taken out under, with a wait counted for it ([`Waits::begins`]).
+    /// Whoever takes the worker out after this look finds no wait, and
     /// starts one. Whoever took it out before is seen here, and the wait
-    /// goes on. Looked at outside, a wait could end as its worker is taken
-    /// out, by a caller that still counted it: the worker would be left
-    /// with no wait. With the rules gone nothing takes a worker out, and
-    /// nothing is counted.
+    /// goes on. A look outside that lock could fall between that count and
+    /// the write of the status. A wait that found its worker there, ready
+    /// and its refusal cleared by another dial, would end: the worker
+    /// would be written out of service with no wait left to dial it.
     fn is_over(&self, registry: &WorkerRegistry, worker: &Arc<dyn Worker>) -> bool {
         if self.ended.load(Ordering::Acquire) {
             return true;
         }
-        let Some(waits) = self.waits.upgrade() else {
-            return !still_waits(registry, &self.id, worker);
-        };
-        let mut waiting = waits.waiting.lock();
-        if still_waits(registry, &self.id, worker) {
-            return false;
-        }
-        self.forget(&mut waiting);
-        true
+        let over = under_its_lock(registry, &self.id, worker, |standing| {
+            let over = !still_waits(standing, worker);
+            if over {
+                self.forget();
+            }
+            (over, None)
+        });
+        // No worker stands under the id, or another does: nothing takes
+        // this one out, and its wait is over.
+        over.unwrap_or_else(|| {
+            self.forget();
+            true
+        })
     }
 
-    /// Takes this wait out of `waiting`. Another wait, counted under the
-    /// same id since, is left.
-    fn forget(&self, waiting: &mut Waiting) {
+    /// Counts this wait no more. Another wait, counted under the same id
+    /// since, is left. With the rules gone nothing is counted.
+    fn forget(&self) {
+        let Some(waits) = self.waits.upgrade() else {
+            return;
+        };
+        let mut waiting = waits.waiting.lock();
         if waiting
             .get(&self.id)
             .is_some_and(|(number, _)| *number == self.number)
@@ -212,23 +223,18 @@ impl Counted {
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        if let Some(waits) = self.waits.upgrade() {
-            self.forget(&mut waits.waiting.lock());
-        }
+        self.forget();
     }
 }
 
-/// Whether `worker` is still for a wait of [`readmit`] to dial: it stands
-/// under `id`, and it is out of service, or stated ready while this side
-/// refuses its certificate still. Such a worker is taken out again within
-/// a moment ([`keep_refused_out`]), and a wait that ended on that moment
-/// would lose the dial it woke for.
-fn still_waits(registry: &WorkerRegistry, id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
-    let stands = registry
-        .get(id)
-        .is_some_and(|standing| Arc::ptr_eq(&standing, worker));
+/// Whether `worker` is still for a wait of [`readmit`] to dial: it is the
+/// worker that stands under its id (`standing`), and it is out of service,
+/// or stated ready while this side refuses its certificate still. Such a
+/// worker is taken out again within a moment ([`keep_refused_out`]), and a
+/// wait that ended on that moment would lose the dial it woke for.
+fn still_waits(standing: &Arc<dyn Worker>, worker: &Arc<dyn Worker>) -> bool {
     let status = worker.status();
-    stands
+    Arc::ptr_eq(standing, worker)
         && (status == WorkerStatus::NotReady
             || (status == WorkerStatus::Ready && worker.peer_refusal().is_some()))
 }

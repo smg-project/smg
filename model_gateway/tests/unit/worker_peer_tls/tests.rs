@@ -11,8 +11,9 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, PoisonError,
+        mpsc, Arc, Mutex, PoisonError,
     },
+    thread,
     time::Duration,
 };
 
@@ -816,6 +817,54 @@ fn a_worker_refused_again_while_it_was_dialled_waits_on() {
     assert_eq!(put_back(&registry, &counted, &worker), Dialled::PutBack);
     assert_eq!(worker.status(), WorkerStatus::Ready);
     assert_eq!(put_back(&registry, &counted, &worker), Dialled::Moved);
+}
+
+/// A wait looks at its worker while that worker is taken out again. The
+/// step has counted no second wait, as this one runs, and has not written
+/// the worker's status yet. A request's dial passes in that moment, and
+/// clears the refusal. A wait that saw its worker then, ready and refused
+/// no more, would end, and the status written after it would leave the
+/// worker out of service with no wait to dial it. The wait looks under the
+/// worker's lock: it sees the worker taken out, goes on, and puts it back.
+#[test]
+fn a_wait_looks_at_its_worker_after_the_step_that_takes_it_out() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let waits = Arc::new(Waits::new());
+    // The wait runs, and another stated its worker ready, refused still.
+    let counted = waits.begins(&id, &worker).expect("the worker's wait");
+
+    let (looked, look) = mpsc::channel();
+    thread::scope(|scope| {
+        // The step of `demote_if_refused`, under the worker's lock.
+        let taken_out = registry.apply_if_revision(&id, worker.revision(), |standing| {
+            assert!(standing.peer_refusal().is_some());
+            assert!(
+                waits.begins(&id, &worker).is_none(),
+                "a second wait for a worker that has one"
+            );
+            engine.stand(None);
+            scope.spawn(|| looked.send(counted.is_over(&registry, &worker)));
+            assert!(
+                look.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the wait looked at its worker before the step that takes it out was over"
+            );
+            ((), Some(WorkerStatus::NotReady))
+        });
+        assert!(taken_out.is_some(), "the worker stands, at its revision");
+    });
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+    assert_eq!(
+        look.recv_timeout(Duration::from_secs(10)),
+        Ok(false),
+        "the wait ended for a worker that is out of service"
+    );
+    assert!(
+        waits.begins(&id, &worker).is_none(),
+        "the wait that goes on is counted no more"
+    );
+    assert_eq!(put_back(&registry, &counted, &worker), Dialled::PutBack);
+    assert_eq!(worker.status(), WorkerStatus::Ready);
 }
 
 /// The step that puts a worker back ends its wait, under the worker's lock.
