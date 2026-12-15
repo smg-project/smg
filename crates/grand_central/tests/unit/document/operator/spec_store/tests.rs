@@ -8,17 +8,12 @@ use crate::document::operator::test_support::pipe_at;
 use crate::document::operator::test_support::Logged;
 
 impl SpecStore {
-    /// [`SpecStore::open_within`] as the cases open theirs: a start that
-    /// waits a case's room, as the controller's waits its grace period. A
-    /// directory whose store a case dropped is free a moment later where
-    /// another case's child process holds a copy of the lock file.
+    /// Allow time for another test's child process to release an inherited lock file at exec.
     pub(crate) fn open(dir: PathBuf) -> Result<Self, StoreRefused> {
         Self::open_within(dir, Duration::from_secs(30))
     }
 
-    /// A second store on a directory another holds, its lock file open and
-    /// not locked, as a file system whose locks do not hold between two
-    /// hosts lets one in: the cases of two writers open theirs so.
+    /// Skip acquiring the second lock to simulate a filesystem that fails to exclude another host.
     pub(in crate::document::operator) fn open_beside(dir: PathBuf) -> Result<Self, StoreRefused> {
         let (dir, root) = Self::rooted(&dir)?;
         let unheld = Self::lock_file(&root)?;
@@ -42,7 +37,6 @@ pub(crate) fn names(dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// The name a generation's file takes.
 pub(crate) fn name_of(generation: u64, form: &str) -> String {
     format!("{generation:020}.{form}")
 }
@@ -57,8 +51,6 @@ fn a_persisted_generation_is_one_whole_file_under_its_number() {
     store
         .persist(at(43, Format::Json), b"{}")
         .expect("it persists");
-    // One file a generation, by its number and its form, and no name a
-    // write was in flight under.
     let on_file = BTreeSet::from([name_of(42, "yaml"), name_of(43, "json")]);
     assert_eq!(names(dir.path()), on_file);
     assert_eq!(store.kept, [at(42, YAML), at(43, Format::Json)]);
@@ -85,8 +77,7 @@ fn a_start_reads_the_generations_on_file_and_removes_a_write_that_never_ended() 
     }
 
     let store = SpecStore::open(dir.path().to_owned()).expect("it opens");
-    // Ascending, whatever order the directory lists them in; a name
-    // that is no generation's is no generation, and stays.
+    // Directory order is arbitrary. Leave unrelated names alone.
     assert_eq!(store.kept, [at(3, YAML), at(10, Format::Json)]);
     let left = names(dir.path());
     assert!(!left.contains(&unended), "{left:?}");
@@ -115,10 +106,7 @@ fn two_names_under_one_number_and_a_path_to_no_directory_refuse_by_name() {
     assert_eq!(refused.to_string(), "generation 7 stands under two names");
 }
 
-/// One store holds a directory: a second open is refused by name while
-/// the first stands, at once or at the end of the wait it was given,
-/// and lands once the first is dropped. The lock file is the store's
-/// own: made empty, and a start leaves its bytes as it finds them.
+/// Lock ownership depends on the open file. Create it empty and never truncate it on reopen.
 #[test]
 fn a_held_directory_refuses_a_second_store_until_its_holder_is_dropped() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -139,9 +127,6 @@ fn a_held_directory_refuses_a_second_store_until_its_holder_is_dropped() {
         "another controller holds the directory, waited on for 150ms: one controller holds a spec store"
     );
 
-    // What stands in the lock file is no part of the lock. A start
-    // after the drop waits: a child process of another case may hold a
-    // copy of the open file for a moment.
     fs::write(&lock, "a note").expect("the file");
     drop(first);
     let second = open(Duration::from_secs(30)).expect("the directory is free");
@@ -149,22 +134,17 @@ fn a_held_directory_refuses_a_second_store_until_its_holder_is_dropped() {
     assert_eq!(fs::read(&lock).expect("the lock file"), b"a note");
 }
 
-/// A start in a thread of its own, with the lines it says.
 struct Waiter {
     start: thread::JoinHandle<Result<SpecStore, StoreRefused>>,
     lines: Logged,
-    /// A second subscriber registered beside the thread's own for as
-    /// long as a case reads the lines, as in the door's audit case.
+    /// With just one subscriber, the first thread to reach a log site can decide if it logs.
     _beside: tracing::Dispatch,
 }
 
 impl Waiter {
-    /// The room a case gives a waiting start, and its line.
     const ROOM: Duration = Duration::from_secs(30);
 
-    /// A start on `path` whose thread's own subscriber keeps its
-    /// lines. Returns once the start said that it waits: it holds its
-    /// directory, found it locked, and has read no name yet.
+    /// Returns after the first wait message, with the directory open but no entries read.
     fn held_off(path: PathBuf) -> Self {
         let lines = Logged::default();
         let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
@@ -193,7 +173,6 @@ impl Waiter {
         }
     }
 
-    /// How often a start said in `lines` that it waits.
     fn said(lines: &Logged) -> usize {
         let text = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
         text.matches("held by another controller: waiting for it to stop")
@@ -201,17 +180,13 @@ impl Waiter {
     }
 }
 
-/// A start that waits reads the directory only once it holds it: what
-/// the holder wrote while the start waited is on file for it. The wait
-/// is said in one line.
+/// Wait for the lock before listing so writes during the wait are visible.
 #[test]
 fn a_waiting_start_reads_the_directory_once_its_holder_let_go() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut first = SpecStore::open(dir.path().to_owned()).expect("it opens");
-    // The waiter found the directory held, and has read no name yet.
     let waiter = Waiter::held_off(dir.path().to_owned());
-    // Three more tries pass under the lock: a line at every try would
-    // be said again.
+    // Allow several retries so repeated logging would show up.
     thread::sleep(3 * HELD_PACE);
     first.persist(at(1, YAML), b"first").expect("it persists");
     drop(first);
@@ -224,10 +199,7 @@ fn a_waiting_start_reads_the_directory_once_its_holder_let_go() {
     assert_eq!(Waiter::said(&waiter.lines), 1, "one line for the wait");
 }
 
-/// On a file system that locks as a local one does, the lock asks no
-/// write of its file: one that stands under bits its user may not
-/// write, as after a change of the controller's user, is opened to read
-/// and locks all the same.
+/// A new controller user may lack write access. Local locks can use a read-only descriptor.
 #[cfg(unix)]
 #[test]
 #[expect(
@@ -242,8 +214,6 @@ fn a_lock_file_its_user_may_not_write_locks_a_local_directory() {
     fs::write(&lock, "").expect("the file");
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).expect("its bits");
     if fs::OpenOptions::new().write(true).open(&lock).is_ok() {
-        // The bits do not hold for this user (the superuser): the first
-        // open serves, and there is nothing of the second to read here.
         println!(
             "a lock file its user may not write: this run asserted another lawful world: \
                  the file's bits do not hold for this user"
@@ -259,9 +229,7 @@ fn a_lock_file_its_user_may_not_write_locks_a_local_directory() {
     drop(first);
 }
 
-/// Where the lock file is not there and may not be made, the refusal is
-/// the system's for the making: the open to read that follows finds no
-/// file, and its words are not the ones told.
+/// If the read-only fallback finds no lock file, report the original creation error.
 #[cfg(unix)]
 #[test]
 #[expect(
@@ -274,8 +242,6 @@ fn a_lock_file_that_may_not_be_made_refuses_the_start_in_the_makings_words() {
     let dir = tempfile::tempdir().expect("a temp dir");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).expect("its bits");
     if fs::File::create(dir.path().join("made")).is_ok() {
-        // The bits do not hold for this user (the superuser): the lock
-        // file is made, and there is no refusal to read here.
         println!(
             "a lock file that may not be made: this run asserted another lawful world: \
                  the directory's bits do not hold for this user"
@@ -296,11 +262,7 @@ fn a_lock_file_that_may_not_be_made_refuses_the_start_in_the_makings_words() {
     );
 }
 
-/// A pipe under the lock file's name, under bits its user may not
-/// write, holds no start: the open to read does not wait on it, what
-/// is no regular file is refused unread, and the refusal is the
-/// system's for the making. The open runs on a thread of its own,
-/// waited five seconds, so an open that waits fails the case.
+/// The read-only fallback must reject a pipe without waiting and preserve the permission error.
 #[cfg(unix)]
 #[test]
 #[expect(
@@ -314,16 +276,13 @@ fn a_pipe_its_user_may_not_write_under_the_locks_name_holds_no_start() {
     let lock = dir.path().join(HELD);
     pipe_at(&lock);
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).expect("its bits");
-    // An open to read and write of a pipe does not wait, as one to
-    // write alone would where the bits do not hold.
+    // Probe with read-write access because a write-only open could block without a reader.
     if fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&lock)
         .is_ok()
     {
-        // The bits do not hold for this user (the superuser): the first
-        // open serves, and there is nothing of the second to read here.
         println!(
             "a pipe its user may not write: this run asserted another lawful world: \
                  the pipe's bits do not hold for this user"
@@ -345,10 +304,7 @@ fn a_pipe_its_user_may_not_write_under_the_locks_name_holds_no_start() {
     );
 }
 
-/// A write of the lock file the user's bits refuse, and one a file
-/// system mounted to read alone refuses, leave it to an open to read;
-/// another refusal stands as it is. The case reads the system's
-/// refusals by their numbers: it mounts no file system.
+/// Only permission and read-only filesystem errors allow the read-only fallback.
 #[cfg(unix)]
 #[test]
 fn a_write_refused_by_bits_or_a_read_only_mount_leaves_an_open_to_read() {
@@ -361,9 +317,7 @@ fn a_write_refused_by_bits_or_a_read_only_mount_leaves_an_open_to_read() {
     assert!(!SpecStore::read_serves(&refused(Errno::NOENT)));
 }
 
-/// A link in the store's path that turns while a start waits leads
-/// that start nowhere else: the path is resolved once, and the store
-/// reads and writes the directory it locked.
+/// Resolve the link once before waiting so a later swap cannot redirect the store.
 #[cfg(unix)]
 #[test]
 fn a_link_turned_under_a_waiting_start_leaves_it_the_directory_it_locked() {
@@ -374,8 +328,6 @@ fn a_link_turned_under_a_waiting_start_leaves_it_the_directory_it_locked() {
     fs::create_dir(&second).expect("the second directory");
     symlink(&first, &link).expect("the link");
     let mut holder = SpecStore::open(first.clone()).expect("the holder");
-    // The waiter holds its directory and found it locked: the link
-    // turns under it, and the holder writes once more and lets go.
     let waiter = Waiter::held_off(link.clone());
     fs::remove_file(&link).expect("the link goes");
     symlink(&second, &link).expect("the link turns");
@@ -399,9 +351,6 @@ fn a_link_turned_under_a_waiting_start_leaves_it_the_directory_it_locked() {
     );
 }
 
-/// A store whose path leads to another directory by the time of a
-/// write refuses the write, and nothing lands there: the directory it
-/// holds is the one it locked.
 #[cfg(unix)]
 #[test]
 fn a_write_under_a_path_that_leads_elsewhere_is_refused() {
@@ -420,9 +369,6 @@ fn a_write_under_a_path_that_leads_elsewhere_is_refused() {
     assert_eq!(names(&moved), BTreeSet::from([name_of(1, "yaml")]));
 }
 
-/// A store whose path leads to no directory by the time of a write
-/// refuses the write as a start is refused there, in the start's own
-/// words: a file laid at the path, or nothing.
 #[cfg(unix)]
 #[test]
 fn a_write_under_a_path_that_leads_to_no_directory_is_refused_as_a_start_is() {
@@ -448,10 +394,6 @@ fn a_write_under_a_path_that_leads_to_no_directory_is_refused_as_a_start_is() {
     assert_eq!(names(&moved), BTreeSet::from([name_of(1, "yaml")]));
 }
 
-/// A store whose path leads through a file by the time of a write
-/// refuses the write as a start is refused there, as a path to no
-/// directory: the directory above its own moved away, and a file
-/// stands where that one stood.
 #[cfg(unix)]
 #[test]
 fn a_write_under_a_path_through_a_file_is_refused_as_a_start_is() {
@@ -473,11 +415,7 @@ fn a_write_under_a_path_through_a_file_is_refused_as_a_start_is() {
     assert_eq!(held, BTreeSet::from([name_of(1, "yaml")]));
 }
 
-/// A directory replaced at the path of an open store leaves that store
-/// the directory it holds, whole: the generations it listed there are
-/// the ones it reads, the bytes and the time of the file held, and a
-/// write is refused, since the path leads to the other directory by
-/// then.
+/// Read bytes and times from the locked directory. Refuse writes while its path names another.
 #[cfg(unix)]
 #[test]
 fn a_directory_replaced_under_an_open_store_is_read_where_it_is_held() {
@@ -491,7 +429,6 @@ fn a_directory_replaced_under_an_open_store_is_read_where_it_is_held() {
     let other = dir.join(name_of(1, "yaml"));
     fs::write(&other, "other").expect("the other's first");
     fs::write(dir.join(name_of(2, "yaml")), "newer").expect("the other's second");
-    // The other's file under the same name is of another time.
     let apart = UNIX_EPOCH + Duration::from_secs(86_400);
     fs::File::options()
         .write(true)
@@ -511,10 +448,7 @@ fn a_directory_replaced_under_an_open_store_is_read_where_it_is_held() {
     assert_eq!(refused.to_string(), MOVED);
 }
 
-/// A directory renamed while a start waits for its lock, another laid
-/// at its path, refuses that start by name once the lock is held: the
-/// directory it locked is no longer the one its path names. A new
-/// start takes the one that is, whole.
+/// After acquiring the lock, verify the resolved path still names the locked directory.
 #[cfg(unix)]
 #[test]
 fn a_directory_replaced_under_a_waiting_start_refuses_that_start() {
@@ -543,8 +477,6 @@ fn a_directory_replaced_under_a_waiting_start_refuses_that_start() {
     assert_eq!(names(&moved), BTreeSet::from([name_of(1, "yaml")]));
 }
 
-/// A directory renamed while a start waits for its lock, with nothing
-/// laid at its path, refuses that start as a path to no directory.
 #[cfg(unix)]
 #[test]
 fn a_directory_gone_under_a_waiting_start_refuses_that_start() {
@@ -563,9 +495,6 @@ fn a_directory_gone_under_a_waiting_start_refuses_that_start() {
     assert_eq!(refused, StoreRefused::NotADirectory);
 }
 
-/// Where a directory is renamed under a waiting start and a file is
-/// laid at its path, that start is refused as a new start is: as a
-/// path to no directory.
 #[cfg(unix)]
 #[test]
 fn a_file_laid_under_a_waiting_start_refuses_it_as_a_new_start_is() {
@@ -587,10 +516,7 @@ fn a_file_laid_under_a_waiting_start_refuses_it_as_a_new_start_is() {
     assert_eq!(new, StoreRefused::NotADirectory);
 }
 
-/// A removal goes through the directory the store holds. Where the
-/// path leads to another one by then, a refused generation still goes
-/// off file there and the generations under the retained ones are
-/// removed there: nothing of the other directory is touched.
+/// Both pruning and removing refused generations must stay in the locked directory.
 #[cfg(unix)]
 #[test]
 fn a_removal_under_a_path_that_leads_elsewhere_acts_on_the_directory_held() {
@@ -617,11 +543,7 @@ fn a_removal_under_a_path_that_leads_elsewhere_acts_on_the_directory_held() {
     assert!(!held.contains(&name_of(1, "yaml")), "the one under them");
 }
 
-/// The write behind its check goes through the directory the store
-/// holds, every step: a path that turns once the check has passed
-/// leads the write nowhere else, and it lands where the lock is held.
-/// Its sync is that directory's, and its look finds a number on file
-/// there.
+/// After the path check, even collision checks and sync must use the locked directory.
 #[cfg(unix)]
 #[test]
 fn a_write_whose_path_turns_behind_its_check_lands_in_the_directory_held() {
@@ -653,10 +575,7 @@ fn a_write_whose_path_turns_behind_its_check_lands_in_the_directory_held() {
     assert_eq!(taken.to_string(), "generation 1 is on file already");
 }
 
-/// A write that backs out removes its own names, in the directory the
-/// store holds. Where the path leads to another directory by then,
-/// that one keeps a generation under the same number, and the
-/// directory held keeps none of the refused write.
+/// Cleanup must spare the replacement directory's file with the same number.
 #[cfg(unix)]
 #[test]
 fn a_back_out_under_a_path_that_turned_removes_the_writes_own_name() {
@@ -672,7 +591,6 @@ fn a_back_out_under_a_path_that_turned_removes_the_writes_own_name() {
             if syncs > 1 {
                 return Ok(());
             }
-            // The link is made: the path turns before the sync fails.
             fs::rename(&dir, &moved).expect("the directory moves");
             fs::create_dir(&dir).expect("another stands at its path");
             fs::write(dir.join(name_of(2, "yaml")), "other").expect("the other's own");
@@ -685,9 +603,7 @@ fn a_back_out_under_a_path_that_turned_removes_the_writes_own_name() {
     assert_eq!(store.kept, [at(1, YAML)]);
 }
 
-/// A pipe its user may write under the lock file's name takes no lock:
-/// the open to read and write does not wait on it either, and what is
-/// no regular file is refused by its kind.
+/// Even a writable pipe must be rejected as a nonregular file without blocking.
 #[cfg(unix)]
 #[test]
 fn a_pipe_under_the_locks_name_takes_no_lock() {
@@ -698,9 +614,6 @@ fn a_pipe_under_the_locks_name_takes_no_lock() {
     assert_eq!(refused, StoreRefused::Unlocked(NOT_A_FILE.to_owned()));
 }
 
-/// A write that never ended leaves a temporary name, and a start
-/// removes it. Where this user may not, by the directory's bits, the
-/// name is left in place and the start goes on: no start reads it.
 #[cfg(unix)]
 #[test]
 #[expect(
@@ -718,16 +631,12 @@ fn a_temporary_name_a_start_may_not_remove_is_left_in_place() {
     fs::write(&left, "half").expect("a write that never ended");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).expect("its bits");
     if fs::File::create(dir.path().join("made")).is_ok() {
-        // The bits do not hold for this user (the superuser): the name
-        // is removed, and there is nothing left in place to read here.
         println!(
             "a temporary name a start may not remove: this run asserted another lawful \
                  world: the directory's bits do not hold for this user"
         );
         return;
     }
-    // This start waits: a child process of another case may hold a copy
-    // of the lock's open file until its exec.
     let opened = SpecStore::open(dir.path().to_owned());
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("its bits");
     let store = opened.expect("the start goes on");
@@ -735,10 +644,7 @@ fn a_temporary_name_a_start_may_not_remove_is_left_in_place() {
     assert!(left.is_file(), "the name is left in place");
 }
 
-/// A temporary name whose removal is refused in another way than by
-/// this user's bits or a file system mounted to read alone refuses the
-/// start: here a directory stands under such a name, which no system
-/// removes as a file.
+/// Startup may leave a temporary file only on permission or read-only filesystem errors.
 #[test]
 fn a_temporary_name_whose_removal_fails_otherwise_refuses_the_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -751,10 +657,7 @@ fn a_temporary_name_whose_removal_fails_otherwise_refuses_the_start() {
     );
 }
 
-/// A temporary name that is gone when a start comes to remove it is
-/// taken as removed, which is what the start wanted: a live writer
-/// took its own name away after its link, where the file system's
-/// locks do not hold two apart.
+/// Where locks fail to exclude a second writer, that writer may unlink its temp file first.
 #[test]
 fn a_temporary_name_gone_before_its_removal_is_taken_as_removed() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -762,10 +665,7 @@ fn a_temporary_name_gone_before_its_removal_is_taken_as_removed() {
     SpecStore::clear(&root, &format!("{WRITING}gone")).expect("taken as removed");
 }
 
-/// A directory under a temporary name refuses the start behind the
-/// store's bits too. There the system refuses its removal as it
-/// refuses a file's, by permission, and the name is told from a write
-/// that never ended by its kind.
+/// Permission errors can mask a directory under a temporary name. Check the entry's type.
 #[cfg(unix)]
 #[test]
 fn a_directory_under_a_temporary_name_refuses_the_start_behind_the_stores_bits() {
@@ -784,9 +684,7 @@ fn a_directory_under_a_temporary_name_refuses_the_start_behind_the_stores_bits()
     );
 }
 
-/// A link under a temporary name is judged as the name it is, not by
-/// what it leads to: behind the store's bits one that leads to a
-/// directory refuses no start, where a directory itself does.
+/// Check the link itself even when its target is a directory.
 #[cfg(unix)]
 #[test]
 fn a_link_to_a_directory_under_a_temporary_name_refuses_no_start() {
@@ -802,8 +700,6 @@ fn a_link_to_a_directory_under_a_temporary_name_refuses_no_start() {
     drop(opened.expect("a link is no directory"));
 }
 
-/// A lock the system does not give refuses the start in the system's
-/// own words: here a directory stands under the lock file's name.
 #[test]
 fn a_lock_the_system_does_not_give_refuses_the_start_in_its_words() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -816,8 +712,6 @@ fn a_lock_the_system_does_not_give_refuses_the_start_in_its_words() {
     assert!(refused.to_string().starts_with("not locked: "), "{refused}");
 }
 
-/// The bound of what a store keeps: at no apply does it hold more than
-/// the retained generations, on file or in its own list.
 #[test]
 fn a_store_keeps_the_newest_generations_and_removes_the_ones_under_them() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -831,7 +725,6 @@ fn a_store_keeps_the_newest_generations_and_removes_the_ones_under_them() {
         assert!(pruned.iter().all(|(_, removed)| removed.is_ok()));
         assert!(store.kept.len() <= RETAINED, "{:?}", store.kept);
         assert!(names(dir.path()).len() <= RETAINED);
-        // One apply removes one generation at most, the oldest.
         let oldest = generation.checked_sub(last - 3);
         let removed: Vec<u64> = pruned.iter().map(|(number, _)| *number).collect();
         assert_eq!(
@@ -848,8 +741,6 @@ fn a_store_keeps_the_newest_generations_and_removes_the_ones_under_them() {
     assert_eq!(names(dir.path()), on_file);
 }
 
-/// A number on file already, in either form, takes no second write, and
-/// its file stays as it was.
 #[test]
 fn a_number_on_file_is_not_written_over() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -867,16 +758,12 @@ fn a_number_on_file_is_not_written_over() {
     assert_eq!(store.kept, [at(1, YAML)]);
 }
 
-/// Two stores on one directory, as two processes hold one, write one
-/// number at one moment: one write lands and the other is refused by
-/// name, whichever looked first. The file is the winner's, whole, and
-/// the refused write's own cleanup leaves it there.
+/// The losing writer's cleanup must preserve the winner's complete file regardless of check order.
 #[test]
 fn two_stores_that_write_one_number_at_one_moment_land_one_file() {
     const ROUNDS: u64 = 100;
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut first = SpecStore::open(dir.path().to_owned()).expect("it opens");
-    // A second writer the lock did not keep out.
     let mut second = SpecStore::open_beside(dir.path().to_owned()).expect("it opens");
     // Two processes' temporary names differ, whatever the clock read.
     second.writes = 1 << 32;
@@ -902,15 +789,11 @@ fn two_stores_that_write_one_number_at_one_moment_land_one_file() {
         let on_file = fs::read(dir.path().join(name_of(generation, "yaml")));
         assert_eq!(on_file.expect("the winner's file"), landed);
     }
-    // A generation's name a round, and no temporary one.
     let all = (1..=ROUNDS).map(|number| name_of(number, "yaml")).collect();
     assert_eq!(names(dir.path()), all);
 }
 
-/// A write whose directory does not sync after the link is refused, and
-/// its generation's name goes with its temporary one, the directory
-/// synced again after it: nothing of it is on file, and the number
-/// takes a write again.
+/// If directory sync fails after linking, try to remove the link and sync the removal.
 #[test]
 fn a_write_the_directory_does_not_sync_leaves_no_name_behind() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -935,10 +818,7 @@ fn a_write_the_directory_does_not_sync_leaves_no_name_behind() {
         .expect("the number is free");
 }
 
-/// A refused generation whose name does not come off file again is told
-/// beside the write's own failure: a start runs the newest generation
-/// on file. The name here is one no removal of a file takes, a
-/// directory put in its place while the directory's sync fails.
+/// Report cleanup failure alongside the write failure because startup may run a file left behind.
 #[test]
 fn a_refused_generation_that_stays_on_file_is_told() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -966,9 +846,7 @@ fn a_refused_generation_that_stays_on_file_is_told() {
     assert_eq!(store.kept, []);
 }
 
-/// The second try of a refused generation's removal is answered by no
-/// call, so each failure of it is said in a line: a name that stays,
-/// and a directory that does not sync once the name went.
+/// No caller receives the retry result. Log both failed removals and failed syncs after removal.
 #[test]
 fn a_second_try_that_fails_is_said_in_a_line() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -987,9 +865,7 @@ fn a_second_try_that_fails_is_said_in_a_line() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second subscriber stays registered beside the case's own, as in
-    // the door's audit case: with one alone a line is on or off by the
-    // thread that reaches it first.
+    // Keep a second subscriber alive as in `Waiter`.
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _kept = tracing::subscriber::set_default(subscriber);
     let said = |words: &str| {
@@ -1014,15 +890,12 @@ fn a_second_try_that_fails_is_said_in_a_line() {
         .persist_synced(at(3, YAML), b"three", unsynced_once)
         .expect("the write's own syncs hold");
     let unsynced = said("a crash may bring its name back generations=[1]");
-    // The name stayed at one try and went at the next.
     assert_eq!((stayed, said("stays on file"), unsynced), (1, 1, 1));
     let on_file = BTreeSet::from([name_of(2, "yaml"), name_of(3, "yaml")]);
     assert_eq!(names(dir.path()), on_file);
 }
 
-/// A back-out whose linked name is gone already, another hand's work
-/// between the link and the back-out, takes it as removed and says the
-/// write's own failure alone.
+/// If another writer removed the link, a successful cleanup sync leaves only the write error.
 #[test]
 fn a_back_out_whose_linked_name_is_gone_says_the_writes_own_failure() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1045,12 +918,7 @@ fn a_back_out_whose_linked_name_is_gone_says_the_writes_own_failure() {
     assert!(!name.exists(), "the linked name is gone");
 }
 
-/// A writer that finds the other form's name after its own link backs
-/// out, and is told so apart from a number that is on file: its name is
-/// gone again, and once the other name is too, its next write of the
-/// number lands. The other writer's link is a link here that resolves
-/// only once this write's name stands: absent at the look before the
-/// link, there at the look after it.
+/// The other format's symlink resolves only after linking, simulating a concurrent write.
 #[cfg(unix)]
 #[test]
 fn a_write_that_backs_out_is_told_so_and_its_next_write_lands() {
@@ -1075,9 +943,7 @@ fn a_write_that_backs_out_is_told_so_and_its_next_write_lands() {
     assert_eq!(store.kept, [at(1, YAML)]);
 }
 
-/// A back-out whose name comes off file where the directory does not
-/// sync after it says that, and not that the name stays: the name is
-/// gone as the words say, and a crash may bring it back.
+/// If syncing the removal fails, the linked name is gone but a crash may restore it.
 #[cfg(unix)]
 #[test]
 fn a_back_out_whose_removal_does_not_sync_is_told_so() {
@@ -1098,17 +964,13 @@ fn a_back_out_whose_removal_does_not_sync_is_told_so() {
     assert_eq!(store.kept, []);
 }
 
-/// Two stores on one directory, as two processes hold one, write one
-/// number at one moment in the two forms: one lands or neither, never
-/// both, and a start after them is not refused by two names.
+/// If each writer sees the other format's link, both may back out and free the number.
 #[test]
 fn two_stores_that_write_one_number_in_the_two_forms_do_not_both_land() {
     const ROUNDS: u64 = 100;
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut first = SpecStore::open(dir.path().to_owned()).expect("it opens");
-    // A second writer the lock did not keep out.
     let mut second = SpecStore::open_beside(dir.path().to_owned()).expect("it opens");
-    // Two processes' temporary names differ, whatever the clock read.
     second.writes = 1 << 32;
     let barrier = std::sync::Barrier::new(2);
     for generation in 1..=ROUNDS {
@@ -1126,8 +988,6 @@ fn two_stores_that_write_one_number_in_the_two_forms_do_not_both_land() {
         });
         match (yaml, json) {
             (Ok(()), Ok(())) => panic!("round {generation}: both forms landed"),
-            // Neither landed: each backed out and is told so, the number
-            // is free, and the next write of it lands.
             (Err(yaml), Err(json)) => {
                 for told in [yaml, json] {
                     assert!(
@@ -1142,16 +1002,12 @@ fn two_stores_that_write_one_number_in_the_two_forms_do_not_both_land() {
             _ => {}
         }
     }
-    // No number holds two names, and no temporary name is left.
     let left = names(dir.path());
     let beside = SpecStore::open_beside(dir.path().to_owned()).expect("it opens");
     assert_eq!(left.len(), beside.kept.len());
 }
 
-/// A pipe under a generation's name, with no writer, is refused by its
-/// kind, unread, as the spec file's source refuses one. The read runs
-/// on a thread of its own, waited five seconds, so an open that waits
-/// fails the case.
+/// Reject a pipe by type without reading it or waiting for a writer, as the spec file watch does.
 #[cfg(unix)]
 #[test]
 fn a_pipe_under_a_generations_name_is_refused_unread() {
@@ -1171,9 +1027,7 @@ fn a_pipe_under_a_generations_name_is_refused_unread() {
     assert_eq!(refused.to_string(), "the path leads to no regular file");
 }
 
-/// A generation's name that holds no regular file of the directory, a
-/// link to a file outside it, a pipe or a directory, is refused by its
-/// kind at every read of its content and of its time: no link is followed.
+/// Read content and timestamps only from regular files. Neither read may follow a symlink.
 #[cfg(unix)]
 #[test]
 fn only_a_regular_file_under_a_generations_name_is_read() {
@@ -1214,8 +1068,6 @@ fn a_refused_generation_goes_off_file_again() {
     assert_eq!(names(dir.path()), BTreeSet::from([name_of(1, "yaml")]));
 }
 
-/// A refused generation whose file another hand took off first is
-/// taken as removed: the store forgets it and says no failure.
 #[test]
 fn a_refused_generation_gone_from_file_is_taken_as_removed() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1230,9 +1082,7 @@ fn a_refused_generation_gone_from_file_is_taken_as_removed() {
     assert_eq!(store.kept, [at(1, YAML)]);
 }
 
-/// A generation under the retained ones whose file is gone already is
-/// taken as removed: the removal says so once, and no apply tries it
-/// again.
+/// Pruning treats a missing file as removed, so later applies need no retry for that generation.
 #[test]
 fn a_generation_gone_from_file_under_the_retained_ones_is_not_tried_again() {
     let dir = tempfile::tempdir().expect("a temp dir");

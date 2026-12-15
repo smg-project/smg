@@ -17,16 +17,17 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
 | `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Not supported yet. |
-| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. Not supported yet. |
+| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
-| `gateways` | The gateways' names. Not supported yet. |
+| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. |
 | `not_under` | Cases the cell is not run in: each names values of `mode`, `wire` and `gateways`, and a `why`. Not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
 
 The harness starts the gateway with the cell's spec and the workers' addresses.
 It also asks the gateway to name the worker of each answer in a header, and to read the workers' load reports every 100 ms.
+Under a controller, the gateway gets the controller's address in place of the workers' addresses, and the controller reads the load.
 For a cell that leaves requests to the gateway open, it also holds the gateway to one attempt a request, with `--retry-max-retries 1`: such a cell cannot read what a gateway does at a second try.
 With no retry, the gateway streams each request's body to the worker unread, where it reads the body whole otherwise.
 A cell holds which path it takes with the metric `smg_router_request_body_path_total` and its label `path`.
@@ -53,7 +54,7 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one o
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
 | `body` | The body of each request. A `null` that is written is sent as `null`. | A short chat for the model `mock-model` |
-| `via` | The gateway the requests go to, by name. Not supported yet. | |
+| `via` | The gateway the requests go to, by name: one that `gateways` names. The name is checked; the send itself is not supported yet. | The first gateway |
 | `cancel` | `{ after_ms }` or `{ after_events }`: when the client drops each request. Not supported yet. | |
 | `ends` | A list of `{ status, code }`: outcomes with which an open request may end by itself. Not supported yet. | |
 
