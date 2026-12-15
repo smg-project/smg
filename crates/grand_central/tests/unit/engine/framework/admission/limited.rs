@@ -1,8 +1,4 @@
-//! The cases of what the engine keeps of an admission's limits: whose
-//! limits a binding's requests are charged in, what the limits ask of a
-//! host, how a limit goes on across a document, and the upkeep's pass. The
-//! counters' own cases stand with them
-//! (tests/unit/engine/framework/limits).
+//! Bindings share the rate limits of their named admission. Counter arithmetic lives in `limits`.
 
 use std::time::{Duration, Instant};
 
@@ -15,15 +11,12 @@ use crate::{
     },
 };
 
-/// A limit of `requests` requests a minute by `by`, in a host that holds
-/// the whole budget.
+/// Requests per minute with the entire budget on this host.
 fn requests(by: RateLimitBy, requests: u32) -> Limit {
     Limit::new(by, Some(requests), None, 1.0)
 }
 
-/// What the limits of the admission `name` counted under `admitted`, in
-/// their list's order: the requests each passed and those it would refuse,
-/// and the counters it holds.
+/// Returns (passed, would refuse, counters) in the admission's limit order.
 fn counted(admitted: &Admitted, name: &str) -> Vec<(u64, u64, usize)> {
     let mut limits = Vec::new();
     admitted.limit_counts(|admission, place, counts| {
@@ -37,11 +30,7 @@ fn counted(admitted: &Admitted, name: &str) -> Vec<(u64, u64, usize)> {
     limits
 }
 
-/// A binding's requests are charged in the limits of the admission it
-/// names, and in no other's: a binding that names none has none, and so has
-/// a place past the document's bindings. An admission of rate limits alone
-/// states no load limit, so no binding names a hold, and each binding that
-/// names it still names an admission that is on.
+/// Rate limits alone activate an admission without a hold.
 #[test]
 fn a_bindings_limits_are_those_of_the_admission_it_names() {
     let mut admitted = Admitted::new(3, u64::MAX);
@@ -66,7 +55,6 @@ fn a_bindings_limits_are_those_of_the_admission_it_names() {
         assert_eq!(admitted.of_binding(at), None, "no load limit, no hold");
     }
     assert!(!admitted.named_at(3));
-    // The two bindings of one admission spend one budget.
     let charge = |at: u32| admitted.limits_of(at)[0].charge(0, 0, 0, |_| ());
     assert_eq!(
         [charge(0), charge(2), charge(0)],
@@ -83,12 +71,7 @@ fn a_bindings_limits_are_those_of_the_admission_it_names() {
     assert_eq!(counted(&admitted, "second"), [(1, 0, 1)]);
 }
 
-/// A list says in one word whether a limit of it enforces, and a binding
-/// reads the word of the admission it names: a request under a list where
-/// none does is charged limit by limit. One limit that enforces turns the
-/// word for its whole list, wherever it stands there. The list comes with
-/// its admission's name, in the one read. A binding that names no
-/// admission of limits reads no list.
+/// Any enforcing limit sets the list's flag. Otherwise requests are charged limit by limit.
 #[test]
 fn a_lists_word_says_whether_a_limit_of_it_enforces() {
     let mut admitted = Admitted::new(4, u64::MAX);
@@ -113,10 +96,7 @@ fn a_lists_word_says_whether_a_limit_of_it_enforces() {
     assert_eq!(word(4), None, "past the bindings");
 }
 
-/// The limits ask a host two things. A limit of tokens charges each
-/// request's size, so the size is counted for it. A limit by tenant counts
-/// by each request's tenant. A limit of requests by admission asks
-/// neither, and no limit asks a load report.
+/// Rate limits need no load report. A request count by admission needs neither size nor tenant.
 #[test]
 fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
     let asked = |limit: Limit| {
@@ -132,12 +112,7 @@ fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
     assert_eq!(asked(by_tenant), ((false, false), true));
 }
 
-/// A limit goes on across a document by its admission's name and its place
-/// in the list, where that place keeps its key: what was spent under the
-/// standing document is spent under the next, against the next one's
-/// amount, and the counts go on. A place whose key changed starts full,
-/// and so does a limit past the standing list and an admission of a new
-/// name.
+/// These limits keep spending and counts when the admission name, list position and key match.
 #[test]
 fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     let mut standing = Admitted::new(1, u64::MAX);
@@ -174,7 +149,6 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     assert_eq!(passes(&limits[1], 7), 3, "another key: a full budget");
     assert_eq!(passes(&limits[2], 0), 3, "a new place: a full budget");
     assert_eq!(passes(&next.limits_of(1)[0], 0), 3, "a new name");
-    // A request under the standing document is charged in the same counter.
     assert_eq!(
         standing.limits_of(0)[0].charge(0, 0, 0, |_| ()),
         Answer::WouldRefuse,
@@ -183,9 +157,7 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     assert_eq!(counted(&next, "budget")[0], (5, 4, 1));
 }
 
-/// The upkeep's pass drops each counter of a limit by tenant that has
-/// filled again, so a limit holds the tenants that spent within the last
-/// minute. A counter that has not filled stays.
+/// Among tenant counters, the sweep keeps those still below full after refill at the minute rate.
 #[test]
 fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     let clock = DecisionClock::new();
@@ -203,7 +175,6 @@ fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
         [(3, 0, 3)],
         "none has filled again at the instant it spent"
     );
-    // The third tenant spends forty more half a minute on.
     for _ in 0..40 {
         limit.charge(3, 0, clock.micros(at(30)), |_| ());
     }
