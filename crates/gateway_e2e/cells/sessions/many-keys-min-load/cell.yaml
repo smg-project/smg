@@ -19,14 +19,26 @@ script:
   - send: { as: heavy-2, open: true, headers: { x-session-id: heavy } }
   - send: { as: heavy-3, open: true, headers: { x-session-id: heavy } }
   - send: { as: heavy-4, open: true, headers: { x-session-id: heavy } }
+  # The key is in flight on one worker alone.
+  - until:
+      metric: { name: smg_worker_routing_keys_active, is: 1 }
+      within_ms: 1000
   # Each new key goes to the worker with fewer in flight: the first four to
   # the other worker, then each worker in turn. Placed by the sessions each
   # worker holds (`min_group`), the first alone would go there, and the
-  # heavy key's worker would end with 23 or 24.
+  # heavy key's worker would end with 23 or 24. Placed by round-robin
+  # (`delegate`), the keys would take the workers in turn, and it would end
+  # with 24.
   - send: { as: k-0, open: true, headers: { x-session-id: k-0 } }
   - send: { as: k-1, open: true, headers: { x-session-id: k-1 } }
   - send: { as: k-2, open: true, headers: { x-session-id: k-2 } }
   - send: { as: k-3, open: true, headers: { x-session-id: k-3 } }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 4 }
+      within_ms: 1000
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${b}" }, is: 4 }
+      within_ms: 1000
   - send: { as: k-4, open: true, headers: { x-session-id: k-4 } }
   - send: { as: k-5, open: true, headers: { x-session-id: k-5 } }
   - send: { as: k-6, open: true, headers: { x-session-id: k-6 } }

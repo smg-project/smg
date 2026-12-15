@@ -27,6 +27,9 @@ script:
   - until:
       metric: { name: smg_worker_routing_keys_active, is: 2 }
       within_ms: 1000
+  # The fourth follows the new pin under its cap. The fifth and sixth find
+  # it at its cap and take round-robin's next turns over both workers, one
+  # each, moving no pin: the three and three are round-robin's turns.
   - send: { as: r4, open: true, headers: { x-session-id: talk-1 }, body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] } }
   - send: { as: r5, open: true, headers: { x-session-id: talk-1 }, body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] } }
   - send: { as: r6, open: true, headers: { x-session-id: talk-1 }, body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] } }

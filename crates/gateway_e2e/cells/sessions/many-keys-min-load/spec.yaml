@@ -1,4 +1,4 @@
-# A random picker, which alone splits forty requests by chance, with a
+# A round-robin picker, which alone takes the workers in turn, with a
 # sessions rule that places each new key on the worker with the fewest
 # requests in flight. The rule has no cap, so a key's requests all follow
 # its pin.
@@ -7,7 +7,7 @@ view:
   headers: [x-session-id]
 profiles:
   any:
-    pick: random
+    pick: round-robin
 sessions:
   sticky:
     sticky_header: x-session-id

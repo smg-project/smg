@@ -5,10 +5,13 @@ workers:
   - name: b
 
 script:
-  # `b` over its room: the key's first request goes to `a`.
+  # `b` over its room: the key's first request goes to `a`. Until `a`
+  # reports, has-room finds no room on it either.
   - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 5 } }
   - until:
       report_read: { worker: b, running: 2, waiting: 5 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
   - send: { as: first, headers: { x-session-id: talk-1 } }
   # `a` over its room, `b` with room: has-room passes over the pin.
   - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 5 } }

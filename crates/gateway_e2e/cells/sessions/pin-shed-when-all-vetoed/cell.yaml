@@ -38,6 +38,12 @@ expect:
       of: shed
       status: 503
       code: worker_overload_protection_shed
+  # Shed at selection: a pin placed past the veto would be shed at dispatch
+  # with the same answer.
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
   - answers: { of: back, status: 200, worker: { a: 4 } }
   - answers: { of: unkeyed, status: 200, worker: { a: 1, b: 1 } }
   - received: { a: 6, b: 1 }

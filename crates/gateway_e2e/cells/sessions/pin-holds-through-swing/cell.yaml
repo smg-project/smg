@@ -5,10 +5,13 @@ workers:
   - name: b
 
 script:
-  # `b` the busier: the key's first request goes to `a`.
+  # `b` the busier: the key's first request goes to `a`. Until `a` reports,
+  # least-load costs it as `b` and the two tie.
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4 } }
   - until:
       report_read: { worker: b, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
   - send: { as: first, headers: { x-session-id: talk-1 } }
   # The swing: `a` the busier now, its 7 waiting one short of the default
   # overload threshold of 8, so the pin stays routable.

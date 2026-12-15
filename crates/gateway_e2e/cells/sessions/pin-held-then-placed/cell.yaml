@@ -29,8 +29,9 @@ script:
       to: b
       open: true
       body: { model: mock-model, max_tokens: 32, messages: [{ role: user, content: hello }] }
+  # The use over the two workers' limits of 1: `b` runs a request.
   - until:
-      report_read: { worker: b, running: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
       within_ms: 2000
   # `b` runs a request, so the filter passes over it: the key's first
   # request pins it to `a`, and its 8 passes fill `a` for 2 seconds.
@@ -39,6 +40,11 @@ script:
       open: true
       headers: { x-session-id: talk-1 }
       body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] }
+  # `a` runs it too. A report read before it ran would clear the send and
+  # show `a` free, and let the next request through.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
+      within_ms: 2000
   # Both workers are full: the key's request is held until `a` has room.
   - send:
       as: held
