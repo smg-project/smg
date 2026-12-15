@@ -617,7 +617,7 @@ mod membership_rule {
     use super::super::{ClusterState, GossipService, NodeState, NodeStatus, NodeUpdate};
     use crate::{
         gossip_controller::GossipController,
-        service::{restart_targets, MemberTable, Probe, DISCOVERED},
+        service::{restart_targets, write_member, MemberTable, Probe, Write, DISCOVERED},
         MeshServerBuilder,
     };
 
@@ -1626,6 +1626,68 @@ mod membership_rule {
             let held = state.read()["r1"].clone();
             held.status() == NodeStatus::Alive
         };
+        let probe_of_its_name_answered_as_another_void: Row = || {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "a", ELSEWHERE);
+            let newer = NodeState {
+                version: 9,
+                ..entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""))
+            };
+            gossip(&state, "m").merge_state(vec![newer.clone()]);
+            let pending = Probe::start(&newer, &state.read(), "m");
+            members.pod_deleted("r1");
+            let late = answer("b", MOVED, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+        };
+        let successors_name_at_terminating_socket_counts: Row = || {
+            let (state, members, _) = watched_pod();
+            members.pod_terminating("r1", Some(POD.into()));
+            let Some((_, successor)) = members.pod_ready("r2", POD.into()) else {
+                return false;
+            };
+            confirm(&state, &successor, "r2", ELSEWHERE);
+            let r2 = state.read()["r2"].clone();
+            let pending = Probe::start(&r2, &state.read(), "m");
+            members.pod_deleted("r1");
+            let reply = answer("r2", ELSEWHERE, NodeStatus::Leaving);
+            GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+        };
+        let pod_report_of_name_answered_as_stands: Row = || {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "r2", ELSEWHERE);
+            let leave = NodeState {
+                version: 6,
+                ..entry("r2", ELSEWHERE, NodeStatus::Leaving, None)
+            };
+            gossip(&state, "m").merge_state(vec![leave]);
+            members.pod_terminating("r1", Some(POD.into()));
+            members.pod_ready("r2", ELSEWHERE.into());
+            let reported = |state: &ClusterState| {
+                restart_targets(&state.read(), "m")
+                    .find(|(held, _)| held.name == "r2")
+                    .map(|(held, _)| held.clone())
+            };
+            let Some(target) = reported(&state) else {
+                return false;
+            };
+            let pending = Probe::start(&target, &state.read(), "m");
+            members.pod_deleted("r1");
+            let failed = Write::Retire {
+                probe: &pending,
+                answered: None,
+            };
+            write_member(&mut state.write(), "m", failed);
+            reported(&state).is_some()
+        };
+        let name_holding_a_newline_void: Row = || {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "blue\nwest", ELSEWHERE);
+            let member = state.read()["blue\nwest"].clone();
+            let pending = Probe::start(&member, &state.read(), "m");
+            members.pod_deleted("r1");
+            let late = answer("blue\nwest", ELSEWHERE, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+        };
         let wrong: Vec<&str> = [
             ("a discovery elsewhere over termination", elsewhere_stands),
             (
@@ -1669,6 +1731,19 @@ mod membership_rule {
                 restart_of_name_answered_at_socket_void,
             ),
             ("an alias under its name elsewhere", alias_elsewhere_ends),
+            (
+                "a probe of its name answered as another",
+                probe_of_its_name_answered_as_another_void,
+            ),
+            (
+                "a successor's name at a terminating pod's socket",
+                successors_name_at_terminating_socket_counts,
+            ),
+            (
+                "a pod report of a name it answered as",
+                pod_report_of_name_answered_as_stands,
+            ),
+            ("a name holding a newline", name_holding_a_newline_void),
         ]
         .into_iter()
         .filter(|(_, holds)| !holds())
