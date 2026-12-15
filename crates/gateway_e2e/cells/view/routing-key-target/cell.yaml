@@ -1,0 +1,16 @@
+shows: Under a profile that does not score by consistent-hash, a target header names no worker and sheds nothing, so the requests take the workers in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Read, 1 would send all four to the second worker.
+  - send: { as: named, count: 4, headers: { x-worker: "1" } }
+  # Read, a value that is no number would be shed under target-worker.
+  - send: { as: no-number, count: 2, headers: { x-worker: nine } }
+
+expect:
+  - answers: { of: named, status: 200, worker: { a: 2, b: 2 } }
+  - answers: { of: no-number, status: 200, worker: { a: 1, b: 1 } }
+  - received: { a: 3, b: 3 }
