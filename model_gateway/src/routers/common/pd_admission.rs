@@ -191,7 +191,7 @@ enum Claim {
     Waited,
     /// The wait deadline passed with the window still full.
     Refused,
-    /// A try found the plan wider than the window.
+    /// The plan is wider than the window, on arrival or at a try.
     Wider,
 }
 
@@ -254,28 +254,32 @@ pub(crate) async fn admit_decode(
     let rooms = rooms.max(1);
 
     let wait = admission_wait();
-    // The place is taken before the first try, so a request that arrives
-    // while others of its size (or narrower) wait joins behind them even
-    // when a room happens to be free, and one that finds nobody it must
-    // yield to claims without a wait, as before. The guard gives the place
-    // back on every way out of the wait, the dispatch dropped mid-wait
-    // included.
-    let place = Place::take(decode.as_ref(), rooms);
-    let wake = place.wake();
-    // A load record may narrow the window during the wait, so each try reads
-    // it once and that reading decides the try and names the answer.
-    let claim = claim_within(wait, wake.as_deref(), || {
-        window = admission_window(decode.as_ref()).map_or(window, usize::from);
-        if rooms > window {
-            Try::Wider
-        } else if place.may_claim() && decode.try_admit_pd(rooms, window) {
-            Try::Claimed
-        } else {
-            Try::Full
-        }
-    })
-    .await;
-    drop(place);
+    // Refused before it takes a place, whose rooms placement counts as waiting.
+    let claim = if rooms > window {
+        Claim::Wider
+    } else {
+        // The place is taken before the first try, so a request that arrives
+        // while others of its size (or narrower) wait joins behind them even
+        // when a room happens to be free, and one that finds nobody it must
+        // yield to claims without a wait, as before. The guard gives the
+        // place back on every way out of the wait, the dispatch dropped
+        // mid-wait included.
+        let place = Place::take(decode.as_ref(), rooms);
+        let wake = place.wake();
+        // A load record may narrow the window during the wait, so each try
+        // reads it once and that reading decides the try and names the answer.
+        claim_within(wait, wake.as_deref(), || {
+            window = admission_window(decode.as_ref()).map_or(window, usize::from);
+            if rooms > window {
+                Try::Wider
+            } else if place.may_claim() && decode.try_admit_pd(rooms, window) {
+                Try::Claimed
+            } else {
+                Try::Full
+            }
+        })
+        .await
+    };
     match claim {
         Claim::Immediate => Ok(Some(PdAdmissionGuard {
             worker: Arc::clone(decode),
@@ -403,8 +407,10 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
         None => warn!(
             worker = worker.redacted_url(),
             "PD admission is off for this decode worker until a load record states its running \
-             window (it has no `max_num_seqs` or `max_running_requests` label): until then a \
-             burst wider than its scheduler runs at once queues at the engine, not at the gateway"
+             window (it has no `max_num_seqs` or `max_running_requests` label; under \
+             `--disable-load-monitoring` a record comes only if a policy, `--engine-metrics` or \
+             overload protection asks for loads): until then a burst wider than its scheduler \
+             runs at once queues at the engine, not at the gateway"
         ),
     }
 }

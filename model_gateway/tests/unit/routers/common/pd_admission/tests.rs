@@ -276,6 +276,18 @@ async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
     assert_eq!(decode.pd_waiting_rooms(), 0, "a refusal takes no place");
 }
 
+#[tokio::test]
+async fn a_plan_wider_than_the_window_on_arrival_takes_no_place() {
+    let decode = decode_worker("grpc://wide-on-arrival:9000", Some(1));
+    let before = decode.pd_enqueue(1);
+    decode.pd_dequeue(before);
+
+    let refused = admit_alone(&decode, 2).await;
+
+    assert!(refused.is_err(), "two rooms never fit a window of one");
+    assert_eq!(decode.pd_enqueue(1), before + 1, "a place was taken");
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_a_503_increments_both_admission_shed_counters() {
     for (window, busy, never_fits, expected) in [
@@ -509,9 +521,15 @@ fn an_unreported_window_is_announced_and_published_as_zero() {
             .filter(|line| line.contains("PD admission is off for this decode worker"))
             .collect();
         match warned.as_slice() {
-            [line] if line.contains("grpc://127.0.0.1:9907") => Ok(()),
+            [line]
+                if line.contains("grpc://127.0.0.1:9907")
+                    && line.contains("--disable-load-monitoring") =>
+            {
+                Ok(())
+            }
             _ => Err(format!(
-                "one warning, for the worker without a window, expected: {warned:?}"
+                "one warning, for the worker without a window, naming the flag under which \
+                 no record may come, expected: {warned:?}"
             )),
         }
     });
