@@ -3,7 +3,7 @@
 //! form of a prompt such a renderer hands its backend: control tokens the
 //! renderer wrote, and plain text in which the same spellings stay text.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use serde_json::Value;
 
@@ -11,7 +11,7 @@ use crate::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateState, ThinkingKeyName, ThinkingToggle,
     },
-    traits::{MediaHandling, RendererCapabilities},
+    traits::{MediaHandling, RendererCapabilities, ToolTurn},
 };
 
 mod deepseek_common;
@@ -23,8 +23,6 @@ pub mod inkling2;
 pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
-
-pub(crate) use deepseek_common::tool_results_in_call_order;
 
 /// One piece of a rendered prompt, tagged with how special-token strings in
 /// it must be encoded (the Kimi reference's `EncodeSegment { text,
@@ -278,4 +276,45 @@ pub(crate) fn ends_with_generation_header(marked: &str) -> bool {
             .is_some_and(|rest| rest.ends_with(deepseek_common::ASSISTANT))
     };
     header(deepseek_common::THINKING_START) || header(deepseek_common::THINKING_END)
+}
+
+/// Where the DeepSeek V4 and V4.1 renderers write the tool results of a
+/// request: [`crate::traits::Tokenizer::rendered_tool_result_order`] for
+/// both. The runs are those of `deepseek_common::merge_tool_messages` and the
+/// ranks those of `deepseek_common::sort_tool_results_by_call_order`, ids
+/// compared without marks as the renderers read them: a change to either
+/// changes this.
+pub(crate) fn tool_results_in_call_order(turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+    let mut order: Vec<usize> = (0..turns.len()).collect();
+    let mut calls: HashMap<Cow<'_, str>, usize> = HashMap::new();
+    let mut run: Vec<(usize, usize)> = Vec::new();
+    let mut moved = false;
+    for (place, turn) in turns.iter().chain([&ToolTurn::Other]).enumerate() {
+        match turn {
+            ToolTurn::User => continue,
+            ToolTurn::Result(id) => {
+                run.push((calls.get(&*marks::strip(id)).copied().unwrap_or(0), place));
+                continue;
+            }
+            ToolTurn::Calls(_) | ToolTurn::Other => {}
+        }
+        if run.len() > 1 && !calls.is_empty() {
+            let slots: Vec<usize> = run.iter().map(|&(_, place)| place).collect();
+            run.sort_by_key(|&(rank, _)| rank);
+            for (slot, &(_, place)) in slots.into_iter().zip(&run) {
+                moved |= slot != place;
+                order[slot] = place;
+            }
+        }
+        run.clear();
+        if let ToolTurn::Calls(ids) = turn {
+            calls.clear();
+            calls.extend(
+                ids.iter()
+                    .enumerate()
+                    .map(|(rank, &id)| (marks::strip(id), rank)),
+            );
+        }
+    }
+    moved.then_some(order)
 }

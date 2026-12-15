@@ -722,16 +722,17 @@ fn images_in_prompt_and_plan(
     let mut tokenizer =
         llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
     tokenizer.set_chat_template(template.to_string()).unwrap();
-    images_of(&tokenizer, "<IMG>", messages)
+    images_of(&tokenizer, "m", "<IMG>", messages)
 }
 
 fn images_of(
     tokenizer: &dyn Tokenizer,
+    model: &str,
     placeholder: &str,
     messages: Value,
 ) -> (Vec<String>, Result<Vec<String>, String>) {
     let request: openai_protocol::chat::ChatCompletionRequest =
-        serde_json::from_value(serde_json::json!({"model": "m", "messages": messages})).unwrap();
+        serde_json::from_value(serde_json::json!({"model": model, "messages": messages})).unwrap();
     let prompt = process_chat_messages(&request, tokenizer, Some(placeholder))
         .unwrap()
         .text;
@@ -789,6 +790,20 @@ fn a_plan_follows_the_system_messages_a_string_template_merges() {
     }
 }
 
+/// An assistant message calling `ids`.
+fn calls(ids: &[&str]) -> Value {
+    let calls: Vec<Value> = ids
+        .iter()
+        .map(|id| serde_json::json!({"id": id, "type": "function", "function": {"name": "shot", "arguments": "{}"}}))
+        .collect();
+    serde_json::json!({"role": "assistant", "content": "", "tool_calls": calls})
+}
+
+/// A tool message answering the call `id`.
+fn result(id: &str, content: Value) -> Value {
+    serde_json::json!({"role": "tool", "tool_call_id": id, "content": content})
+}
+
 #[test]
 fn a_plan_follows_the_tool_results_the_deepseek_v41_renderer_writes_in_call_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -800,21 +815,100 @@ fn a_plan_follows_the_tool_results_the_deepseek_v41_renderer_writes_in_call_orde
     .unwrap();
     std::fs::write(
         dir.path().join("config.json"),
-        r#"{"model_type":"deepseek_v41"}"#,
+        r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41"}"#,
     )
     .unwrap();
     let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
-    let call = |id: &str| serde_json::json!({"id": id, "type": "function", "function": {"name": "shot", "arguments": "{}"}});
+    let ask = serde_json::json!({"role": "user", "content": "take the screenshots"});
+    let two_images = serde_json::json!([
+        {"type": "image_url", "image_url": {"url": "https://example.com/B1.png"}},
+        {"type": "text", "text": "about-B1"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/B2.png"}},
+        {"type": "text", "text": "about-B2"}
+    ]);
+    let rows = [
+        (
+            "two results out of call order",
+            vec![
+                ask.clone(),
+                calls(&["c1", "c2"]),
+                result("c2", image("B")),
+                result("c1", image("A")),
+            ],
+            vec!["A", "B"],
+        ),
+        (
+            "a user message inside the run",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", image("B")),
+                serde_json::json!({"role": "user", "content": image("C")}),
+                result("a", image("A")),
+            ],
+            vec!["A", "C", "B"],
+        ),
+        (
+            "three results in neither call order nor its reverse",
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("b", image("B")),
+                result("c", image("C")),
+                result("a", image("A")),
+            ],
+            vec!["A", "B", "C"],
+        ),
+        (
+            "a result with two images",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", two_images),
+                result("a", image("A")),
+            ],
+            vec!["A", "B1", "B2"],
+        ),
+        (
+            "one tool result",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", image("B")),
+                serde_json::json!({"role": "user", "content": image("C")}),
+            ],
+            vec!["B", "C"],
+        ),
+    ];
+    for (row, messages, images) in rows {
+        for model in ["deepseek-ai/DeepSeek-V4.1-Flash-1214", "agent-7"] {
+            let (in_prompt, in_plan) = images_of(
+                &tokenizer,
+                model,
+                "<｜deepseek_image｜>",
+                Value::from(messages.clone()),
+            );
+            assert_eq!(in_prompt, images, "{row}, {model}");
+            assert_eq!(in_plan.unwrap(), images, "{row}, {model}");
+        }
+    }
+}
+
+/// A renderer that writes tool results in request order: the plan keeps
+/// that order.
+#[test]
+fn a_plan_keeps_the_request_order_of_tool_results_a_template_does_not_sort() {
     let messages = serde_json::json!([
         {"role": "user", "content": "take two screenshots"},
-        {"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]},
-        {"role": "tool", "tool_call_id": "b", "content": image("B")},
-        {"role": "user", "content": image("C")},
-        {"role": "tool", "tool_call_id": "a", "content": image("A")}
+        calls(&["a", "b"]),
+        result("b", image("B")),
+        result("a", image("A"))
     ]);
-    let (in_prompt, in_plan) = images_of(&tokenizer, "<｜deepseek_image｜>", messages);
-    assert_eq!(in_prompt, ["A", "C", "B"]);
-    assert_eq!(in_plan.unwrap(), in_prompt);
+    for template in [STRING_TEMPLATE, PARTS_TEMPLATE] {
+        let (in_prompt, in_plan) = images_in_prompt_and_plan(template, messages.clone());
+        assert_eq!(in_prompt, ["B", "A"]);
+        assert_eq!(in_plan.unwrap(), in_prompt);
+    }
 }
 
 /// A template that takes a parts list gets the texts of the merged system
