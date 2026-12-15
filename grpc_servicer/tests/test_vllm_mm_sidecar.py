@@ -281,7 +281,7 @@ class TestFingerprintDerivation:
             refused = _MmConfig({"image": options(count=999, allow_embeds=False)})
             assert mm_processor.resolved_mm_limits(refused) == {
                 "*": {"count": 999},
-                "image": {"count": 999, "allow_embeds": False},
+                "image": {"allow_embeds": False},
             }, options
 
     def test_count_spelled_away_from_its_declared_default_is_a_setting(self):
@@ -291,19 +291,28 @@ class TestFingerprintDerivation:
         class _CountUnset:
             count: int | None = None
             allow_embeds: bool = True
+            num_frames: int | None = None
 
         @dataclass
         class _Count999:
             count: int = 999
             allow_embeds: bool = True
 
+        refused = {"allow_embeds": False}
+        frames = {"num_frames": 16}
         for options, spelled, expected in (
             (_CountUnset, {"count": 999}, {"video": {"count": 999}}),
             (_CountUnset, {"count": 4}, {"video": {"count": 4}}),
             (_CountUnset, {}, {}),
             (_CountUnset, {"count": None}, {}),
+            (_CountUnset, refused, {"video": refused}),
+            (_CountUnset, {"count": 999, **refused}, {"video": {"count": 999, **refused}}),
+            (_CountUnset, frames, {"video": frames}),
+            (_CountUnset, {"count": 999, **frames}, {"video": {"count": 999, **frames}}),
             (_Count999, {"count": 999}, {}),
             (_Count999, {}, {}),
+            (_Count999, refused, {"video": refused}),
+            (_Count999, {"count": 999, **refused}, {"video": refused}),
         ):
             cfg = _MmConfig({"video": options(**spelled)})
             assert mm_processor.resolved_mm_limits(cfg) == {"*": {"count": 999}, **expected}, (
@@ -314,10 +323,11 @@ class TestFingerprintDerivation:
     def test_resolved_limits_match_vllm(self):
         pytest.importorskip("vllm")
         from vllm.config import MultiModalConfig
+        from vllm.multimodal.processing import BaseProcessingInfo
 
-        # The derivation drops entries equal to one probed unset default, which
-        # is only right while that default is uniform across the options classes
-        # and an unknown key resolves to it instead of raising.
+        # The derivation leaves out a count at its default, which is only right
+        # while every default resolves to the one probed unset count and an
+        # unknown key resolves to it instead of raising.
         cfg = MultiModalConfig()
         modalities = ("image", "video", "audio")
         assert {m: cfg.get_limit_per_prompt(m) for m in modalities} == dict.fromkeys(
@@ -326,12 +336,22 @@ class TestFingerprintDerivation:
         assert cfg.get_limit_per_prompt(mm_processor._UNSET_MODALITY) == 999
         unset = mm_processor.resolved_mm_limits(cfg)
         assert unset == {"*": {"count": 999}}
+
+        class _VideoCapped(BaseProcessingInfo):
+            # Qwen3-VL's and LLaVA-OneVision's cap; vLLM before 0.35 reads none.
+            default_mm_limits = {"video": 32}
+
+            def get_supported_mm_limits(self):
+                return dict.fromkeys(modalities)
+
+        def caps(mm_config):
+            ctx = types.SimpleNamespace(get_mm_config=lambda: mm_config)
+            return _VideoCapped(ctx).allowed_mm_limits
+
         for modality in modalities:
             for spelled_out in (999, {}):
                 explicit = MultiModalConfig(limit_per_prompt={modality: spelled_out})
-                declared = mm_processor._option_defaults(explicit.limit_per_prompt[modality])
-                if spelled_out == 999 and declared.get("count", 999) != 999:
-                    # The count declares unset (None): a spelled 999 lifts the model's cap.
+                if caps(explicit) != caps(cfg):
                     assert mm_processor.resolved_mm_limits(explicit) == {
                         "*": {"count": 999},
                         modality: {"count": 999},
