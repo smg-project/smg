@@ -139,6 +139,12 @@ impl Wire {
                     ..default_ready_response()
                 }
             }
+            // A release before the stop-id cap: the shell's
+            // `VLLM_MAX_STOP_TOKEN_IDS` is not read.
+            Self::Vllm => EngineCoreReadyResponse {
+                vllm_version: "0.33.0".to_string(),
+                ..default_ready_response()
+            },
             _ => default_ready_response(),
         }
     }

@@ -1275,10 +1275,16 @@ impl StopIdCaps {
     /// Hold the held ranks to the servicer's cap
     /// ([`ZmqEngineClient::set_max_stop_token_ids`](crate::ZmqEngineClient::set_max_stop_token_ids)).
     pub(crate) fn set_max(&self, max: usize, launched_every_engine: bool) {
-        let max = if launched_every_engine {
+        let max = if launched_every_engine || max <= MAX_STOP_TOKEN_IDS {
             max
         } else {
-            max.min(MAX_STOP_TOKEN_IDS)
+            tracing::warn!(
+                configured = max,
+                held_to = MAX_STOP_TOKEN_IDS,
+                "VLLM_MAX_STOP_TOKEN_IDS is above vLLM's default, but ranks launched on \
+                 other hosts are presumed at the default: requests are held to the default"
+            );
+            MAX_STOP_TOKEN_IDS
         };
         let _ = self.max.set(max);
     }

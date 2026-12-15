@@ -322,6 +322,9 @@ async fn handshaken_mocks(handshake: &str, ranks: u32) -> Vec<MockEngine> {
             EngineId::from_engine_index(index),
             EngineCoreReadyResponse {
                 data_parallel_rank: index,
+                // A release before the stop-id cap: the shell's
+                // `VLLM_MAX_STOP_TOKEN_IDS` is not read.
+                vllm_version: "0.33.0".to_string(),
                 ..default_ready_response()
             },
         )
