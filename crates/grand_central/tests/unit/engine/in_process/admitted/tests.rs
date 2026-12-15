@@ -1,7 +1,7 @@
-//! The cases of the admission step of the engine over worker lists: a
-//! request of a held band is judged ahead of its decision, counted and
-//! placed at once, and the load limits follow the sends, the load snapshots the
-//! engine's task takes, its upkeep and a later document.
+//! For requests that reach admission, only the first decision of a call is judged, and only
+//! in held bands. Under `count-only`, a would-hold result permits immediate placement.
+//! Send limits count owed sends at dispatch, even for retries and unheld bands. The model's
+//! first request populates its pools regardless of band.
 
 use std::{
     cell::Cell,
@@ -55,9 +55,7 @@ mod shared;
 mod told;
 mod window;
 
-/// `document` under the generation `number`, whose first binding names
-/// the admission `batch`: on, under `count-only`, holding every band under
-/// zero, with `load_limits`.
+/// The first binding's `batch` scheduler defaults to `count-only` and holds all negative bands.
 fn admitting(mut document: PolicySpec, number: u64, load_limits: Value) -> PolicySpec {
     let written = json!({
         "load_limits": load_limits,
@@ -77,15 +75,13 @@ fn stock(name: &str) -> PolicySpec {
     PolicySpec::preset(name).expect("a built-in preset")
 }
 
-/// `document` as the stock catalog applies it.
 fn applied(document: &PolicySpec) -> AppliedSpec {
     let catalog = StageRegistry::builtin();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
 
-/// The engine of `document`, as its host holds it: for the life of the
-/// process.
+/// Leak the engine to match the host's process lifetime.
 fn hosted(document: &PolicySpec) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(applied(document))))
 }
@@ -95,8 +91,7 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
     urls.map(|url| ready_worker(&url, MODEL)).collect()
 }
 
-/// What `engine` counted of the admission `batch` in `band`: the requests
-/// that passed, then those it would hold.
+/// Returns `batch` counts for the band in (passed, would hold) order.
 fn counted(engine: &InProcess, band: Option<i32>) -> (u64, u64) {
     let mut counts = (0, 0);
     engine.admission_counts(|row| {
@@ -104,7 +99,6 @@ fn counted(engine: &InProcess, band: Option<i32>) -> (u64, u64) {
             match row.result {
                 AdmissionResult::Passed => counts.0 = row.count,
                 AdmissionResult::WouldHold => counts.1 = row.count,
-                // The answers of an admission that holds requests.
                 AdmissionResult::Held
                 | AdmissionResult::Full
                 | AdmissionResult::Closed
@@ -115,8 +109,7 @@ fn counted(engine: &InProcess, band: Option<i32>) -> (u64, u64) {
     counts
 }
 
-/// Each load limit of `engine` as a reader is told it: its use, its ceiling and
-/// the workers it counts.
+/// Returns (use, ceiling, worker count) in role order, then by limit index.
 fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
     let mut load_limits = Vec::new();
     let mut last: Option<(usize, usize)> = None;
@@ -136,8 +129,6 @@ fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
     load_limits
 }
 
-/// One request of the band `priority` over `lists`, at the decision
-/// `attempt` of its call.
 fn request(priority: i32, attempt: u8, lists: WorkerLists<'_>) -> PlaceRequest<'_> {
     PlaceRequest {
         priority,
@@ -146,16 +137,8 @@ fn request(priority: i32, attempt: u8, lists: WorkerLists<'_>) -> PlaceRequest<'
     }
 }
 
-/// A request of a band its admission holds is judged against the load limits
-/// ahead of its decision and counted by the answer. Under `count-only` it is
-/// placed at once whatever the answer: a request with room for its part
-/// passes, and one with none is counted as one the admission would hold.
-/// A send is in its load limit from its dispatch on. A request of a band the
-/// admission does not hold is not judged, and neither is a later decision
-/// of a call.
 #[test]
 fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
-    // Two workers of two sends each: the load limit's ceiling is four.
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&admitting(stock("round_robin"), 1, load_limits));
@@ -185,8 +168,7 @@ fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
         [(5.0, 4.0, 2)],
         "placed all the same"
     );
-    // A band under zero that is none of the contract's four is counted
-    // with every other such band.
+    // Negative bands outside the four named by the contract share the `None` row.
     let other = sent(-7, 0);
     assert_eq!(counted(engine, None), (0, 1));
     let unheld = [sent(0, 0), sent(100, 0), sent(-100, 1)];
@@ -228,8 +210,7 @@ fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
         worker.set_status(WorkerStatus::Ready);
         Arc::new(worker)
     };
-    // Windows of 2 and 6: a half of each is 1 and 3. The rotation sends by turns, and the
-    // worker of 6 has the fifth.
+    // Headroom leaves one and three sends. The rotation gives the fifth to the larger worker.
     let list: Arc<[_]> = [2, 6].into_iter().enumerate().map(windowed).collect();
     let members = PublishedList::new(Arc::clone(&list));
     let sent = || {
@@ -248,8 +229,6 @@ fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
     drop((first, fifth));
 }
 
-/// The admission of a pair's caller in these cases: every worker is
-/// admitted.
 #[derive(Debug)]
 struct Open;
 
@@ -263,7 +242,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// A side's list of `count` ready workers of `worker_type`.
 fn side(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Worker>]> {
     let ready = |at: usize| -> Arc<dyn Worker> {
         let spec = WorkerSpec {
@@ -279,13 +257,9 @@ fn side(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Worke
     (0..count).map(ready).collect()
 }
 
-/// A pair is judged once, ahead of its two sides, over both roles:
-/// its prefills' load limit reads the prefills and its decodes' load limit
-/// the decodes, and each side's send is in its own side's load limit. A
-/// load limit that is at its ceiling makes the answer for the pair.
+/// Each side counts its own sends. Either side at its ceiling determines the pair's answer.
 #[test]
 fn a_pair_is_judged_once_over_the_pool_of_each_side() {
-    // Two prefills of one send each, and two decodes of two.
     let load_limits = json!({
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
@@ -328,9 +302,6 @@ fn a_pair_is_judged_once_over_the_pool_of_each_side() {
     drop((first, third));
 }
 
-/// The lists of a pair's caller over `published`, the prefills' list and
-/// then the decodes': every worker is admitted, and its host holds
-/// neither side to places.
 fn paired<'a>(published: &'a [PublishedList; 2], classes: &'a PartnerClasses) -> PairLists<'a> {
     PairLists {
         prefill: published[0].lent(),
@@ -346,12 +317,7 @@ fn paired<'a>(published: &'a [PublishedList; 2], classes: &'a PartnerClasses) ->
     }
 }
 
-/// A pair whose binding names an admission that is on is judged behind
-/// its entry, ahead of its decision and not in it, and is then decided as
-/// any pair is: by its draws where its binding's pair draws. The binding
-/// keeps its word of the draw. A pair decided by its draws over 8 and 8
-/// under a pick of two writes the rows they ask about, some and never
-/// all, where a whole pass writes sixteen.
+/// Admission runs outside the pair decision, so draws still write fewer than all 16 rows here.
 #[test]
 fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
     let load_limits =
@@ -380,10 +346,6 @@ fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
     assert_eq!(counted(engine, Some(-100)), (2, 0), "one answer a pair");
 }
 
-/// A pair of a band its admission does not hold is counted in no row, and
-/// its first decision enters its lists' workers in the load limits all the
-/// same: the load limits are told from the model's first request on,
-/// whatever its band.
 #[test]
 fn a_pair_of_a_band_not_held_enters_its_lists_in_the_load_limits() {
     let load_limits =
@@ -413,8 +375,6 @@ fn a_pair_of_a_band_not_held_enters_its_lists_in_the_load_limits() {
     );
 }
 
-/// A pair's request stated ahead with the lists its host hands for it, as
-/// a deciding thread hands the engine one.
 struct Hands<'a>(Request<'a>, PairLists<'a>);
 
 impl RequestMaker for Hands<'_> {
@@ -433,11 +393,7 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// A pair's first decision is judged at the entries that issue no lease
-/// too: the lists' own decision ([`PairLists::decide`]) and the one a
-/// deciding thread asks ([`InProcess::decide_without_lease`]). No call
-/// says there that it decides again, so each first decision is judged,
-/// once.
+/// Neither entry signals a retry here, so both calls count as first decisions.
 #[test]
 fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
     let load_limits =
@@ -475,11 +431,8 @@ fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
     );
 }
 
-/// A pair that its host hands made, over its own lists, is cut to its
-/// tenant's highest band ahead of the judge, in the host's own request
-/// (`tenants`). The admission counts it in the band it was cut to, and
-/// the engine counts the first decision whose band it lowered. The decode
-/// decided again is cut too, and counts nothing.
+/// The tenant cap applies to the host's request before admission and again on decode retry.
+/// Only the first decision counts the cut.
 #[test]
 fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
     let load_limits =
@@ -505,7 +458,6 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
         priority: 7,
         ..RequestFacts::default()
     };
-    // Whether the engine's page counts one request as cut.
     let counts_one = || {
         let mut page = String::new();
         engine.render_series(&mut page);
@@ -525,14 +477,10 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
     assert!(counts_one(), "and it counts nothing");
 }
 
-/// Under `count-only` at a `share` under 1 a pair's first decision is judged
-/// at the entries that issue no lease too. It is counted against the room
-/// that the kept bookings leave, and its own part ends at once: no
-/// lease's word would end it.
+/// Under `count-only` below full share, a pair decided without a lease sees existing bookings.
+/// Its own part ends immediately because no lease event can release it.
 #[test]
 fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothing() {
-    // Two prefills of two sends each: this host's half of a prefill's room
-    // is one.
     let load_limits =
         json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -558,8 +506,7 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
         lists.decide(engine, None, now, &mut request, None)
     };
 
-    // Four in a row pass: a part that stayed booked on each prefill would
-    // leave the third no room.
+    // At half share each prefill has one slot. Retaining both bookings would block the third pass.
     for _ in 0..4 {
         let own = decide();
         assert!(own.pick().is_some(), "no pick: {own:?}");
@@ -575,8 +522,6 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
         "nothing stays booked"
     );
 
-    // Two placed pairs keep their parts booked, one on each prefill: this
-    // host's half of each.
     let placing = request(-100, 0, WorkerLists::Pair(lists));
     let place = |_| engine.place(&placing).expect("a placement");
     let placed: Vec<_> = (0..2).map(place).collect();
@@ -613,10 +558,7 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     drop(placed);
 }
 
-/// A pair that its decision declines for its wires is not judged: the
-/// decline stands ahead of every test of the decision, at the entry that
-/// issues a lease and at a deciding thread's. The same request with no
-/// wire stated is judged at the entry that issues a lease.
+/// Both entry points check the wires before any other decision test.
 #[test]
 fn a_pair_declined_for_its_wires_is_not_judged() {
     let load_limits =
@@ -658,8 +600,7 @@ fn a_pair_declined_for_its_wires_is_not_judged() {
     );
 }
 
-/// One report a worker of the list: the worker at each place with that
-/// many requests waiting, sampled now.
+/// Waiting requests by worker index, sampled now.
 fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     let sampled_at = Some(tokio::time::Instant::now().into_std());
     let report = |&waiting| WorkerLoadResponse {
@@ -670,13 +611,8 @@ fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(|(at, report)| (url(at), report)).collect()
 }
 
-/// The load limits read the load snapshots the engine's own task takes of
-/// its host's channel: a list's first ask reads its workers' reports in the
-/// snapshot at hand, and each later snapshot restates the load limits with
-/// no request. The task's upkeep takes a worker out of a load limit once
-/// its report is older than the view's limit. A load limit that counts no
-/// worker has no room: its gate reads closed for the bands the admission
-/// holds.
+/// The first ask uses the current snapshot. Later snapshots update limits without a request.
+/// Here upkeep excludes workers whose reports exceed the view's age limit.
 #[tokio::test(start_paused = true)]
 async fn the_load_limits_follow_the_snapshots_and_the_upkeep_of_the_engines_task() {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
@@ -727,18 +663,15 @@ async fn the_load_limits_follow_the_snapshots_and_the_upkeep_of_the_engines_task
         "no counted worker, no room"
     );
 
-    // A fresh report of one worker opens the gate again for that worker.
+    // With no workers counted, held bands have no room. A fresh report restores one worker here.
     feed.publish(&queued(&[1]));
     settle().await;
     assert_eq!(load_limits_of(engine), [(1.0, 10.0, 1)]);
     task.abort();
 }
 
-/// A request that its binding's sessions rule places alone and keeps from
-/// the profile is told to no count of sends: the admissions' own count
-/// takes its send. So its load limit counts it from its dispatch on, and behind
-/// the restates of the engine's upkeep, until a report sampled behind the
-/// send states it.
+/// Admission counts a pinned send hidden from the profile through upkeep until a report
+/// sampled after dispatch accounts for it.
 #[tokio::test(start_paused = true)]
 async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_load_limit() {
     let load_limits =
@@ -773,19 +706,16 @@ async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_lo
         let admitted = document.spec.engine().admitted();
         admitted.expect("an admission is on").untold_holds()
     };
-    // The key's first request is its profile's: a count of sends takes it.
+    // The profile handles the first request for the key. The next follows the pin.
     let first = sent();
     assert_eq!(load_limits_of(engine), [(1.0, 20.0, 2)]);
     assert!(!own_count_holds(), "a send its stages hear of");
-    // Its next follows the pin: the rule places it alone.
     let next = sent();
     assert!(Arc::ptr_eq(&next.worker, &first.worker), "the pin");
     assert!(own_count_holds(), "the admissions' own count took the send");
     assert_eq!(load_limits_of(engine), [(2.0, 20.0, 2)], "at its dispatch");
-    // The upkeep restates the load limits: each count states its send.
     sleep(Duration::from_secs(2)).await;
     assert_eq!(load_limits_of(engine), [(2.0, 20.0, 2)], "behind a restate");
-    // A report of each worker sampled behind the sends ends both.
     feed.publish(&queued(&[0, 0]));
     settle().await;
     assert_eq!(
@@ -797,12 +727,8 @@ async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_lo
     task.abort();
 }
 
-/// A spec that drops the sessions rule keeps the sends that rule kept from
-/// the profile. The admissions' own count stands for a load limit that counts
-/// sends, whatever the bindings say, and the later engine goes on from the
-/// standing one's. So a kept send that no report states yet stays in its
-/// load limit behind the apply, and a pick the earlier spec kept is counted at
-/// its send behind the apply too.
+/// The admission count persists while a load limit counts sends, even if bindings change.
+/// It must cover pinned sends still unreported and earlier picks dispatched after the change.
 #[tokio::test(start_paused = true)]
 async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
     let load_limits =
@@ -835,9 +761,7 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
         let admitted = document.spec.engine().admitted();
         admitted.expect("an admission is on").untold_holds()
     };
-    // The key's first request is its profile's. The next two follow the
-    // pin: the rule keeps both from the profile. One goes ahead of the
-    // apply, and one waits for its send.
+    // Both pinned picks precede the spec change, but their dispatches straddle it.
     let mut first = placed();
     first.sent(Side::Single);
     let mut before = placed();
@@ -846,14 +770,12 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
     assert!(Arc::ptr_eq(&behind.worker, &first.worker), "the pin");
     assert_eq!(load_limits_of(engine), [(2.0, 20.0, 2)]);
 
-    // The later spec states no sessions rule.
     let later = applied(&admitting(stock("round_robin"), 2, load_limits()));
     engine
         .apply(later)
         .expect("a number above the standing one");
     assert!(own_count_holds(), "the later engine went on from the count");
-    // A request of the later spec makes its load limits: its stages place it,
-    // and under `count-only` it adds nothing ahead of its send.
+    // At full share under `count-only`, this placement populates the limits without adding a send.
     let fresh = placed();
     assert_eq!(
         load_limits_of(engine),
@@ -866,12 +788,10 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
         [(2.0, 20.0, 2)],
         "and behind a restate"
     );
-    // The pick the earlier spec kept goes: the count takes its send.
     behind.sent(Side::Single);
     assert_eq!(load_limits_of(engine), [(3.0, 20.0, 2)], "at its dispatch");
     sleep(Duration::from_secs(2)).await;
     assert_eq!(load_limits_of(engine), [(3.0, 20.0, 2)], "behind a restate");
-    // A report of each worker sampled behind the sends ends the three.
     feed.publish(&queued(&[0, 0]));
     settle().await;
     assert_eq!(
@@ -883,10 +803,7 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
     task.abort();
 }
 
-/// A count is its admission's, by name: a later document that keeps the
-/// name goes on from the count, whatever else it changes. A document that
-/// names no admission tells no count. A name that comes back in a later
-/// document starts at zero.
+/// Counts follow an admission name across spec changes. Removing it breaks continuity.
 #[test]
 fn a_count_goes_on_under_a_later_document_that_keeps_its_name() {
     let load_limits =
@@ -928,10 +845,7 @@ fn a_count_goes_on_under_a_later_document_that_keeps_its_name() {
     assert_eq!(counted(engine, Some(-100)), (1, 0));
 }
 
-/// A place whose binding names an admission that is on asks more of a
-/// decision than one pick of its picker, and says so by name. The same
-/// admission with no binding that names it is off, and leaves the place
-/// as it was: one pick.
+/// An admission with no binding naming it is off.
 #[test]
 fn a_place_under_an_admission_that_is_on_is_not_one_pick() {
     let load_limits =
@@ -951,9 +865,7 @@ fn a_place_under_an_admission_that_is_on_is_not_one_pick() {
     assert_eq!(place(&unnamed), None);
 }
 
-/// A call that decides again decides the same request: where none of a
-/// decision's targets can be sent to, the call makes three decisions,
-/// and its request is judged and counted once.
+/// Without the healthy filter, unsendable targets force all three decisions for one request.
 #[test]
 fn a_call_that_decides_again_judges_its_request_once() {
     let load_limits =
@@ -974,10 +886,7 @@ fn a_call_that_decides_again_judges_its_request_once() {
     assert_eq!(passed + would_hold, 1, "three decisions, one judgment");
 }
 
-/// What [`PlacesWithin`] places from inside a decision, and what it keeps
-/// of it.
 struct Within {
-    /// The engine, once it stands.
     engine: OnceLock<&'static InProcess>,
     /// The workers of the requests placed from inside: all ready.
     workers: Arc<[Arc<dyn Worker>]>,
@@ -987,9 +896,8 @@ struct Within {
     placed: AtomicUsize,
 }
 
-/// A picker that names every worker the filters keep, in the list's
-/// order. From inside each pick it is asked for a request it did not
-/// place itself, it places one request of its own, over its own workers.
+/// Each outer pick places one request on its own ready workers, then returns the filtered
+/// workers in list order.
 struct PlacesWithin(Arc<Within>);
 
 impl fmt::Debug for PlacesWithin {
@@ -1028,11 +936,7 @@ impl Picker for PlacesWithin {
     }
 }
 
-/// A request is judged at the first ask of its own call. A stage may place
-/// a request from inside a decision of its thread, and that decision may
-/// be another call's later ask: the call that asks again is judged once,
-/// and each request placed from inside one of its decisions is judged once
-/// too, at whichever ask it stands inside.
+/// A nested request starts its own call even inside another call's retry on the same thread.
 #[test]
 fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
     let load_limits =
@@ -1079,9 +983,7 @@ fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
     );
 }
 
-/// A pair's call that decides again judges its pair once: no prefill can
-/// be sent to, so the call makes every ask it has, and each ask behind the
-/// first decides the same request.
+/// With no sendable prefill, the pair exhausts its retries on the same request.
 #[test]
 fn a_pairs_call_that_decides_again_judges_its_pair_once() {
     let load_limits =
@@ -1117,9 +1019,7 @@ fn a_pairs_call_that_decides_again_judges_its_pair_once() {
     assert_eq!(passed + would_hold, 1, "the call's asks, one judgment");
 }
 
-/// A request that names its worker is judged as any other. Its call makes
-/// one decision and spends its other asks ahead of it: that decision is
-/// the call's first ask all the same.
+/// Naming a worker spends the spare attempts up front. The sole decision is still the first ask.
 #[test]
 fn a_request_that_names_its_worker_is_judged_once() {
     let load_limits =
@@ -1140,11 +1040,8 @@ fn a_request_that_names_its_worker_is_judged_once() {
     );
 }
 
-/// A placement that holds no lease states its send by itself, and the
-/// engine in force at the send counts it. Made under a document that turns
-/// no admission on, it may be sent under a later one that turns one on.
-/// The send is then in that document's load limits at once, as a dispatch is,
-/// and not first at its worker's next restate.
+/// An unleased placement can predate admission. Its owed send counts immediately under the
+/// spec in force at dispatch.
 #[test]
 fn a_send_that_no_lease_states_is_in_the_load_limits_of_the_document_in_force() {
     let engine = hosted(&stock("power_of_two"));
@@ -1154,13 +1051,11 @@ fn a_send_that_no_lease_states_is_in_the_load_limits_of_the_document_in_force() 
         let request = request(-100, 0, WorkerLists::Single(members.lent()));
         engine.place(&request).expect("a placement")
     };
-    // Placed under no admission: the placement owes its send alone.
     let mut early = place();
     let load_limits =
         json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let on = applied(&admitting(stock("power_of_two"), 2, load_limits));
     engine.apply(on).expect("a number above the standing one");
-    // A request of the held band is judged: its list staffs the load limits.
     let mut judged = place();
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
     early.sent(Side::Single);
@@ -1177,9 +1072,10 @@ fn a_send_that_no_lease_states_is_in_the_load_limits_of_the_document_in_force() 
     );
 }
 
-/// `document` with a binding of the model `plain` ahead of its own: a copy
-/// of its first binding that names no admission. A request of `plain` is
-/// then placed beside the admission every other model's binding names.
+/// The `plain` binding bypasses admission. When counts serve only load limits, a plain pick
+/// owes a send if a pool has already named any worker on its list. Otherwise it owes none,
+/// even if the pool names a worker before dispatch. The limit then misses the send until
+/// the worker reports it.
 fn beside_a_plain_model(mut document: PolicySpec) -> PolicySpec {
     let mut plain = document.bindings[0].clone();
     plain.admission = None;
@@ -1188,23 +1084,8 @@ fn beside_a_plain_model(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// The place one pick decides for a request whose own binding names no
-/// admission holds no lease for the admission of another binding: it
-/// takes no id of the engine's counter. Its placement owes its send where
-/// a pool of that admission's load limits ever named a worker of its list: the
-/// load limit holds that send at once, as it holds a dispatch. A request of the
-/// binding that names the admission keeps its lease.
-///
-/// The document's counts of sends serve its load limits alone, so a list no
-/// pool named owes no send: no load limit reads it. The two requests placed
-/// ahead of the pool's first request owe none, and their sends move no load
-/// limit when the pool's list then names their workers: the load limit is
-/// short by them until a report of each worker states them. Each request
-/// placed behind that first request owes its send.
-///
-/// A thread takes its ids in runs, so the counter moves at a thread's
-/// first lease of an engine and at no lease behind it: the two early
-/// requests are placed ahead of every lease.
+/// A thread takes lease IDs in runs. Only its first lease here advances the engine counter,
+/// so both plain picks must precede that lease.
 #[test]
 fn a_place_beside_another_bindings_admission_owes_its_send_once_a_pool_names_its_list() {
     let load_limits =
@@ -1222,7 +1103,6 @@ fn a_place_beside_another_bindings_admission_owes_its_send_once_a_pool_names_its
     let lists = || WorkerLists::Single(members.lent());
     let ids = || engine.leases.0.load(Ordering::Relaxed);
     let before = ids();
-    // First attempts: one pick decides the place of each.
     let plain = || {
         let request = PlaceRequest {
             priority: -100,
@@ -1234,8 +1114,6 @@ fn a_place_beside_another_bindings_admission_owes_its_send_once_a_pool_names_its
     assert_eq!(ids(), before, "neither takes an id");
     let owed = early.each_ref().map(|placement| placement.owes_events());
     assert_eq!(owed, [false; 2], "no pool named a worker of the list");
-    // A request of the held band is judged: its list staffs the load limits,
-    // and names the list's workers from here on.
     let mut judged = engine
         .place(&request(-100, 0, lists()))
         .expect("a placement");
@@ -1268,19 +1146,8 @@ fn a_place_beside_another_bindings_admission_owes_its_send_once_a_pool_names_its
     );
 }
 
-/// A decision made with no request built holds no lease beside another
-/// binding's admission either. The model with no admission is decided over
-/// its request's bare facts, by a draw of two rows: its placement takes no
-/// id of the engine's counter and owes its send, and the load limit of the
-/// other binding's admission holds that send at once, as it holds a
-/// dispatch. A request of the binding that names the admission keeps its
-/// lease.
-///
-/// The draw reads a count of sends over every worker of its list, so the
-/// document's counts serve more than its load limits
-/// (`FirstAsk::sends_serve_load_limits` says no). Each such place owes its send
-/// whether or not a pool named a worker of its list: the two requests
-/// placed ahead of the pool's first request owe theirs.
+/// The two-row draw reads send counts across the list. Even before a pool names a worker,
+/// these plain placements owe sends without taking lease IDs.
 #[test]
 fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease() {
     let load_limits =
@@ -1313,7 +1180,6 @@ fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease()
     };
     let mut early = [plain(), plain()];
     assert_eq!(ids(), before, "neither takes an id");
-    // A request of the held band is judged: its list staffs the load limits.
     let mut judged = engine
         .place(&request(-100, 0, lists()))
         .expect("a placement");
@@ -1337,28 +1203,20 @@ fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease()
     );
 }
 
-/// The document of the cases below: `round_robin` under the generation
-/// `number`, an admission whose one load limit counts sends at its first
-/// binding, and a binding of the model `plain` that names none.
 fn beside_a_load_limit_of_sends(number: u64) -> PolicySpec {
     let load_limits =
         json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     beside_a_plain_model(admitting(stock("round_robin"), number, load_limits))
 }
 
-/// A pushed document that names the same roles lists nobody anew: the
-/// workers the standing pools' lists named go on with the counts of sends.
-/// A plain request placed behind the push, ahead of every request of the
-/// admission's model under the new document, owes its send, and the load limit
-/// holds that send when its pool is first asked. A plain push misses
-/// nothing.
+/// With unchanged roles, pool membership for send accounting survives the push, even before
+/// the admitted model's first request under the new spec.
 #[test]
 fn a_pushed_document_keeps_the_workers_its_standing_pools_named() {
     let engine = hosted(&beside_a_load_limit_of_sends(1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = || WorkerLists::Single(members.lent());
-    // The pool's first request names the list's workers.
     drop(engine.place(&request(-100, 0, lists())));
     let pushed = applied(&beside_a_load_limit_of_sends(2));
     engine
@@ -1371,7 +1229,6 @@ fn a_pushed_document_keeps_the_workers_its_standing_pools_named() {
     let mut placement = engine.place(&plain).expect("a placement");
     assert!(placement.owes_events(), "the push listed nobody anew");
     placement.sent(Side::Single);
-    // The pool's first request under the pushed document reads that send.
     let judged = engine.place(&request(-100, 0, lists()));
     assert!(judged.is_ok(), "the admission's own request is placed");
     assert_eq!(
@@ -1381,11 +1238,8 @@ fn a_pushed_document_keeps_the_workers_its_standing_pools_named() {
     );
 }
 
-/// Between two lists of its host a pool is that pool still. A member whose
-/// list fell leaves the load limits at the upkeep's pass, and stays among the
-/// workers a pool's list named: a plain request over the host's next list
-/// of those workers owes its send, and the load limit holds that send when the
-/// pool takes the list. A list made anew misses nothing.
+/// Upkeep removes members of a dropped list from the limits but remembers them for send
+/// accounting across list replacements.
 #[test]
 fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     let engine = hosted(&beside_a_load_limit_of_sends(1));
@@ -1393,8 +1247,6 @@ fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     let next: Arc<[Arc<dyn Worker>]> = list.iter().cloned().collect();
     let first = PublishedList::new(Arc::clone(&list));
     drop(engine.place(&request(-100, 0, WorkerLists::Single(first.lent()))));
-    // The host makes its list anew: the first falls, and the upkeep's
-    // pass takes its members out of the load limits.
     drop((first, list));
     engine.upkeep(Instant::now());
     let members = PublishedList::new(Arc::clone(&next));
@@ -1406,7 +1258,6 @@ fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     let mut placement = engine.place(&plain).expect("a placement");
     assert!(placement.owes_events(), "the pool's workers stay named");
     placement.sent(Side::Single);
-    // The pool takes the next list at its model's next request.
     let judged = engine.place(&request(-100, 0, lists()));
     assert!(judged.is_ok(), "the admission's own request is placed");
     assert_eq!(
@@ -1416,10 +1267,7 @@ fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     );
 }
 
-/// The document of the cases of a load limit's bound: `round_robin` beside
-/// a plain model ([`beside_a_plain_model`]), with an admission whose one
-/// load limit reads what each worker was sent and what its report says
-/// waits at it, under an age limit of reports that no case reaches.
+/// These cases stay within the report age limit.
 fn beside_a_load_limit_of_reports() -> PolicySpec {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
@@ -1427,8 +1275,7 @@ fn beside_a_load_limit_of_reports() -> PolicySpec {
     document
 }
 
-/// One request of the model `plain` placed over `list` and sent: whether
-/// its placement owed an event.
+/// Returns whether the plain placement owed an event.
 fn plain_sent(engine: &'static InProcess, list: &PublishedList) -> bool {
     let request = PlaceRequest {
         priority: -100,
@@ -1440,21 +1287,14 @@ fn plain_sent(engine: &'static InProcess, list: &PublishedList) -> bool {
     owed
 }
 
-/// One request of the admission's own model placed over `list` and given
-/// up ahead of its send: its list is named to the model's pool.
+/// Name the list's workers to the pool without dispatching a request.
 fn judged_over(engine: &'static InProcess, list: &PublishedList) {
     let request = request(-100, 0, WorkerLists::Single(list.lent()));
     drop(engine.place(&request).expect("a placement"));
 }
 
-/// The bound of a place that owes no send, at a pool's first request. Two
-/// plain requests are placed and sent ahead of it: no pool named a worker
-/// of their list, so they owe none, and the load limit that then takes
-/// those workers is short by the two. A plain request placed behind it owes
-/// its send, and the load limit holds that one at once. A report of each
-/// worker sampled behind the sends states all three: the count lets its one
-/// go there, and from there the load limit reads what a load limit that had
-/// counted every send reads.
+/// Reports from both workers sampled after all three sends cover the two early sends and
+/// retire the one already counted.
 #[tokio::test(start_paused = true)]
 async fn a_send_ahead_of_its_pools_first_request_is_stated_by_its_workers_report() {
     let engine = hosted(&beside_a_load_limit_of_reports());
@@ -1493,12 +1333,8 @@ async fn a_send_ahead_of_its_pools_first_request_is_stated_by_its_workers_report
     task.abort();
 }
 
-/// The bound at a registration. A worker that registers stands in its
-/// host's next lists. Until a request of the admission's model names it to
-/// its pool, a plain place over a list that shares no other worker with a
-/// pool owes no send: the load limit that then takes the worker is short by its
-/// send, until its report states it. From the pool's request on the list
-/// names a worker of a pool, and each place over it owes its send.
+/// Until the pool names the new worker, a plain pick still owes no send if its list shares
+/// no other worker with a pool.
 #[tokio::test(start_paused = true)]
 async fn a_send_to_a_worker_ahead_of_its_pools_next_request_is_stated_by_its_report() {
     let engine = hosted(&beside_a_load_limit_of_reports());
@@ -1515,8 +1351,6 @@ async fn a_send_to_a_worker_ahead_of_its_pools_next_request_is_stated_by_its_rep
         let workers = places.iter().map(|&at| Arc::clone(&all[at]));
         PublishedList::new(workers.collect())
     };
-    // The first worker serves the admission's model and the second the
-    // plain one: the two lists share no worker.
     let (pooled, plain) = (listing(&[0]), listing(&[1]));
     judged_over(engine, &pooled);
     assert!(!plain_sent(engine, &plain), "a list of no pool's worker");
@@ -1524,8 +1358,7 @@ async fn a_send_to_a_worker_ahead_of_its_pools_next_request_is_stated_by_its_rep
     let (pooled, plain) = (listing(&[0, 2]), listing(&[1, 2]));
     let early = [plain_sent(engine, &plain), plain_sent(engine, &plain)];
     assert_eq!(early, [false; 2], "no pool named the new worker");
-    // The pool's next request names the new worker to it: one of the two
-    // sends went to that worker, by the rotation's turns.
+    // Round robin sends one of the two early requests to the new worker.
     judged_over(engine, &pooled);
     assert_eq!(
         load_limits_of(engine),
@@ -1544,15 +1377,8 @@ async fn a_send_to_a_worker_ahead_of_its_pools_next_request_is_stated_by_its_rep
     task.abort();
 }
 
-/// The bound at a pushed document that brings a stage that reads a count
-/// of sends. Each count of the pushed engine goes on from what the standing
-/// counts hold, and under a document whose counts served its load limits alone
-/// those hold no send of a place that owed none. So the stage reads such a
-/// worker short by its sends in flight at the push: of the two sends here,
-/// one placed ahead of the pool's first request and one behind it, the
-/// counts hold the second alone. A report of the worker sampled behind the
-/// sends states both, and a count's read of that row lets its send go: from
-/// there the stage reads what it would have read.
+/// The new stage inherits only sends the previous counts held. It misses unowed sends in
+/// flight until it reads a report sampled after them.
 #[test]
 fn a_stage_that_a_pushed_document_brings_reads_no_send_that_owed_none() {
     use crate::engine::{records::worker_id, view::LoadRow};
@@ -1562,7 +1388,6 @@ fn a_stage_that_a_pushed_document_brings_reads_no_send_that_owed_none() {
     assert!(!plain_sent(engine, &members), "no pool named its worker");
     judged_over(engine, &members);
     assert!(plain_sent(engine, &members), "a pool names its workers");
-    // The pushed document draws two rows by what each was sent.
     let load_limits =
         json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let pushed = beside_a_plain_model(admitting(stock("power_of_two"), 2, load_limits));
@@ -1573,8 +1398,7 @@ fn a_stage_that_a_pushed_document_brings_reads_no_send_that_owed_none() {
         !words.first_ask.sends_serve_load_limits,
         "a stage reads a count of sends"
     );
-    // What each count in force reads over the list, of rows whose reports
-    // were sampled at `sampled` on the engine's clock: no report at `None`.
+    // `sampled` uses the engine clock in microseconds. `None` means no report.
     let read = |sampled: Option<u64>| {
         let document = engine.in_force();
         let counts = document.spec.engine().sent_credits.iter();
@@ -1600,13 +1424,8 @@ fn a_stage_that_a_pushed_document_brings_reads_no_send_that_owed_none() {
     assert_eq!(held, vec![0; held.len()], "the report states both sends");
 }
 
-/// A spec whose counts of sends serve its load limits alone writes no time
-/// limit of a send. A profile that writes `sent_ttl_ms` is refused unless
-/// one of its stages reads the count, and a stage that reads it keeps every
-/// owed send (`FirstAsk::sends_serve_load_limits` says no). So a send that
-/// such a spec's load limit counts ends at a report of its worker, and at
-/// no instant of its own: the bound of a place that owes no send names that
-/// report and no time limit.
+/// `sent_ttl_ms` requires a stage in that profile to read the count. When only load limits
+/// read it, a worker report bounds the gap for unowed sends.
 #[test]
 fn a_spec_whose_counts_serve_its_load_limits_alone_writes_no_time_limit_of_a_send() {
     let mut document = beside_a_load_limit_of_sends(1);
@@ -1619,19 +1438,8 @@ fn a_spec_whose_counts_serve_its_load_limits_alone_writes_no_time_limit_of_a_sen
     assert!(why.contains("sent_ttl_ms"), "{why}");
 }
 
-/// Under such a document the placing call asks a plain single request's
-/// place first, ahead of the request's maker: one pick decides the plain
-/// model's place, and the request of the admission's own binding is made.
-/// A plain request of the model with no admission is answered by that
-/// pick: the rotation's turns and no judgment. Its placement owes its
-/// send once a pool of the admission's load limits named a worker of its list,
-/// and none ahead of that: no load limit reads a send over such a list
-/// (`FirstAsk::sends_serve_load_limits`). A request of the admission's own
-/// binding has no pick by its list's word: it is asked its decision
-/// behind that word, and judged once. A plain request whose pick keeps
-/// nobody is asked its decision too, which sheds it as a decision asked
-/// first does. The admission's document alone names no place one pick
-/// decides, and asks a decision first.
+/// The plain pick can bypass request construction. The admitted model needs a decision,
+/// as does a plain pick that finds no worker.
 #[test]
 fn a_place_beside_another_bindings_admission_is_asked_ahead_of_its_maker() {
     use crate::engine::{decision::ShedReason, in_process::document::SingleFirst, Unplaced};
@@ -1652,8 +1460,6 @@ fn a_place_beside_another_bindings_admission_is_asked_ahead_of_its_maker() {
     let mut went = [0_u64; 4];
     for _ in 0..8 {
         let placement = engine.place(&plain()).expect("a placement");
-        // No pool of the admission's load limits named a worker of the list
-        // yet: a send over it moves no load limit, and none is owed.
         assert!(!placement.owes_events(), "no send is owed");
         let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
         let at = list.iter().position(taken);
@@ -1665,12 +1471,9 @@ fn a_place_beside_another_bindings_admission_is_asked_ahead_of_its_maker() {
     assert!(judged.is_ok(), "the admission's own request is placed");
     let (passed, would_hold) = counted(engine, Some(-100));
     assert_eq!(passed + would_hold, 1, "one decision, one judgment");
-    // That request's list staffs the load limits: its workers stand in a pool,
-    // and the next pick over the list owes its send.
     let placement = engine.place(&plain()).expect("a placement");
     assert!(placement.owes_events(), "a send is owed");
     drop(placement);
-    // No worker is ready: the pick keeps nobody, and its decision sheds.
     for worker in list.iter() {
         worker.set_status(WorkerStatus::NotReady);
     }
@@ -1683,18 +1486,13 @@ fn a_place_beside_another_bindings_admission_is_asked_ahead_of_its_maker() {
     assert_eq!(engine.place(&plain()).err(), Some(shed));
 }
 
-/// A request that states a route's rule is asked a decision first, and
-/// that decision's pass picks its place. The place owes its send as the
-/// pick ahead of a request's maker does: none over a list that shares no
-/// worker with a pool of a load limit, and one once a pool took a worker of the
-/// list.
+/// A route rule forces a decision first, even when its pass can pick the place.
 #[test]
 fn a_pick_inside_a_decision_owes_its_send_once_a_pool_names_its_list() {
     let engine = hosted(&beside_a_load_limit_of_sends(1));
     assert!(engine.loaded().document.first_ask.sends_serve_load_limits);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // A rule that takes every worker: its request is asked a decision.
     let admits = |_: &dyn Worker| true;
     let ruled = || PlaceRequest {
         priority: -100,
@@ -1708,15 +1506,8 @@ fn a_pick_inside_a_decision_owes_its_send_once_a_pool_names_its_list() {
     assert!(later.owes_events(), "a send is owed");
 }
 
-/// A list whose first request is of the admission's own binding keeps the
-/// word that no pick decides that model's place. The call reads the kind
-/// of that word first, and asks each later request of the list its
-/// decision behind it, where the request's model is compared with the
-/// word's. A request of the admission's binding is decided and judged
-/// once, as the list's first was. A plain request of the model with no
-/// admission, lent the same list, is not the word's: the document answers
-/// it, one pick decides its place, and its placement owes its send. A
-/// request that states a route's rule is asked as under any document.
+/// A cached no-pick result applies only to its model. A different model on the same list
+/// consults the spec and may still use one pick.
 #[test]
 fn a_list_whose_word_names_no_pick_is_asked_a_decision_by_that_words_model_alone() {
     use crate::engine::in_process::document::SingleFirst;
@@ -1728,8 +1519,6 @@ fn a_list_whose_word_names_no_pick_is_asked_a_decision_by_that_words_model_alone
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = || WorkerLists::Single(members.lent());
-    // The list's first request is the admission's own: its word names no
-    // pick, and each request behind it is judged once.
     for asked in 1..=3 {
         let judged = engine.place(&request(-100, 0, lists()));
         assert!(judged.is_ok(), "the admission's own request is placed");
@@ -1751,7 +1540,6 @@ fn a_list_whose_word_names_no_pick_is_asked_a_decision_by_that_words_model_alone
     assert_eq!(went, [2; 4], "the rotation's turns");
     let (passed, would_hold) = counted(engine, Some(-100));
     assert_eq!(passed + would_hold, 3, "no plain request is judged");
-    // A rule that takes every worker: its request is asked a decision.
     let admits = |_: &dyn Worker| true;
     let ruled = PlaceRequest {
         admits: Some(&admits),
@@ -1760,14 +1548,8 @@ fn a_list_whose_word_names_no_pick_is_asked_a_decision_by_that_words_model_alone
     assert!(engine.place(&ruled).is_ok(), "a request that states a rule");
 }
 
-/// A route's rule that refuses the pick of such a place, under a picker
-/// that keeps no order. The request states a rule, so it is asked a
-/// decision first, and that decision's pass picks its place. The worker
-/// the rule refuses joins the ones the call missed, the rule is asked of
-/// the list, and the call's next ask is a whole decision among the workers
-/// the rule takes. That decision keeps its lease beside the admission. So
-/// the placement stands on a worker the rule takes, under a lease, and the
-/// load limit holds its one send: the refused pick owed none.
+/// With an unordered picker, a rejected worker joins the misses. The retry makes a full
+/// decision over workers the rule accepts. Only the leased placement owes a send here.
 #[test]
 fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decision() {
     use crate::engine::records::worker_id;
@@ -1780,8 +1562,7 @@ fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decisi
     let members = PublishedList::new(Arc::clone(&list));
     let lists = || WorkerLists::Single(members.lent());
     let ids = || engine.leases.0.load(Ordering::Relaxed);
-    // The rule refuses the first worker it is asked of, whichever the draw
-    // names, and takes every other.
+    // Reject whichever worker the random draw names first.
     let refused = OnceLock::new();
     let admits = |worker: &dyn Worker| {
         let id = worker_id(worker);
@@ -1798,7 +1579,6 @@ fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decisi
     let taken = worker_id(placement.worker.as_ref());
     assert_ne!(taken, turned, "a worker the rule takes");
     assert!(ids() > before, "the decision behind the miss is leased");
-    // A request of the held band is judged: its list staffs the load limits.
     let judged = engine.place(&request(-100, 0, lists()));
     assert!(judged.is_ok(), "the admission's own request is placed");
     assert_eq!(load_limits_of(engine), [(0.0, 400.0, 4)]);
@@ -1806,19 +1586,11 @@ fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decisi
     assert_eq!(load_limits_of(engine), [(1.0, 400.0, 4)], "the one send");
 }
 
-/// A load limit that reads the tokens left to prefill holds the send that a
-/// placement owes under no lease, by its worker, as a load limit of whole sends
-/// does. The place one pick decides states no holding, so its send counts
-/// its whole prompt, and so does the dispatch of the request that the
-/// admission's own binding leases.
-///
-/// The document's counts of sends serve its load limits alone, so the plain
-/// request is placed behind the pool's first request, whose list names
-/// the workers: a place decided ahead of that request owes no send.
+/// The plain pick reports no cached share, so its send counts the whole prompt like the
+/// leased dispatch here.
 #[test]
 fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill() {
     use crate::engine::Prompt;
-    // Two workers of 4,096 tokens each: the load limit's ceiling is 8,192.
     let load_limits =
         json!({ "single": [{ "limit": 4096, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     let document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
@@ -1837,8 +1609,6 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
         tokens: Some(&ids),
         ..Prompt::NONE
     };
-    // A request of the held band is judged: its list staffs the load limits,
-    // and names the list's workers from here on.
     let held = PlaceRequest {
         prompt,
         ..request(-100, 0, lists())
@@ -1866,12 +1636,8 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
     );
 }
 
-/// Two requests of one text of 4,096 tokens under an engine of its own,
-/// each behind its send: a request of the held band, leased, and a request
-/// of the plain model, whose send is owed under no lease. The string tree
-/// that the host lends holds the text whole for the worker that the leased
-/// request went to, and the owed pick states so of that worker. `then` is
-/// handed the engine, the leased placement and the owed one.
+/// Pass both sent placements to `then`, leased first. The host's string tree records the
+/// leased worker as holding the entire text when the unleased pick reads it.
 fn owed_behind_a_leased_send_of_text(
     then: impl FnOnce(&'static InProcess, Placement<'_>, Placement<'_>),
 ) {
@@ -1879,7 +1645,6 @@ fn owed_behind_a_leased_send_of_text(
         in_process::single::tests::{lending_text, Words},
         Prompt,
     };
-    // Two workers of 8,192 tokens each: the load limit's ceiling is 16,384.
     let load_limits =
         json!({ "single": [{ "limit": 8192, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     let document = beside_a_plain_model(admitting(stock("cache_aware"), 1, load_limits));
@@ -1896,8 +1661,6 @@ fn owed_behind_a_leased_send_of_text(
         entry: Some(&entry),
         ..Prompt::NONE
     };
-    // A request of the held band is judged: its list staffs the load limits.
-    // Nobody holds its text, and the tree holds it for its worker from here.
     let leased = PlaceRequest {
         prompt,
         ..request(-100, 0, lists())
@@ -1917,12 +1680,8 @@ fn owed_behind_a_leased_send_of_text(
     then(engine, leased, owed);
 }
 
-/// Such a send of text alone counts on that load limit by its text's bytes
-/// over four, less what its pick states that its worker holds. The string
-/// tree its host lends holds the text whole for the worker that a leased
-/// request of it went to. So the owed send counts the floor of the count
-/// that the load limit reads, and the engine's upkeep reads the same of
-/// that count.
+/// For text alone here, `sent.uncached_tokens` subtracts cached tokens from the estimate.
+/// A full hit still counts the floor, including after upkeep.
 #[test]
 fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
     owed_behind_a_leased_send_of_text(|engine, _leased, _owed| {
@@ -1933,12 +1692,8 @@ fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
     });
 }
 
-/// The end of such a send gives back what the send put in. The spec's
-/// count credits a send's remainder, and the owed send stated the share
-/// its pick read: it counted the floor, and its end takes the floor out.
-/// Behind that end the load limit reads the leased request's send alone,
-/// ahead of any report: the send and its end read the same share. The
-/// leased request's own end then leaves the load limit empty.
+/// The end must use the same cached share as dispatch to return exactly the floor before
+/// any report arrives.
 #[test]
 fn the_end_of_a_send_of_text_owed_under_no_lease_gives_back_what_it_counted() {
     owed_behind_a_leased_send_of_text(|engine, leased, owed| {
