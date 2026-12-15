@@ -1,0 +1,29 @@
+# One worker may carry one request. Each band has a queue of one: band 0
+# waits one second, the band of 100 a minute. A caller may ask up to 100.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+tenants:
+  "*": { max_priority: 100 }
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: 0
+          size: 1
+          timeout_ms: 1000
+        - size: 1
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

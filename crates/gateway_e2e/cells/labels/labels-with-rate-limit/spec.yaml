@@ -1,0 +1,19 @@
+# One budget of 3 requests a minute for the whole admission, enforced,
+# charged under a binding held to the workers that state 65536.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536]
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 3
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: default
+    admission: rpm
