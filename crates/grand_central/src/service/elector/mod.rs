@@ -453,6 +453,9 @@ pub struct Elector {
     /// Whether this run's last take replaced a record another replica wrote, and if so
     /// whether this replica's standby was synced, as that take judged it.
     took_over: Option<bool>,
+    /// Whether another replica wrote the last record this run read that named a writer. A
+    /// lost or emptied record keeps the answer.
+    read_other_record: bool,
     /// Whether this run's last step waited out a release for its sync alone.
     waits_out_of_sync: bool,
     pace: Option<Pace>,
@@ -550,6 +553,7 @@ impl Elector {
             take_in_doubt: false,
             took_unsynced: false,
             took_over: None,
+            read_other_record: false,
             waits_out_of_sync: false,
             pace: None,
             clock_wait: None,
@@ -652,8 +656,8 @@ impl Elector {
         self.took_unsynced
     }
 
-    /// `Some(synced)` where this run's last take replaced an earlier holder's record. A
-    /// replica that runs no standby is not synced.
+    /// `Some(synced)` where this run's last take replaced a record another replica wrote.
+    /// A replica that runs no standby is not synced.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn took_over(&self) -> Option<bool> {
         self.took_over
@@ -1032,19 +1036,19 @@ impl Elector {
         Ok(self.lose(mine.term, current.filter(|record| record != mine)))
     }
 
-    /// Whether the record a take replaces had a holder other than this replica. A lost
-    /// record had the holder of the last take this run saw held.
-    fn replaces_another(&self, current: Option<&LeaseRecord>, lost: bool) -> bool {
-        let (held, by) = match current {
-            _ if lost => (true, self.held_take.as_ref().map(|(take, ..)| &take.holder)),
-            Some(record) if !record.is_released() => (true, Some(&record.holder)),
-            Some(record) => (
-                record.term > 0,
-                record.released_by.as_ref().map(|(holder, _)| holder),
-            ),
-            None => (false, None),
-        };
-        held && by != Some(&self.identity)
+    /// Whether this replica wrote `record`: its holder, or the replica a release names. A release
+    /// naming none is this replica's if it ends the last take this run saw held.
+    fn wrote(&self, record: &LeaseRecord) -> bool {
+        match &record.released_by {
+            _ if !record.is_released() => record.holder == self.identity,
+            Some((holder, _)) => *holder == self.identity,
+            None => {
+                self.last_held.is_some_and(|(term, _)| term == record.term)
+                    && self.held_take.as_ref().is_some_and(|(take, ..)| {
+                        take.holder == self.identity && take.stamp == record.acquired_at_micros
+                    })
+            }
+        }
     }
 
     fn gone(&self, current: Option<&LeaseRecord>) -> Option<(u64, Duration)> {
@@ -1059,6 +1063,10 @@ impl Elector {
     /// keeps its first sight time.
     #[inline(always)]
     fn observe(&mut self, current: Option<&LeaseRecord>, now: Instant) {
+        // An emptied record names no writer: the one before it stays the last read.
+        if let Some(record) = current.filter(|record| record.term > 0 || !record.is_released()) {
+            self.read_other_record = !self.wrote(record);
+        }
         if self.gone(current).is_some() {
             self.gone_since.get_or_insert(now);
         } else {
@@ -1437,9 +1445,7 @@ impl Elector {
         // A refused write cannot land, so an earlier attempt that still may keeps its judgement.
         if !landed && !matches!(written, Ok(ConditionalWriteOutcome::Moved)) {
             self.took_unsynced = unsynced;
-            self.took_over = self
-                .replaces_another(current.as_ref(), gone.is_some())
-                .then_some(sync == Some(false));
+            self.took_over = self.read_other_record.then_some(sync == Some(false));
         }
         let written = written.inspect_err(|_| self.attempted = Some(record.clone()))?;
         match written {
@@ -1453,6 +1459,7 @@ impl Elector {
                 // Invalidate the old leader's frames before updating the store and fence.
                 self.hold_take(record.take(), term, true, now);
                 self.gone_since = None;
+                self.read_other_record = false;
                 self.observed = Some(Observation {
                     record: record.clone(),
                     since: now,

@@ -83,7 +83,7 @@ pub(crate) const REPLICATION_RESTORES_ASKED_TOTAL: &str =
     "smg_grand_central_replication_restores_asked_total";
 /// This replica's takes of a lease another replica wrote, by `synced`: its
 /// standby's sync as of first seeing that record or its loss, read at the take.
-/// No standby is not synced. A take of a lease nobody held, or of its own, is not counted.
+/// A replica that runs no standby counts as not synced. A take of a lease nobody held, or of its own, is not counted.
 pub(crate) const LEASE_TAKEOVERS_TOTAL: &str = "smg_grand_central_lease_takeovers_total";
 /// Load polls by the arbitration's decision (`mode`: `poll`, `fallback`,
 /// `suppressed`; a suppressed one made no call): one for each worker on a
@@ -555,7 +555,7 @@ impl Metrics {
         recorder.describe_counter(
             KeyName::from_const_str(LEASE_TAKEOVERS_TOTAL),
             None,
-            "Takes of the lease from another replica by this replica, by its standby's sync as of first seeing that replica's record or its loss, read at the take; no standby is not synced; a take of a lease nobody held, or of its own, is not counted".into(),
+            "Takes of the lease from another replica by this replica, by its standby's sync as of first seeing that replica's record or its loss, read at the take; a replica that runs no standby counts as not synced; a take of a lease nobody held, or of its own, is not counted".into(),
         );
         recorder.describe_counter(
             KeyName::from_const_str(LOAD_POLLS_TOTAL),

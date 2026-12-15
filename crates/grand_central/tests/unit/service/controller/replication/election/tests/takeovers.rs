@@ -1,5 +1,5 @@
-//! The takeovers the loop counts: a take of a record an earlier holder
-//! wrote, once, by whether this replica's standby was synced.
+//! The takeovers the loop counts: a take of a record another
+//! replica wrote, once, by whether this replica's standby was synced.
 
 use super::*;
 

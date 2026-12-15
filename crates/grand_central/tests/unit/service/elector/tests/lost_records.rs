@@ -536,6 +536,117 @@ fn a_take_counts_as_a_takeover_only_over_a_record_another_replica_wrote() {
 }
 
 #[test]
+fn a_take_counts_only_when_the_last_record_read_was_another_replicas() {
+    // The writer of the last record this run read decides, whatever has
+    // become of the record since: lost, emptied, or cleared in place.
+    type Change = fn(&MemoryLease, &LeaseRecord, &mut Elector, Instant);
+    fn overwrite(lease: &MemoryLease, held: &LeaseRecord, record: &LeaseRecord) {
+        let mut hand = lease.clone();
+        assert_eq!(
+            hand.write(Some(held), record).expect("a write"),
+            ConditionalWriteOutcome::Done
+        );
+    }
+    let cases: [(&str, Change, Option<bool>); 5] = [
+        ("lost", |lease, _, _, _| lease.lose(), None),
+        (
+            "emptied",
+            |lease, held, _, _| overwrite(lease, held, &LeaseRecord::default()),
+            None,
+        ),
+        (
+            "cleared in place",
+            |lease, held, _, _| {
+                let cleared = LeaseRecord {
+                    holder: String::new(),
+                    ..held.clone()
+                };
+                overwrite(lease, held, &cleared);
+            },
+            None,
+        ),
+        (
+            "released under a reused term by another replica",
+            |lease, held, _, _| {
+                let released = LeaseRecord {
+                    holder: String::new(),
+                    duration_ms: 0,
+                    acquired_at_micros: held.acquired_at_micros + 1,
+                    ..held.clone()
+                };
+                overwrite(lease, held, &released);
+            },
+            Some(false),
+        ),
+        (
+            "lost after another replica's release was read",
+            |lease, held, a, t0| {
+                let released = LeaseRecord {
+                    holder: String::new(),
+                    term: 2,
+                    duration_ms: 0,
+                    released_by: Some(("b@host:2".to_owned(), 2)),
+                    ..held.clone()
+                };
+                overwrite(lease, held, &released);
+                a.tick(t0 + S / 2).expect("read the release");
+                lease.lose();
+            },
+            Some(false),
+        ),
+    ];
+    for (name, change, counted) in cases {
+        let lease = MemoryLease::new();
+        let mut a = candidate(&lease, "a@host:1");
+        let t0 = Instant::now() + AHEAD;
+        a.lead_at(t0);
+        let held = a.observed().expect("the holder's record").clone();
+        change(&lease, &held, &mut a, t0);
+        assert!(takes_within_minutes(&mut a, t0 + S), "{name}");
+        assert_eq!(a.took_over(), counted, "{name}");
+    }
+}
+
+#[test]
+fn a_take_after_another_replicas_release_vanished_while_waiting_counts() {
+    // A run that never held saw the release and waited for its standby's sync.
+    let released = LeaseRecord {
+        term: 3,
+        acquired_at_micros: 1,
+        renewed_at_micros: 2,
+        duration_ms: 1_000,
+        released_by: Some(("x@host:8".to_owned(), 3)),
+        ..LeaseRecord::default()
+    };
+    for emptied in [false, true] {
+        let mut lease = MemoryLease::new();
+        assert_eq!(
+            lease.write(None, &released).expect("a write"),
+            ConditionalWriteOutcome::Done
+        );
+        let mut b = candidate(&lease, "b@host:2");
+        b.unsynced_at(|_| Some(true));
+        let t0 = Instant::now() + AHEAD;
+        assert!(!matches!(
+            b.tick(t0).expect("read the release"),
+            TickOutcome::Acquired { .. }
+        ));
+        if emptied {
+            assert_eq!(
+                lease
+                    .write(Some(&released), &LeaseRecord::default())
+                    .expect("a write"),
+                ConditionalWriteOutcome::Done
+            );
+        } else {
+            lease.lose();
+        }
+        assert!(takes_within_minutes(&mut b, t0 + S), "emptied: {emptied}");
+        assert_eq!(b.took_over(), Some(false), "emptied: {emptied}");
+    }
+}
+
+#[test]
 fn a_take_of_the_lease_this_replica_released_is_no_takeover() {
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
