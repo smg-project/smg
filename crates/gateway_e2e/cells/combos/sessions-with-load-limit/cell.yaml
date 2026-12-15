@@ -34,8 +34,11 @@ script:
       open: true
       headers: { x-session-id: talk-1 }
       body: { model: mock-model, max_tokens: 20, messages: [{ role: user, content: hello }] }
-  # The engine's own count, not the worker's report, is what the limit
-  # judges: both workers full, then b has room again while `first` runs.
+  # The key is in the session table from `first`, not from `second`.
+  - until:
+      metric: { name: smg_manual_policy_cache_entries, is: 1 }
+  # a is full by the engine's count of its send, before its report shows
+  # `first`; b by its stated load. Then b has room again while `first` runs.
   - until:
       metric:
         name: smg_policy_admission_load_limit_use_ratio

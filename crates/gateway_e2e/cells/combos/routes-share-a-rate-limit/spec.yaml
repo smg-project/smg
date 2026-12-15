@@ -7,7 +7,7 @@ profiles:
 admissions:
   rpm:
     rate_limits:
-      - by: admission
+      - shared: true
         requests_per_minute: 3
         mode: enforce
 bindings:

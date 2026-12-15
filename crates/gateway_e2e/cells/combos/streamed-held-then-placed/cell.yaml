@@ -44,6 +44,8 @@ expect:
       of: streamed
       status: 200
       worker: { a: 1 }
+      headers:
+        content-type: "text/event-stream"
   - received: { a: 3 }
   - metric:
       name: smg_policy_admission_requests_total

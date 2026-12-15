@@ -1,4 +1,4 @@
-shows: The worker with no queue but its KV cache over the overload threshold is vetoed, so the next least loaded worker takes every request.
+shows: The least loaded worker, its KV cache over the overload threshold, is vetoed, so the next least loaded worker takes every request.
 
 gateway:
   # The threshold is low enough that least-load's own KV penalty does not
@@ -11,18 +11,23 @@ workers:
   - name: c
 
 script:
+  # Until the load limit counts the workers: see the README (#11676).
+  - send: { as: prime, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0 }
   # a runs the least but its cache is over the threshold; c runs far more
   # than b.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.6 } }
   - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0, token_usage: 0.1 } }
   - state_load: { worker: c, load: { num_running_reqs: 30, num_waiting_reqs: 0, token_usage: 0.1 } }
-  # The report that counts one running request states the cache too.
+  # The gateway shows a report before the engine reads it. Only all three
+  # reports sum to 33 of 3 * 64, and the veto is the gateway's own.
   - until:
-      report_read: { worker: a, running: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.171875 }
   - until:
-      report_read: { worker: b, running: 2 }
-  - until:
-      report_read: { worker: c, running: 30 }
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
   - send: { as: chats, count: 6 }
 
 expect:
@@ -31,10 +36,12 @@ expect:
   # c 15.4 s. Without the veto a is the first pick, and each chat booked
   # against its worker until the next report sends about half to a.
   - answers:
+      of: prime
+      status: 200
+  - answers:
       of: chats
       status: 200
       worker: { b: 6 }
-  - received: { a: 0, b: 6, c: 0 }
   - metric:
       name: smg_workers_overloaded
       labels: { model: mock-model }

@@ -32,10 +32,12 @@ expect:
       only: 429
       status: 429
       code: policy_rate_limit_exceeded
-  # The Messages route answers in its own error shape, which carries no code.
+  # A Messages error body carries no `code`: its header names it.
   - answers:
       of: messages
       status: 429
+      headers:
+        x-smg-error-code: "policy_rate_limit_exceeded"
   - received: { a: 3 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
