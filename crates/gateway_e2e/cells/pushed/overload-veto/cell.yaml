@@ -10,6 +10,8 @@ script:
   # Eight waiting requests reach the default --worker-overload-waiting-requests.
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
+      report_read: { worker: a, waiting: 8 }
+  - until:
       metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
   - send: { as: vetoed, count: 6 }
 

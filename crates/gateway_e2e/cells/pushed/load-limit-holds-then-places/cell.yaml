@@ -12,6 +12,8 @@ script:
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
   - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      report_read: { worker: a, running: 1 }
   # The engine takes each report on a task of its own: wait until it counts this one.
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
@@ -20,6 +22,8 @@ script:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
   # Only this record frees the limit: the worker runs nothing else.
   - state_load: { worker: a, load: { num_running_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0 }
   - until:
       metric:
         name: smg_policy_admission_tickets_total
