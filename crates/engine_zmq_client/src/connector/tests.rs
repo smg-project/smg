@@ -1257,6 +1257,29 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     drop(a);
     engines[0].recv().await.unwrap();
 
+    // A zero-KV waiting snapshot AND an older completion carrying `(0, 0)` with
+    // `kv=0.0` (even while an unhanded reservation is pending) must neither
+    // erase A's transfer marker nor falsely confirm idle on reservation rollback.
+    let engine_id = engines_id(&client, 0);
+    let _ = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 1,
+                kv_cache_usage: 0.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.0,
+    )
+    .await;
+    // Reusing the unreconciled aborted prefill's ID for an ordinary unhanded
+    // reservation must not let A's racing Mooncake completion lose its pin.
+    client.inner.select_engine(Some(0), "pd-a", false).unwrap();
     let b_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
         outputs: vec![EngineCoreOutput {
@@ -1268,7 +1291,7 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
         scheduler_stats: Some(SchedulerStats {
             num_running_reqs: 0,
             num_waiting_reqs: 0,
-            kv_cache_usage: 0.50,
+            kv_cache_usage: 0.0,
             ..Default::default()
         }),
         ..Default::default()
@@ -1278,6 +1301,21 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
         .await
         .unwrap();
     while b.next().await.is_some() {}
+    // Roll back the unhanded ordinary retry before checking A's completion:
+    // the older `(0, 0)` batch must not have deferred idle confirmation.
+    client.inner.release_one(&engine_id, "pd-a", false);
+    assert_eq!(
+        client
+            .engine_load(0)
+            .expect("older (0, 0) must not confirm idle on rollback")
+            .active_kv_usage,
+        None,
+        "an older (0, 0) completion must not reconcile a newer abort or defer idle confirmation"
+    );
+    // Reserve the unreconciled ID again (unhanded) right before A's late
+    // Mooncake completion arrives: A's completion must still pin KV and leave
+    // the unhanded retry intact.
+    client.inner.select_engine(Some(0), "pd-a", false).unwrap();
 
     // Now A's racing normal Mooncake completion (without kv_transfer_params)
     // arrives: its marker must still be present and pin KV occupancy.
@@ -1308,6 +1346,15 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
         a_done.active_kv_usage, None,
         "an older completion must not erase a cancelled prefill's transfer marker"
     );
+    // The unhanded retry must still sit in `inflight` untouched; roll it back.
+    assert!(client
+        .inner
+        .routing
+        .lock()
+        .ranks
+        .get(&0)
+        .is_some_and(|r| r.inflight.contains_key("pd-a")));
+    client.inner.release_one(&engine_id, "pd-a", false);
 
     // Clear the pin via zero occupancy, then test ID reuse after a `(0, 0)`
     // idle report leaves a stale transfer_backed_aborts entry behind.
@@ -1381,6 +1428,56 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
             .active_kv_usage,
         Some(0.0),
         "reusing an aborted prefill's ID for an ordinary request must not pin KV"
+    );
+
+    // Positive check: a request selected strictly after a transfer-backed abort
+    // finishes and clears `transfer_backed_aborts`.
+    let cancelled2 = client
+        .submit(pd_prefill_request("pd-clear", 0))
+        .await
+        .unwrap();
+    engines[0].recv_request().await.unwrap();
+    drop(cancelled2);
+    engines[0].recv().await.unwrap();
+    let mut newer = client
+        .submit(request_for("newer-after-pd", 0))
+        .await
+        .unwrap();
+    engines[0].recv_request().await.unwrap();
+    let newer_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "newer-after-pd".into(),
+            new_token_ids: vec![8],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.34,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&newer_done).unwrap())])
+        .await
+        .unwrap();
+    while newer.next().await.is_some() {}
+    assert!(
+        client
+            .inner
+            .routing
+            .lock()
+            .ranks
+            .get(&0)
+            .is_some_and(|r| r.transfer_backed_aborts.is_empty()),
+        "a causally newer completion must clear transfer_backed_aborts"
+    );
+    assert_eq!(
+        client.engine_load(0).expect("cleared").active_kv_usage,
+        Some(0.0)
     );
 }
 
@@ -1562,6 +1659,274 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         after_ovf.active_kv_usage,
         Some(0.0),
         "explicit (0, 0) idle snapshot clears overflowed pending_aborts once all are queued"
+    );
+
+    // A cancelled explicit `abort` (dropped before `await_writes` completes)
+    // still stamps a finite `abort_seq` on FIFO enqueue so a later `(0, 0)`
+    // snapshot reconciles it.
+    let stalled = client
+        .submit(request_for("abort-timeout", 0))
+        .await
+        .unwrap();
+    engines[0].recv_request().await.unwrap();
+    {
+        let abort_fut = client.abort(&engine_id, "abort-timeout");
+        tokio::pin!(abort_fut);
+        assert!(
+            abort_fut.as_mut().now_or_never().is_none(),
+            "explicit abort must suspend at await_writes on first poll"
+        );
+    }
+    assert!(
+        client
+            .inner
+            .routing
+            .lock()
+            .ranks
+            .get(&0)
+            .and_then(|r| r.pending_aborts.get("abort-timeout"))
+            .is_some_and(|p| p.abort_seq < u64::MAX),
+        "abort_seq must be finite right after FIFO enqueue even when abort is cancelled mid-await"
+    );
+    let _ = engines[0].recv_request().await.unwrap();
+    drop(stalled);
+    let after_timeout_abort = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.44,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.44,
+    )
+    .await;
+    assert_eq!(
+        after_timeout_abort.active_kv_usage,
+        Some(0.0),
+        "timed-out explicit abort still stamps abort_seq on FIFO enqueue and reconciles on (0, 0)"
+    );
+
+    // Fast completion racing `submit`'s `await_writes`: engine receives the
+    // Add frame and immediately sends a terminal output before `submit`
+    // returns; `mark_handed` ran before enqueue, so `inflight` retires cleanly
+    // and `active_kv_usage` becomes `Some(0.0)` with zero leaked slots.
+    let engine = &mut engines[0];
+    let (stream_res, ()) = tokio::join!(client.submit(request_for("fast-race", 0)), async {
+        engine.recv_request().await.unwrap();
+        let fast_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "fast-race".into(),
+                new_token_ids: vec![42],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.41,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        engine
+            .send_output(vec![Bytes::from(encode_msgpack(&fast_done).unwrap())])
+            .await
+            .unwrap();
+    });
+    let mut fast_stream = stream_res.unwrap();
+    while fast_stream.next().await.is_some() {}
+    assert!(
+        client
+            .inner
+            .routing
+            .lock()
+            .ranks
+            .get(&0)
+            .is_some_and(|r| r.inflight.is_empty()),
+        "fast completion racing await_writes must not leak an inflight entry"
+    );
+    assert_eq!(
+        client
+            .engine_load(0)
+            .expect("idle after fast race")
+            .active_kv_usage,
+        Some(0.0),
+        "fast completion racing await_writes must report zero active KV"
+    );
+}
+
+#[tokio::test]
+async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
+    use crate::protocol::{
+        sglang::{
+            output::BatchTokenIDSlimOutput,
+            request::{SglangRequest, TokenizedGenerateReqInput as SglangGenerateReq},
+            sampling::SamplingParams as SglangSamplingParams,
+            SglangProtocol,
+        },
+        tokenspeed::{
+            output::BatchTokenIDOutSlim,
+            request::TokenizedGenerateReqInput as TokenSpeedGenerateReq,
+            sampling::SamplingParams as TokenSpeedSamplingParams, TokenSpeedProtocol,
+        },
+    };
+
+    // Part 1: TokenSpeed (`stats_count_finishing() == true`) reconciles a
+    // pending abort on pre-commit `(1, 0)` ONLY when the finishing request was
+    // selected strictly after the abort was queued.
+    let (ts_client, mut ts_engine, _ts_ns) = connect_wire::<TokenSpeedProtocol>().await;
+    let ts_req = |rid: &str| TokenSpeedGenerateReq {
+        rid: rid.to_string(),
+        input_ids: vec![1, 2, 3],
+        sampling_params: TokenSpeedSamplingParams {
+            max_new_tokens: Some(4),
+            ..TokenSpeedSamplingParams::default()
+        },
+        stream: true,
+        ..TokenSpeedGenerateReq::default()
+    };
+    let ts_done = |rid: &str, used: u64| BatchTokenIDOutSlim {
+        rids: vec![rid.into()],
+        output_ids: vec![vec![9]],
+        finished_reasons: vec!["stop".into()],
+        prompt_tokens: vec![3],
+        completion_tokens: vec![1],
+        cached_tokens: vec![0],
+        output_token_logprobs_val: vec![vec![]],
+        output_token_logprobs_idx: vec![vec![]],
+        engine_index: 0,
+        num_running: 1,
+        num_waiting: 0,
+        kv_active_pages: used,
+        kv_total_pages: 100,
+        ..Default::default()
+    };
+
+    let mut before = ts_client.submit(ts_req("ts-before")).await.unwrap();
+    ts_engine.recv_request().await.unwrap();
+    let aborted = ts_client.submit(ts_req("ts-aborted")).await.unwrap();
+    ts_engine.recv_request().await.unwrap();
+    drop(aborted);
+    ts_engine.recv().await.unwrap();
+
+    // Pre-abort request finishing with pre-commit `(1, 0)` must NOT reconcile.
+    ts_engine
+        .send_output(vec![Bytes::from(
+            encode_msgpack(&ts_done("ts-before", 50)).unwrap(),
+        )])
+        .await
+        .unwrap();
+    while before.next().await.is_some() {}
+    assert_eq!(
+        ts_client.engine_load(0).expect("ts before").active_kv_usage,
+        None,
+        "pre-commit (1, 0) from a pre-abort request must not reconcile a newer abort"
+    );
+
+    // Post-abort request finishing with pre-commit `(1, 0)` MUST reconcile.
+    let mut after = ts_client.submit(ts_req("ts-after")).await.unwrap();
+    ts_engine.recv_request().await.unwrap();
+    ts_engine
+        .send_output(vec![Bytes::from(
+            encode_msgpack(&ts_done("ts-after", 48)).unwrap(),
+        )])
+        .await
+        .unwrap();
+    while after.next().await.is_some() {}
+    assert_eq!(
+        ts_client.engine_load(0).expect("ts after").active_kv_usage,
+        Some(0.0),
+        "pre-commit (1, 0) from a post-abort request reconciles pending_aborts on TokenSpeed"
+    );
+
+    // Part 2: SGLang (`load_stats_cache_window() == 60 ms`) blocks `(0, 0)`
+    // reconciliation inside the cache window and reconciles once past it.
+    let (sg_client, mut sg_engine, _sg_ns) = connect_wire::<SglangProtocol>().await;
+    let sg_req = SglangRequest::Generate(SglangGenerateReq {
+        rid: "sg-aborted".to_string(),
+        input_ids: vec![1, 2, 3],
+        sampling_params: SglangSamplingParams {
+            max_new_tokens: Some(4),
+            ..SglangSamplingParams::default()
+        },
+        stream: true,
+        ..SglangGenerateReq::default()
+    });
+    let sg_aborted = sg_client.submit(sg_req).await.unwrap();
+    sg_engine.recv_request().await.unwrap();
+    drop(sg_aborted);
+    sg_engine.recv().await.unwrap();
+
+    let sg_idle_batch = |used: u64| BatchTokenIDSlimOutput {
+        engine_index: 0,
+        num_running: 0,
+        num_waiting: 0,
+        kv_used_tokens: used,
+        kv_total_tokens: 100,
+        ..Default::default()
+    };
+    sg_engine
+        .send_output(vec![Bytes::from(
+            encode_msgpack(&sg_idle_batch(55)).unwrap(),
+        )])
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if sg_client
+                .engine_load(0)
+                .is_some_and(|l| (l.kv_cache_usage - 0.55).abs() < 1e-6)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        sg_client
+            .engine_load(0)
+            .expect("inside cache window")
+            .active_kv_usage,
+        None,
+        "cached (0, 0) tail within SGLang's 60 ms cache window must not reconcile"
+    );
+
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    sg_engine
+        .send_output(vec![Bytes::from(
+            encode_msgpack(&sg_idle_batch(52)).unwrap(),
+        )])
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if sg_client
+                .engine_load(0)
+                .is_some_and(|l| (l.kv_cache_usage - 0.52).abs() < 1e-6)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        sg_client
+            .engine_load(0)
+            .expect("past cache window")
+            .active_kv_usage,
+        Some(0.0),
+        "(0, 0) tail past SGLang's 60 ms cache window reconciles pending_aborts"
     );
 }
 

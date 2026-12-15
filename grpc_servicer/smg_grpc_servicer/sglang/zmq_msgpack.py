@@ -97,6 +97,8 @@ ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
 # slices and log progress rather than giving up early.
 INIT_TIMEOUT_MS = 600_000
 # How stale the piggybacked scheduler load may be (seconds).
+# Keep `SglangProtocol::load_stats_cache_window` in
+# `crates/engine_zmq_client/src/protocol/sglang/mod.rs` strictly above this interval.
 LOAD_TAIL_REFRESH_S = 0.05
 INIT_POLL_SLICE_MS = 30_000
 

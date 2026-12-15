@@ -517,6 +517,15 @@ enum AbortRecorded {
     Overflow,
 }
 
+/// Per-batch signals passed from `Dispatcher::route_batch` to `ClientInner::release_finished`.
+struct BatchAccounting {
+    engine_index: u32,
+    held: bool,
+    batch_retains_kv: bool,
+    raw_counts: Option<(u64, u64)>,
+    now: Instant,
+}
+
 /// Per-rank in-flight, abort, and idle-KV accounting inside `RoutingState`.
 #[derive(Default)]
 struct RankAccounting {
@@ -842,8 +851,8 @@ struct ClientInner<P: EngineProtocol> {
     /// `None` when the ranks step independently (dense DP, DP=1) and so never
     /// pause together.
     wave: Option<Mutex<u64>>,
-    /// Auto-abort channel fed by dropped streams and failed submit rollbacks.
-    abort_tx: mpsc::UnboundedSender<(EngineId, String, AbortRecorded)>,
+    /// Auto-abort channel fed by dropped streams.
+    abort_tx: mpsc::UnboundedSender<(EngineId, String)>,
     /// Issues utility call ids; the engine echoes one on its reply. Positive
     /// only: vLLM reserves negative ids for notices it sends unprompted.
     next_call_id: AtomicI64,
@@ -925,11 +934,19 @@ impl<P: EngineProtocol> ClientInner<P> {
                     })?;
                 let mut routing = self.routing.lock();
                 let rank_state = routing.ranks.entry(rank).or_default();
+                // If an earlier transfer-backed submission with this ID is still
+                // unreconciled, inherit its KV-retention flag fail-closed so a
+                // racing normal completion of the original prefill cannot lose
+                // its transfer pin.
+                let retains_kv = retains_kv_on_finish
+                    || (rank_state.transfer_backed_aborts.contains_key(request_id)
+                        && (rank_state.pending_aborts.contains_key(request_id)
+                            || rank_state.pending_aborts_overflow.is_some()));
                 let seq = rank_state.next_seq();
                 rank_state.inflight.insert(
                     request_id.to_string(),
                     InflightRequest {
-                        retains_kv: retains_kv_on_finish,
+                        retains_kv,
                         handed: false,
                         seq,
                     },
@@ -971,11 +988,15 @@ impl<P: EngineProtocol> ClientInner<P> {
                 let engine = &self.engines[position];
                 if let Some(index) = engine.engine_id.engine_index() {
                     let rank_state = ranks.entry(index).or_default();
+                    let retains_kv = retains_kv_on_finish
+                        || (rank_state.transfer_backed_aborts.contains_key(request_id)
+                            && (rank_state.pending_aborts.contains_key(request_id)
+                                || rank_state.pending_aborts_overflow.is_some()));
                     let seq = rank_state.next_seq();
                     rank_state.inflight.insert(
                         request_id.to_string(),
                         InflightRequest {
-                            retains_kv: retains_kv_on_finish,
+                            retains_kv,
                             handed: false,
                             seq,
                         },
@@ -1031,21 +1052,19 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// snapshot (`raw_counts == Some((0, 0))`) proves no in-flight or aborted
     /// requests remain active and no transfer-backed prefill still pins KV
     /// blocks.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal single-lock retirement step taking batch signals decoded by route_batch"
-    )]
     fn release_finished<'a>(
         &self,
-        engine_index: u32,
-        held: bool,
+        batch: BatchAccounting,
         finished: impl IntoIterator<Item = (&'a str, bool)>,
         nonterminal: impl IntoIterator<Item = &'a str>,
-        batch_retains_kv: bool,
-        raw_counts: Option<(u64, u64)>,
-        raw_kv_zero: bool,
-        now: Instant,
     ) {
+        let BatchAccounting {
+            engine_index,
+            held,
+            batch_retains_kv,
+            raw_counts,
+            now,
+        } = batch;
         let mut routing = self.routing.lock();
         let Some(rank) = routing.ranks.get_mut(&engine_index) else {
             if held && batch_retains_kv {
@@ -1078,10 +1097,15 @@ impl<P: EngineProtocol> ClientInner<P> {
         for (request_id, via_normal_completion) in finished {
             any_finished = true;
             rank.pending_aborts.remove(request_id);
-            let was_transfer_backed = match rank.inflight.remove(request_id) {
+            let handed_entry = if rank.inflight.get(request_id).is_some_and(|e| e.handed) {
+                rank.inflight.remove(request_id)
+            } else {
+                None
+            };
+            let was_transfer_backed = match handed_entry {
                 Some(entry) => {
-                    // The live submission owns this id; discard any stale
-                    // marker left by a prior cancelled submission of the same id.
+                    // The live handed submission owns this id; discard any stale
+                    // marker left by a prior reconciled submission of the same id.
                     rank.transfer_backed_aborts.remove(request_id);
                     finished_from_inflight = finished_from_inflight.saturating_add(1);
                     max_finished_seq =
@@ -1099,15 +1123,10 @@ impl<P: EngineProtocol> ClientInner<P> {
         }
         let handed_empty = !rank.inflight.values().any(|entry| entry.handed);
         let inflight_empty = rank.inflight.is_empty();
-        if raw_kv_zero {
-            rank.transfer_backed_aborts.clear();
-        }
         // Reconcile pending aborts only when no handed request remains in
         // flight, no pending abort produced nonterminal output in this batch,
         // and the engine's snapshot is idle past any backend load-tail cache
-        // window. Backends with post-commit counts (vLLM) or cached load tails
-        // (SGLang) require explicit `(0, 0)`; pre-commit backends (TokenSpeed)
-        // also accept counts <= handed finishes strictly newer than the abort.
+        // window and causally postdates the abort.
         let allowed_raw = if P::stats_count_finishing() {
             finished_from_inflight
         } else {
@@ -1120,8 +1139,10 @@ impl<P: EngineProtocol> ClientInner<P> {
             let can_clear_pending = |pending: &PendingAbort| {
                 pending.abort_seq < u64::MAX
                     && now.saturating_duration_since(pending.aborted_at) >= cache_window
-                    && (raw_counts == Some((0, 0))
-                        || max_finished_seq.is_some_and(|seq| seq > pending.abort_seq))
+                    && match max_finished_seq {
+                        Some(seq) => seq > pending.abort_seq,
+                        None => !any_finished && raw_counts == Some((0, 0)),
+                    }
             };
             rank.pending_aborts
                 .retain(|_, pending| !can_clear_pending(pending));
@@ -1133,10 +1154,9 @@ impl<P: EngineProtocol> ClientInner<P> {
                 rank.pending_aborts_overflow = None;
                 rank.overflow_unqueued = 0;
             }
-            // Retain transfer-backed abort markers until either `raw_kv_zero`
-            // (cleared above) or a request selected strictly after the abort
-            // was queued completes and leaves the rank idle (proving via FIFO
-            // input ordering that the engine already processed the abort).
+            // Retain unresolved transfer-backed abort markers until matching
+            // retirement or a causally newer completion proves via FIFO input
+            // ordering that the engine already processed the abort.
             if let Some(done_seq) = max_finished_seq {
                 rank.transfer_backed_aborts.retain(|_, pending| {
                     !(done_seq > pending.abort_seq
@@ -1294,6 +1314,7 @@ impl<P: EngineProtocol> ClientInner<P> {
     async fn send_add_to_engine(
         &self,
         engine_id: &EngineId,
+        request_id: &str,
         payload: Vec<u8>,
         aux_frames: Vec<Bytes>,
         owned_queue: bool,
@@ -1304,8 +1325,8 @@ impl<P: EngineProtocol> ClientInner<P> {
         });
         self.admit_add(bytes)?;
         if owned_queue {
-            self.queue_frame(
-                engine_id,
+            self.queue_frame_inner(
+                (engine_id, Some(request_id)),
                 P::add_frame(),
                 payload,
                 aux_frames,
@@ -1315,9 +1336,17 @@ impl<P: EngineProtocol> ClientInner<P> {
             at_send();
             return Ok(());
         }
-        let done = self.queue_write(engine_id, P::add_frame(), payload, aux_frames, Some(bytes))?;
+        let (done_tx, done_rx) = oneshot::channel();
+        self.queue_frame_inner(
+            (engine_id, Some(request_id)),
+            P::add_frame(),
+            payload,
+            aux_frames,
+            Some(done_tx),
+            Some(bytes),
+        )?;
         at_send();
-        self.await_writes([done]).await
+        self.await_writes([done_rx]).await
     }
 
     /// Admit an add-request of `bytes` to the input queue. Free while the
@@ -1463,6 +1492,25 @@ impl<P: EngineProtocol> ClientInner<P> {
         done: Option<oneshot::Sender<Result<()>>>,
         counted: Option<usize>,
     ) -> Result<()> {
+        self.queue_frame_inner(
+            (engine_id, None),
+            request_type,
+            payload,
+            aux_frames,
+            done,
+            counted,
+        )
+    }
+
+    fn queue_frame_inner(
+        &self,
+        (engine_id, handed_request_id): (&EngineId, Option<&str>),
+        request_type: Bytes,
+        payload: Vec<u8>,
+        aux_frames: Vec<Bytes>,
+        done: Option<oneshot::Sender<Result<()>>>,
+        counted: Option<usize>,
+    ) -> Result<()> {
         let bytes = aux_frames.iter().try_fold(payload.len(), |used, frame| {
             used.checked_add(frame.len())
                 .ok_or_else(|| Error::EngineInputBytesFull {
@@ -1481,6 +1529,15 @@ impl<P: EngineProtocol> ClientInner<P> {
                 usize::MAX
             },
         )?;
+        // Mark the reservation handed before placing the Add frame onto the
+        // writer queue (and before acquiring `waiting_since` so no locks nest):
+        // admission/byte-budget refusals above stay unhanded, while a fast
+        // completion racing `await_writes` immediately sees `handed == true`.
+        if let Some(request_id) = handed_request_id {
+            if !self.input_tx.is_closed() {
+                self.mark_handed(engine_id, request_id);
+            }
+        }
         // Held across the send, so the queue times are in the order the frames
         // enter the input queue, which is the order the writer pops them.
         let mut waiting_since = counted.map(|_| self.waiting_since.lock());
@@ -1696,10 +1753,15 @@ impl<P: EngineProtocol> ClientInner<P> {
     }
 
     /// Send an Abort for one request id to its engine.
-    async fn abort(&self, engine_id: &EngineId, request_id: &str) -> Result<()> {
+    /// Queue an abort frame for `request_id` on the FIFO input writer,
+    /// returning where the write's admission result arrives.
+    fn queue_abort_write(
+        &self,
+        engine_id: &EngineId,
+        request_id: &str,
+    ) -> Result<oneshot::Receiver<Result<()>>> {
         let payload = P::encode_abort(request_id)?;
-        self.send_to_engine(engine_id, P::abort_frame(), payload, Vec::new())
-            .await
+        self.queue_write(engine_id, P::abort_frame(), payload, Vec::new(), None)
     }
 
     /// Queue the abort of `request_id` without waiting for the engine to
@@ -2300,7 +2362,14 @@ impl<P: EngineProtocol> Client<P> {
         aux_frames.extend(extra_aux_frames);
         if let Err(error) = self
             .inner
-            .send_add_to_engine(&guard.engine_id, payload, aux_frames, owned_queue, at_send)
+            .send_add_to_engine(
+                &guard.engine_id,
+                &guard.request_id,
+                payload,
+                aux_frames,
+                owned_queue,
+                at_send,
+            )
             .await
         {
             // A frame the engine has not accepted is still queued for it: the
@@ -2313,7 +2382,6 @@ impl<P: EngineProtocol> Client<P> {
         }
         // Charge an accepted or owned queued prompt to the silence allowance.
         self.inner.registry.lock().handed(&guard.request_id);
-        self.inner.mark_handed(&guard.engine_id, &guard.request_id);
         self.inner.loads_moved();
 
         // SGLang has independent ranks. Ordinary submits still wake peers only
@@ -2340,14 +2408,17 @@ impl<P: EngineProtocol> Client<P> {
     /// Explicitly abort an in-flight request.
     pub async fn abort(&self, engine_id: &EngineId, request_id: &str) -> Result<()> {
         let request_id = request_id.to_string();
-        self.inner.registry.lock().remove_all([request_id.as_str()]);
         let recorded = self.inner.release_one(engine_id, &request_id, true);
-        let result = self.inner.abort(engine_id, &request_id).await;
-        if result.is_ok() {
+        let queued = self.inner.queue_abort_write(engine_id, &request_id);
+        if queued.is_ok() {
+            // Stamp abort_seq immediately after FIFO enqueue so a write-window
+            // timeout or caller cancellation cannot strand it at `u64::MAX`.
             self.inner
                 .mark_abort_queued(engine_id, &request_id, recorded);
         }
-        result
+        self.inner.registry.lock().remove_all([request_id.as_str()]);
+        let done = queued?;
+        self.inner.await_writes([done]).await
     }
 
     /// Hand one engine a notice under the protocol's add frame: a message of
@@ -2731,7 +2802,6 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .kv_transfer
             .filter(|_| inner.kv_transfer_wanted.load(Ordering::Relaxed));
         let raw_counts = batch.load.map(|load| (load.num_running, load.num_waiting));
-        let raw_kv_zero = batch.load.is_some_and(|load| load.kv_cache_usage == 0.0);
         // Only connected engines own entries in `routing.load`, `kv_transfer`,
         // and `ranks`, keeping every per-rank map bounded by connected ranks.
         let held = inner
@@ -2776,44 +2846,48 @@ impl<P: EngineProtocol> Dispatcher<P> {
             .into_iter()
             .map(|id| (id, false))
             .collect();
-        let mut nonterminal: Vec<FrameStr> = Vec::new();
-        let mut registry = inner.registry.lock();
-        if let Some(reply) = batch.utility {
-            registry.resolve_utility(reply);
-        }
         let mut batch_retains_kv = false;
-        for output in batch.outputs {
+        for output in &batch.outputs {
             if output.finished() {
                 if output.retains_kv_on_finish() {
                     batch_retains_kv = true;
                 }
                 let normal = output.completed_normally();
                 *finished.entry(output.request_id_shared()).or_insert(false) |= normal;
-            } else {
-                nonterminal.push(output.request_id_shared());
             }
+        }
+        let mut registry = inner.registry.lock();
+        if let Some(reply) = batch.utility {
+            registry.resolve_utility(reply);
+        }
+        let now = Instant::now();
+        // Release finished ids and inspect nonterminal outputs by borrow (zero
+        // allocation on streaming batches) before routing outputs and dropping
+        // the registry guard. Lock order matches `watchdog_verdict` (`registry`
+        // -> `routing`).
+        inner.release_finished(
+            BatchAccounting {
+                engine_index: batch.engine_index,
+                held,
+                batch_retains_kv,
+                raw_counts,
+                now,
+            },
+            finished.iter().map(|(id, &normal)| (id.as_str(), normal)),
+            batch
+                .outputs
+                .iter()
+                .filter(|output| !output.finished())
+                .map(EngineOutput::request_id),
+        );
+        for output in batch.outputs {
             registry.route(output);
         }
         registry.remove_all(finished.keys().map(FrameStr::as_str));
         // The work in hand is what the batch left pending; the watchdog counts
         // from its end.
-        let now = Instant::now();
         registry.work_resumes(now);
         let next = registry.next_tick(now);
-        // Release finished ids from routing before dropping the registry guard
-        // so a concurrent submit cannot reuse a just-removed `request_id` on
-        // the same rank before retirement reads its transfer-backed flag.
-        // Lock order matches `watchdog_verdict` (`registry` -> `routing`).
-        inner.release_finished(
-            batch.engine_index,
-            held,
-            finished.iter().map(|(id, &normal)| (id.as_str(), normal)),
-            nonterminal.iter().map(FrameStr::as_str),
-            batch_retains_kv,
-            raw_counts,
-            raw_kv_zero,
-            now,
-        );
         drop(registry);
         inner.loads_moved();
         next
@@ -2858,18 +2932,15 @@ impl<P: EngineProtocol> Dispatcher<P> {
     /// behind whatever the engine has not read yet, while the loop keeps
     /// routing the output of every rank. The input writer reports a write
     /// that failed.
-    fn forward_abort(&self, engine_id: EngineId, request_id: String, recorded: AbortRecorded) {
-        self.inner.registry.lock().remove_all([request_id.as_str()]);
-        let recorded = match recorded {
-            AbortRecorded::None => self.inner.release_one(&engine_id, &request_id, true),
-            already => already,
-        };
+    fn forward_abort(&self, engine_id: EngineId, request_id: String) {
+        let recorded = self.inner.release_one(&engine_id, &request_id, true);
         if let Err(error) = self.inner.queue_abort(&engine_id, &request_id) {
             warn!(%error, %request_id, "failed to queue abort");
         } else {
             self.inner
                 .mark_abort_queued(&engine_id, &request_id, recorded);
         }
+        self.inner.registry.lock().remove_all([request_id.as_str()]);
     }
 
     /// The watchdog's tick. The engine's unexplained silence is its in-flight
@@ -2925,7 +2996,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
 /// to their engines. Runs until the output channel closes or the engine dies.
 async fn run_dispatcher<P: EngineProtocol>(
     mut out_rx: mpsc::Receiver<Result<EngineBatch<P::Output>>>,
-    mut abort_rx: mpsc::UnboundedReceiver<(EngineId, String, AbortRecorded)>,
+    mut abort_rx: mpsc::UnboundedReceiver<(EngineId, String)>,
     inner: Arc<ClientInner<P>>,
 ) {
     // Positive-liveness watchdog: only output from the engine, or a sign of
@@ -2967,8 +3038,8 @@ async fn run_dispatcher<P: EngineProtocol>(
                 }
             }
             abort = abort_rx.recv() => {
-                if let Some((engine_id, request_id, recorded)) = abort {
-                    dispatcher.forward_abort(engine_id, request_id, recorded);
+                if let Some((engine_id, request_id)) = abort {
+                    dispatcher.forward_abort(engine_id, request_id);
                 }
             }
             () = &mut watchdog => {
@@ -3095,20 +3166,21 @@ impl<P: EngineProtocol> SubmitGuard<'_, P> {
     /// later read the add frame.
     fn take_back(&mut self, abort: bool) {
         self.armed = false;
-        self.inner
-            .registry
-            .lock()
-            .remove_all([self.request_id.as_str()]);
         let recorded = self
             .inner
             .release_one(&self.engine_id, &self.request_id, abort);
         if abort {
-            let _ = self.inner.abort_tx.send((
-                self.engine_id.clone(),
-                self.request_id.clone(),
-                recorded,
-            ));
+            if let Err(error) = self.inner.queue_abort(&self.engine_id, &self.request_id) {
+                warn!(%error, request_id = %self.request_id, "failed to queue rollback abort");
+            } else {
+                self.inner
+                    .mark_abort_queued(&self.engine_id, &self.request_id, recorded);
+            }
         }
+        self.inner
+            .registry
+            .lock()
+            .remove_all([self.request_id.as_str()]);
     }
 
     /// The submit completed: the stream takes the request over.
@@ -3133,7 +3205,7 @@ pub struct RequestStream<P: EngineProtocol> {
     request_id: String,
     engine_id: EngineId,
     receiver: OutputReceiver<P::Output>,
-    abort_tx: mpsc::UnboundedSender<(EngineId, String, AbortRecorded)>,
+    abort_tx: mpsc::UnboundedSender<(EngineId, String)>,
     finished: bool,
 }
 
@@ -3193,11 +3265,9 @@ impl<P: EngineProtocol> Drop for RequestStream<P> {
     fn drop(&mut self) {
         if !self.finished {
             // Best-effort auto-abort; the dispatcher sends the Abort frame.
-            let _ = self.abort_tx.send((
-                self.engine_id.clone(),
-                self.request_id.clone(),
-                AbortRecorded::None,
-            ));
+            let _ = self
+                .abort_tx
+                .send((self.engine_id.clone(), self.request_id.clone()));
         }
     }
 }
