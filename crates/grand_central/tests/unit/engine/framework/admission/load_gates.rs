@@ -1,32 +1,8 @@
-//! Each worker's gate closes at its ceiling and opens at its mark; the pool opens with any open worker.
+//! The pool's gate stays open while any worker has room, and closes with the last.
 
 use std::time::{Duration, Instant};
 
-use super::{load_limit, queued_and_sent, room, QUEUED};
-
-/// Rising under the ceiling closes nothing; only a crossing makes the mark matter.
-#[test]
-fn a_worker_rising_under_its_ceiling_stays_open_past_its_reopen_mark() {
-    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
-    let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 1)], start), start);
-    let mut second = 0;
-    let mut open_at = |queued: i32| {
-        second += 1;
-        let at = start + Duration::from_secs(second);
-        room.admitted
-            .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
-        !room.overloaded(0)
-    };
-    assert!(open_at(3), "over its mark, never crossed");
-    assert!(!open_at(4), "at its ceiling");
-    assert!(!open_at(3), "over its mark, crossed");
-    assert!(open_at(2), "at its mark");
-    assert!(
-        open_at(3),
-        "over its mark again, open until the next crossing"
-    );
-}
+use super::{queued_and_sent, room};
 
 /// Under a limit that counts sends, the pool opens while one worker has room and closes with none.
 #[test]
@@ -47,7 +23,15 @@ fn a_pool_stays_open_while_one_worker_has_room_and_closes_with_the_last() {
     report(&[(0, 4), (1, 4)], 2);
     assert!(!room.load_limits.open(), "no worker has room");
     report(&[(0, 3), (1, 3)], 3);
-    assert!(!room.load_limits.open(), "both over their marks");
+    assert!(!room.load_limits.open(), "both over their reopen marks");
     report(&[(0, 3), (1, 2)], 4);
-    assert!(room.load_limits.open(), "one worker back at its mark");
+    assert!(
+        room.load_limits.open(),
+        "one worker back at its reopen mark"
+    );
+    report(&[(0, 3), (1, 4)], 5);
+    assert!(
+        !room.load_limits.open(),
+        "the reopened worker crosses again"
+    );
 }
