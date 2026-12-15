@@ -20,13 +20,6 @@ bindings[].profile.{encode}
 bindings[].profile.{prefill}
 explain
 explain.sample
-index
-index.{}.kind
-index.{}.kind = hash
-index.{}.kind = tree
-index.{}.max_size
-index.{}.sweep_s
-index.{}.ttl_s
 plans
 plans.pd-pair
 plans.pd-pair.decode
@@ -40,9 +33,7 @@ plugins
 plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
-profiles.{}.score[] = bucket
 profiles.{}.score[] = session-affinity
-profiles.{}.score[] = warmup-slice
 profiles.{}.score[].bucket
 profiles.{}.score[].bucket.abs_threshold
 profiles.{}.score[].bucket.adjust_interval_s
@@ -75,7 +66,6 @@ profiles.{}.score[].least-load.mean_prefill_tokens
 profiles.{}.score[].least-load.weight
 profiles.{}.score[].least-requests
 profiles.{}.score[].least-requests.weight
-profiles.{}.score[].prefix-affinity.accounting_ttl_ms
 profiles.{}.score[].prefix-affinity.decay
 profiles.{}.score[].prefix-affinity.proportional
 profiles.{}.score[].prefix-affinity.source = index
@@ -83,7 +73,6 @@ profiles.{}.score[].prefix-affinity.spill.uncached_credit
 profiles.{}.score[].prefix-affinity.temperature
 profiles.{}.score[].session-affinity
 profiles.{}.score[].session-affinity.weight
-profiles.{}.score[].warmup-slice.blocks
 profiles.{}.score[].warmup-slice.divert_every
 profiles.{}.score[].warmup-slice.miss_share
 profiles.{}.score[].warmup-slice.secs
@@ -100,8 +89,6 @@ signals.{}.across_ranks = max
 signals.{}.across_ranks = mean
 signals.{}.across_ranks = min
 signals.{}.across_ranks = sum
-view.block_size
-view.boundaries
 view.engines
 view.max_block_hashes
 view.runtimes
