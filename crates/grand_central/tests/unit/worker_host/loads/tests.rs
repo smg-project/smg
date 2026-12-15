@@ -12,6 +12,8 @@ use crate::{
     worker_host::Members,
 };
 
+mod lives;
+
 const URL: &str = "http://loads:8000";
 const MODEL: &str = "m";
 const PERIOD: Duration = Duration::from_secs(2);
