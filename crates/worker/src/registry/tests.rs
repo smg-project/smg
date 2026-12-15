@@ -722,6 +722,107 @@ fn mesh_import_adopts_publisher_worker_id() {
 }
 
 #[test]
+fn guarded_claim_before_post_reservation_conflicts_until_removed() {
+    let registry = WorkerRegistry::new();
+    let url = "http://engine:8080";
+    assert!(registry.get_id_by_url_or_reservation(url).is_none());
+    registry.on_remote_worker_state_if(&remote_state("peer", url, true, vec![]), |_| true);
+    let peer = registry.get_id_by_url(url).unwrap();
+    assert_eq!(registry.reserve_id_for_post(url), Err(peer.clone()));
+    assert!(!registry.has_pending_reservation(url));
+    registry.remove(&peer).unwrap();
+    let post = registry.reserve_id_for_post(url).unwrap();
+    assert_ne!(post, peer);
+    assert_eq!(registry.reserve_id_for_post(url), Ok(post));
+}
+
+#[test]
+fn guarded_replay_reuses_the_lock_of_a_waiter_after_removal() {
+    let registry = WorkerRegistry::new();
+    let state = remote_state("peer", "http://engine:8080", true, vec![]);
+    registry.on_remote_worker_state_if(&state, |_| true);
+    let id = registry.get_id_by_url(&state.url).unwrap();
+    // A caller has taken the lock handle but has not acquired the mutex yet.
+    let waiting = registry.worker_mutation_locks.get(&id).unwrap().clone();
+    registry.remove(&id).unwrap();
+    registry.on_remote_worker_state_if(&state, |_| true);
+    assert!(Arc::ptr_eq(
+        &waiting,
+        &registry.worker_mutation_locks.get(&id).unwrap()
+    ));
+    drop(waiting);
+    registry.remove(&id).unwrap();
+    assert!(registry.worker_mutation_locks.is_empty());
+}
+
+#[test]
+fn guarded_rank_import_respects_a_pending_base_and_allows_siblings() {
+    use crate::worker::WorkerSpec;
+
+    let registry = WorkerRegistry::new();
+    let base = "http://engine:8080";
+    let post = registry.reserve_id_for_url(base);
+    let rank = |n| {
+        let mut spec = WorkerSpec::new(format!("engine:8080@{n}"));
+        spec.dp_base_url = Some("engine:8080".into());
+        remote_state(
+            &format!("peer-{n}"),
+            &format!("{base}@{n}"),
+            true,
+            serde_json::to_vec(&spec).unwrap(),
+        )
+    };
+    registry.on_remote_worker_state_if(&rank(0), |_| true);
+    assert!(registry.get_all().is_empty());
+    assert_eq!(registry.get_id_by_url_or_reservation(base), Some(post));
+    registry.release_reservation(base);
+    for n in 0..2 {
+        let state = rank(n);
+        registry.on_remote_worker_state_if(&state, |_| true);
+        let worker = registry
+            .get(&WorkerId::from_string(state.worker_id))
+            .unwrap();
+        let spec = &worker.metadata().spec;
+        assert_eq!(spec.dp_base_url.as_deref(), Some(base));
+        assert!(spec.url_is_ranked());
+    }
+}
+
+#[test]
+fn guarded_https_replay_finds_the_publisher_behind_a_bare_address() {
+    use crate::worker::WorkerSpec;
+
+    let registry = WorkerRegistry::new();
+    let mut spec = WorkerSpec::new("https://engine:8080");
+    let mut state = remote_state(
+        "peer",
+        "engine:8080",
+        true,
+        serde_json::to_vec(&spec).unwrap(),
+    );
+    registry.on_remote_worker_state_if(&state, |_| true);
+    let id = registry.get_id_by_url(&spec.url).unwrap();
+    let http = remote_state("other", "http://engine:8080", true, vec![]);
+    registry.on_remote_worker_state_if(&http, |_| true);
+    state.version += 1;
+    state.health = false;
+    spec.priority = 73;
+    state.spec = serde_json::to_vec(&spec).unwrap();
+    registry.on_remote_worker_state_if(&state, |_| true);
+    let updated = registry.get(&id).unwrap();
+    assert_eq!(updated.status(), WorkerStatus::NotReady);
+    assert_eq!(updated.metadata().spec.priority, 73);
+    assert_eq!(
+        registry.get_by_url(&http.url).unwrap().status(),
+        WorkerStatus::Ready
+    );
+    state.url = "other:8080".into();
+    state.health = true;
+    registry.on_remote_worker_state_if(&state, |_| true);
+    assert_eq!(updated.status(), WorkerStatus::NotReady);
+}
+
+#[test]
 fn guarded_mesh_import_cannot_adopt_a_local_reservation_made_during_admission() {
     let registry = WorkerRegistry::new();
     let url = "http://pending-local:8080";

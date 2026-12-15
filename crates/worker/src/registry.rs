@@ -2415,15 +2415,23 @@ impl<G: Generation> WorkerRegistry<G> {
         aliases
     }
 
-    /// Reserve (or retrieve) a stable UUID for a worker URL.
-    ///
-    /// Used by `WorkerService::create_worker()` to return a worker ID in
-    /// the 202 response before the async workflow runs. The workflow's
-    /// `register_or_replace()` call will find the pre-reserved entry and
-    /// create the worker under this ID. Idempotent — repeated calls for
-    /// the same URL return the same ID. Emits no events.
-    pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+    /// Reserve a POST polling ID, or return the guarded publisher that
+    /// claimed this URL after the service's initial live-worker check.
+    pub fn reserve_id_for_post(&self, url: &str) -> Result<WorkerId, WorkerId> {
         let mut claims = self.url_claims.write();
+        if let Some(id) = claims.guarded_imports.get(url) {
+            return Err(id.clone());
+        }
+        Ok(self.reserve_url(url, &mut claims))
+    }
+
+    /// Registration can promote an existing import under its own ID.
+    /// A POST must instead use [`Self::reserve_id_for_post`].
+    pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+        self.reserve_url(url, &mut self.url_claims.write())
+    }
+
+    fn reserve_url(&self, url: &str, claims: &mut UrlClaims) -> WorkerId {
         if claims.completed_aliases.remove(url) {
             claims.pending.insert(url.to_owned());
         }
@@ -2567,7 +2575,6 @@ impl<G: Generation> WorkerRegistry<G> {
                 let mut claims = self.url_claims.write();
                 self.url_to_id.remove(worker.url());
                 claims.guarded_imports.remove(worker.url());
-                self.worker_mutation_locks.remove(worker_id);
             }
             #[cfg(feature = "workflow")]
             self.release_empty_zmq_group(&worker);
@@ -2614,6 +2621,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 worker: worker.clone(),
             });
 
+            drop(_guard);
+            if !keep_reservation {
+                self.forget_lock_of_missing(worker_id, lock);
+            }
             Some(worker)
         } else {
             drop(_guard);
@@ -2624,19 +2635,15 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Gives up `lock`, the mutation lock of `worker_id` that a call has
     /// released, and takes its entry out of the map when no worker stands
-    /// under the id and no other call holds it. Only the removal that finds
-    /// a worker drops its entry, so one a later call makes would stay.
+    /// under the id and no other call holds it.
     fn forget_lock_of_missing(&self, worker_id: &WorkerId, lock: Arc<parking_lot::Mutex<()>>) {
-        // Dropped first: of several late calls the last one out then finds
-        // the map's reference alone.
         drop(lock);
-        if self.workers.contains_key(worker_id) {
-            return;
-        }
-        // References are made under the map's entry lock only, so the map's
-        // alone means no call holds this lock or waits on it.
+        // Nobody can acquire a handle while we check the entry. A replay
+        // may already have installed another worker under the same ID.
         self.worker_mutation_locks
-            .remove_if(worker_id, |_, current| Arc::strong_count(current) == 1);
+            .remove_if(worker_id, |_, current| {
+                Arc::strong_count(current) == 1 && !self.workers.contains_key(worker_id)
+            });
     }
 
     /// Remove a worker by URL.
@@ -2879,9 +2886,18 @@ impl<G: Generation> WorkerRegistry<G> {
             // The publisher's id is locked. No URL is bound to it until both
             // that id and the worker's published addresses have proved free.
             let mut claims = self.url_claims.write();
+            let spec = &worker.metadata().spec;
+            let rank_base = spec.dp_base_url.as_deref().filter(|_| spec.url_is_ranked());
             let mut retired_aliases = Vec::new();
             let mut membership = None;
             if self.url_to_id.iter().any(|entry| {
+                // A POST reserves the base before its ranks appear. An
+                // existing sibling rank does not reserve the base.
+                if rank_base.is_some_and(|base| Scheme::matching_worker_urls(entry.key(), base))
+                    && claims.pending.contains(entry.key())
+                {
+                    return true;
+                }
                 let same_id = *entry.value() == worker_id;
                 let same_url = Scheme::matching_worker_urls(entry.key(), url)
                     || (published_url != url
@@ -3557,7 +3573,18 @@ impl<G: Generation> WorkerRegistry<G> {
         // dead owner's stale `health=true` key replayed by the periodic
         // reconcile would otherwise flap a probe-failed import back into
         // rotation every pass.
-        if let Some(existing_id) = self.get_id_by_url(&state.url) {
+        //
+        // A bare envelope may describe an HTTPS worker, or several
+        // transports may share its address. Guarded imports keep the publisher ID.
+        let existing_id = if respect_reservations && !state.worker_id.is_empty() {
+            let id = WorkerId::from_string(state.worker_id.clone());
+            self.get(&id)
+                .filter(|worker| Scheme::matching_worker_urls(worker.url(), &state.url))
+                .map(|_| id)
+        } else {
+            self.get_id_by_url(&state.url)
+        };
+        if let Some(existing_id) = existing_id {
             // A locally-owned worker's state is published BY this node;
             // a peer's echo of it must never mutate local status — the
             // local health state machine is the single writer.
@@ -3921,6 +3948,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 // A legacy spec can omit the envelope's transport. Guarded claims
                 // and the worker they publish must use the same explicit URL.
                 if guarded && Scheme::qualifies_bare_url(&state.url, &spec.url) {
+                    if spec.url_is_ranked() {
+                        spec.dp_base_url =
+                            state.url.rsplit_once('@').map(|(base, _)| base.to_owned());
+                    }
                     spec.url.clone_from(&state.url);
                 }
                 PublishedSpec::Spec(Box::new(spec))

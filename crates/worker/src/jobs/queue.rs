@@ -283,10 +283,7 @@ impl<H: JobHost> Drop for Claim<'_, H> {
         if self.held {
             return;
         }
-        JobQueue::<H>::record_own_status(&self.queue.status_map, self.url, self.job_type, None);
-        if !self.refused {
-            self.queue.start_kept_turn(self.job_type, self.url);
-        }
+        self.queue.end_claim(self.job_type, self.url, self.refused);
     }
 }
 
@@ -415,6 +412,18 @@ impl<H: JobHost> JobQueue<H> {
     /// claim can prepare the job and pass it to [`Self::submit_claimed`].
     pub fn claim_if_idle(&self, job: &H::Job) -> bool {
         Self::claim(&self.status_map, job.key(), job.job_type())
+    }
+
+    /// Give up a claim when preparing the job fails before submission.
+    pub fn release_claim(&self, job: &H::Job) {
+        self.end_claim(job.job_type(), job.key(), false);
+    }
+
+    fn end_claim(&self, job_type: &'static str, url: &str, refused: bool) {
+        Self::record_own_status(&self.status_map, url, job_type, None);
+        if !refused {
+            self.start_kept_turn(job_type, url);
+        }
     }
 
     /// Submit a job whose URL the caller claimed with [`Self::claim_if_idle`].
