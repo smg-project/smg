@@ -203,7 +203,7 @@ fn moved_onto_another_state(worker: &Arc<dyn Worker>, in_flight: usize) {
     assert_eq!(worker.load(), in_flight);
 }
 
-/// Both sides get session counts by key text from objects even when totals come from saved states.
+/// Both sides read session counts of saved states where both lists stand, and of objects on a veto.
 #[test]
 fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_on_both_sides_of_a_pair() {
     const KEY: &str = "talk-1";
@@ -251,6 +251,7 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_on_both_s
         (&host.prefills[2], KEY),
         (&host.prefills[2], "talk-2"),
         (&host.decodes[1], KEY),
+        (&host.decodes[2], KEY),
     ];
     for (worker, key) in keys {
         worker.increment_routing_key_load(key);
@@ -258,14 +259,14 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_on_both_s
     assert_eq!(
         shown(),
         [
-            (false, 0, 0, 2, 1),
+            (false, 0, 0, 0, 0),
             (false, 1, 0, 0, 0),
             (false, 2, 1, 1, 2),
             (true, 0, 0, 0, 0),
-            (true, 1, 0, 1, 1),
-            (true, 2, 0, 0, 0),
+            (true, 1, 0, 0, 0),
+            (true, 2, 0, 1, 1),
         ],
-        "both lists stand"
+        "both lists stand: the moved workers' keys are on their new states"
     );
     // A veto a side: no vetoed worker is shown, and every object is read.
     assert!(host.prefills[1].set_overloaded(true));
