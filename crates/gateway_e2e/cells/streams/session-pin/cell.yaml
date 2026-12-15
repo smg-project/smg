@@ -48,3 +48,8 @@ expect:
   # Three and two of the first key, five of the second: a pinned request
   # sent to the other worker, or both keys on one worker, moves a count.
   - received: { a: 5, b: 5 }
+  # Both keys stay pinned: a table that kept only the last key would place
+  # the last two afresh, and round-robin could still pick the first worker.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 2

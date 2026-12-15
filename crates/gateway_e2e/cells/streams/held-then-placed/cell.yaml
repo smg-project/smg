@@ -36,6 +36,15 @@ script:
   - send:
       as: behind
       body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+  # The stream ahead ended before this one was answered: placed when it
+  # ended, this one ends 0.75 seconds later. Placed a second or more early,
+  # it ends first, and the count of whole answers stays at 2.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 3
+      within_ms: 250
 
 expect:
   - answers:

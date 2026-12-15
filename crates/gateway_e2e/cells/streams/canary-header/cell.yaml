@@ -1,4 +1,4 @@
-shows: Streamed chats that carry the canary header are placed in turn by the canary profile, and every other streamed chat by the binding's profile.
+shows: Streamed chats whose x-canary header is on are placed in turn by the canary profile, and every other streamed chat, with another value or none, by the binding's profile.
 
 workers:
   - name: a

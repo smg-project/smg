@@ -10,6 +10,9 @@ script:
   - state_load: { worker: busy, load: { num_waiting_reqs: 8, num_waiting_uncached_tokens: 80000 } }
   - until:
       report_read: { worker: busy, waiting: 8 }
+  # A worker with no report is priced at its reporting peers' lowest cost,
+  # the busy worker's here, so the idle one must report first.
+  - until: { report_read: { worker: idle, running: 0, waiting: 0 } }
   - send:
       as: burst
       count: 10

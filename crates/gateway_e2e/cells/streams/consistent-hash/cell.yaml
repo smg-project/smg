@@ -6,6 +6,15 @@ workers:
   - name: c
 
 script:
+  # Sixty keys, one request each: the ring spreads them over its members.
+  # Sent first, they leave time for the ring of all three workers, filled
+  # off the request path, before a key repeats: until then an older ring
+  # may place a key.
+  - send:
+      as: spread
+      count: 60
+      headers: { x-conv: "key-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
   # Each key's requests are one send, so `one_worker` reads all of them.
   - send:
       as: alpha
@@ -20,12 +29,6 @@ script:
       at_once: true
       headers: { x-conv: beta }
       body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
-  # Sixty keys, one request each: the ring spreads them over its members.
-  - send:
-      as: spread
-      count: 60
-      headers: { x-conv: "key-${n}" }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
 
 expect:
   - answers:
