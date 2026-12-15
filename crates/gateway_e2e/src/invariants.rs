@@ -194,9 +194,6 @@ pub fn nothing_held(page: &[Sample], shown: &[Series]) -> Vec<String> {
 /// apart from the harness's own reads, number the requests the script sent
 /// it there. `sent` is that number.
 pub fn metrics_add_up(sent: u64, page: &[Sample]) -> Option<String> {
-    if sent == 0 {
-        return None;
-    }
     let mut by_status = BTreeMap::<&str, f64>::new();
     let answers = page.iter().filter(|sample| sample.name == ANSWERED);
     for answer in
@@ -206,7 +203,8 @@ pub fn metrics_add_up(sent: u64, page: &[Sample]) -> Option<String> {
         *by_status.entry(status).or_default() += answer.value;
     }
     let answered: f64 = by_status.values().sum();
-    if by_status.is_empty() {
+    // The page writes no row of a family that has counted nothing.
+    if by_status.is_empty() && sent > 0 {
         Some(format!(
             "metrics add up: the gateway's page shows no `{ANSWERED}`, where the script sent \
              {sent} requests"

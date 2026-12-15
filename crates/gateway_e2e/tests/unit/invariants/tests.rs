@@ -149,6 +149,29 @@ fn answers_that_sum_to_one_less_than_the_sends_are_one_finding() {
 }
 
 #[test]
+fn an_answer_where_the_script_sent_nothing_is_a_finding() {
+    let harness_only = [sample(
+        ANSWERED,
+        &[("path", "/workers"), ("status_code", "200")],
+        2.0,
+    )];
+    assert_eq!(metrics_add_up(0, &[]), None);
+    assert_eq!(metrics_add_up(0, &harness_only), None);
+    let answered = [sample(
+        ANSWERED,
+        &[("path", CHAT), ("status_code", "200")],
+        1.0,
+    )];
+    let finding = metrics_add_up(0, &answered);
+    assert!(
+        finding
+            .as_deref()
+            .is_some_and(|finding| finding.contains("counts 1 answers")),
+        "{finding:?}"
+    );
+}
+
+#[test]
 fn a_send_is_counted_under_whatever_label_its_route_takes() {
     let cases = [
         (CHAT, true),
