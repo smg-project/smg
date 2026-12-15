@@ -1,9 +1,7 @@
-//! An encode request under an admission's load limits that read the tokens
-//! left to prefill (`sent.uncached_tokens`), in a host's own process. It is
-//! sized as its pair is, with an item as with none: by its prefills'
-//! column, inside its decision. Its part is its pair's: its estimate on the
-//! prefills, and its whole prompt on the decodes. No count takes an
-//! encoder's send, so no load limit of the encoders reads the metric.
+//! For held priorities with a prefill profile that reads holders, admission sizes encode
+//! requests like pairs during the decision, with or without an item. `sent.uncached_tokens`
+//! counts the prefill estimate and the whole decode prompt. It excludes encoder sends,
+//! so encoder limits do not read this metric.
 
 use super::*;
 use crate::{
@@ -18,15 +16,13 @@ use crate::{
 /// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// What the one encoder states: the encode class of both prefills, no push
-/// and no references.
+/// The encoder shares both prefills' class and uses no push.
 const PLAIN: EncoderFacts = EncoderFacts {
     class: 1,
     handoff: EncodeHandoff::Rendezvous,
     references: false,
 };
 
-/// A request's one item.
 fn item() -> EncodeItems<'static> {
     EncodeItems {
         keys: &KEYS,
@@ -34,16 +30,12 @@ fn item() -> EncodeItems<'static> {
     }
 }
 
-/// The encode preset of these cases: `cache_aware` on the prefills, whose
-/// profile reads who holds the prompt, and `round_robin` on the decodes and
-/// on the encoders.
+/// Only the prefill profile reads who holds the prompt.
 fn encode_presets() -> PolicySpec {
     let side = "round_robin";
     PolicySpec::epd_presets(side, "cache_aware", side).expect("the encode presets")
 }
 
-/// An encode request's three lists as its host publishes them: a pair's two
-/// ([`Sides::two`]) and one encoder.
 struct Three {
     sides: Sides,
     encoders: PublishedList,
@@ -65,8 +57,6 @@ impl Three {
         }
     }
 
-    /// The lists as their caller hands them, with what it says of its one
-    /// encoder and of the encode class of its two prefills.
     fn lists(&self) -> EncodeLists<'_> {
         EncodeLists {
             pair: self.sides.lists(),
@@ -80,9 +70,6 @@ impl Three {
     }
 }
 
-/// One request of the band `priority` over the lists of `three` for the
-/// prompt `entry` names, with `encode` its items and the ticket it waited
-/// on.
 fn encoding<'a>(
     priority: i32,
     ticket: Option<Ticket>,
@@ -101,17 +88,9 @@ fn encoding<'a>(
     }
 }
 
-/// A pair's story ([`pair_told`]) over an encode request's three lists,
-/// under the load limits of [`pair_load_limits`] and a hash index with a
-/// boundary at every block, for a request that states `encode`: one item,
-/// or none. The prefills' record of sent prefixes holds the whole prompt
-/// for its prefill, so a held request of that prompt books the floor on
-/// that prefill, and its whole prompt on the decodes. A request that finds
-/// the one prefill that is ready at its limit takes a ticket: it leaves no
-/// entry in the record, its turn holds no part, and the pick of its turn
-/// puts on the prefill the part the ticket was issued for. Each placed
-/// request names an encoder for its item, and none where it states no
-/// item.
+/// With a hash boundary at every block, a held priority books the floor on a full prefill
+/// hit in the sent-prefix record. At the sole ready prefill's limit, a ticket records no
+/// prefix and books no part. The turn holds no part until the pick applies the issue estimate.
 async fn encode_told(encode: Option<EncodeItems<'static>>) {
     let engine = kept(InProcess::new(pair_sized(keyed_by_block(encode_presets()))));
     let three = Three::one_prefill();
@@ -210,18 +189,14 @@ async fn encode_told(encode: Option<EncodeItems<'static>>) {
     );
 }
 
-/// A held encode request is sized by its prefills' record of sent prefixes,
-/// as its pair is, with an item as with none ([`encode_told`]).
 #[tokio::test]
 async fn an_encode_request_books_what_its_prefills_holder_leaves() {
     encode_told(Some(item())).await;
     encode_told(None).await;
 }
 
-/// An encode request whose prefill profile reads no holder has no estimate,
-/// as such a pair has none: nothing is named for it, its pick states no
-/// holding, and its send counts whole. It is sized at its whole prompt,
-/// ahead of its decision.
+/// When the prefill profile reads no holder, sizing uses the whole prompt before the
+/// decision. The pick reports no overlap and the send counts the whole prompt.
 #[test]
 fn an_encode_request_whose_prefill_profile_reads_no_holder_is_sized_whole() {
     let side = "round_robin";
@@ -295,9 +270,7 @@ fn an_encode_request_counts_at_its_estimate_under_count_only_as_under_enforce() 
     }
 }
 
-/// One decision of the held band by the lists' own entry over the lists of
-/// `three`, for the prompt `tokens` and one item: the decision, and how
-/// many encoders it placed.
+/// Use the held priority and one item through the lists' decision entry.
 fn decided_by_the_lists(engine: &InProcess, three: &Three, tokens: &[u32]) -> (Decision, usize) {
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
     let mut request = stated();
@@ -367,10 +340,8 @@ fn the_lists_own_decision_judges_an_encode_request_as_the_placing_call_does_unde
     }
 }
 
-/// Under `enforce` the lists' own decision takes no step for such a
-/// request, as for a pair: it issues no lease whose word would end a
-/// booking. Nothing is booked and nothing is counted, and the request is
-/// decided as ever, with its item's encoder.
+/// The lists' entry issues no lease to end a booking, so `enforce` skips admission here
+/// while still placing the item's encoder.
 #[test]
 fn the_lists_own_decision_takes_no_step_for_a_sized_encode_request_under_enforce() {
     let presets = keyed_by_block(encode_presets());
@@ -384,12 +355,8 @@ fn the_lists_own_decision_takes_no_step_for_a_sized_encode_request_under_enforce
     assert_eq!(passed, 0, "and nothing is counted");
 }
 
-/// Under a limit of tokens a host keeps the word of an encode request's
-/// charge to the end of its decode, as a pair's. A request that is sized by
-/// its prefills' column takes its step inside its decision there too: it
-/// books its estimate on the prefills, and its word is kept beside that
-/// booking, under its pair's lease. Its prefill's send ends the booking
-/// while the word stands, and its decode's end takes the word.
+/// Under a token limit the pair's lease covers both the booking and the charge. The prefill
+/// send ends the booking, but the charge word must survive until decode ends.
 #[test]
 fn a_charged_encode_request_books_its_estimate_and_keeps_its_word() {
     let presets = keyed_by_block(encode_presets());
@@ -406,8 +373,7 @@ fn a_charged_encode_request_books_its_estimate_and_keeps_its_word() {
     };
     let whole = f64::from(PROMPT);
 
-    // A request of a band that is not held: its prefill holds the prompt
-    // from here on, and its word stands to its decode's end.
+    // The unheld request seeds the prefill's record and keeps its charge until decode ends.
     let mut first = place(0);
     first.sent(Side::Prefill);
     first.sent(Side::Decode);
@@ -433,10 +399,8 @@ fn a_charged_encode_request_books_its_estimate_and_keeps_its_word() {
     assert_eq!(words(engine), 1, "the decode's end takes the word");
 }
 
-/// An encode request of a band that its admission does not hold takes no
-/// step, so nothing sizes it. Its pick states what its prefill holds all
-/// the same, as a pair's does in every band: its prefill's send to the
-/// holder of its prompt counts what that worker leaves, the floor.
+/// Unheld priorities skip admission sizing. The pick still reports overlap, so a send to
+/// the full prompt's holder counts the floor.
 #[test]
 fn an_encode_request_of_a_band_that_is_not_held_counts_what_its_prefill_leaves() {
     let whole = f64::from(PROMPT);
@@ -471,12 +435,8 @@ fn an_encode_request_of_a_band_that_is_not_held_counts_what_its_prefill_leaves()
     }
 }
 
-/// No step inside a decision takes a request with an item whose own binding
-/// states another plan: its decision declines it under the binding's name,
-/// and its host places it. The model's binding here is a pair's, under the
-/// load limits of these cases. A request with no item is the pair's, and
-/// books its part. A request with an item is declined at once: it takes no
-/// ticket, books nothing, and no answer counts it.
+/// With an item, a pair binding declines before admission and leaves placement to the host.
+/// Without an item the request can book as a pair.
 #[test]
 fn no_step_takes_a_request_with_an_item_of_a_pairs_binding() {
     let engine = kept(InProcess::new(pair_sized(keyed_by_block(pair_presets()))));
@@ -518,7 +478,6 @@ async fn an_overloaded_encoder_holds_no_sized_request() {
     let engine = hosted(&holding(document, 1, lines, 8));
     let three = Three::new();
     let encoder = three.encoders.workers()[0].url().to_owned();
-    // One report of the encoder, with that many requests waiting.
     let queued = |waiting: i32| {
         let report = WorkerLoadResponse {
             sampled_at: Some(tokio::time::Instant::now().into_std()),
@@ -567,9 +526,7 @@ async fn an_overloaded_encoder_holds_no_sized_request() {
     drop((first, with_an_item, bare, placed, last));
 }
 
-/// `document` with a binding of the model `other` ahead of its own: the
-/// first binding of `beside`, with the profiles that binding names. It
-/// names no admission, as its preset's does.
+/// These cases pass a preset whose first binding names no admission.
 fn beside_another_model(mut document: PolicySpec, beside: PolicySpec) -> PolicySpec {
     let mut other = beside.bindings[0].clone();
     "other".clone_into(&mut other.matcher.model);
@@ -580,15 +537,8 @@ fn beside_another_model(mut document: PolicySpec, beside: PolicySpec) -> PolicyS
     document
 }
 
-/// The document's word for an encode request is of its `epd` bindings: it
-/// stands where one of them names an admission one of whose load limits
-/// reads the tokens left to prefill, wherever that binding stands in the
-/// list. A document that sizes its pairs alone states the metric, and no
-/// encode request of it runs the sized road: one of another model's `epd`
-/// binding, which names no admission, pays the one test of the word. So
-/// does a request of an `epd` binding whose prefill profile reads no holder
-/// of a prompt: it has no estimate, whatever another model's `single`
-/// binding reads.
+/// `sizes_encode` requires an `epd` binding anywhere in the spec with both a sized admission
+/// and a prefill profile that reads holders. A different binding cannot supply either half.
 #[test]
 fn the_documents_word_for_an_encode_request_is_of_its_epd_bindings() {
     let words = |document: PolicySpec| {
@@ -608,20 +558,13 @@ fn the_documents_word_for_an_encode_request_is_of_its_epd_bindings() {
     let unread = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let unread = held(unread.expect("presets of this build"));
     assert_eq!(words(unread.clone()), (true, false), "no side reads them");
-    // A `single` binding of another model reads holders at every phase.
     let reader = PolicySpec::preset("cache_aware").expect("a preset of this build");
     let beside = beside_another_model(unread, reader);
     assert_eq!(words(beside), (true, false), "another model's reads");
 }
 
-/// What a list keeps of its first ask says whether load limits that read
-/// the tokens left to prefill may hold a request over it. Beside another
-/// model's `epd` binding that names such an admission, a model whose own
-/// binding names no admission is asked nothing: its lists keep no word,
-/// and no request of it reads one. Where its own binding names an
-/// admission of whole sends, its lists say no from their first request on:
-/// each later request of it is asked as ever behind those reads. The lists
-/// of the model that the admission holds say yes.
+/// Without an admission, requests skip the sizing check on these lists. With a whole-send
+/// limit, the lists cache false at first use and later requests still reach admission.
 #[test]
 fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
     let may = |engine: &InProcess, three: &Three| {
@@ -637,8 +580,7 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
         placed.map(|placed| placed.kept().overlap.of)
     };
 
-    // The admission is another model's: this model's own binding names
-    // none, and no request of it is asked.
+    // Only the other model has an admission.
     let mut document = keyed_by_block(encode_presets());
     let mut other = document.bindings[0].clone();
     "other".clone_into(&mut other.matcher.model);
@@ -648,8 +590,7 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
     assert!(engine.in_force().sizes_encode, "an `epd` binding names it");
     let three = Three::new();
     assert_eq!(may(engine, &three), (true, true), "not asked yet");
-    // Its pick states what its prefill holds all the same: a miss of the
-    // prompt's blocks.
+    // Even without admission, the pick reports this prompt's miss.
     let first = place(engine, &three);
     assert!(matches!(first, Ok(1..)), "a miss is stated: {first:?}");
     assert_eq!(
@@ -658,7 +599,6 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
         "its lists are asked nothing"
     );
 
-    // This model's own binding names an admission of whole sends.
     let whole = json!({
         "load_limits": {
             "prefill": [{ "limit": 1000, "metrics": [{ "name": "sent.requests" }] }],
@@ -681,7 +621,6 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
     let again = place(engine, &three);
     assert!(matches!(again, Ok(1..)), "asked as ever: {again:?}");
 
-    // The admission is this model's.
     let engine = kept(InProcess::new(pair_sized(keyed_by_block(encode_presets()))));
     let three = Three::new();
     let held = place(engine, &three);
