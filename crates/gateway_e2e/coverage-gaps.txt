@@ -33,9 +33,7 @@ plugins
 plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
-profiles.{}.score[] = bucket
 profiles.{}.score[] = session-affinity
-profiles.{}.score[] = warmup-slice
 profiles.{}.score[].bucket.weight
 profiles.{}.score[].consistent-hash.bounded_load
 profiles.{}.score[].consistent-hash.bounded_load.abs_margin
@@ -64,7 +62,6 @@ profiles.{}.score[].least-load.mean_prefill_tokens
 profiles.{}.score[].least-load.weight
 profiles.{}.score[].least-requests
 profiles.{}.score[].least-requests.weight
-profiles.{}.score[].prefix-affinity.accounting_ttl_ms
 profiles.{}.score[].prefix-affinity.decay
 profiles.{}.score[].prefix-affinity.proportional
 profiles.{}.score[].prefix-affinity.source = index
