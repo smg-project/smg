@@ -1033,8 +1033,17 @@ impl HuggingFaceTokenizer {
         let Some(decoder) = self.core.tokenizer.get_decoder() else {
             return Ok(None);
         };
-        let core = &self.core;
-        DecoderChain::of_decoder(decoder, move |id| core.id_to_token(id))
+        // Where `vocabulary` is `None`, the load built the model and
+        // `pipeline()` returns `&self.core.tokenizer`, so reading its
+        // `id_to_token` directly matches the pipeline without boxing a
+        // callback.
+        let chain = if self.core.vocabulary.is_none() {
+            DecoderChain::new(&self.core.tokenizer)
+        } else {
+            let core = &self.core;
+            DecoderChain::of_decoder(decoder, move |id| core.id_to_token(id))
+        };
+        chain
             .map(Some)
             .ok_or_else(|| Error::msg("the scores cannot follow this decoder"))
     }
