@@ -13,6 +13,7 @@ mod estimated;
 mod follows;
 mod kinds;
 mod over_share;
+mod settled;
 #[cfg(feature = "controller")]
 mod spending;
 mod trued;
