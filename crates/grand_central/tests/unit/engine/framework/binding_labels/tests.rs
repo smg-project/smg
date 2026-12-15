@@ -146,6 +146,7 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
             "{tokens} tokens"
         );
 
+        // Only one loan is active per thread. Dropping the inner guard restores the outer loan.
         let inner = engine.lend_binding(&copy, at);
         assert_eq!(engine.lent_place(&facts), None, "the inner word stands");
         assert_eq!(engine.lent_place(&copy), Some(at), "the inner word");
