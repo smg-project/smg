@@ -1166,9 +1166,8 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        let verdicts = (!passed)
-            .then(|| engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now))
-            .flatten();
+        let read = || engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
+        let verdicts = (!passed).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref())
             .unread(unread);
