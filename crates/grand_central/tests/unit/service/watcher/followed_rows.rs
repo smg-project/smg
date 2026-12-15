@@ -130,7 +130,7 @@ fn next_life(
     incarnation: u64,
 ) -> WorkerId {
     let before = told.row(old);
-    let change = told.store.upsert(facts(A, incarnation));
+    let change = told.store.upsert(facts(&before.facts.key, incarnation));
     let MembershipChange::Replaced { new, .. } = change else {
         panic!("a next life replaces the row: {change:?}");
     };
