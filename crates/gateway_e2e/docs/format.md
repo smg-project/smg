@@ -81,6 +81,7 @@ For a send to the gateway, the wait counts on each request reaching one worker, 
 A request that the gateway tried again at a second worker would be counted twice, and the step could end with another of its requests still on its way.
 So the harness holds the gateway of such a cell to one attempt a request.
 An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
+So does one whose body sets `stream: true` and whose answer's media type is not `text/event-stream`.
 A stream is read as the event-stream format reads it: a line ends at a CR, a LF or both, and a line of no text ends an event.
 A stream that stops inside an event, after any field of it, is cut too.
 So is one on `/v1/chat/completions`, `/v1/completions` or `/generate` short of its `data: [DONE]` event, and one on `/v1/messages` short of `message_stop`.

@@ -255,12 +255,17 @@ fn asks_stream(request: &Request) -> bool {
     body.is_some_and(|body| body["stream"] == true)
 }
 
-/// Whether an answer's content type is `kind`, whatever its parameters.
+/// Whether an answer's media type, its content type ahead of any `;`, is
+/// `kind`, in any case.
 fn is_of_type(response: &Response, kind: &str) -> bool {
     let value = response.headers().get(CONTENT_TYPE);
-    value
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with(kind))
+    let value = value.and_then(|value| value.to_str().ok());
+    value.is_some_and(|value| {
+        let media_type = value
+            .split_once(';')
+            .map_or(value, |(media_type, _)| media_type);
+        media_type.trim().eq_ignore_ascii_case(kind)
+    })
 }
 
 /// Ends the requests that are still open, and fails for one that had ended

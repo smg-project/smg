@@ -486,7 +486,7 @@ async fn a_routes_last_event_is_of_that_routes_kind_alone() {
     assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
 }
 
-/// What an open request's body asks decides whether its answer must be an event stream.
+/// What an open request's body asks, and its answer's whole media type, decide how it ends.
 #[tokio::test]
 async fn an_open_request_that_asks_for_a_stream_fails_the_run_unless_answered_as_an_event_stream() {
     let client = http::client().unwrap();
@@ -500,8 +500,10 @@ async fn an_open_request_that_asks_for_a_stream_fails_the_run_unless_answered_as
         (true, Some("Text/Event-Stream; v=1"), stream, Ok(())),
         (true, Some("application/json"), whole, no_stream),
         (true, None, stream, no_stream),
+        (true, Some("text/event-streaming"), stream, no_stream),
         (false, Some("text/event-stream"), stream, Ok(())),
         (false, Some("application/json"), whole, Ok(())),
+        (false, Some("application/jsonl"), stream, Ok(())),
         (false, None, stream, Ok(())),
     ];
     for (asks, kind, body, ends) in table {
