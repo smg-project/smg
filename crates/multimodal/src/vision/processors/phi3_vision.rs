@@ -2146,7 +2146,7 @@ mod tests {
 
     /// `hd_tensor` matches `to_tensor_by_table` bit for bit across all 256 byte
     /// values in every channel, across five normalizations, across pixel counts
-    /// leaving every remainder modulo 16 (`0..=33`), and with symmetric and
+    /// leaving every remainder modulo 16 (`1..=33`), and with symmetric and
     /// asymmetric white-row bands.
     #[test]
     fn hd_tensor_matches_the_table_bit_for_bit_across_all_bytes_and_tails() {
@@ -2168,6 +2168,7 @@ mod tests {
             let processor = Phi3VisionProcessor::with_norm(4, mean, std);
             let actual = processor.hd_tensor(&full, None);
             let expected = transforms::to_tensor_by_table(&full, &processor.table);
+            assert_eq!(actual.dim(), expected.dim(), "mean={mean:?}, std={std:?}");
             assert!(
                 actual
                     .iter()
@@ -2180,12 +2181,13 @@ mod tests {
         // Tail lengths 1..=33 (no white rows) and banded white rows (symmetric
         // and asymmetric) with both small and multi-band widths.
         let processor = Phi3VisionProcessor::with_config(4);
-        for pixels in [1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 67] {
+        for pixels in (1_usize..=33).chain([67]) {
             let img = DynamicImage::ImageRgb8(
                 RgbImage::from_raw(pixels as u32, 1, lcg_bytes(pixels * 3, pixels as u32)).unwrap(),
             );
             let actual = processor.hd_tensor(&img, None);
             let expected = transforms::to_tensor_by_table(&img, &processor.table);
+            assert_eq!(actual.dim(), expected.dim(), "tail width {pixels}");
             assert!(
                 actual
                     .iter()
@@ -2214,6 +2216,11 @@ mod tests {
                 processor.white,
                 above,
                 below,
+            );
+            assert_eq!(
+                actual.dim(),
+                expected.dim(),
+                "white band {w}x{h} ({above}/{below})"
             );
             assert!(
                 actual
@@ -2324,6 +2331,7 @@ mod tests {
                 w.below,
             ),
         };
+        assert_eq!(tensor.dim(), expected.dim(), "16-crop HD tensor");
         assert!(
             tensor
                 .iter()
