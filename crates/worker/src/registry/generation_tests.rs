@@ -365,6 +365,7 @@ fn a_refresh_writes_the_cards_under_the_publication_lock() {
 
     assert!(registry.refresh_models(&worker, vec![ModelCard::new("n")]));
     assert_eq!(*watched.written_under_lock.lock(), Some(true));
+    assert_eq!(registry.model_count(), 2, "primary `m` and the card `n`");
 }
 
 /// A worker that records whether its registry's publication lock was held
@@ -489,6 +490,10 @@ impl Worker for WritesCards {
 
     fn models(&self) -> Vec<ModelCard> {
         self.inner.models()
+    }
+
+    fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+        self.inner.any_model(pred)
     }
 
     fn set_models(&self, models: Vec<ModelCard>) {

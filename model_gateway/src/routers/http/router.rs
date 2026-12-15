@@ -3769,17 +3769,17 @@ impl Router {
     /// whether it streams or buffers. The classic road asks the model-less
     /// id's policy and reads no worker for a name.
     ///
-    /// `None` where the fleet it reads shows several models: untagged
-    /// workers beside a model make two. A fleet of untagged workers names the
-    /// model-less id itself, and one with no HTTP worker names nobody: a
-    /// typed request is placed under that id, as before, and a streamed
-    /// body is read first.
-    fn worker_of_the_served_model(&self) -> Option<Arc<dyn Worker>> {
+    /// `Err` is why the fleet it reads names nobody: several models, which
+    /// untagged workers beside a model make, or no HTTP worker. A typed
+    /// request is then placed under the model-less id, which a fleet of
+    /// untagged workers names itself, and a streamed body is read first.
+    fn worker_of_the_served_model(&self) -> Result<Arc<dyn Worker>, &'static str> {
         let fleet = self.worker_registry.global_generation();
         if fleet.routing().several_models() {
-            return None;
+            return Err(REASON_MODEL_AMBIGUOUS);
         }
-        fleet.pool(RoutingPool::HttpRegular).first().cloned()
+        let first = fleet.pool(RoutingPool::HttpRegular).first().cloned();
+        first.ok_or(REASON_NO_AVAILABLE_WORKER)
     }
 
     /// What a streamed request states where the engine decides or a
@@ -3869,9 +3869,12 @@ impl Router {
             // A fleet that names none says nothing of the body's model, and
             // a fleet published next may serve it: the body is read first.
             named_by = self.worker_of_the_served_model();
-            let Some(named) = named_by.as_deref() else {
-                Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
-                return Err(req);
+            let named = match named_by.as_deref() {
+                Ok(named) => named,
+                Err(&reason) => {
+                    Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
+                    return Err(req);
+                }
             };
             served = named.model_id();
             let decider = own.decider(&self.policy_registry);
