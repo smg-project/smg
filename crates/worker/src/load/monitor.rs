@@ -621,10 +621,9 @@ struct PolledAnchor {
     started_at: Instant,
     /// Latest instant the poll could have sampled the engine (`read_at.max(started_at)`).
     at: Instant,
-    /// Sorted distinct non-negative rank IDs when the pre-floor verified poll
-    /// carried every rank it attested (carried forward across non-contradicting
-    /// partial polls at the same width).
-    ranks: Option<Vec<i32>>,
+    /// Sorted distinct non-negative rank IDs observed by verified polls at this
+    /// width (carried forward and unioned across non-contradicting partial polls).
+    ranks: Vec<i32>,
 }
 
 /// Only the registered worker can start a file, including while `Pending`.
@@ -649,6 +648,9 @@ struct PushedFile {
     /// Earliest sample instant (`sampled_at`) eligible to certify after a
     /// zero-rank retraction, width change, or rank-ID contradiction.
     min_verified_at: Option<Instant>,
+    /// Start instant of the latest zero-rank retraction, keeping rows excluded
+    /// in its transit margin from voting until a post-retraction sample arrives.
+    retracted_at: Option<Instant>,
     /// Hold a non-Ready worker's series until its first publication.
     series_held: bool,
     /// One queue entry per pusher, even across multiple ranks.
@@ -827,6 +829,7 @@ impl PushedFile {
             initial_managed_ranks,
             polled_anchor: None,
             min_verified_at: None,
+            retracted_at: None,
             series_held: false,
             queued: false,
         }
@@ -892,6 +895,10 @@ impl PushedFile {
                 self.min_verified_at
                     .map_or(started_at, |prev| prev.max(started_at)),
             );
+            self.retracted_at = Some(
+                self.retracted_at
+                    .map_or(started_at, |prev| prev.max(started_at)),
+            );
             return true;
         }
         if self.pusher.dp_rank().is_some()
@@ -904,47 +911,55 @@ impl PushedFile {
         let Ok(count) = usize::try_from(attested_count) else {
             return false;
         };
-        let complete_ranks =
-            if load.loads.len() == count && load.loads.iter().all(|row| row.dp_rank >= 0) {
-                let mut ids: Vec<i32> = load.loads.iter().map(|r| r.dp_rank).collect();
-                ids.sort_unstable();
-                ids.windows(2).all(|w| w[0] < w[1]).then_some(ids)
+        let mut observed_ranks = if load.loads.iter().all(|row| row.dp_rank >= 0) {
+            let mut ids: Vec<i32> = load.loads.iter().map(|r| r.dp_rank).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len() == load.loads.len() && ids.len() <= count {
+                ids
             } else {
-                None
-            };
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let width_changed = self
             .polled_anchor
             .as_ref()
             .is_some_and(|anchor| anchor.width != count);
-        let contradicts_ranks = self
-            .polled_anchor
-            .as_ref()
-            .and_then(|anchor| anchor.ranks.as_ref())
-            .is_some_and(|ids| {
-                ids.len() != count || load.loads.iter().any(|row| !ids.contains(&row.dp_rank))
-            })
+        let mut merged_ranks = if width_changed {
+            Vec::new()
+        } else {
+            self.polled_anchor
+                .as_ref()
+                .map(|anchor| anchor.ranks.clone())
+                .unwrap_or_default()
+        };
+        for &id in &observed_ranks {
+            if let Err(at) = merged_ranks.binary_search(&id) {
+                merged_ranks.insert(at, id);
+            }
+        }
+        let complete_ranks = (observed_ranks.len() == count).then_some(&observed_ranks);
+        let contradicts_ranks = merged_ranks.len() > count
             || self.report.loads.len() > count
             || (self.report.loads.len() == count
-                && load.loads.iter().any(|row| {
+                && observed_ranks.iter().any(|id| {
                     self.report
                         .loads
-                        .binary_search_by_key(&row.dp_rank, |existing| existing.dp_rank)
+                        .binary_search_by_key(id, |existing| existing.dp_rank)
                         .is_err()
                 }))
-            || complete_ranks.as_ref().is_some_and(|ids| {
+            || complete_ranks.is_some_and(|ids| {
                 self.report
                     .loads
                     .iter()
                     .any(|existing| ids.binary_search(&existing.dp_rank).is_err())
             });
-        let ranks = if let Some(ids) = complete_ranks {
-            Some(ids)
-        } else if width_changed || contradicts_ranks {
-            None
+        let ranks = if width_changed || merged_ranks.len() > count {
+            std::mem::take(&mut observed_ranks)
         } else {
-            self.polled_anchor
-                .as_ref()
-                .and_then(|anchor| anchor.ranks.clone())
+            merged_ranks
         };
         self.polled_anchor = Some(PolledAnchor {
             width: count,
@@ -1042,14 +1057,13 @@ impl PushedFile {
                     self.report.dp_rank_count_unverified = true;
                     return;
                 }
-                if let Some(ids) = &anchor.ranks {
-                    let ids_match = rows == ids.len()
-                        && self
-                            .report
+                if !anchor.ranks.is_empty() {
+                    let ids_match = anchor.ranks.iter().all(|id| {
+                        self.report
                             .loads
-                            .iter()
-                            .zip(ids)
-                            .all(|(row, &id)| row.dp_rank == id);
+                            .binary_search_by_key(id, |row| row.dp_rank)
+                            .is_ok()
+                    });
                     if !ids_match {
                         self.report.dp_rank_count_unverified = true;
                         return;
@@ -1629,35 +1643,28 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let predates_invalidation = file.min_verified_at.is_some_and(|at| sampled_at < at);
         let stale_before_invalidation = file.min_verified_at.is_some_and(|at| observed_at < at);
+        let in_retraction_margin = file.retracted_at.is_some_and(|at| sampled_at < at);
+        let confirmed_live = file
+            .polled_anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.ranks.binary_search(&dp_rank).is_ok());
         let report = &mut file.report;
         let existing = report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
         match existing {
-            Err(_) if predates_invalidation => {
-                // Keep heartbeat receipts for ranks the latest complete poll
-                // already confirmed are live without inserting stale telemetry.
-                if let Some(classic) = &self.classic {
-                    let confirmed_live = file
-                        .polled_anchor
-                        .as_ref()
-                        .and_then(|anchor| anchor.ranks.as_ref())
-                        .is_some_and(|ids| ids.binary_search(&dp_rank).is_ok());
-                    if confirmed_live {
-                        classic.touch_receipt(url, dp_rank, received_at);
-                    }
-                }
+            Err(_) if predates_invalidation && (!confirmed_live || stale_before_invalidation) => {
                 return;
             }
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
+            Ok(_) if stale_before_invalidation => return,
             Ok(at)
-                if stale_before_invalidation
-                    || file.samples[at]
-                        .pushed_at
-                        .is_some_and(|prev| observed_at < prev) =>
+                if file.samples[at]
+                    .pushed_at
+                    .is_some_and(|prev| observed_at < prev) =>
             {
-                // Older sample: preserve newer row telemetry and width, while still
-                // refreshing the heartbeat receipt without replaying overload verdicts.
+                // Older post-invalidation sample: preserve newer telemetry and width,
+                // while refreshing the heartbeat receipt without replaying verdicts.
                 if let Some(classic) = &self.classic {
                     classic.touch_receipt(url, dp_rank, received_at);
                 }
@@ -1711,7 +1718,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let mut keep_excluded = false;
         if let Some(stated) = file.samples.get_mut(at) {
-            keep_excluded = stated.verdict_excluded && predates_invalidation;
+            keep_excluded = stated.verdict_excluded && in_retraction_margin;
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
             if keep_excluded {
                 stated.verdict_excluded = true;
@@ -1988,6 +1995,7 @@ impl<G: Generation> WorkerMonitor<G> {
             RowWidth::Unknown
         };
         let polled_width = usize::try_from(load.dp_rank_count).ok();
+        let pre_verified = file.report.verified_dp_rank_count();
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
@@ -2099,12 +2107,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 file.expected_dp_ranks.max(width.polled).max(width.declared)
             };
         }
-        if let Some(classic) = &self.classic {
-            if departed {
-                classic.retain_receipts(file.pusher.url(), report, load, !older_poll);
-            }
-            if !older_poll && !stale_version && width.complete {
-                classic.prune_absent_receipts(file.pusher.url(), report, load, started_at);
+        if departed {
+            if let Some(classic) = &self.classic {
+                classic.retain_receipts(file.pusher.url(), report);
             }
         }
         if pushed > 0 {
@@ -2114,7 +2119,17 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(read_at);
             }
         }
+        let prev_expected = file.expected_dp_ranks;
         file.refresh_verification();
+        // A superseded poll can preserve an already-verified file, never create one.
+        if older_poll && file.report.verified_dp_rank_count() != pre_verified {
+            file.report.dp_rank_count_unverified = true;
+            file.expected_dp_ranks = prev_expected;
+            file.report.dp_rank_count = file
+                .report
+                .dp_rank_count
+                .max(i32::try_from(prev_expected).unwrap_or(i32::MAX));
+        }
         MergedPoll {
             pushed,
             dropped_from_verdict: excluded || departed_from_verdict,

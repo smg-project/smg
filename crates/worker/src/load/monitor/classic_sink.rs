@@ -208,44 +208,14 @@ impl<G: Generation> ClassicLoadSink<G> {
     }
 
     /// A poll from an older term or policy can omit a row that survives.
-    /// Only the final file tells us which receipts can go; a non-older poll's
-    /// own rows also preserve orphan receipts for confirmed-live ranks that
-    /// have no row on file yet.
-    pub(super) fn retain_receipts(
-        &self,
-        url: &str,
-        report: &WorkerLoadResponse,
-        polled: &WorkerLoadResponse,
-        keep_polled: bool,
-    ) {
+    /// Only the final file tells us which receipts can go.
+    pub(super) fn retain_receipts(&self, url: &str, report: &WorkerLoadResponse) {
         if let Some(times) = self.pushed_at.lock().get_mut(url) {
             times.retain(|rank, _| {
                 report
                     .loads
                     .binary_search_by_key(rank, |row| row.dp_rank)
                     .is_ok()
-                    || (keep_polled && polled.loads.iter().any(|row| row.dp_rank == *rank))
-            });
-        }
-    }
-
-    /// Prune stale orphan receipts (ranks absent from both the pushed file and
-    /// a newer complete poll) whose last receipt predates `polled_at`.
-    pub(super) fn prune_absent_receipts(
-        &self,
-        url: &str,
-        report: &WorkerLoadResponse,
-        polled: &WorkerLoadResponse,
-        polled_at: Instant,
-    ) {
-        if let Some(times) = self.pushed_at.lock().get_mut(url) {
-            times.retain(|rank, at| {
-                *at >= polled_at
-                    || report
-                        .loads
-                        .binary_search_by_key(rank, |row| row.dp_rank)
-                        .is_ok()
-                    || polled.loads.iter().any(|row| row.dp_rank == *rank)
             });
         }
     }

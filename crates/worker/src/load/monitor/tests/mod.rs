@@ -5554,9 +5554,22 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
 
     // 3b2. Same cutoff when a first complete poll `[0, 2]` replaces a smaller pushed
     // set `[1]` (`len < count`): rank 1 is retired (no receipt, stale busy push rejected),
-    // while confirmed live rank 0 keeps its heartbeat receipt on a pre-invalidation push
-    // without inserting stale telemetry so continuing rank-2 pushes cannot hide silent rank 0.
-    let w_replace_first = ready_grpc_worker("grpc://replace-first:9000", "m");
+    // while confirmed live rank 0's in-margin push inserts an invalidated row and receipt
+    // so continuing rank-2 pushes trigger fallback polling AND a subsequent fallback poll's
+    // overload on rank 0 stays on file across idle sibling pushes.
+    let w_replace_first: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://replace-first:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w_replace_first.set_status(WorkerStatus::Ready);
     registry.register(Arc::clone(&w_replace_first)).unwrap();
     monitor.apply_pushed_load(&w_replace_first, 1, &pushed(0).dp_rank_count(2), t0);
     reconcile_one(&monitor, &w_replace_first, poll_of(2, &[0, 2]), t2);
@@ -5574,15 +5587,16 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
     );
     {
         let reports = monitor.pushed_reports.lock();
-        let ranks: Vec<i32> = reports[w_replace_first.url()]
-            .report
-            .loads
-            .iter()
-            .map(|r| r.dp_rank)
-            .collect();
-        assert!(
-            ranks.is_empty(),
-            "first complete poll [0, 2] replacing pushed [1] must reject pre-invalidation pushes"
+        let file_report = &reports[w_replace_first.url()].report;
+        let ranks: Vec<i32> = file_report.loads.iter().map(|r| r.dp_rank).collect();
+        assert_eq!(
+            (
+                ranks,
+                file_report.dp_rank_count,
+                file_report.verified_dp_rank_count()
+            ),
+            (vec![0], 2, None),
+            "retired rank 1 must be dropped while confirmed live rank 0 keeps an invalidated row"
         );
     }
     assert!(
@@ -5608,7 +5622,31 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
         PollMode::Fallback,
         "silent confirmed rank 0's aged receipt must trigger fallback polling despite rank 2 pushes"
     );
-    // Shrinking to [2] later must prune rank 0's orphan receipt so rank 2 pushes
+    // Fallback poll discovers rank 0 is overloaded; rank 0's row on file must be updated
+    // so an idle push from rank 2 cannot clear rank 0's overload veto.
+    let mut overload_fallback = poll_of(2, &[0, 2]);
+    overload_fallback.loads[0].num_waiting_reqs = 10;
+    reconcile_one(
+        &monitor,
+        &w_replace_first,
+        overload_fallback,
+        t2 + Duration::from_millis(1_600),
+    );
+    assert!(
+        w_replace_first.is_overloaded(),
+        "fallback poll reporting waiting=10 on rank 0 must mark worker overloaded"
+    );
+    monitor.apply_pushed_load(
+        &w_replace_first,
+        2,
+        &pushed(0).dp_rank_count(2),
+        t2 + Duration::from_millis(1_650),
+    );
+    assert!(
+        w_replace_first.is_overloaded(),
+        "idle push on sibling rank 2 must not clear rank 0's polled overload veto"
+    );
+    // Shrinking to [2] later must remove rank 0's row and receipt so rank 2 pushes
     // resume suppressing fallback polls instead of staying pinned in Fallback.
     reconcile_one(
         &monitor,
@@ -5618,7 +5656,11 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
     );
     assert!(
         !monitor.has_receipt(w_replace_first.url(), 0),
-        "later complete shrink to [2] must prune retired rank 0's orphan receipt"
+        "later complete shrink to [2] must remove retired rank 0's receipt"
+    );
+    assert!(
+        !w_replace_first.is_overloaded(),
+        "retiring overloaded rank 0 must clear its overload veto"
     );
     monitor.apply_pushed_load(
         &w_replace_first,
@@ -5633,7 +5675,7 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
             Duration::from_secs(1),
         ),
         PollMode::Suppressed,
-        "pruning rank 0's orphan receipt lets rank 2 pushes suppress fallback polling"
+        "removing rank 0's row and receipt lets rank 2 pushes suppress fallback polling"
     );
 
     // 3b3. Without a declared width, shrinking pushed `[0, 1]` to `[0]` followed by an
@@ -6285,5 +6327,201 @@ async fn zero_rank_retraction_clears_anchor_and_empty_managed_poll_keeps_pushed_
         ),
         (1, 1),
         "empty poll with positive managed width must preserve previously pushed rank 0"
+    );
+
+    // Superseded poll removing unrelated ranks preserves live rank 0's row and receipt.
+    let w_superseded_receipt = ready_grpc_worker("grpc://superseded-receipt:9000", "m");
+    registry
+        .register(Arc::clone(&w_superseded_receipt))
+        .unwrap();
+    monitor.apply_pushed_load(&w_superseded_receipt, 1, &pushed(0).dp_rank_count(2), t0);
+    monitor.apply_pushed_load(&w_superseded_receipt, 3, &pushed(0).dp_rank_count(2), t0);
+    // Newer partial poll [0] (width 2) contradicts [1, 3], setting min_verified_at = t2.
+    reconcile_one(&monitor, &w_superseded_receipt, poll_of(2, &[0]), t2);
+    // Live rank 0 pushes within the 20ms margin (`observed_at = t2 + 10ms >= t2`).
+    monitor.apply_pushed_load(
+        &w_superseded_receipt,
+        0,
+        &pushed(0).dp_rank_count(2),
+        t2 + Duration::from_millis(10),
+    );
+    // Older complete poll [0] started at t1 removes pre-poll ranks 1 and 3 but must
+    // preserve live rank 0's row and receipt.
+    reconcile_one(&monitor, &w_superseded_receipt, poll_of(1, &[0]), t1);
+    assert!(
+        monitor.has_receipt(w_superseded_receipt.url(), 0)
+            && !monitor.has_receipt(w_superseded_receipt.url(), 1)
+            && !monitor.has_receipt(w_superseded_receipt.url(), 3),
+        "superseded poll retracting unrelated ranks must retain live rank 0's receipt"
+    );
+    monitor.apply_pushed_load(
+        &w_superseded_receipt,
+        2,
+        &pushed(0).dp_rank_count(2),
+        t2 + Duration::from_millis(1_500),
+    );
+    assert_eq!(
+        monitor.poll_mode(
+            w_superseded_receipt.url(),
+            t2 + Duration::from_millis(1_500),
+            Duration::from_secs(1),
+        ),
+        PollMode::Fallback,
+        "retained rank 0 receipt must still trigger fallback polling when rank 0 goes quiet"
+    );
+
+    // Delayed aged pushes predating invalidation or complete-poll start must not leave
+    // stale receipts that suppress polling.
+    let w_aged_receipt = ready_grpc_worker("grpc://aged-receipt:9000", "m");
+    registry.register(Arc::clone(&w_aged_receipt)).unwrap();
+    monitor.apply_pushed_load(&w_aged_receipt, 1, &pushed(0).dp_rank_count(2), t0);
+    reconcile_one(&monitor, &w_aged_receipt, poll_of(2, &[0, 2]), t2);
+    let mut aged_r0 = pushed(0).dp_rank_count(2);
+    aged_r0.age = Duration::from_millis(150);
+    monitor.apply_pushed_load(&w_aged_receipt, 0, &aged_r0, t2 + Duration::from_millis(5));
+    assert!(
+        !monitor.has_receipt(w_aged_receipt.url(), 0),
+        "aged push predating invalidation must not create a receipt"
+    );
+    assert_eq!(
+        monitor.poll_mode(
+            w_aged_receipt.url(),
+            t2 + Duration::from_millis(100),
+            Duration::from_millis(100),
+        ),
+        PollMode::Poll,
+        "dropped aged push must leave normal polling active"
+    );
+    // Even after rank 0 pushes live, a delayed aged push arriving after a complete shrink
+    // poll started (`observed_at < poll_start`) must be pruned when that poll reconciles.
+    monitor.apply_pushed_load(
+        &w_aged_receipt,
+        0,
+        &pushed(0).dp_rank_count(2),
+        t2 + Duration::from_millis(10),
+    );
+    let mut delayed_before_shrink = pushed(0).dp_rank_count(2);
+    delayed_before_shrink.age = Duration::from_millis(50);
+    monitor.apply_pushed_load(
+        &w_aged_receipt,
+        0,
+        &delayed_before_shrink,
+        t2 + Duration::from_millis(105),
+    );
+    reconcile_one(
+        &monitor,
+        &w_aged_receipt,
+        poll_of(1, &[2]),
+        t2 + Duration::from_millis(100),
+    );
+    assert!(
+        !monitor.has_receipt(w_aged_receipt.url(), 0),
+        "complete shrink poll must remove rank 0 receipt whose latest observation predates poll start"
+    );
+    monitor.apply_pushed_load(
+        &w_aged_receipt,
+        2,
+        &pushed(0).dp_rank_count(1),
+        t2 + Duration::from_millis(150),
+    );
+    assert_eq!(
+        monitor.poll_mode(
+            w_aged_receipt.url(),
+            t2 + Duration::from_millis(150),
+            Duration::from_secs(1),
+        ),
+        PollMode::Suppressed,
+        "after pruning aged rank 0 receipt, live rank 2 suppresses fallback polling"
+    );
+
+    // Superseded poll deleting a rank from an unverified file must never newly certify
+    // either the merged poll or the pushed file (for both partial-with-row and empty-partial).
+    let w_superseded_unverified = ready_grpc_worker("grpc://superseded-unverified:9000", "m");
+    registry
+        .register(Arc::clone(&w_superseded_unverified))
+        .unwrap();
+    monitor.apply_pushed_load(&w_superseded_unverified, 3, &pushed(0).dp_rank_count(2), t0);
+    // Newer partial poll B observes rank 2 at width 2.
+    reconcile_one(&monitor, &w_superseded_unverified, poll_of(2, &[2]), t2);
+    // Ranks 0 and 1 push with width 2 between t1 and t2 (file holds [0, 1, 3], unverified).
+    let t_mid = t1 + Duration::from_millis(50);
+    monitor.apply_pushed_load(
+        &w_superseded_unverified,
+        0,
+        &pushed(0).dp_rank_count(2),
+        t_mid,
+    );
+    monitor.apply_pushed_load(
+        &w_superseded_unverified,
+        1,
+        &pushed(0).dp_rank_count(2),
+        t_mid,
+    );
+    // Older complete poll A ([0, 1] at t1) removes rank 3; neither poll nor file may certify.
+    let merged_unverified =
+        reconcile_one(&monitor, &w_superseded_unverified, poll_of(2, &[0, 1]), t1);
+    assert_eq!(
+        (
+            merged_unverified.verified_dp_rank_count(),
+            monitor.pushed_reports.lock()[w_superseded_unverified.url()]
+                .report
+                .verified_dp_rank_count(),
+        ),
+        (None, None),
+        "superseded poll removing rank 3 must not newly certify [0, 1] against newer partial [2]"
+    );
+    // A subsequent push on rank 0 still inside poll B's horizon cannot certify [0, 1] either.
+    monitor.apply_pushed_load(
+        &w_superseded_unverified,
+        0,
+        &pushed(1).dp_rank_count(2),
+        t2 + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        verified_ranks(&monitor, &w_superseded_unverified),
+        None,
+        "partial poll B observing rank 2 must block [0, 1] from certifying before anchor.at"
+    );
+
+    // Same invariant when newer partial poll B carries zero rows (`dp_rank_count = 2, loads = []`).
+    let w_superseded_empty_partial = ready_grpc_worker("grpc://superseded-empty-partial:9000", "m");
+    registry
+        .register(Arc::clone(&w_superseded_empty_partial))
+        .unwrap();
+    monitor.apply_pushed_load(
+        &w_superseded_empty_partial,
+        3,
+        &pushed(0).dp_rank_count(2),
+        t0,
+    );
+    reconcile_one(&monitor, &w_superseded_empty_partial, poll_of(2, &[]), t2);
+    monitor.apply_pushed_load(
+        &w_superseded_empty_partial,
+        0,
+        &pushed(0).dp_rank_count(2),
+        t_mid,
+    );
+    monitor.apply_pushed_load(
+        &w_superseded_empty_partial,
+        1,
+        &pushed(0).dp_rank_count(2),
+        t_mid,
+    );
+    let merged_empty_partial = reconcile_one(
+        &monitor,
+        &w_superseded_empty_partial,
+        poll_of(2, &[0, 1]),
+        t1,
+    );
+    assert_eq!(
+        (
+            merged_empty_partial.verified_dp_rank_count(),
+            monitor.pushed_reports.lock()[w_superseded_empty_partial.url()]
+                .report
+                .verified_dp_rank_count(),
+        ),
+        (None, None),
+        "superseded poll removing rank 3 must not create verification even after zero-row partial B"
     );
 }
