@@ -1,10 +1,13 @@
 //! A replica that led once over no row, then followed another leader's
 //! list, and takes the lead again over that list.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use super::{member, read, SECOND};
-use crate::store::{MemoryStore, Position};
+use crate::{
+    service::replication::Log,
+    store::{MemoryStore, Position},
+};
 
 /// How the replica follows a leader between its first take and the next.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,4 +87,41 @@ fn a_followed_list_is_proven_at_the_take_whatever_an_earlier_lead_held() {
         }
     }
     assert_eq!(found, expected);
+}
+
+/// A leader's registration proves the list on either side of a take that races its adoption.
+#[test]
+fn a_followed_registration_proves_the_list_whether_or_not_a_take_overtook_it() {
+    let first = Instant::now();
+    let taken = first + 10 * SECOND;
+    let leader = MemoryStore::new();
+    let change = leader.upsert(member("http://w0:8000"));
+    let (epoch, row) = (MemoryStore::epoch(&leader), leader.row(change.id()));
+    let (start, at) = (Position { seq: 2, term: 2 }, Position { seq: 3, term: 2 });
+    for overtaken in [false, true] {
+        let log = Arc::new(Log::new(16));
+        let standby = MemoryStore::journaled(Arc::<Log>::clone(&log));
+        let take = |term| {
+            standby.lead_taken();
+            standby.set_term(term);
+        };
+        take(1);
+        standby.lead_opened(first);
+        let started = log.adopt(start).expect("the next leader's first place");
+        standby.follow_term(start);
+        drop(started);
+        let adopting = log.adopt(at).expect("the place after its start");
+        if overtaken {
+            take(3);
+        }
+        standby.follow(at, epoch, change, row.clone());
+        // An overtaken write stands as the store's own: its tables hold the row.
+        assert_eq!(adopting.landed(), !overtaken);
+        drop(adopting);
+        if !overtaken {
+            take(3);
+        }
+        standby.lead_opened(taken);
+        assert_eq!(read(&standby, taken), [false; 3], "overtaken: {overtaken}");
+    }
 }
