@@ -1,83 +1,26 @@
-//! The `Decide` call (`docs/design-controller.md`, "On main, call by
-//! call"): one stream a gateway runtime thread, a
-//! `DecideRequest` in, a decision, a `Busy` or a `Credit` out, the term on
-//! every answer.
+//! A `Decide` stream reads gateway requests without waiting for decisions.
+//! Every decision, `Busy` or `Credit` carries a term. Count each `Busy` by reason.
 //!
-//! One invariant: **a stream holds nothing a reconnect must find.** Its
-//! credit, its queue of answers and its place among its gateway's streams
-//! end with it, and so does the lease of each decision still in that
-//! queue: no gateway will read one, so the stream gives its lease up at
-//! its end, as it does for a decision it stops at the send. Its hand goes
-//! back to the store there, so what it handed is applied as it leaves.
+//! A reconnect needs nothing from the old stream. Its credit, queue and stream slot expire
+//! with it. Release leases for decisions stopped at send or still queued on drop through
+//! the same file as a `Released` frame. For a decode call, [`wire::Leased::given_up`]
+//! asks the store to undo only that issue if still current.
 //!
-//! Where the replica leads, a stream is a present gateway's
-//! ([`Gateways`](super::gateways::Gateways)): it is refused at its open
-//! when no session of the gateway stands or stood within the grace period,
-//! and it ends, in the same words, when the sweep lets the gateway go. A
-//! session that ends changes nothing for a stream inside the grace period.
+//! - A leader checks [`Shared::present`] at open and on the first credited request of each
+//!   new term, even with zero budget. An absent gateway gets [`NO_SESSION`] at either check.
+//!   The sweep ends streams holding a removed presence with the same error. Session loss
+//!   alone leaves streams open during grace (see [`super::gateways`] for extensions while
+//!   a replaced session runs).
+//! - A follower skips the check at open and answers valid credited requests with
+//!   `Busy` for `NotLeader` until it leads.
+//! - Listener shutdown refuses new streams and ends open ones with `UNAVAILABLE` so an
+//!   idle stream cannot hold up the drain for the full shutdown grace period.
 //!
-//! A stream ends with the listeners: at the drain's word it ends
-//! `UNAVAILABLE`, so a gateway that holds its streams open does not hold a
-//! drain to its grace period.
-//!
-//! Both ends reach a stream from outside it, and a poll reads each by one
-//! load. What wakes a sleeping stream at them is polled only to hold its
-//! waker: once a stream, once more for each place it takes, and again
-//! under another waker. Those polls run outside the runtime's budget, so
-//! each one registers the waker.
-//!
-//! The stream's two sides, the gateway's frames and the deciders' answers,
-//! each wake it under a waker of their own ([`Side`]): it marks its side
-//! and wakes the stream's task. A poll asks a side whose mark is up, or
-//! one it did not leave pending. The transport polls a stream again behind
-//! every answer and every frame it sends, and a side that woke nothing has
-//! nothing to say. A side the runtime's budget refused holds no waker yet:
-//! it counts as not left pending, and the next poll asks it again.
-//!
-//! A stream's place in the presence table is of one term. A replica that
-//! does not lead has no session and no table to ask: a stream opens there,
-//! and each request on it is answered `Busy` for the leader that is
-//! elsewhere. The first request the replica would decide, once it leads,
-//! asks the table as an open does, and so does the first one after the
-//! term under a stream changed. No decision asks otherwise.
-//!
-//! A decision leaves under the fence and inside its lease's dispatch span:
-//! it waits in its stream's queue for as long as the gateway reads nothing,
-//! so the stream reads both where it sends one, at one read of the clock.
-//! Past the term a decision was made under, `Busy` for the leader that is
-//! elsewhere leaves in its place, and with under a millisecond of the span
-//! left, the `Busy` a late decision is told. The
-//! lease of a decision stopped there does not wait for its dispatch
-//! deadline: the stream gives it up, by a release handed to the leases'
-//! file as a `Released` frame's is ([`LeaseHand::given_up`]). A decision
-//! waits in the queue as it was made ([`wire::Decided`]), and its frame is
-//! built at the send, on the thread that encodes it, with what the span
-//! has left there.
-//!
-//! The reader is the stream itself and never waits for a decision: a frame
-//! is stamped with its receipt, checked ([`Checked`]) and handed to its
-//! model's decider ([`DecisionSlots`](super::decision_slots::DecisionSlots)),
-//! or answered here with `Busy`: for no credit, for a replica that does not
-//! lead, for a budget of 0, for the queue's depth, or, with no reason, where
-//! the decider's thread ended. Every `Busy` is counted at its reason
-//! ([`DecideStats`](super::decision_slots::DecideStats)).
-//!
-//! Credits ride the stream: it starts with [`WINDOW`], a request spends
-//! one, and a `Credit` frame grants half a window each time that many
-//! answers left. Credit is never taken back. A request sent with none is
-//! answered `Busy` at once and spends none.
-//!
-//! What a stream holds is bounded by its window: its deciders' answers
-//! wait in a queue of [`WINDOW`] places, which a request with no credit
-//! never reaches, and the reader holds one answer of its own at most,
-//! reading no further frame until that one left. A decision made leaves
-//! before the reader's own answer. A place holds a frame of
-//! [`wire::MAX_FRAME`] bytes as received at most, which the transport
-//! holds it to, and as read no more than those and a record for each of
-//! its headers, which the check holds to a view's 256. An answer carries
-//! its request's id back, which the check holds to
-//! [`wire::MAX_REQUEST_ID`]: a frame is checked before any `Busy` is said
-//! of it. A gateway holds [`MAX_STREAMS`] streams at most.
+//! Credit is never revoked. Each credited request spends one, so [`WINDOW`] slots suffice
+//! for all outstanding decider replies. A valid request without credit gets a local `Busy`
+//! and spends no credit. Return credit in one frame per half window of credited replies.
+//! The transport caps each incoming frame at [`wire::MAX_FRAME`] bytes. A checked frame
+//! has at most 256 headers, each needing at most one extra record.
 
 use std::{
     future::{self, Future},
@@ -114,38 +57,28 @@ use crate::{
     tracking::lease::ReleaseReason,
 };
 
-/// The requests a decide stream may have unanswered: its credit at the
-/// open, as `Welcome.decide_window` tells a gateway.
+/// Initial credit and limit on outstanding credited requests (`Welcome.decide_window`).
 pub(crate) const WINDOW: u32 = 128;
 
-/// The decide streams one gateway holds open at most, as
-/// `Welcome.max_decide_streams` tells it.
+/// Per-gateway stream cap advertised as `Welcome.max_decide_streams`.
 pub(crate) const MAX_STREAMS: u32 = 256;
 
-/// The answer to a decide stream of a gateway that is not present.
 pub(crate) const NO_SESSION: &str = "no session of this gateway stands on this controller: a decide stream is a present gateway's (say Hello on a Session stream first)";
 
-/// The last word of a decide stream that is open when the listeners close.
 pub(crate) const CLOSING: &str =
     "this controller closes its listeners: open the decide stream on the leader (ask Leader)";
 
 type Out = Result<proto::DecideAnswer, Status>;
 
-/// Wakes a sleeping stream at an end that reaches it from outside: its
-/// presence's, or the listeners' close. Resolved, it is the end itself.
-///
-/// It waits outside the runtime's budget. A stream holds the waker it
-/// polled its two waits under, and a wait the budget refuses returns
-/// pending before it registers one: a stream whose task spent its budget
-/// on answers would sleep through both ends.
+/// Presence loss and listener shutdown must wake a sleeping stream. Poll both waits
+/// outside the runtime budget. Otherwise a task that spent its budget on answers could
+/// get `Pending` without registering its waker and sleep through either event.
 type Wake = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// What wakes a stream at the end of `presence`.
 fn ended(mut presence: Presence) -> Wake {
     Box::pin(unconstrained(async move { presence.ended().await }))
 }
 
-/// The decide streams each gateway holds open, against one cap a gateway.
 pub(crate) struct Streams {
     cap: u32,
     open: Mutex<FxHashMap<GatewayId, u32>>,
@@ -159,7 +92,6 @@ impl Streams {
         }
     }
 
-    /// A place for one more stream of `gateway`; `None` at the cap.
     fn place(self: &Arc<Self>, gateway: GatewayId) -> Option<Place> {
         let mut open = self.open.lock();
         let held = open.get(&gateway).copied().unwrap_or(0);
@@ -173,15 +105,13 @@ impl Streams {
         })
     }
 
-    /// The streams each gateway holds open at this replica, as an
-    /// operator's snapshot reads them: one hold of the map's lock, for a
-    /// copy. A stream's open and its end wait there, and no decision does.
+    /// Copy this replica's counts under one lock for the operator snapshot.
+    /// Opening and dropping streams can block on the copy. Decisions never take this lock.
     pub(crate) fn held(&self) -> FxHashMap<GatewayId, u32> {
         self.open.lock().clone()
     }
 }
 
-/// One open stream's place among its gateway's, given back at its drop.
 struct Place {
     streams: Arc<Streams>,
     gateway: GatewayId,
@@ -199,16 +129,13 @@ impl Drop for Place {
     }
 }
 
-/// The task that polls a stream, as its two sides' wakers find it: the
-/// waker of the stream's last poll.
+/// Both sides share the task waker registered before polling either side.
 #[derive(Default)]
 struct Polling(Mutex<Option<Waker>>);
 
-/// One side of a stream as what wakes the stream there: the gateway's
-/// frames, or the deciders' answers. The side is polled under a waker made
-/// of this, which marks the side and wakes the stream's task.
+/// Frames and answers wake independently. The transport polls again after each send,
+/// so a side still asleep can skip that poll.
 struct Side {
-    /// Up from a wake of this side to the poll that asks the side again.
     woken: AtomicBool,
     task: Arc<Polling>,
 }
@@ -219,8 +146,7 @@ impl task::Wake for Side {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        // The mark first: the task this wakes reads it. The task's waker
-        // is taken under the cell's lock and woken outside it.
+        // Set the mark before waking the task that reads it. Clone under lock and wake outside.
         self.woken.store(true, Ordering::Release);
         let task = self.task.0.lock().clone();
         if let Some(task) = task {
@@ -229,13 +155,10 @@ impl task::Wake for Side {
     }
 }
 
-/// A side of a stream in the stream's hand: its waker, and whether the
-/// side was left pending under it.
 struct Asked {
     side: Arc<Side>,
     waker: Waker,
-    /// The side's last poll was pending and the side holds the waker: it
-    /// marks itself before it has more to say.
+    /// Pending with the waker registered.
     slept: bool,
 }
 
@@ -252,85 +175,54 @@ impl Asked {
         }
     }
 
-    /// Whether a poll asks the side: it was not left pending, or it woke
-    /// the stream since. The mark comes down here, ahead of the side's
-    /// poll, so a wake that falls beside that poll is asked once more. It
-    /// comes down for a side asked either way: that poll serves the wake.
+    /// Clear the mark before polling even if already due. This poll serves the old wake,
+    /// and a wake racing the poll must trigger another.
     fn due(&mut self) -> bool {
         let woken = self.side.woken.swap(false, Ordering::AcqRel);
         !self.slept || woken
     }
 
-    /// The side's poll was pending. With the task's budget unspent the side
-    /// holds the waker. A side the runtime's budget refused holds none yet,
-    /// and the runtime wakes it later: until then a poll asks it again.
+    /// With budget left, the side holds the waker. Budget exhaustion can return `Pending`
+    /// before registration, so retry on the next poll even before the runtime wakes it.
     fn left_pending(&mut self) {
         self.slept = has_budget_remaining();
     }
 
-    /// The side is asked now, or its poll was ready: it is not left
-    /// pending, and the next poll asks it again.
-    ///
-    /// In line, as the context below it: the stream's poll holds the lines
-    /// it held.
     #[inline(always)]
     fn not_pending(&mut self) {
         self.slept = false;
     }
 
-    /// The context the side is polled under: its own waker's, so the side
-    /// marks itself where it wakes the stream.
     #[inline(always)]
     fn context(&self) -> Context<'_> {
         Context::from_waker(&self.waker)
     }
 }
 
-/// The stream a `Decide` call answers on, and the call's reader: it is
-/// polled with the answers, so no task outlives the stream.
+/// The stream polls its own reader so no separate reader task can outlive it.
 pub(crate) struct Answers<S = Streaming<proto::DecideRequest>> {
     shared: Arc<Shared>,
     gateway: GatewayId,
-    /// The stream's hand at the leases' file: a decision stopped at the
-    /// send gives its lease up through it, and so does each decision still
-    /// in the queue at the stream's end, where the hand is given back.
     hand: LeaseHand,
     /// The gateway's frames; `None` once it closed its side.
     inbound: Option<S>,
-    /// The deciders' answers, and the handle each request carries to its
-    /// decider.
     decided: mpsc::Receiver<wire::Decided>,
     sender: mpsc::Sender<wire::Decided>,
-    /// The term the stream's place in the presence table was asked under;
-    /// `None` while it asked nothing, opened where the replica did not
-    /// lead.
+    /// The stream's fence term at its last presence check, or `None` before the first.
+    /// The table can read a different term under its lock.
     placed: Option<u64>,
-    /// The presence the stream holds, `None` while it holds none: its end
-    /// is the stream's. It bears the row's word of the protocol version
-    /// the gateway's standing session speaks, which says whether the
-    /// gateway takes tickets ([`TAKES_TICKETS`]).
     presence: Option<Presence>,
-    /// The listeners' close ([`Shared::stop`]): the run loop says the word
-    /// once, so a change of it is the stream's end.
+    /// The run loop signals shutdown once, so a change alone ends the stream.
     stop: watch::Receiver<bool>,
-    /// What wakes a sleeping stream at either end, and the waker both
-    /// hold: none before the stream first sleeps, and none again once it
-    /// takes a place.
     gone: Wake,
     closing: Wake,
     armed: Option<Waker>,
-    /// The task the stream's two sides wake, and the waker it was last
-    /// put there under.
     polling: Arc<Polling>,
     polled: Option<Waker>,
-    /// The gateway's frames and the deciders' answers, each as what wakes
-    /// the stream there.
     frames: Asked,
     answers: Asked,
-    /// The requests the gateway may still send.
     credit: u32,
-    /// The answers that left since the last `Credit` frame, each to a
-    /// request that spent a credit.
+    /// Replies to credited requests since the last grant.
     left: u32,
     /// The requests a decider holds or whose answer waits in the queue.
     deciding: u32,
@@ -340,22 +232,17 @@ pub(crate) struct Answers<S = Streaming<proto::DecideRequest>> {
     _place: Place,
 }
 
-/// Serves one `Decide` stream of `principal`, or refuses its open.
 pub(crate) fn serve<S>(
     shared: Arc<Shared>,
     principal: &Principal,
     inbound: S,
 ) -> Result<Answers<S>, Status> {
     let gateway = principal.gateway();
-    // The word is said once, and read here: a stream that opens after the
-    // listeners' close is refused in an open one's last words.
     let stop = shared.stop.clone();
     if *stop.borrow() {
         return Err(Status::unavailable(CLOSING));
     }
     let now = shared.deciders.now();
-    // The table is asked where this replica leads. One that does not lead
-    // has none to ask: the stream opens, and its requests are told.
     let (placed, presence) = match shared.leading(now) {
         Some(term) => {
             let presence = shared.present(gateway, now)?;
@@ -405,35 +292,26 @@ pub(crate) fn serve<S>(
     })
 }
 
-/// The status a refused frame ends its stream with: the contract's code
-/// for a field out of its range.
+/// A field outside its protocol range must end the stream with `INVALID_ARGUMENT`.
 fn refused(refusal: Refusal) -> Status {
     Status::invalid_argument(refusal.to_string())
 }
 
 impl<S> Answers<S> {
-    /// The stream's last word.
     fn end(&mut self, status: Status) -> Poll<Option<Out>> {
         self.ended = true;
         Poll::Ready(Some(Err(status)))
     }
 
-    /// One answer leaves; `spent` says its request spent a credit, which a
-    /// `Credit` frame then owes back.
     fn leave(&mut self, answer: proto::DecideAnswer, spent: bool) -> Poll<Option<Out>> {
         self.left += u32::from(spent);
         Poll::Ready(Some(Ok(answer)))
     }
 
-    /// A decider's answer as it is sent: a decision leaves under the fence
-    /// and inside its lease's dispatch span. It waited in the
-    /// stream's queue for as long as its gateway read nothing, so both are
-    /// read here, behind the decider's reads and at one read of the clock,
-    /// and its frame is built here, on the thread that encodes it. Past
-    /// the term it was made under, or with under a millisecond of the
-    /// span left, `Busy` leaves in its place and the lease is given up:
-    /// each under the reasons a decider gives where its own last read
-    /// finds the same.
+    /// A decision may wait while its gateway isn't reading. On the encoding thread, recheck
+    /// the fence and dispatch span at one instant and build the frame with the remaining span.
+    /// Loss of the deciding term takes precedence over a lease with less than 1 ms left.
+    /// In either case use the decider's reasons for `Busy` and for giving up the decision.
     fn fenced(&self, decided: wire::Decided) -> proto::DecideAnswer {
         let (id, term, decision, lease, encode, minted, would_refuse) = match decided {
             wire::Decided::Decision {
@@ -470,13 +348,11 @@ impl<S> Answers<S> {
         deciders.busy(id, reason)
     }
 
-    /// One frame of the gateway: handed to its model's decider, or answered
-    /// here. `Err` ends the stream.
+    /// An error ends the stream.
     fn take(&mut self, frame: proto::DecideRequest) -> Result<(), Status> {
         let deciders = &self.shared.deciders;
         let received = deciders.now();
-        // A frame is checked before anything is said of it: an answer
-        // carries its request's id back, and the check bounds the id.
+        // Even `Busy` echoes the id, so check `wire::MAX_REQUEST_ID` before replying.
         let mut request = Checked::new(frame).map_err(refused)?;
         if self.credit == 0 {
             let busy = deciders.busy(request.into_id(), Reason::NoCredit);
@@ -484,10 +360,6 @@ impl<S> Answers<S> {
             return Ok(());
         }
         self.credit -= 1;
-        // The stream's place in the presence table is of one term: a
-        // request that spends a credit under a term the stream holds no
-        // place under asks the table, as an open does, whatever budget it
-        // states.
         let Some(term) = self.shared.leading(received) else {
             let busy = deciders.busy(request.into_id(), Reason::NotLeader);
             self.own = Some((busy, true));
@@ -495,25 +367,18 @@ impl<S> Answers<S> {
         };
         if self.placed != Some(term) {
             let presence = self.shared.present(self.gateway, received)?;
-            // The place has no waker yet: the stream arms it before it
-            // sleeps, in the poll that took it.
             self.gone = ended(presence.clone());
             self.presence = Some(presence);
             self.armed = None;
             self.placed = Some(term);
         }
-        // The frame is judged by the version its gateway's standing
-        // session said by this receipt: the row's word, which the
-        // stream's place shares, by one load under no lock. A session
-        // that replaced another speaks no version until its `Hello` says
-        // one. Over a session that takes no ticket none is issued.
+        // Read the shared session version once at receipt without locking. Issue tickets only
+        // if that version supports them. A replacement's version is zero until its `Hello`.
         let speaks = self.presence.as_ref().map_or(0, Presence::speaks);
         if speaks < TAKES_TICKETS {
             request.say_no_ticket();
         }
-        // A budget of 0 is gone at its receipt, and so is the one a frame
-        // that states none carries: told here, it takes no place of its
-        // decider's queue.
+        // Zero and omitted budgets expire at receipt and take no decider queue slot.
         if request.budget().is_zero() {
             let busy = deciders.busy(request.into_id(), Reason::BudgetGoneOnArrival);
             self.own = Some((busy, true));
@@ -531,10 +396,9 @@ impl<S> Answers<S> {
                 let busy = deciders.busy(job.request.into_id(), Reason::QueueDepth);
                 self.own = Some((busy, true));
             }
-            // The controller stops for a decider that ended; until it
-            // has, the model's requests are the gateway's to decide.
+            // Until the controller stops for a lost decider, leave this model to the gateway.
             Some((Refused::Gone, job)) => {
-                deciders.counts().gone.fetch_add(1, Ordering::Relaxed);
+                deciders.counts().record_decider_gone();
                 let busy = deciders.busy(job.request.into_id(), Reason::Unspecified);
                 self.own = Some((busy, true));
             }
@@ -544,20 +408,10 @@ impl<S> Answers<S> {
 }
 
 impl<S> Drop for Answers<S> {
-    /// The stream's end, however it came: the lease of each decision
-    /// still in its queue is given up. No gateway will read such a
-    /// decision, and its lease would book its worker until the dispatch
-    /// deadline. Each is released as abandoned by a word handed to the
-    /// leases' file, as a decision stopped at the send is. The queue is
-    /// closed first: an answer a decider makes from here on is refused
-    /// there, and its decider gives that lease up. Each answer found is
-    /// counted as that decider counts one: dropped, its stream gone.
-    ///
-    /// The hand then goes back to the store, as a session's does at its
-    /// end ([`LeaseHand::back`]). Where a file's decider keeps its
-    /// watch a hand leaves its frame for that decider's next look. This
-    /// last look applies it in place where no decider is at work: what
-    /// the stream handed here, and at each send it stopped.
+    /// Close the queue first so deciders release leases on failed sends. Count unread replies
+    /// as dropped and abandon their leases to free bookings before dispatch deadlines.
+    /// Call [`LeaseHand::back`] last. It applies pending releases, including those from stopped
+    /// sends, at idle files and leaves the rest for the thread working on each file.
     fn drop(&mut self) {
         self.decided.close();
         let abandoned = ReleaseReason::Abandoned;
@@ -574,8 +428,7 @@ impl<S> Drop for Answers<S> {
             }
         }
         if dropped != 0 {
-            let counts = self.shared.deciders.counts();
-            counts.dropped_gone.fetch_add(dropped, Ordering::Relaxed);
+            self.shared.deciders.counts().record_stream_drops(dropped);
         }
         self.hand.back();
     }
@@ -592,15 +445,12 @@ where
         if this.ended {
             return Poll::Ready(None);
         }
-        // The two ends from outside, one load each.
         if this.presence.as_ref().is_some_and(Presence::is_ended) {
             return this.end(Status::failed_precondition(NO_SESSION));
         }
         if this.stop.has_changed().unwrap_or(true) {
             return this.end(Status::unavailable(CLOSING));
         }
-        // Half a window of answers left: the credit their requests spent
-        // goes back in one frame.
         let half = (WINDOW / 2).max(1);
         if this.left >= half {
             let grant = this.left;
@@ -609,17 +459,11 @@ where
             let term = this.shared.deciders.known_term();
             return Poll::Ready(Some(Ok(wire::credit(term, grant))));
         }
-        // The stream's two sides wake the task that polls it now.
         let polled = this.polled.as_ref();
         if !polled.is_some_and(|polled| polled.will_wake(cx.waker())) {
             *this.polling.0.lock() = Some(cx.waker().clone());
             this.polled = Some(cx.waker().clone());
         }
-        // The gateway's frames, without waiting, until one is the reader's
-        // own to answer. A place one of them takes is polled for its end
-        // before the stream sleeps. The side is asked where it woke the
-        // stream, where a poll left it with a frame unread, or where the
-        // runtime's budget refused it.
         if this.inbound.is_some() && this.frames.due() {
             this.frames.not_pending();
             while this.own.is_none() {
@@ -644,12 +488,8 @@ where
                 }
             }
         }
-        // A decision made is older work than an answer of the reader's
-        // own, and its budget runs: it leaves first. The reader's answer
-        // waits, and no further frame is read while it does, so a run of
-        // requests answered here never holds a decision back. The queue is
-        // asked where its side woke the stream, where its last poll found
-        // an answer, or where the runtime's budget refused it.
+        // Ready decisions precede the local reply. They're older and their budgets are running.
+        // Hold at most one local reply and pause reads so refusals can't starve decisions.
         if this.answers.due() {
             let mut side = this.answers.context();
             match this.decided.poll_recv(&mut side) {
@@ -667,17 +507,12 @@ where
         if let Some((answer, spent)) = this.own.take() {
             return this.leave(answer, spent);
         }
-        // The gateway closed its side and every request it sent is
-        // answered: the stream's clean end.
         if this.inbound.is_none() && this.deciding == 0 {
             this.ended = true;
             return Poll::Ready(None);
         }
-        // The stream sleeps, and either end from outside wakes it. Both
-        // hold the waker they were last polled under: they are polled
-        // again only under another one, or after a place taken in this
-        // poll, so the sweep's word wakes a stream whose request is still
-        // with its decider.
+        // The fast checks above need one load each. Register both waits before sleeping,
+        // including while a decider holds a request. Re-arm on a new waker or presence.
         let armed = this.armed.as_ref();
         if !armed.is_some_and(|armed| armed.will_wake(cx.waker())) {
             if this.gone.as_mut().poll(cx).is_ready() {

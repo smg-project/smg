@@ -1,0 +1,14 @@
+# A ring keyed by the x-conv header, with no sessions rule: the ring
+# alone places each request by its key.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }]
+profiles:
+  ring:
+    filter: [healthy]
+    score: [consistent-hash]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: ring

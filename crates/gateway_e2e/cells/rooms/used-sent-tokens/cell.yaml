@@ -1,0 +1,31 @@
+shows: A has-room rule on the tokens the gateway sent passes over the worker that took one prompt of 1000 tokens.
+
+workers:
+  # a serves its own context length: the label `x-pin` requests are held to.
+  - name: a
+    args: [--context-length, "65536"]
+  - name: b
+
+script:
+  # b's queue makes a the pick while a has room.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 3 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 3 }
+  # The long prompt, held to a, fills a's room.
+  - send: { as: long, prompt_tokens: 1000, headers: { x-pin: a } }
+  # Three prompts of one word stay well under b's room of 400.
+  - send: { as: short, count: 3 }
+
+expect:
+  - answers:
+      of: long
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: short
+      status: 200
+      worker: { b: 3 }
+  - received: { a: 1, b: 3 }

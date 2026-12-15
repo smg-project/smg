@@ -1179,6 +1179,27 @@ impl MergeTable {
     /// symbol here, as under the byte merge.
     #[inline(never)]
     pub(super) fn merge_preformed(&self, piece: &[u8], ids: &mut Vec<u32>) -> bool {
+        // Every symbol takes at least one byte of the piece, so a piece of
+        // at most `SHORT_PIECE_SMALL` bytes fits a segment of that many
+        // symbols and never outgrows it.
+        if piece.len() <= SHORT_PIECE_SMALL {
+            self.merge_preformed_in::<SHORT_PIECE_SMALL, false>(piece, ids)
+        } else {
+            self.merge_preformed_in::<SHORT_PIECE_SYMBOLS, true>(piece, ids)
+        }
+    }
+
+    /// [`Self::merge_preformed`] over a segment of `N` symbols, out of line
+    /// so each segment size keeps its own stack frame and body: a segment
+    /// is read only below its count of symbols, so its size bounds what it
+    /// holds and nothing else, and `CAN_OVERFLOW` is `false` where the
+    /// piece's length fits `N`.
+    #[inline(never)]
+    fn merge_preformed_in<const N: usize, const CAN_OVERFLOW: bool>(
+        &self,
+        piece: &[u8],
+        ids: &mut Vec<u32>,
+    ) -> bool {
         debug_assert!(
             !self.lacks_a_token_for(piece),
             "a piece holding a byte the table has no token for is the model's"
@@ -1187,7 +1208,7 @@ impl MergeTable {
         if pre.is_empty() || !pre.pays_off(piece) {
             return false;
         }
-        let mut segment = [0u32; SHORT_PIECE_SYMBOLS];
+        let mut segment = [0u32; N];
         let mut n = 0usize;
         let mut overflow = false;
         let mut start = 0usize;
@@ -1232,7 +1253,13 @@ impl MergeTable {
             match pre.token_at(piece, i, len, cp) {
                 Some(id) => {
                     if prev != NO_CHAR && !pre.joinable(prev, cp) {
-                        self.merge_segment(&segment, n, overflow, &piece[start..i], ids);
+                        self.merge_segment::<CAN_OVERFLOW>(
+                            &segment,
+                            n,
+                            overflow,
+                            &piece[start..i],
+                            ids,
+                        );
                         n = 0;
                         overflow = false;
                         start = i;
@@ -1258,22 +1285,28 @@ impl MergeTable {
         if !any {
             return false;
         }
-        self.merge_segment(&segment, n, overflow, &piece[start..], ids);
+        self.merge_segment::<CAN_OVERFLOW>(&segment, n, overflow, &piece[start..], ids);
         true
     }
 
     /// One segment of [`Self::merge_preformed`]: its `n` symbols, or its
     /// `bytes` when it outgrew the arrays.
     #[inline(always)]
-    fn merge_segment(
+    fn merge_segment<const CAN_OVERFLOW: bool>(
         &self,
-        segment: &[u32; SHORT_PIECE_SYMBOLS],
+        segment: &[u32],
         n: usize,
         overflow: bool,
         bytes: &[u8],
         ids: &mut Vec<u32>,
     ) {
-        if overflow {
+        // Every symbol takes at least one byte, so a piece short enough for
+        // the short segment never outgrows it.
+        debug_assert!(
+            !overflow || CAN_OVERFLOW,
+            "a piece outgrew the short segment"
+        );
+        if CAN_OVERFLOW && overflow {
             self.merge_bytes(bytes, ids);
         } else if n == 1 {
             ids.push(segment[0]);
@@ -1394,13 +1427,8 @@ impl MergeTable {
 /// Appends `symbol` to a segment of [`MergeTable::merge_preformed`], or
 /// marks the segment as outgrown.
 #[inline(always)]
-fn push_symbol(
-    segment: &mut [u32; SHORT_PIECE_SYMBOLS],
-    n: &mut usize,
-    overflow: &mut bool,
-    symbol: u32,
-) {
-    if *n < SHORT_PIECE_SYMBOLS {
+fn push_symbol(segment: &mut [u32], n: &mut usize, overflow: &mut bool, symbol: u32) {
+    if *n < segment.len() {
         segment[*n] = symbol;
         *n += 1;
     } else {

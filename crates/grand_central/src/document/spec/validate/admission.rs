@@ -51,6 +51,17 @@ const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that
 /// block's headers.
 const BLOCK_WITH_NO_ANSWER: &str = "a `refusal` block, under a host that does not answer by it";
 
+/// What this build lacks under a host that does not count in-flight
+/// requests on its worker objects: `sent.in_flight` would read zero across
+/// requests that hold no load guard.
+const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
+    "`sent.in_flight`, under a host that does not count worker load";
+
+/// What a load limit of another role than `single` is told when it names
+/// [`AdmissionLoadLimit::IN_FLIGHT`].
+const IN_FLIGHT_ELSEWHERE: &str =
+    "a name this load limit takes: a load limit of the `single` role reads it";
+
 /// What the retry range is held to: both of its ends are written.
 const BOTH_ENDS: &str = "a range with both min and max";
 
@@ -278,6 +289,9 @@ pub(super) struct Host {
     /// of the place that refused it
     /// (`StageRegistry::answering_refusal_blocks`).
     pub(super) answers_refusal_blocks: bool,
+    /// Whether the host counts every in-flight request on its worker object
+    /// (`StageRegistry::counting_worker_load`).
+    pub(super) counts_worker_load: bool,
 }
 
 /// Checks the admissions `spec` lists: their count, each name, which is
@@ -332,6 +346,11 @@ pub(super) fn check_admissions(
         // the admission that writes one.
         if let Some(path) = written_at(admission, &at).filter(|_| !host.answers_refusal_blocks) {
             deferred.note(path, BLOCK_WITH_NO_ANSWER);
+        }
+        // `sent.in_flight` reads each worker object's live load counter:
+        // the first metric of the admission that names it.
+        if let Some(path) = in_flight_at(admission, &at).filter(|_| !host.counts_worker_load) {
+            deferred.note(path, IN_FLIGHT_WITHOUT_WORKER_LOAD);
         }
         let unstated =
             |limit: &AdmissionRateLimit| !host.states_tenants && limit.by == RateLimitBy::Tenant;
@@ -826,21 +845,31 @@ fn check_load_limit(
                 "a value of the role's workers: a load limit reads none of a request or of a candidate";
             return Err(at.bad("name", name, reason));
         }
-        // The load limit's own metric is a `sent.` one that no stage's rule
-        // takes, so the names' one resolver does not know it. A load limit of
-        // the `single` role takes it where the host's engine sizes a request
-        // by its estimate, and so does one of a pair's role where bindings of
-        // the plans `pd-pair` and `epd` alone name its admission and the
-        // host's requests are not made of frames ([`Sizing`]). Any other load
-        // limit is refused the name at the path and by the fault of a name
-        // the resolver does not know, with a reason that says which load
-        // limit takes it.
-        let term = if name != AdmissionLoadLimit::UNCACHED_TOKENS {
-            Some(named_term(signals, &at, "name", name)?)
-        } else if own {
-            None
+        // The load limit's own metrics are `sent.` ones that no stage's rule
+        // takes, so the names' one resolver does not know them. A load limit
+        // of the `single` role takes `sent.uncached_tokens` where the host's
+        // engine sizes a request by its estimate, and so does one of a pair's
+        // role where bindings of the plans `pd-pair` and `epd` alone name its
+        // admission and the host's requests are not made of frames
+        // ([`Sizing`]). A load limit of the `single` role takes
+        // `sent.in_flight`, and a named admission that writes it asks its host
+        // for `counting_worker_load`. Any other load limit is refused the name
+        // at the path and by the fault of a name the resolver does not know,
+        // with a reason that says which load limit takes it.
+        let term = if name == AdmissionLoadLimit::UNCACHED_TOKENS {
+            if own {
+                None
+            } else {
+                return Err(at.bad("name", name, UNCACHED_ELSEWHERE));
+            }
+        } else if name == AdmissionLoadLimit::IN_FLIGHT {
+            if role == SIDES[0] {
+                None
+            } else {
+                return Err(at.bad("name", name, IN_FLIGHT_ELSEWHERE));
+            }
         } else {
-            return Err(at.bad("name", name, UNCACHED_ELSEWHERE));
+            Some(named_term(signals, &at, "name", name)?)
         };
         let sends = match &term {
             None => true,
@@ -879,6 +908,23 @@ fn check_load_limit(
         return Err(at.bad("reopen_at_percent", reopen, WHOLE_REOPEN));
     }
     Ok(counts_sends)
+}
+
+/// The path of the first `sent.in_flight` metric of `admission`, if any.
+fn in_flight_at(admission: &Admission, at: &At) -> Option<String> {
+    for (role, index, load_limit) in admission.load_limits_listed() {
+        if let Some(metric) = load_limit
+            .metrics
+            .iter()
+            .position(|metric| metric.name == AdmissionLoadLimit::IN_FLIGHT)
+        {
+            return Some(format!(
+                "{}.load_limits.{role}[{index}].metrics[{metric}].name",
+                at.0
+            ));
+        }
+    }
+    None
 }
 
 /// One worker's limit as the load limit under `at` writes it, by

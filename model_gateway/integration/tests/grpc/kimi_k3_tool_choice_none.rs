@@ -1,24 +1,10 @@
-//! A request that sends tools with `tool_choice: "none"` renders, under the
-//! Kimi K3 profile, exactly as the reference renders it: the tool
-//! declarations in their system message, then the conversation, then the
-//! internal system message that forbids the call. The two cases are the
-//! vendor verifier's `k3_tool_none` and `k3_tool_choice_none`
-//! (`tests/fixtures/kimi_k3/`), whose prompt-token ground truth the
-//! vendor's own service gave.
+//! With tools and `tool_choice: "none"`, Kimi K3's reference prompt declares the tools in a
+//! system message before the conversation. An internal system message after it forbids calls.
+//! The vendor's service supplied the verifier fixtures' expected prompt token counts.
 //!
-//! Each case renders on the chat path and on the Messages path (the request
-//! as `/v1/messages` carries it, which has no reasoning effort): the Messages
-//! prompt is the chat prompt of the same request without its effort.
-//!
-//! The rendering tests run on a byte-level stand-in vocabulary with the K3
-//! control tokens, so they need no download. The count test renders through
-//! the checkpoint's own tokenizer: `SMG_KIMI_K3_TOKENIZER_DIR` names a
-//! directory with its `tiktoken.model`, `tokenizer_config.json` and
-//! `config.json`, else the files are fetched once from the public checkpoint
-//! and the test skips only when the hub is unreachable; the prompt tokens the
-//! gateway bills (the renderer's own ids, less the response-channel stub it
-//! does not bill) must fall in the verifier's accepted range,
-//! `expected..=expected + 3`.
+//! For the count test, `SMG_KIMI_K3_TOKENIZER_DIR` names a directory with `tiktoken.model`,
+//! `tokenizer_config.json` and `config.json`. Without that override, the test fetches missing
+//! tokenizer files from the public checkpoint and skips only if the hub is unreachable.
 #![expect(
     clippy::expect_used,
     clippy::panic,
@@ -53,17 +39,13 @@ const MAX_PROMPT_TOKEN_OVERCOUNT: u32 = 3;
 struct KitCase {
     id: &'static str,
     request: ChatCompletionRequest,
-    /// The request without its `reasoning_effort`, which the Messages API
-    /// does not carry: what the Messages path must render.
+    /// Messages carries no `reasoning_effort`, so its prompt must match this chat request's.
     without_effort: ChatCompletionRequest,
-    /// The request as `/v1/messages` carries it: the tool under its
-    /// `input_schema`, `tool_choice: {"type": "none"}`, the same turns.
     messages_request: CreateMessageRequest,
     expected_prompt_tokens: u32,
 }
 
-/// A chat request as the gateway's HTTP layer would hand it on: a model
-/// name, normalized and validated.
+/// Match the HTTP layer's normalization and validation order.
 fn chat_request(mut body: Value) -> ChatCompletionRequest {
     body["model"] = Value::String("m1".to_string());
     let mut request: ChatCompletionRequest =
@@ -75,7 +57,6 @@ fn chat_request(mut body: Value) -> ChatCompletionRequest {
     request
 }
 
-/// A verifier case: the recorded request on both paths.
 fn kit_case(id: &'static str) -> KitCase {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/kimi_k3")
@@ -121,9 +102,8 @@ fn kit_case(id: &'static str) -> KitCase {
     }
 }
 
-/// A byte-level tiktoken vocabulary with the K3 control tokens and the
-/// config that selects the K3 renderer: every string encodes, so the
-/// rendering can be read back as text.
+/// The config selects K3. Its control tokens and a byte vocabulary let us read back
+/// any rendered text without downloading the checkpoint.
 fn k3_stand_in_dir() -> tempfile::TempDir {
     let model: String = (0u32..256)
         .map(|b| format!("{} {b}\n", STANDARD.encode([b as u8])))
@@ -150,14 +130,11 @@ fn k3_stand_in_dir() -> tempfile::TempDir {
 
 struct Rendered {
     text: String,
-    /// The prompt tokens the gateway bills: the renderer's own ids less the
-    /// response-channel stub.
+    /// The gateway bills the renderer's token count minus the K3 response-channel stub.
     billed_prompt_tokens: u32,
 }
 
-/// The prompt as the chat preparation stage renders it: the tools narrowed
-/// by the stage's rule for this renderer, then the template, then the
-/// renderer's own encode.
+/// Keep tool selection and encoding in sync with the chat preparation stage.
 fn render(tok: &dyn Tokenizer, request: &ChatCompletionRequest) -> Rendered {
     let request = request_as_rendered(request);
     let (processed, encoding) =
@@ -165,9 +142,7 @@ fn render(tok: &dyn Tokenizer, request: &ChatCompletionRequest) -> Rendered {
     billed(tok, processed, encoding)
 }
 
-/// The prompt as the Messages preparation stage renders it: the tools the
-/// template renders for this renderer, then the template, then the
-/// renderer's own encode.
+/// Use the Messages preparation stage's tool selection and encoding.
 fn render_messages(tok: &dyn Tokenizer, request: &CreateMessageRequest) -> Rendered {
     let chat_tools = request.chat_tools();
     let tools = template_tools(&chat_tools, request.tool_choice.as_ref());
@@ -196,9 +171,6 @@ fn billed(tok: &dyn Tokenizer, processed: ProcessedMessages, encoding: PromptEnc
 const DECLARATION: &str = "Here are the available tools, described in JSONSchema.";
 const FORBIDS_THE_CALL: &str = "You MUST NOT call any tools in the next message.";
 
-/// The tool declaration precedes the conversation and the forbidding
-/// instruction follows it, as `build_chat_segments` writes them; the model
-/// sees the tool it is told not to call.
 fn assert_declares_then_forbids(id: &str, text: &str, user_text: &str) {
     let declaration = text
         .find(DECLARATION)
@@ -224,9 +196,6 @@ fn assert_declares_then_forbids(id: &str, text: &str, user_text: &str) {
     );
 }
 
-/// Both paths, on the stand-in vocabulary: the chat path renders the case
-/// as the reference does, and the Messages path renders the chat prompt of
-/// the same request without its effort, byte for byte.
 fn assert_both_paths(case: &KitCase, user_text: &str) {
     let dir = k3_stand_in_dir();
     let tok = create_tokenizer(dir.path().to_str().expect("utf-8 path")).expect("tokenizer");

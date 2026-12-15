@@ -979,12 +979,13 @@ mod tests {
     fn the_first_byte_reading_agrees_with_every_test_on_every_segment() {
         // Every name the rule knows, a few versions of each, and the same
         // names under another first letter, which must select nothing.
-        const NAMES: [&str; 24] = [
+        const NAMES: [&str; 25] = [
             "deepseek-flash",
             "deepseek-v4-flash",
             "deepseek-v4-pro",
             "deepseek-v4.1-flash",
             "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1214",
             "kimi",
             "moonshot",
             "minimax",

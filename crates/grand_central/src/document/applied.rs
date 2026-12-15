@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::{Build, BuildFor, NamedBuilds};
 // The key source's block is named only by a doc link of this module.
 #[cfg(doc)]
 use crate::document::spec::KeySourceSpec;
@@ -21,8 +22,8 @@ use crate::engine::{sticky_sessions::SessionTable, Refusals};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
-        AdmissionRateLimit, DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch,
-        Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
+        AdmissionRateLimit, DecodePick, Digest, HashDepth, Needs, OverloadSwitch, Pairing,
+        PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
         framework::Engine,
@@ -199,9 +200,7 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
-        let built = document.built(catalog, denied_headers)?;
-        let spec = Self::of(document, document.digest()?, built);
-        Ok(spec.naming(document, catalog, denied_headers))
+        Self::build(document, catalog, denied_headers, || document.digest())
     }
 
     /// [`AppliedSpec::validate`] over the stages `catalog` holds, under a
@@ -215,9 +214,26 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
-        let built = document.built(catalog, denied_headers)?;
-        let spec = Self::of(document, digest, built);
-        Ok(spec.naming(document, catalog, denied_headers))
+        Self::build(document, catalog, denied_headers, || Ok(digest))
+    }
+
+    fn build(
+        document: &PolicySpec,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+        digest: impl FnOnce() -> Result<Digest, SpecError>,
+    ) -> Result<Self, SpecError> {
+        let mut checked = NamedBuilds::new();
+        let purpose = if cfg!(feature = "in-process") {
+            BuildFor::Application(&mut checked)
+        } else {
+            BuildFor::Validation
+        };
+        let built = document.build_for(catalog, denied_headers, purpose)?;
+        let spec = Self::of(document, digest()?, built);
+        #[cfg(feature = "in-process")]
+        let spec = spec.naming(document, catalog, denied_headers, checked);
+        Ok(spec)
     }
 
     /// The generation of `document` under its `digest`: the engine it
@@ -225,7 +241,7 @@ impl AppliedSpec {
     fn of(
         document: &PolicySpec,
         digest: Digest,
-        (engine, depth, signal_columns): (Engine, HashDepths, Arc<[SignalColumn]>),
+        (engine, depth, signal_columns): Build<Engine>,
     ) -> Self {
         let key_sources = KeySources::of_bindings(document);
         // A prefix's depth is a ring's alone: every other stage that reads
@@ -327,6 +343,7 @@ impl AppliedSpec {
         document: &PolicySpec,
         catalog: &StageRegistry,
         denied_headers: &[&str],
+        mut checked: NamedBuilds<Engine>,
     ) -> Self {
         let Some(digest) = self.digest else {
             return self;
@@ -341,11 +358,12 @@ impl AppliedSpec {
                 let spec = if document.is_own_profile(at, name) {
                     None
                 } else {
-                    let Some((rewritten, built)) =
-                        document.named_build(at, name, catalog, denied_headers)
+                    let Some((rewritten, mut built)) =
+                        document.named_build(at, name, catalog, denied_headers, &mut checked)
                     else {
                         continue;
                     };
+                    built.0.inherit_overload_rules(&self.engine);
                     let mut variant = Self::of(&rewritten, digest, built);
                     variant.refusals = Arc::clone(&self.refusals);
                     Some(variant)
@@ -358,13 +376,6 @@ impl AppliedSpec {
             }
         }
         self.named = named.into_boxed_slice();
-        self
-    }
-
-    /// A build with no engine over worker lists names no profile: the one
-    /// call that takes a name is that engine's.
-    #[cfg(not(feature = "in-process"))]
-    fn naming(self, _: &PolicySpec, _: &StageRegistry, _: &[&str]) -> Self {
         self
     }
 

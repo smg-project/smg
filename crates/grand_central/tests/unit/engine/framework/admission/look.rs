@@ -41,6 +41,18 @@ pub(crate) fn run_the_look_step() {
     }
 }
 
+/// Set a one-shot step to run inside the next preemption look (`run_the_look_step`).
+pub(crate) fn at_the_look(step: impl FnOnce() + 'static) {
+    let mut step = Some(step);
+    AT_THE_LOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            if let Some(step) = step.take() {
+                step();
+            }
+        }));
+    });
+}
+
 /// Two entries, the higher first: its bands may put a request out.
 pub(super) fn putting_out() -> Hold {
     let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
