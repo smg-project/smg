@@ -432,7 +432,7 @@ impl Preformed {
 /// Whether `a` and `b` hold the same bytes, compared byte by byte from the
 /// end without a library call.
 #[inline(always)]
-pub(super) fn fragment_eq(a: &[u8], b: &[u8]) -> bool {
+fn fragment_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
