@@ -556,6 +556,9 @@ struct PushedFile {
     /// Minimum expected DP rank count (1 for pinned workers; declared `dp_size`
     /// or polled width for unpinned workers so partial pushes stay incomplete).
     expected_dp_ranks: usize,
+    /// Latest positive pushed `dp_rank_count` on unpinned workers, kept separate
+    /// from declared/polled floors so a width decrease can lower the floor.
+    pushed_dp_ranks: usize,
     /// The term, generation and token count times travel with each rank.
     samples: Vec<RankSample>,
     /// Hold a non-Ready worker's series until its first publication.
@@ -702,6 +705,7 @@ impl PushedFile {
                 ..WorkerLoadResponse::default()
             },
             expected_dp_ranks,
+            pushed_dp_ranks: 0,
             pusher: Arc::clone(pusher),
             next_completion: 0,
             samples: Vec::new(),
@@ -726,8 +730,13 @@ impl PushedFile {
         }
         let mut load = self.report.clone();
         self.stamp(&mut load, timestamp);
-        load.dp_rank_count =
-            i32::try_from(load.loads.len().max(self.expected_dp_ranks)).unwrap_or(i32::MAX);
+        load.dp_rank_count = i32::try_from(
+            load.loads
+                .len()
+                .max(self.expected_dp_ranks)
+                .max(self.pushed_dp_ranks),
+        )
+        .unwrap_or(i32::MAX);
         Some(LoadOutcome::report(Arc::new(load)))
     }
 
@@ -1311,12 +1320,22 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         };
         if file.pusher.dp_rank().is_none() {
-            if let Some(count) = record.dp_rank_count().and_then(|n| usize::try_from(n).ok()) {
-                file.expected_dp_ranks = file.expected_dp_ranks.max(count);
+            if let Some(count) = record
+                .dp_rank_count()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+            {
+                file.pushed_dp_ranks = count;
             }
         }
-        report.dp_rank_count =
-            i32::try_from(report.loads.len().max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
+        report.dp_rank_count = i32::try_from(
+            report
+                .loads
+                .len()
+                .max(file.expected_dp_ranks)
+                .max(file.pushed_dp_ranks),
+        )
+        .unwrap_or(i32::MAX);
         if let Some(stated) = file.samples.get_mut(at) {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
         }
@@ -1467,7 +1486,10 @@ impl<G: Generation> WorkerMonitor<G> {
             && carries_per_rank_telemetry(is_grpc, load)
         {
             let learned = match file {
-                Some(file) => file.expected_dp_ranks.max(file.report.loads.len()),
+                Some(file) => file
+                    .expected_dp_ranks
+                    .max(file.pushed_dp_ranks)
+                    .max(file.report.loads.len()),
                 None => self
                     .polled_dp_ranks
                     .lock()
@@ -1592,6 +1614,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let report = &mut file.report;
         let retained = report.loads.len();
         let departed = retained < on_file;
+        if !stale_version && (width.complete || departed) {
+            file.pushed_dp_ranks = 0;
+        }
         file.expected_dp_ranks = if file.pusher.dp_rank().is_some() {
             1
         } else if !stale_version && (width.complete || departed) {
@@ -1599,8 +1624,12 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             file.expected_dp_ranks.max(width.polled).max(width.declared)
         };
-        report.dp_rank_count =
-            i32::try_from(retained.max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
+        report.dp_rank_count = i32::try_from(
+            retained
+                .max(file.expected_dp_ranks)
+                .max(file.pushed_dp_ranks),
+        )
+        .unwrap_or(i32::MAX);
         if departed {
             if let Some(classic) = &self.classic {
                 classic.retain_receipts(file.pusher.url(), report);
@@ -5267,6 +5296,63 @@ mod native_loads_tests {
             ),
             (1, 2, false, None),
             "first push advertising dp_rank_count=2 must publish 1/2 (!lists_every_rank)"
+        );
+        // Decreasing advertised width 2 -> 1 lowers the pushed floor so rank 0 publishes 1/1.
+        monitor.apply_pushed_load(
+            &unpinned_dp2,
+            0,
+            &crate::common_proto::EngineLoad {
+                running_requests: 1,
+                dp_rank_count: Some(1),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let shrunk = monitor
+            .load_state
+            .snapshot()
+            .get(unpinned_dp2.url())
+            .expect("published shrunk push")
+            .clone();
+        assert_eq!(
+            (
+                shrunk.loads.len(),
+                shrunk.dp_rank_count,
+                shrunk.lists_every_rank()
+            ),
+            (1, 1, true),
+            "decreasing pushed dp_rank_count 2 -> 1 must lower the pushed floor to 1/1"
+        );
+        // Pinned rank workers ignore servicer-wide `dp_rank_count = Some(2)` and stay 1/1.
+        let pinned_dp2 = reg_worker(&registry, "grpc://pinned-dp2.invalid:9000", |b| {
+            b.dp_config(0, 2)
+        });
+        monitor.apply_pushed_load(
+            &pinned_dp2,
+            0,
+            &crate::common_proto::EngineLoad {
+                running_requests: 1,
+                dp_rank_count: Some(2),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let pinned_pub = monitor
+            .load_state
+            .snapshot()
+            .get(pinned_dp2.url())
+            .expect("published pinned push")
+            .clone();
+        assert_eq!(
+            (
+                pinned_pub.loads.len(),
+                pinned_pub.dp_rank_count,
+                pinned_pub.lists_every_rank()
+            ),
+            (1, 1, true),
+            "pinned rank worker must ignore managed dp_rank_count=2 and publish 1/1"
         );
 
         // Duplicate-only removal (no out-of-range rank) must also invalidate verification.
