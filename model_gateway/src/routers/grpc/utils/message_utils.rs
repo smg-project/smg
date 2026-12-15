@@ -528,8 +528,8 @@ fn process_message_content_format(
 
 /// Convert a `system`-role message's content to a chat-template JSON value,
 /// preserving its position in `messages[]`. System content is text; text blocks
-/// are concatenated. An image, document, server tool result, or container upload
-/// is refused by name; the other non-text blocks are dropped.
+/// are concatenated. An image, document, client tool result, server tool result,
+/// or container upload is refused by name; other non-text blocks are dropped.
 fn convert_system_message(index: usize, content: &InputContent) -> Result<Value, PromptError> {
     let text = match content {
         InputContent::String(text) => text.clone(),
@@ -538,6 +538,9 @@ fn convert_system_message(index: usize, content: &InputContent) -> Result<Value,
             for (position, block) in blocks.iter().enumerate() {
                 match block {
                     InputContentBlock::Text(t) => texts.push(t.text.as_str()),
+                    InputContentBlock::ToolResult(_) => {
+                        return Err(user_turn_only_refusal("tool_result", index, position));
+                    }
                     InputContentBlock::Image(_) => {
                         return Err(user_turn_only_refusal("image", index, position));
                     }
@@ -853,7 +856,7 @@ fn tool_use_call(tool_use: &messages::ToolUseBlock, arguments_as_objects: bool) 
     Value::Object(call)
 }
 
-/// The public API accepts image and document blocks only in user turns.
+/// The refusal of a block supported only in a user turn.
 fn user_turn_only_refusal(kind: &str, index: usize, position: usize) -> PromptError {
     PromptError::Refused(format!(
         "messages.{index}.content.{position}: {kind} blocks are supported in user messages only"
@@ -893,7 +896,8 @@ fn server_tool_block_refusal(
 ///
 /// Extracts text content, tool calls, and reasoning/thinking into the
 /// appropriate JSON fields that the chat template expects. An image, a
-/// document, or a replayed MCP block is refused by name rather than dropped.
+/// document, a client tool result, or a replayed MCP block is refused by name
+/// rather than dropped.
 fn convert_assistant_message(
     index: usize,
     content: &InputContent,
@@ -912,6 +916,9 @@ fn convert_assistant_message(
             InputContentBlock::Text(t) => text_parts.push(t.text.clone()),
             InputContentBlock::ToolUse(tu) => {
                 tool_calls.push(tool_use_call(tu, arguments_as_objects));
+            }
+            InputContentBlock::ToolResult(_) => {
+                return Err(user_turn_only_refusal("tool_result", index, position));
             }
             InputContentBlock::Thinking(t) => thinking_parts.push(t.thinking.clone()),
             InputContentBlock::Image(_) => {
