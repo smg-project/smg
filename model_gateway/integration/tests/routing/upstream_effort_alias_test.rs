@@ -100,7 +100,7 @@ mod upstream_effort_alias_tests {
         assert_eq!(body["thinking"]["effort"], "high", "{body}");
 
         // A template kwarg is the client's word to the upstream's template
-        // and goes out as sent; so does `xhigh`.
+        // and goes out as sent; `xhigh` goes out as the vendor's `high`.
         let body = forwarded(
             &app,
             &recorder,
@@ -113,7 +113,7 @@ mod upstream_effort_alias_tests {
             }),
         )
         .await;
-        assert_eq!(body["reasoning_effort"], "xhigh", "{body}");
+        assert_eq!(body["reasoning_effort"], "high", "{body}");
         assert_eq!(
             body["chat_template_kwargs"]["reasoning_effort"], "medium",
             "{body}"

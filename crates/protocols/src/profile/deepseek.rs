@@ -25,11 +25,11 @@
 //! default), bounds the budget by its own window, serves `n` choices and
 //! honours a value the client wrote; the gateway's window check reads the
 //! input alone, and `thinking.type` keeps the pair the vendor's API
-//! documents. The thinking toggle resolves as the library resolves it. The
-//! effort spellings do too, except that V4.1 keeps `medium` and `xhigh` for
-//! the checkpoint's own table where the library reads `medium` as `high`,
-//! and V4 reads `xhigh` as `high` where the library keeps the level (see
-//! `normalize_chat` and `alias_effort_for_upstream`).
+//! documents. The thinking toggle resolves as the library resolves it, and
+//! the effort spellings as the vendor's API documents them for both versions:
+//! `minimal` is `low`, `medium` and `xhigh` are `high`, and every level keeps
+//! thinking on (see `normalize_chat` and `alias_effort_for_upstream`;
+//! <https://api-docs.deepseek.com/api/create-chat-completion/>).
 
 use serde_json::Value;
 
@@ -79,24 +79,21 @@ fn is_v41_model(model: &str) -> bool {
     super::served_under(model, is_v41_name)
 }
 
-/// The effort names the vendor's API documents as aliases of its levels:
-/// `minimal` means `low`; `medium` and `xhigh` mean `high`.
+/// The effort names the vendor's API reads as aliases of its levels:
+/// `minimal` means `low`; `medium` and `xhigh` mean `high` (its documentation);
+/// `ultra` means `max` (its list of accepted values names it, and its prompt
+/// is `max`'s, measured 2026-12-15).
 fn vendor_alias(effort: &str) -> Option<&'static str> {
     match effort {
         "minimal" => Some("low"),
         "medium" | "xhigh" => Some("high"),
+        "ultra" => Some("max"),
         _ => None,
     }
 }
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
-    let is_v41 = is_v41_model(&req.model);
     for effort in super::effort_fields(req) {
-        // V4.1 accepts medium and xhigh natively (its renderer gives each
-        // the budget of the checkpoint's own table).
-        if is_v41 && matches!(effort.as_str(), "medium" | "xhigh") {
-            continue;
-        }
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
         }
@@ -104,23 +101,22 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     // Native V4 and V4.1 renderers have different defaults and effort
     // precedence. Resolve the provider contract once and pass the same
     // highest-priority toggle to rendering, parser arming and validation.
-    let enabled = thinking_enabled(req, is_v41);
+    let enabled = thinking_enabled(req);
     let kwargs = req.chat_template_kwargs.get_or_insert_default();
     if kwargs.get("thinking").is_none_or(Value::is_null) {
         kwargs.insert("thinking".into(), Value::Bool(enabled));
     }
 }
 
-/// The vendor's reading of `medium` for a request the gateway forwards to an
-/// upstream that renders the prompt itself. [`normalize_chat`] keeps `medium`
-/// on V4.1 for the gateway's own renderer, which gives it the checkpoint
-/// template's budget; the vendor's API reads it as `high`, as the profile did
-/// before the renderer knew the level, and a server that renders with the
-/// model's own prompt encoder has no `medium` at all. `xhigh` goes out as
-/// sent, as it always did (those encoders have it), and a chat-template kwarg
-/// is the client's word to the upstream's template and goes out as sent.
+/// The vendor's reading of the effort for a request the gateway forwards to
+/// an upstream that renders the prompt itself: its levels, which every
+/// upstream knows (a server that renders with the model's own prompt encoder
+/// has no `minimal` or `medium`). [`normalize_chat`] has already aliased a
+/// request that went through it; this holds the forwarded body to the same
+/// reading whatever path it took. A chat-template kwarg is the client's word
+/// to the upstream's template and goes out as sent.
 pub(super) fn alias_effort_for_upstream(req: &mut ChatCompletionRequest) {
-    for effort in super::effort_fields(req).filter(|effort| effort.as_str() == "medium") {
+    for effort in super::effort_fields(req) {
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
         }
@@ -183,15 +179,18 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
             && effort
                 .parse::<u8>()
                 .is_ok_and(|budget| (1..=100).contains(&budget));
-        if !["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&effort)
+        if ![
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ]
+        .contains(&effort)
             && !native_budget
         {
             return Err(invalid(
                 "reasoning_effort_not_allowed",
                 if is_v41 {
-                    "DeepSeek V4.1 reasoning effort must be none, low, medium, high, xhigh, max or an integer budget from 1 to 100 (the minimal alias is accepted)"
+                    "DeepSeek V4.1 reasoning effort must be none, low, high, max or an integer budget from 1 to 100 (minimal is accepted as low, medium and xhigh as high, ultra as max)"
                 } else {
-                    "DeepSeek V4 reasoning effort must be none, low, high or max (minimal, medium and xhigh aliases are accepted)"
+                    "DeepSeek V4 reasoning effort must be none, low, high or max (minimal is accepted as low, medium and xhigh as high, ultra as max)"
                 },
             ));
         }
@@ -200,9 +199,10 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
 }
 
 /// SMG template overrides stay explicit; public `thinking.type` then
-/// decides ahead of public effort, with thinking enabled by default.
-/// `is_v41` is the request's version, read once by the caller.
-fn thinking_enabled(req: &ChatCompletionRequest, is_v41: bool) -> bool {
+/// decides ahead of public effort, with thinking enabled by default. A
+/// template kwarg effort reads as the API reads the public one: `none` is
+/// non-thinking mode, every level (`minimal` included) thinks.
+fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
     let kwargs = req.chat_template_kwargs.as_ref();
     kwargs
         .and_then(|kwargs| {
@@ -215,11 +215,8 @@ fn thinking_enabled(req: &ChatCompletionRequest, is_v41: bool) -> bool {
             kwargs
                 .and_then(|kwargs| kwargs.get("reasoning_effort").and_then(Value::as_str))
                 .and_then(|effort| match effort {
-                    "none" | "minimal" => Some(false),
-                    "low" | "high" | "xhigh" | "max" => Some(true),
-                    // A level of V4.1's own table; under V4 an alias the
-                    // renderer maps, with no opinion on the mode.
-                    "medium" if is_v41 => Some(true),
+                    "none" => Some(false),
+                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => Some(true),
                     _ => None,
                 })
         })

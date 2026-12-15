@@ -491,13 +491,13 @@ impl ProviderProfile {
     }
 
     /// Shape a chat request for an upstream server that renders the prompt
-    /// itself, the way the HTTP routers forward it: a field the gateway's own
-    /// renderer and the vendor's API read differently goes out as the vendor
-    /// reads it. DeepSeek V4.1's `medium` effort is the one such field (the
-    /// checkpoint template's level for the gateway's renderer, the vendor's
-    /// alias of `high` for an upstream; the table lives with the profile);
-    /// every other profile forwards the request [`Self::normalize_chat`]
-    /// produced as it is.
+    /// itself, the way the HTTP routers forward it: a field the vendor's API
+    /// reads through an alias goes out as the level it reads. DeepSeek's effort
+    /// names `minimal`, `medium` and `xhigh` are such fields (sent as
+    /// `low`, `high` and `high`, the levels every upstream knows; the table
+    /// lives with the profile), held to that reading here whatever path the
+    /// body took; every other profile forwards the request
+    /// [`Self::normalize_chat`] produced as it is.
     pub fn normalize_chat_for_upstream(self, req: &mut ChatCompletionRequest) {
         match self {
             ProviderProfile::DeepSeek => deepseek::alias_effort_for_upstream(req),
