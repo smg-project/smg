@@ -536,8 +536,9 @@ async fn a_registration_over_another_makers_row_ends_ahead_of_its_dial() {
 async fn a_bare_address_meets_another_makers_row_under_either_wire() {
     const ENDED: &str = "the registration ended ahead of its dial: the row was made by a control \
                          call: its maker alone changes it";
+    use crate::engine::WireModes;
     let (store, jobs, queue) = queue(true);
-    for wire in ["grpc", "http"] {
+    for (wire, wire_modes) in [("grpc", WireModes::GRPC), ("http", WireModes::HTTP)] {
         let (worker, dialed, _task) = silent_worker().await;
         let bare = worker.trim_start_matches("http://");
         let held = format!("{wire}://{bare}");
@@ -546,10 +547,13 @@ async fn a_bare_address_meets_another_makers_row_under_either_wire() {
             engine: held.clone(),
             models: vec!["served".to_owned()],
             dp_size: 1,
+            wire_modes,
             ..WorkerFacts::default()
         };
         let laid = jobs.objects.upsert(&store, facts, Registrant::Control);
         assert!(laid.is_some(), "a control call's row under {wire}");
+        let before = (store.epoch(), jobs.objects.read_row_under(&held));
+        assert!(before.1.is_some(), "{wire}: the call's row stands");
 
         let refused = queue.submit_and_wait(found(bare), WAIT).await;
         assert!(
@@ -557,9 +561,10 @@ async fn a_bare_address_meets_another_makers_row_under_either_wire() {
             "{wire}: {refused:?}"
         );
         assert_eq!(dialed(), 0, "{wire}: the worker was dialed");
-        assert!(
-            jobs.objects.read_row_under(bare).is_none(),
-            "{wire}: a row stands beside the call's under the bare address"
+        assert_eq!(
+            (store.epoch(), jobs.objects.read_row_under(&held)),
+            before,
+            "{wire}: the store changed"
         );
     }
 }
