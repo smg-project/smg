@@ -1,0 +1,45 @@
+shows: On the Messages route, streamed and not, a sessions rule keeps every request of one key on one worker, where the profile alone takes the workers in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One request after the other: never two of a key in flight.
+  - send:
+      as: plain
+      count: 4
+      path: /v1/messages
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }] }
+  - send:
+      as: streamed
+      count: 4
+      path: /v1/messages
+      headers: { x-session-id: talk-2 }
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+  # No key: the profile alone, in turn.
+  - send:
+      as: no-key
+      count: 4
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+
+expect:
+  - answers:
+      of: plain
+      status: 200
+      one_worker: true
+      headers:
+        content-type: "application/json"
+  - answers:
+      of: streamed
+      status: 200
+      one_worker: true
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: no-key
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true

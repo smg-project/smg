@@ -1,0 +1,62 @@
+shows: On the text completion route, streamed and not, a canary by a header places the requests that carry its value, and the binding's own profile places every other request.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Counts of 2, 4 and 8, the canary's and stable's sends apart: a canary
+  # that took the wrong requests would move a total.
+  - send:
+      as: canary
+      count: 2
+      path: /v1/completions
+      headers: { x-canary: "on" }
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
+  - send:
+      as: canary-streamed
+      count: 4
+      path: /v1/completions
+      headers: { x-canary: "on" }
+      body: { model: mock-model, prompt: hello, max_tokens: 4, stream: true }
+  # A value not listed, and no header at all: both stay with stable.
+  - send:
+      as: other-value
+      count: 8
+      path: /v1/completions
+      headers: { x-canary: "off" }
+      body: { model: mock-model, prompt: hello, max_tokens: 4, stream: true }
+  - send:
+      as: bare
+      count: 16
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
+
+expect:
+  # Round robin splits the canary; passthrough keeps the rest on one worker.
+  - answers:
+      of: canary
+      status: 200
+      worker: { a: 1, b: 1 }
+  - answers:
+      of: canary-streamed
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - answers:
+      of: other-value
+      status: 200
+      one_worker: true
+  - answers:
+      of: bare
+      status: 200
+      one_worker: true
+  # The gateway counts each request under the profile that decided it.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 6
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 24

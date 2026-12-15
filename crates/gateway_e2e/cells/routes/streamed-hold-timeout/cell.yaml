@@ -1,0 +1,100 @@
+shows: On each generation route, a streamed request held past its queue's timeout gets 429 policy_hold_timeout as a JSON answer, before any event, and reaches no worker.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 100 passes of 250 ms: this request fills the load limit for 25 seconds,
+  # past the four timeouts of the requests behind it.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 100, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
+      within_ms: 2000
+  - send:
+      as: chat
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+  - send:
+      as: completions
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 1, stream: true }
+  - send:
+      as: generate
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 1 }, stream: true }
+  - send:
+      as: messages
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+  # The request ahead ends: nothing runs at the script's end.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+      within_ms: 25000
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Each answer comes no sooner than the 2-second timeout, and within 3
+  # seconds after it on a loaded machine. A JSON answer: no stream began.
+  - answers:
+      of: chat
+      status: 429
+      code: policy_hold_timeout
+      headers:
+        content-type: "application/json"
+        retry-after: { min: 1, max: 5 }
+      took_ms: { min: 2000, max: 5000 }
+  - answers:
+      of: completions
+      status: 429
+      code: policy_hold_timeout
+      headers:
+        content-type: "application/json"
+        retry-after: { min: 1, max: 5 }
+      took_ms: { min: 2000, max: 5000 }
+  - answers:
+      of: generate
+      status: 429
+      code: policy_hold_timeout
+      headers:
+        content-type: "application/json"
+        retry-after: { min: 1, max: 5 }
+      took_ms: { min: 2000, max: 5000 }
+  # The code is read from its header, which the gateway sets on every route.
+  - answers:
+      of: messages
+      status: 429
+      headers:
+        x-smg-error-code: "policy_hold_timeout"
+        content-type: "application/json"
+        retry-after: { min: 1, max: 5 }
+      took_ms: { min: 2000, max: 5000 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 4
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: waited }
+      is: 4
