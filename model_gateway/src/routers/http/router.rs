@@ -3721,7 +3721,7 @@ impl Router {
         // generation holds, so with one among them nothing is kept, and
         // each question below walks the generation's pool to its first yes
         // at every decision.
-        let generation = self.worker_registry.global_generation();
+        let (generation, held_back_edit) = self.worker_registry.fleet_and_held_back_body_edit();
         let kept = generation.body_facts(kept_body_facts);
         let live = || generation.pool(RoutingPool::HttpRegular);
         decide_body_path(&BodyPathInputs {
@@ -3738,7 +3738,7 @@ impl Router {
                     Some(facts) => facts.aliased,
                     None => live().iter().any(names_an_alias),
                 },
-            worker_mutates_body: self.worker_registry.unpublished_worker_edits_body()
+            worker_mutates_body: held_back_edit
                 || match kept {
                     Some(facts) => facts.mutates,
                     None => live().iter().any(|worker| worker.mutates_request()),
@@ -4657,7 +4657,10 @@ pub(super) mod usage_frame;
 mod tests {
     use std::{
         net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+            mpsc as thread_mpsc,
+        },
     };
 
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
@@ -7072,12 +7075,14 @@ mod tests {
     /// A regular worker of another type around a built-in one. It answers
     /// [`Worker::as_any`] with the worker it wraps, says whether it
     /// rewrites its body from a flag that changes on the handle, and counts
-    /// how often it is asked.
+    /// how often it is asked. A test may pause its next metadata read.
     #[derive(Debug)]
     struct Wrapper {
         inner: BasicWorker,
         mutates: AtomicBool,
         asked: AtomicUsize,
+        metadata_pause:
+            parking_lot::Mutex<Option<(thread_mpsc::Sender<()>, thread_mpsc::Receiver<()>)>>,
     }
 
     impl Wrapper {
@@ -7086,6 +7091,7 @@ mod tests {
                 inner: plain_worker(url),
                 mutates: AtomicBool::new(false),
                 asked: AtomicUsize::new(0),
+                metadata_pause: parking_lot::Mutex::new(None),
             }
         }
     }
@@ -7141,6 +7147,11 @@ mod tests {
             self.inner.increment_processed();
         }
         fn metadata(&self) -> &WorkerMetadata {
+            let pause = self.metadata_pause.lock().take();
+            if let Some((reached, resume)) = pause {
+                reached.send(()).expect("the test waits for the pause");
+                resume.recv().expect("the test lets the read go");
+            }
             self.inner.metadata()
         }
         fn circuit_breaker_state(&self) -> CircuitState {
@@ -7241,6 +7252,34 @@ mod tests {
         let path = registry.batch_membership(2, || {
             registry.register_or_replace(editing);
             router.request_body_path(&headers, false)
+        });
+        assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
+    }
+
+    /// A batch publishing mid-decision leaves its edit in the flag or the fleet read.
+    #[test]
+    fn the_body_decision_counts_a_body_edit_published_while_it_decides() {
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
+        let registry = &router.worker_registry;
+        let standing = Arc::new(Wrapper::around("http://worker1:8080"));
+        registry.register_or_replace(Arc::clone(&standing) as Arc<dyn Worker>);
+        let headers = headers_with_content_length(Some("64"));
+        let editing = Arc::new(Wrapper::around("http://worker2:8080"));
+        editing.mutates.store(true, AtomicOrdering::SeqCst);
+        let (reached, at_pause) = thread_mpsc::channel();
+        let (resume, paused) = thread_mpsc::channel();
+
+        let path = std::thread::scope(|scope| {
+            let decision = registry.batch_membership(2, || {
+                registry.register_or_replace(editing);
+                // The decision pauses as it walks the fleet it read.
+                *standing.metadata_pause.lock() = Some((reached, paused));
+                let decision = scope.spawn(|| router.request_body_path(&headers, false));
+                at_pause.recv().expect("the decision reads the fleet");
+                decision
+            });
+            resume.send(()).expect("the decision waits");
+            decision.join().expect("the decision ends")
         });
         assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
     }

@@ -333,7 +333,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
             (
                 registry.model_count(),
                 registry.indexed_model_count(),
-                registry.unpublished_worker_edits_body(),
+                registry.fleet_and_held_back_body_edit().1,
             )
         };
         let inside = registry.batch_membership(2, || {

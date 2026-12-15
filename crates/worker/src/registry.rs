@@ -244,7 +244,7 @@ pub struct WorkerRegistry<G> {
     /// worker enters, set with each published fleet.
     fleet_models: AtomicUsize,
     /// Set while a batch holds back a worker that edits the HTTP body
-    /// ([`Self::unpublished_worker_edits_body`]).
+    /// ([`Self::fleet_and_held_back_body_edit`]).
     unpublished_body_edit: AtomicBool,
 
     /// The worker map and its published list advance in one writer order.
@@ -1055,11 +1055,13 @@ impl<G: Generation> WorkerRegistry<G> {
         self.fleet_models.load(Ordering::Relaxed)
     }
 
-    /// Whether a batch holds back from the published fleet a regular HTTP
-    /// worker that edits the body it is sent. The index may route to it
-    /// already, so a body decision that reads the fleet adds this.
-    pub fn unpublished_worker_edits_body(&self) -> bool {
-        self.unpublished_body_edit.load(Ordering::SeqCst)
+    /// The published fleet, and whether a batch holds back from it a
+    /// regular HTTP worker, which the index may route to already, that
+    /// edits the body it is sent. The flag is read first: a publication
+    /// swaps in the fleet showing that worker before it clears the flag.
+    pub fn fleet_and_held_back_body_edit(&self) -> (Arc<G>, bool) {
+        let held_back = self.unpublished_body_edit.load(Ordering::SeqCst);
+        (self.global_generation(), held_back)
     }
 
     /// Counts the keys of the model index that hold a worker, as
@@ -2830,7 +2832,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// removes several workers builds the fleet once. The batch ends before
     /// the caller can yield. Its new aliases wait for that fleet too. Until
     /// then, what a held-back worker adds to [`Self::model_count`] and
-    /// [`Self::unpublished_worker_edits_body`] is counted when it enters,
+    /// [`Self::fleet_and_held_back_body_edit`] is counted when it enters,
     /// as the index may route to it. A replacement, whose retired handle
     /// shares the entering one's runtime, or a competing writer publishes
     /// the changes so far.
