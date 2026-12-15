@@ -10,7 +10,6 @@ use crate::store::MemoryStore;
 /// as proven at once when it leads: also where its first lead, long before,
 /// held no row, opened or not.
 #[test]
-#[ignore = "finding: a list followed after a first lead over no row stays unproven at the next take"]
 fn a_followed_list_is_proven_at_the_take_whatever_an_earlier_lead_held() {
     let leader = MemoryStore::new();
     leader.upsert(member("http://w0:8000"));

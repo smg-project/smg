@@ -265,6 +265,8 @@ impl MemoryStore {
         self.rise(&mut turns, term);
         self.empty(turns);
         self.forget_gone(&ended);
+        #[cfg(feature = "controller")]
+        self.leader_rows_laid();
         true
     }
 
@@ -529,8 +531,13 @@ impl MemoryStore {
         door: Door,
     ) -> bool {
         let workers = self.writing_at(Some(at));
-        epoch == workers.epoch + 1
-            && self.decided(workers, Instant::now(), change, row, before, door)
+        let landed = epoch == workers.epoch + 1
+            && self.decided(workers, Instant::now(), change, row, before, door);
+        #[cfg(feature = "controller")]
+        if landed {
+            self.leader_rows_laid();
+        }
+        landed
     }
 
     /// Follow a status and its veto at the next epoch, only from the

@@ -24,8 +24,9 @@
 //!   nothing ([`MemoryStore::decides_nothing`]) until the list is proven: a
 //!   held watch that is cut and opened again finds the word as it left it.
 //! - **Proven**, for good: by the proof ([`MemoryStore::list_proof`], which
-//!   the watch's feed reads), or by the bound. Every reader holds the word
-//!   to the bound itself, so none waits on a task.
+//!   the watch's feed reads), by a leader's rows laid while the replica
+//!   follows ([`MemoryStore::leader_rows_laid`]), or by the bound. Every
+//!   reader holds the word to the bound itself, so none waits on a task.
 //!
 //! One atomic holds the word. Where the list is proven a reader pays one
 //! load of it.
@@ -79,7 +80,8 @@ impl MemoryStore {
     /// again where a gateway states a term floor above its term, and where
     /// a renewal came late: that proves no row. The word stays unproven
     /// under its first bound, and a row that stands at such a take may be
-    /// this replica's own, of a fleet half registered.
+    /// this replica's own, of a fleet half registered. A leader's rows
+    /// laid in between prove the list ([`Self::leader_rows_laid`]).
     pub(crate) fn lead_taken(&self) {
         let empty = self.workers.lock().rows.is_empty();
         let born = if empty { UNDATED << 1 } else { PROVEN };
@@ -160,6 +162,16 @@ impl MemoryStore {
     /// The list is proven, for good.
     pub(crate) fn list_proven(&self) {
         self.list_word.store(PROVEN, Relaxed);
+    }
+
+    /// A leader's rows were laid here, by a restore or by a followed
+    /// membership change: a standby holds them and their statuses, so a
+    /// row that stands proves the list, as at a first take. One load where
+    /// the word is not unproven.
+    pub(super) fn leader_rows_laid(&self) {
+        if self.list_word.load(Relaxed) > PROVEN && !self.workers.lock().rows.is_empty() {
+            self.list_proven();
+        }
     }
 }
 
