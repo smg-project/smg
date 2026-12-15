@@ -4678,7 +4678,7 @@ fn apply_deepseek_v4(
             msgs.insert(0, serde_json::json!({ "role": "system", "content": "" }));
             index = 1;
         }
-        // The adapter joins each system message after the first with a blank
+        // deepseek-recipe joins each system message after the first with a blank
         // line, an empty first one included; this encoder joins them with
         // nothing, so the message carries the join itself.
         msgs.insert(

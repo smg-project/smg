@@ -704,7 +704,7 @@ DEFAULT_REASONING_EFFORT = "high""#;
     }
 
     /// The request's `response_format` is written as DeepSeek's API writes
-    /// it (its adapter, measured against the API's prompt token counts): V4.1
+    /// it (measured against the API's prompt token counts; deepseek-recipe's rule): V4.1
     /// appends the `## Response Format:` block to the first system message,
     /// one put ahead of the conversation when none leads it; V4 writes its
     /// JSON system prompt for `json_object` and the schema block for
