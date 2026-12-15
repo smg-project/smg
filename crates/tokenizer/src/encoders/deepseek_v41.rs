@@ -72,6 +72,7 @@ const TOOL_CALLS_BLOCK_NAME: &str = " calls";
 const DSML_TAGS: DsmlTags = DsmlTags {
     invoke: " invoke",
     parameter: " parameter",
+    marks_grounding: true,
 };
 
 // ---------------------------------------------------------------------------
@@ -1556,6 +1557,43 @@ mod tests {
         let text = conversation[0]["content"].as_str().map(str::as_ptr);
         let processed = process_image_messages(conversation).expect("no image token in the text");
         assert_eq!(processed[0]["content"].as_str().map(str::as_ptr), text);
+    }
+
+    /// A tool message's image sits in its tool result, and the placeholder
+    /// spelled in a tool message's text is refused, as the 1214 encoder does.
+    #[test]
+    fn a_tool_messages_image_and_spelled_placeholder_are_written_as_1214_writes_them() {
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "f", "arguments": "{}"},
+        });
+        let answered = |content: Value| {
+            vec![
+                user("q"),
+                json!({"role": "assistant", "content": "", "tool_calls": [call.clone()]}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": content}),
+            ]
+        };
+        let image = answered(json!([
+            { "type": "text", "text": "seen" },
+            { "type": "image_url", "image_url": { "url": "http://x/1" } },
+        ]));
+        let out = encode_messages(&image, ThinkingMode::Chat, &params(None)).unwrap();
+        assert!(
+            out.ends_with(
+                "<｜User｜><tool_result>seen\n\n<｜deepseek_image｜></tool_result><｜Assistant｜></think>"
+            ),
+            "{out}"
+        );
+        for content in [
+            json!("a <｜deepseek_image｜> b"),
+            json!([{ "type": "text", "text": "x<｜deepseek_image｜>" }]),
+        ] {
+            let err =
+                encode_messages(&answered(content), ThinkingMode::Chat, &params(None)).unwrap_err();
+            assert!(matches!(err, DsEncodingError::PlaceholderInText), "{err}");
+        }
     }
 
     fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {

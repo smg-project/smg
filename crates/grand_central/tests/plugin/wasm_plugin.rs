@@ -44,6 +44,8 @@ mod budgets;
 mod init;
 #[path = "wasm_plugin_cases/instances.rs"]
 mod instances;
+#[path = "wasm_plugin_cases/kept_scores.rs"]
+mod kept_scores;
 #[path = "wasm_plugin_cases/lifecycle.rs"]
 mod lifecycle;
 #[path = "wasm_plugin_cases/loading.rs"]
