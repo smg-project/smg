@@ -16,7 +16,6 @@ const URL: &str = "http://loads:8000";
 const MODEL: &str = "m";
 const PERIOD: Duration = Duration::from_secs(2);
 
-/// A holder over a store of its own.
 struct Replica {
     objects: Arc<Objects<Members>>,
     store: MemoryStore,
@@ -30,8 +29,7 @@ impl Replica {
         }
     }
 
-    /// A ready worker of `facts`, with the object the holder lays for
-    /// it.
+    /// The holder's object is ready on return.
     fn add(&self, facts: WorkerFacts) -> (WorkerId, Arc<dyn Worker>) {
         let written = self.objects.upsert(&self.store, facts, Registrant::Control);
         let id = written.expect("the store takes the write").id();
@@ -55,12 +53,7 @@ fn facts(url: &str) -> WorkerFacts {
     }
 }
 
-/// A host's load monitor asks no worker its host cannot dial. A holder
-/// that builds the object of a row one gateway alone reaches with its
-/// checks off says no of that worker, and the monitor wants no load
-/// stream for it. The holder says yes of a row every gateway reaches,
-/// of a worker it laid no object for, and of every worker where its
-/// host asked for no object with its checks off.
+/// With `host_local_unchecked`, the monitor skips loads for rows only one gateway can reach.
 #[test]
 fn a_hosts_load_monitor_asks_no_worker_its_host_cannot_dial() {
     const LOCAL: &str = "http://loads-local:8000";
@@ -78,8 +71,7 @@ fn a_hosts_load_monitor_asks_no_worker_its_host_cannot_dial() {
     assert!(monitor.loads_wanted(slice::from_ref(&reached)));
     assert!(!monitor.loads_wanted(slice::from_ref(&unreached)));
 
-    // A host that asked for no object with its checks off dials every
-    // worker, and the first holder laid no object at this one's address.
+    // The default allows all workers. Even with checks off, an unknown URL remains eligible.
     let checking = Replica::new();
     let (_, stranger) = checking.add(local(STRANGER));
     let dialed = load_monitor(&checking.objects, PERIOD);
@@ -87,12 +79,7 @@ fn a_hosts_load_monitor_asks_no_worker_its_host_cannot_dial() {
     assert!(monitor.loads_wanted(slice::from_ref(&stranger)));
 }
 
-/// A host's load monitor polls at the interval its host states, a part of
-/// a second too: whole seconds as stated, and so 250 milliseconds, and two
-/// and a half seconds. The worker crate's floor of 100 milliseconds is the
-/// least it takes so. Under the floor, and with no interval at all, it
-/// polls every second, as it did before it took a part of a second: no
-/// host is polled faster for an interval the monitor does not poll at.
+/// Below the worker crate's 100 ms floor, including zero, the interval defaults to one second.
 #[test]
 fn a_hosts_load_monitor_polls_at_the_interval_its_host_states() {
     let replica = Replica::new();
@@ -107,18 +94,7 @@ fn a_hosts_load_monitor_polls_at_the_interval_its_host_states() {
     }
 }
 
-/// A host's load monitor judges a worker where its report lands, by the
-/// thresholds the holder built the object with, and the verdict is the
-/// object's. A usage of 0.8 as an engine reports it is over a threshold
-/// of 0.8. Its reports stand in the snapshot its channel publishes.
-/// Its drop says nothing to the objects: the verdicts stand until the
-/// host takes them off or another monitor starts, and a reader still
-/// holds the last snapshot. Another monitor's snapshot starts empty.
-/// It takes the host's period, and it wants the loads of every worker:
-/// of one that states no threshold too.
-///
-/// The reports are handed as a stream's records, the shortest way to
-/// the monitor's sink: it judges a poll's answer by the same rule.
+/// Pushes and polls use the object's thresholds. Here 0.8 token usage meets the 0.8 limit.
 #[tokio::test]
 async fn a_hosts_load_monitor_judges_by_the_objects_thresholds_and_publishes_its_reports() {
     const OTHER: &str = "http://loads-b:8000";
@@ -139,12 +115,9 @@ async fn a_hosts_load_monitor_judges_by_the_objects_thresholds_and_publishes_its
     let (_, plain) = replica.add(facts(OTHER));
     let monitor = load_monitor(&replica.objects, PERIOD);
     let published = monitor.subscribe();
-    // The host's period reaches the monitor, whose debug text alone
-    // shows its interval.
     let period = format!("default_interval: {PERIOD:?}");
     assert!(format!("{monitor:?}").contains(&period), "{monitor:?}");
-    // Every group is polled, whatever its objects state: the loads of a
-    // worker that states no threshold are wanted too.
+    // Even a host with no thresholds wants loads from workers without thresholds.
     let bare = Replica::new();
     let (_, unjudged) = bare.add(facts(URL));
     let unjudging = load_monitor(&bare.objects, PERIOD);
@@ -155,15 +128,13 @@ async fn a_hosts_load_monitor_judges_by_the_objects_thresholds_and_publishes_its
         ..Default::default()
     };
     let now = Instant::now();
-    // Three wait: over the first row's own two, under the host's eight.
+    // The first row overrides the host's queue limit, while the second inherits it.
     monitor.apply_pushed_load(&strict, 0, &waiting(3), now);
     monitor.apply_pushed_load(&plain, 0, &waiting(3), now);
     assert!(strict.is_overloaded());
     assert!(!plain.is_overloaded());
-    // Nine wait: over the host's eight, for the row that names none.
     monitor.apply_pushed_load(&plain, 0, &waiting(9), now);
     assert!(plain.is_overloaded());
-    // The first row's queue is empty again, and its usage moves.
     let used = |token_usage| EngineLoad {
         token_usage,
         ..Default::default()
@@ -183,20 +154,18 @@ async fn a_hosts_load_monitor_judges_by_the_objects_thresholds_and_publishes_its
     };
     assert_eq!((waits(URL), waits(OTHER)), (Some(3), Some(9)));
 
+    // Readers keep the last snapshot on drop. Verdicts stay until the host clears them or
+    // another monitor starts its event loop.
     drop(monitor);
     assert!(strict.is_overloaded() && plain.is_overloaded());
     assert_eq!((waits(URL), waits(OTHER)), (Some(3), Some(9)));
 
-    // Another monitor over the same objects starts with an empty
-    // snapshot, and its start fails every standing verdict open.
     let next = load_monitor(&replica.objects, PERIOD);
     let again = next.subscribe();
     let empty = |url| again.borrow().get(url).is_none();
     assert!(empty(URL) && empty(OTHER));
     next.start_event_loop();
     assert!(!strict.is_overloaded() && !plain.is_overloaded());
-    // Its own verdict stands behind its drop, until the host takes it
-    // off.
     next.apply_pushed_load(&plain, 0, &waiting(9), now);
     drop(next);
     assert!(plain.is_overloaded());
