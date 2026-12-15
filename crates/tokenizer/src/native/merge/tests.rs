@@ -2044,8 +2044,9 @@ fn a_rank_vocabulary_pre_forms_its_characters() {
 /// one symbol, the one character that pre-forms, so the pre-formed path
 /// takes the piece; ASCII and `é` (two bytes, two symbols: it does not
 /// pre-form) fill it. At the border, `中` with `é` pushes 30, 31 and 38
-/// symbols in 32, 33 and 40 bytes, and ten or eleven `文` (it does not
-/// pre-form: three byte symbols each) push 32 and 33.
+/// symbols in 32, 33 and 40 bytes, and ten `文` and two ASCII bytes, or
+/// eleven `文` (it does not pre-form: three byte symbols each), push 32
+/// and 33.
 #[test]
 fn a_pre_formed_piece_of_every_length_merges_to_the_models_ids() {
     let (_, alphabet) = alphabet_vocab();
@@ -2100,8 +2101,9 @@ fn a_pre_formed_piece_of_every_length_merges_to_the_models_ids() {
         assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
         assert!(answered, "{piece}");
     }
-    // 32 and 33 byte symbols with nothing that pre-forms: the segment is
-    // filled, and the path declines before it merges it.
+    // 32 and 33 byte symbols with nothing that pre-forms: the first fills
+    // the short segment to its last slot, the second takes 33 slots of the
+    // long one, and the path declines before it merges either.
     for piece in ["文".repeat(10) + "ab", "文".repeat(11)] {
         let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
         assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
