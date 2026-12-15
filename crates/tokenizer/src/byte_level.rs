@@ -87,12 +87,14 @@ impl Kind {
 /// The bytes of one token as the table holds them: text when the token is
 /// whole on its own (valid UTF-8 that does not end in the replacement
 /// character), bytes otherwise.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum Piece<'a> {
     Text(&'a str),
     Bytes(&'a [u8]),
 }
 
+#[cfg(test)]
 impl Piece<'_> {
     fn as_bytes(&self) -> &[u8] {
         match self {
@@ -396,27 +398,32 @@ impl ByteLevelTable {
         Some((kind, start as usize..end as usize))
     }
 
-    /// The bytes of `id` from whichever store holds them, and whether it is
-    /// special. The sizing pass of a chunk's decode ([`Self::decoded_len`])
-    /// reads every id through this rather than through [`Self::entry`]: one
-    /// kind test, one span and one slice of the store the kind picks; the
-    /// step's piece, with the text slice's boundary checks, is not built for
-    /// a pass that only sums lengths.
+    /// The raw bytes of a place [`Self::locate`] found, from whichever store
+    /// `kind` names, without the UTF-8 boundary checks of slicing `text`.
     #[inline]
-    pub(crate) fn token_bytes(&self, id: TokenIdType) -> Option<(&[u8], bool)> {
-        let (kind, span) = self.locate(id)?;
+    fn bytes_at(&self, kind: Kind, span: Range<usize>) -> &[u8] {
         let store = if kind.text() {
             self.text.as_bytes()
         } else {
             self.bytes.as_slice()
         };
-        Some((&store[span], kind.special()))
+        &store[span]
+    }
+
+    /// The bytes of `id` from whichever store holds them, and whether it is
+    /// special. The sizing pass of a chunk's decode ([`Self::decoded_len`])
+    /// reads every id through this: one kind test, one span and one slice of
+    /// the store the kind picks, without the text slice's boundary checks.
+    #[inline]
+    pub(crate) fn token_bytes(&self, id: TokenIdType) -> Option<(&[u8], bool)> {
+        let (kind, span) = self.locate(id)?;
+        Some((self.bytes_at(kind, span), kind.special()))
     }
 
     /// The piece of `id` for a step: text when the token is whole on its own
     /// (borrowed from the text store, nothing validated), bytes otherwise;
     /// and whether it is special. `None` for an id the vocabulary lacks.
-    #[inline]
+    #[cfg(test)]
     fn entry(&self, id: TokenIdType) -> Option<(Piece<'_>, bool)> {
         let (kind, span) = self.locate(id)?;
         let piece = if kind.text() {
@@ -655,9 +662,6 @@ impl Withheld {
 pub(crate) struct ByteLevelIncremental {
     table: Arc<ByteLevelTable>,
     pending: Withheld,
-    /// The text a run of pending bytes decoded to once it settled, kept so
-    /// the next run's text needs no allocation.
-    text: String,
     skip_special_tokens: bool,
     unknown: UnknownId,
     /// Tokens fed so far, to place the once-per-stream report.
@@ -675,7 +679,6 @@ impl ByteLevelIncremental {
         Self {
             table,
             pending: Withheld::default(),
-            text: String::new(),
             skip_special_tokens,
             unknown,
             fed: 0,
@@ -746,68 +749,97 @@ pub(crate) fn cut_start(bytes: &[u8]) -> usize {
 }
 
 impl ByteLevelIncremental {
-    /// The text `token_id` makes final: a whole token of valid text borrowed
-    /// from the table (the common case), or a pending run's decode in the
-    /// decoder's own buffer; `None` while the token completes no character,
-    /// is skipped as special or is an id the vocabulary lacks and drops.
-    fn piece(&mut self, token_id: TokenIdType) -> Result<Option<&str>> {
+    /// Counts `token_id` in `fed` and locates its store entry: `Ok(None)` when
+    /// an absent id is dropped or a special token is skipped, `Err` when an
+    /// absent id is rejected (before anything else on the stream is written).
+    #[inline]
+    fn next_token(&mut self, token_id: TokenIdType) -> Result<Option<(Kind, Range<usize>)>> {
         self.fed += 1;
-        let Some((piece, special)) = self.table.entry(token_id) else {
+        let Some((kind, span)) = self.table.locate(token_id) else {
             return match self.unknown {
                 UnknownId::Drop => Ok(None),
                 UnknownId::Reject => Err(anyhow!("unknown token id {token_id}")),
             };
         };
-        if self.skip_special_tokens && special {
+        if kind.special() && self.skip_special_tokens {
             return Ok(None);
         }
-        if self.pending.bytes.is_empty() {
-            // The common case: a token whole on its own (the table knows it
-            // since load), borrowed as it is, no validation and no copy.
-            if let Piece::Text(text) = piece {
-                return Ok(Some(text));
-            }
-        }
-        self.pending.bytes.extend_from_slice(piece.as_bytes());
-        if !self.pending.settled() {
-            return Ok(None);
-        }
-        self.text.clear();
-        #[cfg(test)]
-        count_validated(self.pending.bytes.len());
-        match String::from_utf8_lossy(&self.pending.bytes) {
-            Cow::Borrowed(text) => self.text.push_str(text),
-            // A replacement inside settled text stands for bytes no later
-            // token can complete: say so once per stream, not once per token.
-            Cow::Owned(text) => {
-                if !self.reported {
-                    self.reported = true;
-                    tracing::warn!(
-                        token_index = self.fed - 1,
-                        "invalid UTF-8 bytes in the token stream decoded to U+FFFD"
-                    );
-                }
-                self.text = text;
-            }
-        }
-        self.pending.clear();
-        Ok(Some(&self.text))
+        Ok(Some((kind, span)))
     }
+}
+
+/// Adds `bytes` to the withheld run and, where its text settles, appends it
+/// straight into `out` and clears the run: `true` when settled text was
+/// appended, `false` while the run stays withheld. `fed` counts the tokens
+/// with this one.
+fn withhold_into(
+    pending: &mut Withheld,
+    reported: &mut bool,
+    fed: usize,
+    bytes: &[u8],
+    out: &mut String,
+) -> bool {
+    pending.bytes.extend_from_slice(bytes);
+    if !pending.settled() {
+        return false;
+    }
+    #[cfg(test)]
+    count_validated(pending.bytes.len());
+    match String::from_utf8_lossy(&pending.bytes) {
+        Cow::Borrowed(settled) => out.push_str(settled),
+        // A replacement inside settled text stands for bytes no later token
+        // can complete: say so once per stream, not once per token.
+        Cow::Owned(settled) => {
+            if !*reported {
+                *reported = true;
+                tracing::warn!(
+                    token_index = fed - 1,
+                    "invalid UTF-8 bytes in the token stream decoded to U+FFFD"
+                );
+            }
+            out.push_str(&settled);
+        }
+    }
+    pending.clear();
+    true
 }
 
 impl IncrementalDecoder for ByteLevelIncremental {
     fn step(&mut self, token_id: TokenIdType) -> Result<String> {
-        Ok(self.piece(token_id)?.map(str::to_owned).unwrap_or_default())
+        let Some((kind, span)) = self.next_token(token_id)? else {
+            return Ok(String::new());
+        };
+        if kind.text() && self.pending.bytes.is_empty() {
+            return Ok(self.table.text[span].to_owned());
+        }
+        let bytes = self.table.bytes_at(kind, span);
+        let mut out = String::new();
+        withhold_into(
+            &mut self.pending,
+            &mut self.reported,
+            self.fed,
+            bytes,
+            &mut out,
+        );
+        Ok(out)
     }
 
     fn step_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
-        Ok(match self.piece(token_id)? {
-            Some(text) => {
-                out.push_str(text);
-                true
-            }
-            None => false,
-        })
+        let Some((kind, span)) = self.next_token(token_id)? else {
+            return Ok(false);
+        };
+        if kind.text() && self.pending.bytes.is_empty() {
+            out.push_str(&self.table.text[span]);
+            return Ok(true);
+        }
+        let bytes = self.table.bytes_at(kind, span);
+        Ok(withhold_into(
+            &mut self.pending,
+            &mut self.reported,
+            self.fed,
+            bytes,
+            out,
+        ))
     }
 
     fn finish_into(&mut self, out: &mut String) -> Result<bool> {
@@ -824,7 +856,6 @@ impl IncrementalDecoder for ByteLevelIncremental {
 
     fn reset(&mut self) {
         self.pending.clear();
-        self.text.clear();
         self.fed = 0;
         self.reported = false;
     }
