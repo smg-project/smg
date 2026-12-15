@@ -1,9 +1,11 @@
 //! Both Responses streams use the emitter's items and IDs for the terminal event and any record.
 //! Close open items before building the record. A failed generation leaves unfinished items in
 //! progress. Build the record before the terminal event drains the items. Skip it for unstored
-//! foreground streams. Stored foreground streams wait for the write so a failed write can yield
-//! `response.failed` instead of promising retrieval or continuation. If generation also failed,
-//! its error takes precedence.
+//! foreground streams. Stored foreground streams wait for the write before sending the terminal
+//! event so a failed write can yield `response.failed` instead of promising retrieval or
+//! continuation. A generation error takes precedence over a write error.
+//! If `close_items` fails after the read loop, the non-MCP stream returns before the write.
+//! The MCP loop defers the error so a disconnect cannot prevent the stored foreground write.
 //!
 //! Background clients poll the queued ID. Write after the terminal event so storage failures
 //! cannot fail the stream. Stored background responses can retry the write. A detached relay
@@ -1083,8 +1085,6 @@ async fn execute_tool_loop_streaming_internal(
         }
     };
     let terminal_usage = state.usage.as_ref().map(|usage| json!(usage));
-    // Defer a close error until after the stored foreground write so a last-moment
-    // disconnect cannot prevent that write.
     if terminal_error.is_some() {
         emitter.set_finish_reason(Some("failed"));
     }
