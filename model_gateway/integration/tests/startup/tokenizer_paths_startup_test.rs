@@ -1,13 +1,9 @@
-//! The gateway refuses to start on a tokenizer, model or chat-template path
-//! it cannot use (a directory without a tokenizer file, an empty template,
-//! and a path that does not exist when no gRPC worker can register later to
-//! bring the tokenizer): the configuration error names the field and the
-//! path, the process exits non-zero without a panic, and its port is never
-//! bound. They used to be one ERROR line and a gateway that served without
-//! the configured tokenizer. A hub id, a usable local layout, and a missing
-//! path under IGW mode or gRPC worker URLs still start. The gateway runs as
-//! a process on purpose: the check belongs before the runtime and the
-//! listener exist.
+//! With autoload enabled (the default), the CLI checks local paths before the runtime starts
+//! or any listener binds. It checks `--tokenizer-path` or, if omitted, `--model-path`.
+//! A missing local source is allowed if a gRPC worker may register. The first such worker
+//! can supply the tokenizer. IGW allows late registration. Without IGW or discovery here,
+//! worker URLs select the mode and HTTP alone offers no fallback. Even with IGW, validation
+//! rejects unrecognized tokenizer layouts and missing or empty chat template files.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
 use std::{
@@ -22,28 +18,18 @@ use std::{
 use crate::gateway_launch::{free_ports, serial};
 
 const IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
-/// How long the gateway gets to refuse or to serve; one that serves is
-/// killed as soon as its port answers, one that hangs at this deadline.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// What became of a gateway launched with the configuration under test.
 struct Launch {
-    /// The exit status; `None` when the gateway had to be killed.
+    /// `None` if the harness tried to kill the child after a connection or timeout.
     status: Option<ExitStatus>,
-    /// Whether its port accepted a connection at any point.
     listened: bool,
-    /// Its stdout and stderr.
     log: String,
 }
 
-/// Runs the gateway with `args` on fresh ports, its output in `log_path`,
-/// until it exits, binds its port or `EXIT_TIMEOUT` passes. No network: the
-/// gateway's hub address is a loopback port with no listener and it takes
-/// no proxy, so its fetch of a hub id fails on this host.
+/// Bypass proxies so a lazy hub fetch fails locally on loopback port 9, assumed unused.
 fn launch(args: &[&str], log_path: &Path) -> Launch {
-    // The binary's launches run one at a time: the ports picked here are
-    // for this gateway to bind, and another test's pick or listener must
-    // not take one meanwhile.
+    // Another test in this binary could take a picked port and make the connect succeed.
     let _serial = serial();
     let [port, metrics_port] = free_ports();
     let ip = IP.to_string();
@@ -85,7 +71,7 @@ fn launch(args: &[&str], log_path: &Path) -> Launch {
     }
 }
 
-/// A directory with the one file the tokenizer loader looks for first.
+/// Layout validation checks for `tokenizer.json` by name. Parsing runs in the background.
 fn tokenizer_dir(dir: &Path) -> String {
     let tok = dir.join("tok");
     fs::create_dir(&tok).expect("the tokenizer directory");
@@ -93,10 +79,6 @@ fn tokenizer_dir(dir: &Path) -> String {
     tok.to_str().expect("a UTF-8 path").to_string()
 }
 
-/// A directory without a tokenizer file, a missing and an empty chat
-/// template, and a missing model path where no gRPC worker can register
-/// (http worker URLs, no IGW): each refused before anything listens, with
-/// the field and the path in the error, no panic.
 #[test]
 fn an_unreadable_tokenizer_source_refuses_to_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -143,8 +125,6 @@ fn an_unreadable_tokenizer_source_refuses_to_start() {
             "chat_template",
             empty_template,
         ),
-        // No IGW, http worker URLs only: no gRPC worker can bring the
-        // tokenizer later, so a missing model path is refused end to end.
         (
             "model-missing-http-only",
             vec![
@@ -182,10 +162,6 @@ fn an_unreadable_tokenizer_source_refuses_to_start() {
     }
 }
 
-/// A usable local layout with a template, a hub id (fetched lazily, not a
-/// path), and, in gRPC connection mode, a model path that is not on this
-/// host (the tokenizer comes from the first worker that registers): the
-/// gateway serves.
 #[test]
 fn a_present_tokenizer_source_or_a_hub_id_serves() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -210,10 +186,8 @@ fn a_present_tokenizer_source_or_a_hub_id_serves() {
             "hub-id",
             vec!["--enable-igw", "--tokenizer-path", "some-org/some-model"],
         ),
-        // The connection mode follows the worker URLs, no IGW: a gRPC worker
-        // that is not there yet is the shape of a deployment whose workers
-        // register later and bring the tokenizer with them (the worker
-        // initialization is a background job, so the gateway serves first).
+        // Worker initialization runs in the background, so the gateway can serve
+        // before the worker with the model path registers.
         (
             "grpc-model-on-the-worker",
             vec![
@@ -223,9 +197,6 @@ fn a_present_tokenizer_source_or_a_hub_id_serves() {
                 on_the_worker,
             ],
         ),
-        // IGW mode takes gRPC registrations at run time, so a missing source,
-        // model path or explicit tokenizer path, is left to the worker
-        // fallback too.
         (
             "igw-model-missing",
             vec!["--enable-igw", "--model-path", on_the_worker],
