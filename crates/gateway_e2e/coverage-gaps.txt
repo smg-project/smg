@@ -1,21 +1,14 @@
 admissions.{}.load_limits.{decode}
 admissions.{}.load_limits.{encode}
 admissions.{}.load_limits.{prefill}
-admissions.{}.load_limits.{}[].headroom_percent
-admissions.{}.load_limits.{}[].limit = load.max_running
-admissions.{}.load_limits.{}[].reopen_at_percent
-admissions.{}.rate_limits[].mode = count-only
 admissions.{}.scheduler.queues[].can_preempt
 admissions.{}.scheduler.queues[].order = best-fit
-admissions.{}.scheduler.queues[].order = fifo
 admissions.{}.scheduler.queues[].order = first-fit
 admissions.{}.scheduler.queues[].order = smallest-first
 admissions.{}.scheduler.queues[].preemptible
 admissions.{}.scheduler.queues[].preemptible = always
 admissions.{}.scheduler.queues[].preemptible = before_first_byte
 admissions.{}.scheduler.queues[].preemptible = never
-admissions.{}.scheduler.queues[].reserved_share
-admissions.{}.scheduler.size
 admissions.{}.share = auto
 bindings[].canary.profile.{decode}
 bindings[].canary.profile.{encode}
@@ -48,17 +41,12 @@ plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
 profiles.{}.score[] = bucket
-profiles.{}.score[] = consistent-hash
-profiles.{}.score[] = prefix-affinity
 profiles.{}.score[] = session-affinity
 profiles.{}.score[] = warmup-slice
 profiles.{}.score[].bucket.weight
-profiles.{}.score[].consistent-hash
 profiles.{}.score[].consistent-hash.bounded_load
 profiles.{}.score[].consistent-hash.bounded_load.abs_margin
 profiles.{}.score[].consistent-hash.bounded_load.factor
-profiles.{}.score[].consistent-hash.prefix_tokens
-profiles.{}.score[].consistent-hash.session_key_keeps_overloaded_owner
 profiles.{}.score[].consistent-hash.weight
 profiles.{}.score[].fewest-sessions
 profiles.{}.score[].fewest-sessions.weight
@@ -86,17 +74,9 @@ profiles.{}.score[].least-requests.weight
 profiles.{}.score[].prefix-affinity.accounting_ttl_ms
 profiles.{}.score[].prefix-affinity.decay
 profiles.{}.score[].prefix-affinity.proportional
-profiles.{}.score[].prefix-affinity.source
 profiles.{}.score[].prefix-affinity.source = index
-profiles.{}.score[].prefix-affinity.source = merged
-profiles.{}.score[].prefix-affinity.source = predictor
-profiles.{}.score[].prefix-affinity.spill
-profiles.{}.score[].prefix-affinity.spill.abs
-profiles.{}.score[].prefix-affinity.spill.prefix_margin_tokens
-profiles.{}.score[].prefix-affinity.spill.rel
 profiles.{}.score[].prefix-affinity.spill.uncached_credit
 profiles.{}.score[].prefix-affinity.temperature
-profiles.{}.score[].prefix-affinity.threshold
 profiles.{}.score[].session-affinity
 profiles.{}.score[].session-affinity.weight
 profiles.{}.score[].warmup-slice.blocks

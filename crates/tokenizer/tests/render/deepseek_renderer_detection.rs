@@ -672,6 +672,86 @@ DEFAULT_REASONING_EFFORT = "high""#;
         )
     }
 
+    /// `medium` renders the budget the checkpoint's own chat template writes
+    /// for it, read when the model directory loads: 75 here, where a directory
+    /// without the template renders the effort table's 62.
+    #[test]
+    fn v41_medium_renders_the_budget_of_the_checkpoints_chat_template() {
+        let kwargs = HashMap::from([("reasoning_effort".to_string(), json!("medium"))]);
+        let (tmp, tok) = write_v41_model_dir(None);
+        fs::write(
+            tmp.path().join("chat_template.jinja"),
+            "{%- set effort_map = {'low': 50, 'medium': 75, 'high': 75, 'max': 100} -%}\
+             {%- set effort = reasoning_effort if reasoning_effort is defined else 'high' -%}\
+             {%- set budget = effort_map[effort] if effort is string else effort -%}\
+             Reasoning Effort: {{ budget }} (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
+             {%- for m in messages -%}{{ m.content }}{%- endfor -%}",
+        )
+        .unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
+        assert!(out.contains("Reasoning Effort: 75 (range"), "{out}");
+
+        let (_tmp, tok) = write_v41_model_dir(None);
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
+        assert!(out.contains("Reasoning Effort: 62 (range"), "{out}");
+    }
+
+    /// A request with tools renders `medium` as the budget of the checkpoint's
+    /// template for tools (`tool_use` in `tokenizer_config.json`), the one such
+    /// a request would render through, here one that writes it only when tools
+    /// are declared; a request without tools, the default's; one with an empty
+    /// tool list, which renders through the template for tools and fails its
+    /// `{% if tools %}`, the effort table's 62.
+    #[test]
+    fn v41_medium_with_tools_renders_the_budget_of_the_template_for_tools() {
+        let template = |medium: u8| {
+            format!(
+                "{{%- set budget = {{'medium': {medium}}}[reasoning_effort] -%}}\
+                 Reasoning Effort: {{{{ budget }}}} (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
+                 {{%- for m in messages -%}}{{{{ m.content }}}}{{%- endfor -%}}"
+            )
+        };
+        let (tmp, tok) = write_v41_model_dir(None);
+        let config = json!({"chat_template": [
+            {"name": "default", "template": template(75)},
+            {"name": "tool_use", "template": format!("{{%- if tools -%}}{}{{%- endif -%}}", template(40))},
+        ]});
+        fs::write(tmp.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let kwargs = HashMap::from([("reasoning_effort".to_string(), json!("medium"))]);
+        let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
+        assert!(out.contains("Reasoning Effort: 75 (range"), "{out}");
+        let tools = [json!({"type": "function", "function": {
+            "name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}
+        }})];
+        let out = tokenizer
+            .apply_chat_template(
+                &[json!({"role": "user", "content": "q"})],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(out.contains("Reasoning Effort: 40 (range"), "{out}");
+        let out = tokenizer
+            .apply_chat_template(
+                &[json!({"role": "user", "content": "q"})],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    tools: Some(&[]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(out.contains("Reasoning Effort: 62 (range"), "{out}");
+    }
+
     #[test]
     fn v41_architecture_selects_the_v41_renderer_with_thinking_on_by_default() {
         let (_tmp, tok) = write_dir(Some(&["DeepseekV41ForCausalLM"]));
