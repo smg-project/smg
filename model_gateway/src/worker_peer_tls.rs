@@ -157,9 +157,9 @@ struct Counted {
 }
 
 impl Counted {
-    /// Ends the wait, and counts it no more: its worker is put back. The
-    /// caller holds the worker's lock, and makes the worker ready as it
-    /// lets go ([`put_back`]).
+    /// Ends the wait, and counts it no more: its worker is put back, or was
+    /// found the wait's no more. The caller holds the worker's lock, and
+    /// makes a worker it puts back ready as it lets go ([`put_back`]).
     ///
     /// Whoever takes the worker out after that step finds no wait, and
     /// starts one. And the worker is this wait's no more, whatever becomes
@@ -590,8 +590,9 @@ async fn readmit(
             );
         }
         // Asked again, whatever the dial left. A wait that put its worker
-        // back is over with that step. One whose worker was stated ready
-        // by another, and is refused still, goes on.
+        // back, or found it its own no more, is over with that step. One
+        // whose worker was stated ready by another, and is refused still,
+        // goes on.
         if counted.is_over(&registry, &worker) {
             return;
         }
@@ -606,7 +607,7 @@ enum Dialled {
     /// This side still refuses the worker's certificate: it waits.
     Waits,
     /// The worker is not one to put back: gone, replaced, or moved by
-    /// anyone else to another status.
+    /// anyone else to another status. Its wait is over.
     Moved,
 }
 
@@ -619,22 +620,39 @@ enum Dialled {
 /// the worker's status ([`demote_refused`]): the refusal is seen here and
 /// the worker waits on, or the worker is ready by then and that read takes
 /// it out again.
+///
+/// The step ends the wait too where the worker is the wait's no more
+/// ([`still_waits`]): another put it in service while it was dialled, with
+/// a certificate that passes, or moved it, or laid another in its place.
+/// A wait that went on from there to its next look could find the worker
+/// taken out for its health in between, and would put it back. So the step
+/// is never dropped for a revision raised ahead of the lock
+/// ([`under_its_lock`]).
 fn put_back(registry: &WorkerRegistry, counted: &Counted, worker: &Arc<dyn Worker>) -> Dialled {
-    // By the revision of now. One raised between this read and the lock
-    // makes this step none, and the next round takes it.
-    let applied = registry.apply_if_revision(&counted.id, worker.revision(), |standing| {
-        if !Arc::ptr_eq(standing, worker) || standing.status() != WorkerStatus::NotReady {
+    let dialled = under_its_lock(registry, &counted.id, worker, |standing| {
+        if !Arc::ptr_eq(standing, worker) {
+            counted.ends();
             return (Dialled::Moved, None);
         }
-        match standing.peer_refusal() {
-            Some(_) => (Dialled::Waits, None),
-            None => {
+        match (standing.status(), standing.peer_refusal()) {
+            (WorkerStatus::NotReady, None) => {
                 counted.ends();
                 (Dialled::PutBack, Some(WorkerStatus::Ready))
             }
+            // Out of service, or stated ready by another and taken out
+            // again within a moment: the worker is the wait's still.
+            (WorkerStatus::NotReady | WorkerStatus::Ready, Some(_)) => (Dialled::Waits, None),
+            _ => {
+                counted.ends();
+                (Dialled::Moved, None)
+            }
         }
     });
-    applied.map_or(Dialled::Waits, |(dialled, _)| dialled)
+    // No worker stands under the id, or another does.
+    dialled.unwrap_or_else(|| {
+        counted.ends();
+        Dialled::Moved
+    })
 }
 
 #[cfg(test)]

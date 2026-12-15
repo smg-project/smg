@@ -924,6 +924,50 @@ async fn the_step_that_puts_a_worker_back_ends_its_wait() {
     );
 }
 
+/// Another puts the worker in service while its wait dials it. The dial
+/// passed and cleared the refusal, and the mesh stated the worker ready
+/// before the wait took the worker's lock, at the same revision or at one
+/// it raised. The worker is the wait's no more, and the look that finds it
+/// so ends the wait, under that lock. The mesh takes the worker out for its
+/// health in the moment after. A wait that ended at its next look only
+/// would find a worker out of service that nothing refuses, go on, and put
+/// it back at its next round: the mesh's word would be undone.
+#[test]
+fn the_look_that_finds_a_worker_put_in_service_by_another_ends_its_wait() {
+    for raised in [false, true] {
+        let engine = Engine::refused();
+        let (registry, id, worker) = registry_over(&engine);
+        registry.transition_status(&id, WorkerStatus::NotReady);
+        let waits = Arc::new(Waits::new());
+        let counted = waits.begins(&id, &worker).expect("the worker's wait");
+
+        // The dial passed: no refusal stands when the step begins.
+        engine.stand(None);
+        let dialled = registry.with_another_write_before_the_lock(
+            |registry| put_back(registry, &counted, &worker),
+            |registry| {
+                registry.transition_status(&id, WorkerStatus::Ready);
+                if raised {
+                    worker.raise_revision_to(worker.revision() + 7);
+                }
+            },
+        );
+        assert_eq!(dialled, Dialled::Moved, "raised={raised}");
+        assert_eq!(worker.status(), WorkerStatus::Ready, "raised={raised}");
+        assert!(
+            waits.waiting.lock().is_empty(),
+            "raised={raised}: the wait is counted past the look that found its worker in service"
+        );
+
+        // The mesh's word, before the wait looks again.
+        registry.transition_status(&id, WorkerStatus::NotReady);
+        assert!(
+            counted.is_over(&registry, &worker),
+            "raised={raised}: the wait goes on over a worker another put in service"
+        );
+    }
+}
+
 /// A wait puts its worker back and is over. The mesh then takes the worker
 /// out for its health. No wait is left to dial it, and it stays out: it is
 /// its health checks' owner, and not the rules, that put it back.
