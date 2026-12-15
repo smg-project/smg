@@ -643,6 +643,48 @@ fn a_take_after_another_replicas_release_vanished_while_waiting_counts() {
         }
         assert!(takes_within_minutes(&mut b, t0 + S), "emptied: {emptied}");
         assert_eq!(b.took_over(), Some(false), "emptied: {emptied}");
+        // Its own record lost before its next read: the re-take is no second takeover.
+        lease.lose();
+        assert!(
+            takes_within_minutes(&mut b, t0 + 300 * S),
+            "emptied: {emptied}"
+        );
+        assert_eq!(b.took_over(), None, "emptied: {emptied}");
+    }
+}
+
+#[test]
+fn a_release_without_a_term_that_names_this_replica_is_its_own() {
+    let release = |holder: &str, term: u64| LeaseRecord {
+        term,
+        acquired_at_micros: 1,
+        renewed_at_micros: 2,
+        duration_ms: 1_000,
+        released_by: Some((holder.to_owned(), term)),
+        ..LeaseRecord::default()
+    };
+    // The record's writer, and whether this replica's take of it counts.
+    for (writer, counted) in [("b@host:2", false), ("x@host:8", true)] {
+        let mut lease = MemoryLease::new();
+        let other = release("x@host:8", 3);
+        assert_eq!(
+            lease.write(None, &other).expect("a write"),
+            ConditionalWriteOutcome::Done
+        );
+        let mut b = candidate(&lease, "b@host:2");
+        let t0 = Instant::now() + AHEAD;
+        assert!(!matches!(
+            b.tick(t0).expect("read the release"),
+            TickOutcome::Acquired { .. }
+        ));
+        // A restore dropped the term annotation and kept the name.
+        let restored = release(writer, 0);
+        assert_eq!(
+            lease.write(Some(&other), &restored).expect("a write"),
+            ConditionalWriteOutcome::Done
+        );
+        assert!(takes_within_minutes(&mut b, t0 + S), "{writer}");
+        assert_eq!(b.took_over().is_some(), counted, "{writer}");
     }
 }
 

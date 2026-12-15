@@ -1037,7 +1037,8 @@ impl Elector {
     }
 
     /// Whether this replica wrote `record`: its holder, or the replica a release names. A release
-    /// naming none is this replica's if it ends the last take this run saw held.
+    /// naming none is this replica's if it ends the last take this run saw held, and that take
+    /// was this replica's.
     fn wrote(&self, record: &LeaseRecord) -> bool {
         match &record.released_by {
             _ if !record.is_released() => record.holder == self.identity,
@@ -1064,7 +1065,10 @@ impl Elector {
     #[inline(always)]
     fn observe(&mut self, current: Option<&LeaseRecord>, now: Instant) {
         // An emptied record names no writer: the one before it stays the last read.
-        if let Some(record) = current.filter(|record| record.term > 0 || !record.is_released()) {
+        let names_writer = |record: &&LeaseRecord| {
+            record.term > 0 || !record.is_released() || record.released_by.is_some()
+        };
+        if let Some(record) = current.filter(names_writer) {
             self.read_other_record = !self.wrote(record);
         }
         if self.gone(current).is_some() {
