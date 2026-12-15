@@ -10,9 +10,9 @@ workers:
     args: [--context-length, "32768"]
 
 script:
-  # `b` states five running and five waiting prompts of 16,000 tokens, under
-  # the overload threshold of eight. A scorer of the engine's running count
-  # or of its load would send the burst to `a`, which runs two.
+  # `b` states five running and five waiting prompts of 16,000 tokens. A
+  # scorer of the engine's running count or of its load would send the
+  # burst to `a`, which runs two.
   - state_load: { worker: b, load: { num_running_reqs: 5, num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
   - until:
       report_read: { worker: b, running: 5, waiting: 5 }

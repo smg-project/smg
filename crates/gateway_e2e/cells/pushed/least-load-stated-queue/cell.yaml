@@ -7,6 +7,10 @@ workers:
     wire: grpc
 
 script:
+  # least-load gives a worker with no report its reporting peer's cost, a
+  # tie with `busy`: the burst waits for `idle`'s own report.
+  - until:
+      report_read: { worker: idle, running: 0, waiting: 0 }
   # Five waiting prompts of 16,000 tokens: their 80,000 tokens outweigh the
   # one-word prompts of the burst, which the gateway counts exactly.
   - state_load: { worker: busy, load: { num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
