@@ -1,4 +1,4 @@
-//! [`DrivenBody`] polls the response stage's [`Reading`] in the connection task.
+//! [`DrivenBody`] polls the response stage's [`Reading`] in the task that polls the body.
 //! While the body drives the stream, both ends of [`driven_channel`] share that task.
 //! A send needs no wakeup of a separate receiver task.
 //!
