@@ -531,7 +531,11 @@ fn ties(counts: [u64; 4]) -> String {
 }
 
 const COUNT_CELL: &str = "a count cell is --count <mode> --members <n> --decisions <n>, or \
-     DECIDE_STREAM_COUNT=<mode>:<members>:<decisions>, of one decision or more";
+     DECIDE_STREAM_COUNT=<mode>:<members>:<decisions>, of one member or more and of one decision \
+     or more that, with the warmup, stay under the held requests";
+
+/// Decisions a count cell takes before it counts.
+const COUNT_WARM: u64 = 2_000;
 
 const COUNT_MODES: &str = "a count row's mode is stream, pair, later, call, hashed, hashed-text, \
      limited, pair-limited, encode, encode-limited, sent-tokens or sent-uncached";
@@ -570,7 +574,7 @@ fn count(cell: CountCell, out: &mut impl Write) -> io::Result<()> {
         in_flight: 1,
         threads: 2,
         offered: 0,
-        warm: 2_000,
+        warm: COUNT_WARM,
         measured: decisions,
         counted: true,
         frames: false,
@@ -615,14 +619,19 @@ impl CountCell {
         Self::of(mode.to_owned(), members, decisions)
     }
 
-    /// A cell of at least one decision.
+    /// A cell of at least one member and one decision, whose warmup and decisions stay
+    /// beneath the requests a member holds (`wire` asserts the same bound).
     fn of(mode: String, members: &str, decisions: &str) -> io::Result<Self> {
-        let members = members.parse().map_err(|_| count_cell_refused())?;
+        let members = members
+            .parse()
+            .ok()
+            .filter(|&members: &u32| members > 0)
+            .ok_or_else(count_cell_refused)?;
         let decisions = decisions
             .parse()
             .ok()
-            .filter(|&decisions: &u64| decisions > 0);
-        let decisions = decisions.ok_or_else(count_cell_refused)?;
+            .filter(|&decisions: &u64| decisions > 0 && decisions < u64::from(HELD) - COUNT_WARM)
+            .ok_or_else(count_cell_refused)?;
         Ok(Self {
             mode,
             members,
@@ -638,6 +647,8 @@ fn count_cell_refused() -> io::Error {
 /// Whether the run is quick, and the count cell it asks: from its switches, all three or
 /// none, else from `DECIDE_STREAM_COUNT`. Cargo passes `--bench` for benchmarks and
 /// neither flag when testing all targets.
+///
+/// A count switch written `--name=value` is refused, not skipped as unknown.
 fn asked() -> io::Result<(bool, Option<CountCell>)> {
     let (mut bench, mut test) = (false, false);
     let (mut mode, mut members, mut decisions) = (None, None, None);
@@ -655,6 +666,13 @@ fn asked() -> io::Result<(bool, Option<CountCell>)> {
             "--count" => &mut mode,
             "--members" => &mut members,
             "--decisions" => &mut decisions,
+            joined
+                if ["--count=", "--members=", "--decisions="]
+                    .iter()
+                    .any(|switch| joined.starts_with(switch)) =>
+            {
+                return Err(count_cell_refused());
+            }
             _ => continue,
         };
         *value = Some(args.next().ok_or_else(count_cell_refused)?);
