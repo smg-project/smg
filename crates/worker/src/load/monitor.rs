@@ -884,6 +884,14 @@ impl PushedFile {
         let Ok(count) = usize::try_from(attested_count) else {
             return false;
         };
+        let complete_ranks =
+            if load.loads.len() == count && load.loads.iter().all(|row| row.dp_rank >= 0) {
+                let mut ids: Vec<i32> = load.loads.iter().map(|r| r.dp_rank).collect();
+                ids.sort_unstable();
+                ids.windows(2).all(|w| w[0] < w[1]).then_some(ids)
+            } else {
+                None
+            };
         let width_changed = self
             .polled_anchor
             .as_ref()
@@ -895,17 +903,22 @@ impl PushedFile {
             .is_some_and(|ids| {
                 ids.len() != count || load.loads.iter().any(|row| !ids.contains(&row.dp_rank))
             })
-            || (self.report.loads.len() >= count
+            || self.report.loads.len() > count
+            || (self.report.loads.len() == count
                 && load.loads.iter().any(|row| {
                     self.report
                         .loads
                         .binary_search_by_key(&row.dp_rank, |existing| existing.dp_rank)
                         .is_err()
-                }));
-        let ranks = if load.loads.len() == count && load.loads.iter().all(|row| row.dp_rank >= 0) {
-            let mut ids: Vec<i32> = load.loads.iter().map(|r| r.dp_rank).collect();
-            ids.sort_unstable();
-            ids.windows(2).all(|w| w[0] < w[1]).then_some(ids)
+                }))
+            || complete_ranks.as_ref().is_some_and(|ids| {
+                self.report
+                    .loads
+                    .iter()
+                    .any(|existing| ids.binary_search(&existing.dp_rank).is_err())
+            });
+        let ranks = if let Some(ids) = complete_ranks {
+            Some(ids)
         } else if width_changed || contradicts_ranks {
             None
         } else {
@@ -1662,8 +1675,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     RowWidth::Verified(scoped)
                 })
         };
+        let mut keep_excluded = false;
         if let Some(stated) = file.samples.get_mut(at) {
-            let keep_excluded = stated.verdict_excluded && predates_invalidation;
+            keep_excluded = stated.verdict_excluded && predates_invalidation;
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
             if keep_excluded {
                 stated.verdict_excluded = true;
@@ -1676,14 +1690,21 @@ impl<G: Generation> WorkerMonitor<G> {
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
         file.refresh_verification();
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
-        // cloning when overload protection is disabled on this worker.
+        // cloning when overload protection is disabled on this worker. When
+        // the incoming row stays verdict-excluded (still predating an
+        // invalidation barrier), refresh only the heartbeat receipt so it does
+        // not cast a healthy vote without a fresh measurement.
         if let Some(classic) = &self.classic {
-            let reading = if worker.metadata().overload.is_enabled() {
-                file.for_verdict(&file.report, version)
+            if keep_excluded {
+                classic.touch_receipt(url, dp_rank, received_at);
             } else {
-                Cow::Borrowed(&file.report)
-            };
-            classic.record_at(worker, dp_rank, &reading, received_at, version);
+                let reading = if worker.metadata().overload.is_enabled() {
+                    file.for_verdict(&file.report, version)
+                } else {
+                    Cow::Borrowed(&file.report)
+                };
+                classic.record_at(worker, dp_rank, &reading, received_at, version);
+            }
         } else {
             self.sink
                 .record(worker, dp_rank, &file.report, received_at, sampled_at);
@@ -1959,11 +1980,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 && !newer
                 && self.classic.is_some()
                 && sample.pushed_at.is_some_and(|at| at < started_at)
-                && if listed == 0 {
-                    load.dp_rank_count <= 0
-                } else {
-                    load.has_absolute_token_data() && load.lists_every_rank()
-                };
+                && width.complete;
             // Ignore departures for any rank whose last accepted observation
             // postdates this poll (`pushed_at > started_at`), so a superseded
             // complete poll cannot evict a freshly measured rank while still
@@ -2345,6 +2362,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     match file.as_deref_mut() {
                         Some(file) => {
                             merged = self.lay_polled(file, load, host.as_ref(), window, version);
+                            if merged.superseded {
+                                // A newer poll or retraction already set the file's ranks.
+                                load.dp_rank_count_unverified = true;
+                            }
                             if merged.pushed > 0 && merged.pushed == load.loads.len() {
                                 file.stamp(load, &mut timestamp);
                             }
@@ -2361,12 +2382,18 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
-                    let member = PolledMember {
-                        worker,
-                        answer: response.as_ref(),
-                        on_file: None,
-                    };
-                    classic.report_empty(&[member], asked);
+                    if !merged.superseded {
+                        let member = PolledMember {
+                            worker,
+                            answer: response.as_ref(),
+                            on_file: None,
+                        };
+                        classic.report_empty(&[member], asked);
+                    } else if let Some(file) = file.as_deref() {
+                        if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
+                            classic.judge_poll(worker, &file.report, Some(file), &merged, version);
+                        }
+                    }
                 }
                 continue;
             };

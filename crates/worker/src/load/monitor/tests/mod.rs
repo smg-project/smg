@@ -5448,7 +5448,12 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
     newer_busy.loads[0].num_waiting_reqs = 10;
     reconcile_one(&monitor, &w_older_busy, newer_busy, t2);
     assert!(w_older_busy.is_overloaded());
-    reconcile_one(&monitor, &w_older_busy, poll_of(2, &[0, 2]), t1);
+    let older_merged = reconcile_one(&monitor, &w_older_busy, poll_of(2, &[0, 2]), t1);
+    assert_eq!(
+        older_merged.verified_dp_rank_count(),
+        None,
+        "superseded complete poll [0, 2] must not publish as verified"
+    );
     assert!(
         w_older_busy.is_overloaded(),
         "superseded complete poll [0, 2] must not clear the live overload veto"
@@ -5469,9 +5474,10 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
         "next idle push on rank 2 must keep overload pressure from surviving busy rank 1"
     );
 
-    // 3b. Verified shrink (2 -> 1) below static declared `dp_size = 2` removes
-    // retired rank 1 (and its stale queue/receipt) before applying the publication
-    // floor, while still blocking a delayed width-2 push from rank 1.
+    // 3b. First authoritative shrink (2 -> 1) below static declared `dp_size = 2`
+    // WITHOUT a prior seed poll removes retired rank 1 (and its stale queue/receipt)
+    // before applying the publication floor AND sets `min_verified_at` so a stale
+    // busy push for retired rank 1 cannot re-enter the file.
     let mut spec_dp2 = crate::worker::WorkerSpec::new("grpc://shrink-dp2:9000");
     spec_dp2.connection_mode = ConnectionMode::Grpc;
     spec_dp2.runtime_type = RuntimeType::Sglang;
@@ -5489,9 +5495,6 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
         &PushedRecord::requests(1, 9).dp_rank_count(2),
         t0,
     );
-    let mut seed_dp2 = poll_of(2, &[0, 1]);
-    seed_dp2.loads[1].num_waiting_reqs = 9;
-    reconcile_one(&monitor, &w_dp2, seed_dp2, t0 + Duration::from_millis(10));
     let shrink_dp2 = reconcile_one(&monitor, &w_dp2, poll_of(1, &[0]), t2);
     assert_eq!(
         (
@@ -5519,7 +5522,9 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
             "authoritative shrink must remove retired rank 1 from pushed file"
         );
     }
-    monitor.apply_pushed_load(&w_dp2, 1, &delayed_push, t2 + Duration::from_millis(10));
+    let mut delayed_busy_r1 = PushedRecord::requests(1, 9).dp_rank_count(2);
+    delayed_busy_r1.age = Duration::from_millis(80);
+    monitor.apply_pushed_load(&w_dp2, 1, &delayed_busy_r1, t2 + Duration::from_millis(10));
     monitor.apply_pushed_load(
         &w_dp2,
         0,
@@ -5544,8 +5549,81 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
             after_shrink_snap.verified_dp_rank_count(),
         ),
         (vec![0], 0, None),
-        "subsequent rank-0 push must not republish retired rank 1's stale waiting queue"
+        "first authoritative shrink without seed poll must reject stale busy rank-1 push and not republish it"
     );
+
+    // 3b2. Same cutoff when a first complete poll `[0, 2]` replaces a smaller pushed
+    // set `[1]` (`len < count`): rank 1 is retired and a delayed busy push is rejected.
+    let w_replace_first = ready_grpc_worker("grpc://replace-first:9000", "m");
+    registry.register(Arc::clone(&w_replace_first)).unwrap();
+    monitor.apply_pushed_load(&w_replace_first, 1, &pushed(0).dp_rank_count(2), t0);
+    reconcile_one(&monitor, &w_replace_first, poll_of(2, &[0, 2]), t2);
+    monitor.apply_pushed_load(
+        &w_replace_first,
+        1,
+        &delayed_busy_r1,
+        t2 + Duration::from_millis(10),
+    );
+    {
+        let reports = monitor.pushed_reports.lock();
+        let ranks: Vec<i32> = reports[w_replace_first.url()]
+            .report
+            .loads
+            .iter()
+            .map(|r| r.dp_rank)
+            .collect();
+        assert!(
+            !ranks.contains(&1),
+            "first complete poll [0, 2] replacing pushed [1] must block stale rank-1 push"
+        );
+    }
+
+    // 3c. A zero-capacity width-verified [0] poll on a `dp_size = 2` worker with
+    // pushed [0, 1] must NOT falsely retire quiet rank 1 when a concurrent rank-0
+    // push with positive token capacity is spliced into `load` during `retain_rows`.
+    let mut spec_zero_cap = crate::worker::WorkerSpec::new("grpc://zero-cap-dp2:9000");
+    spec_zero_cap.connection_mode = ConnectionMode::Grpc;
+    spec_zero_cap.runtime_type = RuntimeType::Sglang;
+    let w_zero_cap: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(spec_zero_cap)
+            .discovered_labels(HashMap::from([("dp_size".to_string(), "2".to_string())]))
+            .build(),
+    );
+    w_zero_cap.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&w_zero_cap)).unwrap();
+    monitor.apply_pushed_load(&w_zero_cap, 0, &pushed(1).dp_rank_count(2), t0);
+    monitor.apply_pushed_load(&w_zero_cap, 1, &pushed(1).dp_rank_count(2), t0);
+    // Rank 0 pushes a newer record with positive token capacity after poll start `t1`.
+    monitor.apply_pushed_load(
+        &w_zero_cap,
+        0,
+        &PushedRecord::requests(1, 2)
+            .total_tokens(1_000)
+            .dp_rank_count(2),
+        t1 + Duration::from_millis(5),
+    );
+    let mut zero_cap_poll = poll_of(1, &[0]);
+    zero_cap_poll.loads[0].max_total_num_tokens = 0;
+    zero_cap_poll.loads[0].num_used_tokens = 0;
+    reconcile_one(&monitor, &w_zero_cap, zero_cap_poll, t1);
+    assert!(
+        monitor.has_receipt(w_zero_cap.url(), 1),
+        "zero-capacity poll must not drop quiet rank 1's receipt after splicing rank 0"
+    );
+    {
+        let reports = monitor.pushed_reports.lock();
+        let ranks: Vec<i32> = reports[w_zero_cap.url()]
+            .report
+            .loads
+            .iter()
+            .map(|r| r.dp_rank)
+            .collect();
+        assert_eq!(
+            ranks,
+            vec![0, 1],
+            "zero-capacity poll must not retire quiet rank 1 after splicing rank 0"
+        );
+    }
 
     // 4. Complete shrink (2 -> 1) when rank 0 survives via a newer policy generation
     // keeps BOTH the merged poll answer and flushed file unverified until refreshed.
@@ -5682,7 +5760,12 @@ async fn zero_rank_retraction_clears_anchor_and_empty_managed_poll_keeps_pushed_
     let mut retract = poll_of(0, &[]);
     retract.dp_rank_count_unverified = true;
     reconcile_one(&monitor, &w_retract, retract, t1);
-    reconcile_one(&monitor, &w_retract, poll_of(1, &[5]), t0);
+    let late_retract_poll = reconcile_one(&monitor, &w_retract, poll_of(1, &[5]), t0);
+    assert_eq!(
+        late_retract_poll.verified_dp_rank_count(),
+        None,
+        "late poll predating retraction must not publish as verified"
+    );
     monitor.apply_pushed_load(
         &w_retract,
         5,
@@ -5825,6 +5908,104 @@ async fn zero_rank_retraction_clears_anchor_and_empty_managed_poll_keeps_pushed_
     assert!(
         w_retract_race.is_overloaded(),
         "fresh push on rank 5 after retraction restores its overload vote"
+    );
+
+    // With a counting `OverloadWriter` (Grand Central host), a verdict-excluded
+    // in-margin push must refresh the heartbeat receipt WITHOUT casting a healthy
+    // vote that could clear an active published veto.
+    struct CountingWriter {
+        writes: AtomicU64,
+    }
+    impl OverloadWriter for CountingWriter {
+        fn version(&self) -> Option<(u64, u64)> {
+            Some((1, 1))
+        }
+        fn write(
+            &self,
+            _worker: &Arc<dyn Worker>,
+            _overloaded: bool,
+            _version: (u64, u64),
+        ) -> bool {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+    impl LoadConsumer for CountingWriter {
+        fn needs_loads(&self) -> bool {
+            false
+        }
+        fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
+        fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+            Some(self)
+        }
+    }
+    let gc_registry = Arc::new(WorkerRegistry::new());
+    let gc_writer = Arc::new(CountingWriter {
+        writes: AtomicU64::new(0),
+    });
+    let gc_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&gc_registry),
+        Arc::clone(&gc_writer),
+        5,
+        false,
+        false,
+    ));
+    let w_gc_retract: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://gc-retract-race:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w_gc_retract.set_status(WorkerStatus::Ready);
+    gc_registry.register(Arc::clone(&w_gc_retract)).unwrap();
+    gc_monitor.apply_pushed_load(
+        &w_gc_retract,
+        5,
+        &PushedRecord::requests(1, 10).dp_rank_count(1),
+        t1 + Duration::from_millis(5),
+    );
+    assert_eq!(gc_writer.writes.load(Ordering::Relaxed), 1);
+    let mut gc_retract = poll_of(0, &[]);
+    gc_retract.dp_rank_count_unverified = true;
+    let mut gc_engine = vec![(Arc::clone(&w_gc_retract), Some(gc_retract))];
+    gc_monitor.reconcile_poll(&mut gc_engine, t1, Some((1, 1)));
+    let writes_after_retract = gc_writer.writes.load(Ordering::Relaxed);
+    gc_monitor.apply_pushed_load(
+        &w_gc_retract,
+        5,
+        &PushedRecord::requests(1, 10).dp_rank_count(1),
+        t1 + Duration::from_millis(10),
+    );
+    assert_eq!(
+        gc_writer.writes.load(Ordering::Relaxed),
+        writes_after_retract,
+        "verdict-excluded in-margin push must not cast an overload/healthy vote"
+    );
+    assert_eq!(
+        gc_monitor.poll_mode(
+            w_gc_retract.url(),
+            t1 + Duration::from_millis(100),
+            Duration::from_secs(1),
+        ),
+        PollMode::Suppressed,
+        "verdict-excluded in-margin push must still refresh the heartbeat receipt"
+    );
+    gc_monitor.apply_pushed_load(
+        &w_gc_retract,
+        5,
+        &PushedRecord::requests(1, 10).dp_rank_count(1),
+        t2,
+    );
+    assert_eq!(
+        gc_writer.writes.load(Ordering::Relaxed),
+        writes_after_retract + 1,
+        "fresh push after retraction resumes overload voting"
     );
 
     // Pinned worker retraction blocks delayed pre-retraction push until a fresh push arrives.
