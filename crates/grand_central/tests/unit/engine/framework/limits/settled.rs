@@ -52,22 +52,32 @@ fn a_retry_that_states_no_size_moves_only_the_output_in_each_kind() {
     );
 }
 
-#[test]
-#[ignore = "finding: a retry that states no size tells no prompt token to the tokens series"]
-fn a_retry_that_states_no_size_tells_its_prompts_tokens_at_its_good_end() {
+/// What the tokens series tells for the good end of a retry that states no
+/// size, after a first charge of 60 tokens with 40 of them cached.
+fn told_at_the_end_of_a_retry(counts: (u32, u32, u32)) -> Option<[u64; 3]> {
     let limits = every_kind();
     let _first = estimated(&limits, 60, 40, MINUTE);
     let retry = Charged::again(&limits, 0, NOBODY, 0, false);
-    ended(&limits, retry, (80, 50, 20), MINUTE);
+    ended(&limits, retry, counts, MINUTE);
+    limits[0].read().told
+}
+
+#[test]
+#[ignore = "finding: a retry that states no size tells no prompt token to the tokens series"]
+fn a_retry_that_states_no_size_tells_its_prompts_tokens_at_its_good_end() {
     assert_eq!(
-        limits[0].read().told,
+        told_at_the_end_of_a_retry((80, 50, 20)),
         Some([30, 50, 20]),
         "the series counts the uncached, cached and output tokens of a charged request's good end"
     );
-    ended(&limits, retry, (80, 50, 0), MINUTE);
+}
+
+#[test]
+#[ignore = "finding: a retry that states no size and no output tells nothing to the tokens series"]
+fn a_retry_that_states_no_size_and_no_output_tells_its_prompts_tokens_at_its_good_end() {
     assert_eq!(
-        limits[0].read().told,
-        Some([60, 100, 20]),
+        told_at_the_end_of_a_retry((80, 50, 0)),
+        Some([30, 50, 0]),
         "an end with no output tells its prompt too"
     );
 }
