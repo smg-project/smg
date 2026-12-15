@@ -1,13 +1,9 @@
-//! The cases of a stage or a rank that says it must be asked whole: a
-//! stage behind a rank is asked again of every row, and a leading rank is
-//! asked again plainly. A row that its plain answer leaves unwritten
-//! reads nothing.
+//! On `ScoreFront::Whole`, retry a stage behind the rank on every row. The leading rank
+//! already saw every row, so retry its plain scorer. Both cases here must agree with the
+//! weighted sum.
 
 use super::*;
 
-/// A stage behind a rank that says it must be asked whole is asked
-/// again of every row, and the decision is the weighted sum's: the rows
-/// in front decide alone only where the stage answers for them alone.
 #[test]
 fn a_stage_that_must_be_asked_whole_is_asked_of_every_row() {
     let pool: Vec<Candidate> = (0..16).map(|i| candidate(i, 0)).collect();
@@ -24,20 +20,15 @@ fn a_stage_that_must_be_asked_whole_is_asked_of_every_row() {
         let asks = asks.lock().expect("the asks").clone();
         (positions(&decision), asks)
     };
-    // It answers for the eight in front alone: asked once, of them.
     let (alone, asks) = decided(8);
     assert_eq!(asks, vec![8]);
-    // It must be asked whole: asked of the eight, then of every row,
-    // and the targets are the same four.
     let (whole, asks) = decided(16);
     assert_eq!(asks, vec![8, 16]);
     assert_eq!(whole, alone);
     assert_eq!(whole, vec![7, 6, 5, 4]);
 }
 
-/// A rank of the tests that says it must be asked whole and writes
-/// nothing then: its plain answer is the level named for a row's
-/// position.
+/// Leaves the front buffer untouched, unlike [`Begun`].
 #[derive(Debug)]
 struct Shy(Vec<f32>);
 
@@ -77,9 +68,6 @@ impl Scorer for Shy {
     }
 }
 
-/// A leading rank that says it must be asked whole was handed every
-/// row: it is asked again plainly, and the decision is the weighted
-/// sum's.
 #[test]
 fn a_leading_rank_that_must_be_asked_whole_is_asked_plainly() {
     let levels = [1.0, 0.5, 1.0, 0.0, 0.5, 1.0, 1.0, 0.0, 1.0, 0.5];
@@ -101,16 +89,12 @@ fn a_leading_rank_that_must_be_asked_whole_is_asked_plainly() {
             "seed {seed}"
         );
     }
-    // The five at the ceiling in the order of the stage behind.
     let led = positions(&reported(&ranked, &request(0), &pool));
     assert_eq!(led, vec![5, 8, 6, 2]);
 }
 
-/// A rank of the tests that has written a score for every row asked by
-/// the time it says that it must be asked whole: its `front` scores, one
-/// at the least, in the buffer's order and over again. Its plain answer
-/// writes a row's level where that level is above zero, and leaves a row
-/// of level zero unwritten.
+/// Fills the front buffer from a nonempty pattern before requesting a plain retry.
+/// The plain scorer leaves zero levels unwritten to expose stale scores.
 #[derive(Debug)]
 struct Begun {
     levels: Vec<f32>,
@@ -160,19 +144,8 @@ impl Scorer for Begun {
     }
 }
 
-/// A row that a leading rank's plain answer leaves unwritten reads
-/// nothing, as in the zeroed buffer the whole pass hands, where the rank
-/// wrote scores before it said that it must be asked whole: the decision
-/// is the weighted sum's, and so are its trace's scores.
-///
-/// First a walk, under a front ask that wrote the ceiling and a half
-/// turn about and under one that wrote the ceiling alone. One row stands
-/// at the rank's half and the plain answer leaves every other row
-/// unwritten. Each row in turn is the unwritten one the stage behind
-/// values most: the row at the half leads and that row follows it. There
-/// a second ask over the first one's scores would stand an unwritten row
-/// in front. Then drawn pools: the rows, the scores the front ask wrote,
-/// the levels and the values.
+/// The retry needs a zeroed buffer or an unwritten row can beat the half-level row.
+/// Trace scores must also match the whole pass.
 #[test]
 fn a_row_a_leading_rank_leaves_unwritten_reads_nothing_of_its_front_ask() {
     let engines = |levels: &[f32], values: &[f32], front: &[f32]| {
