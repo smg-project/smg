@@ -712,31 +712,16 @@ fn a_retired_alias_stays_down_while_its_pod_keeps_its_address() {
 
 /// A failed probe writes its verdict only over the entry it read: a leave
 /// the table took while the probe ran stands, and an entry that did not
-/// move turns `Suspected` one version past the one read.
+/// move turns `Suspected` one version past the one read. The verdict is
+/// written here, not through this node's own server, which is not serving.
 #[tokio::test]
 async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
-    use crate::gossip_service::GossipService;
-
-    // This node's own server takes the verdict the probe broadcasts to
-    // every member it holds `Alive`, this node among them.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind this node");
-    let addr = listener.local_addr().expect("the address of this node");
+    let addr: SocketAddr = "127.0.0.1:2".parse().expect("this node's address");
     let own = NodeState {
         address: addr.to_string(),
         ..node("self")
     };
     let state = Arc::new(RwLock::new(BTreeMap::from([("self".to_string(), own)])));
-    let server = GossipService::new(Arc::clone(&state), addr, addr, "self")
-        .prepare(Some(listener))
-        .await
-        .expect("this node's server");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "this node's server answers for the duration of the case"
-    )]
-    let served = tokio::spawn(server.serve(std::future::pending::<()>()));
     let controller = GossipController::new(
         Arc::clone(&state),
         addr,
@@ -783,7 +768,6 @@ async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
         }),
         "the entry the probe read turns Suspected one version on"
     );
-    served.abort();
 }
 
 /// A matching failed probe advances `Init` and `Alive` to `Suspected` and

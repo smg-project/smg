@@ -625,64 +625,66 @@ impl GossipController {
                         );
                         return Err(failed);
                     };
-                    let mut members = read_state.read().clone();
-                    if probe.failure_voided(&members, &self.self_name) {
-                        return Err(failed);
-                    }
-
-                    // Broadcast only the unreachable node's status is enough.
-                    match members.remove(peer_name) {
-                        Some(entry) => match Self::probe_verdict(&entry, probed) {
-                            Some(unreachable_node) => {
-                                // Broadcast target nodes should include self.
-                                let target_nodes: Vec<NodeState> = members
-                                    .values()
-                                    .filter(|v| {
-                                        v.name.ne(peer_name)
-                                            && v.status == NodeStatus::Alive as i32
-                                            && v.status != NodeStatus::Leaving as i32
-                                    })
-                                    .cloned()
-                                    .collect();
-
-                                log::info!(
-                                    "Broadcasting node status to {} alive nodes, new_state: {:?}",
-                                    target_nodes.len(),
-                                    unreachable_node
-                                );
-
-                                let (success_count, total_count) = broadcast_node_states(
-                                    vec![unreachable_node],
-                                    target_nodes,
-                                    None, // Use default timeout
-                                    Arc::clone(&self.dialer),
-                                )
-                                .await;
-
-                                log::info!(
-                                    "Broadcast node status: {}/{} successful",
-                                    success_count,
-                                    total_count
-                                );
-                            }
-                            None => {
-                                log::debug!(
-                                    "Skipping failure verdict for {}: table holds {:?} at version {} (probed {:?} at version {})",
-                                    peer_name,
-                                    status_of(&entry),
-                                    entry.version,
-                                    status_of(peer),
-                                    peer.version,
-                                );
-                            }
-                        },
-                        None => {
+                    // Checked and written under one lock, so no pod end comes between
+                    // them; the peers hear the verdict after.
+                    let (verdict, target_nodes) = {
+                        let mut table = read_state.write();
+                        if probe.failure_voided(&table, &self.self_name) {
+                            return Err(failed);
+                        }
+                        let Some(entry) = table.get(peer_name) else {
                             log::debug!(
                                 "Skipping failure verdict for {}: not in the membership table",
                                 peer_name,
                             );
+                            return Err(failed);
+                        };
+                        let Some(verdict) = Self::probe_verdict(entry, probed) else {
+                            log::debug!(
+                                "Skipping failure verdict for {}: table holds {:?} at version {} (probed {:?} at version {})",
+                                peer_name,
+                                status_of(entry),
+                                entry.version,
+                                status_of(peer),
+                                peer.version,
+                            );
+                            return Err(failed);
+                        };
+                        let written =
+                            write_member(&mut table, &self.self_name, Write::Peer(verdict.clone()));
+                        if let Some((Some(held), entry)) = written {
+                            let how = format_args!("a failed probe; was {:?}", status_of(&held));
+                            log::info!("{}", member_transition_line(&entry, how));
                         }
-                    }
+                        let target_nodes: Vec<NodeState> = table
+                            .values()
+                            .filter(|v| {
+                                v.name != *peer_name
+                                    && v.name != self.self_name
+                                    && v.status == NodeStatus::Alive as i32
+                            })
+                            .cloned()
+                            .collect();
+                        (verdict, target_nodes)
+                    };
+
+                    log::info!(
+                        "Broadcasting node status to {} alive nodes, new_state: {:?}",
+                        target_nodes.len(),
+                        verdict
+                    );
+                    let (success_count, total_count) = broadcast_node_states(
+                        vec![verdict],
+                        target_nodes,
+                        None, // Use default timeout
+                        Arc::clone(&self.dialer),
+                    )
+                    .await;
+                    log::info!(
+                        "Broadcast node status: {}/{} successful",
+                        success_count,
+                        total_count
+                    );
                     return Err(failed);
                 }
             }

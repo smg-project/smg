@@ -1687,3 +1687,70 @@ fn a_handover_ends_no_pod_that_keeps_waiting() {
         assert_eq!(report(), before, "{case}");
     }
 }
+
+/// A pod a relist has not listed yet waits even when no pod holds its name. It ends at
+/// its socket when the relist lists it replaced or moved, or completes without it.
+#[test]
+fn a_waiting_pod_a_relist_has_not_listed_ends_only_when_the_list_completes() {
+    use Event::{Apply, Init, InitApply, InitDone};
+
+    let (config, blue, green) = router_namesakes();
+    let mut without_ip = blue.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let mut at_this_gateway = blue;
+    at_this_gateway.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let mut replaced = green.clone();
+    replaced.metadata.uid = Some("uid-green-2".into());
+    let mut moved = green.clone();
+    moved.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.4".into());
+    let rows = [
+        (
+            "listed",
+            Some(green.clone()),
+            (NodeStatus::Alive, "10.1.0.2:7100", 10),
+        ),
+        (
+            "replaced",
+            Some(replaced),
+            (NodeStatus::Alive, "10.1.0.2:7100", 11),
+        ),
+        (
+            "moved",
+            Some(moved),
+            (NodeStatus::Alive, "10.1.0.4:7100", 11),
+        ),
+        ("omitted", None, (NodeStatus::Down, "10.1.0.2:7100", 10)),
+    ];
+    for (case, listed, (status, address, version)) in rows {
+        let state = table_with_this_gateway_at("10.1.0.3:7100");
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        for event in [Apply(without_ip.clone()), Apply(green.clone())] {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        let discovery = NodeState {
+            name: "r1".into(),
+            address: "10.1.0.2:7100".into(),
+            status: NodeStatus::Alive as i32,
+            version: 9,
+            metadata: HashMap::from([("discovered".to_owned(), Vec::new())]),
+        };
+        state
+            .write()
+            .insert(discovery.name.clone(), discovery.clone());
+        for event in [Init, InitApply(at_this_gateway.clone())] {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        assert_eq!(
+            state.read()["r1"],
+            discovery,
+            "{case}: before the list ends"
+        );
+        for event in listed.map(InitApply).into_iter().chain([InitDone]) {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        let entry = state.read()["r1"].clone();
+        let seen = (entry.status, entry.address.as_str(), entry.version);
+        assert_eq!(seen, (status as i32, address, version), "{case}");
+    }
+}

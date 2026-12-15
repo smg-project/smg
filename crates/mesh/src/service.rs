@@ -587,8 +587,15 @@ impl PodSight {
         own.metadata.insert(format!("{POD_SEEN}{name}"), seen);
     }
 
-    /// Sees the pod again. A sight with no socket keeps the one seen last.
-    fn seen(own: &NodeState, name: &str, phase: PodPhase, socket: Option<&str>) -> Self {
+    /// Sees the pod again. A sight with no socket keeps the one seen last, and every sight
+    /// keeps among the pod's names the member of the alias its write clears at its sockets.
+    fn seen(
+        own: &NodeState,
+        name: &str,
+        phase: PodPhase,
+        socket: Option<&str>,
+        held: Option<&HeldAt>,
+    ) -> Self {
         let mut sight = Self::read(own, name).unwrap_or_else(|| Self {
             phase,
             trace: PodTrace {
@@ -601,6 +608,10 @@ impl PodSight {
             let sockets = &mut sight.trace.sockets;
             sockets.retain(|at| !at.is_empty() && at != socket);
             sockets.insert(0, socket.to_owned());
+        }
+        let alias = Self::held_alias(own, name, &sight.trace.sockets, held);
+        if let Some(alias) = alias.filter(|alias| !sight.trace.has_name(alias)) {
+            sight.trace.names.push(alias);
         }
         sight
     }
@@ -643,6 +654,22 @@ impl PodSight {
         }
     }
 
+    /// The socket a termination reported again ends the pod at, if `write` is one: the one
+    /// it carries alone, discovery or member, and none the sight holds, as the pod ended at
+    /// those already.
+    fn terminated_again<'w>(
+        own: Option<&NodeState>,
+        write: &'w Write<'_>,
+    ) -> Option<Option<&'w str>> {
+        let Write::Terminating { name, socket } = write else {
+            return None;
+        };
+        let sight = own
+            .and_then(|own| Self::read(own, name))
+            .filter(|sight| sight.phase == PodPhase::Terminating)?;
+        Some(socket.as_deref().filter(|at| !sight.trace.has_socket(at)))
+    }
+
     /// Whether the pod's write reaches a discovery at `address`: a socket of its sight or
     /// the one the write carries. With neither, a deletion or replacement reaches it, as
     /// the watch knows no socket of the pod to tell it from, but a termination, which
@@ -656,10 +683,6 @@ impl PodSight {
         };
         let address = held.address.as_str();
         match own.and_then(|own| Self::read(own, &held.name)) {
-            // A termination reported again ends the pod at the socket it carries alone.
-            Some(sight) if terminating && sight.phase == PodPhase::Terminating => {
-                carried == Some(address)
-            }
             Some(sight) => carried == Some(address) || sight.trace.has_socket(address),
             None => carried.map_or(!terminating, |socket| socket == address),
         }
@@ -679,14 +702,6 @@ impl PodSight {
             .collect();
         names.extend(alias.filter(|alias| !names.contains(alias)));
         PodTrace { sockets, names }
-    }
-
-    /// Keeps among the pod's names the member of the alias a write clears at its socket.
-    fn keep_alias(&mut self, own: &NodeState, name: &str, held: Option<&HeldAt>) {
-        let alias = Self::held_alias(own, name, &self.trace.sockets, held);
-        if let Some(alias) = alias.filter(|alias| !self.trace.has_name(alias)) {
-            self.trace.names.push(alias);
-        }
     }
 
     /// The member of the alias held at one of `sockets`, unless another pod the watch sees
@@ -787,6 +802,12 @@ impl SocketReports {
         }
     }
 
+    /// Whether a reply to a probe dialed under `dialed` counts: a repeated report since
+    /// keeps the socket valid for it.
+    fn stands_for(&self, dialed: &Self) -> bool {
+        self.first == dialed.first
+    }
+
     fn checked(own: &mut NodeState, key: &str) {
         if let Some(check) = own
             .metadata
@@ -812,10 +833,11 @@ fn note_probe_address(
     let unconfirmed = held.is_some_and(|held| !is_confirmed(held));
     let check_while_live = matches!(write, Write::Ready { address, .. }
         if held.is_some_and(|member| is_confirmed(member) && member.address != *address));
-    let held_at = (write.ends_pod() || matches!(write, Write::Ready { .. }))
-        .then_some(held)
-        .flatten()
-        .map(|held| (held.address.clone(), alias_member(held)));
+    let held_at = (write.ends_pod()
+        || matches!(write, Write::Ready { .. } | Write::NotReady { .. }))
+    .then_some(held)
+    .flatten()
+    .map(|held| (held.address.clone(), alias_member(held)));
     let Some(own) = table
         .get_mut(self_name)
         .filter(|own| status_of(own) == NodeStatus::Alive)
@@ -828,11 +850,8 @@ fn note_probe_address(
     match write {
         Write::Ready { address, .. } if *address != own.address => {
             SocketReports::record(own, format!("{POD_PROBE}{name}"), address, check_while_live);
-            let mut sight = PodSight::seen(own, name, PodPhase::Ready, Some(address));
-            if accepted.is_some() {
-                sight.keep_alias(own, name, held_at.as_ref());
-            }
-            sight.write(own, name);
+            PodSight::seen(own, name, PodPhase::Ready, Some(address), held_at.as_ref())
+                .write(own, name);
         }
         Write::Peer(member)
             if unconfirmed
@@ -862,7 +881,8 @@ fn note_probe_address(
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             let was_ready =
                 PodSight::read(own, name).is_some_and(|sight| sight.phase == PodPhase::Ready);
-            PodSight::seen(own, name, PodPhase::NotReady, socket.as_deref()).write(own, name);
+            let phase = PodPhase::NotReady;
+            PodSight::seen(own, name, phase, socket.as_deref(), held_at.as_ref()).write(own, name);
             if was_ready {
                 SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
             }
@@ -872,32 +892,26 @@ fn note_probe_address(
         // pod always counts. Each voids the reply to every probe sent before it to the
         // pod's sockets or answered under its names, and restarts every report there or
         // under those names, so an earlier probe's failure consumes none. A terminating
-        // pod's sight stands, so its removal ends it at the same sockets. A terminating
-        // pod seen at a new socket ends there alone: it ended at the others already.
+        // pod's sight stands, so its removal ends it at the same sockets and names. A
+        // terminating pod seen at a new socket ends there alone, under the alias held there.
         Write::Terminating { .. } | Write::Deleted(_) | Write::Replaced(_) => {
-            let repeated = matches!(write, Write::Terminating { .. })
-                && PodSight::read(own, name)
-                    .is_some_and(|sight| sight.phase == PodPhase::Terminating);
+            let again = PodSight::terminated_again(Some(&*own), write);
             if let Write::Terminating { socket, .. } = write {
-                PodSight::seen(own, name, PodPhase::Terminating, socket.as_deref())
+                let phase = PodPhase::Terminating;
+                PodSight::seen(own, name, phase, socket.as_deref(), held_at.as_ref())
                     .write(own, name);
             }
-            let ended = match write {
-                Write::Terminating { socket, .. } if repeated => PodTrace {
-                    sockets: socket.iter().cloned().collect(),
-                    names: Vec::new(),
-                },
-                _ => PodSight::ends_at(own, name, held_at.as_ref()),
-            };
-            // The held alias goes below, so a terminating pod's sight keeps every name it
-            // ends under for its removal.
-            if matches!(write, Write::Terminating { .. }) && !repeated {
-                if let Some(mut sight) = PodSight::read(own, name) {
-                    let others = ended.names.iter().filter(|other| *other != name);
-                    sight.trace.names = others.cloned().collect();
-                    sight.write(own, name);
+            let ended = match again {
+                Some(socket) => {
+                    let sockets: Vec<String> = socket.map(str::to_owned).into_iter().collect();
+                    let alias = PodSight::held_alias(own, name, &sockets, held_at.as_ref());
+                    PodTrace {
+                        sockets,
+                        names: alias.into_iter().collect(),
+                    }
                 }
-            }
+                None => PodSight::ends_at(own, name, held_at.as_ref()),
+            };
             note_pod_end(own, &ended);
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             if !matches!(write, Write::Terminating { .. }) {
@@ -1164,7 +1178,7 @@ impl<'a> Probe<'a> {
             ProbeSource::Restart { key, reports } => current_restart(table, self_name, target)
                 .is_some_and(|hint| {
                     hint.key == key
-                        && hint.reports.first == reports.first
+                        && hint.reports.stands_for(reports)
                         && self.unchanged_target(table, hint.held)
                 }),
         }
@@ -1196,8 +1210,15 @@ impl<'a> Probe<'a> {
         Some(entry)
     }
 
-    /// A failure or another name consumes only the observation used for this dial.
-    fn discard_restart(&self, table: &mut BTreeMap<String, NodeState>, self_name: &str) {
+    /// A failure or another name consumes only the observation used for this dial, but
+    /// another name at a Down discovery's socket binds its alias while that observation
+    /// stands, as it counts for any answer, and keeps it for when that member is gone.
+    fn discard_restart(
+        &self,
+        table: &mut BTreeMap<String, NodeState>,
+        self_name: &str,
+        answered: Option<&str>,
+    ) {
         let ProbeSource::Restart { key, reports } = &self.source else {
             return;
         };
@@ -1209,20 +1230,34 @@ impl<'a> Probe<'a> {
             return;
         }
         let live = is_confirmed(held);
+        let alias = answered.filter(|_| {
+            is_discovered(held)
+                && status_of(held) == NodeStatus::Down
+                && held.address == target.address
+        });
+        let Some(current) = table
+            .get(self_name)
+            .and_then(|own| own.metadata.get(key))
+            .and_then(|value| SocketReports::read(value))
+            .map(|(current, _)| current)
+        else {
+            return;
+        };
+        let alias = alias.filter(|_| current.stands_for(reports));
+        if alias.is_none() && current != *reports {
+            return;
+        }
+        if let (Some(alias), Some(held)) = (alias, table.get_mut(&target.name)) {
+            held.metadata
+                .insert(DISCOVERED.to_owned(), alias.as_bytes().to_vec());
+        }
         let Some(own) = table.get_mut(self_name) else {
             return;
         };
-        if own
-            .metadata
-            .get(key)
-            .and_then(|value| SocketReports::read(value))
-            .is_some_and(|(current, _)| current == *reports)
-        {
-            if live {
-                SocketReports::checked(own, key);
-            } else {
-                own.metadata.remove(key);
-            }
+        if live || alias.is_some() {
+            SocketReports::checked(own, key);
+        } else {
+            own.metadata.remove(key);
         }
     }
 
@@ -1348,9 +1383,9 @@ pub(crate) fn write_member(
     if let Write::Peer(entry) = &mut write {
         keep_held_alias(table.get(&entry.name), entry);
     }
-    if let Write::Retire { probe, .. } = &write {
+    if let Write::Retire { probe, answered } = &write {
         if probe.live_target().is_none() {
-            probe.discard_restart(table, self_name);
+            probe.discard_restart(table, self_name, *answered);
             return None;
         }
     }
@@ -1361,14 +1396,17 @@ pub(crate) fn write_member(
     Some((held, entry))
 }
 
-/// Gossip carries no pod UID: a peer's entry brings no alias, and a Down one keeps the held one.
+/// Gossip carries no pod UID: a peer's entry brings no alias, and a Down one at the held
+/// socket keeps the held one, a member's verdict with no alias key too.
 fn keep_held_alias(held: Option<&NodeState>, entry: &mut NodeState) {
     let held = held
         .filter(|held| held.address == entry.address && status_of(entry) == NodeStatus::Down)
-        .and_then(|held| held.metadata.get(DISCOVERED));
-    if let Some(alias) = entry.metadata.get_mut(DISCOVERED) {
+        .and_then(|held| held.metadata.get(DISCOVERED))
+        .filter(|alias| !alias.is_empty());
+    if let Some(alias) = held {
+        entry.metadata.insert(DISCOVERED.to_owned(), alias.clone());
+    } else if let Some(alias) = entry.metadata.get_mut(DISCOVERED) {
         alias.clear();
-        alias.extend(held.into_iter().flatten());
     }
 }
 
@@ -1378,10 +1416,10 @@ fn keep_held_alias(held: Option<&NodeState>, entry: &mut NodeState) {
 /// it again. A Down entry keeps its version, which another node may hold for a newer pod.
 fn pod_ended(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> Option<NodeState> {
     let replaced = matches!(write, Write::Replaced(_));
-    let ends = if is_discovered(held) {
-        PodSight::reaches(own, held, write)
-    } else {
-        !replaced && is_live(held)
+    let ends = match PodSight::terminated_again(own, write) {
+        Some(carried) => carried == Some(held.address.as_str()),
+        None if is_discovered(held) => PodSight::reaches(own, held, write),
+        None => !replaced && is_live(held),
     };
     let mut entry = held.clone();
     if ends && status_of(held) != NodeStatus::Down {
