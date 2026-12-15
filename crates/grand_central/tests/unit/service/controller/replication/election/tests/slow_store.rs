@@ -1,24 +1,17 @@
-//! A leader over a store that answers slowly: its fence while renewals take
-//! under the margin and just under it, and the step that follows a slow one.
-//! A take over such a store, whose write returned past its renew deadline.
+//! Renewal periods run from step start. A slow write can leave a replica holding the lease
+//! with its fence already closed.
 
 use super::*;
 
-/// What a leader over a slow store showed, sampled every 5 ms.
 struct Slow {
     samples: u32,
-    /// The samples that read the fence closed.
     closed: u32,
-    /// The samples whose standing did not name the leader.
     unnamed: u32,
-    /// When each write of the loop began.
     began: Vec<Instant>,
 }
 
-/// One candidate takes the lease over a store whose every write takes
-/// `takes`, leads through `renewals` renewals a period apart, and is
-/// stopped. The deadline is two periods and the duration three, so the
-/// fence's margin is one period by both of its forms.
+/// The fence margin is the smaller of half the deadline and the deadline minus the period.
+/// Both equal one period here.
 fn led_over_a_slow_store(period: Duration, takes: Duration, renewals: u32) -> Slow {
     let identity = "a@127.0.0.1:1";
     let began = Arc::new(Mutex::new(Vec::new()));
@@ -41,9 +34,7 @@ fn led_over_a_slow_store(period: Duration, takes: Duration, renewals: u32) -> Sl
     until("the take", || {
         fence.leader_term(Instant::now()) == Some(1) && stood.borrow().holder == identity
     });
-    // Through the renewals the fence reads open and the standing names
-    // the holder, at every sample: what readiness and the Leader answer
-    // read.
+    // Readiness and the Leader answer depend on these two observations.
     let through = Instant::now() + period * renewals + takes;
     let (mut samples, mut closed, mut unnamed) = (0_u32, 0_u32, 0_u32);
     while Instant::now() < through {
@@ -52,8 +43,7 @@ fn led_over_a_slow_store(period: Duration, takes: Duration, renewals: u32) -> Sl
         unnamed += u32::from(stood.borrow().holder != identity);
         thread::sleep(Duration::from_millis(5));
     }
-    // The loop's writes alone: the release at the stop follows the last
-    // step at once.
+    // Exclude the release, which can follow the last step immediately at stop.
     let began = began.lock().clone();
     running.stop();
     ended(running);
@@ -74,27 +64,19 @@ fn a_leader_whose_renewals_take_under_the_margin_never_closes_its_fence() {
     );
 }
 
-/// One try of the case above: a second of room.
 #[expect(
     clippy::print_stdout,
     reason = "the case reports its row on stdout under --nocapture"
 )]
 fn renewals_under_the_margin() {
-    // The fence's margin is the smaller of the deadline less the period
-    // and half the deadline, both 2.5 s here. Every write takes 1.5 s.
-    // That is over half the margin: steps that began a period after the
-    // step before them RETURNED would land a renewal 5.5 s after the
-    // stamp before it and close the fence for half a second in every
-    // cycle. It is under the margin by a second: a held host has that
-    // room.
+    // A 1.5 s write leaves 1 s of slack. Waiting 2.5 s from its return would put the next
+    // renewal 5.5 s after the previous stamp, closing the fence for 0.5 s each cycle.
     let period = Duration::from_millis(2500);
     let slow = led_over_a_slow_store(period, Duration::from_millis(1500), 3);
     let (samples, closed, unnamed) = (slow.samples, slow.closed, slow.unnamed);
     // The page's row reads this line.
     println!("SLOW_STORE samples={samples} closed={closed} unnamed={unnamed}");
-    // No step met the store sooner than a period after the step before
-    // it began. A hold only parts two writes further, so no hold
-    // excuses this floor: it is read before the bounds.
+    // Check the spacing floor first. Host delays cannot excuse writes too close together.
     for pair in slow.began.windows(2) {
         let apart = pair[1].duration_since(pair[0]);
         assert!(apart >= period * 9 / 10, "two writes {apart:?} apart");
@@ -115,13 +97,9 @@ fn the_loop_holds_the_fence_just_under_the_margin_and_follows_a_slow_step_at_onc
     );
 }
 
-/// One try of the case above: half a second of room.
 fn just_under_the_margin() {
-    // A write of three quarters of the margin, 1.5 s under 2 s: half a
-    // second of room for a held host. A wait that put any share of the
-    // step's own time on top of the period would land the renewal after
-    // the fence closed: half that time, here, a quarter of a second
-    // after it.
+    // This leaves 0.5 s of slack. Adding even half the write time to the period would put
+    // the renewal 0.25 s past the deadline.
     let slow = led_over_a_slow_store(Duration::from_millis(2000), Duration::from_millis(1500), 1);
     bound!(
         (slow.closed, slow.unnamed) == (0, 0),
@@ -131,10 +109,8 @@ fn just_under_the_margin() {
         slow.samples
     );
 
-    // A step that took the period or more is followed at once: the next
-    // write begins when the one before it returned, never a period
-    // after that. A hold only parts two writes further, so the closest
-    // pair tells.
+    // A step lasting at least a period leaves no scheduled wait. Use the closest pair to limit
+    // the effect of host delays.
     let period = Duration::from_millis(200);
     let takes = Duration::from_millis(300);
     let began = Arc::new(Mutex::new(Vec::new()));
@@ -181,13 +157,10 @@ fn a_take_whose_write_returned_past_its_renew_deadline_says_so() {
     );
 }
 
-/// One try of the case above: 100 ms of room.
 fn a_late_take_says_so() {
     const LATE: &str = "a renewal landed on a fence that had closed";
-    // Every write of the taker's takes 500 ms. That is 100 ms over its
-    // renew deadline: no write of its returns inside the window its step
-    // stamped. It is 100 ms under the duration: its record never stands
-    // still for the wait of a second candidate.
+    // The simulated delay is 100 ms past the renew deadline and 100 ms short of the lease
+    // duration. The second candidate needs an unchanged record for that full duration.
     let period = Duration::from_millis(200);
     let takes = Duration::from_millis(500);
     let settings = ElectionSettings {
@@ -195,9 +168,7 @@ fn a_late_take_says_so() {
         renew_period: period,
         renew_deadline: period * 2,
     };
-    // A holder that is gone left its record. The taker waits it out and
-    // takes it above: a holder was waited for, so the take's lead opens
-    // at the instant of its step.
+    // Waiting out this holder lets the take's window start at the beginning of the step.
     let mut lease = MemoryLease::new();
     let gone = LeaseRecord {
         holder: "x@127.0.0.1:8".to_owned(),
@@ -222,11 +193,9 @@ fn a_late_take_says_so() {
         Elector::new(Box::new(store), taker, settings).expect("the settings are in order");
     let fence = candidate.fence();
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    // Who the taker names as the leader in a refusal of its own.
     let asked = names_of("a", "127.0.0.1:1", &candidate, &stood);
     let taking = looping(candidate, standing);
-    // The standing names the taker from the step that took the lease: the
-    // lines read here are the take's, where no renewal has returned yet.
+    // Read before the first renewal returns so its log cannot mask a silent take.
     until("the take", || stood.borrow().holder == taker);
     let at_take = String::from_utf8_lossy(&taking.lines.0.lock()).into_owned();
     let read = Instant::now();
@@ -240,17 +209,12 @@ fn a_late_take_says_so() {
         "the take's lines were read after the first renewal returned"
     );
 
-    // A second candidate over the same lease, whose own writes take no
-    // time: it follows the taker and waits for its record to stand still.
     let other = Elector::new(Box::new(lease.clone()), "b@127.0.0.1:2", settings)
         .expect("the settings are in order");
     let second = other.fence();
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let second_asked = names_of("b", "127.0.0.1:2", &other, &stood);
     let waiting = looping(other, standing);
-    // Through four slow renewals, sampled every 5 ms: the taker's fence,
-    // the lease's holder, the second candidate's fence, and when the
-    // taker's first line behind its take came.
     let (mut samples, mut open, mut moved, mut second_open) = (0_u32, 0_u32, 0_u32, 0_u32);
     let mut first_line = None;
     while began.lock().len() < 6 && moved == 0 {
@@ -270,15 +234,13 @@ fn a_late_take_says_so() {
     }
     let through = renewal_began.elapsed();
     let (late, led) = (taking.count(LATE), taking.count(": leading"));
-    // The address each replica names where its fence reads closed: the
-    // taker names nobody, and the second candidate names the taker.
+    // Compare the addresses the replicas give in refusals while both fences are closed.
     let named = (
         asked.leader_elsewhere().address,
         second_asked.leader_elsewhere().address,
     );
 
-    // The store answers again: the first renewal that returns inside its
-    // window opens the fence, and the taker says that it leads.
+    // The fence can reopen on the first renewal that returns within its window.
     slow.store(false, Ordering::SeqCst);
     until("the lead once the store answers", || {
         moved > 0 || fence.leader_term(Instant::now()) == Some(2)
@@ -290,9 +252,7 @@ fn a_late_take_says_so() {
     let (second_led, heard) = waiting.stopped_with(": leading");
     let (_, said) = taking.stopped_with(": leading");
 
-    // What the stretch showed. The lease named the taker, no fence read
-    // open and the second candidate took nothing. The taker's one line in
-    // it is the late renewal's, once a streak, and no line of leading.
+    // During the slowdown, expect one late renewal warning per streak and no leadership claim.
     bound!(
         (moved, second_open, second_led) == (0, 0, 0),
         "a second candidate took the lease: {moved} samples named another holder and \
@@ -308,8 +268,6 @@ fn a_late_take_says_so() {
         (String::new(), "127.0.0.1:1".to_owned()),
         "the addresses the taker and the second candidate name"
     );
-    // The take itself says a line: its write returned past the renew
-    // deadline, so the take holds the lease and leads nothing.
     let took = renewal_began.duration_since(take_began);
     let deadline = settings.renew_deadline;
     let told = at_take
@@ -330,8 +288,6 @@ fn a_late_take_says_so() {
     );
 }
 
-/// The reader of who leads for the replica `elector` stands for, over the
-/// standing its loop publishes.
 fn names_of(
     id: &str,
     address: &str,
