@@ -136,22 +136,9 @@ signals.{}.across_ranks = max
 signals.{}.across_ranks = mean
 signals.{}.across_ranks = min
 signals.{}.across_ranks = sum
-tenants.{}.priority
 view.block_size
 view.boundaries
 view.engines
 view.max_block_hashes
-view.priority
-view.priority.default
-view.priority.header
-view.priority.values
-view.routing_key
-view.routing_key.sources
-view.routing_key.sources[].client
-view.routing_key.sources[].header
-view.routing_key.sources[].max_bytes
-view.routing_key.sources[].rid
-view.routing_key.sources[].target
-view.routing_key.strip_lineage
 view.runtimes
 view.zones
