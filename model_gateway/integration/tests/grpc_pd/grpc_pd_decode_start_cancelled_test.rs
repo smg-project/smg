@@ -1,14 +1,7 @@
-//! A disaggregated decode call whose start the worker's side cancelled (its
-//! connection closed under the call: a worker dying as the request arrived)
-//! is a failure of that worker, not a rejection of the request: with another
-//! decode worker available the request is retried there and answered in
-//! full, the cancelled worker is charged a backend error, and nothing counts
-//! as a validation error; with no other decode worker the client reads a
-//! 502 under the side's own code, never a 400 it would take for its own
-//! mistake and not retry.
-//!
-//! The mock engines speak the vLLM proto (sequential dispatch): the prefill
-//! side completes, one decode worker cancels every call before its stream.
+//! In sequential vLLM dispatch, a decode worker can die as the call arrives. If its connection
+//! closes under the call, the gateway can see `CANCELLED` before the stream opens. Charge the
+//! worker a backend error and retry on another decode worker if available. With no alternative,
+//! return 502 with the decode error code. A 400 would blame the request and discourage retry.
 
 use std::{
     sync::{
@@ -34,30 +27,22 @@ use tonic::{Request, Response, Status};
 use crate::common;
 
 const MODEL: &str = "pd-decode-start-cancelled-test-model";
-/// Tokens an engine that completes produces; ids 1..=3 are in the mock
-/// tokenizer's vocabulary.
+/// The mock tokenizer knows token IDs 1 through 3.
 const OUTPUT_TOKENS: u32 = 3;
-/// Longer than any case: a request held past it fails the case instead of
-/// hanging it for the request timeout.
+/// Bound each wait for headers or body separately to catch hangs before the request timeout.
 const CASE_CAP: Duration = Duration::from_secs(30);
 /// The words tonic puts on a call whose connection closed under it.
 const CANCEL_MESSAGE: &str = "operation was canceled";
-/// More chats than a rotation over two workers needs to start one on each:
-/// the bound of a case that sends chats until one starts on a given worker.
-/// Where a rotation starts is its policy's own.
+/// Allow more than a full rotation over two workers. Round robin chooses its starting point.
 const CHATS: usize = 4;
 
-/// What a mock engine does with a generate call.
 #[derive(Clone, Copy)]
 enum Behaviour {
     /// `OUTPUT_TOKENS` tokens, then a `stop` completion.
     Completes,
-    /// The call fails with `CANCELLED` before any stream: what the gateway's
-    /// client sees when the worker's connection closes under the call.
     CancelsStart,
 }
 
-/// A mock engine counting its generate calls.
 #[derive(Clone)]
 struct Engine {
     behaviour: Behaviour,
@@ -93,12 +78,10 @@ impl VllmAnswers for Engine {
     }
 }
 
-/// Serve a mock engine in-process; returns its port.
 async fn start_mock_engine(engine: Engine) -> u16 {
     serve_engine(engine.into_server()).await
 }
 
-/// A PD gRPC router over the given workers (sequential dispatch).
 async fn build_pd_router(workers: &[(u16, WorkerType)]) -> Box<dyn RouterTrait> {
     let config = grpc_router_config()
         .prefill_decode_mode(vec![], vec![])
@@ -116,7 +99,6 @@ fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("pd-decode-start-cancelled-test-tenant"))
 }
 
-/// One streaming chat through `router`: its status and body.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -150,8 +132,7 @@ async fn one_streaming_chat(router: &dyn RouterTrait) -> (http::StatusCode, Stri
     )
 }
 
-/// The sum of a counter's samples carrying every one of `labels`; zero when
-/// none was emitted.
+/// An absent counter and a counter with no matching samples both contribute zero.
 fn counter(rendered: &str, name: &str, labels: &[String]) -> f64 {
     let prefix = format!("{name}{{");
     rendered
@@ -163,7 +144,6 @@ fn counter(rendered: &str, name: &str, labels: &[String]) -> f64 {
         .sum()
 }
 
-/// `smg_worker_errors_total` for `worker_type` and `error_type`.
 fn worker_errors(rendered: &str, worker_type: &str, error_type: &str) -> f64 {
     counter(
         rendered,
@@ -175,7 +155,6 @@ fn worker_errors(rendered: &str, worker_type: &str, error_type: &str) -> f64 {
     )
 }
 
-/// `smg_router_request_errors_total` for `error_type` on the PD backend.
 fn router_errors(rendered: &str, error_type: &str) -> f64 {
     counter(
         rendered,
@@ -187,9 +166,6 @@ fn router_errors(rendered: &str, error_type: &str) -> f64 {
     )
 }
 
-/// A decode worker cancels the side's start; the request is retried on the
-/// other and answered in full. The cancelled worker is charged one backend
-/// error and never asked again; nothing counts as a validation error.
 #[test]
 fn a_decode_start_the_worker_cancelled_is_retried_on_another_decode_worker() {
     let prefill = Engine::new(Behaviour::Completes);
@@ -209,8 +185,6 @@ fn a_decode_start_the_worker_cancelled_is_retried_on_another_decode_worker() {
             (healthy_port, WorkerType::Decode),
         ])
         .await;
-        // Round robin: chats go out until one starts its decode side on
-        // the worker that cancels. Each is answered in full.
         while reached.calls() == 0 {
             assert!(
                 *sent < CHATS,
@@ -251,9 +225,6 @@ fn a_decode_start_the_worker_cancelled_is_retried_on_another_decode_worker() {
     );
 }
 
-/// With no other decode worker, the cancelled start reaches the client as
-/// an upstream failure under the side's own code: a 502 it may retry, never a
-/// 400 it would take for its own mistake.
 #[test]
 fn a_decode_start_the_worker_cancelled_with_no_other_worker_is_a_502_not_a_400() {
     let prefill = Engine::new(Behaviour::Completes);
