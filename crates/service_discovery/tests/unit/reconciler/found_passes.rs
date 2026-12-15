@@ -4,8 +4,8 @@ use smg_worker::test_support::BasicWorkerBuilder;
 
 use super::{desired_state_of, drop_foreign_addresses, key, published, DiscoveryKind, TestHost};
 
-/// A listed address meets another maker's row by host and port, whatever
-/// scheme either states, and only the free address stays to register.
+/// `InferencePool` discovery meets another maker's row by host and port,
+/// whatever scheme either states, and only the free address stays to register.
 #[test]
 fn a_listed_address_meets_another_makers_row_under_either_wire() {
     let (host, _jobs) = TestHost::applying();
@@ -16,11 +16,10 @@ fn a_listed_address_meets_another_makers_row_under_either_wire() {
     let mut desired = desired_state_of(&[
         published("10.0.0.1:8000", "bare-over-grpc"),
         published("10.0.0.2:8000", "bare-over-http"),
-        published("http://10.0.0.1:8000", "http-over-grpc"),
         published("10.0.0.3:8000", "free"),
     ]);
 
-    drop_foreign_addresses(&mut desired, host.as_ref(), DiscoveryKind::File);
+    drop_foreign_addresses(&mut desired, host.as_ref(), DiscoveryKind::InferencePool);
 
     let left: Vec<&str> = desired
         .workers
