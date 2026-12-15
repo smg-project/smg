@@ -103,6 +103,18 @@ thread_local! {
     static BUILT_UNICODE: Cell<Option<known::Unicode>> = const { Cell::new(None) };
 }
 
+#[cfg(test)]
+fn record_ended_word(word: &str) -> bool {
+    ENDED_WORDS
+        .with_borrow_mut(|words| {
+            words.as_mut().map(|words| {
+                words.push('\n');
+                words.push_str(word);
+            })
+        })
+        .is_some()
+}
+
 /// The Unicode versions of this build (in test builds, those a test set).
 fn built_unicode() -> known::Unicode {
     #[cfg(test)]
@@ -256,6 +268,7 @@ impl Word {
         }
     }
 
+    #[inline(always)]
     fn push(&mut self, c: char) {
         self.chars += 1;
         if self.chars <= self.bound {
@@ -263,6 +276,30 @@ impl Word {
         }
     }
 
+    /// Appends one ASCII byte to the word in hand.
+    #[inline(always)]
+    fn push_ascii(&mut self, byte: u8) {
+        debug_assert!(byte.is_ascii(), "push_ascii expects an ASCII byte");
+        self.chars += 1;
+        if self.chars <= self.bound {
+            self.text.push(char::from(byte));
+        }
+    }
+
+    /// Appends an ASCII slice to the word in hand, capping stored bytes at the
+    /// character bound while counting every character.
+    #[inline(always)]
+    fn push_ascii_str(&mut self, s: &str) {
+        debug_assert!(s.is_ascii(), "push_ascii_str expects an ASCII slice");
+        let len = s.len();
+        if self.chars < self.bound {
+            let take = (self.bound - self.chars).min(len);
+            self.text.push_str(&s[..take]);
+        }
+        self.chars += len;
+    }
+
+    #[inline(always)]
     fn clear(&mut self) {
         self.text.clear();
         self.chars = 0;
@@ -284,6 +321,8 @@ struct Run<'a> {
 pub(crate) struct WordPieceEncoder {
     rules: Rules,
     ascii: [Ascii; 128],
+    /// Pre-resolved single-character token id for every ASCII punctuation byte.
+    punct_ids: [u32; 128],
     /// The model's continuation prefix.
     marker: Box<str>,
     unknown: u32,
@@ -334,16 +373,31 @@ impl WordPieceEncoder {
         let Some(unknown) = model.token_to_id(&model.unk_token) else {
             return Err(Declined::from("the unknown token is not in the vocabulary"));
         };
+        let ascii = ascii_table(rules, &added);
+        let short = Self::short_vocab(tokenizer.get_model().read(), model);
+        let max_chars = model.max_input_chars_per_word;
+        let mut punct_ids = [unknown; 128];
+        if max_chars >= 1 {
+            for (byte, slot) in (0u8..128).zip(punct_ids.iter_mut()) {
+                if matches!(kept_class(rules, byte), Ascii::Punctuation) {
+                    let buf = [byte];
+                    if let Ok(s) = std::str::from_utf8(&buf) {
+                        *slot = short.id(s, |t| model.token_to_id(t)).unwrap_or(unknown);
+                    }
+                }
+            }
+        }
         Ok(Self {
             rules,
-            ascii: ascii_table(rules, &added),
+            ascii,
+            punct_ids,
             marker: model.continuing_subword_prefix.as_str().into(),
             unknown,
-            max_chars: model.max_input_chars_per_word,
+            max_chars,
             added,
             prefix,
             suffix,
-            short: Self::short_vocab(tokenizer.get_model().read(), model),
+            short,
         })
     }
 
@@ -495,7 +549,13 @@ impl WordPieceEncoder {
                 continue;
             }
             match self.ascii[usize::from(byte)] {
-                Ascii::Letter(letter) => run.word.push(char::from(letter)),
+                Ascii::Letter(letter) => {
+                    if run.word.chars == 0 {
+                        at = self.ascii_word(text, bytes, at, letter == byte, run);
+                        continue;
+                    }
+                    run.word.push_ascii(letter);
+                }
                 Ascii::Space => self.end_word(run),
                 Ascii::Punctuation => self.punctuation(byte, run),
                 Ascii::Removed => {}
@@ -509,11 +569,130 @@ impl WordPieceEncoder {
         self.end_word(run);
     }
 
+    /// Scans an ASCII letter run starting at `at` with no word in hand:
+    /// resolves unchanged runs directly from `text` without copying, lowercases
+    /// short mixed-case runs on the stack, and flushes to `run.word` when a
+    /// non-ASCII, removed, added, or longer uppercased byte continues the word.
+    #[inline(always)]
+    fn ascii_word(
+        &self,
+        text: &str,
+        bytes: &[u8],
+        at: usize,
+        first_unchanged: bool,
+        run: &mut Run<'_>,
+    ) -> usize {
+        debug_assert_eq!(run.word.chars, 0, "ascii_word expects an empty word buffer");
+        let mut end = if first_unchanged { at + 1 } else { at };
+        if first_unchanged {
+            while let Some(&b) = bytes.get(end) {
+                if b >= 0x80 || self.ascii[usize::from(b)] != Ascii::Letter(b) {
+                    break;
+                }
+                end += 1;
+            }
+            match bytes.get(end).copied() {
+                None => {
+                    self.emit_ascii_word(&text[at..end], run);
+                    return end;
+                }
+                Some(b) if b < 0x80 => match self.ascii[usize::from(b)] {
+                    Ascii::Space => {
+                        self.emit_ascii_word(&text[at..end], run);
+                        return end + 1;
+                    }
+                    Ascii::Punctuation => {
+                        self.emit_ascii_word(&text[at..end], run);
+                        self.emit_punct(b, run);
+                        return end + 1;
+                    }
+                    Ascii::Letter(_) if end - at < 32 => {}
+                    _ => {
+                        run.word.push_ascii_str(&text[at..end]);
+                        return end;
+                    }
+                },
+                Some(_) => {
+                    run.word.push_ascii_str(&text[at..end]);
+                    return end;
+                }
+            }
+        }
+        // Mixed-case or uppercase ASCII word on an uncased model: lowercase
+        // into a 32-byte stack buffer while the word stays ASCII.
+        let mut buf = [0u8; 32];
+        let mut n = end - at;
+        buf[..n].copy_from_slice(&bytes[at..end]);
+        while n < buf.len() {
+            let Some(&b) = bytes.get(end) else {
+                break;
+            };
+            if b >= 0x80 {
+                break;
+            }
+            match self.ascii[usize::from(b)] {
+                Ascii::Letter(lower) => {
+                    buf[n] = lower;
+                    n += 1;
+                    end += 1;
+                }
+                Ascii::Space => {
+                    if let Ok(word) = std::str::from_utf8(&buf[..n]) {
+                        self.emit_ascii_word(word, run);
+                    }
+                    return end + 1;
+                }
+                Ascii::Punctuation => {
+                    if let Ok(word) = std::str::from_utf8(&buf[..n]) {
+                        self.emit_ascii_word(word, run);
+                    }
+                    self.emit_punct(b, run);
+                    return end + 1;
+                }
+                _ => {
+                    if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
+                        run.word.push_ascii_str(prefix);
+                    }
+                    return end;
+                }
+            }
+        }
+        if end == bytes.len() {
+            if let Ok(word) = std::str::from_utf8(&buf[..n]) {
+                self.emit_ascii_word(word, run);
+            }
+            return end;
+        }
+        if let Ok(prefix) = std::str::from_utf8(&buf[..n]) {
+            run.word.push_ascii_str(prefix);
+        }
+        end
+    }
+
+    /// Emits the pre-resolved token id of one ASCII punctuation byte.
+    #[inline(always)]
+    fn emit_punct(&self, byte: u8, run: &mut Run<'_>) {
+        debug_assert!(
+            byte < 0x80 && matches!(kept_class(self.rules, byte), Ascii::Punctuation),
+            "emit_punct expects an ASCII punctuation byte"
+        );
+        #[cfg(test)]
+        {
+            let buf = [byte];
+            if let Ok(s) = std::str::from_utf8(&buf) {
+                if record_ended_word(s) {
+                    return;
+                }
+            }
+        }
+        run.ids.push(self.punct_ids[usize::from(byte)]);
+    }
+
     /// A punctuation character of ASCII: a word of its own.
+    #[inline(always)]
     fn punctuation(&self, byte: u8, run: &mut Run<'_>) {
         self.end_word(run);
-        run.word.push(char::from(byte));
-        self.end_word(run);
+        self.emit_punct(byte, run);
     }
 
     /// At `at`, a byte that starts an added token: the token that stands
@@ -782,10 +961,23 @@ impl WordPieceEncoder {
         self.end_word(run);
         if self.rules.strip_accents && matches!(u32::from(c), 0xF900..=0xFAFF | 0x2F800..=0x2FA1F) {
             decompose_canonical(c, |part| run.word.push(part));
+            self.end_word(run);
         } else {
-            run.word.push(c);
+            let mut utf8 = [0u8; 4];
+            let s = c.encode_utf8(&mut utf8);
+            #[cfg(test)]
+            if record_ended_word(s) {
+                return;
+            }
+            let id = if self.max_chars == 0 {
+                self.unknown
+            } else {
+                self.short
+                    .id(s, |text| run.model.token_to_id(text))
+                    .unwrap_or(self.unknown)
+            };
+            run.ids.push(id);
         }
-        self.end_word(run);
     }
 
     /// A Hangul syllable: under the strip, its decomposition, the jamo of
@@ -849,6 +1041,32 @@ impl WordPieceEncoder {
         }
     }
 
+    /// Resolves one finished ASCII word directly: checks the character bound,
+    /// tries the whole word once in `short`, and splits on a miss.
+    #[inline(always)]
+    fn emit_ascii_word(&self, word: &str, run: &mut Run<'_>) {
+        debug_assert!(
+            word.is_ascii() && !word.is_empty(),
+            "emit_ascii_word expects a non-empty ASCII word"
+        );
+        #[cfg(test)]
+        if record_ended_word(word) {
+            return;
+        }
+        if word.len() > self.max_chars {
+            run.ids.push(self.unknown);
+            return;
+        }
+        if let Some(id) = self
+            .short
+            .id_of_kind(word, false, |text| run.model.token_to_id(text))
+        {
+            run.ids.push(id);
+        } else {
+            self.pieces_after_miss(run.model, &mut run.probe, &mut run.ids, word);
+        }
+    }
+
     /// Ends the word in hand: its pieces, or the unknown token for a word
     /// over the model's bound.
     fn end_word(&self, run: &mut Run<'_>) {
@@ -856,43 +1074,57 @@ impl WordPieceEncoder {
             return;
         }
         #[cfg(test)]
-        if ENDED_WORDS
-            .with_borrow_mut(|words| {
-                words.as_mut().map(|words| {
-                    words.push('\n');
-                    words.push_str(&run.word.text);
-                })
-            })
-            .is_some()
-        {
-            // The test that collects the words reads no ids.
+        if record_ended_word(&run.word.text) {
             run.word.clear();
             return;
         }
         if run.word.chars > self.max_chars {
             run.ids.push(self.unknown);
         } else {
-            self.pieces(run);
+            let Run {
+                model,
+                word,
+                probe,
+                ids,
+            } = run;
+            self.pieces_str(model, probe, ids, word.text.as_str());
         }
         run.word.clear();
     }
 
-    /// The model on the word in hand: the longest piece that starts the
-    /// word, then the longest piece that continues it (looked up behind the
-    /// continuation prefix), to the word's end; a rest no piece starts makes
-    /// the whole word the unknown token. Each lookup goes through `short`;
-    /// the model's map is asked only for a text no longer than the longest
-    /// piece of its kind (a continuation is a text that starts with the
-    /// prefix): a longer one is no piece, so a long word costs map asks
-    /// only at lengths up to the longest piece of its kind.
-    fn pieces(&self, run: &mut Run<'_>) {
-        let Run {
-            model,
-            word,
-            probe,
-            ids,
-        } = run;
-        let word = word.text.as_str();
+    /// Splits a word that is not a single vocabulary piece into its longest pieces.
+    #[inline(never)]
+    fn pieces_after_miss(
+        &self,
+        model: &WordPiece,
+        probe: &mut String,
+        ids: &mut Vec<u32>,
+        word: &str,
+    ) {
+        debug_assert!(
+            !word.is_empty(),
+            "pieces_after_miss expects a non-empty word"
+        );
+        self.pieces_from(model, probe, ids, word, true);
+    }
+
+    /// Splits a finished word into its longest pieces, trying the whole word first.
+    #[inline(always)]
+    fn pieces_str(&self, model: &WordPiece, probe: &mut String, ids: &mut Vec<u32>, word: &str) {
+        self.pieces_from(model, probe, ids, word, false);
+    }
+
+    /// Greedy longest-piece-first matching over `word`; skips the full-length
+    /// probe at offset 0 when `whole_missed` is true.
+    #[inline(always)]
+    fn pieces_from(
+        &self,
+        model: &WordPiece,
+        probe: &mut String,
+        ids: &mut Vec<u32>,
+        word: &str,
+        whole_missed: bool,
+    ) {
         let whole = ids.len();
         let mut start = 0;
         while start < word.len() {
@@ -908,22 +1140,34 @@ impl WordPieceEncoder {
                 lead == 0 || text.starts_with(&*self.marker),
                 "a continuation is bounded by the longest prefixed piece only if it starts with the prefix"
             );
-            let mut len = rest.len();
-            let found = loop {
-                if let Some(id) = self
-                    .short
-                    .id_of_kind(&text[..lead + len], lead > 0, |text| {
-                        model.token_to_id(text)
-                    })
-                {
-                    break Some(id);
+            let mut len = if whole_missed && start == 0 {
+                let mut l = rest.len() - 1;
+                while !rest.is_char_boundary(l) {
+                    l -= 1;
                 }
-                len -= 1;
-                while !rest.is_char_boundary(len) {
+                l
+            } else {
+                rest.len()
+            };
+            let found = if len == 0 {
+                None
+            } else {
+                loop {
+                    if let Some(id) = self
+                        .short
+                        .id_of_kind(&text[..lead + len], lead > 0, |text| {
+                            model.token_to_id(text)
+                        })
+                    {
+                        break Some(id);
+                    }
                     len -= 1;
-                }
-                if len == 0 {
-                    break None;
+                    while !rest.is_char_boundary(len) {
+                        len -= 1;
+                    }
+                    if len == 0 {
+                        break None;
+                    }
                 }
             };
             let Some(id) = found else {
