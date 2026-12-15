@@ -5086,3 +5086,7 @@ mod limit_refusal;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/unknown_profile.rs"]
 mod unknown_profile;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/tried_workers.rs"]
+mod tried_workers;
