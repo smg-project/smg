@@ -35,7 +35,8 @@ fn holding(row: Candidate, sessions: u16) -> Candidate {
 }
 
 /// Worker 0 leads on requests, worker 1 on sessions, and worker 2 sits at
-/// 0.6 on both: it wins only where the scores are averaged at equal weights.
+/// 0.6 on both: it wins only where neither weight reaches 1.5 times the
+/// other, as at equal weights. At 3:2 it ties worker 0 and the seed draws.
 fn three(row: fn(u32, u32) -> Candidate) -> [Candidate; 3] {
     [
         holding(row(0, 0), 10),
@@ -52,7 +53,7 @@ fn weights_pick_alike_whether_or_not_every_worker_is_over_its_thresholds() {
         (three(over), LiftedVeto::Overload),
         (three(free), LiftedVeto::None),
     ] {
-        for ((requests, sessions), first) in [((3, 1), 0), ((1, 3), 1), ((1, 1), 2)] {
+        for ((requests, sessions), first) in [((3, 1), 0), ((1, 3), 1), ((1, 1), 2), ((4, 3), 2)] {
             for seed in 1..=4 {
                 let decision = decide(&weighed(requests, sessions), &facts(seed), &pool);
                 let case = format!("weights {requests}:{sessions}, {lifted:?}, seed {seed}");
@@ -73,6 +74,8 @@ fn the_overload_tier_takes_the_profiles_score_over_the_count_in_flight() {
     for seed in 1..=4 {
         let decision = decide(&engine, &facts(seed), &pool);
         assert_eq!(order(&decision), vec![0, 1], "seed {seed}");
+        let pick = decision.pick().expect("a pick");
+        assert_eq!(pick.trace.lifted, LiftedVeto::Overload, "seed {seed}");
     }
 }
 
