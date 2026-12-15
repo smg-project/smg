@@ -3990,23 +3990,58 @@ mod tests {
         let square = LlavaProcessor::new();
         let pad = LlavaProcessor::new_with_pad();
 
-        // Warm the pool with a larger buffer so smaller wires reuse pooled
-        // storage (filled with the debug pool sentinel).
         let big_cfg = PreProcessorConfig {
             do_resize: Some(false),
             do_center_crop: Some(false),
             ..Default::default()
         };
         let passthrough = LlavaProcessor::new().with_preprocessor_config(&big_cfg);
+
+        // Recycle a 512x512 bfloat16 wire (1,572,864 bytes) into an isolated
+        // pool, then take a smaller 448x448 wire (1,204,224 bytes) of the same
+        // 2 MiB class: the allocation is reused and its stale bytes are
+        // overwritten.
         let big = lcg_rgb_image(512, 512, 1);
-        let big_wire = passthrough
-            .preprocess_wire(&[&big], EncoderDtype::BFloat16)
-            .unwrap()
-            .unwrap()
-            .encoder_input
-            .into_bytes_as(EncoderDtype::BFloat16)
-            .unwrap();
-        buffer_pool::recycle(big_wire);
+        let smaller = lcg_rgb_image(448, 448, 2);
+        let bf16_wire = |image: &DynamicImage| {
+            passthrough
+                .preprocess_wire(&[image], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap()
+        };
+        static REUSE_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&REUSE_POOL, || {
+            let larger = bf16_wire(&big);
+            let recycled_ptr = larger.as_ptr();
+            let recycled_cap = larger.capacity();
+            buffer_pool::recycle(larger);
+            assert_eq!(
+                REUSE_POOL.held(),
+                recycled_cap,
+                "pool holds the recycled 512x512 wire"
+            );
+            let reused = bf16_wire(&smaller);
+            assert_eq!(
+                REUSE_POOL.held(),
+                0,
+                "smaller 448x448 wire took the pooled buffer"
+            );
+            assert_eq!(
+                reused.as_ptr(),
+                recycled_ptr,
+                "smaller 448x448 wire reused the recycled allocation"
+            );
+            let expected = passthrough
+                .preprocess(&[&smaller])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert!(reused == expected, "reused 448x448 wire bytes");
+        });
 
         let sizes = [
             (1, 1),
@@ -4046,6 +4081,13 @@ mod tests {
         );
         assert!(!square.uses_patch_formula(336, 336, LlavaWireDtype::Float16));
         assert!(!square.uses_patch_formula(336, 336, LlavaWireDtype::Float32));
+        // One whole step is the smallest side the formula takes.
+        assert_eq!(
+            passthrough.uses_patch_formula(16, 16, LlavaWireDtype::BFloat16),
+            has_formula
+        );
+        let one_step = lcg_rgb_image(16, 16, 53);
+        assert_llava_wire_matches_float_tensor(&passthrough, &[&one_step], "passthrough 16x16");
         for (w, h) in [(330, 330), (336, 448), (15, 15), (17, 17)] {
             assert!(!passthrough.uses_patch_formula(w, h, LlavaWireDtype::BFloat16));
             let img = lcg_rgb_image(w, h, w + h);
