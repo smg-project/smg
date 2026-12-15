@@ -5,7 +5,7 @@
 use std::{path::Path, time::Duration};
 
 use engine_zmq_client::{
-    mock_engine::{connect_to_frontend, default_ready_response, MockEngine},
+    mock_engine::{connect_to_frontend, default_ready_response, sglang_ready_response, MockEngine},
     protocol::{
         handshake::EngineCoreReadyResponse, vllm::structured_outputs::StructuredOutputBackend,
     },
@@ -81,8 +81,17 @@ pub(crate) async fn connected_pair_in(
 pub(crate) async fn connected_pair_declaring_in(
     dir: &Path,
     runtime: RuntimeType,
-    ready: EngineCoreReadyResponse,
+    mut ready: EngineCoreReadyResponse,
 ) -> (ZmqEngineClient, MockEngine) {
+    // An SGLang plugin reports its release and declares the structs it
+    // decodes; the mock's default names neither.
+    if runtime == RuntimeType::Sglang && !ready.vllm_version.starts_with("sglang-") {
+        let plugin = sglang_ready_response();
+        ready.vllm_version = plugin.vllm_version;
+        for (name, fields) in plugin.positional_layouts {
+            ready.positional_layouts.entry(name).or_insert(fields);
+        }
+    }
     let ep = |name: &str| format!("ipc://{}", dir.join(name).display());
     let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
     let (client, engine) = tokio::join!(

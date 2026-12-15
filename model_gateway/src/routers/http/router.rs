@@ -2111,7 +2111,11 @@ impl Router {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let all_workers = snapshot.pool(RoutingPool::HttpRegular);
         if let Some(pool) = scope {
-            if !all_workers.iter().any(|w| pool.accepts(w.as_ref())) {
+            if snapshot
+                .routing()
+                .inference_pool(pool.key())
+                .is_none_or(|c| c.http() == 0)
+            {
                 return Err(self.report_refusal(
                     "Router::route_multipart_transcription",
                     model_id,
@@ -2168,7 +2172,11 @@ impl Router {
             let snapshot = self.worker_registry.get_routing_snapshot(model_id);
             let pool_workers = snapshot.pool(pool);
             if let Some(scope) = attempt.scope {
-                if !pool_workers.iter().any(|w| scope.accepts(w.as_ref())) {
+                if snapshot
+                    .routing()
+                    .inference_pool(scope.key())
+                    .is_none_or(|c| c.http() == 0)
+                {
                     return Err(self.report_refusal(
                         "Router::route_multipart_transcription",
                         model_id,

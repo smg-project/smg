@@ -1,0 +1,31 @@
+shows: Under power-of-two an overloaded worker is never one of the two drawn, though its score is the best of the three.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # `a` is over the KV usage threshold of 0.8 with no request waiting, so
+  # least-load scores it far above `b` and `c`, which each report a
+  # million prompt tokens queued. Drawn, `a` would win its pair.
+  - state_load: { worker: a, load: { token_usage: 0.9 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: c, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - until:
+      report_read: { worker: b, waiting: 1 }
+  - until:
+      report_read: { worker: c, waiting: 1 }
+  - send: { as: draws, count: 60 }
+
+expect:
+  # Two pairs of three hold `a`: forty of sixty, were it drawn. The pair
+  # left, `b` and `c`, ties and splits at random.
+  - answers: { of: draws, status: 200, worker: { b: { min: 10 }, c: { min: 10 } } }
+  - received: { a: 0, b: { min: 10 }, c: { min: 10 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: two }
+      is: 60

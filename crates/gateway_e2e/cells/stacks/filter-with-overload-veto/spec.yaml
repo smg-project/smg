@@ -1,0 +1,12 @@
+# The overload veto and a room of one running request, before a scorer
+# that prefers the emptier KV cache.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - not-overloaded
+      - has-room:
+          used: { load.running: 1 }
+          capacity_per_worker: 1
+    score: [{ least-cost: { terms: { load.kv_usage_permille: 1 }, unreported: missing-as-zero } }]
+    pick: best
