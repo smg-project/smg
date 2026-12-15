@@ -41,6 +41,15 @@ fn over_but(free_row: Option<u32>) -> Vec<Candidate> {
         .collect()
 }
 
+/// Both roads are taken: a draw that lands on the usable worker, and the
+/// whole pass behind one that lands on none.
+fn assert_both_roads(drew: u32, seeds: u32, at: &str) {
+    assert!(
+        (seeds / 8..seeds * 7 / 8).contains(&drew),
+        "{at}: {drew} of {seeds} drew"
+    );
+}
+
 #[test]
 fn a_sampled_best_over_a_pool_over_but_for_one_worker_hands_out_that_worker() {
     let pool = over_but(Some(37));
@@ -54,9 +63,7 @@ fn a_sampled_best_over_a_pool_over_but_for_one_worker_hands_out_that_worker() {
             assert_eq!(decision.trace().lifted, LiftedVeto::None, "{at}");
             drew += u32::from(decision.trace().drew_first());
         }
-        // Both roads are taken: a draw that lands on the free worker, and
-        // the whole pass behind one that lands on none.
-        assert!((50..350).contains(&drew), "shed {shed}: {drew} of 400 drew");
+        assert_both_roads(drew, 400, &format!("shed {shed}"));
     }
 }
 
@@ -65,11 +72,14 @@ fn a_sampled_best_over_a_pool_over_but_for_one_worker_hands_out_that_worker() {
 fn a_free_holder_among_overloaded_rows_is_picked_on_either_road() {
     let pool = over_but(Some(37));
     let engine = engine_of("cache_aware", true);
+    let mut drew = 0u32;
     for seed in 0..200u64 {
         let decision = decide(&engine, &naming(seed, &holding(37)), &pool);
         assert_eq!(order(&decision), [37], "seed {seed}");
         assert_eq!(decision.trace().lifted, LiftedVeto::None, "seed {seed}");
+        drew += u32::from(decision.trace().drew_first());
     }
+    assert_both_roads(drew, 200, "holder 37");
 }
 
 #[test]
