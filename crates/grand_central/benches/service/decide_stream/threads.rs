@@ -1,24 +1,18 @@
-//! A row's threads by the kernel's books: what each spent, the cores they
-//! sit on, and the deciding thread's counters, with the process's own CPU
-//! time and size. A child of the bench's root: it reads the root's private
-//! `Shape` and `each`.
+//! Thread placement and CPU accounting. In process and thread `stat`, count fields
+//! after the command's final `)` with state as field 1, user ticks as 12 and system ticks as 13.
 
 use std::{fs, sync::OnceLock};
 
 use super::{each, kernel, Shape};
 
-/// The names a row finds its threads by: the controller's runtime threads,
-/// the thread that serves it, and the gateway's session.
+/// Thread names must match those used for pinning and accounting.
 pub(super) const RUNTIME: &str = "runtime";
 const SERVING: &str = "controller";
 pub(super) const SESSION: &str = "session";
-/// The cores the process was given, read once as a measured run starts.
-/// Unset in a test, which pins no thread.
+/// Read affinity once at startup for measured runs. Tests leave it unset and pin no threads.
 pub(super) static GIVEN: OnceLock<Vec<usize>> = OnceLock::new();
 
-/// A thread's CPU and switches so far, by the kernel's books: its time on
-/// a core in nanoseconds, its user and system ticks, and the switches it
-/// asked for.
+/// Cumulative CPU nanoseconds, user and system ticks, and voluntary context switches.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Spent {
     nanos: u64,
@@ -28,14 +22,11 @@ pub(super) struct Spent {
 }
 
 impl Spent {
-    /// Thread `task` of this process, the caller for `thread-self`; none
-    /// where the kernel's files do not read.
+    /// Use `thread-self` for the caller. Unavailable readings give `None`.
     pub(super) fn of(task: &str) -> Option<Self> {
         let read = |file: &str| fs::read_to_string(format!("/proc/{task}/{file}")).ok();
         let nanos = read("schedstat")?.split_whitespace().next()?.parse().ok()?;
         let stat = read("stat")?;
-        // Past the command's closing parenthesis, as the process's own file
-        // reads: the user time the twelfth field, the system time the next.
         let (_, fields) = stat.rsplit_once(')')?;
         let mut times = fields.split_whitespace().skip(11).map(str::parse::<u64>);
         let (Some(Ok(user)), Some(Ok(system))) = (times.next(), times.next()) else {
@@ -53,7 +44,6 @@ impl Spent {
         })
     }
 
-    /// This sum with `other` in it.
     pub(super) fn with(self, other: Self) -> Self {
         Self {
             nanos: self.nanos + other.nanos,
@@ -63,7 +53,6 @@ impl Spent {
         }
     }
 
-    /// What was spent since `earlier`.
     pub(super) fn since(self, earlier: Self) -> Self {
         Self {
             nanos: self.nanos.saturating_sub(earlier.nanos),
@@ -73,9 +62,8 @@ impl Spent {
         }
     }
 
-    /// The user and the system microseconds a decision, as a row prints
-    /// them: the time on a core, split as the kernel's ticks fell. `n/a`
-    /// for a time under one tick.
+    /// Split CPU microseconds per decision by the user and system tick ratio.
+    /// With zero total ticks the split is unavailable.
     pub(super) fn apart(self, decisions: u64) -> String {
         let micros = self.nanos / 1_000;
         match (micros * self.user).checked_div(self.user + self.system) {
@@ -89,8 +77,7 @@ impl Spent {
     }
 }
 
-/// The process's live threads: each one's id and name, in the order of
-/// their ids. Empty where the kernel's directory does not read.
+/// Readable threads in ID order. An unreadable task directory yields an empty list.
 fn threads() -> Vec<(i32, String)> {
     let Ok(tasks) = fs::read_dir("/proc/self/task") else {
         return Vec::new();
@@ -106,9 +93,8 @@ fn threads() -> Vec<(i32, String)> {
     threads
 }
 
-/// What the controller's deciders and its runtime threads have spent so
-/// far, over the process's live threads by their names; none where the
-/// kernel's files do not read.
+/// Totals by name for deciders and runtime threads. An empty list or unreadable
+/// counters for a selected thread give `None`.
 pub(super) fn controller_spent() -> Option<(Spent, Spent)> {
     let (mut deciders, mut runtime) = (Spent::default(), Spent::default());
     let threads = threads();
@@ -140,11 +126,8 @@ pub(super) struct Cores {
 }
 
 impl Cores {
-    /// The row's cores, taken from those the process was given in their
-    /// order: the deciders', the runtime threads', the streams' clients',
-    /// the session's, the serving thread's and the rest's. None where the
-    /// process was given fewer cores than the row has busy threads, or
-    /// reads none ([`GIVEN`]).
+    /// Allocate in affinity order, matching `print`. Skip pinning if affinity is unavailable
+    /// or too few cores are available (10 for a one-decider bar, 27 for eight).
     pub(super) fn of(shape: Shape) -> Option<Self> {
         let mut cores = GIVEN.get()?.iter().copied();
         let mut take = |count: usize| {
@@ -165,12 +148,9 @@ impl Cores {
         })
     }
 
-    /// Pins the controller's threads, found by their names: a decider on
-    /// the core of its number, the runtime threads in the order of their
-    /// ids, the serving thread, and the allocator's and the election's
-    /// together. The streams' clients and the session pin themselves as
-    /// they start. A row that found fewer deciders or runtime threads than
-    /// it has cores for them stops the bench.
+    /// Match deciders by number and runtime threads by thread ID order. Missing deciders
+    /// or runtime threads invalidate the run. When pinning, clients and the session
+    /// pin themselves at startup.
     pub(super) fn controller(&self) {
         let mut runtime = self.runtime.iter();
         let (mut deciders, mut workers) = (0, 0);
@@ -201,8 +181,6 @@ impl Cores {
         );
     }
 
-    /// The cores as a row prints them: the six classes in their order, a
-    /// slash between them.
     pub(super) fn print(&self) -> String {
         [
             runs(&self.deciders),
@@ -216,8 +194,6 @@ impl Cores {
     }
 }
 
-/// A list of cores as a row prints it: a run of neighbours as its first and
-/// its last, a comma between runs.
 fn runs(cores: &[usize]) -> String {
     let mut runs = Vec::new();
     let mut cores = cores.iter().copied().peekable();
@@ -242,16 +218,13 @@ pub(super) struct Counters {
 }
 
 impl Counters {
-    /// Counters over the row's first deciding thread, from now; none where
-    /// the kernel gives none: a host without counters, or one that keeps
-    /// them from its users.
+    /// Start counting on the first decider if the kernel provides and permits both counters.
     pub(super) fn open() -> Option<Self> {
         let (decider, _) = threads().into_iter().find(|(_, name)| name == "decide-0")?;
         Self::over(decider)
     }
 
-    /// Counters over `thread`, the calling thread as 0, from now; none
-    /// where the kernel gives none.
+    /// Thread zero means the caller.
     fn over(thread: i32) -> Option<Self> {
         Some(Self {
             cycles: kernel::Counter::open(thread, 0)?,
@@ -259,18 +232,14 @@ impl Counters {
         })
     }
 
-    /// The cycles and the instructions counted so far.
     pub(super) fn read(&self) -> Option<(u64, u64)> {
         self.cycles.count().zip(self.instructions.count())
     }
 }
 
-/// The process's user and system CPU time so far, in the kernel's ticks of
-/// ten milliseconds; none where the kernel's file does not read.
+/// Process user and system ticks, assumed to be 10 ms each. Unreadable data gives `None`.
 pub(super) fn cpu_ticks() -> Option<(u64, u64)> {
     let stat = fs::read_to_string("/proc/self/stat").ok()?;
-    // Past the command's closing parenthesis the state is the first field,
-    // the user time the twelfth and the system time the thirteenth.
     let (_, fields) = stat.rsplit_once(')')?;
     let mut times = fields.split_whitespace().skip(11).map(str::parse::<u64>);
     let (Some(Ok(user)), Some(Ok(system))) = (times.next(), times.next()) else {
@@ -279,8 +248,6 @@ pub(super) fn cpu_ticks() -> Option<(u64, u64)> {
     Some((user, system))
 }
 
-/// The process's resident size in MiB; none where the kernel's file does
-/// not read.
 pub(super) fn rss_mib() -> Option<u64> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     status
