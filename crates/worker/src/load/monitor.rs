@@ -555,9 +555,11 @@ enum RowWidth {
     Unknown,
     /// Zero-filled placeholder (`dp_rank_count == Some(0)`) or untrusted poll row.
     Unreported,
-    /// Row retained across a poll retraction, width change, or rank-set contradiction;
-    /// must be freshly observed before certifying again.
-    Invalidated,
+    /// Row retained across a poll retraction, width change, or rank-set
+    /// contradiction, or a push predating invalidation; carries any stated
+    /// positive width as a publication floor while staying ineligible to
+    /// certify until freshly observed.
+    Invalidated(Option<NonZeroUsize>),
     /// Live positive managed rank width stated by this row's push or verified poll.
     Verified(NonZeroUsize),
 }
@@ -566,7 +568,25 @@ impl RowWidth {
     fn verified(self) -> Option<usize> {
         match self {
             Self::Verified(width) => Some(width.get()),
-            Self::Unknown | Self::Unreported | Self::Invalidated => None,
+            Self::Unknown | Self::Unreported | Self::Invalidated(_) => None,
+        }
+    }
+
+    /// Positive width stated by this row (including invalidated rows), used to
+    /// floor `dp_rank_count` so partial pushes never look complete to routing.
+    fn stated(self) -> Option<usize> {
+        match self {
+            Self::Verified(width) | Self::Invalidated(Some(width)) => Some(width.get()),
+            Self::Unknown | Self::Unreported | Self::Invalidated(None) => None,
+        }
+    }
+
+    fn invalidate(self) -> Self {
+        match self {
+            Self::Verified(width) | Self::Invalidated(Some(width)) => {
+                Self::Invalidated(Some(width))
+            }
+            Self::Unknown | Self::Unreported | Self::Invalidated(None) => Self::Invalidated(None),
         }
     }
 }
@@ -952,7 +972,7 @@ impl PushedFile {
         let observed_max_width = if self.pusher.dp_rank().is_none() {
             self.samples
                 .iter()
-                .filter_map(|s| s.width.verified())
+                .filter_map(|s| s.width.stated())
                 .max()
                 .unwrap_or(0)
         } else {
@@ -965,7 +985,7 @@ impl PushedFile {
             || self
                 .samples
                 .iter()
-                .any(|s| matches!(s.width, RowWidth::Unreported | RowWidth::Invalidated))
+                .any(|s| matches!(s.width, RowWidth::Unreported | RowWidth::Invalidated(_)))
         {
             self.report.dp_rank_count_unverified = true;
             return;
@@ -1614,7 +1634,21 @@ impl<G: Generation> WorkerMonitor<G> {
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
         match existing {
-            Err(_) if predates_invalidation => return,
+            Err(_) if predates_invalidation => {
+                // Keep heartbeat receipts for ranks the latest complete poll
+                // already confirmed are live without inserting stale telemetry.
+                if let Some(classic) = &self.classic {
+                    let confirmed_live = file
+                        .polled_anchor
+                        .as_ref()
+                        .and_then(|anchor| anchor.ranks.as_ref())
+                        .is_some_and(|ids| ids.binary_search(&dp_rank).is_ok());
+                    if confirmed_live {
+                        classic.touch_receipt(url, dp_rank, received_at);
+                    }
+                }
+                return;
+            }
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
             Ok(at)
                 if stale_before_invalidation
@@ -1657,23 +1691,23 @@ impl<G: Generation> WorkerMonitor<G> {
                 at
             }
         };
+        let stated_width = record
+            .dp_rank_count()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(NonZeroUsize::new)
+            .map(|width| {
+                if file.pusher.dp_rank().is_some() {
+                    NonZeroUsize::MIN
+                } else {
+                    width
+                }
+            });
         let row_width = if record.dp_rank_count() == Some(0) {
             RowWidth::Unreported
         } else if predates_invalidation {
-            RowWidth::Invalidated
+            RowWidth::Invalidated(stated_width)
         } else {
-            record
-                .dp_rank_count()
-                .and_then(|n| usize::try_from(n).ok())
-                .and_then(NonZeroUsize::new)
-                .map_or(RowWidth::Unknown, |width| {
-                    let scoped = if file.pusher.dp_rank().is_some() {
-                        NonZeroUsize::MIN
-                    } else {
-                        width
-                    };
-                    RowWidth::Verified(scoped)
-                })
+            stated_width.map_or(RowWidth::Unknown, RowWidth::Verified)
         };
         let mut keep_excluded = false;
         if let Some(stated) = file.samples.get_mut(at) {
@@ -1959,6 +1993,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut excluded = false;
+        let mut departed_from_verdict = false;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (raw_pushed, raw_leaving) = match host {
@@ -2004,12 +2039,15 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
             if !keep && !newer && leaving {
+                if sample.counts_for_verdict(version) {
+                    departed_from_verdict = true;
+                }
                 return false;
             }
             let in_retraction_margin =
                 is_retraction && row.sampled_at.is_none_or(|at| at < started_at);
             if invalidated_rows && (!newer || in_retraction_margin) && (!keep || is_retraction) {
-                sample.width = RowWidth::Invalidated;
+                sample.width = sample.width.invalidate();
             }
             // Exclude omitted pre-poll rows from overload verdicts until
             // refreshed (when this poll actually writes a verdict), and
@@ -2026,12 +2064,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 return true;
             }
             sample.unpublished = false;
-            let row_contradicts_poll =
-                matches!(sample.width, RowWidth::Unreported | RowWidth::Invalidated)
-                    || sample
-                        .width
-                        .verified()
-                        .is_some_and(|w| polled_width != Some(w));
+            let row_contradicts_poll = matches!(
+                sample.width,
+                RowWidth::Unreported | RowWidth::Invalidated(_)
+            ) || sample
+                .width
+                .verified()
+                .is_some_and(|w| polled_width != Some(w));
             if row_contradicts_poll {
                 load.dp_rank_count_unverified = true;
             }
@@ -2060,9 +2099,12 @@ impl<G: Generation> WorkerMonitor<G> {
                 file.expected_dp_ranks.max(width.polled).max(width.declared)
             };
         }
-        if departed {
-            if let Some(classic) = &self.classic {
-                classic.retain_receipts(file.pusher.url(), report);
+        if let Some(classic) = &self.classic {
+            if departed {
+                classic.retain_receipts(file.pusher.url(), report, load, !older_poll);
+            }
+            if !older_poll && !stale_version && width.complete {
+                classic.prune_absent_receipts(file.pusher.url(), report, load, started_at);
             }
         }
         if pushed > 0 {
@@ -2075,7 +2117,7 @@ impl<G: Generation> WorkerMonitor<G> {
         file.refresh_verification();
         MergedPoll {
             pushed,
-            dropped_from_verdict: excluded || departed,
+            dropped_from_verdict: excluded || departed_from_verdict,
             superseded: older_poll,
         }
     }
@@ -2191,9 +2233,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 true
             });
             let times = (answer.asked, answer.received);
-            let capacity =
-                self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
-            for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
+            let meta = self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
+            for ((worker, response), (carries_capacity, superseded)) in engine.into_iter().zip(meta)
+            {
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
@@ -2201,7 +2243,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     continue;
                 };
                 if load.loads.is_empty() {
-                    outcomes.push((worker, LoadOutcome::Empty));
+                    if !superseded {
+                        outcomes.push((worker, LoadOutcome::Empty));
+                    }
                     continue;
                 }
                 if self.load_state.is_current_incarnation(&worker) {
@@ -2267,6 +2311,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let times = (polled_at, Instant::now());
         let mut reports = self.pushed_reports.lock();
         self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
+            .into_iter()
+            .map(|(carries_capacity, _)| carries_capacity)
+            .collect()
     }
 
     // A host can reenter here. The gateway applies failures under the reports lock.
@@ -2291,9 +2338,9 @@ impl<G: Generation> WorkerMonitor<G> {
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
         retired: &FxHashMap<usize, u64>,
-    ) -> Vec<bool> {
+    ) -> Vec<(bool, bool)> {
         if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
-            return vec![false; engine.len()];
+            return vec![(false, false); engine.len()];
         }
         let attested_counts: Vec<(i32, bool)> = engine
             .iter_mut()
@@ -2338,7 +2385,7 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         });
         let mut timestamp = None;
-        let mut capacity = Vec::with_capacity(engine.len());
+        let mut meta = Vec::with_capacity(engine.len());
         for ((worker, response), (attested_count, attested_unverified)) in
             engine.iter_mut().zip(attested_counts)
         {
@@ -2346,10 +2393,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 .get_mut(worker.url())
                 .filter(|file| file.pushed_by(worker));
             let mut merged = MergedPoll::default();
+            let mut carries_capacity = false;
             if let Some(load) = response {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
-                capacity.push(ranks && load.has_absolute_token_data());
+                carries_capacity = ranks && load.has_absolute_token_data();
                 load.sampled_at = Some(received);
                 if ranks {
                     let polled_rows = load.loads.len();
@@ -2362,12 +2410,18 @@ impl<G: Generation> WorkerMonitor<G> {
                     match file.as_deref_mut() {
                         Some(file) => {
                             merged = self.lay_polled(file, load, host.as_ref(), window, version);
-                            if merged.superseded {
-                                // A newer poll or retraction already set the file's ranks.
-                                load.dp_rank_count_unverified = true;
-                            }
                             if merged.pushed > 0 && merged.pushed == load.loads.len() {
                                 file.stamp(load, &mut timestamp);
+                            }
+                            if merged.superseded {
+                                let matches_verified_file = merged.pushed == load.loads.len()
+                                    && file.report.verified_dp_rank_count().is_some()
+                                    && load.loads.len() == file.report.loads.len()
+                                    && load.dp_rank_count == file.report.dp_rank_count;
+                                if !matches_verified_file {
+                                    // A newer poll or retraction already set the file's ranks.
+                                    load.dp_rank_count_unverified = true;
+                                }
                             }
                         }
                         None => self.note_polled_width(worker, load),
@@ -2377,9 +2431,8 @@ impl<G: Generation> WorkerMonitor<G> {
                         self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
                     }
                 }
-            } else {
-                capacity.push(false);
             }
+            meta.push((carries_capacity, merged.superseded));
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
                     if !merged.superseded {
@@ -2409,7 +2462,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
         }
-        capacity
+        meta
     }
 
     /// The coalescing publisher of pushed reports, started on the first one:
