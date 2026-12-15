@@ -1257,12 +1257,15 @@ pub(crate) mod tests {
     /// `step_into`, `step` and the single-road reference agree on every id of
     /// the table (the last id and past it among them), after each prefix that
     /// decides between a whole token from the table and the withheld run:
-    /// nothing, a lead byte withheld, a special token (skipped or not), a
-    /// whole token and two invalid bytes; the text, whether any was appended,
-    /// `out` on an error, and every field of the state after the step are the
-    /// same. A text token with nothing withheld reaches no UTF-8 validation
-    /// on either road: that is what tells the token taken whole from the
-    /// withheld run, which gives the same text and state.
+    /// nothing, a three-byte lead withheld, a two-byte lead withheld (which a
+    /// continuation byte settles as valid text), a special token (skipped or
+    /// not), a whole token, and a lead withheld after an invalid byte. The
+    /// text, whether any was appended, `out` on an error, and every field of
+    /// the state after the step are the same, and every outcome of the
+    /// reference occurs in the sweep. A text token with nothing withheld
+    /// reaches no UTF-8 validation on either road: that is what tells the
+    /// token taken whole from the withheld run, which gives the same text
+    /// and state.
     #[test]
     fn step_into_takes_the_token_whole_exactly_where_the_piece_is_it() {
         let tokenizer = byte_level_tokenizer();
@@ -1272,6 +1275,9 @@ pub(crate) mod tests {
         let lead = tokenizer
             .token_to_id(&byte_token(0xE2))
             .expect("a lead byte");
+        let two_byte_lead = tokenizer
+            .token_to_id(&byte_token(0xC3))
+            .expect("a two-byte lead");
         let last = table.ids() - 1;
         let state = |dec: &ByteLevelIncremental| {
             (
@@ -1283,12 +1289,20 @@ pub(crate) mod tests {
             )
         };
         let mut whole = 0;
+        let (mut withheld, mut valid, mut lossy, mut dropped, mut rejected) = (0, 0, 0, 0, 0);
         for (skip, unknown, name) in [
             (false, UnknownId::Drop, "drop"),
             (true, UnknownId::Drop, "drop"),
             (false, UnknownId::Reject, "reject"),
         ] {
-            for prefix in [&[][..], &[lead], &[special], &[hello], &[lead, lead]] {
+            for prefix in [
+                &[][..],
+                &[lead],
+                &[two_byte_lead],
+                &[special],
+                &[hello],
+                &[lead, lead],
+            ] {
                 for id in (0..=last + 1).chain([last + 2, u32::MAX]) {
                     let mut into = ByteLevelIncremental::new(Arc::clone(&table), skip, unknown);
                     let mut owned = ByteLevelIncremental::new(Arc::clone(&table), skip, unknown);
@@ -1317,15 +1331,28 @@ pub(crate) mod tests {
                         assert_eq!(owned_validated, 0, "step validated: {what}");
                         whole += 1;
                     }
+                    let held = reference.pending.bytes.len();
                     let expected = reference_step(&mut reference, id);
                     match (got_into, got_owned, expected) {
                         (Ok(appended), Ok(owned_text), Ok(expected_text)) => {
                             let expected_text = expected_text.unwrap_or_default();
+                            if from_table {
+                                // counted above
+                            } else if expected_text.contains('\u{FFFD}') {
+                                lossy += 1;
+                            } else if !expected_text.is_empty() {
+                                valid += 1;
+                            } else if reference.pending.bytes.len() > held {
+                                withheld += 1;
+                            } else {
+                                dropped += 1;
+                            }
                             assert_eq!(&out["before".len()..], expected_text, "{what}");
                             assert_eq!(appended, !expected_text.is_empty(), "{what}");
                             assert_eq!(owned_text, expected_text, "{what}");
                         }
                         (Err(err_into), Err(err_owned), Err(err_expected)) => {
+                            rejected += 1;
                             assert_eq!(out, "before", "error mutated out: {what}");
                             assert_eq!(err_into.to_string(), err_expected.to_string(), "{what}");
                             assert_eq!(err_owned.to_string(), err_expected.to_string(), "{what}");
@@ -1338,6 +1365,15 @@ pub(crate) mod tests {
             }
         }
         assert!(whole > 256, "{whole} whole tokens walked");
+        for (kind, count) in [
+            ("withheld", withheld),
+            ("settled as valid text", valid),
+            ("settled with a replacement", lossy),
+            ("dropped", dropped),
+            ("rejected", rejected),
+        ] {
+            assert!(count > 0, "no step of the sweep was {kind}");
+        }
     }
 
     /// Settling invalid UTF-8 sets `reported` on the first invalid run and

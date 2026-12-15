@@ -51,8 +51,9 @@ fn capture_warnings(run: impl FnOnce()) -> Vec<String> {
     std::mem::take(&mut *events)
 }
 
-/// Minimal byte-level BPE tokenizer with all 256 byte tokens (same alphabet
-/// order as `tokenizers::pre_tokenizers::byte_level::ByteLevel`).
+/// Minimal byte-level BPE tokenizer with all 256 byte tokens: the alphabet of
+/// `tokenizers::pre_tokenizers::byte_level::ByteLevel`, with ids in code-point
+/// order.
 fn byte_level_tokenizer() -> (Arc<dyn Tokenizer>, u32, u32) {
     let mut alphabet: Vec<char> = ByteLevelPreTokenizer::alphabet().into_iter().collect();
     alphabet.sort_unstable();
@@ -67,8 +68,6 @@ fn byte_level_tokenizer() -> (Arc<dyn Tokenizer>, u32, u32) {
     let mut hf = HfTokenizer::new(model);
     hf.with_pre_tokenizer(Some(ByteLevelPreTokenizer::default()));
     hf.with_decoder(Some(ByteLevelDecoder::default()));
-    // Byte 0x80 (stray continuation byte) maps to U+0144 ('ń') in GPT-2 byte-level alphabet;
-    // look it up via encoding a raw byte token rather than hardcoding the code point.
     let h = hf.token_to_id("h").expect("h");
     // Find a lone invalid byte token through the library decoder, without
     // touching `ByteLevelIncremental` before the warning subscriber is active.
