@@ -36,7 +36,7 @@
 
 use std::borrow::Cow;
 
-use image::{imageops::FilterType, DynamicImage, GenericImageView};
+use image::{imageops::FilterType, ColorType, DynamicImage, GenericImageView};
 use ndarray::{self, Array3};
 use serde_json::Value;
 
@@ -357,37 +357,143 @@ impl LlavaProcessor {
         rows.saturating_mul((width / self.patch_size) as usize)
     }
 
+    /// Checks every decoder-limit bound that [`Self::prepared_image`] enforces
+    /// for an image of `(w, h)` and `color`, in the same order and with the
+    /// same error text, without touching pixels or allocating buffers.
+    fn check_image_limits(
+        &self,
+        (w, h): (u32, u32),
+        color: ColorType,
+    ) -> Result<(), TransformError> {
+        let transforms = &self.transforms;
+        let filter = transforms.filter;
+        let target_size = self.target_side();
+        let (crop_h, crop_w) = transforms.center_crop.unwrap_or((target_size, target_size));
+
+        match self.aspect_ratio {
+            ImageAspectRatio::Pad => {
+                let side = w.max(h);
+                let (new_w, new_h) = self.padded_size(target_size);
+                // On x86-64 a non-square RGB8 image resized to a square runs
+                // straight from its rows without building the padded square,
+                // when those rows fit the decoder limit; the target tensor is
+                // checked first.
+                if matches!(color, ColorType::Rgb8)
+                    && transforms.do_resize
+                    && new_w == new_h
+                    && filter == FilterType::CatmullRom
+                {
+                    hold_tensor_to_decoder_limit(new_w, new_w)?;
+                    let rows = buffer_over_decoder_limit(
+                        u64::from(new_w),
+                        u64::from(side),
+                        RGB_PIXEL_BYTES,
+                    );
+                    if rows.is_none()
+                        && cfg!(target_arch = "x86_64")
+                        && w != h
+                        && side != new_w
+                        && new_w != 0
+                        && w.min(h) != 0
+                    {
+                        return Ok(());
+                    }
+                }
+                if w != h {
+                    // With the resize off the square itself becomes the float
+                    // tensor, the larger of the two buffers.
+                    let pixel_bytes = if transforms.do_resize {
+                        RGB_PIXEL_BYTES
+                    } else {
+                        TENSOR_PIXEL_BYTES
+                    };
+                    let square = u64::from(side);
+                    if let Some((bytes, limit)) =
+                        buffer_over_decoder_limit(square, square, pixel_bytes)
+                    {
+                        return Err(TransformError::ShapeError(format!(
+                            "a {w}x{h} image pads a {side}x{side} square with a buffer of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
+                        )));
+                    }
+                }
+                let (out_w, out_h) = if transforms.do_resize {
+                    (new_w, new_h)
+                } else {
+                    (side, side)
+                };
+                hold_tensor_to_decoder_limit(out_w, out_h)
+            }
+            ImageAspectRatio::Square | ImageAspectRatio::Anyres => {
+                let resized_dims = if transforms.do_resize {
+                    // The exact pair where `size` writes a height and a width.
+                    let (new_w, new_h) = self.resized_size(shortest_edge_size((w, h), target_size));
+                    // The whole resize is held to the limit on every target,
+                    // ahead of both paths: the crop path builds the kernels of
+                    // the whole output axis before it keeps the crop's part.
+                    // The bicubic resize builds RGB and the other filters keep
+                    // the pixel layout of the source; with the crop off the
+                    // float tensor of the whole resize is built too. The
+                    // largest of these buffers is the one held.
+                    let resize_pixel_bytes = if filter == FilterType::CatmullRom {
+                        RGB_PIXEL_BYTES
+                    } else {
+                        u64::from(color.bytes_per_pixel())
+                    };
+                    let pixel_bytes = if transforms.do_center_crop {
+                        resize_pixel_bytes
+                    } else {
+                        resize_pixel_bytes.max(TENSOR_PIXEL_BYTES)
+                    };
+                    if let Some((bytes, limit)) =
+                        buffer_over_decoder_limit(u64::from(new_w), u64::from(new_h), pixel_bytes)
+                    {
+                        return Err(TransformError::ShapeError(format!(
+                            "a {w}x{h} image resizes to {new_w}x{new_h} with a buffer of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
+                        )));
+                    }
+                    (new_w, new_h)
+                } else {
+                    (w, h)
+                };
+                let (out_w, out_h) = if transforms.do_center_crop {
+                    (crop_w, crop_h)
+                } else {
+                    resized_dims
+                };
+                hold_tensor_to_decoder_limit(out_w, out_h)
+            }
+        }
+    }
+
     /// Resize, pad, and center-crop one image through the LLaVA 1.5 pipeline.
     ///
     /// The processing flow depends on `self.aspect_ratio`: `Square` resizes
     /// the shortest edge and center-crops; `Pad` expands to a square with mean
     /// padding and then resizes.
     ///
-    /// Each mode refuses an image whose buffers would pass the allocation
-    /// limit of the image decoder, the line a decoded image is held to: the
-    /// pad mode its square (with the resize off, the float tensor of it), the
-    /// square mode the largest buffer of its whole resize (the resize in the
-    /// pixel layout it builds and, with the crop off, the float tensor of it),
-    /// and a fast path its output before it runs. Both the float path and the
-    /// one-pass wire call this function, and the output hold stays at the
-    /// float tensor's twelve bytes a pixel on the wire path too (where a
-    /// `bfloat16` wire needs six) so that both paths refuse the same images.
+    /// Runs [`Self::check_image_limits`] before allocating or transforming
+    /// pixels so every refusal is reported without building intermediate
+    /// images. Both the float path and the one-pass wire call this function,
+    /// keeping the output hold at the float tensor's twelve bytes a pixel on
+    /// the wire path too so both paths refuse the same images.
     fn prepared_image<'a>(
         &self,
         image: &'a DynamicImage,
     ) -> Result<Cow<'a, DynamicImage>, TransformError> {
+        let dims = image.dimensions();
+        self.check_image_limits(dims, image.color())?;
+
         let transforms = &self.transforms;
         let filter = transforms.filter;
-
         let target_size = self.target_side();
 
-        // The crop's height and width (each may differ from target_size)
+        // The crop's height and width (each may differ from target_size).
         let (crop_h, crop_w) = transforms.center_crop.unwrap_or((target_size, target_size));
 
         let processed = match self.aspect_ratio {
             ImageAspectRatio::Pad => {
-                // Pad mode: expand to square with mean color padding, then resize
-                let (w, h) = image.dimensions();
+                // Pad mode: expand to square with mean color padding, then resize.
+                let (w, h) = dims;
                 let side = w.max(h);
                 let (new_w, new_h) = self.padded_size(target_size);
                 // On x86-64 the square of an RGB image is resized to a square
@@ -397,9 +503,6 @@ impl LlavaProcessor {
                 if let (DynamicImage::ImageRgb8(rgb), true, FilterType::CatmullRom) =
                     (image, transforms.do_resize && new_w == new_h, filter)
                 {
-                    // It emits the output of the target square at once:
-                    // that tensor is held to the limit before anything runs.
-                    hold_tensor_to_decoder_limit(new_w, new_w)?;
                     let rows = buffer_over_decoder_limit(
                         u64::from(new_w),
                         u64::from(side),
@@ -415,27 +518,12 @@ impl LlavaProcessor {
                 let squared = if w == h {
                     Cow::Borrowed(image)
                 } else {
-                    // With the resize off the square itself becomes the
-                    // float tensor, the larger of the two buffers.
-                    let pixel_bytes = if transforms.do_resize {
-                        RGB_PIXEL_BYTES
-                    } else {
-                        TENSOR_PIXEL_BYTES
-                    };
-                    let square = u64::from(side);
-                    if let Some((bytes, limit)) =
-                        buffer_over_decoder_limit(square, square, pixel_bytes)
-                    {
-                        return Err(TransformError::ShapeError(format!(
-                            "a {w}x{h} image pads a {side}x{side} square with a buffer of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
-                        )));
-                    }
                     let mean_color = mean_to_rgb(&transforms.mean);
                     Cow::Owned(expand_to_square(image, mean_color))
                 };
 
                 // Resize to the target: its square, or the exact pair with
-                // the center crop off
+                // the center crop off.
                 if transforms.do_resize {
                     Cow::Owned(resize_as_reference(&squared, new_w, new_h, filter).into_owned())
                 } else {
@@ -443,38 +531,11 @@ impl LlavaProcessor {
                 }
             }
             ImageAspectRatio::Square | ImageAspectRatio::Anyres => {
-                // Square mode: Standard CLIP processing
-                // 1. Resize so shortest edge = target_size (preserving aspect ratio)
-                // 2. Center crop to the crop's height and width
+                // Square mode: Standard CLIP processing.
+                // Resize so shortest edge equals target_size, then center crop.
                 let resized = if transforms.do_resize {
-                    // The exact pair where `size` writes a height and a width
-                    let (new_w, new_h) =
-                        self.resized_size(shortest_edge_size(image.dimensions(), target_size));
-                    // The whole resize is held to the limit on every target,
-                    // ahead of both paths: the crop path builds the kernels of
-                    // the whole output axis before it keeps the crop's part.
-                    // The bicubic resize builds RGB and the other filters
-                    // keep the pixel layout of the source; with the crop off
-                    // the float tensor of the whole resize is built too. The
-                    // largest of these buffers is the one held.
-                    let resize_pixel_bytes = if filter == FilterType::CatmullRom {
-                        RGB_PIXEL_BYTES
-                    } else {
-                        u64::from(image.color().bytes_per_pixel())
-                    };
-                    let pixel_bytes = if transforms.do_center_crop {
-                        resize_pixel_bytes
-                    } else {
-                        resize_pixel_bytes.max(TENSOR_PIXEL_BYTES)
-                    };
-                    if let Some((bytes, limit)) =
-                        buffer_over_decoder_limit(u64::from(new_w), u64::from(new_h), pixel_bytes)
-                    {
-                        let (w, h) = image.dimensions();
-                        return Err(TransformError::ShapeError(format!(
-                            "a {w}x{h} image resizes to {new_w}x{new_h} with a buffer of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
-                        )));
-                    }
+                    // The exact pair where `size` writes a height and a width.
+                    let (new_w, new_h) = self.resized_size(shortest_edge_size(dims, target_size));
                     if transforms.do_center_crop
                         && filter == FilterType::CatmullRom
                         && new_w >= crop_w
@@ -486,10 +547,7 @@ impl LlavaProcessor {
                         // rows only the ones its height taps read are); the
                         // whole and a crop elsewhere. The same bytes as the
                         // resize followed by `center_crop`. A side under the
-                        // crop is filled below, behind the whole resize. It
-                        // emits the output of the crop at once: that tensor is
-                        // held to the limit before the resize runs.
-                        hold_tensor_to_decoder_limit(crop_w, crop_h)?;
+                        // crop is filled below, behind the whole resize.
                         let crop = (crop_w, crop_h);
                         let origin = ((new_w - crop_w) / 2, (new_h - crop_h) / 2);
                         let cropped =
@@ -511,11 +569,6 @@ impl LlavaProcessor {
             }
         };
 
-        // The output tensor is held to the limit as the buffers above are:
-        // with the resize off it takes the size of the source, at twelve bytes
-        // a pixel where the decoded source may hold one.
-        let (width, height) = processed.dimensions();
-        hold_tensor_to_decoder_limit(width, height)?;
         Ok(processed)
     }
 
@@ -598,7 +651,8 @@ impl LlavaProcessor {
 
     /// Verifies that every trailing image's [`Self::emitted_size`] matches the
     /// first image's `(w, h)` before the batch wire is reserved. When any
-    /// trailing image differs in size, prepares the trailing images first so a
+    /// trailing image differs in size, runs [`Self::check_image_limits`] on
+    /// the trailing images in input order without building pixels so a
     /// trailing image's own refusal comes ahead of
     /// [`TransformError::InvalidShape`], matching `preprocess`, without taking
     /// pool storage for the wire.
@@ -612,8 +666,8 @@ impl LlavaProcessor {
         for &(iw, ih) in trailing_sizes {
             let (ew, eh) = self.emitted_size(iw, ih);
             if (ew, eh) != (w, h) {
-                for image in trailing {
-                    self.prepared_image(image)?;
+                for (image, &size) in trailing.iter().zip(trailing_sizes) {
+                    self.check_image_limits(size, image.color())?;
                 }
                 return Err(TransformError::InvalidShape {
                     expected: format!("[3, {h}, {w}]"),
