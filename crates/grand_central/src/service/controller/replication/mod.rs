@@ -1239,8 +1239,8 @@ impl Feed {
     }
 
     /// A handoff waits for each missing copy. With no limits left, it waits for the latest
-    /// policy only where the standby may still run removed ones: `held` is false for a policy
-    /// sent without its document and for a reconnect. Reconnects keep each installed prefix
+    /// policy only where the standby may still run removed ones: `held` is true only for a
+    /// policy sent with the document the sample counted. Reconnects keep each installed prefix
     /// and worker writes never extend the wait.
     fn baseline(
         &mut self,
@@ -1727,7 +1727,11 @@ impl Feed {
             for (event, seq) in events.iter().zip(first.seq..) {
                 match &event.event {
                     Some(Sent::Generation(told)) => {
-                        self.baseline(seq, set.positions(), &[], told.document.is_some());
+                        let held = told
+                            .document
+                            .as_ref()
+                            .is_some_and(|document| set.current(document.generation));
+                        self.baseline(seq, set.positions(), &[], held);
                     }
                     Some(Sent::RateLimits(copy)) if copy.replacement_seq != 0 => {
                         self.owe(seq, [(seq, copy.replacement_seq)]);

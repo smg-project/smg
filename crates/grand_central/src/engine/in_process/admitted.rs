@@ -764,15 +764,20 @@ fn charge_at(
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
             let (tickets, model) = (&own.tickets, facts.model);
-            tickets.own_under(id, asker.gateway, named, model, pools)
+            let under = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            // Nothing back for an earlier term's ticket: a copy may have replaced what it charged.
+            Some((under, id >= asker.minted_under))
         }),
         // The engine's own call: the turn of the ticket it carried.
         None => {
             let carried = late.and_then(Made::ticket);
-            carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools))
+            let under =
+                carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools));
+            under.map(|under| (under, true))
         }
     };
-    if let Some(under) = issued {
+    if let Some((under, this_term)) = issued {
+        let again = |gives| again(gives && this_term);
         return Ok(turned(under, Rooms::number(own.document), again));
     }
     let now_micros = own.clock.micros(now);
