@@ -91,7 +91,7 @@ fn counted(bed: &Bed) -> u32 {
     workers
 }
 
-/// Later asks do not refresh the limit. Without `tell_engine` both count as `would-hold`.
+/// `tell_engine` relays the reports so the second ask counts as `passed` instead of `would-hold`.
 #[tokio::test]
 async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let load_limit =
