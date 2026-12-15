@@ -7,7 +7,7 @@ profiles:
 admissions:
   output:
     rate_limits:
-      - by: admission
+      - shared: true
         output_tokens_per_minute: 1000
         mode: enforce
 bindings:

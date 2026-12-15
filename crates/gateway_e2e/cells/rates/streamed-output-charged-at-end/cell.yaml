@@ -28,6 +28,8 @@ expect:
       of: streamed
       status: 200
       worker: { a: 2 }
+      headers:
+        content-type: "text/event-stream"
   - answers:
       of: over
       status: 429

@@ -5,7 +5,9 @@ apiVersion: smg.policy/v1
 tenants:
   "header:team": {}
 profiles:
-  default:
+  named:
+    pick: round-robin
+  unnamed:
     pick: round-robin
 admissions:
   pool:
@@ -15,8 +17,8 @@ admissions:
         mode: enforce
 bindings:
   - match: { model: "*", tenant: "header:team" }
-    profile: default
+    profile: named
     admission: pool
   - match: { model: "*" }
-    profile: default
+    profile: unnamed
     admission: pool

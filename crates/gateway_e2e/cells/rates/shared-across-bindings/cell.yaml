@@ -31,6 +31,16 @@ expect:
         # Three a minute frees one request each 20 seconds.
         retry-after: { min: 15, max: 20 }
   - received: { a: 3 }
+  # Each binding took its own requests: two for the team's, one passed
+  # of the others'.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: named }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: unnamed }
+      is: 1
   - metric:
       name: smg_policy_admission_rate_limit_counters
       labels: { admission: pool }

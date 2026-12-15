@@ -27,6 +27,12 @@ expect:
       headers:
         retry-after: { min: 25, max: 30 }
   - received: { a: 2 }
+  # The binding of the address matched: lost, the requests would fall to
+  # the binding of every other tenant.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: by-address }
+      is: 2
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: rpm, rate_limit: "0", result: refused, amount: requests }
