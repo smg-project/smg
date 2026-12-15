@@ -1,13 +1,14 @@
 # Each waiting request costs 1. The warm-up slice is written to divert all
 # it can, at eight times the weight of the cost, so a worker it took would
-# lead. Mock workers send no cache events, so the model's index holds no
-# block, nobody warms, and the cost alone decides.
+# lead; at `blocks: 0` an empty index is thin. Mock workers send no cache
+# events, so the model's index holds no block, nobody warms over it, and
+# the cost alone decides.
 apiVersion: smg.policy/v1
 profiles:
   default:
     filter: [healthy]
     score:
-      - warmup-slice: { weight: 8, secs: 0, share: 1, miss_share: 1, divert_every: 1, thin_ratio: 1 }
+      - warmup-slice: { weight: 8, secs: 0, share: 1, blocks: 0, miss_share: 1, divert_every: 1, thin_ratio: 1 }
       - least-cost:
           terms: { load.queued: 1 }
           unreported: missing-as-zero

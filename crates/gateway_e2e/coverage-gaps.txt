@@ -79,7 +79,6 @@ profiles.{}.score[].prefix-affinity.spill.uncached_credit
 profiles.{}.score[].prefix-affinity.temperature
 profiles.{}.score[].session-affinity
 profiles.{}.score[].session-affinity.weight
-profiles.{}.score[].warmup-slice.blocks
 sessions.{}.rule_placed
 sessions.{}.rule_placed = told
 sessions.{}.rule_placed = untold

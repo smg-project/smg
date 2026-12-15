@@ -12,6 +12,12 @@ script:
   - state_load: { worker: b, load: { num_running_reqs: 1, num_resident_tokens: 1000 } }
   - until:
       report_read: { worker: b, running: 1 }
+  # The engine takes each report on its own wake, after the list can show
+  # it: a's next report, which moves no score, puts a whole load read
+  # between b's and the first send.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_resident_tokens: 100000 } }
+  - until:
+      report_read: { worker: a, running: 2 }
   # Token ids route before any text: a request hashed by its text is never
   # sliced, so these reach the slice's reading of the index.
   - send:
