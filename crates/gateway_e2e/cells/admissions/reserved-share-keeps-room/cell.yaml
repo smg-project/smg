@@ -25,7 +25,7 @@ script:
       as: low
       count: 2
       open: true
-      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 40, messages: [{ role: user, content: hello }] }
   - until:
       report_read: { worker: a, running: 2 }
   # Two of four is the whole of what the default band may take.
@@ -43,8 +43,8 @@ script:
       headers: { x-smg-priority: interactive }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   # The room `high` left is the top queue's: `waits` stays held until `low` ends.
-  # A grant leaves `held` before its turn is counted, so both are read, 3 s
-  # into `low`'s 6.
+  # A grant leaves `held` before its turn is counted, so both are read. `low`
+  # runs 10 s, so 3 s after a `high` that took its full 3 s is still inside it.
   - wait: { ms: 3000 }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
