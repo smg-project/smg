@@ -2571,18 +2571,21 @@ fn stop_ids_are_capped_unless_every_engine_predates_the_cap() {
 }
 
 /// A request is held to the cap of every rank it may be sent to: a pinned
-/// one to its rank's, any other to the strictest.
+/// one to its rank's, the servicer's own on a rank it launched, at most the
+/// default on another; any other request to the strictest.
 #[test]
 fn a_request_is_held_to_the_cap_of_every_rank_it_may_be_sent_to() {
     let mixed = [(Some(0), "0.34.0"), (Some(1), "0.35.0")];
     let capped = [(Some(0), "0.35.0")];
-    // (the ranks and their releases, the cap the servicer set and whether it
-    // launched every engine, the rank a request is pinned to, its cap)
+    let two = [(Some(0), "0.35.0"), (Some(1), "0.35.0")];
+    let remote_before_the_cap = [(Some(0), "0.35.0"), (Some(1), "0.34.0")];
+    // (the ranks and their releases, the cap the servicer set and the ranks
+    // it launched, the rank a request is pinned to, its cap)
     for (engines, set, pin, cap) in [
         (&mixed[..], None, None, Some(128)),
         (&mixed, None, Some(1), Some(128)),
         (&mixed, None, Some(0), None),
-        (&mixed, Some((64, true)), Some(0), None),
+        (&mixed, Some((64, None)), Some(0), None),
         (
             &[(None, "0.34.0"), (Some(1), "0.35.0")],
             None,
@@ -2590,14 +2593,31 @@ fn a_request_is_held_to_the_cap_of_every_rank_it_may_be_sent_to() {
             Some(128),
         ),
         (&[(Some(0), "0.34.0")], None, None, None),
-        (&capped, Some((64, true)), Some(0), Some(64)),
-        (&capped, Some((256, true)), None, Some(256)),
-        (&capped, Some((64, false)), None, Some(64)),
-        (&capped, Some((256, false)), Some(0), Some(128)),
+        (&capped, Some((64, None)), Some(0), Some(64)),
+        (&capped, Some((256, None)), None, Some(256)),
+        (&capped, Some((64, Some(0))), None, Some(64)),
+        (&capped, Some((256, Some(0))), Some(0), Some(128)),
+        (&two, Some((256, Some(1))), Some(0), Some(256)),
+        (&two, Some((256, Some(1))), Some(1), Some(128)),
+        (&two, Some((256, Some(1))), None, Some(128)),
+        (&two, Some((64, Some(1))), Some(1), Some(64)),
+        (&two, Some((256, Some(2))), None, Some(256)),
+        (
+            &remote_before_the_cap,
+            Some((256, Some(1))),
+            None,
+            Some(256),
+        ),
+        (
+            &[(Some(0), "0.35.0"), (None, "0.35.0")],
+            Some((256, Some(1))),
+            None,
+            Some(128),
+        ),
     ] {
         let caps = StopIdCaps::declared(engines.iter().copied());
-        if let Some((max, launched_every_engine)) = set {
-            caps.set_max(max, launched_every_engine);
+        if let Some((max, local_ranks)) = set {
+            caps.set_max(max, local_ranks);
         }
         assert_eq!(caps.cap_for(pin), cap, "{engines:?} {set:?} {pin:?}");
     }
@@ -2701,20 +2721,20 @@ async fn a_0_35_engine_is_sent_at_most_128_distinct_stop_ids() {
 /// lowered cap holds.
 #[tokio::test]
 async fn a_0_35_engine_is_held_to_the_cap_the_servicer_sets() {
-    // (the cap set, whether the servicer launched every engine, the count
-    // sent, the cap that refuses it or `None` when it reaches the engine)
-    for (max, launched_every_engine, count, refused_over) in [
-        (64, true, 65, Some(64)),
-        (256, true, 129, None),
-        (64, false, 65, Some(64)),
-        (256, false, 129, Some(128)),
+    // (the cap set, the ranks the servicer launched, the count sent, the cap
+    // that refuses it or `None` when it reaches the engine)
+    for (max, local_ranks, count, refused_over) in [
+        (64, None, 65, Some(64)),
+        (256, None, 129, None),
+        (64, Some(0), 65, Some(64)),
+        (256, Some(0), 129, Some(128)),
     ] {
         let (client, mut engine, _dir) =
             connected_pair_declaring(RuntimeType::Vllm, ready_of("0.35.0")).await;
-        client.set_max_stop_token_ids(max, launched_every_engine);
+        client.set_max_stop_token_ids(max, local_ranks);
         let req = stop_ids_req("r", (2000..2000 + count).collect(), &[]);
         let result = client.generate_vllm(req).await;
-        let row = format!("{max} {launched_every_engine}");
+        let row = format!("{max} {local_ranks:?}");
         match refused_over {
             None => {
                 let _stream = result.expect("sent");

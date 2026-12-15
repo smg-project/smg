@@ -63,7 +63,7 @@ use tonic::service::Routes;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
-    kv_events::{record_with_queue, RankLoads},
+    kv_events::{record_with_queue, EndpointLocality, RankLoads},
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
@@ -98,6 +98,10 @@ pub struct VllmModelInfo {
     pub bos_token_id: i32,
     pub default_sampling_params_json: String,
     pub data_parallel_size: i32,
+    /// How many ranks, from rank 0, a multi-node data-parallel leader
+    /// launched on its own host (`--data-parallel-size-local`); `None` where
+    /// not given.
+    pub data_parallel_size_local: Option<u32>,
     /// `GetServerInfo.pairing_protocol` (`SMG_PAIRING_PROTOCOL`).
     pub pairing_protocol: String,
     /// PD disaggregation identity off `kv_transfer_config`: the connector
@@ -258,6 +262,16 @@ pub(super) fn max_stop_token_ids(
             "VLLM_MAX_STOP_TOKEN_IDS={value:?} is not a count of stop token ids"
         )),
     }
+}
+
+/// How many ranks, from rank 0, this process launched, so they inherit its
+/// `VLLM_MAX_STOP_TOKEN_IDS`; `None`, every rank. Where the launcher counted
+/// none, a rank across hosts is not presumed to be one of them.
+pub(super) fn ranks_launched_here(
+    locality: EndpointLocality,
+    data_parallel_size_local: Option<u32>,
+) -> Option<u32> {
+    data_parallel_size_local.or_else(|| (locality == EndpointLocality::CrossHostTcp).then_some(0))
 }
 
 /// How to bind, where the engine dials in, and what to advertise.

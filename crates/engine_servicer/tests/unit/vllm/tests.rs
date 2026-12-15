@@ -441,6 +441,26 @@ fn vllm_max_stop_token_ids_is_read_as_a_count() {
     );
 }
 
+/// Only the ranks this process launched take its cap: those the launcher
+/// counted, or where it counted none, every rank unless the link crosses hosts.
+#[test]
+fn only_the_ranks_launched_here_take_this_processs_stop_id_cap() {
+    use EndpointLocality::{CrossHostTcp, LoopbackTcp, SameHost};
+    for (locality, data_parallel_size_local, launched_here) in [
+        (SameHost, None, None),
+        (LoopbackTcp, None, None),
+        (CrossHostTcp, None, Some(0)),
+        (CrossHostTcp, Some(2), Some(2)),
+        (SameHost, Some(2), Some(2)),
+    ] {
+        assert_eq!(
+            ranks_launched_here(locality, data_parallel_size_local),
+            launched_here,
+            "{locality:?} {data_parallel_size_local:?}"
+        );
+    }
+}
+
 /// The request line logged for every `Generate` spells the Python servicer's
 /// words, so a reader of the worker's log (the PD media placement, the rank
 /// pin) serves both servicers: the input kind by its field name, Python

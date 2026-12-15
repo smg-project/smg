@@ -1245,10 +1245,34 @@ const LAST_RELEASE_WITHOUT_STOP_ID_CAP: (u32, u32, u32) = (0, 34, 0);
 /// missing one with it ends its input thread.
 #[derive(Default)]
 pub(crate) struct StopIdCaps {
-    some_rank_held: bool,
+    /// The highest held rank, `u32::MAX` for an engine whose identity names
+    /// none; `None` where no rank is held.
+    highest_held_rank: Option<u32>,
     ranks_before_the_cap: HashSet<u32>,
-    /// The cap the servicer set ([`Self::set_max`]); unset, vLLM's default.
-    max: OnceLock<usize>,
+    /// The caps the servicer set ([`Self::set_max`]); unset, vLLM's default.
+    set: OnceLock<ServicerCaps>,
+}
+
+/// The servicer's cap, `max`, on the ranks it launched, which inherit its
+/// environment; every other rank is presumed at vLLM's default, so only a
+/// lower `max` holds there.
+struct ServicerCaps {
+    max: usize,
+    /// The ranks below it were launched by the servicer; `None`, every rank.
+    local_ranks: Option<u32>,
+    /// The strictest cap of the held ranks, for a request whose rank is
+    /// picked only as it is sent.
+    unpinned: usize,
+}
+
+impl ServicerCaps {
+    fn cap_for(&self, rank: Option<u32>) -> usize {
+        match rank {
+            None => self.unpinned,
+            Some(rank) if self.local_ranks.is_none_or(|local| rank < local) => self.max,
+            Some(_) => self.max.min(MAX_STOP_TOKEN_IDS),
+        }
+    }
 }
 
 impl StopIdCaps {
@@ -1262,39 +1286,52 @@ impl StopIdCaps {
             {
                 caps.ranks_before_the_cap.extend(rank);
             } else {
-                caps.some_rank_held = true;
+                caps.highest_held_rank = caps.highest_held_rank.max(rank.or(Some(u32::MAX)));
             }
         }
         caps
     }
 
     pub(crate) fn some_rank_held(&self) -> bool {
-        self.some_rank_held
+        self.highest_held_rank.is_some()
     }
 
-    /// Hold the held ranks to the servicer's cap
+    /// Hold the ranks below `local_ranks` (every rank where `None`) to the
+    /// servicer's cap, the others to at most vLLM's default
     /// ([`ZmqEngineClient::set_max_stop_token_ids`](crate::ZmqEngineClient::set_max_stop_token_ids)).
-    pub(crate) fn set_max(&self, max: usize, launched_every_engine: bool) {
-        let max = if launched_every_engine || max <= MAX_STOP_TOKEN_IDS {
+    pub(crate) fn set_max(&self, max: usize, local_ranks: Option<u32>) {
+        let every_held_rank_local = local_ranks
+            .zip(self.highest_held_rank)
+            .is_none_or(|(local, highest)| highest < local);
+        let unpinned = if every_held_rank_local {
             max
         } else {
+            max.min(MAX_STOP_TOKEN_IDS)
+        };
+        if unpinned < max {
             tracing::warn!(
                 configured = max,
-                held_to = MAX_STOP_TOKEN_IDS,
-                "VLLM_MAX_STOP_TOKEN_IDS is above vLLM's default, but ranks launched on \
-                 other hosts are presumed at the default: requests are held to the default"
+                held_to = unpinned,
+                "VLLM_MAX_STOP_TOKEN_IDS is above vLLM's default, but ranks not launched \
+                 here are presumed at the default: a request that may reach one is held to it"
             );
-            MAX_STOP_TOKEN_IDS
-        };
-        let _ = self.max.set(max);
+        }
+        let _ = self.set.set(ServicerCaps {
+            max,
+            local_ranks,
+            unpinned,
+        });
     }
 
     /// The cap of a request pinned to `rank`, or of one whose rank is picked
     /// only as it is sent; `None` where no rank it may reach is held.
     pub(crate) fn cap_for(&self, rank: Option<u32>) -> Option<usize> {
         let before_the_cap = rank.is_some_and(|rank| self.ranks_before_the_cap.contains(&rank));
-        (self.some_rank_held && !before_the_cap)
-            .then(|| self.max.get().copied().unwrap_or(MAX_STOP_TOKEN_IDS))
+        (self.some_rank_held() && !before_the_cap).then(|| {
+            self.set
+                .get()
+                .map_or(MAX_STOP_TOKEN_IDS, |set| set.cap_for(rank))
+        })
     }
 }
 

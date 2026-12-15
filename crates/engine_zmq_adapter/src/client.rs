@@ -939,11 +939,12 @@ impl ZmqEngineClient {
     /// distinct stop ids, `max`, in place of vLLM's default of 128. The
     /// engine reports none, so only the servicer calls this: it launched the
     /// engine and reads its `VLLM_MAX_STOP_TOKEN_IDS` as vLLM's own frontend
-    /// does. Unless it `launched_every_engine`, a rank launched elsewhere is
-    /// presumed at the default, so only a lower `max` holds. It applies only
-    /// to a rank whose release has the cap. The first call wins.
-    pub fn set_max_stop_token_ids(&self, max: usize, launched_every_engine: bool) {
-        self.meta.stop_id_caps.set_max(max, launched_every_engine);
+    /// does, for the ranks it launched: those below `local_ranks`, or every
+    /// rank where `None`. A rank launched elsewhere is presumed at the
+    /// default, so only a lower `max` holds there. It applies only to a rank
+    /// whose release has the cap. The first call wins.
+    pub fn set_max_stop_token_ids(&self, max: usize, local_ranks: Option<u32>) {
+        self.meta.stop_id_caps.set_max(max, local_ranks);
     }
 
     /// Note the engine's KV connector and role, as the servicer reports
