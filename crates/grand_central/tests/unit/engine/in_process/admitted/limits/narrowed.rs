@@ -1,19 +1,11 @@
-//! The cases of a spec that limits tokens at one binding and not at
-//! another, at the engine over worker lists. A limit of tokens charges the
-//! requests of its own admission's bindings alone, and a request that it
-//! charged keeps its lease by the word of that charge. Every other request
-//! of the spec is placed and leased as under a spec that states no limit
-//! of tokens: by its pick or its draw ahead of a making, by a whole
-//! decision that owes its send, and a pair by the road of any document.
-//! The true-up's own cases stand beside these (`limits/trued.rs`).
+//! For placements here, a token charge requires a whole decision and a lease to retain the
+//! charge for settlement. Bindings outside that admission keep their usual placement and
+//! lease rules, even with shared profiles. A request limit can still precede a pick or draw.
 
 use super::*;
 use crate::engine::framework::admission::booked::tests::charged;
 
-/// `document` with its first binding under the admission `batch`, of one
-/// limit of tokens, and a binding of the model `free` ahead of it under the
-/// same profiles. That binding names the admission `counted`, of `limits`,
-/// where a case states any, and no admission otherwise.
+/// `free` shares the token-limited binding's profiles and has no admission unless given `limits`.
 fn beside(document: PolicySpec, limits: Option<Value>) -> PolicySpec {
     let tokens = json!([{ "by": "admission", "tokens_per_minute": 600 }]);
     let mut document = limiting(document, 1, tokens);
@@ -30,13 +22,11 @@ fn beside(document: PolicySpec, limits: Option<Value>) -> PolicySpec {
     document
 }
 
-/// One limit of requests by admission, which refuses nobody here.
 fn requests() -> Value {
     json!([{ "by": "admission", "requests_per_minute": 600 }])
 }
 
-/// Where `engine`'s count of lease ids stands: it moves at each lease
-/// that the engine issues, and stands still where it issues none.
+/// Compare with a fresh engine's starting value. Single requests can reserve lease IDs in batches.
 fn leased(engine: &InProcess) -> u64 {
     engine.leases.0.load(Ordering::Relaxed)
 }
@@ -48,21 +38,13 @@ fn words(engine: &InProcess) -> usize {
     charged(admitted.expect("an admission is on"))
 }
 
-/// The requests that the one limit of the admission `name` passed under
-/// the document `engine` runs.
+/// Assumes one limit on the named admission.
 fn passed(engine: &InProcess, name: &str) -> u64 {
     let counted = capped_of(engine);
     let of = counted.iter().find(|(admission, ..)| admission == name);
     of.expect("a limit of that admission").2[0]
 }
 
-/// A binding whose admission limits requests alone keeps its charged pick
-/// and its charged draw beside a limit of tokens. Its request is charged
-/// ahead of the pick or the draw: no request is made, no lease is issued
-/// and no word is kept. The placing call asks a place or a draw first, as
-/// under the same spec with no limit of tokens. A request of the binding
-/// that limits tokens is made behind that first ask: the word of its
-/// charge is kept, and its pick takes a lease.
 #[test]
 fn a_limit_of_requests_keeps_its_pick_and_its_draw_beside_a_limit_of_tokens() {
     let firsts = [SingleFirst::Place, SingleFirst::Drawn];
@@ -104,12 +86,6 @@ fn a_limit_of_requests_keeps_its_pick_and_its_draw_beside_a_limit_of_tokens() {
     }
 }
 
-/// A whole decision whose placement owes its send takes no lease beside a
-/// limit of tokens, as under the same spec with none. Under the stock
-/// `least_load` a request of a binding that names no admission is made and
-/// issued no lease. So is one whose admission limits requests alone, which
-/// is charged once. No word is kept for either. A request that the limit of
-/// tokens charges is leased, and the word of its charge is kept.
 #[test]
 fn a_whole_decision_that_owes_its_send_takes_no_lease_beside_a_limit_of_tokens() {
     for limits in [None, Some(requests())] {
@@ -140,11 +116,7 @@ fn a_whole_decision_that_owes_its_send_takes_no_lease_beside_a_limit_of_tokens()
     }
 }
 
-/// A pair that no limit of tokens charges takes the road of any document:
-/// its binding names no admission, or one that limits requests alone. It
-/// is issued no lease where the document hears none, and no word is kept
-/// for it. A pair of the binding that limits tokens is leased, and the
-/// word of its charge is kept under that lease.
+/// These pairs need no lease without a token charge because no stage needs lease events.
 #[test]
 fn a_pair_that_no_limit_of_tokens_charges_takes_the_road_of_any_document() {
     for limits in [None, Some(requests())] {
@@ -189,11 +161,6 @@ fn a_pair_that_no_limit_of_tokens_charges_takes_the_road_of_any_document() {
     }
 }
 
-/// A labelled place whose admission limits requests alone is charged ahead
-/// of its pick beside a limit of tokens: no request is made, no lease is
-/// issued and no word is kept. A labelled place whose admission limits
-/// tokens is decided whole, among the workers that carry the label: the
-/// word of its charge is kept, and its pick takes a lease.
 #[test]
 fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -243,12 +210,8 @@ fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
     assert_eq!(words(engine), 0, "its release took the word");
 }
 
-/// The placing call asks a draw first where it draws a single place of the
-/// spec. A place under a limit of tokens beside such a place leaves that
-/// first ask standing: its own request is asked the draw, which names it
-/// no place, and then its whole decision. A spec whose every single place
-/// is under such a limit asks a decision first: none of its requests has a
-/// draw to be asked.
+/// With both bindings, the early draw finds no place for the token-limited one. If all
+/// single places limit tokens, `power_of_two` starts with a decision.
 #[test]
 fn a_draw_is_asked_first_where_a_place_of_the_spec_takes_one() {
     let tokens = json!([{ "by": "admission", "tokens_per_minute": 600 }]);
@@ -279,16 +242,8 @@ fn a_draw_is_asked_first_where_a_place_of_the_spec_takes_one() {
     assert_eq!(words(engine), 0, "its release took the word");
 }
 
-/// A request made for another cause is asked no labelled pick. Under a
-/// document that names a labelled place, a place under a limit of tokens
-/// is no labelled one. The first request over its model's list asks the
-/// labelled pick, as it always did, and the list keeps that word and one
-/// more: no later request over it is asked. Each is made and leased as
-/// before, with the word of its charge kept. A request of the labelled
-/// place keeps its pick, over its own list and over the list of the other
-/// model: the labelled worker, with no request made. From that request on
-/// every request over the other model's list is asked again, and the list
-/// keeps the labelled word of its first model, as it did before.
+/// On the token-limited model's list, the first lookup lets later requests skip labelled
+/// picks until another model uses that list. The labelled model keeps its pick on either list.
 #[test]
 fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -309,7 +264,6 @@ fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
     assert!(in_force.settles && in_force.picks_labelled);
     let list: Arc<[Arc<dyn Worker>]> =
         Arc::new([carrying(0, &[]), carrying(1, &[("tier", "gold")])]);
-    // The labelled place's own list: its request is picked, under no lease.
     let gold = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(gold.lent());
     let before = leased(engine);
@@ -325,8 +279,6 @@ fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
         !own.skips_labelled(),
         "a labelled place's requests are asked"
     );
-    // The list of the model under the limit: its request is made. The
-    // first one asks the labelled pick and keeps the list's word.
     let members = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(members.lent());
     let own = engine.loaded().members_of(members.lent());
@@ -345,9 +297,7 @@ fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
         drop(charged);
         assert_eq!(words(engine), 0, "its release took the word");
     }
-    // A request of the labelled place over that list is another model's:
-    // every request is asked from there, and the list keeps the labelled
-    // word of its first model.
+    // A second model restores lookup for every request but leaves the first model's word intact.
     let free = engine.place(&PlaceRequest::of("free", lists));
     let free = free.expect("a placement");
     assert!(Arc::ptr_eq(&free.worker, &list[1]), "the labelled worker");
@@ -357,7 +307,6 @@ fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
         &**named == MODEL && word.is_none(),
         "the first model's word"
     );
-    // Each model's request behind it is answered as before.
     let charged = engine.place(&PlaceRequest::of(MODEL, lists));
     let charged = charged.expect("a placement");
     assert_eq!(words(engine), 1, "the word is kept");
