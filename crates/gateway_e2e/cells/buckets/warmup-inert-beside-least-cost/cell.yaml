@@ -9,9 +9,13 @@ script:
   - send: { as: prime, count: 2, headers: { x-setup: "on" } }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
-  # Placement reads the engine's copy of the reports, which the gateway can
-  # show sooner: each batch waits for the queues it is placed by, 6 and
-  # then 12 of 2 * 64.
+  # Placement reads the engine's stored copy of the reports, and the engine
+  # sets this gauge just before it stores them. So each batch waits for two
+  # queue sums of 2 * 64 in turn that place it alike: the second proves the
+  # first stored.
+  - state_load: { worker: b, load: { num_waiting_reqs: 5 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0390625 }
   - state_load: { worker: b, load: { num_waiting_reqs: 6 } }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.046875 }
@@ -23,6 +27,8 @@ script:
       count: 12
       headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32" }
   - state_load: { worker: a, load: { num_waiting_reqs: 12 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.140625 }
   - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.09375 }
