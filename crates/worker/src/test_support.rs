@@ -492,6 +492,68 @@ impl EngineConnection for NoEngine {
     }
 }
 
+/// [`NoEngine`] behind a certificate this side refuses
+/// ([`EngineConnection::peer_refusal`]): what a test hands a worker that the
+/// rules for its engine's certificate turn away.
+#[derive(Debug, Default)]
+pub struct RefusedEngine;
+
+#[async_trait]
+impl EngineConnection for RefusedEngine {
+    fn carries_admin_calls(&self) -> bool {
+        NoEngine.carries_admin_calls()
+    }
+
+    fn is_alive(&self) -> bool {
+        NoEngine.is_alive()
+    }
+
+    fn peer_refusal(&self) -> Option<&'static str> {
+        Some("denied")
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        NoEngine.health_answer().await
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        NoEngine.get_loads().await
+    }
+
+    async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        NoEngine.flush_cache(timeout_s).await
+    }
+
+    async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        NoEngine.start_profile(options).await
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        NoEngine.stop_profile().await
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        NoEngine.model_labels().await
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        NoEngine.server_labels().await
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        start_seq: u64,
+    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        NoEngine.subscribe_kv_events(start_seq).await
+    }
+
+    async fn subscribe_load_records(
+        &self,
+    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        NoEngine.subscribe_load_records().await
+    }
+}
+
 /// A pending endpoint whose connected engines each take a rank pin.
 #[cfg(feature = "workflow")]
 pub fn connected_zmq_group(url: &str, ranks: usize) -> Arc<dyn Worker> {

@@ -4399,6 +4399,12 @@ fn pair_unplaced(
                 .candidate_filter
                 .is_none_or(|accepts| accepts(worker.as_ref()))
     };
+    // A side stands trusted where a worker of it that the request may use is
+    // not refused by its certificate.
+    let trusted = |pool: &[Arc<dyn Worker>]| {
+        pool.iter()
+            .any(|worker| admitted(worker) && worker.peer_refusal().is_none())
+    };
     match unplaced.declined() {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
@@ -4416,9 +4422,11 @@ fn pair_unplaced(
             return fail(role, PlacementFailure::PolicyDeclined(name));
         }
         // A side with no worker the request may use is a lasting gap, answered ahead of overload.
+        // So is a side whose every such worker is refused by its certificate: no load keeps
+        // a request from it, and its pool's own verdict says so below ([`no_trusted_workers`]).
         _ if refuses_overloaded(unplaced)
-            && pairs.prefill.iter().any(admitted)
-            && pairs.decode_pool.iter().any(admitted) =>
+            && trusted(&pairs.prefill)
+            && trusted(&pairs.decode_pool) =>
         {
             let role = named.unwrap_or(WorkerRole::Decode);
             row(role);
