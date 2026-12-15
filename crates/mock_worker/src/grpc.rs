@@ -10,7 +10,8 @@
 
 use std::{
     collections::VecDeque,
-    future::{pending, Future},
+    convert::Infallible,
+    future::{pending, ready, Future},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -20,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::{
+    extract::FromRequestParts, http::request::Parts, middleware::from_extractor_with_state,
+};
 use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
@@ -28,7 +32,9 @@ use tokio::{
     sync::{mpsc, watch},
 };
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{server::NamedService, transport::Server, Request, Response, Status};
+use tonic::{
+    server::NamedService, service::InterceptorLayer, transport::Server, Request, Response, Status,
+};
 use tonic_health::pb::{
     health_check_response::ServingStatus,
     health_server::{Health, HealthServer},
@@ -36,9 +42,9 @@ use tonic_health::pb::{
 };
 
 use crate::{
-    admin_ops::{AdminOps, Media, ProfileOptions},
+    admin_ops::{AdminOps, Call, Media, ProfileOptions},
     bootstrap::{accept_and_close, bind, handed, serve_encode_bootstrap, EncodeRooms},
-    config::{Config, Role, SchedulerWire},
+    config::{ApiKey, Config, Role, SchedulerWire},
     drain::{Counted, InFlight, WorkerInFlight},
     engine::{self, Engine, KvEventStream, LoadsLike, NewRequest},
     kv_zmq,
@@ -201,6 +207,75 @@ enum Subscriptions {
     Unimplemented,
 }
 
+/// The check every call of a worker's server passes, as an engine that asks
+/// for its API key checks it: with `key`, a call whose `authorization` is not
+/// `Bearer KEY` is refused `UNAUTHENTICATED`, in words that name no key, and
+/// counted in `overrides`; with none, every call passes.
+fn asks_for_key(
+    key: Option<&ApiKey>,
+    overrides: Arc<WorkerOverrides>,
+) -> impl FnMut(Request<()>) -> Result<Request<()>, Status> + Clone {
+    let asked = key.map(|key| format!("Bearer {}", key.0));
+    move |request: Request<()>| {
+        let Some(asked) = &asked else {
+            return Ok(request);
+        };
+        let sent = request.metadata().get("authorization");
+        if sent.is_some_and(|sent| sent.as_bytes() == asked.as_bytes()) {
+            Ok(request)
+        } else {
+            overrides.note_key_refusal();
+            Err(Status::unauthenticated("this worker asks for its API key"))
+        }
+    }
+}
+
+/// The method a call to `path` counts under, on a worker whose scheduler
+/// service is `scheduler`: none for a call not for the worker's data.
+fn counted_call(scheduler: &str, path: &str) -> Option<Call> {
+    let (service, method) = path.strip_prefix('/')?.split_once('/')?;
+    if service == <HealthServer<MockHealth> as NamedService>::NAME {
+        return matches!(method, "Check" | "Watch").then_some(Call::Health);
+    }
+    if service != scheduler {
+        return None;
+    }
+    match method {
+        "HealthCheck" => Some(Call::Health),
+        "GetLoads" => Some(Call::GetLoads),
+        "GetTokenizer" => Some(Call::GetTokenizer),
+        "GetModelInfo" => Some(Call::GetModelInfo),
+        "GetServerInfo" => Some(Call::GetServerInfo),
+        "SubscribeKvEvents" => Some(Call::SubscribeKvEvents),
+        _ => None,
+    }
+}
+
+/// The first step of a worker's server: it counts each call as it arrives,
+/// before any check can refuse it (the API key's included).
+#[derive(Clone)]
+struct CallCounter {
+    ops: Arc<AdminOps>,
+    scheduler: &'static str,
+}
+
+/// What the counting step extracts: nothing, once the call is counted.
+struct CountedCall;
+
+impl FromRequestParts<CallCounter> for CountedCall {
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        counter: &CallCounter,
+    ) -> impl Future<Output = Result<Self, Infallible>> + Send {
+        if let Some(call) = counted_call(counter.scheduler, parts.uri.path()) {
+            counter.ops.record_call(call);
+        }
+        ready(Ok(Self))
+    }
+}
+
 /// The worker behind both listener forms. `bootstrap` is the bootstrap
 /// listener its caller bound; with `None` the worker binds the port its
 /// configuration numbers, where it numbers one.
@@ -213,6 +288,12 @@ async fn serve_on(
 ) {
     let addr = listener.local_addr().ok();
     if let Some(upstream) = cfg.replay.record_upstream.clone() {
+        // A recorder forwards every call to its upstream unchecked, so it
+        // serves no worker that asks for a key: it does not start.
+        if cfg.grpc_api_key.is_some() {
+            tracing::error!("grpc worker {addr:?}: a recorder asks for no API key");
+            return;
+        }
         // A recorder binds no bootstrap port: it advertises none to a
         // listener handed to it.
         if let Some(Err(e)) = bootstrap.map(|bound| handed(bound, None)) {
@@ -287,7 +368,12 @@ async fn serve_on(
         let _ = stop.send(true);
     };
     let overrides = overrides_at_start(&cfg, addr.map(|a| a.port()).unwrap_or(0));
+    let key_check = asks_for_key(cfg.grpc_api_key.as_ref(), Arc::clone(&overrides));
     let wire = cfg.grpc_wire;
+    let counter = CallCounter {
+        ops: Arc::clone(&ops),
+        scheduler: service_name(wire),
+    };
     let health = MockHealth {
         overrides: Arc::clone(&overrides),
         stopped: stopped.clone(),
@@ -348,7 +434,9 @@ async fn serve_on(
         let mut builder = Server::builder()
             .initial_stream_window_size(Some(16 * 1024 * 1024))
             .initial_connection_window_size(Some(64 * 1024 * 1024))
-            .max_frame_size(Some(1024 * 1024));
+            .max_frame_size(Some(1024 * 1024))
+            .layer(from_extractor_with_state::<CountedCall, _>(counter))
+            .layer(InterceptorLayer::new(key_check));
         let routes = match wire {
             // An encode worker on this wire mounts the engine's encoder service
             // beside the scheduler's, as the servicer does: the gateway's encode
@@ -2939,6 +3027,159 @@ mod tests {
             status.message()
         );
         assert!(fetch.next().await.is_none());
+    }
+
+    /// A call counts under its method on the worker's scheduler service and
+    /// on the standard health service, and under none elsewhere.
+    #[test]
+    fn a_call_counts_under_its_method_only_on_the_services_the_worker_serves() {
+        let scheduler = service_name(SchedulerWire::Sglang);
+        let other = service_name(SchedulerWire::Vllm);
+        let health = <HealthServer<MockHealth> as NamedService>::NAME;
+        let table = [
+            (format!("/{scheduler}/HealthCheck"), Some(Call::Health)),
+            (format!("/{scheduler}/GetLoads"), Some(Call::GetLoads)),
+            (
+                format!("/{scheduler}/GetTokenizer"),
+                Some(Call::GetTokenizer),
+            ),
+            (
+                format!("/{scheduler}/GetModelInfo"),
+                Some(Call::GetModelInfo),
+            ),
+            (
+                format!("/{scheduler}/GetServerInfo"),
+                Some(Call::GetServerInfo),
+            ),
+            (
+                format!("/{scheduler}/SubscribeKvEvents"),
+                Some(Call::SubscribeKvEvents),
+            ),
+            (format!("/{health}/Check"), Some(Call::Health)),
+            (format!("/{health}/Watch"), Some(Call::Health)),
+            (format!("/{scheduler}/Generate"), None),
+            (format!("/{other}/HealthCheck"), None),
+            (format!("/{other}/GetLoads"), None),
+            (format!("/{health}/List"), None),
+            ("/".to_owned(), None),
+        ];
+        for (path, call) in table {
+            assert_eq!(counted_call(scheduler, &path), call, "{path}");
+        }
+    }
+
+    /// A worker that asks for its API key serves a call that carries it as
+    /// `authorization: Bearer KEY`, on the scheduler's service and on the
+    /// standard health service alike, and refuses one with no key or another
+    /// key `UNAUTHENTICATED`, in words that name no key.
+    #[tokio::test]
+    async fn a_worker_that_asks_for_its_key_serves_only_the_calls_that_carry_it() {
+        const KEY: &str = "made-up-key";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let overrides = overrides::fresh_for_port(addr.port());
+        // A port an earlier test served keeps its counts, so this reads the change.
+        let health_calls = || {
+            AdminOps::find(&format!("grpc:{}", addr.port()))
+                .and_then(|ops| ops.status()["calls"]["health"].as_u64())
+                .unwrap_or(0)
+        };
+        let before = health_calls();
+        let cfg = Config {
+            grpc_api_key: Some(ApiKey(KEY.to_owned())),
+            ..Config::default()
+        };
+        assert!(
+            !format!("{cfg:?}").contains(KEY),
+            "the config prints the key"
+        );
+        let (_stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the worker serves for the test's length and ends with its runtime"
+        )]
+        tokio::spawn(serve_with_listener_until(
+            Arc::new(cfg),
+            listener,
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        let carrying = |sent: Option<&str>| {
+            let mut request = Request::new(ts::HealthCheckRequest::default());
+            if let Some(sent) = sent {
+                let value = sent.parse().expect("a header value");
+                request.metadata_mut().insert("authorization", value);
+            }
+            request
+        };
+        let mut scheduler = TokenSpeedSchedulerClient::new(channel.clone());
+        let served = scheduler
+            .health_check(carrying(Some("Bearer made-up-key")))
+            .await;
+        assert!(
+            served
+                .expect("the keyed call is served")
+                .into_inner()
+                .healthy
+        );
+        for sent in [None, Some("Bearer another-key"), Some("made-up-key")] {
+            let refused = scheduler
+                .health_check(carrying(sent))
+                .await
+                .expect_err("a call without the key is refused");
+            assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+            assert!(!refused.message().contains(KEY), "{refused:?}");
+        }
+        let mut health = HealthClient::new(channel);
+        let bare = HealthCheckRequest {
+            service: String::new(),
+        };
+        let refused = health.check(bare.clone()).await.expect_err("refused");
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+        let mut keyed = Request::new(bare);
+        let value = "Bearer made-up-key".parse().expect("a header value");
+        keyed.metadata_mut().insert("authorization", value);
+        let answer = health
+            .check(keyed)
+            .await
+            .expect("the keyed check is served");
+        assert_eq!(answer.into_inner().status(), ServingStatus::Serving);
+        assert_eq!(overrides.key_refusals(), 4, "each refusal is counted");
+        assert_eq!(
+            health_calls() - before,
+            6,
+            "each call counts, refused or served"
+        );
+    }
+
+    /// A recorder forwards its calls unchecked, so one configured with a key
+    /// does not start: its listener closes and no call reaches an upstream.
+    #[tokio::test]
+    async fn a_recorder_with_a_key_does_not_start() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let mut cfg = Config {
+            grpc_api_key: Some(ApiKey("made-up-key".to_owned())),
+            ..Config::default()
+        };
+        // A writable record file: the recorder would start but for the key.
+        let records = tempfile::tempdir().expect("a scratch folder");
+        cfg.replay.record_upstream = Some("http://127.0.0.1:1".to_owned());
+        cfg.replay.record = Some(records.path().join("record.jsonl"));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("the recorder returns at once");
+        let dialled = TcpStream::connect(addr).await;
+        assert!(dialled.is_err(), "the recorder's listener still stands");
     }
 
     /// A watch has no end of its own, so the worker's stop ends it: the

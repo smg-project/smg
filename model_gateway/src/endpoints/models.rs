@@ -1,36 +1,10 @@
-//! `GET /v1/models` and `GET /v1/models/{id}`: the gateway's model inventory.
+//! On `GET /v1/models` and `GET /v1/models/{id}`, the presence of `anthropic-version` selects
+//! Anthropic responses and errors. Without it the gateway uses OpenAI shapes. Only Anthropic
+//! lists support paging (`limit`, `after_id`, `before_id`) and `lifecycle` filtering.
 //!
-//! Self-hosted models are read from the worker registry; every alias of a
-//! self-hosted model is listed as an entry of its own (the same model under
-//! the alias name), so every name a client may send is one it can discover.
-//! A caller presenting its own provider credential (bring your own key) is
-//! answered from the external upstreams of the API family it speaks instead:
-//! a credential presented with the Messages API's headers reaches the
-//! Anthropic upstreams alone, one presented the OpenAI way the
-//! OpenAI-compatible ones (the providers each family's router takes, a
-//! worker's provider judged as admission judges it: declared, else read from
-//! its address), and never another family's provider. And never when that
-//! credential is one of the gateway's own keys: a tenant-scoped key must not
-//! be forwarded to a third party as if it were the caller's. A Messages
-//! client's upstream is asked for the page the client's query names, and an
-//! Anthropic-shaped page it serves is relayed as it is (the upstream's own
-//! `lifecycle`, token limits and page markers); an OpenAI-shaped answer is
-//! the whole inventory, paged here.
-//!
-//! The list and the single model come in the shape of the API family the
-//! caller speaks: a request carrying the `anthropic-version` header gets the
-//! Anthropic objects (`type`, `display_name`, `created_at`, `lifecycle`, the
-//! token limits, page markers) and the page its query asks for (`limit`,
-//! `after_id`, `before_id`, `lifecycle`); every other request the OpenAI
-//! ones (`object`, `created`, `owned_by`), the whole inventory. Both list
-//! the self-hosted inventory in id order (the cards, then the aliases).
-//!
-//! `include_external=true` on the list is an opt-in for a recognized gateway
-//! credential: it also lists external workers' registration-time cards, never
-//! their caller-refreshed overrides, and makes no upstream request. A card
-//! among them that names no provider is listed under its worker's, where the
-//! worker has one. External aliases and the single-model endpoint are outside
-//! this opt-in.
+//! The registry list includes self-hosted models and their routable aliases. Adding external
+//! registration cards with `include_external=true` requires a recognized gateway key. This
+//! option makes no upstream request, adds no external aliases and affects only the list.
 
 use std::collections::HashSet;
 
@@ -58,7 +32,6 @@ use crate::{
     },
 };
 
-/// The API family a models request speaks, read from its headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelShape {
     OpenAi,
@@ -66,8 +39,6 @@ enum ModelShape {
 }
 
 impl ModelShape {
-    /// Anthropic clients send `anthropic-version` on every request; no
-    /// OpenAI-compatible client does.
     fn from_headers(headers: &HeaderMap) -> Self {
         if headers.contains_key("anthropic-version") {
             Self::Anthropic
@@ -76,11 +47,9 @@ impl ModelShape {
         }
     }
 
-    /// The external router of the caller's API family, whose providers are
-    /// the only upstreams a credential presented in this family may reach:
-    /// the scope the routers define for their workers, which worker selection
-    /// applies to a serving request's credential when a miss refreshes the
-    /// external workers' models.
+    /// Match credential scope on a model refresh after a serving miss. A provider key sent with
+    /// Messages headers may reach only Anthropic providers. With OpenAI headers it may reach
+    /// only OpenAI-compatible providers.
     fn router(self) -> ExternalRouterSpec {
         match self {
             Self::OpenAi => known::OPENAI,
@@ -88,9 +57,8 @@ impl ModelShape {
         }
     }
 
-    /// The inventory as a list: the page `page` asks for in the Anthropic
-    /// shape (a cursor that names no entry is a 400 in the Messages
-    /// envelope), the whole of it in the OpenAI shape, which has no paging.
+    /// Page Anthropic results locally, returning a Messages 400 for an unknown cursor.
+    /// OpenAI clients get the whole inventory.
     async fn list(
         self,
         cards: Vec<ModelCard>,
@@ -119,18 +87,12 @@ impl ModelShape {
         }
     }
 
-    /// The 404 of an unknown id: the same OpenAI-shaped envelope an unknown
-    /// model gets on every other route, re-shaped into the Messages envelope
-    /// (`not_found_error`, top-level `type`, `request_id`) for a Messages
-    /// client, as `/v1/messages` answers it.
+    /// An unknown id gets the standard model 404, mapped to `not_found_error` for Messages.
     async fn not_found(self, model_id: &str, request_id: String) -> Response {
         self.error(error::model_not_found(model_id), request_id)
             .await
     }
 
-    /// The 503 of an inventory with no model in it (no worker registered, or
-    /// every worker gone): the gateway's error envelope with a typed code, as
-    /// every other refusal answers, in the caller's shape.
     async fn no_models(self, request_id: String) -> Response {
         self.error(
             error::service_unavailable("no_models_available", "No models available"),
@@ -139,9 +101,7 @@ impl ModelShape {
         .await
     }
 
-    /// An OpenAI-shaped error response in the caller's shape: as it is for an
-    /// OpenAI client, re-shaped into the Messages envelope for a Messages
-    /// client.
+    /// Keep OpenAI errors intact. Messages errors carry a top-level `type` and `request_id`.
     async fn error(self, response: Response, request_id: String) -> Response {
         match self {
             Self::OpenAi => response,
@@ -150,9 +110,7 @@ impl ModelShape {
     }
 }
 
-/// Answer `GET /v1/models` for the caller identified by `headers`, `query`
-/// being the request URI's query (`request_id` names the request in the
-/// Messages envelope of a refusal).
+/// Pass the caller's headers and URI query. Messages errors identify the request by `request_id`.
 pub async fn list_models(
     context: &AppContext,
     headers: &HeaderMap,
@@ -171,7 +129,6 @@ pub async fn list_models(
     .await
 }
 
-/// [`list_models`] over explicit collaborators.
 pub(crate) async fn list_models_with(
     registry: &WorkerRegistry,
     client: &reqwest::Client,
@@ -182,9 +139,6 @@ pub(crate) async fn list_models_with(
 ) -> Response {
     let bearer_token = bearer_token(headers);
     let shape = ModelShape::from_headers(headers);
-    // The page the Messages-shaped list is asked for, refused in the Messages
-    // envelope when the query names what the contract does not take; the
-    // OpenAI-shaped list has no paging and reads nothing.
     let page = match shape {
         ModelShape::Anthropic => match messages::ListModelsQuery::parse(query) {
             Ok(page) => page,
@@ -235,20 +189,14 @@ pub(crate) async fn list_models_with(
             .await;
     }
 
-    // Short-circuit: a token that is one of the gateway's own credentials
-    // is answered from the registry. It must never reach the BYOK fan-out
-    // below, which would forward it externally.
+    // Keep gateway keys, including tenant keys, out of upstream requests.
     if let Some(ref token) = bearer_token {
         if gateway_auth.contains_token(token) {
             return registry_models_response(registry, shape, &page, request_id).await;
         }
     }
 
-    // A foreign token is tried against the external upstreams of the caller's
-    // API family first (bring your own key): a Messages client's upstream is
-    // asked for the client's page, as the contract names it, and a page it
-    // serves in the Messages shape is the answer as it served it. On total
-    // failure fall through to the registry.
+    // Try the caller's provider key first. Fall back to the registry if no upstream succeeds.
     if let Some(ref token) = bearer_token {
         let asked = match shape {
             ModelShape::Anthropic => Some(&page),
@@ -266,11 +214,8 @@ pub(crate) async fn list_models_with(
     registry_models_response(registry, shape, &page, request_id).await
 }
 
-/// Answer `GET /v1/models/{id}` from the self-hosted inventory: the card of
-/// the model `model_id` names (its id, or an alias the registry resolves),
-/// in the caller's API shape, or the 404 an unknown model gets on every other
-/// route, in the caller's error envelope (`request_id` names the request in
-/// the Messages envelope).
+/// Look up a self-hosted model by id or alias. Return a 404 in the caller's error shape
+/// for unknown names, with `request_id` for Messages.
 pub async fn retrieve_model(
     context: &AppContext,
     headers: &HeaderMap,
@@ -280,9 +225,7 @@ pub async fn retrieve_model(
     retrieve_model_with(&context.worker_registry, headers, model_id, request_id).await
 }
 
-/// [`retrieve_model`] over an explicit registry. The lookup is by the
-/// resolved canonical id alone: a canonical id that is also another card's
-/// alias names its own card, as it does on every other route.
+/// A canonical id takes precedence over another card's alias, as on other routes.
 pub(crate) async fn retrieve_model_with(
     registry: &WorkerRegistry,
     headers: &HeaderMap,
@@ -299,8 +242,7 @@ pub(crate) async fn retrieve_model_with(
     }
 }
 
-/// The provisional list opt-in: exactly one boolean, absent means false.
-/// Unknown query fields keep the existing endpoint's handling.
+/// Accept at most one boolean `include_external` (default false). Ignore other fields here.
 fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
     let mut include = None;
     for (key, value) in url::form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
@@ -319,20 +261,11 @@ fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
     Ok(include.unwrap_or(false))
 }
 
-/// The opt-in inventory adds only immutable external registration cards.
-/// Lazy discovery can replace `worker.models()` with a caller's catalogue;
-/// `metadata.spec.models` stays as registration wrote it. Existing local
-/// cards and aliases win an id collision, and no external aliases are added.
-///
-/// An external card that names no provider is listed under its worker's, read
-/// from the registered worker by `provider_support::provider_of`: a provider
-/// its spec carries, else the one its address reads as. A card's own provider
-/// comes first. The copy in the list takes the provider, and the registration
-/// is not written. A worker whose spec carries none, at an address that reads
-/// as no provider's, has none to give: its card that names none keeps none,
-/// which the OpenAI shape writes as `self_hosted` still. A worker registered
-/// as an external endpoint carries no provider on its spec today, whatever
-/// its registration declared, so the list reads it by its address alone.
+/// Use `spec.models` because lazy discovery can replace `worker.models()` with one caller's
+/// catalogue. Local cards and aliases win id collisions. Fill only missing providers on copies.
+/// As in admission, `provider_of` uses the worker spec's provider, then its URL. External
+/// endpoint registration omits the spec provider even if declared, leaving only the URL.
+/// If neither card nor worker identifies a provider, OpenAI reports `self_hosted`.
 fn registered_inventory_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = listed_cards(registry);
     for worker in registry.get_all() {
@@ -352,15 +285,12 @@ fn registered_inventory_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     cards
 }
 
-/// The caller's credential: a `Bearer` token (case-insensitive scheme per
-/// RFC 7235) or an Anthropic-style `x-api-key` header.
+/// Accept `Bearer` case-insensitively per RFC 7235, falling back to Anthropic's `x-api-key`.
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| {
-            // The scheme compared on the header's first seven bytes; no
-            // lowercased copy of the whole header.
             let (scheme, token) = h.split_at_checked(7)?;
             scheme
                 .eq_ignore_ascii_case("bearer ")
@@ -374,8 +304,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// The first self-hosted card with id `wanted`, read in place through the
-/// worker's card reader: only the match is copied, no worker's card list.
+/// Copy only the first matching self-hosted card to avoid cloning whole card lists.
 fn self_hosted_card(registry: &WorkerRegistry, wanted: &str) -> Option<ModelCard> {
     let mut card = None;
     for worker in &registry.get_all() {
@@ -396,7 +325,6 @@ fn self_hosted_card(registry: &WorkerRegistry, wanted: &str) -> Option<ModelCard
     card
 }
 
-/// The self-hosted inventory: every model card of every non-external worker.
 fn self_hosted_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     registry
         .get_all()
@@ -406,16 +334,10 @@ fn self_hosted_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
         .collect()
 }
 
-/// The self-hosted inventory as the list presents it: every card, then one
-/// entry per alias (the same card under the alias name), so every name a
-/// client may send is one it can discover; the cards in id order and the
-/// aliases in id order, because the registry's map iterates in no fixed
-/// order (another per process, another after a worker came or went) and a
-/// page cursor names a position that must mean the same on every replica
-/// the client's next request reaches. An alias is listed under the model
-/// the registry resolves it to, and nowhere else: a name that is a
-/// registered model's id, a contested alias's losing declaration or the
-/// reserved wildcard name is never shown as an alias routing does not honour.
+/// List cards first, then their routable aliases so clients can discover each name they can use.
+/// Sort each group by id because registry order varies and cursors must work across replicas.
+/// List an alias only under the model it resolves to. This excludes registered ids, losing
+/// claims to a contested alias and the reserved wildcard.
 fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = self_hosted_cards(registry);
     cards.sort_by(|a, b| a.id.cmp(&b.id));
@@ -439,19 +361,14 @@ fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     cards
 }
 
-/// What an upstream answered `GET /v1/models` with: the page an
-/// Anthropic-shaped upstream served (relayed as it is: its entries' own
-/// `lifecycle` and token limits, the markers of the page the caller's query
-/// asked it for), or the whole inventory of an OpenAI-shaped one as cards,
-/// which the caller's shape lists and pages here.
+/// Relay Anthropic pages with their lifecycle, token limits and page markers intact.
+/// OpenAI lists supply the full inventory for local paging when requested.
 enum UpstreamModels {
     Page(messages::ListModelsResponse),
     Cards(Vec<ModelCard>),
 }
 
-/// The self-hosted inventory as a list in the caller's shape (the page
-/// `page` asks for in the Anthropic shape), or the 503 of an empty one in
-/// the caller's error envelope.
+/// Return 503 for an empty self-hosted inventory, before applying the requested page.
 async fn registry_models_response(
     registry: &WorkerRegistry,
     shape: ModelShape,
@@ -466,13 +383,9 @@ async fn registry_models_response(
     }
 }
 
-/// Fan out to the healthy external upstreams of the caller's API family (the
-/// providers `router` takes) concurrently with the caller's bearer token and
-/// return the first successful model inventory. `page` is a Messages
-/// client's query, asked of the upstream; an OpenAI client has none. An
-/// upstream of another family is not asked: a credential presented in one
-/// family's API never reaches another family's provider. Returns `None` on
-/// total failure.
+/// Try healthy external upstreams concurrently, restricted to providers the caller's `router`
+/// accepts. Use `provider_of` as in admission. Pass the requested page for Messages clients
+/// and `None` for OpenAI. Return the first successful inventory or `None` if all fail.
 async fn fetch_upstream_models(
     registry: &WorkerRegistry,
     client: &reqwest::Client,
@@ -506,7 +419,6 @@ async fn fetch_upstream_models(
         }
     };
 
-    // Fan out concurrently; return the first answer that lists something.
     let mut pending: Vec<_> = unique_urls
         .into_iter()
         .map(|url| {
@@ -530,8 +442,6 @@ async fn fetch_upstream_models(
     None
 }
 
-/// Fetch models from a single upstream endpoint, asked for the page `page`
-/// (a Messages client's query; `None` for an OpenAI client).
 async fn fetch_models_from(
     client: reqwest::Client,
     base_url: String,
@@ -578,15 +488,11 @@ async fn fetch_models_from(
     }
 }
 
-/// The models an upstream's `GET /v1/models` body lists. For a Messages
-/// client (`page` is its query, which the upstream was asked for) a body in
-/// the Messages shape (it carries `has_more`) is the page as the upstream
-/// served it: an empty page answers a query that narrows the list (a cursor
-/// at the end, a lifecycle nothing has), an empty inventory nothing; a body
-/// in that shape the contract's entries cannot be read from is an upstream
-/// failure, never the whole inventory to page a second time. Any other body
-/// lists the cards of its `data[].id`, an OpenAI-shaped list being the whole
-/// inventory; `None` when it lists nothing.
+/// For a Messages client, a boolean `has_more` marks a page. A page that fails to deserialize
+/// is an upstream failure. Never page it again. Accept an empty page only for a cursor or
+/// `lifecycle` filter, never for `limit` alone.
+/// For other bodies or OpenAI clients, read `data[].id` as the full inventory or return
+/// `None` if there are no usable ids.
 fn upstream_models(
     json: &Value,
     provider: Option<ProviderType>,

@@ -5,6 +5,7 @@ use openai_protocol::{
 use tonic::Request;
 use tracing::{debug, warn};
 
+pub use crate::abort_on_drop::RANKED_LOGPROBS_HEADER;
 use crate::{
     channel::Channel,
     framed::{call_with_frames, vllm_frames},
@@ -489,7 +490,7 @@ impl VllmEngineClient {
                 warn!("Failed to inject trace context: {}", e);
             }
             let (metadata, _extensions, ()) = carrier.into_parts();
-            let stream = call_with_frames::<Box<proto::GenerateResponse>>(
+            let response = call_with_frames::<Box<proto::GenerateResponse>>(
                 self.channel(),
                 "/vllm.grpc.engine.VllmEngine/Generate",
                 metadata.into_headers(),
@@ -497,7 +498,7 @@ impl VllmEngineClient {
                 None,
             )
             .await?;
-            Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
+            Ok(AbortOnDropStream::new(response, request_id, self.clone()))
         }
     }
 }

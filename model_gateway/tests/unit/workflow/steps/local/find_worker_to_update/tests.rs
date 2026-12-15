@@ -51,11 +51,140 @@ async fn a_queued_key_is_refused_for_a_worker_that_became_grpc() {
     let error = find_with_key(ConnectionMode::Grpc)
         .await
         .expect_err("refused");
-    assert!(error.to_string().contains("authenticated TLS"), "{error}");
+    assert!(
+        error.to_string().contains("explicit grpc:// URL"),
+        "{error}"
+    );
     assert!(!error.to_string().contains("worker-key"));
     find_with_key(ConnectionMode::Http)
         .await
         .expect("an HTTP worker takes the key");
+}
+
+#[tokio::test]
+async fn a_key_patch_checks_the_same_addresses_as_the_rebuild() {
+    use openai_protocol::worker::WorkerSpec;
+    use smg_worker::jobs::queue::testing::QueueTest;
+
+    use crate::{
+        app_context::testing::create_test_app_context,
+        workflow::steps::create_worker_update_workflow_data,
+    };
+
+    let grpc = "grpc://encoder:50051";
+    let bare = "encoder:50051";
+    for (original, dial, key, allowed) in [
+        (grpc, grpc, "new-key", true),
+        (bare, grpc, "new-key", false),
+        (grpc, bare, "new-key", false),
+        (bare, grpc, "", true),
+        (grpc, bare, "", true),
+    ] {
+        let app = create_test_app_context();
+        let (queue, mut next) = QueueTest::recording(&app);
+        app.worker_job_queue.set(queue).expect("empty queue");
+        let mut spec = WorkerSpec::new(format!("{grpc}@1"));
+        spec.dp_rank = Some(1);
+        spec.dp_size = Some(2);
+        spec.dp_base_url = Some(dial.to_owned());
+        let worker = BasicWorkerBuilder::from_spec(spec)
+            .connection_mode(ConnectionMode::Grpc)
+            .discovery_api_key(original, "")
+            .build();
+        let id = app
+            .worker_registry
+            .register(Arc::new(worker))
+            .expect("rank");
+        let patch: WorkerUpdateRequest =
+            serde_json::from_value(serde_json::json!({"api_key": key})).expect("PATCH");
+        let queued = app
+            .worker_service
+            .update_worker(id.as_str(), patch.clone())
+            .await;
+        assert_eq!(
+            next().is_some(),
+            allowed,
+            "original={original}, dial={dial}"
+        );
+        let data = create_worker_update_workflow_data(
+            grpc.to_owned(),
+            patch,
+            Arc::clone(&app),
+            WorkerJobAsker::Api,
+        );
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let found = FindWorkerToUpdateStep.execute(&mut ctx).await;
+        if allowed {
+            queued.expect("accepted for queuing");
+            found.expect("accepted for rebuilding");
+        } else {
+            for error in [
+                queued.expect_err("queue").to_string(),
+                found.expect_err("apply").to_string(),
+            ] {
+                assert!(error.contains("explicit grpc:// URL"), "{error}");
+                assert!(!error.contains("new-key"));
+            }
+            assert!(ctx.data.workers_to_update.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_queued_key_must_fit_a_grpc_header_before_any_rank_is_rebuilt() {
+    use smg_worker::worker::{RuntimeType, WorkerStatus, WorkerType};
+
+    use crate::workflow::steps::{create_worker_update_workflow_data, UpdateWorkerPropertiesStep};
+
+    let url = "grpc://encoder:50051";
+    let registry = Arc::new(WorkerRegistry::new());
+    let ids = [0, 1].map(|rank| {
+        let encoder = BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .worker_type(WorkerType::Encode)
+            .dp_config(rank, 2)
+            .status(WorkerStatus::Ready)
+            .api_key("working")
+            .build();
+        registry.register(Arc::new(encoder)).expect("rank")
+    });
+    let app = app_context_for_tests(
+        RouterConfig::builder().build_unchecked(),
+        Arc::clone(&registry),
+    );
+    for (key, valid, expected) in [
+        ("replacement ", false, Some("working")),
+        ("replacement\n", false, Some("working")),
+        ("rotated", true, Some("rotated")),
+        ("", true, None),
+    ] {
+        let update = serde_json::from_value(serde_json::json!({"api_key": key})).expect("PATCH");
+        let data = create_worker_update_workflow_data(
+            url.to_owned(),
+            update,
+            Arc::clone(&app),
+            WorkerJobAsker::Api,
+        );
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let result = async {
+            FindWorkerToUpdateStep.execute(&mut ctx).await?;
+            UpdateWorkerPropertiesStep.execute(&mut ctx).await
+        }
+        .await;
+        for id in &ids {
+            let worker = registry.get(id).expect("registered");
+            assert_eq!(worker.api_key().map(String::as_str), expected);
+            assert_eq!(worker.status(), WorkerStatus::Ready);
+        }
+        if valid {
+            result.expect("the key can be sent or cleared");
+        } else {
+            let error = result.expect_err("a malformed key must stop the update");
+            assert!(error.to_string().contains("gRPC header"), "{error}");
+            assert!(!error.to_string().contains("replacement"));
+        }
+    }
 }
 
 /// A handle found before a same-URL replacement shares its revision with the replacement, so

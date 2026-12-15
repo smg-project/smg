@@ -56,10 +56,14 @@ pub(super) const USER: &str = control!("<｜User｜>");
 pub(super) const ASSISTANT: &str = control!("<｜Assistant｜>");
 pub(super) const LATEST_REMINDER: &str = control!("<｜latest_reminder｜>");
 
-/// The grounding tokens of the V4 family. Their spellings in an assistant
-/// message's content or reasoning are the one place the family's reference
-/// library turns request text into control tokens (a vision model's earlier
-/// answer quotes them); every other spelling there stays text.
+/// The grounding tokens of the V4 family. The renderer makes them control
+/// tokens only in an assistant message's content or reasoning (a vision
+/// model's earlier answer quotes them), as the family's reference library
+/// says. Everywhere else they stay text, a tool call's parameters included.
+/// vLLM's port does both the same way. DeepSeek's official API keeps them
+/// text in parameters, content and reasoning alike, and
+/// DeepSeek-V4.1-Flash-1214's own encoder makes them control tokens in all
+/// three.
 const GROUNDING_TOKENS: [&str; 8] = [
     "<｜ref｜>",
     "<｜/ref｜>",
@@ -475,12 +479,16 @@ pub(super) fn push_arguments_dsml(out: &mut String, arguments: &Value, tags: &Ds
             Value::String(text) => ("true", Cow::Borrowed(text.as_str())),
             other => ("false", Cow::Owned(to_json(other))),
         };
+        // The parse above makes a mark a client escaped in JSON text (`\ufdd0`) a
+        // character after the request's marks were stripped: strip it here, so that
+        // only the renderer's own marks reach the prompt.
+        let (key, value_str) = (marks::strip(key), marks::strip(&value_str));
         out.extend([
             "<",
             DSML,
             tags.parameter,
             " name=\"",
-            key,
+            &*key,
             "\" string=\"",
             is_str,
             "\">",

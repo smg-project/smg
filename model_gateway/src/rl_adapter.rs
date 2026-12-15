@@ -1,5 +1,4 @@
-//! Glue between the RL control plane crate and the gateway registry. This
-//! file is the whole of coupling touchpoint (a); see `crates/rl/COUPLING.md`.
+//! RL control plane access to the gateway registry (surface (a) in `crates/rl/COUPLING.md`).
 
 use std::{
     collections::HashMap,
@@ -32,22 +31,16 @@ use crate::{
 /// Label an engine (or an operator) sets to name the worker's RL control app.
 pub const CONTROL_URL_LABEL: &str = "rl.control_url";
 
-/// Cached entry for a gRPC/ZMQ control client slot, or the TLS generation and
-/// error string from the last failed build so a later reload retries it.
+/// Retry a cached build failure on the next lookup after the TLS generation advances.
 type ControlClientEntry = Result<Arc<LazyHttpClient>, (u64, String)>;
 
-/// Read-only registry view for the RL crate.
+/// Read-only RL view. gRPC and ZMQ workers hold no HTTP control client of their own. The cache
+/// holds weak references, so retain `LazyHttpClient` slots to keep pools warm even without an
+/// HTTP worker on the same config. Slots refresh lazily after `WorkerHttpClientCache::reload_tls`.
 pub struct RegistryRlView {
     registry: Arc<WorkerRegistry>,
     client_cache: Arc<WorkerHttpClientCache>,
-    /// Hot-reloadable control client slots for gRPC and ZMQ workers, by pool
-    /// config. The gateway cache holds weak entries that live only while some
-    /// HTTP worker uses the same config, and these workers hold no client of
-    /// their own, so storing cache-backed [`LazyHttpClient`] slots keeps each
-    /// shared pool warm while lazily swapping to new TLS credentials on
-    /// [`WorkerHttpClientCache::reload_tls`]. A failed build records the TLS
-    /// generation it failed at so a subsequent reload retries automatically.
-    /// Pruned in [`RlWorkerView::list`] to the configs still registered.
+    /// `RlWorkerView::list` prunes slots for pools no registered gRPC or ZMQ worker needs.
     control_clients: Mutex<HashMap<HttpPoolConfig, ControlClientEntry>>,
 }
 
@@ -93,7 +86,6 @@ impl RegistryRlView {
         }
     }
 
-    /// Drop the handles no registered gRPC or ZMQ worker needs anymore.
     fn prune_control_clients(&self, workers: &[Arc<dyn Worker>]) {
         let mut clients = self
             .control_clients
@@ -106,16 +98,10 @@ impl RegistryRlView {
         });
     }
 
-    /// Where control calls for `worker` go and which client carries them.
-    ///
-    /// HTTP workers are controlled through themselves, with the client the
-    /// gateway negotiated for them. Discovery keeps the canonical
-    /// `worker.base_url()` as `control_url`; when the worker dials an
-    /// SNI-rewritten origin (`http_base_url() != base_url()`), the SNI origin
-    /// rides separately in `control_dial_url` for the gateway's pinned proxy
-    /// client. Other transports need an advertised or operator-supplied
-    /// `rl.control_url`, resolved against the worker's own host, and use the
-    /// shared control client for their pool config.
+    /// For HTTP, keep `base_url()` as the discovery `control_url` and use the negotiated client.
+    /// When SNI rewrites the origin, pass the differing `http_base_url()` as `control_dial_url`
+    /// for the pinned proxy client. Other transports need an engine or operator `rl.control_url`
+    /// for HTTP control via the shared pool. Try to resolve wildcard hosts against the worker.
     fn control_endpoint(
         &self,
         worker: &Arc<dyn Worker>,
@@ -157,13 +143,9 @@ impl RegistryRlView {
         let id = self.registry.get_id_by_url(worker.url())?;
         let spec = &worker.metadata().spec;
         let (control_url, control_dial_url, control_client) = self.control_endpoint(worker);
-        // A TokenSpeed engine on the direct ZMQ lane takes the RL routes as
-        // control calls on the worker's own connection, when its handshake
-        // declared the control reply: a connected engine that declared none
-        // has no call to take (its wire carries generate and abort only), so
-        // discovery reports it without and a call answers as for a worker
-        // without a control endpoint. An engine still handshaking is taken
-        // at its word until it lands.
+        // Assume direct TokenSpeed ZMQ control until the handshake completes. Without a declared
+        // control reply the wire carries only generate and abort. Discovery then omits engine
+        // calls, so a worker without a control URL has no control endpoint.
         let control_calls = (*worker.connection_mode() == ConnectionMode::Zmq
             && spec.runtime_type == RuntimeType::TokenSpeed
             && connected_backend_client(worker.as_ref()).is_none_or(|client| {
@@ -195,9 +177,7 @@ impl RegistryRlView {
     }
 }
 
-/// The RL routes as control calls on a direct-ZMQ worker's own engine
-/// connection, reached through the worker when a call is made (it may still
-/// be handshaking when the registry is read).
+/// Look up the direct ZMQ connection at call time because discovery may precede the handshake.
 struct EngineConnectionControl {
     worker: Arc<dyn Worker>,
 }
@@ -237,8 +217,7 @@ impl RlControlCalls for EngineConnectionControl {
             Err(status) if status.code() == tonic::Code::DeadlineExceeded => {
                 Err(CallFailure::Timeout)
             }
-            // The wire carries no control calls (declared at the handshake):
-            // not a failure of a reachable engine, the route's 422.
+            // Missing wire support maps to HTTP 422, distinct from a reachable engine's failure.
             Err(status) if status.code() == tonic::Code::Unimplemented => {
                 Err(CallFailure::Unsupported(status.message().to_string()))
             }
@@ -261,8 +240,7 @@ impl RlWorkerView for RegistryRlView {
     }
 }
 
-/// Build the RL state when `config.rl.enabled`; `None` otherwise, so the
-/// disabled path constructs nothing.
+/// Returns `None` without constructing RL state when `config.rl.enabled` is false.
 pub fn build_rl_state(
     registry: &Arc<WorkerRegistry>,
     client_cache: &Arc<WorkerHttpClientCache>,
