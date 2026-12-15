@@ -412,17 +412,20 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_v4_maps_reasoning_effort_like_the_engine() {
-        // The engine's mapping of the kwarg: `max` the top level, `low`/`minimal`/
-        // `medium` the bottom one (no prefix), everything else `high`; the
-        // top-level field counts the same as the kwarg.
+    fn deepseek_v4_maps_reasoning_effort_as_deepseeks_api_does() {
+        // DeepSeek's API's reading of the effort: `max` the top level, `high`
+        // and its compatibility names `medium` and `xhigh` the "Absolute
+        // maximum" prompt, `low` and its compatibility name `minimal` the
+        // bottom one (no prefix); the top-level field counts the same as the
+        // kwarg (https://api-docs.deepseek.com/api/create-chat-completion/).
         let (_tmp, tok) = write_dir(Some(&["DeepseekV4ForCausalLM"]));
         let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
         for (effort, prefix) in [
             ("max", Some(V4_MAX_PREFIX)),
+            ("ultra", Some(V4_MAX_PREFIX)),
             ("high", Some(V4_HIGH_PREFIX)),
             ("xhigh", Some(V4_HIGH_PREFIX)),
-            ("medium", None),
+            ("medium", Some(V4_HIGH_PREFIX)),
             ("minimal", None),
             ("low", None),
         ] {
@@ -526,7 +529,7 @@ mod tests {
             let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
             assert_eq!(
                 tokenizer.native_reasoning_effort_values(),
-                &["low", "high", "max"],
+                &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
                 "{name}"
             );
             assert!(
@@ -567,16 +570,44 @@ mod tests {
     }
 
     #[test]
-    fn merged_public_effort_levels_render_thinking_without_a_prefix() {
-        // `medium` and `minimal` are the bottom level to the engine: thinking
-        // mode, no effort prompt.
+    fn the_apis_compatibility_names_render_the_levels_it_maps_them_to() {
+        // DeepSeek's API accepts `minimal` as `low` (thinking mode, no effort
+        // prompt) and `medium` and `xhigh` as `high`.
         let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Flash-0731", None);
         let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
-        for effort in ["medium", "minimal"] {
+        let out = render_with_native_effort(&tokenizer, "minimal").unwrap();
+        assert!(!out.contains("Reasoning Effort:"), "{out}");
+        assert!(out.ends_with("<think>"), "{out}");
+        for effort in ["medium", "xhigh"] {
             let out = render_with_native_effort(&tokenizer, effort).unwrap();
-            assert!(!out.contains("Reasoning Effort:"), "{effort}: {out}");
+            assert!(
+                out.contains(V4_HIGH_PREFIX) && !out.contains(V4_MAX_PREFIX),
+                "{effort}: {out}"
+            );
             assert!(out.ends_with("<think>"), "{effort}: {out}");
         }
+    }
+
+    #[test]
+    fn a_v4_effort_the_api_does_not_accept_is_refused() {
+        // Anything but `none` and the six level names is refused, as the API
+        // refuses it; before, an unknown name rendered the `high` prompt.
+        let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Flash-0731", None);
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        for effort in ["turbo", "37", "High"] {
+            let err = render_with_native_effort(&tokenizer, effort).unwrap_err();
+            assert!(
+                err.to_string().contains("reasoning_effort invalid"),
+                "{effort}: {err}"
+            );
+        }
+        let messages = vec![json!({ "role": "user", "content": "Hello" })];
+        let kwargs = HashMap::from([("reasoning_effort".to_string(), json!(37))]);
+        let params = ChatTemplateParams {
+            template_kwargs: Some(&kwargs),
+            ..Default::default()
+        };
+        assert!(tokenizer.apply_chat_template(&messages, params).is_err());
     }
 
     #[test]
@@ -672,84 +703,33 @@ DEFAULT_REASONING_EFFORT = "high""#;
         )
     }
 
-    /// `medium` renders the budget the checkpoint's own chat template writes
-    /// for it, read when the model directory loads: 75 here, where a directory
-    /// without the template renders the effort table's 62.
+    /// `medium` renders `high`'s budget, as DeepSeek's API maps it, whatever
+    /// the checkpoint's chat template writes for it: DeepSeek-V4.1-Flash's
+    /// template writes 62, its 1017 and 1214 releases' 75, and the encoder
+    /// renders the prompt either way, the template unread.
     #[test]
-    fn v41_medium_renders_the_budget_of_the_checkpoints_chat_template() {
+    fn v41_medium_renders_highs_budget_whatever_the_chat_template_writes() {
         let kwargs = HashMap::from([("reasoning_effort".to_string(), json!("medium"))]);
-        let (tmp, tok) = write_v41_model_dir(None);
-        fs::write(
-            tmp.path().join("chat_template.jinja"),
-            "{%- set effort_map = {'low': 50, 'medium': 75, 'high': 75, 'max': 100} -%}\
-             {%- set effort = reasoning_effort if reasoning_effort is defined else 'high' -%}\
-             {%- set budget = effort_map[effort] if effort is string else effort -%}\
-             Reasoning Effort: {{ budget }} (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
-             {%- for m in messages -%}{{ m.content }}{%- endfor -%}",
-        )
-        .unwrap();
-        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
-        let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
-        assert!(out.contains("Reasoning Effort: 75 (range"), "{out}");
-
-        let (_tmp, tok) = write_v41_model_dir(None);
-        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
-        let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
-        assert!(out.contains("Reasoning Effort: 62 (range"), "{out}");
-    }
-
-    /// A request with tools renders `medium` as the budget of the checkpoint's
-    /// template for tools (`tool_use` in `tokenizer_config.json`), the one such
-    /// a request would render through, here one that writes it only when tools
-    /// are declared; a request without tools, the default's; one with an empty
-    /// tool list, which renders through the template for tools and fails its
-    /// `{% if tools %}`, the effort table's 62.
-    #[test]
-    fn v41_medium_with_tools_renders_the_budget_of_the_template_for_tools() {
-        let template = |medium: u8| {
-            format!(
-                "{{%- set budget = {{'medium': {medium}}}[reasoning_effort] -%}}\
-                 Reasoning Effort: {{{{ budget }}}} (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
-                 {{%- for m in messages -%}}{{{{ m.content }}}}{{%- endfor -%}}"
-            )
-        };
-        let (tmp, tok) = write_v41_model_dir(None);
-        let config = json!({"chat_template": [
-            {"name": "default", "template": template(75)},
-            {"name": "tool_use", "template": format!("{{%- if tools -%}}{}{{%- endif -%}}", template(40))},
-        ]});
-        fs::write(tmp.path().join("tokenizer_config.json"), config.to_string()).unwrap();
-        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
-        let kwargs = HashMap::from([("reasoning_effort".to_string(), json!("medium"))]);
-        let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
-        assert!(out.contains("Reasoning Effort: 75 (range"), "{out}");
-        let tools = [json!({"type": "function", "function": {
-            "name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}
-        }})];
-        let out = tokenizer
-            .apply_chat_template(
-                &[json!({"role": "user", "content": "q"})],
-                ChatTemplateParams {
-                    add_generation_prompt: true,
-                    template_kwargs: Some(&kwargs),
-                    tools: Some(&tools),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert!(out.contains("Reasoning Effort: 40 (range"), "{out}");
-        let out = tokenizer
-            .apply_chat_template(
-                &[json!({"role": "user", "content": "q"})],
-                ChatTemplateParams {
-                    add_generation_prompt: true,
-                    template_kwargs: Some(&kwargs),
-                    tools: Some(&[]),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert!(out.contains("Reasoning Effort: 62 (range"), "{out}");
+        for template_medium in [Some(62), Some(75), None] {
+            let (tmp, tok) = write_v41_model_dir(None);
+            if let Some(medium) = template_medium {
+                fs::write(
+                    tmp.path().join("chat_template.jinja"),
+                    format!(
+                        "{{%- set effort_map = {{'low': 50, 'medium': {medium}, 'high': 75, 'max': 100}} -%}}\
+                         Reasoning Effort: {{{{ effort_map[reasoning_effort] }}}} (range 1-100, the higher the value, the more thorough the reasoning)\n\n\
+                         {{%- for m in messages -%}}{{{{ m.content }}}}{{%- endfor -%}}"
+                    ),
+                )
+                .unwrap();
+            }
+            let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+            let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
+            assert!(
+                out.contains("Reasoning Effort: 75 (range") && out.ends_with("<think>"),
+                "{template_medium:?}: {out}"
+            );
+        }
     }
 
     #[test]
@@ -759,8 +739,9 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert_eq!(tokenizer.thinking_toggle(), ThinkingToggle::DefaultOn);
         assert_eq!(
             tokenizer.native_reasoning_effort_values(),
-            &["low", "medium", "high", "xhigh", "max"]
+            &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
         );
+        assert_eq!(tokenizer.native_reasoning_effort_off_values(), &["none"]);
         assert!(tokenizer.think_in_prefill());
         let out = tokenizer
             .apply_chat_template(
@@ -809,16 +790,18 @@ DEFAULT_REASONING_EFFORT = "high""#;
         // The checkpoint's own encoder decides the budgets: its first
         // published table, the rescaled one, and, without an encoder (a
         // tokenizer directory streamed from a worker carries none), the
-        // rescaled table the checkpoint carries today. `xhigh` stays a
-        // native word of the renderer and renders `high`'s budget where the
-        // table has none of its own; `medium`, the chat template's own
-        // level, renders its 62 under the rescaled table and `high`'s budget
-        // under the first encoder, which has none for it.
+        // rescaled table the checkpoint carries today. The names DeepSeek's
+        // API accepts for compatibility render the level it maps them to under
+        // both: `minimal` `low`'s budget, `medium` and `xhigh` `high`'s (the
+        // first encoder's own `xhigh` included, as a DeepSeek profile aliases
+        // it before the renderer sees it).
         let original = [
             ("low", 25),
             ("high", 50),
-            ("xhigh", 75),
+            ("xhigh", 50),
             ("max", 100),
+            ("ultra", 100),
+            ("minimal", 25),
             ("medium", 50),
         ];
         let rescaled = [
@@ -826,7 +809,9 @@ DEFAULT_REASONING_EFFORT = "high""#;
             ("high", 75),
             ("xhigh", 75),
             ("max", 100),
-            ("medium", 62),
+            ("ultra", 100),
+            ("minimal", 50),
+            ("medium", 75),
         ];
         for (encoder, expected) in [
             (Some(V41_ORIGINAL_ENCODER_SNIPPET), original),
@@ -919,7 +904,7 @@ DEFAULT_REASONING_EFFORT = "high""#;
                 .to_string();
             assert_eq!(
                 err,
-                format!("DeepSeek V4.1 reasoning_effort invalid: Invalid reasoning effort `{bad}`: expected an integer within [1, 100] or one of low, medium, high, xhigh, max"),
+                format!("DeepSeek V4.1 reasoning_effort invalid: Invalid reasoning effort `{bad}`: expected an integer within [1, 100] or one of minimal, low, medium, high, xhigh, max, ultra"),
                 "{bad:?}"
             );
         }
@@ -942,27 +927,34 @@ DEFAULT_REASONING_EFFORT = "high""#;
     }
 
     #[test]
-    fn v41_reasoning_effort_minimal_renders_chat_mode_like_none() {
-        // `minimal` is the other spelling of the gateway's thinking switch
-        // (`thinking_from_reasoning_effort` maps both to off); the reference
-        // encoder knows neither, so the shim short-circuits both.
+    fn v41_reasoning_effort_minimal_thinks_at_lows_budget() {
+        // DeepSeek's API accepts `minimal` as `low`: thinking mode at `low`'s
+        // budget, where `none` is chat mode. Before, `minimal` rendered chat
+        // mode like `none`.
         let (_tmp, tokenizer) = v41_tokenizer();
         let none_kw = HashMap::from([("reasoning_effort".to_string(), json!("none"))]);
         let minimal_kw = HashMap::from([("reasoning_effort".to_string(), json!("minimal"))]);
+        let low_kw = HashMap::from([("reasoning_effort".to_string(), json!("low"))]);
         let off = render_v41_turn(&tokenizer, Some(&none_kw), None).unwrap();
-        assert_eq!(
-            render_v41_turn(&tokenizer, Some(&minimal_kw), None).unwrap(),
-            off
-        );
         assert!(off.ends_with(V41_CHAT_TAIL), "{off}");
-        // An explicit toggle wins over `minimal` exactly as it wins over `none`.
+        let minimal = render_v41_turn(&tokenizer, Some(&minimal_kw), None).unwrap();
+        assert_eq!(
+            minimal,
+            render_v41_turn(&tokenizer, Some(&low_kw), None).unwrap()
+        );
+        assert!(minimal.ends_with(V41_THINKING_TAIL), "{minimal}");
+        assert!(minimal.contains("Reasoning Effort: 50 (range"), "{minimal}");
+        // The protocol's own reading of `minimal` (thinking off, from
+        // `thinking_from_reasoning_effort`) does not override the effort's.
+        let out = render_v41_turn(&tokenizer, Some(&minimal_kw), Some(false)).unwrap();
+        assert_eq!(out, minimal);
+        // An explicit template toggle still wins over the effort.
         let kw = HashMap::from([
             ("reasoning_effort".to_string(), json!("minimal")),
-            ("thinking".to_string(), json!(true)),
+            ("thinking".to_string(), json!(false)),
         ]);
         let out = render_v41_turn(&tokenizer, Some(&kw), None).unwrap();
-        assert!(out.ends_with(V41_THINKING_TAIL), "{out}");
-        assert!(out.contains("Reasoning Effort: 75 (range"), "{out}");
+        assert!(out.ends_with(V41_CHAT_TAIL), "{out}");
     }
 
     #[test]
@@ -1298,7 +1290,8 @@ DEFAULT_REASONING_EFFORT = "high""#;
         use openai_protocol::{chat::ChatCompletionRequest, validated::Normalizable};
         let (_tmp, tokenizer) = v41_tokenizer();
         for (effort, budget) in [
-            (json!("medium"), 62),
+            (json!("minimal"), 50),
+            (json!("medium"), 75),
             (json!("xhigh"), 75),
             (json!(42), 42),
             (json!(1), 1),

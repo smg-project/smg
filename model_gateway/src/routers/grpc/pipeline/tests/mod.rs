@@ -3175,11 +3175,13 @@ async fn deepseek_v41_invalid_effort_is_a_bad_request() {
     assert!(ids.is_empty(), "nothing must reach the worker");
 }
 
-/// `medium` is a level of the checkpoint's own chat template (budget
-/// 62): the top-level field and the template kwarg both render it
-/// instead of refusing the request.
+/// The names DeepSeek's API accepts for compatibility render the level it
+/// maps them to, through the whole chat path, under a served name that
+/// selects no DeepSeek profile: `medium` and `xhigh` `high`'s budget (75),
+/// `minimal` thinking at `low`'s (50), the top-level field and the template
+/// kwarg alike (https://api-docs.deepseek.com/api/create-chat-completion/).
 #[tokio::test]
-async fn deepseek_v41_medium_effort_renders_the_checkpoints_budget() {
+async fn deepseek_v41_compatibility_efforts_render_the_level_the_api_maps_them_to() {
     let Some(dir) = deepseek_v41_model_dir().await else {
         skip_no_tokenizer();
         return;
@@ -3190,20 +3192,30 @@ async fn deepseek_v41_medium_effort_renders_the_checkpoints_budget() {
             .expect("utf-8 tokenizer path"),
     )
     .expect("load the DeepSeek-V4.1 tokenizer");
-    for request in [
-        serde_json::json!({
-            "model": MODEL,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "medium",
-            "max_tokens": 1,
-        }),
-        serde_json::json!({
-            "model": MODEL,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"reasoning_effort": "medium"},
-            "max_tokens": 1,
-        }),
-    ] {
+    let requests = ["medium", "xhigh", "minimal"]
+        .into_iter()
+        .flat_map(|effort| {
+            [
+                serde_json::json!({
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "reasoning_effort": effort,
+                    "max_tokens": 1,
+                }),
+                serde_json::json!({
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "chat_template_kwargs": {"reasoning_effort": effort},
+                    "max_tokens": 1,
+                }),
+            ]
+        });
+    for request in requests {
+        let budget = if request.to_string().contains("minimal") {
+            50
+        } else {
+            75
+        };
         let (status, body, ids, _) = v41_run_chat(&dir, request.clone(), false).await;
         assert_eq!(
             status,
@@ -3213,7 +3225,8 @@ async fn deepseek_v41_medium_effort_renders_the_checkpoints_budget() {
         );
         let prompt = tokenizer.decode(&ids[0], false).expect("decode the prompt");
         assert!(
-            prompt.contains("Reasoning Effort: 62 (range"),
+            prompt.contains(&format!("Reasoning Effort: {budget} (range"))
+                && prompt.ends_with("<think>"),
             "{request}: {prompt}"
         );
     }

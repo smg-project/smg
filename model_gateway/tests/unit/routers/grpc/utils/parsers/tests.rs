@@ -349,7 +349,10 @@ fn v41_like() -> llm_tokenizer::MockTokenizer {
     llm_tokenizer::MockTokenizer::new()
         .with_thinking_toggle(ThinkingToggle::DefaultOn)
         .with_thinking_key_name(ThinkingKeyName::Thinking)
-        .with_native_reasoning_effort_values(&["low", "high", "xhigh", "max"])
+        .with_native_reasoning_effort_values(&[
+            "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ])
+        .with_native_reasoning_effort_off_values(&["none"])
         .with_renderer_capabilities(llm_tokenizer::traits::RendererCapabilities {
             media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
             enable_thinking_alias: true,
@@ -830,11 +833,27 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         ),
         Some(true)
     );
+    // Every value V4.1's encoder takes thinks, as DeepSeek's API reads it:
+    // `medium` and `minimal` (its compatibility names) and an integer budget
+    // alike; only `none` switches thinking off.
+    for effort in ["medium", "minimal", "42"] {
+        assert_eq!(
+            resolve_user_thinking(
+                None,
+                Some(effort),
+                Some(false),
+                &v41,
+                ProviderProfile::Generic
+            ),
+            Some(true),
+            "{effort}"
+        );
+    }
     assert_eq!(
         resolve_user_thinking(
             None,
-            Some("medium"),
-            Some(false),
+            Some("none"),
+            Some(true),
             &v41,
             ProviderProfile::Generic
         ),
@@ -863,6 +882,73 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         &request(serde_json::json!({"effort": "high"})),
         &v41
     ));
+}
+
+/// DeepSeek-V4.1's parser is armed from the decision the prompt was
+/// rendered with, under a served name that selects no DeepSeek profile:
+/// `none` switches thinking off, every value the encoder takes (an
+/// integer budget and the API's compatibility names included) switches it
+/// on ahead of the typed toggle, and an explicit template toggle wins.
+#[test]
+fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"q":1},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let armed_like_the_prompt = |fields: Value| -> bool {
+        let mut body = serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let request: ChatCompletionRequest = serde_json::from_value(body).expect("chat request");
+        let prompt = process_chat_messages(&request, &tokenizer, None)
+            .expect("render")
+            .text;
+        let opens_think = prompt.ends_with("<think>");
+        assert!(opens_think || prompt.ends_with("</think>"), "{prompt}");
+        assert_eq!(
+            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            opens_think,
+            "{fields}: prompt {prompt:?}"
+        );
+        opens_think
+    };
+    for effort in [
+        serde_json::json!(42),
+        serde_json::json!("minimal"),
+        serde_json::json!("medium"),
+        serde_json::json!("high"),
+    ] {
+        assert!(
+            armed_like_the_prompt(serde_json::json!({
+                "thinking": {"type": "disabled"}, "reasoning_effort": effort
+            })),
+            "{effort}"
+        );
+    }
+    assert!(!armed_like_the_prompt(serde_json::json!({
+        "thinking": {"type": "enabled"}, "reasoning_effort": "none"
+    })));
+    assert!(!armed_like_the_prompt(serde_json::json!({
+        "chat_template_kwargs": {"thinking": false}, "reasoning_effort": 42
+    })));
+    assert!(armed_like_the_prompt(serde_json::json!({})));
 }
 
 /// A K3 directory with a byte-complete stub vocabulary (every byte one
