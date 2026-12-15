@@ -1,20 +1,18 @@
-//! A naming's second read: a naming that fills its cap with holders its
-//! decision's own pass refuses reads once more. The index's lookup reads
-//! within the workers not refused, a tree's match is drawn again among its
-//! other workers, and the holders that pass stand. The cases hold the four
-//! caps a second read holds, its order, what it leaves as made, and the
-//! namings that ask no test: one under its cap, one of a profile with no
-//! sample, one the record of sent prefixes fills, one the public entry
-//! makes, and one behind a pin's answer.
+//! With a pass test, retry once if every holder in a full index sample fails, or if a tree
+//! match exceeds the sample and every drawn holder fails. Read the index again or redraw from
+//! the same tree match, within the request's places and excluding the first draw. Test up to
+//! four more samples' worth without retesting any holder. Keep up to one sample of passing
+//! holders. The first naming stands if any of it passes, the pass cannot answer or none pass.
+//! Classic `holders_at` drops ineligible workers from its deepest draw. If none remain,
+//! `top_group` scans all eligible holders for the deepest ones without the four-sample bound.
+//! Classic `select_matched_candidate` considers every eligible tenant of a tree match.
 
 use std::{cell::Cell, collections::BTreeSet};
 
 use super::*;
 
 impl Bed {
-    /// What a request is named under `kept` as the test its decision's own
-    /// pass asks of a full cap's holders ([`decide_hashed`]), decided by a
-    /// shed. `key` is its entry in the token tree, where its host names one.
+    /// `kept` tests the holders for the decision's own pass. Shed to observe the naming alone.
     fn decide_kept(
         &self,
         facts: &RequestFacts<'_>,
@@ -50,9 +48,7 @@ impl Bed {
         named.expect("rows named")
     }
 
-    /// [`Self::decide_kept`] under a pass that refuses the rows of
-    /// `refused` and keeps every other, and how many times its test was
-    /// asked.
+    /// The count measures calls to the pass test. One call can examine several holders.
     pub(super) fn refusing(
         &self,
         facts: &RequestFacts<'_>,
@@ -70,8 +66,7 @@ impl Bed {
     }
 }
 
-/// Stores the first blocks of `asked` in `index` for each worker of
-/// `held`, a worker's place in the list and its depth in blocks.
+/// `held` pairs each worker's position with its prefix depth in blocks.
 fn held_by(index: &ChainIndex, asked: &PromptHashes, held: &[(usize, usize)]) {
     let hashes = hashes_of(asked);
     for &(at, depth) in held {
@@ -79,14 +74,11 @@ fn held_by(index: &ChainIndex, asked: &PromptHashes, held: &[(usize, usize)]) {
     }
 }
 
-/// A list of eight workers under a sample of `sample`, over an index in
-/// which the workers of `held` hold the first blocks of a prompt of six:
-/// the bed, and the prompt.
+/// Eight workers and a six-block prompt with prefix depths as in `held_by`.
 pub(super) fn refused_bed(sample: u32, held: &[(usize, usize)]) -> (Bed, PromptHashes) {
     refused_bed_of(8, sample, held)
 }
 
-/// [`refused_bed`] over a list of `count` workers.
 pub(super) fn refused_bed_of(
     count: usize,
     sample: u32,
@@ -101,22 +93,10 @@ pub(super) fn refused_bed_of(
     (bed, asked)
 }
 
-/// The rows of a naming's holders.
 pub(super) fn rows_of(named: &Named) -> Vec<u32> {
     named.holders.iter().map(|&(row, _, _)| row).collect()
 }
 
-/// A naming of the index's that fills its cap with holders the pass refuses
-/// reads once more, within the workers not refused. Under a sample of two
-/// the two workers that hold the prompt deepest are refused, and the two
-/// that hold less of it are named. With one of those refused as well, the
-/// one that passes stands alone. The warming rows stand as the first naming
-/// made them.
-///
-/// The classic policy takes its deepest holders among the workers it may
-/// send to. Where none of the deepest is one, it reads every holder that
-/// is (`top_group` and `holders_at` in
-/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_cap_full_of_refused_holders_names_the_holders_behind_them() {
     let (bed, asked) = refused_bed(2, &[(0, 4), (1, 4), (2, 2), (3, 1)]);
@@ -131,10 +111,6 @@ fn a_cap_full_of_refused_holders_names_the_holders_behind_them() {
     assert_eq!((&named.warming, named.thin), (&plain.warming, plain.thin));
 }
 
-/// A naming none of whose holders the pass refuses stands as it was made:
-/// the same rows by the same draw, and its first holder is the one holder
-/// asked. Three workers hold the prompt alike under a sample of two, so a
-/// decision's seed draws the two.
 #[test]
 fn a_naming_no_holder_of_which_is_refused_stands_as_made() {
     let (bed, asked) = refused_bed(2, &[(0, 2), (1, 2), (2, 2)]);
@@ -151,14 +127,7 @@ fn a_naming_no_holder_of_which_is_refused_stands_as_made() {
     assert!(drawn.len() > 1, "the seed draws the two: {drawn:?}");
 }
 
-/// A naming one of whose holders passes stands as it was made. Under a
-/// sample of two the deeper of the two holders named is refused and the
-/// other passes: the index is not read again, the refused row stays named
-/// for the pass to drop, and the holder behind the two is not read.
-///
-/// The classic policy drops a worker it may not send to from the deepest
-/// holders it drew, and keeps the rest of them (`holders_at` in
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// The pass itself drops refused rows when another holder passes.
 #[test]
 fn a_naming_one_holder_of_which_passes_stands_as_made() {
     let (bed, asked) = refused_bed(2, &[(0, 4), (1, 3), (2, 1)]);
@@ -170,9 +139,7 @@ fn a_naming_one_holder_of_which_passes_stands_as_made() {
     assert_eq!(asked_times, 1, "one ask finds the holder that passes");
 }
 
-/// Where the pass refuses every holder, the first naming stands as it was
-/// made: the pass drops its rows itself, or reads them where a soft filter
-/// of it steps aside. Under a sample of one, both holders are refused.
+/// The pass may still use the original rows if a soft filter steps aside.
 #[test]
 fn where_no_holder_passes_the_first_naming_stands() {
     let (bed, asked) = refused_bed(1, &[(0, 4), (1, 2)]);
@@ -184,17 +151,7 @@ fn where_no_holder_passes_the_first_naming_stands() {
     assert_eq!(named, plain);
 }
 
-/// A naming reads four caps more, once, and no further. Under a sample of
-/// one, four refused holders stand ahead of one that passes: the second
-/// read holds it, the last of its four, and names it. With a fifth refused
-/// holder ahead of a sixth that passes, the read ends one short of it, and
-/// the first naming stands: the deepest holder, which the pass refuses.
-/// Either way the test is asked twice, once a read: no holder is asked
-/// twice.
-///
-/// The classic policy has no such bound. Where none of its deepest holders
-/// is a worker it may send to, it reads every holder that is (`top_group`
-/// in `model_gateway/src/policies/cache_aware.rs`).
+/// With a sample of one, the fifth holder is reachable and the sixth is beyond both reads.
 #[test]
 fn a_naming_reads_four_caps_more_and_no_further() {
     let held = [(0, 6), (1, 5), (2, 4), (3, 3), (4, 2), (5, 1)];
@@ -210,15 +167,7 @@ fn a_naming_reads_four_caps_more_and_no_further() {
     assert_eq!(asks, 2, "a read refused whole is asked once");
 }
 
-/// A second read names a deeper holder that passes ahead of a shallower
-/// one: its holders are asked in the lookup's own order, the deepest
-/// first, whatever their order in the list. Under a sample of one the
-/// deepest holder is refused, and of the two behind it that pass the later
-/// in the list holds more of the prompt: it is named, at every seed.
-///
-/// The classic policy ranks the workers it may send to by what each holds
-/// of the request, the deepest first (`top_group` in
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// Use the index's deepest-first order regardless of list position.
 #[test]
 fn a_second_read_names_a_deeper_holder_ahead_of_a_shallower_one() {
     let (bed, asked) = refused_bed(1, &[(0, 6), (1, 2), (2, 4), (3, 1)]);
@@ -229,16 +178,7 @@ fn a_second_read_names_a_deeper_holder_ahead_of_a_shallower_one() {
     }
 }
 
-/// The holders of a second read that pass are named together, a cap of
-/// them at most, wherever they stand in the read. Under a sample of two
-/// the two deepest holders are refused, and so are three of the five
-/// behind them: the two that pass stand third and fifth in the read, a
-/// cap's worth apart, and both are named. With a third holder that passes
-/// behind them, the two deepest of the three stand: the cap.
-///
-/// The classic policy takes every holder of its top group that it may send
-/// to (`top_group` and `holders_at` in
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// Passing holders can fill one sample together even across sample boundaries in the retry.
 #[test]
 fn a_second_read_names_the_holders_that_pass_of_several_caps_together() {
     let held = [(0, 6), (1, 6), (2, 5), (3, 4), (4, 3), (5, 2), (6, 1)];
@@ -252,10 +192,7 @@ fn a_second_read_names_the_holders_that_pass_of_several_caps_together() {
     assert_eq!(named.holders, [(4, 3, 0), (5, 2, 0)], "a cap of them");
 }
 
-/// The holders of one depth are asked in an order of the second read's own
-/// draw. Under a sample of one the deepest holder is refused, and four
-/// workers hold the prompt alike behind it and pass: one of them is named,
-/// and the seed says which.
+/// The second read uses its own seeded draw to break depth ties.
 #[test]
 fn a_second_read_asks_the_holders_of_one_depth_in_a_drawn_order() {
     let (bed, asked) = refused_bed(1, &[(0, 4), (1, 2), (2, 2), (3, 2), (4, 2)]);
@@ -270,8 +207,7 @@ fn a_second_read_asks_the_holders_of_one_depth_in_a_drawn_order() {
     assert!(drawn.len() > 1, "the seed draws the one: {drawn:?}");
 }
 
-/// A naming under its cap asks no test: it hides no holder. One worker
-/// holds the prompt under a sample of two, and the pass refuses it.
+/// An index result below the cap hides no further holder here.
 #[test]
 fn a_naming_under_its_cap_asks_no_test() {
     let (bed, asked) = refused_bed(2, &[(0, 4)]);
@@ -281,9 +217,7 @@ fn a_naming_under_its_cap_asks_no_test() {
     assert_eq!(asked_times, 0);
 }
 
-/// Where the pass alone can say which rows stay, its test answers none,
-/// and the naming stands as made behind that one ask. Under a sample of
-/// one, the deepest holder stays named.
+/// `None` leaves the choice to the pass. It does not mean every holder failed.
 #[test]
 fn a_pass_that_answers_no_test_leaves_the_naming_as_made() {
     let (bed, asked) = refused_bed(1, &[(0, 4), (1, 2)]);
@@ -298,10 +232,6 @@ fn a_pass_that_answers_no_test_leaves_the_naming_as_made() {
     assert_eq!(asked_times.get(), 1);
 }
 
-/// A request held to places reads once more within them. Under a sample of
-/// one the deepest holder among its places is refused: the next one among
-/// them is named, then the one behind that. A deeper holder outside the
-/// places is never named.
 #[test]
 fn a_request_held_to_places_reads_once_more_within_them() {
     let (bed, asked) = refused_bed(1, &[(0, 4), (1, 3), (2, 2), (3, 1)]);
@@ -314,9 +244,7 @@ fn a_request_held_to_places_reads_once_more_within_them() {
     assert_eq!(named.holders, [(3, 1, 0)]);
 }
 
-/// A list of twenty workers under a sample of `sample`, whose host lends a
-/// token tree that holds one prompt for its first `tenants` workers: the
-/// bed, and the prompt's token ids.
+/// The first `tenants` workers share one prompt in the lent token tree.
 pub(super) fn refused_tree(sample: u32, tenants: u32) -> (Bed, Vec<u32>) {
     let (affinity, _tree) = lending(false);
     let bed = Bed::new(affinity, sampled(sample), 20);
@@ -327,9 +255,7 @@ pub(super) fn refused_tree(sample: u32, tenants: u32) -> (Bed, Vec<u32>) {
     (bed, asked)
 }
 
-/// The rows a request of `asked` is named inside the lent tree under
-/// `seed`: with no test, and under a pass that refuses the rows of
-/// `refused`, with how many times its test was asked.
+/// Use the same seed for the untested draw and the draw with `refusing`.
 fn drawn_in_tree(bed: &Bed, asked: &[u32], seed: u64, refused: &[u32]) -> (Named, Named, u32) {
     let hashes = hashed(asked);
     let facts = request(&hashes, seed, NOW);
@@ -339,17 +265,7 @@ fn drawn_in_tree(bed: &Bed, asked: &[u32], seed: u64, refused: &[u32]) -> (Named
     (plain.expect("rows named"), named, asked_times)
 }
 
-/// A tree's match that names more workers than the sample is a draw of
-/// them, and behind a draw full of holders the pass refuses one more draw
-/// is made among the match's other workers. Eight workers hold the prompt
-/// in the lent tree under a sample of four, and the pass keeps two of them.
-/// Whatever the seed, one of the two is named. Where the first draw held
-/// neither, the two alone stand. Where it held one, it stands as made. The
-/// match's own two numbers stand either way.
-///
-/// The classic policy takes every tenant of a match that it may send to
-/// (`select_matched_candidate` in
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// A redraw may change the workers but must preserve both counts of the tree match.
 #[test]
 fn a_trees_draw_full_of_refused_holders_is_made_again() {
     let (bed, asked) = refused_tree(4, 8);
@@ -370,9 +286,7 @@ fn a_trees_draw_full_of_refused_holders_is_made_again() {
     assert!(again > 0 && as_made > 0, "both kinds: {again}, {as_made}");
 }
 
-/// A tree's match within the sample asks no test: every worker it found is
-/// named. A draw every holder of which the pass refuses stands as it was
-/// first made.
+/// Even at the exact cap, the tree has named every matching worker, so no test is needed.
 #[test]
 fn a_trees_match_within_the_sample_asks_no_test() {
     let (bed, asked) = refused_tree(4, 4);
@@ -387,12 +301,6 @@ fn a_trees_match_within_the_sample_asks_no_test() {
     }
 }
 
-/// A tree's second draw holds four caps, and no further. Under a sample of
-/// one, five workers hold the prompt and the pass keeps one: the first draw
-/// and the four of the second read all five, so that worker is named at
-/// every seed, behind two asks at most. Of six workers with one kept, a
-/// seed whose two draws miss it leaves the first draw standing, a worker
-/// the pass refuses.
 #[test]
 fn a_trees_second_draw_holds_four_caps() {
     let (bed, asked) = refused_tree(1, 5);
@@ -415,15 +323,7 @@ fn a_trees_second_draw_holds_four_caps() {
     assert!(found > 0 && missed > 0, "both kinds: {found}, {missed}");
 }
 
-/// A tree's second draw names a cap of the holders that pass, wherever
-/// they stand in it, in an order of its own draw. Ten workers hold the
-/// prompt in the lent tree under a sample of two, and the pass keeps
-/// three. Where the first draw held none of the three, two of them are
-/// named, and the seed says which two.
-///
-/// The classic policy takes every tenant of a match that it may send to
-/// (`select_matched_candidate` in
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// The second draw's own order decides which passing holders fit.
 #[test]
 fn a_trees_second_draw_names_a_cap_of_the_holders_that_pass() {
     let (bed, asked) = refused_tree(2, 10);
@@ -443,9 +343,6 @@ fn a_trees_second_draw_names_a_cap_of_the_holders_that_pass() {
     assert!(pairs.len() > 1, "the seed draws the two: {pairs:?}");
 }
 
-/// A profile whose picker takes no sample is named every holder: its
-/// naming has no cap to fill, hides no holder, and asks no test. Twenty
-/// workers hold the prompt, and the pass refuses every one.
 #[test]
 fn a_profile_with_no_sample_asks_no_test() {
     let (affinity, _, index) = hosted(true);
@@ -465,12 +362,7 @@ fn a_profile_with_no_sample_asks_no_test() {
     assert_eq!(asked_times, 0);
 }
 
-/// The warming rows are not asked: a naming's second read leaves them as
-/// the first naming made them. Fourteen workers hold the prompt, and the ten
-/// behind them nothing, so those ten are thin and a sample of four draws
-/// four of them. The pass keeps two of the fourteen holders. Whatever the
-/// seed, the holders that stand are among the two, and the warming rows
-/// are the ones a naming under no test names.
+/// Warming rows bypass the pass test and keep their original draw from the thin workers.
 #[test]
 fn a_second_read_leaves_the_warming_rows_as_they_stood() {
     let (affinity, _, index) = hosted(true);
@@ -500,17 +392,8 @@ fn a_second_read_leaves_the_warming_rows_as_they_stood() {
     assert!(again > 0, "some seed's first naming held neither");
 }
 
-/// A cap the record fills stands as made, and the test is not asked. Under
-/// a hash index whose host lends no placement map, the record names the
-/// workers a head was sent to until the model's first cache event. Three
-/// were sent it under a sample of two, and the pass refuses all three. The
-/// naming's second read is the index's, and this naming asks the index
-/// nothing. A decision that may be asked again is told nothing of the cap
-/// for it, over a list that its profile draws from too, and is asked once.
-///
-/// The classic policy has no such road: under a hash index it reads its
-/// table of placements (`live_holders_in` in
-/// `crates/kv_index/src/placements.rs`), which a host lends the engine.
+/// In hash mode without a lent placement map or event blocks, a full record sample needs no
+/// index retry or cap signal. Classic hash mode uses the placement map a host can lend.
 #[test]
 fn a_cap_the_record_fills_stands_as_made_and_asks_no_test() {
     use crate::document::spec::{BestParams, IndexKind, IndexSpec, PickStage};
@@ -554,12 +437,7 @@ fn a_cap_the_record_fills_stands_as_made_and_asks_no_test() {
     assert_eq!((named, asked), (plain, 0));
 }
 
-/// The lookup's public entry hands a naming no test of a pass's
-/// ([`decide`]): a host of its own decides a side's phase asked alone
-/// through it. A full sample stands as made there. Under a sample of one
-/// the deepest holder is named alone, whatever a pass would refuse, where
-/// the engine's own entry under a pass that refuses that holder names the
-/// one behind it.
+/// Hosts can call `decide` for one side alone. It supplies no pass test to look past a full draw.
 #[test]
 fn the_public_entry_asks_a_full_sample_no_test() {
     let (bed, asked) = refused_bed(1, &[(0, 4), (1, 2)]);
@@ -570,12 +448,7 @@ fn the_public_entry_asks_a_full_sample_no_test() {
     assert_eq!(read_past.holders, [(1, 2, 0)]);
 }
 
-/// A pin's answer handed through the lookup asks the naming's test of
-/// nothing ([`decide_behind`]): the answer is made, and a full sample
-/// stands as made behind it. Under a sample of one the deepest holder is
-/// named alone, so a pin to the holder behind it states a miss. Under a
-/// sample of two both are named, and the same pin states its worker's two
-/// blocks.
+/// `decide_behind` already has the pin's answer. A pinned worker outside the sample reports a miss.
 #[test]
 fn a_pins_answer_handed_through_the_lookup_asks_no_test() {
     let stated = |sample: u32| {
