@@ -1,14 +1,12 @@
-//! The cases of a stream's usage frame on this router's typed routes, under
-//! a limit of tokens. The body a chat or completions stream's worker is
-//! sent asks for the frame, and a client that did not ask reads no frame.
-//! It reads the stream it read before where its worker writes its other
-//! chunks alike, asked or not. A worker that writes a `null` `usage` member
-//! on them once it is asked shows that member to it. Each case's worker
-//! writes the frame where its request asks for it and nowhere else, as an
-//! engine does. One case hosts a spec whose admission limits tokens, and
-//! the word comes of that spec. The others set the callers' word by hand
-//! ([`limiting_tokens_on`]), beside an engine that hears a request's end
-//! or beside none.
+//! Under a token limit, typed chat and completion streams request a usage frame.
+//! A request limit alone does not trigger this. The stub sends the frame only when asked.
+//! If the client sets `include_usage` to true, its options and the frame pass through.
+//! If only the route asks, the relay hides the usage-only frame and leaves choice chunks
+//! intact. Clients see the same bytes unless the worker changes those chunks, for example
+//! by adding `"usage":null`.
+//!
+//! One test uses the active spec. The others set the token-limit flag via `limiting_tokens_on`.
+//! With the flag set, a listening engine gets the frame's counts on clean completion.
 
 use std::{sync::Mutex, time::Duration};
 
@@ -35,10 +33,7 @@ use crate::{
     tenant::TenantKey,
 };
 
-/// How a worker writes the `usage` member of a chunk that states no count:
-/// not at all, as `null` on every chunk whether it is asked for the frame
-/// or not, or as `null` on every chunk once it is asked and not at all
-/// before.
+/// How the worker represents `usage` on chunks without counts.
 #[derive(Clone, Copy)]
 pub(crate) enum Writes {
     NoMember,
@@ -46,12 +41,9 @@ pub(crate) enum Writes {
     NullOnceAsked,
 }
 
-/// The frame of usage a worker writes where its request asks for it.
 const FRAME: &str =
     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9}}\n\n";
 
-/// The event stream a worker that `writes` so answers: a chunk and the
-/// end, and between them the frame of usage where its request `asked`.
 pub(crate) fn stream_of(writes: Writes, asked: bool) -> String {
     let null = match writes {
         Writes::NoMember => false,
@@ -69,9 +61,6 @@ pub(crate) fn stream_of(writes: Writes, asked: bool) -> String {
 /// The bodies a worker was sent, as JSON.
 pub(crate) type Sent = Arc<Mutex<Vec<Value>>>;
 
-/// A worker's server that answers every request with its stream
-/// ([`stream_of`]), asked where the request's body asks for the usage
-/// frame, and the bodies it was sent.
 pub(crate) fn streaming_worker(writes: Writes) -> (axum::Router, Sent) {
     let sent = Sent::default();
     let log = Arc::clone(&sent);
@@ -90,8 +79,6 @@ pub(crate) fn streaming_worker(writes: Writes) -> (axum::Router, Sent) {
     (app, sent)
 }
 
-/// A router over one worker that `writes` so, and the bodies that worker
-/// was sent.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -108,15 +95,12 @@ async fn router_over_a_worker_that(writes: Writes) -> (Router, Sent) {
     (router, sent)
 }
 
-/// What the client reads of `response`, to its end.
 async fn read(response: Response) -> String {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.expect("the body");
     String::from_utf8(body.to_bytes().to_vec()).expect("an event stream")
 }
 
-/// One streamed chat through `router`, whose `stream_options` are
-/// `options` where it states them: what the client reads.
 async fn chat_stream(router: &Router, options: Option<Value>) -> String {
     let mut written = json!({
         "model": "m",
@@ -132,16 +116,13 @@ async fn chat_stream(router: &Router, options: Option<Value>) -> String {
     read(response.await).await
 }
 
-/// The `stream_options` of the body the worker was sent last: `None`
-/// where that body states none.
 fn options_sent(sent: &Sent) -> Option<Value> {
     let sent = sent.lock().expect("the sent bodies");
     let body = sent.last().expect("a request reached the worker");
     body.get("stream_options").cloned()
 }
 
-/// The end the engine heard last, once it heard `ends` of them: a stream's
-/// relay tells its end from a task of its own.
+/// The relay reports completion from a separate task.
 async fn end_heard(heard: &Heard, ends: usize) -> String {
     let completed = |heard: &Heard| -> Vec<String> {
         let heard = heard.lock().expect("the stage heard");
@@ -157,15 +138,7 @@ async fn end_heard(heard: &Heard, ends: usize) -> String {
     completed(heard).pop().unwrap_or_default()
 }
 
-/// Under a spec that limits tokens, the worker of a chat stream whose
-/// client asked no usage frame is asked for it, and the engine hears the
-/// frame's counts at the request's end. The
-/// client reads the stream it read before, byte for byte. A client that
-/// states the continuous counts without the frame reads that stream too.
-/// A client that asks for the frame itself is sent on as it wrote, and
-/// reads the frame. Under a spec with no such limit no worker is asked,
-/// and no count is heard. One round a shape of worker that writes its
-/// other chunks alike, asked or not.
+/// When only the route asks, it drops `continuous_usage_stats` to avoid usage on every chunk.
 #[tokio::test]
 async fn a_chat_streams_worker_is_asked_for_the_usage_frame_under_a_limit_of_tokens() {
     for writes in [Writes::NoMember, Writes::Null] {
@@ -195,11 +168,6 @@ async fn a_chat_streams_worker_is_asked_for_the_usage_frame_under_a_limit_of_tok
     }
 }
 
-/// A worker that writes the member as `null` on every chunk once it is
-/// asked for the frame, and not at all before. Under a spec that limits
-/// tokens a client that did not ask reads that member: the route takes
-/// nothing out of a chunk that holds a choice. It still reads no frame of
-/// usage, and the engine hears the frame's counts.
 #[tokio::test]
 async fn a_client_reads_the_null_member_that_its_worker_writes_once_asked() {
     let (router, sent) = router_over_a_worker_that(Writes::NullOnceAsked).await;
@@ -213,7 +181,6 @@ async fn a_client_reads_the_null_member_that_its_worker_writes_once_asked() {
     limiting_tokens_on(&router.policy_registry);
     let read = chat_stream(&router, None).await;
     assert_eq!(options_sent(&sent), Some(json!({"include_usage": true})));
-    // The asked stream less its frame: the member stays on the chunk.
     assert_eq!(
         read,
         stream_of(Writes::NullOnceAsked, true).replace(FRAME, "")
@@ -223,10 +190,6 @@ async fn a_client_reads_the_null_member_that_its_worker_writes_once_asked() {
     assert_eq!(end_heard(&heard, 2).await, "completed Ok 200 in 7 out 9");
 }
 
-/// The callers' word comes of the spec in force. Under a hosted spec whose
-/// admission limits tokens a chat stream's worker is asked for the frame,
-/// and under one that limits requests alone no worker is asked. The client
-/// reads one stream under both.
 #[tokio::test]
 async fn a_spec_whose_admission_limits_tokens_asks_a_chat_streams_worker() {
     let rounds = [
@@ -246,9 +209,8 @@ async fn a_spec_whose_admission_limits_tokens_asks_a_chat_streams_worker() {
     }
 }
 
-/// A completions stream's worker is asked as a chat stream's is. A
-/// request that does not stream is asked nothing, and neither is a stream
-/// of a route whose answers state their counts another way.
+/// The route skips the frame for nonstreaming requests and streams that report counts
+/// another way, such as `/generate` with `meta_info`.
 #[tokio::test]
 async fn a_completions_streams_worker_is_asked_and_no_other_requests() {
     let (router, sent) = router_over_a_worker_that(Writes::NoMember).await;
@@ -276,10 +238,7 @@ async fn a_completions_streams_worker_is_asked_and_no_other_requests() {
     assert_eq!(options_sent(&sent), None);
 }
 
-/// A stream whose worker the route asked is scanned whoever reads its
-/// usage. Under a placement whose end no stage hears, where the callers'
-/// word alone says a limit of tokens, the client still reads the stream it
-/// read before.
+/// Hiding the frame requires a scan even when no stage reads the request's end.
 #[tokio::test]
 async fn an_asked_stream_is_kept_where_nobody_reads_its_usage() {
     let (router, sent) = router_over_a_worker_that(Writes::NoMember).await;
