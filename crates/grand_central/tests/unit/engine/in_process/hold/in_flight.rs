@@ -4278,11 +4278,11 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
 
     // Retaining `_end_listed` prevents `GuardedSide`'s side drop from running
     // the lease-end recheck ahead of `GuardHold::drop`. When `g_listed` drops
-    // (2 -> 1), `restate_guard_drop` enters `Held::restate` (`restating` is
+    // (2 -> 1), `listed_guard_dropped` enters `Held::restate` (`restating` is
     // odd) and samples `worker.load() == 1` (above the 25% reopen mark of 0.5).
     // Dropping `g_unlisted` inside `at_the_in_flight_read` defers its recheck
     // onto the restate (so `woke4` stays false until `Held::restate` runs the
-    // deferred recheck and `restate_guard_drop` notifies waiters).
+    // deferred recheck and `listed_guard_dropped` notifies waiters).
     let hook_ran = Arc::new(AtomicBool::new(false));
     let hook_ran_c = Arc::clone(&hook_ran);
     let woke4_c = Arc::clone(&woke4);
@@ -4302,7 +4302,7 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
     assert_eq!(list4[0].load(), 0);
     assert!(
         woke4.0.load(Ordering::SeqCst),
-        "restate_guard_drop must notify waiters reopened by a deferred recheck"
+        "listed_guard_dropped must notify waiters reopened by a deferred recheck"
     );
     assert_eq!(turn4.as_mut().poll(&mut cx4), Poll::Ready(Turn::Now));
     assert!(place4(Some(t4)).is_ok());
@@ -6458,7 +6458,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             );
             assert!(
                 !room_rec.open() && room_rec.unbooking_closed(),
-                "PickedRollback must mark capacity stale on unwind"
+                "the rollback of `picked` must mark capacity stale on unwind"
             );
             drop(place(None).expect(
                 "rolled-back Since::picked must not leak the 1/1 slot on the next arrival",

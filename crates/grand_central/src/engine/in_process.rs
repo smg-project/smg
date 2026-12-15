@@ -84,13 +84,13 @@ pub(super) mod pair;
 pub(super) mod place;
 pub(super) mod policy_labels;
 pub(super) mod put_out;
-pub(crate) use put_out::GuardHold;
 // The word of a host's wait that a controller's deciding thread says in its
 // place, and the request that waits with that thread for its lease's filing.
 // The test of an end with no byte sent is lent to the teller of a pair's
 // words.
 #[cfg(feature = "controller")]
 pub(crate) use put_out::{consenting, sent_no_byte, take_offered, Consenting};
+pub(crate) use put_out::{GuardHold, InFlightDrop};
 pub(super) mod refusal;
 pub(super) mod request;
 pub(super) mod request_hold;
@@ -109,7 +109,6 @@ pub(super) mod unplaced;
 mod with_shadow;
 
 use std::{
-    any::Any,
     cell::{Cell, RefCell},
     fmt,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -123,11 +122,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use smg_worker::{
-    identity::basic::{GuardKept, Worker},
-    load::state::LoadSnapshot,
-    runtime::RoutingState,
-};
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
 pub use self::document::SpecHandle;
 // The one type the crate's own cases hand their makers through.
@@ -1691,41 +1686,6 @@ impl InProcess {
             admitted.rejudge_in_flight((worker, rank));
             self.wake_owed(document);
         });
-    }
-}
-
-/// Drop-side release hook for an unlisted `WorkerLoadGuard` whose lifetime is
-/// tracked independently of its placement's end (standalone `Placement::guard`
-/// / `Placement::guard_ahead` guards, unpaired `Placed::ahead` guards, and
-/// extra guards 2..N on an unlisted placement): rejudges the worker's live
-/// `sent.in_flight` members and wakes owed tickets behind
-/// `worker.decrement_load()`. Where the placement's end also runs, the second
-/// rejudge is an idempotent no-op.
-pub(crate) struct InFlightDrop {
-    door: &'static InProcess,
-    worker: WorkerId,
-    rank: u16,
-}
-
-impl InFlightDrop {
-    pub(crate) fn new(door: &'static InProcess, worker: WorkerId, rank: u16) -> Self {
-        Self { door, worker, rank }
-    }
-
-    pub(crate) fn matches(&self, door: &'static InProcess, worker: WorkerId, rank: u16) -> bool {
-        ptr::eq(self.door, door) && self.worker == worker && self.rank == rank
-    }
-}
-
-impl GuardKept for InFlightDrop {
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
-        self
-    }
-}
-
-impl Drop for InFlightDrop {
-    fn drop(&mut self) {
-        InProcess::in_flight_guard_dropped(self.door, self.worker, self.rank);
     }
 }
 

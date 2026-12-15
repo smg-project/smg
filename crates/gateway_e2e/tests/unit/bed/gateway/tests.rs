@@ -108,6 +108,32 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
 }
 
 #[test]
+fn a_gateway_under_the_controller_dials_it_and_is_given_no_worker() {
+    let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+    bed.controller = Some("127.0.0.1:7200".to_string());
+    let text = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+";
+    let cell = cell::parse(text).unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let words: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let address = words
+        .iter()
+        .position(|word| word == "--grand-central-address");
+    assert_eq!(words[address.unwrap() + 1], "127.0.0.1:7200");
+    for absent in ["--worker-urls", "--load-monitor-interval-ms"] {
+        assert!(!words.iter().any(|word| word == absent), "{absent}");
+    }
+}
+
+#[test]
 fn a_gateway_is_reached_by_its_name_and_the_first_one_where_none_is_named() {
     let mut bed = bed_of(&[]);
     let gateway = |name: &str, port: u16| Gateway {
