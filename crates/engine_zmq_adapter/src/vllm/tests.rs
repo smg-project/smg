@@ -2564,11 +2564,42 @@ fn stop_ids_are_capped_unless_every_engine_predates_the_cap() {
         (&["0.34.0", "0.35.0"], true),
         (&["0.34.0", "dev"], true),
     ] {
-        assert_eq!(
-            caps_stop_token_ids(versions.iter().copied()),
-            capped,
-            "{versions:?}"
-        );
+        let ranks = (0..).zip(versions.iter().copied());
+        let caps = StopIdCaps::declared(ranks.map(|(rank, version)| (Some(rank), version)));
+        assert_eq!(caps.some_rank_held(), capped, "{versions:?}");
+    }
+}
+
+/// A request is held to the cap of every rank it may be sent to: a pinned
+/// one to its rank's, any other to the strictest.
+#[test]
+fn a_request_is_held_to_the_cap_of_every_rank_it_may_be_sent_to() {
+    let mixed = [(Some(0), "0.34.0"), (Some(1), "0.35.0")];
+    let capped = [(Some(0), "0.35.0")];
+    // (the ranks and their releases, the cap the servicer set and whether it
+    // launched every engine, the rank a request is pinned to, its cap)
+    for (engines, set, pin, cap) in [
+        (&mixed[..], None, None, Some(128)),
+        (&mixed, None, Some(1), Some(128)),
+        (&mixed, None, Some(0), None),
+        (&mixed, Some((64, true)), Some(0), None),
+        (
+            &[(None, "0.34.0"), (Some(1), "0.35.0")],
+            None,
+            None,
+            Some(128),
+        ),
+        (&[(Some(0), "0.34.0")], None, None, None),
+        (&capped, Some((64, true)), Some(0), Some(64)),
+        (&capped, Some((256, true)), None, Some(256)),
+        (&capped, Some((64, false)), None, Some(64)),
+        (&capped, Some((256, false)), Some(0), Some(128)),
+    ] {
+        let caps = StopIdCaps::declared(engines.iter().copied());
+        if let Some((max, launched_every_engine)) = set {
+            caps.set_max(max, launched_every_engine);
+        }
+        assert_eq!(caps.cap_for(pin), cap, "{engines:?} {set:?} {pin:?}");
     }
 }
 

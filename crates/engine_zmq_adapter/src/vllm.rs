@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
     ops::Range,
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -1237,16 +1238,58 @@ pub(crate) const MAX_STOP_TOKEN_IDS: usize = 128;
 /// merged after 0.34.0 was cut, so a build after it (`0.34.1rc0`) may have it.
 const LAST_RELEASE_WITHOUT_STOP_ID_CAP: (u32, u32, u32) = (0, 34, 0);
 
-/// Whether the requests of a connection to vLLM engines of `versions` are
-/// held to a cap on distinct stop ids: unless every engine names a release no
-/// later than 0.34.0, as the rank a request goes to is picked only as it is
-/// sent. A version that names no release (`dev`) is held too: holding an
-/// engine without the cap refuses only what is over it, while missing one
-/// with it ends its input thread.
-pub(crate) fn caps_stop_token_ids<'a>(mut versions: impl Iterator<Item = &'a str>) -> bool {
-    versions.any(|version| {
-        release_of(version).is_none_or(|release| release > LAST_RELEASE_WITHOUT_STOP_ID_CAP)
-    })
+/// The caps on distinct stop ids of a connection's vLLM ranks, read once
+/// from the releases they reported at their handshakes. A rank is held
+/// unless its release is no later than 0.34.0, one that names none (`dev`)
+/// too: holding a rank without the cap refuses only what is over it, while
+/// missing one with it ends its input thread.
+#[derive(Default)]
+pub(crate) struct StopIdCaps {
+    some_rank_held: bool,
+    ranks_before_the_cap: HashSet<u32>,
+    /// The cap the servicer set ([`Self::set_max`]); unset, vLLM's default.
+    max: OnceLock<usize>,
+}
+
+impl StopIdCaps {
+    /// The caps of engines given as their rank, where their identity names
+    /// one, and the version each reported.
+    pub(crate) fn declared<'a>(engines: impl Iterator<Item = (Option<u32>, &'a str)>) -> Self {
+        let mut caps = Self::default();
+        for (rank, version) in engines {
+            if release_of(version)
+                .is_some_and(|release| release <= LAST_RELEASE_WITHOUT_STOP_ID_CAP)
+            {
+                caps.ranks_before_the_cap.extend(rank);
+            } else {
+                caps.some_rank_held = true;
+            }
+        }
+        caps
+    }
+
+    pub(crate) fn some_rank_held(&self) -> bool {
+        self.some_rank_held
+    }
+
+    /// Hold the held ranks to the servicer's cap
+    /// ([`ZmqEngineClient::set_max_stop_token_ids`](crate::ZmqEngineClient::set_max_stop_token_ids)).
+    pub(crate) fn set_max(&self, max: usize, launched_every_engine: bool) {
+        let max = if launched_every_engine {
+            max
+        } else {
+            max.min(MAX_STOP_TOKEN_IDS)
+        };
+        let _ = self.max.set(max);
+    }
+
+    /// The cap of a request pinned to `rank`, or of one whose rank is picked
+    /// only as it is sent; `None` where no rank it may reach is held.
+    pub(crate) fn cap_for(&self, rank: Option<u32>) -> Option<usize> {
+        let before_the_cap = rank.is_some_and(|rank| self.ranks_before_the_cap.contains(&rank));
+        (self.some_rank_held && !before_the_cap)
+            .then(|| self.max.get().copied().unwrap_or(MAX_STOP_TOKEN_IDS))
+    }
 }
 
 /// The release `version` names by its first three parts, of the third only

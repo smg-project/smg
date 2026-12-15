@@ -346,7 +346,7 @@ class VllmWorkerLauncher(WorkerLauncher):
             env["SMG_VLLM_SERVICER_IMPL"] = impl
         if getattr(args, "connection_mode", "grpc") == "zmq":
             # The gateway's ZMQ link holds a vLLM engine of a release past 0.34.0 to 128 stop
-            # ids (`caps_stop_token_ids`); the module's version is the one the engine reports.
+            # ids (`StopIdCaps`); the module's version is the one the engine reports.
             cap = env.get("VLLM_MAX_STOP_TOKEN_IDS")
             try:
                 followed = cap is None or int(cap) == 128
