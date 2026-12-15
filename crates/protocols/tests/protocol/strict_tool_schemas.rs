@@ -53,13 +53,19 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 48] {
+fn endless_schemas() -> [(&'static str, Value); 49] {
     let link = endless_link();
     [
         (
             "a required self cycle behind an optional property",
             json!({"type": "object", "properties": {"head": {"$ref": "#/$defs/Link"}},
                    "$defs": {"Link": link}}),
+        ),
+        (
+            "the same optional property beside a chain of names that fills the size",
+            json!({"type": "object", "maxProperties": 3,
+                   "properties": {"head": {"$ref": "#/$defs/Link"}, "a": {}, "b": {}, "c": {}},
+                   "dependentRequired": {"a": ["b"], "b": ["c"]}, "$defs": {"Link": link}}),
         ),
         (
             "a required cycle of two objects",
@@ -1039,6 +1045,16 @@ fn strict_tool_names_that_require_each_other_fit_the_size_limits_together() {
         let schema = json!({"type": "object", "minProperties": 3, "maxProperties": 3,
             "properties": {"a": {}, "b": {}, "c": {}, "d": {}, "l": single, "r": single},
             "dependentRequired": pairs, "additionalProperties": false});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+    // An odd count of pairs and triples needs a triple, any of them.
+    let rings = json!({"a": ["b"], "b": ["a"], "c": ["d"], "d": ["c"], "k": ["l"], "l": ["k"],
+                       "e": ["f"], "f": ["g"], "g": ["e"], "h": ["i"], "i": ["j"], "j": ["h"]});
+    for (triple, refusal) in [(&recursive, true), (&json!({}), false)] {
+        let schema = json!({"type": "object", "minProperties": 5, "maxProperties": 5,
+            "properties": {"a": {}, "b": {}, "c": {}, "d": {}, "k": {}, "l": {}, "e": triple,
+                           "f": triple, "g": triple, "h": triple, "i": triple, "j": triple},
+            "dependentRequired": rings, "additionalProperties": false});
         assert_strict_tool_verdict(&schema, refusal);
     }
     // Other names fill that gap only if one of them is finite.

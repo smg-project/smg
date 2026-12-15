@@ -602,12 +602,6 @@ fn a_cycle_outlasts_a_choice_that_spends_the_work() {
     let constants: Vec<_> = (0..300)
         .map(|i| json!({"contains": {"const": i}}))
         .collect();
-    let pairs: Map<String, Value> = (0..400)
-        .map(|i| (format!("p{i}"), json!({"$ref": "#"})))
-        .collect();
-    let partners: Map<String, Value> = (0..400)
-        .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
-        .collect();
     let strings: Map<String, Value> = (0..2_000)
         .map(|i| (format!("s{i}"), json!({"type": "string"})))
         .collect();
@@ -617,7 +611,7 @@ fn a_cycle_outlasts_a_choice_that_spends_the_work() {
             "a required array child behind the counts of many match clauses",
             json!({"type": "array", "minItems": 1,
                    "items": {"type": "array", "minItems": 1, "items": {"$ref": "#"}},
-                   "allOf": vec![json!({"items": {}, "contains": {}}); 32]}),
+                   "allOf": vec![json!({"items": {}, "contains": {"type": "array"}}); 32]}),
         ),
         (
             "a required sibling behind match clauses counted over every kind of prefix",
@@ -632,12 +626,6 @@ fn a_cycle_outlasts_a_choice_that_spends_the_work() {
             json!({"type": "object", "minProperties": 1,
                    "properties": {"next": {"$ref": "#"}}, "additionalProperties": false,
                    "allOf": vec![json!({"anyOf": [{}, {}]}); 12]}),
-        ),
-        (
-            "a size minimum that recursive names meet, in pairs that require each other",
-            json!({"type": "object", "minProperties": 398, "maxProperties": 399,
-                   "properties": pairs, "dependentRequired": partners,
-                   "additionalProperties": false}),
         ),
         (
             "a cycle only choices prove, beside a size minimum over many names and rules",
@@ -687,8 +675,20 @@ fn a_mandatory_cycle_is_found_beside_costly_work() {
     let partners: Map<String, Value> = (0..200)
         .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
         .collect();
+    let recursive_pairs: Map<String, Value> = (0..400)
+        .map(|i| (format!("p{i}"), json!({"$ref": "#"})))
+        .collect();
+    let recursive_partners: Map<String, Value> = (0..400)
+        .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
+        .collect();
     let mut served = Vec::new();
     for (shape, schema) in [
+        (
+            "a size minimum that recursive names meet, in pairs that require each other",
+            json!({"type": "object", "minProperties": 398, "maxProperties": 399,
+                   "properties": recursive_pairs, "dependentRequired": recursive_partners,
+                   "additionalProperties": false}),
+        ),
         (
             "a recursive prefix the only match, beside many sibling choices",
             json!({"type": "array", "prefixItems": [{"anyOf": [{"$ref": "#"}, {"type": "null"}]}],
@@ -810,7 +810,11 @@ fn a_settled_miss_asks_more_of_a_container() {
                              "anyOf": [{"$ref": "#/contains"},
                                        {"contains": {"const": []},
                                         "minContains": 0, "maxContains": 0}]});
+    let one_entry_item = json!({"type": "array", "prefixItems": [{}],
+                                "items": {"$ref": "#/$defs/Loop"},
+                                "contains": {}, "maxContains": 1});
     for (item, endless_loop, missed, endless) in [
+        (&one_entry_item, &lists, json!({"const": []}), false),
         (
             &boxed_item,
             &lists,
@@ -905,6 +909,62 @@ fn a_contains_clause_meets_every_size_cap_of_its_array() {
                             "minContains": 0, "maxContains": 0, "allOf": clauses,
                             "$defs": {"Loop": lists}});
         assert!(!read(&schema).has_endless_schema(), "{schema}");
+    }
+}
+
+/// A clause only as many positions can hold as it asks joins each of them.
+#[test]
+fn a_clause_holds_at_every_position_that_must_hold_it() {
+    let lists = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
+    let list_item = json!({"type": "array", "items": {"$ref": "#/$defs/Loop"}});
+    let cases = [
+        (
+            "every position meets a clause, beside one clause to place",
+            json!({"type": "array", "maxItems": 200, "contains": {"maxLength": 3},
+                   "minContains": 200, "allOf": [{"contains": {"type": "string"}}]}),
+            false,
+        ),
+        (
+            "every position meets a size cap that leaves its items empty",
+            json!({"type": "array", "maxItems": 2, "items": list_item,
+                   "contains": {"maxItems": 0}, "minContains": 2,
+                   "allOf": [{"contains": {"type": "array"}}], "$defs": {"Loop": lists}}),
+            false,
+        ),
+        (
+            "every position meets each of sixteen clauses",
+            json!({"type": "array", "maxItems": 2, "contains": {"type": "array"},
+                   "allOf": vec![json!({"contains": {"items": {"$ref": "#"}},
+                                        "minContains": 2}); 16]}),
+            false,
+        ),
+        (
+            "every position must be an array, so the prefix declares its items",
+            json!({"type": "array", "maxItems": 2,
+                   "prefixItems": [{"items": {"$ref": "#/$defs/Loop"}}],
+                   "contains": {"type": "array"}, "minContains": 2,
+                   "allOf": [{"contains": {"maxItems": 1}}], "$defs": {"Loop": lists}}),
+            true,
+        ),
+        (
+            "the one prefix position that can hold an empty array",
+            json!({"type": "array", "maxItems": 2,
+                   "prefixItems": [list_item, {"type": "null"}],
+                   "contains": {"type": "array", "maxItems": 0}, "$defs": {"Loop": lists}}),
+            false,
+        ),
+        (
+            "the one prefix position that can hold a nonempty array",
+            json!({"type": "array", "maxItems": 2,
+                   "prefixItems": [list_item, {"type": "null"}],
+                   "contains": {"type": "array", "minItems": 1}, "$defs": {"Loop": lists}}),
+            true,
+        ),
+    ];
+    for (case, schema, endless) in cases {
+        let graph = read(&schema);
+        assert!(!graph.stopped, "{case}");
+        assert_eq!(graph.has_endless_schema(), endless, "{case}");
     }
 }
 
@@ -1169,6 +1229,9 @@ fn finite_schemas_are_served_on_the_work_they_need() {
     item_rules.extend(vec![json!({"anyOf": [{"maxItems": 0}, false]}); 8]);
     let endless_list = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
     let choices = vec![json!({"anyOf": [{}, {}]}); 12];
+    let literals: Vec<_> = std::iter::once(json!([]))
+        .chain((0..512).map(|i| json!(i)))
+        .collect();
     let mut pairs: Map<String, Value> = (0..600).map(|i| (format!("p{i}"), json!({}))).collect();
     let partners: Map<String, Value> = (0..600)
         .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
@@ -1196,7 +1259,23 @@ fn finite_schemas_are_served_on_the_work_they_need() {
         .map(|name| (name, json!({"type": "string"})))
         .collect();
     names.insert("meta".to_owned(), json!({"$ref": "#/$defs/Meta"}));
+    let spare_pairs: Map<String, Value> = (0..604).map(|i| (format!("p{i}"), json!({}))).collect();
+    let spare_partners: Map<String, Value> = (0..604)
+        .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
+        .collect();
     let cases = [
+        (
+            "an exact size that any 300 of 302 pairs of names fill",
+            json!({"type": "object", "minProperties": 600, "maxProperties": 600,
+                   "properties": spare_pairs, "dependentRequired": spare_partners,
+                   "additionalProperties": {"$ref": "#"}}),
+        ),
+        (
+            "one literal miss many positions share",
+            json!({"type": "array", "minItems": 512,
+                   "prefixItems": vec![json!({"type": "array"}); 512], "items": {"$ref": "#"},
+                   "contains": {"enum": literals}, "minContains": 0, "maxContains": 0}),
+        ),
         (
             "a size range that pairs of names fit, beside an optional recursive name",
             json!({"type": "object", "minProperties": 1, "maxProperties": 500,
@@ -1327,4 +1406,73 @@ fn the_strict_tools_of_a_request_share_its_work() {
         message.contains("(tools[1].function.parameters)"),
         "{message}"
     );
+}
+
+/// A value that takes a `oneOf` branch misses its siblings, an array ends
+/// before a position no value holds, and a name a fitting closure holds fits.
+#[test]
+fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
+    let link = json!({"type": "object", "properties": {"tail": {"$ref": "#/$defs/Link"}},
+                      "required": ["tail"]});
+    for (schema, endless) in [
+        (
+            json!({"type": "object", "oneOf": [true, {"maxProperties": 0}],
+                   "additionalProperties": {"$ref": "#"}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "oneOf": [true, {"maxProperties": 0}, {"maxProperties": 0}],
+                   "additionalProperties": {"$ref": "#"}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["xs"],
+                   "properties": {"xs": {"type": "array", "items": {"$ref": "#"}}},
+                   "allOf": [{"properties": {"xs": {"oneOf": [{"$ref": "#/properties/xs"},
+                                                              {"maxItems": 0}]}}}]}),
+            true,
+        ),
+        (
+            json!({"type": "object", "oneOf": [true, {"allOf": [{"allOf": [{"maxProperties": 0}]}]}],
+                   "additionalProperties": {"$ref": "#"}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"oneOf": [{"$ref": "#"}, {"required": ["a", "b"]},
+                                                     {"required": ["b", "a"]}]}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"oneOf": [
+                       {"$ref": "#"},
+                       {"allOf": [{"type": "string"}, {"minLength": 1}]},
+                       {"allOf": [{"minLength": 1}, {"type": "string"}, {"minLength": 1}]}]}}}),
+            true,
+        ),
+        (
+            json!({"type": "array", "prefixItems": [false],
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+            false,
+        ),
+        (
+            json!({"type": "array",
+                   "prefixItems": [{"type": "array", "minItems": 1, "items": false}],
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "maxProperties": 4,
+                   "properties": {"a": {}, "b": {}, "c": {}, "d": {"$ref": "#/$defs/Link"},
+                                  "e": {}},
+                   "dependentRequired": {"a": ["b"], "b": ["c"], "c": ["d"], "d": ["e"]},
+                   "$defs": {"Link": link}}),
+            true,
+        ),
+    ] {
+        let graph = read(&schema);
+        assert!(!graph.stopped, "{schema}");
+        assert_eq!(graph.has_endless_schema(), endless, "{schema}");
+    }
 }
