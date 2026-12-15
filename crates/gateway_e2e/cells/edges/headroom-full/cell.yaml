@@ -1,4 +1,4 @@
-shows: A has-room rule at its greatest headroom keeps only an idle worker, and keeps every worker once none is idle.
+shows: A has-room rule at a headroom of 0.99, near the top of its range, keeps only an idle worker, and keeps every worker once none is idle.
 
 workers:
   - name: a

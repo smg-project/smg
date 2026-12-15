@@ -1,5 +1,6 @@
-# The headroom keeps 0.99 of the capacity free, the most short of 1: a
-# worker has room while it runs at most (1 - 0.99) * 4 = 0.04 requests.
+# The headroom keeps 0.99 of the capacity free, close to the 1 it must
+# stay under: a worker has room while it runs at most (1 - 0.99) * 4 =
+# 0.04 requests.
 apiVersion: smg.policy/v1
 profiles:
   default:

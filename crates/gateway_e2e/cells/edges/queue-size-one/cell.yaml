@@ -1,4 +1,4 @@
-shows: A queue of size one holds one request, refuses the next with 429 policy_hold_full while it holds it, and places the held one when the worker frees.
+shows: A queue of size one under a scheduler that holds two holds one request, refuses the next by its own size with 429 policy_hold_full, and places the held one once the worker frees.
 
 workers:
   # One decode pass every 250 ms: a request of 8 output tokens runs 2 seconds.
@@ -26,7 +26,7 @@ script:
       open: true
       body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
   - send:
       as: queued
       open: true
@@ -47,12 +47,20 @@ script:
         labels: { admission: gate, band: "0", end: turn }
         is: 1
       within_ms: 15000
+  # A turn is counted before its request is placed: the third selection
+  # is the held request's.
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: default }
+        is: 3
 
 expect:
   - answers:
       of: prime
       status: 200
-  # A queue read as holding two would hold this one too.
+  # A queue read as holding two would hold this one too, under the
+  # scheduler's room for two.
   - answers:
       of: refused
       status: 429
@@ -66,5 +74,5 @@ expect:
       is: 1
   - metric:
       name: smg_policy_admission_requests_total
-      labels: { admission: gate, band: "0", result: full }
+      labels: { admission: gate, band: "0", result: band-full }
       is: 1

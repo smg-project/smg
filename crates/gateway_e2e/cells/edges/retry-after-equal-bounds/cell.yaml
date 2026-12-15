@@ -26,7 +26,7 @@ script:
       open: true
       body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
   - send:
       as: queued
       open: true
@@ -37,8 +37,8 @@ script:
         name: smg_policy_admission_held
         labels: { admission: gate }
         is: 1
-  # Each refusal draws its hint by its own seed: a span read one short
-  # or one long would give some of them 2 or 4.
+  # Each refusal draws its hint by its own seed: a span read one long
+  # would give some of them 4, and one read short would divide by zero.
   - send:
       as: refused
       count: 6
