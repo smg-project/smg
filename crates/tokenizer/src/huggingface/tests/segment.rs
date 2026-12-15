@@ -260,12 +260,12 @@ fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     assert!(rendered.generation_prompt);
 }
 
-/// The report follows the text where the encoders differ on a trailing
-/// system message: V4 writes the header after one that ends the
-/// conversation (a lone one included), as the serving engine's copy of
-/// its encoder does; V4.1 writes it after a system message that is not
-/// the conversation's first and none after a lone one or one left alone
-/// by its thinking-drop.
+/// The report follows the text where the renderers differ on a trailing
+/// system message: V4 moves it ahead of the conversation, as DeepSeek's
+/// API does, so the header follows the last user turn (and a
+/// lone system message, which it writes the header after); V4.1 writes it
+/// after a system message that is not the conversation's first and none
+/// after a lone one or one left alone by its thinking-drop.
 #[test]
 fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_written() {
     let params = || ChatTemplateParams {
@@ -283,7 +283,8 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
     assert!(
         rendered
             .text
-            .ends_with("Answer in French.<｜Assistant｜><think>"),
+            .contains("Answer in French.<｜User｜>hi<｜Assistant｜><think>")
+            && rendered.text.ends_with("<｜Assistant｜><think>"),
         "{}",
         rendered.text
     );

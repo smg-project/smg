@@ -781,6 +781,77 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert!(!render(&v4, json!({"type": "text"}), false).contains("Response Format"));
     }
 
+    /// Messages reach the encoders as DeepSeek's API hands them there
+    /// (each case measured against the API's prompt token counts,
+    /// 2026-12-15; deepseek-recipe's normalization states the rule): under V4 the system messages move ahead of the
+    /// conversation, an empty one dropped, joined by a blank line, and user
+    /// turns that end up adjacent merge with a blank line; under V4.1 an
+    /// empty system message is dropped. Before, both wrote every message
+    /// where it stood.
+    #[test]
+    fn messages_reach_the_encoders_as_deepseeks_api_hands_them_there() {
+        let render = |tokenizer: &HuggingFaceTokenizer, messages: &[serde_json::Value]| {
+            tokenizer
+                .apply_chat_template(
+                    messages,
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Pro", None);
+        let v4 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = render(
+            &v4,
+            &[
+                json!({"role": "system", "content": "Alpha."}),
+                json!({"role": "user", "content": "ab"}),
+                json!({"role": "system", "content": ""}),
+                json!({"role": "system", "content": "Beta."}),
+                json!({"role": "user", "content": "cd"}),
+            ],
+        );
+        assert!(
+            out.ends_with("Alpha.\n\nBeta.<｜User｜>ab\n\ncd<｜Assistant｜><think>"),
+            "{out}"
+        );
+        // An empty user turn adds nothing to the one it merges into, and
+        // none follows an empty one with a blank line.
+        let out = render(
+            &v4,
+            &[
+                json!({"role": "user", "content": ""}),
+                json!({"role": "user", "content": "ab"}),
+                json!({"role": "user", "content": ""}),
+                json!({"role": "system", "content": []}),
+            ],
+        );
+        assert!(out.ends_with("<｜User｜>ab<｜Assistant｜><think>"), "{out}");
+
+        let (_tmp, tok) = write_v41_model_dir(None);
+        let v41 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let with_empty = render(
+            &v41,
+            &[
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": "Hello!"}),
+                json!({"role": "system", "content": ""}),
+                json!({"role": "user", "content": "bye"}),
+            ],
+        );
+        let without = render(
+            &v41,
+            &[
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": "Hello!"}),
+                json!({"role": "user", "content": "bye"}),
+            ],
+        );
+        assert_eq!(with_empty, without);
+    }
+
     /// `medium` renders `high`'s budget, as DeepSeek's API maps it, whatever
     /// the checkpoint's chat template writes for it: DeepSeek-V4.1-Flash's
     /// template writes 62, its 1017 and 1214 releases' 75, and the encoder
