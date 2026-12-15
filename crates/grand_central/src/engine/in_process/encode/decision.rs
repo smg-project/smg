@@ -71,6 +71,7 @@ pub(super) fn decide<'p>(
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     room: Option<Room<'_, '_>>,
+    late: Option<&super::super::made::Made<'_, '_>>,
     stepped: impl PairStep,
     into: &mut Decision,
 ) {
@@ -112,6 +113,7 @@ pub(super) fn decide<'p>(
             sends_to_encoder,
             counted,
             room,
+            late,
             stepped,
             into,
         );
@@ -131,6 +133,7 @@ pub(super) fn decide<'p>(
         sends_to_encoder,
         counted,
         room,
+        late,
         stepped,
         into,
     );
@@ -644,6 +647,7 @@ pub(super) fn decided_unfiled<'p>(
         sends_to_encoder,
         counted,
         room,
+        None,
         NoStep,
         &mut decision,
     );
@@ -721,6 +725,7 @@ pub(super) fn decided_keeping<'p>(
         sends_to_encoder,
         counted,
         room,
+        None,
         NoStep,
         &mut decision,
     );
@@ -778,6 +783,7 @@ fn decided_booked<'p>(
         sends_to_encoder,
         counted,
         room,
+        None,
         NoStep,
         &mut answer.decision,
     );
@@ -863,6 +869,7 @@ fn decided_settling<'p>(
         sends_to_encoder,
         counted,
         room,
+        late,
         NoStep,
         &mut answer.decision,
     );
@@ -952,6 +959,7 @@ fn decided_sizing<'p>(
         sends_to_encoder,
         counted,
         room,
+        late,
         stepped,
         &mut answer.decision,
     );
@@ -1090,6 +1098,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
         sends_to_encoder,
         counted,
         room,
+        late,
         NoStep,
         &mut answer.decision,
     );

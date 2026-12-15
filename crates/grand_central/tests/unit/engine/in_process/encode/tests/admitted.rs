@@ -6,6 +6,7 @@
 //! lists and encoder counts use the snapshot the request reads.
 
 use serde_json::{json, Value};
+use smg_worker::load::state::one_rank_load_reqs_only;
 
 use super::*;
 use crate::{
@@ -13,6 +14,7 @@ use crate::{
     engine::{
         decision::{ADMISSION_LIMIT, BINDING},
         framework::admission::{AdmissionResult, LoadLimits},
+        in_process::{made::Made, request::PlaceRequest},
     },
 };
 
@@ -745,4 +747,53 @@ fn an_encode_request_under_a_document_with_no_signal_asks_no_side_for_its_cells(
         assert!(!kept_ahead(&host, 2), "the encoders' list, for {model}");
     }
     assert!(kept_ahead(&host, 0), "the prefills' list, by the admission");
+}
+
+/// An encode request over one prefill and one decode whose queues are over their limits, decided
+/// as its gateway decides one behind a pick it gave up; `passed` says its controller admitted it.
+fn decided_behind_a_pick(passed: bool) -> Decision {
+    let mut document = stock();
+    document.view.max_report_age_ms = Some(15_000);
+    let queued = json!([{ "limit": 4, "metrics": [{ "name": "load.queued" }] }]);
+    let written = json!({ "load_limits": { "prefill": queued, "decode": queued } });
+    let admission = serde_json::from_value(written).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    let binding = &mut document.bindings[0];
+    binding.admission = Some("batch".to_owned());
+    let mut overload = binding.overload.take().unwrap_or_default();
+    overload.shed_when_all_vetoed = true;
+    binding.overload = Some(overload);
+    let catalog = StageRegistry::builtin();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
+    let mut host = Host::under(spec, 1, 1, 1);
+    let full = |list| (url(list, 0), one_rank_load_reqs_only(90, 0.1, 1_000.0));
+    host.loads = Some(LoadSnapshot::from_loads_for_test(vec![full(0), full(1)]));
+    host.images = true;
+    let said = (&[of(1)][..], &[1][..]);
+    let asks = host.asks(said);
+    let stated = PlaceRequest {
+        asked_again: true,
+        passed,
+        ..PlaceRequest::of("model-a", asks.lists)
+    };
+    let made = Made::new(&host.engine, &stated, &[]);
+    let mut whole = None;
+    let own = host.engine.loaded();
+    let decided = own.decide_into(&asks, Some(&made), || None, Instant::now, &mut whole);
+    decided.expect("an answer");
+    whole.expect("the request's answer").0.decision
+}
+
+#[test]
+fn an_encode_request_its_controller_admitted_is_placed_over_full_local_limits() {
+    let decision = decided_behind_a_pick(true);
+    assert!(decision.pick().is_some(), "placed: {decision:?}");
+}
+
+#[test]
+fn an_encode_request_its_controller_did_not_admit_is_shed_over_full_local_limits() {
+    let decision = decided_behind_a_pick(false);
+    let saturated =
+        matches!(&decision, Decision::Shed(shed) if shed.reason == ShedReason::Saturated);
+    assert!(saturated, "shed: {decision:?}");
 }

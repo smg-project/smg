@@ -37,6 +37,7 @@ use self::decision::{
 };
 use super::{
     hold::Step,
+    made::Made,
     overlap,
     pair::{
         listed, said_apart, sides_under, stamp, tried_engines, unanswered, undecided, Buffers,
@@ -235,6 +236,7 @@ impl EncodeLists<'_> {
             |_| true,
             SessionCountedUnder::default,
             None,
+            None,
             NoStep,
             &mut decision,
         );
@@ -295,6 +297,7 @@ impl EncodeLists<'_> {
             |_| true,
             |_| true,
             SessionCountedUnder::default,
+            None,
             None,
             stepped,
             &mut decision,
@@ -437,6 +440,7 @@ impl EncodeLists<'_> {
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         mut room: Option<Room<'_, '_>>,
+        late: Option<&Made<'_, '_>>,
         mut stepped: impl PairStep,
         into: &mut Decision,
     ) {
@@ -451,16 +455,8 @@ impl EncodeLists<'_> {
         let demanded = !request.constraints.demands.is_none();
         if left_to_its_pair(&request.constraints) {
             placed.clear();
-            pair.decide_over(
-                engine,
-                (prefill, decode),
-                loads,
-                now,
-                request,
-                None,
-                None,
-                into,
-            );
+            let sides = (prefill, decode);
+            pair.decide_over(engine, sides, loads, now, request, late, None, into);
             return;
         }
         // Each side reads the count of the key's requests under the name its session is
@@ -477,7 +473,10 @@ impl EncodeLists<'_> {
         // takes one for its two.
         let encoders = encoders.unwrap_or_else(|| engine.members_of(self.encoders));
         let pools = [prefill, decode, encoders];
-        let verdicts = engine.worker_verdicts(&request.facts, &pools, loads, now);
+        let verdicts = match late {
+            Some(made) if made.passed() => None,
+            _ => engine.worker_verdicts(&request.facts, &pools, loads, now),
+        };
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref());
         request.facts.now_micros = live.now_micros();
@@ -1055,7 +1054,7 @@ impl Loaded<'_, '_> {
             let into = &mut decision;
             decide(
                 self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
-                counted, room, NoStep, into,
+                counted, room, None, NoStep, into,
             );
             debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
             decision
@@ -1077,7 +1076,7 @@ impl Loaded<'_, '_> {
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
-        late: Option<&super::made::Made<'_, '_>>,
+        late: Option<&Made<'_, '_>>,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<(), DecisionRefused> {
         self.over_three(maker, late, placed, |lists, request, loads, placed| {
@@ -1128,7 +1127,7 @@ impl Loaded<'_, '_> {
     fn over_three<R>(
         self,
         maker: &impl LendsLists,
-        late: Option<&super::made::Made<'_, '_>>,
+        late: Option<&Made<'_, '_>>,
         placed: &mut EncodePlaced,
         decide: impl FnOnce(
             &EncodeLists<'_>,
