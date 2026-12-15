@@ -219,8 +219,7 @@ fn a_named_decision_writes_no_kept_write_on() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// Beyond the eight retained rows, the pick's column entry still identifies a full match.
-/// A same-tick repeat records nothing. Two seconds later a refresh adds no blocks.
+/// `PrefixRead::found` checks the pick's own column entry however many workers hold the prompt.
 #[test]
 fn a_pick_of_a_holder_past_the_kept_rows_leaves_nothing_out() {
     let (affinity, _, _) = hosted(false);
@@ -235,6 +234,7 @@ fn a_pick_of_a_holder_past_the_kept_rows_leaves_nothing_out() {
         let records = bed.affinity.records.lock();
         Arc::clone(records.get(MODEL).expect("the model's record"))
     };
+    // A same-tick repeat records nothing. Two seconds later a refresh adds no blocks.
     for now in [NOW, NOW + 2 * SECOND] {
         let _reader = record.predictor.read();
         bed.decide(&request(&asked, 7, now), Some(9));

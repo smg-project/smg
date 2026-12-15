@@ -310,7 +310,7 @@ fn capped_host(prefills: usize, decodes: usize) -> Host {
     ruled_host(2, prefills, decodes)
 }
 
-/// Count names for `TALK` in prefill, decode order.
+/// Count names for `TALK` under `ByNumber`, prefill first and decode second.
 fn numbers() -> [String; 2] {
     let facts = RequestFacts {
         session_key: Identity::plain(TALK),
@@ -378,8 +378,7 @@ fn a_pairs_sides_read_their_keys_count_under_the_name_the_maker_states() {
     assert_eq!(decided(true, crossed), kept, "the other side's number");
 }
 
-/// On retry, `counted_on_decode` discounts this request from the same key's count on the
-/// original decode. Without that flag the count includes it when counted under that name.
+/// A later decode call with `counted_on_decode` subtracts one for the same key on the first decode.
 #[test]
 fn a_decode_asked_again_reads_its_keys_other_requests_on_its_first_decode() {
     /// The guard counts this request under the key text. Only the others use `name`.
@@ -417,6 +416,7 @@ fn a_decode_asked_again_reads_its_keys_other_requests_on_its_first_decode() {
     );
     assert_eq!(again(false, true, TALK, 1), stays, "one other request");
     assert_eq!(again(false, true, TALK, 2), handed_on, "two others");
+    // Without the flag, the count includes this request if the name matches.
     assert_eq!(again(false, false, TALK, 1), handed_on, "read as it counts");
     let [_, decode_number] = numbers();
     assert_eq!(
@@ -524,8 +524,7 @@ fn a_pairs_decision_asks_where_a_key_is_counted_under_a_capped_rule_alone() {
     assert_eq!(asked(&Host::of(1, 1)), 0, "no rule");
 }
 
-/// For either side, the full column identifies repeat holders past the eight kept rows.
-/// With the record held until thread exit, a pending write would count as left out.
+/// Each side checks for a repeat with `PrefixRead::found` on the pick's entry in its own column.
 #[test]
 fn a_pick_of_a_ninth_decode_holder_leaves_nothing_out() {
     let pair = PolicySpec::pair_presets("round_robin", "cache_aware");
@@ -545,6 +544,7 @@ fn a_pick_of_a_ninth_decode_holder_leaves_nothing_out() {
     (0..10).for_each(|decode| decide_among(&sent, decode));
     let affinity = host.engine.affinity();
     let left_out_behind = |sent: &PromptHashes, decodes: &[u32]| {
+        // Holding the record until thread exit makes a pending write count as left out.
         affinity.while_held(|| {
             thread::scope(|scope| {
                 let picks = scope.spawn(|| {
