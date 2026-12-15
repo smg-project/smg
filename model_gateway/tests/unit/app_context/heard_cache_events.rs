@@ -1,5 +1,4 @@
-//! The controller opens its own stream of worker cache events and indexes stored blocks.
-//! In the binding test it uses that index to estimate uncached tokens for gRPC generations.
+//! In the gRPC binding test, the controller uses its cache index to estimate uncached tokens.
 //! A holder table can stay current for up to a second, so a lookup may miss a new entry.
 
 use smg_grand_central::{engine::WorkerId, store::Signals, worker_host::KvTables};
@@ -50,7 +49,8 @@ async fn caching_engine() -> String {
     format!("grpc://127.0.0.1:{port}")
 }
 
-/// Mark the row ready as registration would. This test disables probes.
+/// Set `signals.events` so the controller can open its own stream of cache events and index
+/// stored blocks. With probes off, mark the row ready as registration would.
 fn tell_heard(store: &MemoryStore, holder: &Objects<worker_host::Members>, url: &str) -> WorkerId {
     let stated = WorkerFacts {
         key: url.to_owned(),
