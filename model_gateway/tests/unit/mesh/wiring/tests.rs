@@ -305,19 +305,22 @@ async fn bridge_returns_fallbacks_and_dispatches_default_policy() {
     let def_pol = reg.get_default_policy();
     let ca = as_cache_aware(def_pol.as_ref()).expect("default policy is cache-aware");
     let text = "hello world";
-    let seeded = TreeRepairPage {
-        entries: vec![str_entry(text, &[("http://w0:8000", 1)])],
-        ..empty_page.clone()
-    };
-    assert_eq!(ca.apply_repair_page(&seeded), 1);
-    let handle = PolicyRegistryTreeHandle::new(reg);
-    assert!(handle.apply_known_remote_insert(
+    assert_eq!(
+        ca.apply_repair_page(&TreeRepairPage {
+            entries: vec![str_entry(text, &[("http://w0:8000", 1)])],
+            ..empty_page.clone()
+        }),
+        1
+    );
+    let h = PolicyRegistryTreeHandle::new(reg);
+    let k = TreeKind::String;
+    assert!(h.apply_known_remote_insert(
         UNKNOWN_MODEL_ID,
-        TreeKind::String,
+        k,
         hash_node_path(text),
         "http://w1:8000"
     ));
-    assert_eq!(handle.apply_repair_page(&empty_page), 0);
+    assert_eq!(h.apply_repair_page(&empty_page), 0);
 }
 
 fn tok_entry(tokens: Vec<u32>, tenants: &[(&str, u64)]) -> RepairEntry {
@@ -383,14 +386,17 @@ fn single_handle(bs: usize) -> (Arc<PolicyRegistry>, Ca, PolicyRegistryTreeHandl
     reg.set_prefill_policy(p.clone());
     (reg.clone(), p, PolicyRegistryTreeHandle::new(reg))
 }
-fn dw(url: &str) -> Arc<dyn Worker> {
+fn worker_of(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
-            .worker_type(WorkerType::Decode)
+            .worker_type(worker_type)
             .model(openai_protocol::model_card::ModelCard::new("glm-5"))
             .health_config(no_health_check())
             .build(),
     )
+}
+fn dw(url: &str) -> Arc<dyn Worker> {
+    worker_of(url, WorkerType::Decode)
 }
 fn pick<'a>(
     p: &CacheAwarePolicy,
@@ -489,7 +495,6 @@ async fn bridge_lookup_and_merge_across_policies_and_block_sizes() {
         .unwrap();
     assert_eq!(entry_urls(&s_entry), expected);
     assert_eq!(urls_tok(&pd_s, s_th), expected);
-
     let (bs_h, p32, _) = pd_handle(32, 16);
     let t48: Vec<u32> = (0..48).collect();
     let (h48, h32) = (hash_token_path(&t48), hash_token_path(&t48[..32]));
@@ -510,39 +515,28 @@ async fn bridge_seed_lifecycle_and_hash_mode_isolation() {
     use crate::config::CacheIndexKind;
 
     let st = |h: &dyn TreeHandle, m, k| h.tree_seed_state(m, k);
+    let (kt, ks) = (TreeKind::Token, TreeKind::String);
     let reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
-    let handle = PolicyRegistryTreeHandle::new(reg.clone());
-    assert_eq!(
-        st(&handle, "llama-3", TreeKind::Token),
-        TreeSeedState::NoPolicy
-    );
-    handle.mark_tree_seeded("llama-3", TreeKind::Token, 1);
-    assert_eq!(
-        st(&handle, "llama-3", TreeKind::Token),
-        TreeSeedState::NoPolicy
-    );
+    let h = PolicyRegistryTreeHandle::new(reg.clone());
+    assert_eq!(st(&h, "llama-3", kt), TreeSeedState::NoPolicy);
+    h.mark_tree_seeded("llama-3", kt, 1);
+    assert_eq!(st(&h, "llama-3", kt), TreeSeedState::NoPolicy);
 
     reg.on_worker_added("llama-3", Some("cache_aware"));
-    let TreeSeedState::Unseeded(gen1) = st(&handle, "llama-3", TreeKind::Token) else {
+    let TreeSeedState::Unseeded(gen1) = st(&h, "llama-3", kt) else {
         panic!()
     };
-    handle.mark_tree_seeded("llama-3", TreeKind::Token, gen1);
-    assert_eq!(
-        st(&handle, "llama-3", TreeKind::Token),
-        TreeSeedState::Seeded(gen1)
-    );
+    h.mark_tree_seeded("llama-3", kt, gen1);
+    assert_eq!(st(&h, "llama-3", kt), TreeSeedState::Seeded(gen1));
 
     reg.on_model_unserved("llama-3");
     reg.on_worker_added("llama-3", Some("cache_aware"));
-    let TreeSeedState::Unseeded(gen2) = st(&handle, "llama-3", TreeKind::Token) else {
+    let TreeSeedState::Unseeded(gen2) = st(&h, "llama-3", kt) else {
         panic!()
     };
     assert_ne!(gen1, gen2);
-    handle.mark_tree_seeded("llama-3", TreeKind::Token, gen1);
-    assert_eq!(
-        st(&handle, "llama-3", TreeKind::Token),
-        TreeSeedState::Unseeded(gen2)
-    );
+    h.mark_tree_seeded("llama-3", kt, gen1);
+    assert_eq!(st(&h, "llama-3", kt), TreeSeedState::Unseeded(gen2));
 
     let mut hash_cfg = cache_aware_policy_config();
     if let PolicyConfig::CacheAware { cache_index, .. } = &mut hash_cfg {
@@ -550,14 +544,12 @@ async fn bridge_seed_lifecycle_and_hash_mode_isolation() {
     }
     let hh = PolicyRegistryTreeHandle::new(Arc::new(PolicyRegistry::new(hash_cfg.clone())));
     let th = hash_node_path("hash-mode-prefix");
-    assert_eq!(st(&hh, "glm-5", TreeKind::String), TreeSeedState::NoPolicy);
+    assert_eq!(st(&hh, "glm-5", ks), TreeSeedState::NoPolicy);
     assert!(!hh.supports_hash_lookup("glm-5"));
     assert_eq!(seed1_s(&hh, "hash-mode-prefix", "http://w0:8000"), 0);
-    assert!(hh.open_repair_stream("glm-5", TreeKind::String).is_none());
-    assert!(hh
-        .lookup_repair_entry("glm-5", TreeKind::String, th)
-        .is_none());
-    assert!(!hh.apply_known_remote_insert("glm-5", TreeKind::String, th, "http://w1:8000"));
+    assert!(hh.open_repair_stream("glm-5", ks).is_none());
+    assert!(hh.lookup_repair_entry("glm-5", ks, th).is_none());
+    assert!(!hh.apply_known_remote_insert("glm-5", ks, th, "http://w1:8000"));
 
     let mixed_reg = Arc::new(PolicyRegistry::new(hash_cfg));
     let def_pol = mixed_reg.get_default_policy();
@@ -565,19 +557,17 @@ async fn bridge_seed_lifecycle_and_hash_mode_isolation() {
     mixed_reg.set_prefill_policy(p_tree.clone());
     let mh = PolicyRegistryTreeHandle::new(mixed_reg);
     assert!(mh.supports_hash_lookup("glm-5"));
-    let TreeSeedState::Unseeded(g) = st(&mh, "glm-5", TreeKind::String) else {
+    let TreeSeedState::Unseeded(g) = st(&mh, "glm-5", ks) else {
         panic!()
     };
     assert_eq!(seed1_s(&mh, "hash-mode-prefix", "http://w0:8000"), 1);
     assert!(as_cache_aware(def_pol.as_ref())
         .unwrap()
-        .open_repair_stream("glm-5", TreeKind::String)
+        .open_repair_stream("glm-5", ks)
         .is_none());
-    assert!(p_tree
-        .open_repair_stream("glm-5", TreeKind::String)
-        .is_some());
-    mh.mark_tree_seeded("glm-5", TreeKind::String, g);
-    assert_eq!(st(&mh, "glm-5", TreeKind::String), TreeSeedState::Seeded(g));
+    assert!(p_tree.open_repair_stream("glm-5", ks).is_some());
+    mh.mark_tree_seeded("glm-5", ks, g);
+    assert_eq!(st(&mh, "glm-5", ks), TreeSeedState::Seeded(g));
 }
 
 #[tokio::test]
@@ -588,13 +578,7 @@ async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap()
     let bound =
         |h: &dyn TreeHandle, id| h.open_repair_stream_bound("glm-5", TreeKind::String, id, None);
     let (handle, prefill, decode) = pd_handle(16, 16);
-    prefill.add_worker(
-        &BasicWorkerBuilder::new("http://p0:8000")
-            .worker_type(WorkerType::Prefill)
-            .model(openai_protocol::model_card::ModelCard::new("glm-5"))
-            .health_config(no_health_check())
-            .build(),
-    );
+    prefill.add_worker(worker_of("http://p0:8000", WorkerType::Prefill).as_ref());
     assert_eq!(cnt(prefill.as_ref(), "glm-5"), Some(0));
     assert_eq!(cnt(&handle, "glm-5"), Some(0));
     assert!(cnt(&handle, "unknown-model").is_none());
@@ -605,8 +589,9 @@ async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap()
         tok_entry(tb.clone(), &[("http://d1:8000", 2)]),
     ];
     assert_eq!(seed(decode.as_ref(), TreeKind::Token, te), 2);
-    let s = handle.open_repair_stream("glm-5", TreeKind::Token).unwrap();
-    let streamed: Vec<_> = s
+    let streamed: Vec<_> = handle
+        .open_repair_stream("glm-5", TreeKind::Token)
+        .unwrap()
         .filter_map(|e| match e {
             RepairEntry::Token { tokens, .. } => Some(tokens),
             RepairEntry::String { .. } => None,
@@ -616,10 +601,14 @@ async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap()
         streamed.first() == Some(&Vec::new()) && streamed.contains(&ta) && streamed.contains(&tb)
     );
 
-    let pstr = prefill
-        .open_repair_stream("glm-5", TreeKind::String)
-        .unwrap();
-    assert_eq!(stream_strs(pstr), vec![String::new()]);
+    assert_eq!(
+        stream_strs(
+            prefill
+                .open_repair_stream("glm-5", TreeKind::String)
+                .unwrap()
+        ),
+        vec![String::new()]
+    );
     let se = vec![
         str_entry("decode-a", &[("http://d0:8000", 1)]),
         str_entry("decode-b", &[("http://d1:8000", 2)]),
@@ -628,7 +617,6 @@ async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap()
     let (bound_id, s) = bound(&handle, None).unwrap();
     assert_eq!(bound_id, decode.instance_id());
     assert!(stream_strs(s).contains(&"decode-a".to_string()));
-
     assert_eq!(
         seed1_s(prefill.as_ref(), "prefill-first", "http://p0:8000"),
         1
@@ -777,7 +765,6 @@ async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
         workers[d32.select_worker(&workers, &info).unwrap()].url(),
         "http://d-cached:8000"
     );
-
     let (mh, mp64, md16) = pd_handle(64, 16);
     assert_eq!(seed1_t(&mh, &keyed_32, "http://w0:8000"), 2);
     assert!(l_tok(md16.as_ref(), h16).is_some() && l_tok(mp64.as_ref(), h32).is_none());
@@ -791,7 +778,6 @@ async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
     let (lh, _, _) = pd_handle(16, 32);
     assert_eq!(seed1_t(&lh, &marker_only, "http://w0:8000"), 2);
     assert!(ins_t(&lh, hash_token_path(&marker_only), "http://w1:8000"));
-
     let short_keyed = ns.prefixed_tokens(&(700..716).collect::<Vec<_>>(), 16);
     let short_h = hash_token_path(&short_keyed);
     let (reg, _, ch) = single_handle(32);
@@ -805,7 +791,6 @@ async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
     reg.set_decode_policy(new_d16.clone());
     chk("http://w2:8000", 2);
     assert!(l_tok(new_d16.as_ref(), short_h).is_some());
-
     let (_, _, sh) = single_handle(32);
     let cap = MAX_CACHED_TOKEN_PROMPT_LENS;
     let prompt = |i| (10_000 + (i as u32) * 16..10_016 + (i as u32) * 16).collect::<Vec<_>>();
@@ -821,7 +806,6 @@ async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
     assert!(ins_t(&sh, h0, "http://w1:8000"));
     prom("glm-5", &p_last, h_last);
     assert!(ins_t(&sh, h_last, "http://w2:8000"));
-
     for i in 0..(cap + 16) {
         prom(&format!("churn-{i}"), &p0, h0);
     }

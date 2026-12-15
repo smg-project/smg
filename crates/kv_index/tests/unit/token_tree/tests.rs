@@ -3518,19 +3518,13 @@ fn tenants_for_prefix_returns_all_tenants_read_only_without_cap() {
 
     let comp_full = make_tokens(900, 3);
     tree.insert_tokens(&comp_full, "t_comp");
-    assert_eq!(
-        tree.tenants_for_prefix(&comp_full[..2 * tree.page_size])[0]
-            .0
-            .as_ref(),
-        "t_comp"
-    );
+    let cp = tree.tenants_for_prefix(&comp_full[..2 * tree.page_size]);
+    assert_eq!(cp[0].0.as_ref(), "t_comp");
     assert!(tree.tenants_for_prefix(&make_tokens(900, 4)).is_empty());
-
     tree.remove_tenant_all(&intern_tenant("t09"));
     let after = tree.tenants_for_prefix(&shared);
     assert!(after.len() == 9 && !after.iter().any(|(t, _)| t.as_ref() == "t09"));
     assert!(tree.tenant_token_count.get(&intern_tenant("t09")).is_none());
-
     tree.clear();
     assert!(tree.tenants_for_prefix(&shared).is_empty());
 }
@@ -3584,23 +3578,18 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
         (res.matched_token_count, urls)
     };
 
-    assert_eq!(
-        probe(
-            &tokens,
-            Some(hash),
-            &["http://d1:8000", "http://d0:8000", "http://d0:8000"],
-            Some("http://d0:8000")
-        ),
-        (tokens.len(), vec!["http://d0:8000".to_string()])
+    let res = probe(
+        &tokens,
+        Some(hash),
+        &["http://d1:8000", "http://d0:8000", "http://d0:8000"],
+        Some("http://d0:8000"),
     );
-
+    assert_eq!(res, (tokens.len(), vec!["http://d0:8000".to_string()]));
     let mut ext = tokens.clone();
     ext.extend(make_tokens(500, 1));
     tree.insert_tokens(&ext, "http://p-only:8000");
-    assert_eq!(
-        probe(&ext, None, &["http://d1:8000", "http://d0:8000"], None),
-        (tokens.len(), vec!["http://d0:8000".to_string()])
-    );
+    let res2 = probe(&ext, None, &["http://d1:8000", "http://d0:8000"], None);
+    assert_eq!(res2, (tokens.len(), vec!["http://d0:8000".to_string()]));
 
     for idx in 1..=12 {
         tree.insert_tokens_with_hash(&tokens, &format!("http://d{idx}:8000"), hash);

@@ -2072,11 +2072,8 @@ async fn retry_scan_prefers_original_peer_with_cursor_and_clears_cursor_on_failo
     assert_eq!(r1.cursor.as_deref(), Some(cur.as_slice()));
     assert_eq!(r1.reason, RepairReason::UnknownHash(0xfeed_face));
 
-    adapter.scan_for_retries(
-        Instant::now() + Duration::from_secs(10),
-        Duration::from_secs(5),
-        3,
-    );
+    let now = Instant::now();
+    adapter.scan_for_retries(now + Duration::from_secs(10), Duration::from_secs(5), 3);
     let r2 = next_repair_req(&mesh).unwrap();
     assert_eq!(
         (r2.target_peer_id.as_str(), r2.cursor, r2.reason),
@@ -2248,10 +2245,10 @@ async fn unknown_hash_repair_routes_to_matching_policy_and_coalesces_siblings() 
     let shared: Vec<u32> = (900..932).collect();
     let shared_h = hash_token_path(&shared);
     let im = pd_ad(16, Some(16));
-    send_t(&im.a, &[(shared_h, "http://d-trigger:8000")]);
+    let dt = "http://d-trigger:8000";
+    send_t(&im.a, &[(shared_h, dt)]);
     let ireq = next_repair_req(&im.m).unwrap();
-    let d1 = deliv1;
-    d1(
+    deliv1(
         &im.a,
         ireq.session_id,
         0,
@@ -2259,9 +2256,10 @@ async fn unknown_hash_repair_routes_to_matching_policy_and_coalesces_siblings() 
         "http://p-only:8000",
         true,
     );
+    let dec = im.dec.as_deref().unwrap();
     assert_eq!(
-        tok_entry(im.dec.as_deref().unwrap(), shared_h).unwrap(),
-        vec!["http://d-trigger:8000", "http://p-only:8000"]
+        tok_entry(dec, shared_h).unwrap(),
+        vec![dt, "http://p-only:8000"]
     );
 }
 
@@ -2289,12 +2287,8 @@ async fn out_of_order_repair_promotes_trigger_and_coalesced_aliases_past_cap() {
         true,
     );
     assert_eq!(env.h.apply_repair_page(&init), 256);
-    let (t0, t1) = (hashes[260], hashes[261]);
-    assert!(
-        !ins_tok(env.h.as_ref(), t0, "http://w0:8000")
-            && !ins_tok(env.h.as_ref(), t1, "http://w0:8000")
-    );
-
+    let (t0, t1, w0) = (hashes[260], hashes[261], "http://w0:8000");
+    assert!(!ins_tok(env.h.as_ref(), t0, w0) && !ins_tok(env.h.as_ref(), t1, w0));
     let ins_prog = |sid, th| {
         env.a.outstanding_repairs.insert(
             ("glm-5".into(), TreeKind::Token),
@@ -2308,14 +2302,10 @@ async fn out_of_order_repair_promotes_trigger_and_coalesced_aliases_past_cap() {
     p0.extend_from_slice(&entries[261..]);
     deliv(&env.a, sid_a, 0, p0, false);
     assert!(ins_tok(env.h.as_ref(), t0, "http://w1:8000"));
-
     ins_prog(sid_b, t1);
     deliv(&env.a, sid_b, 0, entries.clone(), true);
-    assert!(
-        ins_tok(env.h.as_ref(), t1, "http://w2:8000")
-            && ins_tok(env.h.as_ref(), t0, "http://w3:8000")
-    );
-
+    let h = env.h.as_ref();
+    assert!(ins_tok(h, t1, "http://w2:8000") && ins_tok(h, t0, "http://w3:8000"));
     let c = pd_ad(32, None);
     let tail: Vec<_> = (256..261)
         .map(|i| (hashes[i], "http://w-tail:8000"))
@@ -2324,10 +2314,10 @@ async fn out_of_order_repair_promotes_trigger_and_coalesced_aliases_past_cap() {
     let creq = next_repair_req(&c.m).unwrap();
     deliv(&c.a, creq.session_id, 0, entries[..261].to_vec(), true);
     assert!(next_repair_req(&c.m).is_none());
-    for (i, &h) in hashes[256..261].iter().enumerate() {
+    for (i, &hash) in hashes[256..261].iter().enumerate() {
         assert!(ins_tok(
             c.h.as_ref(),
-            h,
+            hash,
             &format!("http://w-after-{i}:8000")
         ));
     }
@@ -2352,7 +2342,6 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
         .pre
         .lookup_repair_entry("glm-5", TreeKind::Token, root_h)
         .is_none());
-
     // (H, P) trigger + (H, D) coalesced: Page 0 attaches D before P is purged mid-repair.
     let shared: Vec<u32> = (1400..1432).collect();
     let shared_h = hash_token_path(&shared);
@@ -2369,7 +2358,6 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
         tok_entry(pd.dec.as_deref().unwrap(), shared_h).unwrap(),
         vec![dw]
     );
-
     // Cross-block-size sibling: Page 0 delivers 48 tokens (wire hash h48) while
     // (h32, dw) is buffered under dec's 32-token page size before pw is purged.
     let full: Vec<u32> = (1500..1548).collect();
@@ -2386,7 +2374,6 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
         tok_entry(pd2.dec.as_deref().unwrap(), h32).unwrap(),
         vec![dw]
     );
-
     // Retry exhaustion replays live workers, skips purged ones, and ignores >256 unrelated purges.
     let mock = empty_handle();
     let (live_h, purged_h, other_h) = (0xA001, 0xA002, 0xB001);
@@ -2413,22 +2400,17 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
             .insert((model.into(), TreeKind::Token), p);
     };
     let live_w = "http://w-live:8000";
+    let g_items = [(live_h, live_w), (purged_h, purged_w)];
     add(
         Uuid::now_v7(),
         "glm-5",
         live_h,
         Duration::from_secs(10),
-        &[(live_h, live_w), (purged_h, purged_w)],
+        &g_items,
     );
     let other_sid = Uuid::now_v7();
-    add(
-        other_sid,
-        "other-model",
-        other_h,
-        Duration::ZERO,
-        &[(other_h, "http://w-other:8000")],
-    );
-
+    let (om, ow) = ("other-model", "http://w-other:8000");
+    add(other_sid, om, other_h, Duration::ZERO, &[(other_h, ow)]);
     ex_a.with_repair_purge_guard(Some("glm-5"), |w| w == purged_w, || {});
     for idx in 0..260u32 {
         let u = format!("http://c-{idx}:8000");
@@ -2439,27 +2421,10 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
         TREE_REPAIR_RETRY_TIMEOUT,
         TREE_REPAIR_MAX_RETRIES,
     );
-    let end = make_page(
-        other_sid,
-        "other-model",
-        TreeKind::Token,
-        0,
-        Vec::new(),
-        None,
-        true,
-    );
+    let end = make_page(other_sid, om, TreeKind::Token, 0, vec![], None, true);
     ex_a.handle_incoming_repair_page(&[page_bytes(&end)]);
-
     let applied = mock.applied_calls();
-    assert!(applied
-        .iter()
-        .any(|x| x == &("glm-5".into(), TreeKind::Token, live_h, live_w.into())));
-    assert!(applied.iter().any(|x| x
-        == &(
-            "other-model".into(),
-            TreeKind::Token,
-            other_h,
-            "http://w-other:8000".into()
-        )));
+    assert!(applied.contains(&("glm-5".into(), TreeKind::Token, live_h, live_w.into())));
+    assert!(applied.contains(&(om.into(), TreeKind::Token, other_h, ow.into())));
     assert!(!applied.iter().any(|(_, _, _, w)| w == purged_w));
 }

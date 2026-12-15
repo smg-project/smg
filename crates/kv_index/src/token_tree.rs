@@ -60,10 +60,7 @@ const ROOT_SHARD_COUNT: usize = 32;
 /// a cache-padded lock in every node. Two is dashmap's minimum.
 const NODE_SHARD_COUNT: usize = 2;
 
-/// Upper bound on unaligned remote hash aliases retained per aligned node so
-/// many distinct suffixes sharing one live aligned prefix cannot grow the alias
-/// table without bound while the tree stays under its token budget, while
-/// distinct live aligned nodes each keep their own aliases.
+/// Per-node cap on unaligned remote hash aliases retained against a live aligned prefix.
 pub(crate) const MAX_REMOTE_HASH_ALIASES_PER_NODE: usize = 256;
 
 /// Result of applying a remote tenant delta by path hash on a [`TokenTree`].
@@ -510,13 +507,8 @@ pub struct TokenTree {
     /// second copy of the tokens; an entry leaves with its node, under the
     /// same eviction (see [`TokenTree::cleanup_empty_ancestors_with_parent`]).
     hashed: DashMap<u64, Weak<Node>, FxBuildHasher>,
-    /// Bounded, eviction-aware alias map from remote unaligned path hashes
-    /// (e.g., a 48-token hash from a 16-token peer) to the locally aligned node
-    /// (e.g., 32 tokens) for delta application only. Bounded per node by
-    /// `MAX_REMOTE_HASH_ALIASES_PER_NODE` via `Node::remote_aliases`, so total
-    /// aliases scale with live nodes bounded by the tree's token budget.
-    /// [`TokenTree::entry_by_hash`] ignores this map so exact-path repair
-    /// lookups never return a truncated prefix for a longer hash.
+    /// Bounded per-node LRU alias map from unaligned remote hashes to live aligned nodes
+    /// for delta application only (ignored by [`TokenTree::entry_by_hash`]).
     remote_hashed: DashMap<u64, RemoteHashAlias, FxBuildHasher>,
     /// Bumped after [`TokenTree::clear`] empties the root so parked iterators
     /// stop instead of walking subtrees unlinked by clearing the root.
@@ -1503,11 +1495,8 @@ impl TokenTree {
         })
     }
 
-    /// [`Self::match_and_insert_with_hash`], probing candidate URLs directly
-    /// via `visit_candidates` until `MATCHED_TENANTS_CAP` eligible holders are
-    /// found, and walking back up to the deepest matched ancestor holding an
-    /// eligible candidate when a deeper suffix only holds ineligible tenants
-    /// (for example cross-role holders in a PD deployment).
+    /// [`Self::match_and_insert_with_hash`], probing candidate URLs directly and walking
+    /// back up to the deepest ancestor holding an eligible candidate on suffix miss.
     #[inline]
     pub fn match_and_insert_with_hash_for_candidates<'t, V, F>(
         &self,
