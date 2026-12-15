@@ -28,11 +28,12 @@ use smg_worker::load::state::LoadSnapshot;
 
 use super::{
     admitted, binding_labels,
+    document::InForce,
     made::{first_ask, unjudged, Made},
     overlap, put_out,
     request::{would_refuse_into, Ticket},
     single,
-    tickets::{self, Asked},
+    tickets::{self, Asked, Tickets},
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -1485,7 +1486,9 @@ pub(super) fn single_charged<'a>(
     word: Charged,
 ) -> Decision {
     struct UntrueOnUnwind<'e, 'd> {
-        own: Loaded<'e, 'd>,
+        tickets: &'e Tickets,
+        document: &'d InForce,
+        clock: &'e DecisionClock,
         ticket: Option<u64>,
         word: Option<Charged>,
     }
@@ -1498,19 +1501,21 @@ pub(super) fn single_charged<'a>(
                 // cached estimate before calling `untrued` so a resubmission of
                 // the same ticket cannot apply the same correction a second time.
                 let should_untrue = match self.ticket {
-                    Some(id) => self.own.tickets.take_charged_cached(id) != Some(0),
+                    Some(id) => self.tickets.take_charged_cached(id) != Some(0),
                     None => true,
                 };
                 if should_untrue {
-                    if let Some(admitted) = self.own.document.spec.engine().admitted() {
-                        admitted.untrued(word, || self.own.clock.micros(Instant::now()));
+                    if let Some(admitted) = self.document.spec.engine().admitted() {
+                        admitted.untrued(word, || self.clock.micros(Instant::now()));
                     }
                 }
             }
         }
     }
     let mut untrue_guard = UntrueOnUnwind {
-        own,
+        tickets: &own.object.tickets,
+        document: own.document,
+        clock: &own.object.clock,
         ticket: late.and_then(Made::ticket).map(|ticket| ticket.id),
         word: (word.cached() != 0).then_some(word),
     };

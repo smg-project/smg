@@ -85,6 +85,10 @@ struct RunCmd {
     #[arg(long)]
     mock_worker_bin: Option<PathBuf>,
 
+    /// The controller binary (default: `smg-grand-central` beside this program)
+    #[arg(long)]
+    controller_bin: Option<PathBuf>,
+
     /// The run folder, for each cell's logs and what it saw (default: a new
     /// private folder under the system's temporary folder, removed when every
     /// cell passed)
@@ -136,7 +140,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             jobs,
             names,
         } => {
-            let gateway = program(gateway_bin, "smg")?;
+            let gateway = program(gateway_bin.as_deref(), "smg")?;
             let runtime = Builder::new_current_thread().enable_all().build()?;
             let (out, made, outcomes) =
                 runtime.block_on(documents::run(&gateway, &names, out.as_deref(), jobs))?;
@@ -188,10 +192,7 @@ fn load(root: &Path, names: &[String]) -> Result<Vec<Loaded>> {
 
 fn run_cells(args: RunCmd) -> Result<ExitCode> {
     let cells = load(&args.cells.cells, &args.names)?;
-    let programs = Programs {
-        gateway: program(args.gateway_bin, "smg")?,
-        mock_worker: program(args.mock_worker_bin, "mock-worker")?,
-    };
+    let programs = programs(&args, &cells)?;
     let (out, made) = match args.out {
         Some(out) => (out, None),
         None => {
@@ -234,11 +235,24 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
     Ok(code)
 }
 
+/// The programs a run of `cells` starts. A run of no cell under a controller
+/// looks for no controller program.
+fn programs(args: &RunCmd, cells: &[Loaded]) -> Result<Programs> {
+    let controlled =
+        (cells.iter()).any(|cell| suite::named(cell, &args.names) && cell.cell.states_controller());
+    let controller = || program(args.controller_bin.as_deref(), "smg-grand-central");
+    Ok(Programs {
+        gateway: program(args.gateway_bin.as_deref(), "smg")?,
+        mock_worker: program(args.mock_worker_bin.as_deref(), "mock-worker")?,
+        controller: controlled.then(controller).transpose()?,
+    })
+}
+
 /// A program's path: the one named, or the default beside this program.
 /// Either must be a file, and is handed on by its whole path.
-fn program(named: Option<PathBuf>, default: &str) -> Result<PathBuf> {
+fn program(named: Option<&Path>, default: &str) -> Result<PathBuf> {
     let path = match named {
-        Some(path) => path,
+        Some(path) => path.to_path_buf(),
         None => env::current_exe()
             .context("finding this program's own folder")?
             .with_file_name(default),
@@ -280,3 +294,7 @@ fn counted(cells: usize) -> String {
         format!("{cells} cells")
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/cli/tests.rs"]
+mod tests;
