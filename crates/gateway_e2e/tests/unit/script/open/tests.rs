@@ -485,3 +485,33 @@ async fn a_routes_last_event_is_of_that_routes_kind_alone() {
     let ended = format!("{:#}", held(error, CHAT).await.unwrap_err());
     assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
 }
+
+/// What an open request's body asks decides whether its answer must be an event stream.
+#[tokio::test]
+async fn an_open_request_that_asks_for_a_stream_fails_the_run_unless_answered_as_an_event_stream() {
+    let client = http::client().unwrap();
+    let stream = "data: {\"type\": \"message_stop\"}\n\n";
+    let whole = "{\"type\": \"message\"}";
+    let no_stream = Err("`backlog`: open request 1 ended with an answer that is no event stream");
+    // Whether the body asks for a stream, the answer's content type, its
+    // body, and how the request ends.
+    let table = [
+        (true, Some("text/event-stream"), stream, Ok(())),
+        (true, Some("Text/Event-Stream; v=1"), stream, Ok(())),
+        (true, Some("application/json"), whole, no_stream),
+        (true, None, stream, no_stream),
+        (false, Some("text/event-stream"), stream, Ok(())),
+        (false, Some("application/json"), whole, Ok(())),
+        (false, None, stream, Ok(())),
+    ];
+    for (asks, kind, body, ends) in table {
+        let header = kind.map(|kind| format!("content-type: {kind}\r\n"));
+        let header = header.unwrap_or_default();
+        let answer = format!("HTTP/1.1 200 OK\r\n{header}\r\n{body}");
+        let url = format!("{}/v1/messages", writing(move |_| answer.clone()));
+        let request = http::with_json(client.post(url), &json!({ "stream": asks }));
+        let ended = held_open("backlog".to_string(), 0, request).await;
+        let ended = ended.map_err(|error| format!("{error:#}"));
+        assert_eq!(ended, ends.map_err(String::from), "{asks} {kind:?}");
+    }
+}
