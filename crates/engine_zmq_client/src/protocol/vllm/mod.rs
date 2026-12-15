@@ -98,7 +98,7 @@ impl VllmLayout {
     /// The release `version` names by its first two parts between dots, each
     /// a number (`0.34.0rc1` names 0.34). `None` for a version that names no
     /// release (a source tree reports `dev`).
-    pub fn release(version: &str) -> Option<(u32, u32)> {
+    fn release(version: &str) -> Option<(u32, u32)> {
         let mut parts = version.split('.').map(str::parse::<u32>);
         match (parts.next(), parts.next()) {
             (Some(Ok(major)), Some(Ok(minor))) => Some((major, minor)),

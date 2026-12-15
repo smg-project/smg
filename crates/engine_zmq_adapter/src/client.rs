@@ -741,12 +741,13 @@ impl ZmqEngineClient {
                 TokenSpeedHandshakes::declared(&[])
             }
         };
-        let stop_token_ids_capped = caps_stop_token_ids(
-            transport
-                .engines
-                .iter()
-                .map(|engine| engine.ready_response.vllm_version.as_str()),
-        );
+        let stop_token_ids_capped = matches!(dialect, ZmqDialect::Vllm)
+            && caps_stop_token_ids(
+                transport
+                    .engines
+                    .iter()
+                    .map(|engine| engine.ready_response.vllm_version.as_str()),
+            );
         let backend = match dialect {
             ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
             ZmqDialect::TokenSpeed => {
@@ -930,7 +931,7 @@ impl ZmqEngineClient {
     }
 
     /// Whether the vLLM requests of this connection are held to a cap on
-    /// distinct stop ids: some engine reported a release from 0.35 on.
+    /// distinct stop ids: some vLLM engine names no release before the cap.
     pub fn stop_token_ids_capped(&self) -> bool {
         self.meta.stop_token_ids_capped
     }
@@ -939,9 +940,15 @@ impl ZmqEngineClient {
     /// distinct stop ids, `max`, in place of vLLM's default of 128. The
     /// engine reports none, so only the servicer calls this: it launched the
     /// engine and reads its `VLLM_MAX_STOP_TOKEN_IDS` as vLLM's own frontend
-    /// does. It applies only to an engine of a release from 0.35 on. The
-    /// first call wins.
-    pub fn set_max_stop_token_ids(&self, max: usize) {
+    /// does. Unless it `launched_every_engine`, a rank launched elsewhere is
+    /// presumed at the default, so only a lower `max` holds. It applies only
+    /// where [`Self::stop_token_ids_capped`]. The first call wins.
+    pub fn set_max_stop_token_ids(&self, max: usize, launched_every_engine: bool) {
+        let max = if launched_every_engine {
+            max
+        } else {
+            max.min(MAX_STOP_TOKEN_IDS)
+        };
         let _ = self.meta.max_stop_token_ids.set(max);
     }
 

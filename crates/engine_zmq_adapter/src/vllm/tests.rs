@@ -2544,23 +2544,44 @@ fn at_most_128_distinct_stop_ids_pass() {
     );
 }
 
-/// The cap holds from vLLM 0.35 on, for a connection with any engine there;
-/// a version that names no release is held to nothing new.
+/// The cap holds on a connection unless every engine names a release no
+/// later than 0.34.0.
 #[test]
-fn stop_ids_are_capped_from_0_35_on() {
+fn stop_ids_are_capped_unless_every_engine_predates_the_cap() {
     for (versions, capped) in [
-        (&["0.34.2"][..], false),
-        (&["dev"], false),
+        (&["0.31.0"][..], false),
+        (&["0.34.0"], false),
+        (&["0.34.0rc1"], false),
+        (&["0.34.0.post1+cu129"], false),
+        (&["0.34.1rc0"], true),
+        (&["0.34.1rc1.dev12+gabc"], true),
+        (&["0.34.2"], true),
         (&["0.35.0"], true),
         (&["0.35.0rc1"], true),
         (&["1.0.0"], true),
+        (&["dev"], true),
+        (&["0.34"], true),
         (&["0.34.0", "0.35.0"], true),
+        (&["0.34.0", "dev"], true),
     ] {
         assert_eq!(
             caps_stop_token_ids(versions.iter().copied()),
             capped,
             "{versions:?}"
         );
+    }
+}
+
+/// Only a vLLM connection is held to the cap: another engine's version names
+/// no vLLM release.
+#[tokio::test]
+async fn only_a_vllm_connection_is_held_to_the_stop_id_cap() {
+    for (runtime, version, capped) in [
+        (RuntimeType::Vllm, "dev", true),
+        (RuntimeType::Sglang, "sglang-0.5.0", false),
+    ] {
+        let (client, _engine, _dir) = connected_pair_declaring(runtime, ready_of(version)).await;
+        assert_eq!(client.stop_token_ids_capped(), capped, "{version}");
     }
 }
 
@@ -2645,40 +2666,53 @@ async fn a_0_35_engine_is_sent_at_most_128_distinct_stop_ids() {
 
 /// A 0.35 engine whose cap the servicer set is held to that cap: a lowered
 /// one refuses what vLLM's default would send, and a raised one sends what
-/// the default would refuse.
+/// the default would refuse. Where a rank was launched elsewhere, only a
+/// lowered cap holds.
 #[tokio::test]
 async fn a_0_35_engine_is_held_to_the_cap_the_servicer_sets() {
-    for (max, count, sent) in [(64, 65, false), (256, 129, true)] {
+    // (the cap set, whether the servicer launched every engine, the count
+    // sent, the cap that refuses it or `None` when it reaches the engine)
+    for (max, launched_every_engine, count, refused_over) in [
+        (64, true, 65, Some(64)),
+        (256, true, 129, None),
+        (64, false, 65, Some(64)),
+        (256, false, 129, Some(128)),
+    ] {
         let (client, mut engine, _dir) =
             connected_pair_declaring(RuntimeType::Vllm, ready_of("0.35.0")).await;
-        client.set_max_stop_token_ids(max);
+        client.set_max_stop_token_ids(max, launched_every_engine);
         let req = stop_ids_req("r", (2000..2000 + count).collect(), &[]);
         let result = client.generate_vllm(req).await;
-        if sent {
-            let _stream = result.expect("sent");
-            assert_eq!(
-                received_stop_ids(&mut engine).await,
-                ("r".to_string(), count as usize)
-            );
-        } else {
-            let error = result.err().expect("refused");
-            assert_eq!(error.code(), tonic::Code::InvalidArgument);
-            assert!(
-                error
-                    .message()
-                    .starts_with("Too many stop_token_ids: 65. The max number is 64."),
-                "{}",
-                error.message()
-            );
+        let row = format!("{max} {launched_every_engine}");
+        match refused_over {
+            None => {
+                let _stream = result.expect("sent");
+                assert_eq!(
+                    received_stop_ids(&mut engine).await,
+                    ("r".to_string(), count as usize),
+                    "{row}"
+                );
+            }
+            Some(held) => {
+                let error = result.err().expect(&row);
+                assert_eq!(error.code(), tonic::Code::InvalidArgument, "{row}");
+                let refusal =
+                    format!("Too many stop_token_ids: {count}. The max number is {held}.");
+                assert!(
+                    error.message().starts_with(&refusal),
+                    "{row}: {}",
+                    error.message()
+                );
+            }
         }
     }
 }
 
-/// Before 0.35, and on a version that names no release, a request of 129
-/// distinct stop ids reaches the engine as it always has.
+/// On a release before the cap, a request of 129 distinct stop ids reaches
+/// the engine as it always has.
 #[tokio::test]
-async fn an_engine_not_of_0_35_is_sent_129_stop_ids() {
-    for version in ["0.34.0", "dev"] {
+async fn an_engine_before_the_cap_is_sent_129_stop_ids() {
+    for version in ["0.31.0", "0.34.0"] {
         let (client, mut engine, _dir) =
             connected_pair_declaring(RuntimeType::Vllm, ready_of(version)).await;
         let req = stop_ids_req("r", (2000..2129).collect(), &[]);

@@ -23,7 +23,6 @@ use engine_zmq_client::{
         request::{EngineCoreRequest, MmFeaturesPayload, ReasoningParserKwargs},
         sampling::EngineCoreSamplingParams,
         structured_outputs::{StructuredOutputBackend, StructuredOutputsParams},
-        VllmLayout,
     },
 };
 use futures::Stream;
@@ -1230,17 +1229,34 @@ pub(crate) fn validate_sampling(sp: &vllm::SamplingParams, max_tokens: u32) -> R
 /// sets the engine's own value
 /// ([`ZmqEngineClient::set_max_stop_token_ids`](crate::ZmqEngineClient::set_max_stop_token_ids)).
 /// The engine reports none, and the gateway may front engines it did not
-/// launch, so the gateway never reads its own environment for it, not even
-/// where it launched them (`smg serve`).
+/// launch, so the gateway never reads its own environment for it, and
+/// `smg serve` launches it no engine that reads another.
 pub(crate) const MAX_STOP_TOKEN_IDS: usize = 128;
 
-/// Whether the requests of a connection to engines of `versions` are held to
-/// a cap on distinct stop ids: when any engine is of a release from 0.35 on,
-/// as the rank a request goes to is picked only as it is sent. A build
-/// between the releases that reports 0.34 but has the cap (`0.34.1rc0`) is
-/// held to none.
+/// The last vLLM release without the cap on distinct stop ids: the cap
+/// merged after 0.34.0 was cut, so a build after it (`0.34.1rc0`) may have it.
+const LAST_RELEASE_WITHOUT_STOP_ID_CAP: (u32, u32, u32) = (0, 34, 0);
+
+/// Whether the requests of a connection to vLLM engines of `versions` are
+/// held to a cap on distinct stop ids: unless every engine names a release no
+/// later than 0.34.0, as the rank a request goes to is picked only as it is
+/// sent. A version that names no release (`dev`) is held too: holding an
+/// engine without the cap refuses only what is over it, while missing one
+/// with it ends its input thread.
 pub(crate) fn caps_stop_token_ids<'a>(mut versions: impl Iterator<Item = &'a str>) -> bool {
-    versions.any(|version| VllmLayout::release(version).is_some_and(|release| release >= (0, 35)))
+    versions.any(|version| {
+        release_of(version).is_none_or(|release| release > LAST_RELEASE_WITHOUT_STOP_ID_CAP)
+    })
+}
+
+/// The release `version` names by its first three parts, of the third only
+/// its leading digits (`0.34.1rc0` names 0.34.1).
+fn release_of(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((major, minor, patch.parse().ok()?))
 }
 
 /// vLLM's cap on a request's distinct stop ids (`SamplingParams` from 0.35),
