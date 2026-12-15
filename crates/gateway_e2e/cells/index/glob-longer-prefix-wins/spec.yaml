@@ -1,14 +1,17 @@
 # Mock workers send no cache events, so the index is the gateway's own
 # record of where it sent each prefix. Each request names its token ids
 # in the x-smg-routing-tokens header, so the gateway hashes those ids.
-# Two globs match the model mock-model.
+# Two globs match the model mock-model. A request carrying `x-pin: a` is
+# held to `a` by the context it alone is labelled with.
 apiVersion: smg.policy/v1
 view:
   boundaries: [16]
+  headers: [x-pin]
+  labels: [max_model_len=65536]
 index:
-  # The longer glob wins over `*`: a placement lives sixty seconds.
-  "*": { kind: hash, ttl_s: 1, sweep_s: 1 }
-  mock-*: { kind: hash, ttl_s: 60, sweep_s: 1 }
+  # The longer glob wins: a placement lives one second.
+  mock*: { kind: hash, ttl_s: 60, sweep_s: 1 }
+  mock-*: { kind: hash, ttl_s: 1, sweep_s: 1 }
 profiles:
   cache:
     filter: [healthy]
@@ -20,5 +23,8 @@ profiles:
       - least-load
     pick: best
 bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: cache
   - match: { model: "*" }
     profile: cache

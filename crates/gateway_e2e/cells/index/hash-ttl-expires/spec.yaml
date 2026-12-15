@@ -1,12 +1,16 @@
 # Mock workers send no cache events, so the index is the gateway's own
 # record of where it sent each prefix. Each request names its token ids
 # in the x-smg-routing-tokens header, so the gateway hashes those ids.
-# A placement lives one second.
+# A request carrying `x-pin: a` is held to `a` by the context it alone is
+# labelled with.
 apiVersion: smg.policy/v1
 view:
   boundaries: [16]
+  headers: [x-pin]
+  labels: [max_model_len=65536]
 index:
-  # The sweep, each second, takes out a placement idle past its second.
+  # A read names no holder touched more than a second ago. The sweep only
+  # takes such holders out of the map.
   mock-model: { kind: hash, ttl_s: 1, sweep_s: 1 }
 profiles:
   cache:
@@ -19,5 +23,8 @@ profiles:
       - least-load
     pick: best
 bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: cache
   - match: { model: "*" }
     profile: cache
