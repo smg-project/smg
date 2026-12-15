@@ -7,6 +7,7 @@ use super::{charged::Again, *};
 
 mod amounts;
 mod at_default;
+mod bounded;
 mod burst;
 mod enforced;
 mod estimated;
