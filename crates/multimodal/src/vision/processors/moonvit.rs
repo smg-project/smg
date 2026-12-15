@@ -362,8 +362,15 @@ enum PatchRoad {
 
 impl PatchRoad {
     fn of(formula: Option<WireWriter>, patch: usize) -> Self {
+        Self::chosen(formula, patch, splits_short_rows(patch))
+    }
+
+    /// The road for a patch side of `patch` where `short_rows` says whether
+    /// GLM's band writer splits rows of that side short: the planes only at
+    /// a side the planes' scratch holds ([`PLANES_PATCH_MAX`]).
+    fn chosen(formula: Option<WireWriter>, patch: usize, short_rows: bool) -> Self {
         match formula {
-            Some(formula) if splits_short_rows(patch) => Self::Planes(formula),
+            Some(formula) if short_rows && patch <= PLANES_PATCH_MAX => Self::Planes(formula),
             Some(formula) => Self::Gathered(formula),
             None => Self::Tables,
         }
@@ -1590,6 +1597,39 @@ mod tests {
                     "{label}"
                 );
             }
+        }
+    }
+
+    /// The planes road is chosen only where GLM's band writer splits rows
+    /// short and the planes' scratch holds the side: a side past
+    /// [`PLANES_PATCH_MAX`] goes gathered even where the short-row predicate
+    /// would admit it, and no formula is the tables at every side.
+    #[test]
+    fn the_planes_road_is_chosen_only_at_a_side_its_scratch_holds() {
+        let norm = wire_norm(&params_with_patch(14));
+        let writer = || WireWriter::of_table(&norm.table_f32(), EncoderDtype::BFloat16);
+        for patch in 1..=2 * PLANES_PATCH_MAX {
+            for short_rows in [false, true] {
+                let planes = short_rows && patch <= PLANES_PATCH_MAX;
+                let road = PatchRoad::chosen(writer(), patch, short_rows);
+                assert_eq!(
+                    (
+                        matches!(road, PatchRoad::Planes(_)),
+                        matches!(road, PatchRoad::Gathered(_))
+                    ),
+                    (planes, !planes),
+                    "patch {patch}, short rows {short_rows}"
+                );
+                assert!(matches!(
+                    PatchRoad::chosen(None, patch, short_rows),
+                    PatchRoad::Tables
+                ));
+            }
+            assert_eq!(
+                matches!(PatchRoad::of(writer(), patch), PatchRoad::Planes(_)),
+                splits_short_rows(patch) && patch <= PLANES_PATCH_MAX,
+                "patch {patch}"
+            );
         }
     }
 }
