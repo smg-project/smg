@@ -283,12 +283,14 @@ impl RouterPods {
                 .entry(name.to_owned())
                 .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
             if replaced {
+                members.pod_replaced(name);
                 ending.uid.clone_from(uid);
                 ending.terminating = false;
             }
             ending.listed = true;
             if !std::mem::replace(&mut ending.terminating, true) {
-                log_pod_change(name, members.pod_deleted(name));
+                let socket = socket.map(|socket| socket.to_string());
+                log_pod_change(name, members.pod_terminating(name, socket));
             }
             return;
         }
@@ -304,7 +306,7 @@ impl RouterPods {
         held.terminating = false;
         let written = match socket.filter(|_| is_serving(pod)) {
             Some(address) => members.pod_ready(name, address.to_string()),
-            None => members.pod_not_ready(name),
+            None => members.pod_not_ready(name, socket.map(|socket| socket.to_string())),
         };
         log_pod_change(name, written);
     }

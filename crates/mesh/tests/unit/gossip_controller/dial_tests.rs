@@ -1067,7 +1067,7 @@ fn a_ready_socket_is_probed_without_reopening_the_departing_owner() {
         let sent = Probe::state_sync(&state.read(), "self");
         assert_eq!(sent.nodes, [leave.clone(), own.clone()]);
         assert!(!controller.has_another_member());
-        members.pod_not_ready("r1");
+        members.pod_not_ready("r1", None);
         let peer = controller.probe_targets();
         assert_eq!(
             peer["r1"].address, "127.0.0.1:5",
@@ -1421,7 +1421,7 @@ fn a_reply_sent_before_the_pod_went_away_cannot_restore_its_member() {
         status: NodeStatus::Alive as i32,
     };
     let withdrawals: [fn(&MemberTable); 3] = [
-        |members| drop(members.pod_not_ready("r1")),
+        |members| drop(members.pod_not_ready("r1", None)),
         |members| drop(members.pod_deleted("r1")),
         |members| members.pod_replaced("r1"),
     ];
@@ -1472,7 +1472,7 @@ fn a_failed_pod_probe_does_not_hide_the_pod_going_away() {
         status: NodeStatus::Alive as i32,
     };
     let withdrawals: [fn(&MemberTable); 2] = [
-        |members| drop(members.pod_not_ready("r1")),
+        |members| drop(members.pod_not_ready("r1", None)),
         |members| drop(members.pod_deleted("r1")),
     ];
     for (case, withdraw) in withdrawals.into_iter().enumerate() {
@@ -1537,10 +1537,10 @@ fn a_relist_of_a_pod_still_not_ready_keeps_a_later_reply() {
     };
     write_member(&mut state.write(), "self", Write::Peer(peer));
     members.pod_ready("r1", socket.into());
-    members.pod_not_ready("r1");
+    members.pod_not_ready("r1", None);
     let targets = controller.probe_targets();
     let fresh = Probe::start(&targets["r1"], &state.read(), "self");
-    members.pod_not_ready("r1");
+    members.pod_not_ready("r1", None);
     let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
         .expect("a relist is no new withdrawal");
     assert_eq!(back.status, NodeStatus::Alive as i32);
@@ -1613,7 +1613,7 @@ fn a_deletion_after_not_ready_voids_a_reply_sent_in_between() {
         if seen_ready_first {
             members.pod_ready("r1", socket.into());
         }
-        members.pod_not_ready("r1");
+        members.pod_not_ready("r1", None);
         let targets = controller.probe_targets();
         let sent = Probe::start(&targets["r1"], &state.read(), "self");
         members.pod_deleted("r1");
@@ -1933,7 +1933,7 @@ fn only_a_probe_of_the_current_socket_after_the_latest_leave_restores_the_member
                             write_member(&mut state.write(), "self", Write::Peer(leave));
                         }
                         NotReady => {
-                            members.pod_not_ready(target);
+                            members.pod_not_ready(target, None);
                         }
                         Deleted => {
                             members.pod_deleted(target);

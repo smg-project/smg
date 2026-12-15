@@ -624,6 +624,7 @@ mod membership_rule {
     const POD: &str = "10.1.0.1:7100";
     const ELSEWHERE: &str = "10.1.0.2:7100";
     const OWN: &str = "10.9.0.9:7100";
+    const ANOTHER_POD: &str = "10.1.0.3:7100";
 
     fn entry(name: &str, address: &str, status: NodeStatus, mark: Option<&str>) -> NodeState {
         let metadata = mark.map(|name| (DISCOVERED.to_string(), name.as_bytes().to_vec()));
@@ -1219,7 +1220,7 @@ mod membership_rule {
             (
                 "a pod not ready",
                 Box::new(|state: &ClusterState, _: Option<&NodeState>| {
-                    members(state).pod_not_ready("r1");
+                    members(state).pod_not_ready("r1", None);
                 }),
                 "w---w----",
             ),
@@ -1397,14 +1398,14 @@ mod membership_rule {
             let member = state.read()["r1"].clone();
             let seed = entry("init_peer", POD, Suspected, None);
             let pending = if join {
-                members.pod_deleted("r1");
+                members.pod_terminating("r1", Some(POD.into()));
                 let pending = Probe::join(&seed, &state.read());
                 members.pod_deleted("r1");
                 pending
             } else {
                 let pending = Probe::start(&member, &state.read(), "m");
                 members.pod_replaced("r1");
-                members.pod_not_ready("r1");
+                members.pod_not_ready("r1", None);
                 pending
             };
             let old = answer("r1", gave, NodeStatus::Alive);
@@ -1416,12 +1417,98 @@ mod membership_rule {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
+    /// A pod's sockets are where the watch saw it, Ready or not, and where its member
+    /// answered from there; they stand from its first sight until the watch reports it gone.
+    #[test]
+    fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
+        type Row = fn() -> bool;
+        let elsewhere_stands: Row = || {
+            let (state, members, _) = watched_pod();
+            let newer = NodeState {
+                version: 9,
+                ..entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""))
+            };
+            gossip(&state, "m").merge_state(vec![newer.clone()]);
+            members.pod_terminating("r1", Some(POD.into()));
+            members.pod_deleted("r1");
+            let held = state.read()["r1"].clone();
+            held == newer
+        };
+        let never_ready_join_void: Row = || {
+            let (state, members, _) = watched_pod();
+            members.pod_deleted("r1");
+            members.pod_not_ready("r1", Some(POD.into()));
+            let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
+            let pending = Probe::join(&seed, &state.read());
+            members.pod_deleted("r1");
+            let old = answer("r1", POD, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &old).is_none()
+        };
+        let reused_address_counts: Row = || {
+            let state = table(&[
+                &entry("m", OWN, NodeStatus::Alive, None),
+                &entry("r1", ELSEWHERE, NodeStatus::Alive, None),
+                &entry("r2", ELSEWHERE, NodeStatus::Leaving, None),
+            ]);
+            let members = MemberTable::new(Arc::clone(&state), "m");
+            members.pod_ready("r2", ANOTHER_POD.into());
+            let r1 = state.read()["r1"].clone();
+            let pending = Probe::start(&r1, &state.read(), "m");
+            members.pod_deleted("r2");
+            let reply = answer("r1", ELSEWHERE, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+        };
+        let never_ready_alias_ends: Row = || {
+            let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+            let members = MemberTable::new(Arc::clone(&state), "m");
+            members.pod_not_ready("r1", Some(POD.into()));
+            let discovery = entry("r1", POD, NodeStatus::Alive, Some(""));
+            gossip(&state, "m").merge_state(vec![discovery.clone()]);
+            confirm(&state, &discovery, "old", ELSEWHERE);
+            members.pod_replaced("r1");
+            let held = state.read()["r1"].clone();
+            held.metadata[DISCOVERED].is_empty()
+        };
+        let first_seen_not_ready: Row = || {
+            let state = table(&[
+                &entry("m", OWN, NodeStatus::Alive, None),
+                &entry("r1", POD, NodeStatus::Alive, None),
+            ]);
+            let members = MemberTable::new(Arc::clone(&state), "m");
+            members.pod_not_ready("r1", Some(POD.into()));
+            let held = state.read()["r1"].clone();
+            let pending = Probe::start(&held, &state.read(), "m");
+            members.pod_replaced("r1");
+            members.pod_ready("r1", POD.into());
+            let late = answer("r1", POD, NodeStatus::Leaving);
+            GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+        };
+        let wrong: Vec<&str> = [
+            ("a discovery elsewhere over termination", elsewhere_stands),
+            (
+                "a probe of a pod first seen not ready",
+                first_seen_not_ready,
+            ),
+            ("a join over a never-ready pod's end", never_ready_join_void),
+            (
+                "an address another pod's member left",
+                reused_address_counts,
+            ),
+            ("an alias of a pod never ready here", never_ready_alias_ends),
+        ]
+        .into_iter()
+        .filter(|(_, holds)| !holds())
+        .map(|(case, _)| case)
+        .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
     /// A pod this node's watch never saw ready claims no peer's discovery of its name.
     #[test]
     fn a_never_ready_pods_end_leaves_a_peers_discovery_elsewhere() {
         let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
         let members = MemberTable::new(Arc::clone(&state), "m");
-        members.pod_not_ready("r1");
+        members.pod_not_ready("r1", None);
         let discovery = entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""));
         gossip(&state, "m").merge_state(vec![discovery.clone()]);
         members.pod_replaced("r1");
@@ -1433,7 +1520,7 @@ mod membership_rule {
     fn a_suspicion_at_a_retired_discoverys_version_leaves_it_down() {
         let (state, members, _) = watched_pod();
         members.pod_replaced("r1");
-        members.pod_not_ready("r1");
+        members.pod_not_ready("r1", None);
         members.pod_deleted("r1");
         let down = state.read()["r1"].clone();
         assert_eq!(down.status(), NodeStatus::Down);
@@ -1452,7 +1539,7 @@ mod membership_rule {
 
         type Sight = fn(&MemberTable);
         let ready: Sight = |members| drop(members.pod_ready("r1", POD.into()));
-        let not_ready: Sight = |members| drop(members.pod_not_ready("r1"));
+        let not_ready: Sight = |members| drop(members.pod_not_ready("r1", None));
         let mut wrong = Vec::new();
         for (answered, (shows, sight), expected) in [
             (false, ("not ready", not_ready), Down),
@@ -1483,7 +1570,7 @@ mod membership_rule {
     fn a_replacement_voids_a_probe_sent_while_the_old_pod_was_not_ready() {
         let (state, members, pod) = watched_pod();
         confirm(&state, &pod, "r1", POD);
-        members.pod_not_ready("r1");
+        members.pod_not_ready("r1", None);
         let held = state.read()["r1"].clone();
         let pending = Probe::start(&held, &state.read(), "m");
         members.pod_replaced("r1");
@@ -1675,7 +1762,7 @@ mod membership_rule {
         assert_eq!(state.read()["m"], own, "a peer's earlier version");
         members.pod_ready("m", ELSEWHERE.to_string());
         assert_eq!(state.read()["m"], own, "its pod ready elsewhere");
-        members.pod_not_ready("m");
+        members.pod_not_ready("m", None);
         assert_eq!(state.read()["m"], own, "its pod not ready");
         members.pod_deleted("m");
         assert_eq!(state.read()["m"], own, "its pod deleted");
