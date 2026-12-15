@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 
-def test_resources_select_shared_runner_without_a_second_switch():
+def test_resources_select_admission_without_changing_runner():
     root = Path(__file__).resolve().parents[2]
     reusable = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())
     trigger = reusable.get("on", reusable.get(True))
@@ -20,8 +20,8 @@ def test_resources_select_shared_runner_without_a_second_switch():
     assert inputs["resources"]["default"] == ""
     job = reusable["jobs"]["run"]
     predicate = "inputs.resources != '' && !fromJSON(inputs.resources).exclusive"
-    assert predicate in job["runs-on"] and predicate in job["container"]
-    assert "|| inputs.runner" in job["runs-on"]
+    assert job["runs-on"] == "${{ inputs.runner }}"
+    assert predicate in job["container"]
     workflow = yaml.safe_load((root / ".github/workflows/pr-test-rust.yml").read_text())
     callers = [j["with"] for j in workflow["jobs"].values() if "resources" in j.get("with", {})]
     for caller in callers:

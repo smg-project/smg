@@ -148,7 +148,7 @@ on:
         required: false
         type: string
         default: ""
-        description: 'AMD resources; default shared, exclusive:true uses the original runner: {"nodes":1,"gpus_per_node":1}'
+        description: 'AMD resources; default shared, exclusive:true reserves the whole host: {"nodes":1,"gpus_per_node":1}'
       enabled:
         description: "Whether this row runs: false skips the job before it takes a runner (a caller's matrix row the changed paths do not reach)"
         required: false
@@ -204,7 +204,7 @@ jobs:
     needs: validate-resources
     # A skipped validator is expected for legacy callers without resources.
     if: ${{ !cancelled() && inputs.enabled && (needs.validate-resources.result == 'success' || (inputs.resources == '' && needs.validate-resources.result == 'skipped')) }}
-    runs-on: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && (vars[format('SMG_RUNNER_AMD_SHARED_GPU_{0}', fromJSON(inputs.resources).gpus_per_node)] || format('{0}-gpu-mi300x-shared', fromJSON(inputs.resources).gpus_per_node)) || inputs.runner }}
+    runs-on: ${{ inputs.runner }}
     # Runner builds prepare_job from container.env before it applies step env.
     container: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(format('{{"image":{0},"env":{{"AMD_CI_NODES":"1","AMD_CI_GPU_COUNT":"{1}"}}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE), fromJSON(inputs.resources).gpus_per_node)) || ((inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE) != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE), toJSON(format('{0}{1}', inputs.container_options, !contains(inputs.container_options, 'memlock=') && format('{0}--ulimit memlock=-1:-1', inputs.container_options != '' && ' ' || '') || '')))) || '') }}
     timeout-minutes: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(needs.validate-resources.outputs.job-timeout) || inputs.timeout }}
