@@ -16,7 +16,9 @@ use smg_worker::{
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
-use super::check_local_worker::{validate_parser_overrides, warn_on_conflicting_parser_overrides};
+use super::check_local_worker::{
+    validate_parser_overrides, warn_on_conflicting_marks, warn_on_conflicting_parser_overrides,
+};
 use crate::{
     admin::worker_service::MAX_WORKER_LABELS,
     routers::grpc::backend_client::BasicWorkerBuilder,
@@ -156,30 +158,37 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 };
                 let (models, card_fields) =
                     models_for_labels(worker.as_ref(), existing, &updated_labels);
-                // A parser override the labels now name, or a model type or
-                // architectures that may mark another table, is checked as at
-                // registration: an override must be one the gateway reads
-                // with, and a peer of the model with another one, or another
-                // mark, is warned about.
-                if card_fields.iter().any(|field| {
-                    matches!(
-                        *field,
-                        "tool_parser" | "reasoning_parser" | "hf_model_type" | "architectures"
-                    )
-                })
-                {
-                    for card in models.iter() {
-                        validate_parser_overrides(
-                            card,
-                            worker.url(),
-                        )
-                        .map_err(|message| WorkflowError::StepFailed {
-                            step_id: StepId::new("update_worker_properties"),
-                            message,
+                // A parser override the labels now name is checked as at
+                // registration: it must be one the gateway reads with, and a
+                // peer of the model with another one is warned about. So is a
+                // model type or architectures that mark another table than a
+                // peer's card; the worker's other ranks, still holding the old
+                // card, are no peers.
+                let names_changed = card_fields
+                    .iter()
+                    .any(|field| matches!(*field, "tool_parser" | "reasoning_parser"));
+                let facts_changed = card_fields
+                    .iter()
+                    .any(|field| matches!(*field, "hf_model_type" | "architectures"));
+                for card in models.iter() {
+                    if names_changed {
+                        validate_parser_overrides(card, worker.url()).map_err(|message| {
+                            WorkflowError::StepFailed {
+                                step_id: StepId::new("update_worker_properties"),
+                                message,
+                            }
                         })?;
                         warn_on_conflicting_parser_overrides(
                             card,
                             worker.base_url(),
+                            &app_context.worker_registry,
+                        );
+                    }
+                    if facts_changed {
+                        warn_on_conflicting_marks(
+                            card,
+                            worker.base_url(),
+                            |peer| peer.base_url() == worker.base_url(),
                             &app_context.worker_registry,
                         );
                     }

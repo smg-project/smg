@@ -78,6 +78,13 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             &config.url,
             &app_context.worker_registry,
         );
+        let incoming: Vec<&str> = workers.iter().map(|worker| worker.url()).collect();
+        warn_on_conflicting_marks(
+            &model_card,
+            &config.url,
+            |worker| incoming.contains(&worker.url()),
+            &app_context.worker_registry,
+        );
 
         let flags = Names {
             table: None,
@@ -92,7 +99,6 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         ) {
             warn!(model = %model_card.id, worker = %Endpoint::redacted_str(&config.url), "{message}");
         }
-        let incoming: Vec<&str> = workers.iter().map(|worker| worker.url()).collect();
         if let Some(message) = mark_reads_over_the_names(
             &model_card,
             first.metadata().base_url(),
@@ -190,45 +196,20 @@ fn warn_about_media_processing(workers: &[Arc<dyn Worker>], registry: &WorkerReg
 /// Warn when a new worker's parser overrides disagree with an already
 /// registered worker serving the same model. Resolution stays deterministic
 /// (lexicographically smallest name wins), but only one format parses
-/// correctly — operators should see the conflict at deploy time. The same
-/// holds where the two cards mark different tables (`table_for_card`): every
-/// gRPC or ZMQ request of the model reads with the first mark among its
-/// workers in the registry's order.
+/// correctly — operators should see the conflict at deploy time. The worker
+/// itself (every rank of it), replaced at its address, is no peer: its old
+/// card is still registered while the new one is checked. The base URL
+/// carries no trailing slash; the address as given may.
 pub(super) fn warn_on_conflicting_parser_overrides(
     card: &ModelCard,
     worker_url: &str,
     registry: &WorkerRegistry,
 ) {
-    let mark = card_mark(card);
-    for existing in registry.get_by_model(&card.id).iter() {
-        // The worker itself (every rank of it), replaced at its address: its
-        // old card is still registered while the new one is checked. The
-        // base URL carries no trailing slash; the address as given may.
-        if existing.base_url() == join_base(worker_url) {
-            continue;
-        }
-        // A worker serving the model under an alias loses it to this registration.
-        if !stays_in_model(existing.as_ref(), &card.id) {
-            continue;
-        }
+    let base = join_base(worker_url);
+    for existing in peers(card, |worker| worker.base_url() == base, registry) {
         let Some(existing_card) = existing.metadata().spec.models.find(&card.id) else {
             continue;
         };
-        if let (Some(new), Some(existing_mark)) = (mark, card_mark(existing_card)) {
-            if new != existing_mark {
-                warn!(
-                    model = %card.id,
-                    new_worker = %Endpoint::redacted_str(worker_url),
-                    existing_worker = existing.redacted_url(),
-                    new = new.name(),
-                    existing = existing_mark.name(),
-                    "Workers for one model have cards that mark different tables; every gRPC \
-                     or ZMQ request of the model reads with the first mark among its workers \
-                     in the registry's order, where a re-registered or updated worker moves \
-                     last"
-                );
-            }
-        }
         for (kind, new_name, existing_name) in [
             ("tool_parser", &card.tool_parser, &existing_card.tool_parser),
             (
@@ -278,12 +259,70 @@ pub(super) fn validate_parser_overrides(card: &ModelCard, worker_url: &str) -> R
     })
 }
 
+/// Warn when `card` marks another table (`table_for_card`) than the card of a
+/// worker of the same model that stays registered beside it ([`peers`]):
+/// every gRPC or ZMQ request of the model reads with the first mark among its
+/// workers in the registry's order.
+pub(super) fn warn_on_conflicting_marks(
+    card: &ModelCard,
+    worker_url: &str,
+    replaced: impl Fn(&dyn Worker) -> bool,
+    registry: &WorkerRegistry,
+) {
+    let Some(new) = card_mark(card) else {
+        return;
+    };
+    for existing in peers(card, replaced, registry) {
+        let Some(existing_mark) = existing
+            .metadata()
+            .spec
+            .models
+            .find(&card.id)
+            .and_then(card_mark)
+        else {
+            continue;
+        };
+        if new != existing_mark {
+            warn!(
+                model = %card.id,
+                new_worker = %Endpoint::redacted_str(worker_url),
+                existing_worker = existing.redacted_url(),
+                new = new.name(),
+                existing = existing_mark.name(),
+                "Workers for one model have cards that mark different tables; every gRPC or \
+                 ZMQ request of the model reads with the first mark among its workers in the \
+                 registry's order, where a re-registered or updated worker moves last"
+            );
+        }
+    }
+}
+
+/// The registered workers of `card`'s model that stay beside the worker in hand: not those
+/// `replaced` says the registration or update replaces, nor those that leave the model when a
+/// worker registers under its canonical id ([`stays_in_model`]).
+fn peers(
+    card: &ModelCard,
+    replaced: impl Fn(&dyn Worker) -> bool,
+    registry: &WorkerRegistry,
+) -> Vec<Arc<dyn Worker>> {
+    registry
+        .get_by_model(&card.id)
+        .iter()
+        .filter(|worker| !replaced(worker.as_ref()) && stays_in_model(worker.as_ref(), &card.id))
+        .cloned()
+        .collect()
+}
+
 /// Whether `worker` stays a member of model `id` once a worker registers under that canonical id:
-/// a card of its own has the id, or it has no card at all, as the request walk counts it. A
-/// worker that serves `id` only as an alias loses it to the registration.
+/// a card of its own has the id, or it has no card and its model id is `id`, as the request walk
+/// counts it. A worker that serves `id` only through an alias loses it to the registration.
 fn stays_in_model(worker: &dyn Worker, id: &str) -> bool {
     let models = &worker.metadata().spec.models;
-    models.is_wildcard() || models.iter().any(|own| own.id == id)
+    if models.is_wildcard() {
+        worker.model_id() == id
+    } else {
+        models.iter().any(|own| own.id == id)
+    }
 }
 
 /// The table the facts of `card` mark (`symphony::formats::table_for_card`).
@@ -382,14 +421,7 @@ fn mark_reads_over_the_names(
     // The model's mark is the walk's: a registered worker's card first, whose names the walk
     // offers too, then the card in hand. The workers this registration replaces, and those of
     // an alias it takes over, leave the walk.
-    let registered: Vec<_> = registry
-        .get_by_model(&card.id)
-        .iter()
-        .filter(|worker| {
-            !incoming.contains(&worker.url()) && stays_in_model(worker.as_ref(), &card.id)
-        })
-        .cloned()
-        .collect();
+    let registered = peers(card, |worker| incoming.contains(&worker.url()), registry);
     let kept = ParserResolver::card_names_among(&registered, &card.id);
     let table = kept.table.or(labels.table)?;
     let set = |names: &Names, tool: &str, reasoning: &str| {

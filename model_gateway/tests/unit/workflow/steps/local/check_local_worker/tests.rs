@@ -413,7 +413,12 @@ fn cards_of_one_model_that_mark_different_tables_are_warned_and_the_first_mark_i
                     .build(),
             ))
             .expect("register");
-        warn_on_conflicting_parser_overrides(then, "grpc://b:1", &registry);
+        warn_on_conflicting_marks(
+            then,
+            "grpc://b:1",
+            |worker| worker.url() == "grpc://b:1",
+            &registry,
+        );
         assert!(logs.contain("mark different tables"), "{read}");
         let say = |card: &ModelCard, url: &str, registry: &WorkerRegistry| {
             mark_reads_over_the_names(card, url, &[url], ConnectionMode::Grpc, &flags, registry)
@@ -449,17 +454,24 @@ fn cards_of_one_model_that_mark_different_tables_are_warned_and_the_first_mark_i
         assert_eq!(read_now(&registry), Some(own));
     }
 
-    // A worker serving the model under an alias leaves the walk: the registration takes the
-    // alias from it, and requests then read the incoming card's own mark.
+    // A worker serving the model under an alias leaves the walk, and so does a worker without
+    // a card serving the alias's target: the registration takes the alias from them, and
+    // requests then read the incoming card's own mark. Neither is a peer whose parser names
+    // or mark conflict.
     let registry = WorkerRegistry::new();
+    let mut aliased = ModelCard::new("openai/gpt-oss-20b")
+        .with_hf_model_type("gpt_oss")
+        .with_alias("served");
+    aliased.tool_parser = Some("json".to_string());
     registry
         .register(Arc::new(
-            BasicWorkerBuilder::new("grpc://a:1")
-                .model(
-                    ModelCard::new("openai/gpt-oss-20b")
-                        .with_hf_model_type("gpt_oss")
-                        .with_alias("served"),
-                )
+            BasicWorkerBuilder::new("grpc://a:1").model(aliased).build(),
+        ))
+        .expect("register");
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://c:1")
+                .label("model_id", "openai/gpt-oss-20b")
                 .build(),
         ))
         .expect("register");
@@ -475,6 +487,17 @@ fn cards_of_one_model_that_mark_different_tables_are_warned_and_the_first_mark_i
     )
     .expect("the label the V4.1 mark reads over is said");
     assert!(said.contains("the table 'deepseek_v4.1'"), "{said}");
+    let logs = every_line();
+    warn_on_conflicting_marks(
+        &v41_gpt_oss_label,
+        "grpc://b:1",
+        |worker| worker.url() == "grpc://b:1",
+        &registry,
+    );
+    warn_on_conflicting_parser_overrides(&v41_gpt_oss_label, "grpc://b:1", &registry);
+    assert!(!logs.contain("mark different tables"));
+    assert!(!logs.contain("conflicting parser overrides"));
+    drop(logs);
     // Rank workers at a registered plain worker's base replace only their own addresses: the
     // plain worker, a peer's import, stays and leads the walk.
     let registry = WorkerRegistry::new();
@@ -497,6 +520,14 @@ fn cards_of_one_model_that_mark_different_tables_are_warned_and_the_first_mark_i
     )
     .expect("the import's mark reads over the label");
     assert!(said.contains("the table 'gpt_oss'"), "{said}");
+    let logs = every_line();
+    warn_on_conflicting_marks(
+        &v41,
+        "grpc://a:1",
+        |worker| ["grpc://a:1@0", "grpc://a:1@1"].contains(&worker.url()),
+        &registry,
+    );
+    assert!(logs.contain("mark different tables"));
 }
 
 /// The table a worker's registration resolves is published by the registration step, once the

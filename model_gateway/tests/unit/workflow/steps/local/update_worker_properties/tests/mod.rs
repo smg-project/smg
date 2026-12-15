@@ -1953,6 +1953,43 @@ async fn a_conflicting_parser_override_from_a_label_update_is_warned_about() {
     );
 }
 
+/// A model type a label update brings in that marks another table than a peer's card is
+/// warned about, as a conflicting parser override is; parser names the update did not change
+/// are not compared, and the worker's own old card, which marks another table too, is no
+/// peer.
+#[tokio::test]
+async fn a_model_type_from_a_label_update_that_marks_another_table_is_warned_about() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
+    let peer = registered(
+        WorkerSpec::new("http://peer:8000"),
+        labels_of(&[
+            ("served_model_name", "m"),
+            ("model_type", "gpt_oss"),
+            ("tool_parser", "json"),
+        ]),
+    );
+    let worker = registered(
+        WorkerSpec::new("http://w:8000"),
+        labels_of(&[
+            ("served_model_name", "m"),
+            ("model_type", "gpt_oss"),
+            ("tool_parser", "steptml"),
+        ]),
+    );
+    let app_ctx = make_app_context(&[Arc::clone(&peer), Arc::clone(&worker)]);
+    let mut ctx = make_context(
+        Arc::clone(&app_ctx),
+        Arc::clone(&worker),
+        labels_of(&[("model_type", "deepseek_v41")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+    assert!(logs.contain("mark different tables"));
+    assert!(logs.contain("existing_worker=\"http://peer:8000\""));
+    assert!(!logs.contain("existing_worker=\"http://w:8000\""));
+    assert!(!logs.contain("conflicting parser overrides"));
+}
+
 /// A registration whose label carries an empty role registers no role (the
 /// empty value is none, as the refresh reads it), so the refresh that reads
 /// the engine's real role and connector fills both fields; a field holding
