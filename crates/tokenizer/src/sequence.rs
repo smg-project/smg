@@ -2,40 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::{
-    cache::CachedTokenizer,
-    huggingface::HuggingFaceTokenizer,
-    token_text::{MetaspaceStream, TokenTextTable},
-    traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait},
-};
-
-/// The [`TokenTextTable`] of a standalone `Metaspace` tokenizer beneath any
-/// [`CachedTokenizer`] wrapper, used only to initialize a seeded stream whose
-/// seed may end in U+FFFD.
-fn metaspace_table(mut tokenizer: &dyn TokenizerTrait) -> Option<Arc<TokenTextTable>> {
-    loop {
-        let any = tokenizer.as_any();
-        if let Some(hf) = any.downcast_ref::<HuggingFaceTokenizer>() {
-            return hf.metaspace_texts();
-        }
-        let cached = any.downcast_ref::<CachedTokenizer>()?;
-        tokenizer = cached.inner().as_ref();
-    }
-}
-
-/// Out-of-line construction of a seeded [`MetaspaceStream`].
-#[cold]
-#[inline(never)]
-fn metaspace_seeded_stream(
-    tokenizer: &dyn TokenizerTrait,
-    seed: &[TokenIdType],
-    skip_special_tokens: bool,
-) -> Option<Box<dyn IncrementalDecoder>> {
-    metaspace_table(tokenizer).map(|table| {
-        Box::new(MetaspaceStream::with_seed(table, seed, skip_special_tokens))
-            as Box<dyn IncrementalDecoder>
-    })
-}
+use crate::traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait};
 
 /// Maintains state for an ongoing sequence of tokens and their decoded text.
 ///
@@ -150,19 +117,12 @@ impl Sequence {
         skip_special_tokens: bool,
     ) -> Self {
         let len = token_ids.len();
-        let mut incremental = if len > 0 {
-            metaspace_seeded_stream(tokenizer.as_ref(), &token_ids, skip_special_tokens)
-        } else {
-            None
-        };
-        if incremental.is_none() {
-            incremental = tokenizer.sequence_decoder(skip_special_tokens);
-            if let Some(decoder) = incremental.as_mut() {
-                // Position the decoder after the seed tokens; their text is not
-                // emitted. Fall back to the generic path if the backend objects.
-                if token_ids.iter().any(|&id| decoder.step(id).is_err()) {
-                    incremental = None;
-                }
+        let mut incremental = tokenizer.sequence_decoder(skip_special_tokens);
+        if let Some(decoder) = incremental.as_mut() {
+            // Position the decoder after the seed tokens; their text is not
+            // emitted. Fall back to the generic path if the backend objects.
+            if !token_ids.is_empty() && decoder.seed(&token_ids).is_err() {
+                incremental = None;
             }
         }
         Self {

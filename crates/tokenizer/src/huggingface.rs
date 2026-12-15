@@ -2003,16 +2003,6 @@ impl HuggingFaceTokenizer {
         self.token_texts.as_ref()
     }
 
-    /// The token-text table when the decoder is a standalone `Metaspace`,
-    /// which [`crate::Sequence`] streams through [`crate::token_text::MetaspaceStream`]
-    /// without a decode window.
-    pub(crate) fn metaspace_texts(&self) -> Option<Arc<TokenTextTable>> {
-        self.token_texts
-            .as_ref()
-            .filter(|table| table.is_metaspace())
-            .map(Arc::clone)
-    }
-
     /// The byte table (see [`byte_fallback_values`]), for tests.
     #[cfg(test)]
     pub(crate) fn byte_table(&self) -> &[Option<u8>] {

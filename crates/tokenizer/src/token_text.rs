@@ -471,50 +471,6 @@ impl MetaspaceStream {
         }
     }
 
-    /// Initializes the stream after `seed` tokens, matching the window step:
-    /// if the seed renders to text ending in U+FFFD, that text is held in
-    /// `pending` and released once a generated token settles it (or on
-    /// `finish` after at least one generated token); otherwise the seed is
-    /// prompt context and only `seen_kept` carries forward.
-    pub(crate) fn with_seed(
-        table: Arc<TokenTextTable>,
-        seed: &[TokenIdType],
-        skip_special_tokens: bool,
-    ) -> Self {
-        let mut seen_kept = false;
-        let mut ends_fffd = false;
-        for &id in seed {
-            let Some(index) = table.kept(id, skip_special_tokens) else {
-                continue;
-            };
-            let piece = if seen_kept {
-                table.later_text(table.later[index])
-            } else {
-                seen_kept = true;
-                table.text_of(table.first[index])
-            };
-            if !piece.is_empty() {
-                ends_fffd = piece.ends_with('\u{FFFD}');
-            }
-        }
-        let mut pending = String::new();
-        let fast_limit = if !seen_kept {
-            0
-        } else if ends_fffd {
-            table.render_into(seed, skip_special_tokens, &mut pending);
-            0
-        } else {
-            active_limit(skip_special_tokens)
-        };
-        Self {
-            table,
-            pending,
-            fast_limit,
-            seen_kept,
-            skip_special_tokens,
-        }
-    }
-
     #[cold]
     #[inline(never)]
     fn step_slow(&mut self, id: TokenIdType, out: &mut String) -> bool {
@@ -581,6 +537,44 @@ impl IncrementalDecoder for MetaspaceStream {
         self.pending.clear();
         self.seen_kept = false;
         self.fast_limit = 0;
+    }
+
+    /// Initializes the stream after `ids` of prompt context, matching the
+    /// window step: if the seed renders to text ending in U+FFFD, that text is
+    /// held in `pending` and released once a generated token settles it (or on
+    /// `finish` after at least one generated token); otherwise the seed is
+    /// prompt context and only `seen_kept` carries forward.
+    #[cold]
+    #[inline(never)]
+    fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
+        let mut seen_kept = false;
+        let mut ends_fffd = false;
+        for &id in ids {
+            let Some(index) = self.table.kept(id, self.skip_special_tokens) else {
+                continue;
+            };
+            let piece = if seen_kept {
+                self.table.later_text(self.table.later[index])
+            } else {
+                seen_kept = true;
+                self.table.text_of(self.table.first[index])
+            };
+            if !piece.is_empty() {
+                ends_fffd = piece.ends_with('\u{FFFD}');
+            }
+        }
+        self.seen_kept = seen_kept;
+        self.pending.clear();
+        self.fast_limit = if !seen_kept {
+            0
+        } else if ends_fffd {
+            self.table
+                .render_into(ids, self.skip_special_tokens, &mut self.pending);
+            0
+        } else {
+            active_limit(self.skip_special_tokens)
+        };
+        Ok(())
     }
 }
 

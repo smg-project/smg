@@ -215,6 +215,19 @@ pub trait IncrementalDecoder: Send + Sync {
 
     /// Forget all state, as for a new stream.
     fn reset(&mut self);
+
+    /// Position the decoder after `ids` of prompt context without emitting
+    /// their text. The default steps each id and drops the output; a decoder
+    /// whose seeded state differs from stepping (for example, standalone
+    /// `Metaspace` when the seed ends in U+FFFD) overrides it.
+    fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
+        let mut discard = String::new();
+        for &id in ids {
+            discard.clear();
+            self.step_into(id, &mut discard)?;
+        }
+        Ok(())
+    }
 }
 
 /// What one incremental decode step, or finishing a sequence, produced.
