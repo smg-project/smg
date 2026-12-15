@@ -523,7 +523,8 @@ struct SchemaGraph<'a> {
 struct Resources<'a> {
     root: &'a Value,
     root_id: Option<Url>,
-    /// Steps building it took: one per value read, one per 64 bytes of identifier.
+    /// Steps building it took: one per value and keyword read, one per 64 bytes
+    /// of a URI or anchor read.
     indexing: usize,
     dialect: Dialect,
     anchors: IndexMap<&'a str, Option<&'a Value>>,
@@ -536,11 +537,12 @@ impl<'a> Resources<'a> {
     /// to the engine without losing the rest of the root resource.
     fn new(root: &'a Value) -> Self {
         let dialect = Dialect::declared(root);
+        let declared = root.get("$schema").and_then(Value::as_str);
         let id = root.as_object().and_then(|map| dialect.resource_id(map));
         let mut resources = Self {
             root,
             root_id: id.and_then(|uri| Url::parse(without_empty_fragment(uri)).ok()),
-            indexing: id.map_or(0, str::len) / BYTES_PER_STEP,
+            indexing: (declared.map_or(0, str::len) + id.map_or(0, str::len)) / BYTES_PER_STEP,
             dialect,
             ..Self::default()
         };
@@ -561,6 +563,7 @@ impl<'a> Resources<'a> {
                 continue;
             }
             resources.schema_objects.insert(from_ref(value));
+            resources.indexing += schema.len();
             // A pointer can still reach a resource inside an ignored sibling.
             let (prefix, items) = dialect.array_schemas(schema);
             pending.extend(prefix.iter().chain(items));

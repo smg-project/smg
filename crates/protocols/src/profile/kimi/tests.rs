@@ -705,19 +705,21 @@ fn an_abandoned_reread_declares_nothing() {
     assert_eq!(endless_schemas(&[&finite]), [false]);
 }
 
-/// A walk restarted in its first phase pays for indexing again: a step per value
-/// read and per 64 bytes of identifier.
+/// A first-phase restart pays again for each value, keyword, URI and anchor it indexes.
 #[test]
-fn indexing_costs_each_value_and_identifier() {
+fn indexing_costs_each_value_keyword_uri_and_anchor() {
     let long = "a".repeat(100 * BYTES_PER_STEP);
+    let keywords: Map<String, Value> = (0..4_096).map(|i| (format!("k{i}"), json!(0))).collect();
     let cases = [
         (json!({}), 1),
-        (json!({"allOf": vec![json!({}); 4_096]}), 4_097),
-        (json!({"$id": format!("urn:{long}")}), 101),
-        (json!({"$anchor": long}), 101),
+        (json!({"allOf": vec![json!({}); 4_096]}), 4_098),
+        (Value::Object(keywords), 4_097),
+        (json!({"$id": format!("urn:{long}")}), 102),
+        (json!({"$schema": format!("urn:{long}")}), 102),
+        (json!({"$anchor": long}), 102),
         (
             json!({"$defs": {"a": {"$id": "urn:a", "allOf": [{}, {}]}}}),
-            7,
+            8,
         ),
     ];
     for (schema, steps) in cases {
