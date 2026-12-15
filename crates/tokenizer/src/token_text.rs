@@ -1585,4 +1585,103 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// Direct `MetaspaceStream::seed` suppresses seed-held U+FFFD text on an
+    /// immediate `finish_into`, leaves the stream clean afterward, rebuilds
+    /// from `ids` alone if called after stepping, clears its guard on a slow
+    /// step so a generated held tail still flushes, and keeps `main`'s window
+    /// bytes when a settling token follows.
+    #[test]
+    fn metaspace_stream_direct_seed_suppresses_immediate_finish_and_clears_on_step() {
+        let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
+        let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        for skip in [false, true] {
+            // Immediate finish releases nothing and resets cleanly.
+            let mut dec = smg.sequence_decoder(skip).expect("metaspace stream");
+            dec.seed(&[5, 12]).expect("seed");
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("immediate finish"));
+            assert_eq!(out, "");
+            assert_eq!(dec.step(5).expect("fresh after finish"), "hello");
+
+            // Fresh seed + settling token matches the window step.
+            let mut dec = smg.sequence_decoder(skip).expect("metaspace stream");
+            dec.seed(&[5, 12]).expect("seed");
+            assert_eq!(dec.step(6).expect("settle"), "hello x\u{FFFD} world");
+
+            // Re-seeding a stepped stream rebuilds state from `ids` alone.
+            let mut dec = smg.sequence_decoder(skip).expect("metaspace stream");
+            assert_eq!(dec.step(5).expect("step 5"), "hello");
+            dec.seed(&[0]).expect("re-seed with special");
+            let expected = if skip { "world" } else { " world" };
+            assert_eq!(dec.step(6).expect("step 6"), expected);
+
+            // Stepping another held token clears the immediate-finish guard so
+            // `finish_into` flushes the combined held tail.
+            let mut dec = smg.sequence_decoder(skip).expect("metaspace stream");
+            dec.seed(&[5, 12]).expect("seed");
+            assert_eq!(dec.step(12).expect("held step"), "");
+            let mut tail = String::new();
+            assert!(dec.finish_into(&mut tail).expect("tail after step"));
+            assert_eq!(tail, "hello x\u{FFFD} x\u{FFFD}");
+        }
+    }
+
+    /// Default `IncrementalDecoder::seed` steps a fresh or reset decoder
+    /// without emitting output and leaves any held state at `finish_into` as
+    /// documented unless the caller calls `reset()`.
+    #[test]
+    fn default_incremental_decoder_seed_steps_and_finishes_as_documented() {
+        struct HoldDecoder {
+            held: String,
+        }
+        impl IncrementalDecoder for HoldDecoder {
+            fn step(&mut self, token_id: TokenIdType) -> Result<String> {
+                match token_id {
+                    1 => {
+                        self.held.push('h');
+                        Ok(String::new())
+                    }
+                    2 => {
+                        let mut out = std::mem::take(&mut self.held);
+                        out.push('!');
+                        Ok(out)
+                    }
+                    _ => Ok(String::new()),
+                }
+            }
+            fn finish_into(&mut self, out: &mut String) -> Result<bool> {
+                if self.held.is_empty() {
+                    return Ok(false);
+                }
+                out.push_str(&self.held);
+                self.held.clear();
+                Ok(true)
+            }
+            fn reset(&mut self) {
+                self.held.clear();
+            }
+        }
+
+        let mut dec = HoldDecoder {
+            held: String::new(),
+        };
+        dec.seed(&[1]).expect("seed fresh");
+        assert_eq!(dec.step(2).expect("step 2"), "h!");
+
+        // As documented, a decoder using only the default `seed` may release
+        // seed-held state on `finish_into` unless the caller calls `reset()`.
+        dec.reset();
+        dec.seed(&[1]).expect("seed after reset");
+        let mut out = String::new();
+        assert!(dec.finish_into(&mut out).expect("default finish"));
+        assert_eq!(out, "h");
+
+        dec.reset();
+        dec.seed(&[1]).expect("seed then reset");
+        dec.reset();
+        out.clear();
+        assert!(!dec.finish_into(&mut out).expect("finish after reset"));
+        assert_eq!(out, "");
+    }
 }

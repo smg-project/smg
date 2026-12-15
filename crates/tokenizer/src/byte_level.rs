@@ -2706,4 +2706,73 @@ pub(crate) mod tests {
             assert!(rej_own.step(absent).is_err());
         }
     }
+
+    /// Direct `ByteLevelIncremental::seed` on a HuggingFace byte-level
+    /// vocabulary suppresses seed-held bytes on an immediate `finish_into`,
+    /// leaves the decoder clean afterward, clears the guard on a slow step so
+    /// a subsequent withheld tail still flushes, and keeps `main`'s
+    /// pre-existing continuation behavior (`" é"` on `seed([space+0xC3])` then
+    /// `step(0xA9)` across direct decoder, `Sequence`, and window `decode_step`
+    /// — kept as `main`'s behavior, not endorsed).
+    #[test]
+    fn seeded_byte_level_incremental_suppresses_immediate_finish_and_keeps_mains_continuation() {
+        use crate::{huggingface::HuggingFaceTokenizer, sequence::Sequence, traits::Tokenizer};
+
+        let hf = byte_level_tokenizer_with(&[("Ġ", "Ã")]);
+        let id = |token: &str| hf.token_to_id(token).expect("fixture token");
+        let (space_lead, cont, lead, hello) = (id("ĠÃ"), id("©"), id("Ã"), id("hello"));
+        let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+
+        for skip in [false, true] {
+            // Immediate finish after seed releases nothing and leaves decoder clean.
+            let mut dec = smg.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[space_lead]).expect("seed");
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("immediate finish"));
+            assert_eq!(out, "");
+
+            let mut fresh = smg.sequence_decoder(skip).expect("fresh");
+            for &tok in &[hello, lead, cont] {
+                assert_eq!(
+                    dec.step(tok).expect("after"),
+                    fresh.step(tok).expect("fresh")
+                );
+            }
+            let (mut after_tail, mut fresh_tail) = (String::new(), String::new());
+            assert_eq!(
+                dec.finish_into(&mut after_tail).expect("after tail"),
+                fresh.finish_into(&mut fresh_tail).expect("fresh tail")
+            );
+            assert_eq!(after_tail, fresh_tail);
+
+            // Continuing stream keeps `main`'s bytes (" é") across direct
+            // decoder, `Sequence::with_tokens_and_options`, and window step.
+            let mut dec = smg.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[space_lead]).expect("seed");
+            assert_eq!(dec.step(cont).expect("step cont"), " \u{00E9}");
+
+            let mut seq =
+                Sequence::with_tokens_and_options(Arc::clone(&smg), vec![space_lead], skip);
+            let mut seq_out = String::new();
+            assert!(seq.append_token_into(cont, &mut seq_out).expect("seq step"));
+            assert_eq!(seq_out, " \u{00E9}");
+
+            let mut win_ids = vec![space_lead];
+            let mut win_prefix = String::new();
+            let mut win_idx = win_ids.len();
+            let win_out = smg
+                .decode_step(cont, &mut win_ids, &mut win_prefix, &mut win_idx, skip)
+                .expect("window step");
+            assert_eq!(win_out.as_deref(), Some(" \u{00E9}"));
+
+            // Slow step after seed clears the immediate-finish guard so a tail
+            // held after a generated token still flushes at `finish_into`.
+            let mut dec = smg.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[space_lead]).expect("seed");
+            assert_eq!(dec.step(lead).expect("step lead"), "");
+            let mut tail = String::new();
+            assert!(dec.finish_into(&mut tail).expect("tail after step"));
+            assert_eq!(tail, " \u{FFFD}");
+        }
+    }
 }
