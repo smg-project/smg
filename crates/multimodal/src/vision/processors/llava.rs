@@ -536,6 +536,9 @@ impl LlavaProcessor {
         let item_sizes: Vec<(u32, u32)> = images.iter().map(|img| img.dimensions()).collect();
         let first = self.prepared_image(images[0])?;
         let (w, h) = first.dimensions();
+        if item_sizes.len() > 1 {
+            self.check_batch_sizes(&item_sizes[1..], (w, h))?;
+        }
         let encoder_dtype = dtype.as_encoder_dtype();
         let shape = [images.len(), 3, h as usize, w as usize];
         let element_size = encoder_dtype.element_size();
@@ -612,6 +615,28 @@ impl LlavaProcessor {
             }
         }
         self.finish_wire(wire, encoder_dtype, shape, feature_token_counts, item_sizes)
+    }
+
+    /// Verifies that every trailing image's [`Self::emitted_size`] matches the
+    /// first image's `(w, h)` before the batch wire is reserved, refusing a
+    /// mismatched batch with [`TransformError::InvalidShape`] without taking
+    /// pool storage.
+    #[inline(never)]
+    fn check_batch_sizes(
+        &self,
+        trailing: &[(u32, u32)],
+        (w, h): (u32, u32),
+    ) -> Result<(), TransformError> {
+        for &(iw, ih) in trailing {
+            let (ew, eh) = self.emitted_size(iw, ih);
+            if (ew, eh) != (w, h) {
+                return Err(TransformError::InvalidShape {
+                    expected: format!("[3, {h}, {w}]"),
+                    actual: vec![3, eh as usize, ew as usize],
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Writes each image's `[3, side, side]` `bfloat16` planes directly into
