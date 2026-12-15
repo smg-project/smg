@@ -717,16 +717,14 @@ impl PushedFile {
             .map(|sample| sample.pushed_width)
             .max()
             .unwrap_or(0);
-        if advertised == 0 || self.pusher.dp_rank().is_some() {
-            return advertised;
+        if advertised == 0 {
+            return 0;
         }
-        let max_rank_width = self
-            .report
-            .loads
-            .last()
-            .and_then(|row| usize::try_from(row.dp_rank).ok())
-            .map_or(0, |rank| rank.saturating_add(1));
-        advertised.max(max_rank_width)
+        if self.samples.iter().any(|sample| sample.pushed_placeholder) {
+            advertised.max(self.report.loads.len().saturating_add(1))
+        } else {
+            advertised
+        }
     }
 
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
@@ -841,10 +839,12 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
-    /// Latest positive `dp_rank_count` advertised by this rank's push (or its
-    /// implied `dp_rank + 1` floor on a `Some(0)` placeholder push) on an
+    /// Latest positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
+    /// Whether this rank's latest push on an unpinned worker carried a `Some(0)`
+    /// placeholder rather than a positive width or confirmed poll snapshot.
+    pushed_placeholder: bool,
 }
 
 impl RankSample {
@@ -862,7 +862,12 @@ impl RankSample {
         self.version > version || (pushed_since && self.belongs_to(version))
     }
 
-    fn polled(at: Instant, version: Option<(u64, u64)>, pushed_width: usize) -> Self {
+    fn polled(
+        at: Instant,
+        version: Option<(u64, u64)>,
+        pushed_width: usize,
+        pushed_placeholder: bool,
+    ) -> Self {
         Self {
             version,
             received: None,
@@ -871,6 +876,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             pushed_width,
+            pushed_placeholder,
         }
     }
 
@@ -1343,12 +1349,12 @@ impl<G: Generation> WorkerMonitor<G> {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
             if file.pusher.dp_rank().is_none() {
                 if let Some(count) = record.dp_rank_count().and_then(|n| usize::try_from(n).ok()) {
-                    let rank_floor = usize::try_from(dp_rank).map_or(0, |r| r.saturating_add(1));
-                    stated.pushed_width = if count > 0 {
-                        count.max(rank_floor)
+                    if count > 0 {
+                        stated.pushed_width = count;
+                        stated.pushed_placeholder = false;
                     } else {
-                        stated.pushed_width.max(rank_floor)
-                    };
+                        stated.pushed_placeholder = true;
+                    }
                 }
             }
         }
@@ -1608,12 +1614,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 if let Some(i) = slot {
                     row.clone_from(&load.loads[i]);
                     row.sampled_at = Some(received);
-                    let pushed_width = if clear_pushed_width {
-                        0
+                    let (pushed_width, pushed_placeholder) = if clear_pushed_width {
+                        (0, false)
                     } else {
-                        sample.pushed_width
+                        (sample.pushed_width, sample.pushed_placeholder)
                     };
-                    *sample = RankSample::polled(received, version, pushed_width);
+                    *sample =
+                        RankSample::polled(received, version, pushed_width, pushed_placeholder);
                     return true;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until
@@ -5379,11 +5386,11 @@ mod native_loads_tests {
             "pinned rank worker must ignore managed dp_rank_count=2 and publish 1/1"
         );
         // 4 -> 2 transition with retained sibling rank 3 must keep `[0, 3]` partial
-        // (`2/4`, `!lists_every_rank()`) until rank 3 departs or is refreshed,
-        // even when rank 3 pushed a `Some(0)` placeholder instead of `Some(4)`.
-        for (url, rank3_width) in [
-            ("grpc://advertised-4to2.invalid:9000", 4),
-            ("grpc://advertised-4to2-placeholder.invalid:9000", 0),
+        // (`!lists_every_rank()`) until rank 3 departs or is refreshed, whether
+        // rank 3 pushed `Some(4)` (`2/4`) or a `Some(0)` placeholder (`2/3`).
+        for (url, rank3_width, expected_count) in [
+            ("grpc://advertised-4to2.invalid:9000", 4, 4),
+            ("grpc://advertised-4to2-placeholder.invalid:9000", 0, 3),
         ] {
             let unpinned_4to2 = reg_worker(&registry, url, |b| b);
             for (rank, width) in [(0, 4), (3, rank3_width), (0, 2)] {
@@ -5411,8 +5418,8 @@ mod native_loads_tests {
                     partial_4to2.dp_rank_count,
                     partial_4to2.lists_every_rank()
                 ),
-                (2, 4, false),
-                "{url}: retained rank 3 must keep [0, 3] partial (2/4) after rank 0 shrinks to 2"
+                (2, expected_count, false),
+                "{url}: retained rank 3 must keep [0, 3] partial after rank 0 shrinks to 2"
             );
         }
 
@@ -8404,7 +8411,8 @@ mod native_loads_tests {
             (4, 4, true)
         );
 
-        // Multi-frontend vLLM ignores cluster-wide `dp_size` so 2-of-4 frontends report complete.
+        // Multi-frontend vLLM ignores cluster-wide `dp_size` so 2-of-4 frontends report complete,
+        // including when records stamp `dp_rank_count = Some(2)` on global ranks `[2, 3]`.
         for (url, ranks) in [
             ("grpc://vllm-a.invalid:50051", [0, 1]),
             ("grpc://vllm-b.invalid:50051", [2, 3]),
@@ -8420,6 +8428,40 @@ mod native_loads_tests {
                 "{url}"
             );
         }
+        let fe_b_stamped = reg_worker(&reg, "grpc://vllm-b-stamped.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .discovered_labels(dp4())
+        });
+        let stamped_two = crate::common_proto::EngineLoad {
+            running_requests: 1,
+            dp_rank_count: Some(2),
+            ..Default::default()
+        };
+        mon.apply_pushed_load(&fe_b_stamped, 2, &stamped_two, t0);
+        mon.flush_pushed();
+        assert_eq!(
+            shape(
+                mon.load_state
+                    .snapshot()
+                    .get(fe_b_stamped.url())
+                    .expect("first rank on stamped multi-frontend vLLM")
+            ),
+            (1, 2, false),
+            "first global rank 2 advertising dp_rank_count=2 stays 1/2"
+        );
+        mon.apply_pushed_load(&fe_b_stamped, 3, &stamped_two, t0);
+        mon.flush_pushed();
+        assert_eq!(
+            shape(
+                mon.load_state
+                    .snapshot()
+                    .get(fe_b_stamped.url())
+                    .expect("both ranks on stamped multi-frontend vLLM")
+            ),
+            (2, 2, true),
+            "global ranks [2, 3] advertising dp_rank_count=2 must publish 2/2, not 2/4"
+        );
 
         // Verified `zmq_engine_group(4)` survives short 1-row poll; absolute-token short poll is floored.
         let v4 = reg_worker(&reg, "grpc://vllm-4.invalid:50051", |b| {
