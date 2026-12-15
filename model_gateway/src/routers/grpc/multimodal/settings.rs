@@ -1,8 +1,6 @@
-//! Router-wide multimodal settings that used to be env-only knobs.
-//!
-//! Each resolves once at startup as flag (`RouterConfig`) > env > built-in
-//! default, remembering which of the three supplied the value. An env-sourced
-//! value logs one deprecation line: env support ends after this release.
+//! Resolve router-wide multimodal settings once at startup. Flags (`RouterConfig`) override
+//! environment variables, which override defaults. A selected env value warns of deprecation
+//! only if it has a named replacement flag. Support for those variables ends next minor release.
 
 use std::{str::FromStr, sync::OnceLock};
 
@@ -20,7 +18,6 @@ use tracing::warn;
 
 use crate::config::{parse_listen_ip, RouterConfig};
 
-/// Which of the three layers supplied a setting's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingSource {
     Flag,
@@ -38,7 +35,6 @@ impl SettingSource {
     }
 }
 
-/// A resolved value and where it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Setting<T> {
     pub value: T,
@@ -54,30 +50,24 @@ impl<T> Setting<T> {
     }
 }
 
-/// The env-only names each flag replaces.
 const ENV_PROCESSING: &str = "SMG_MM_PROCESSING";
 const ENV_PIXEL_CACHE_MB: &str = "SMG_MM_PIXEL_CACHE_MB";
 const ENV_PIXEL_RDMA: &str = "SMG_MM_PIXEL_RDMA";
 const ENV_RDMA_LISTEN_IP: &str = "SMG_RDMA_LISTEN_IP";
 const ENV_RDMA_SLOT_TTL_S: &str = "SMG_RDMA_SLOT_TTL_S";
 const ENV_LOG_MM_TIMING: &str = "SMG_LOG_MM_TIMING";
-/// The opt-in for media origins on private, loopback or link-local addresses;
-/// not a legacy name: it is also how a worker's own media pipeline, which has
-/// no flags, is told (the worker reads it through [`mm_settings`]).
+/// Workers also read this opt-in through [`mm_settings`] without flags, so it isn't deprecated.
 const ENV_ALLOW_PRIVATE_MEDIA_HOSTS: &str = "SMG_MM_ALLOW_PRIVATE_MEDIA_HOSTS";
-/// The switch of the one-pass wire write, on by default; not a legacy name
-/// either: it is the way back to the two-pass write without a rebuild.
+/// Env-only and on by default. Operators can restore two passes without rebuilding.
 const ENV_ONE_PASS_WIRE: &str = "SMG_MM_ONE_PASS_WIRE";
-/// The TurboJPEG policy for a process without the flag (a worker's own media
-/// pipeline on a launcher that does not carry the setting); not a legacy
-/// name either.
+/// Workers can read this policy from the environment when their launcher supplies none.
 const ENV_TURBOJPEG: &str = "SMG_MM_TURBOJPEG";
 const ENV_FETCH_TIMEOUT_MS: &str = "SMG_MM_FETCH_TIMEOUT_MS";
 const ENV_VIDEO_FETCH_TIMEOUT_MS: &str = "SMG_MM_VIDEO_FETCH_TIMEOUT_MS";
 const ENV_FETCH_MAX_RETRIES: &str = "SMG_MM_FETCH_MAX_RETRIES";
 const ENV_FETCH_INITIAL_BACKOFF_MS: &str = "SMG_MM_FETCH_INITIAL_BACKOFF_MS";
 const ENV_FETCH_MAX_BACKOFF_MS: &str = "SMG_MM_FETCH_MAX_BACKOFF_MS";
-/// The env settings an unreadable value of which stops start-up ([`strict`]).
+/// Reading invalid UTF-8 for these names fails startup. See [`strict`] for parse errors.
 const STRICT_ENV: [&str; 7] = [
     ENV_PROCESSING,
     ENV_TURBOJPEG,
@@ -92,10 +82,10 @@ const STRICT_ENV: [&str; 7] = [
 pub(crate) struct MultimodalSettings {
     /// Where media for vLLM gRPC workers is fetched and preprocessed.
     pub processing: Setting<MmProcessingMode>,
-    /// Host-DRAM budget for router-side preprocessed media, in MiB; 0 is off.
+    /// Host DRAM for router-preprocessed media in MiB (0 disables caching). Fewer images fit
+    /// with one-pass wire bytes (2× neutral patch size at half precision, 4× at float32).
     pub pixel_cache_mb: Setting<usize>,
-    /// Legacy switch for the RDMA pixel lane; `--multimodal-tensor-transport
-    /// rdma` is the first-class one.
+    /// Legacy RDMA pixel switch. Prefer `--multimodal-tensor-transport rdma`.
     pub pixel_rdma: Setting<bool>,
     /// Listener IP for the RDMA metadata exchange; unset keeps the inline path.
     pub rdma_listen_ip: Setting<Option<String>>,
@@ -103,25 +93,17 @@ pub(crate) struct MultimodalSettings {
     pub rdma_slot_ttl_s: Setting<Option<u64>>,
     /// Per-request multimodal timing at INFO.
     pub log_mm_timing: Setting<bool>,
-    /// Hosts the router's own media pipeline may fetch client-supplied media
-    /// URLs from, by name, every redirect hop included; `None` is any host
-    /// the address policy passes.
+    /// Flag only. The router checks client media URLs by host name, including every redirect.
+    /// `None` allows any host that passes the address policy.
     pub allowed_media_domains: Setting<Option<Vec<String>>>,
-    /// Whether a client-supplied media URL may name or resolve to a loopback,
-    /// link-local, private or otherwise non-public address; off, such URLs
-    /// are refused before anything is connected.
+    /// When off (default), reject client media URLs naming or resolving to non-public addresses
+    /// (including loopback, link-local and private addresses) before connecting.
     pub allow_private_media_hosts: Setting<bool>,
-    /// Whether the images of a request whose workers all read one wire dtype
-    /// are preprocessed straight into it, in one pass; off, every request
-    /// takes the two passes (the patch layout, then the write in the
-    /// worker's dtype at assembly). The bytes are the same either way. With
-    /// a pixel cache, the one pass caches the wire bytes, twice the neutral
-    /// patches at the half widths and four times at float32, against the
-    /// same budget: the same `--mm-pixel-cache-mb` holds fewer images.
+    /// Write images in one pass when `ImageWireFacts::dtype` gives all candidates a common
+    /// float dtype. Off forces two passes with identical bytes.
     pub one_pass_wire: Setting<bool>,
-    /// What the router's own media pipeline does when libjpeg-turbo cannot
-    /// be loaded: `Prefer` serves with the pure-Rust decoder behind one
-    /// warning, `Require` stops start-up.
+    /// If the router cannot load libjpeg-turbo, `Require` stops startup and `Prefer` warns
+    /// once and uses the pure-Rust decoder.
     pub turbojpeg: Setting<TurboJpegPolicy>,
     /// Video URL fetch budget in milliseconds.
     pub video_fetch_timeout_ms: Setting<u64>,
@@ -160,22 +142,14 @@ impl Default for MultimodalSettings {
 }
 
 impl MultimodalSettings {
-    /// Resolve from the router config and the process environment, read by
-    /// [`process_env`]: unset is unset, and a strict name set to bytes that
-    /// are not text is refused rather than read as unset.
+    /// Use the process environment. See `env_text` for invalid UTF-8.
     pub(crate) fn resolve(config: &RouterConfig) -> Result<Self> {
         Self::resolve_with(config, process_env)
     }
 
-    /// Resolve with an explicit env reader, so tests never touch the process.
-    ///
-    /// Every setting is flag > env > default through [`resolve`]; the env
-    /// switches share one spelling ([`switch`]; the one that is on by
-    /// default reads the off spellings too, [`two_way_switch`]); an
-    /// unreadable processing mode, TurboJPEG policy or download budget stops
-    /// startup ([`strict`]).
-    /// The reader answers `None` for a variable that is unset and an error
-    /// for one it refuses to read, which stops startup the same way.
+    /// Supply an env reader so tests can leave the process environment alone.
+    /// Return `None` for unset variables and an error for refused reads. Any reader error stops
+    /// startup, as does a parse error in a selected `STRICT_ENV` value.
     pub(crate) fn resolve_with(
         config: &RouterConfig,
         env: impl Fn(&str) -> Result<Option<String>>,
@@ -285,7 +259,6 @@ impl MultimodalSettings {
                 ENV_LOG_MM_TIMING,
                 Some("--log-mm-timing"),
             )?,
-            // A flag only: nothing in the environment lists hosts.
             allowed_media_domains: config
                 .mm_allowed_media_domains
                 .clone()
@@ -293,16 +266,11 @@ impl MultimodalSettings {
                 .map_or(defaults.allowed_media_domains, |domains| {
                     flag(Some(domains))
                 }),
-            // Not a legacy name (the worker's own pipeline reads it too), so
-            // no deprecation line.
             allow_private_media_hosts: switch_setting(
                 config.mm_allow_private_media_hosts,
                 ENV_ALLOW_PRIVATE_MEDIA_HOSTS,
                 None,
             )?,
-            // No flag and no deprecation line: a switch that is on by
-            // default, read both ways, and a spelling it does not know is
-            // said (here a typo would be an ignored rollback).
             one_pass_wire: resolve(
                 None,
                 env_nonempty(ENV_ONE_PASS_WIRE)?,
@@ -344,10 +312,6 @@ impl MultimodalSettings {
             )?,
             fetch_initial_backoff_ms,
             fetch_max_backoff_ms,
-            // Not a legacy name either (a worker's pipeline without the flag
-            // reads it), so no deprecation line; unreadable, it stops
-            // start-up: `require` misread as the default would serve the
-            // pixels the operator asked to refuse.
             turbojpeg: strict(
                 config.mm_turbojpeg,
                 env_nonempty(ENV_TURBOJPEG)?,
@@ -358,7 +322,6 @@ impl MultimodalSettings {
         })
     }
 
-    /// Build the [`MediaFetchRetryConfig`] implied by these resolved settings.
     pub(crate) fn media_fetch_retry_config(&self) -> MediaFetchRetryConfig {
         MediaFetchRetryConfig {
             max_retries: self.fetch_max_retries.value,
@@ -369,8 +332,6 @@ impl MultimodalSettings {
     }
 }
 
-/// Name a resolved setting using its flag/config spelling or env spelling for
-/// validation errors.
 fn setting_label<'a>(source: SettingSource, config_name: &'a str, env_name: &'a str) -> &'a str {
     if source == SettingSource::Env {
         env_name
@@ -393,17 +354,13 @@ fn positive_ms_setting(
     Ok(setting)
 }
 
-/// The TurboJPEG policy for a process that was given no setting of its own
-/// (a worker pipeline whose launcher sent none): `SMG_MM_TURBOJPEG` read as
-/// the router reads it, strictly, so a misspelt `require` refuses the
-/// process instead of serving the fallback decoder's pixels under the
-/// default, and so does a value that is not text ([`process_env`]); unset
-/// or blank is the default, `prefer`.
+/// For processes given no policy, read `SMG_MM_TURBOJPEG` as strictly as the router.
+/// Unset or blank means `prefer`. Invalid UTF-8 or a misspelt policy fails startup so a
+/// mistyped `require` cannot silently select the fallback decoder.
 pub(crate) fn turbojpeg_policy_from_env() -> Result<TurboJpegPolicy> {
     turbojpeg_policy(process_env(ENV_TURBOJPEG)?)
 }
 
-/// [`turbojpeg_policy_from_env`] over an explicit value of the variable.
 fn turbojpeg_policy(env_value: Option<String>) -> Result<TurboJpegPolicy> {
     let env_value = env_value
         .map(|value| value.trim().to_string())
@@ -412,18 +369,12 @@ fn turbojpeg_policy(env_value: Option<String>) -> Result<TurboJpegPolicy> {
     Ok(strict(None, env_value, ENV_TURBOJPEG, None, defaults.turbojpeg)?.value)
 }
 
-/// A variable of the process environment as the settings read it:
-/// [`env_text`] over what `std::env::var` answers for it.
 fn process_env(name: &str) -> Result<Option<String>> {
     env_text(name, std::env::var(name))
 }
 
-/// What `std::env::var` answered for `name`, as a setting reads it: unset is
-/// `None` and text is itself. A value set to bytes that are not text is not
-/// "unset" (`require` read as unset would serve the fallback decoder's
-/// pixels under the default): a strict name is refused with the variable
-/// named, and any other leaves its default with a line, as a value it
-/// cannot parse does.
+/// Invalid UTF-8 is an error naming the variable for `STRICT_ENV`. For other names,
+/// warn and treat it as unset so a flag can still win.
 fn env_text(name: &str, read: Result<String, std::env::VarError>) -> Result<Option<String>> {
     match read {
         Ok(value) => Ok(Some(value)),
@@ -438,13 +389,8 @@ fn env_text(name: &str, read: Result<String, std::env::VarError>) -> Result<Opti
     }
 }
 
-/// A setting flag > env > default like the rest, except that an env value
-/// that cannot be read stops startup: carrying on with the default would
-/// leave the process doing the opposite of what the operator asked for
-/// (preprocessing where it should forward, serving the fallback decoder
-/// where it should refuse), and a warning in the startup log is easy to
-/// miss. An env-sourced value logs the deprecation line when `flag_name`
-/// names the flag that replaces `env_name`.
+/// Reject an invalid env value when selected. A warning is easy to miss and a default
+/// could preprocess media meant for forwarding or decode pixels the operator would refuse.
 fn strict<T>(
     flag_value: Option<T>,
     env_value: Option<String>,
@@ -472,11 +418,7 @@ where
     })
 }
 
-/// One setting, flag > env > default: `flag_value` when the flag is set;
-/// else the env value `parse` can read (an unreadable one leaves the
-/// default, and `parse` says so itself where that deserves a line); else
-/// `default`. An env-sourced value logs the deprecation line when
-/// `flag_name` names the flag that replaces `env_name`.
+/// If parsing fails, use the default. The parser decides whether to warn.
 fn resolve<T>(
     flag_value: Option<T>,
     env_value: Option<String>,
@@ -499,17 +441,12 @@ fn resolve<T>(
     }
 }
 
-/// An env switch is on with `1`, `true`, `yes` or `on`, in any case; any
-/// other spelling leaves it at its default without a word, as before (an
-/// operator's typo in a legacy switch is not an outage).
+/// Only the on spellings of [`two_way_switch`] override the default. Ignore other
+/// spellings silently so a typo in a legacy switch cannot prevent startup.
 fn switch(raw: &str) -> Option<bool> {
     two_way_switch(raw).filter(|&on| on)
 }
 
-/// A switch that is on by default reads the off spellings as well: `0`,
-/// `false`, `no` or `off` turn it off, the on spellings of [`switch`] turn
-/// it on, anything else leaves the default without a word, as [`switch`]
-/// does.
 fn two_way_switch(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
@@ -518,10 +455,7 @@ fn two_way_switch(raw: &str) -> Option<bool> {
     }
 }
 
-/// [`two_way_switch`] for a switch that is on by default, where a spelling
-/// it does not know is not a typo to pass over in silence but a rollback
-/// that did not happen: it is logged with its consequence, and the default
-/// stands as it does for the other switches.
+/// Warn on unknown spellings because leaving a default-on switch enabled can defeat a rollback.
 fn two_way_switch_or_warn(raw: &str, env_name: &str, consequence: &str) -> Option<bool> {
     let parsed = two_way_switch(raw);
     if parsed.is_none() {
@@ -530,8 +464,6 @@ fn two_way_switch_or_warn(raw: &str, env_name: &str, consequence: &str) -> Optio
     parsed
 }
 
-/// A numeric env value; one that is not a number is logged with its
-/// consequence and left unused.
 fn number<N: FromStr>(raw: &str, env_name: &str, consequence: &str) -> Option<N> {
     let parsed = raw.parse::<N>().ok();
     if parsed.is_none() {
@@ -540,10 +472,7 @@ fn number<N: FromStr>(raw: &str, env_name: &str, consequence: &str) -> Option<N>
     parsed
 }
 
-/// An env listener address, read by the rule the validator applies to the
-/// flag ([`parse_listen_ip`]); one that is not an IP address is logged with
-/// its consequence and left unused, like a numeric value that is not a
-/// number.
+/// Use the flag validator's `parse_listen_ip` rule for the env address too.
 fn listen_ip(raw: &str, env_name: &str, consequence: &str) -> Option<Option<String>> {
     match parse_listen_ip(raw) {
         Ok(_) => Some(Some(raw.to_string())),
@@ -583,17 +512,14 @@ pub(crate) fn init_mm_settings(settings: MultimodalSettings) {
     let _ = SETTINGS.set(settings);
 }
 
-/// The process-wide settings. Never seeded (tests, embedded use): resolved
-/// lazily from env and the built-in defaults, and an unreadable
-/// setting in [`STRICT_ENV`] falls back to its default while the other
-/// settings keep their env values.
+/// Without [`init_mm_settings`] (tests or embedded use), resolve lazily from env and defaults.
+/// See `resolve_unseeded_with` for how invalid settings fall back.
 pub(crate) fn mm_settings() -> &'static MultimodalSettings {
     SETTINGS.get_or_init(|| resolve_unseeded_with(process_env))
 }
 
-/// Embedded use has no startup error boundary: default only the invalid strict
-/// settings, retaining valid policies and budgets. The normal startup resolver
-/// remains strict. An explicit env reader keeps tests away from global state.
+/// Embedded use has no startup error boundary. Retry without strict settings that fail
+/// in isolation so other env values can survive.
 fn resolve_unseeded_with(env: impl Fn(&str) -> Result<Option<String>>) -> MultimodalSettings {
     let config = RouterConfig::default();
     MultimodalSettings::resolve_with(&config, &env).unwrap_or_else(|error| {
@@ -619,10 +545,8 @@ fn resolve_unseeded_with(env: impl Fn(&str) -> Result<Option<String>>) -> Multim
             }
         })
         .or_else(|_| {
-            // Two individually valid backoff bounds can still fail their
-            // cross-field `max >= initial` invariant together; drop both so
-            // unrelated valid settings (such as `allow_private_media_hosts`)
-            // survive.
+            // Individually valid bounds can violate `max >= initial` together. Retry without
+            // both to preserve unrelated settings such as `allow_private_media_hosts`.
             MultimodalSettings::resolve_with(&config, |name| {
                 if invalid.contains(&name)
                     || matches!(
