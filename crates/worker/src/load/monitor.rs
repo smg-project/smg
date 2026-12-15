@@ -960,6 +960,17 @@ impl PushedFile {
     }
 }
 
+/// Whether a polled rank row carries direct engine activity rather than an
+/// unreported zero-filled placeholder entry.
+fn row_has_engine_activity(row: &SchedulerLoadSnapshot) -> bool {
+    row.num_running_reqs > 0
+        || row.num_waiting_reqs > 0
+        || row.num_used_tokens > 0
+        || row.token_usage > 0.0
+        || row.active_token_usage.is_some_and(|u| u > 0.0)
+        || row.num_resident_tokens.is_some_and(|n| n > 0)
+}
+
 /// A push can omit either fixed token count. Its age then dates back to
 /// the push or poll that supplied it, measured from this rank's sample
 /// instant regardless of when another rank reported.
@@ -1759,7 +1770,8 @@ impl<G: Generation> WorkerMonitor<G> {
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             if !sample.keeps_rank(version, newer) {
                 if let Some(i) = slot {
-                    row.clone_from(&load.loads[i]);
+                    let polled_row = &load.loads[i];
+                    row.clone_from(polled_row);
                     row.sampled_at = Some(received);
                     *sample = RankSample::polled(received, version, row_width(sample.width));
                     return true;
@@ -5605,6 +5617,30 @@ mod native_loads_tests {
             (1, 2, false),
             "placeholder-only Some(0) push must stay partial (1/2) before any positive width arrives"
         );
+        // Reconnecting that rank to a legacy servicer (`dp_rank_count: None`) must
+        // clear the superseded placeholder flag instead of sticking at `1/2`.
+        monitor.apply_pushed_load(
+            &placeholder_only,
+            1,
+            &PushedRecord::requests(1, 0),
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let legacy_after_ph = monitor
+            .load_state
+            .snapshot()
+            .get(placeholder_only.url())
+            .expect("published legacy push after placeholder")
+            .clone();
+        assert_eq!(
+            (
+                legacy_after_ph.loads.len(),
+                legacy_after_ph.dp_rank_count,
+                legacy_after_ph.lists_every_rank()
+            ),
+            (1, 1, true),
+            "legacy None push must clear a superseded Some(0) placeholder flag"
+        );
 
         // Duplicate-only removal (no out-of-range rank) must also invalidate verification.
         let mut dup_only = host_answer(2);
@@ -9027,6 +9063,106 @@ mod native_loads_tests {
             verified_zcap_out.verified_dp_rank_count(),
             Some(2),
             "verified zero-capacity [0, 1] poll remains verified after clearing placeholder"
+        );
+
+        // A flushed placeholder rank 3 retained on file (not merged into the poll)
+        // must not invalidate an outgoing verified zero-capacity `[0, 1]` poll.
+        let omitted_ph = reg_worker(&reg, "grpc://omitted-ph-verified.invalid:50051", vllm);
+        mon.apply_pushed_load(&omitted_ph, 3, &width_rec(0), t0);
+        mon.flush_pushed();
+        let mut omitted_ph_eng = vec![(Arc::clone(&omitted_ph), Some(dp_poll(2, &[0, 1], 0)))];
+        let _ = mon.reconcile_engine(&mut omitted_ph_eng, t0 + Duration::from_secs(1));
+        let omitted_ph_out = omitted_ph_eng[0].1.as_ref().unwrap();
+        assert_eq!(
+            shape(omitted_ph_out),
+            (2, 2, true),
+            "omitted flushed placeholder rank 3 must not inflate verified [0, 1] poll"
+        );
+        assert_eq!(
+            omitted_ph_out.verified_dp_rank_count(),
+            Some(2),
+            "omitted flushed placeholder rank 3 must preserve poll verification"
+        );
+
+        // A complete-by-capacity but unverified poll (e.g. Rust servicer GetLoads
+        // while rank 1 is still zero-filled) must not clear rank 1's placeholder flag.
+        let still_ph = reg_worker(&reg, "grpc://complete-unverified-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&still_ph, 0, &width_rec(2), t0);
+        mon.apply_pushed_load(&still_ph, 1, &width_rec(0), t0);
+        mon.flush_pushed();
+        let unverified_poll = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(2, &[0, 1], 1000)
+        };
+        let mut still_ph_eng = vec![(Arc::clone(&still_ph), Some(unverified_poll))];
+        let _ = mon.reconcile_engine(&mut still_ph_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(still_ph_eng[0].1.as_ref().unwrap()),
+            (2, 3, false),
+            "unverified complete poll must keep rank 1's placeholder flag"
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &still_ph,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (2, 3, false),
+            "subsequent rank 0 push must remain partial while rank 1 is still a placeholder"
+        );
+
+        // An unverified zero-capacity `1/1` poll for rank 0 while rank 1 is
+        // retained on file must floor to the distinct union width (`1/2`).
+        let unverified_omitted =
+            reg_worker(&reg, "grpc://unverified-omitted-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&unverified_omitted, 1, &width_rec(0), t0);
+        mon.flush_pushed();
+        let legacy_1of1 = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(1, &[0], 0)
+        };
+        let mut unverified_omitted_eng = vec![(Arc::clone(&unverified_omitted), Some(legacy_1of1))];
+        let _ = mon.reconcile_engine(&mut unverified_omitted_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(unverified_omitted_eng[0].1.as_ref().unwrap()),
+            (1, 2, false),
+            "unverified zero-capacity 1/1 poll omitting retained rank 1 must stay 1/2"
+        );
+
+        // Mixed-snapshot unverified poll: rank 0 stays unreported (idle) while
+        // rank 1 reports real running requests. The poll itself stays unverified
+        // partial (`2/3`), rank 1's placeholder flag clears, and a subsequent
+        // `Some(2)` push from rank 0 publishes complete `2/2`.
+        let mixed_ph = reg_worker(&reg, "grpc://mixed-snapshot-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&mixed_ph, 0, &width_rec(0), t0);
+        mon.apply_pushed_load(&mixed_ph, 1, &width_rec(0), t0);
+        mon.flush_pushed();
+        let mut mixed_poll = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(2, &[0, 1], 1000)
+        };
+        mixed_poll.loads[1].num_running_reqs = 3;
+        let mut mixed_eng = vec![(Arc::clone(&mixed_ph), Some(mixed_poll))];
+        let _ = mon.reconcile_engine(&mut mixed_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(mixed_eng[0].1.as_ref().unwrap()),
+            (2, 3, false),
+            "mixed poll with unreported rank 0 must remain unverified partial (2/3)"
+        );
+        mon.apply_pushed_load(&mixed_ph, 0, &width_rec(2), t0 + Duration::from_secs(2));
+        mon.flush_pushed();
+        let mixed_after = mon
+            .load_state
+            .snapshot()
+            .get(mixed_ph.url())
+            .expect("published mixed push after rank 0 reports")
+            .clone();
+        assert_eq!(
+            shape(&mixed_after),
+            (2, 2, true),
+            "rank 1's real poll activity cleared its placeholder so rank 0's Some(2) push publishes 2/2"
         );
     }
 
