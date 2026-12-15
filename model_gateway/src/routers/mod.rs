@@ -72,8 +72,8 @@ fn final_queue_refusal(mut response: Response) -> Response {
     response
 }
 
-/// Taking typed JSON bodies by value lets the dispatching router release them once it has
-/// the upstream bytes. The handler needn't keep a copy for the whole response.
+/// Routers can drop typed JSON bodies passed by value once the upstream bytes are ready.
+/// Handlers needn't keep a copy for the whole response. Realtime setup methods borrow JSON bodies.
 #[async_trait]
 pub trait RouterTrait: Send + Sync + Debug {
     fn as_any(&self) -> &dyn std::any::Any;
