@@ -134,6 +134,7 @@ fn lease_names(holder: &str, term: u64) -> ElectionObservation {
         holder: holder.to_owned(),
         term,
         looked: true,
+        takeovers: [0; 2],
     }
 }
 

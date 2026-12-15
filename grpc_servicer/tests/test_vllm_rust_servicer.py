@@ -706,6 +706,35 @@ def test_server_extras_hand_the_binding_the_engines_processor_kwargs(tmp_path, m
     assert extras["smg_media_processor"]["source"] == "flag"
 
 
+def test_server_extras_count_the_leaders_ranks_only_to_a_binding_that_takes_it(
+    tmp_path, monkeypatch
+):
+    """A multi-node leader tells the binding how many ranks it launched; an
+    older binding, whose constructor has no such keyword, is not told."""
+    from smg_grpc_servicer.vllm import mm_processor
+
+    monkeypatch.setattr(mm_processor, "vllm_default_video_frames", lambda: None)
+    for name in ("PROCESSOR", "MAX_INFLIGHT", "MAX_ITEM_BYTES", "MAX_ITEMS"):
+        monkeypatch.delenv(f"SMG_VLLM_MM_{name}", raising=False)
+    launcher = rust.VllmLauncher()
+    launcher.vllm_config = _engine_config()
+    launcher.multinode_launch = (
+        argparse.Namespace(data_parallel_size_local=2),
+        launcher.vllm_config,
+    )
+
+    class OlderBinding:
+        def __init__(self, *, bind_address): ...
+
+    class Binding:
+        def __init__(self, *, bind_address, data_parallel_size_local=None): ...
+
+    for binding, told in ((OlderBinding, None), (Binding, 2)):
+        _install_fake_servicer(monkeypatch, binding)
+        extras = launcher.server_extras(argparse.Namespace(mm_processor="smg"), str(tmp_path))
+        assert extras.get("data_parallel_size_local") == told, binding
+
+
 def test_model_info_advertises_device_side_normalization():
     assert rust.model_info_from_config(_config())["mm_device_do_normalize"] is False
     config = _config(
@@ -1567,7 +1596,11 @@ def test_serve_rust_multinode_constructs_the_server_with_keywords_the_binding_ta
     )
     _stub_engine_core_launch(monkeypatch, parallel, is_moe=True)
     _stub_engine_exceptions(monkeypatch)
-    _install_fake_servicer(monkeypatch, FakeServer)
+
+    class Binding(FakeServer):
+        __signature__ = signature
+
+    _install_fake_servicer(monkeypatch, Binding)
     monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
     base_facts = rust.model_info_from_config(_config())
     monkeypatch.setattr(
@@ -1603,6 +1636,8 @@ def test_serve_rust_multinode_constructs_the_server_with_keywords_the_binding_ta
 
     kwargs = constructed["kwargs"]
     assert "parallel_config" in kwargs
+    takes_the_count = "data_parallel_size_local" in signature.parameters
+    assert kwargs.get("data_parallel_size_local") == (2 if takes_the_count else None)
     unexpected = sorted(set(kwargs) - set(signature.parameters))
     assert not unexpected, f"keywords the binding's constructor does not take: {unexpected}"
     signature.bind(**kwargs)
