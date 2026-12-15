@@ -39,6 +39,23 @@ expect:
   - metric: { name: smg_worker_requests_total, labels: { worker: "${idle}" }, is: 20 }
 "#;
 
+/// The base cell's step that waits for a report the gateway reads.
+const REPORT_READ: &str = "  - until:
+      report_read: { worker: busy, running: 1, waiting: { min: 5 } }
+      within_ms: 2000
+";
+
+/// A whole cell whose one send is held.
+const HELD: &str = "shows: A held send.
+workers: [{ name: a }]
+script:
+  - send: { as: one, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }
+expect:
+  - metric: { name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }
+";
+
 /// The cell file with one text of it replaced.
 fn edited(from: &str, to: &str) -> String {
     assert!(CELL.contains(from), "the cell file holds no `{from}`");
@@ -1264,10 +1281,44 @@ expect:
     );
 }
 
+/// A leading controller and named gateways are run; a send goes `via` a
+/// gateway the cell names.
+#[test]
+fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
+    let top = "controller: { replicas: [lead] }\ngateways: [a, b]\nworkers:\n";
+    let accepted = edited(REPORT_READ, "  - wait: { ms: 5 }\n").replacen("workers:\n", top, 1);
+    parse(&accepted).unwrap();
+    let via = |name: &str| {
+        accepted.replacen(
+            "{ as: backlog,",
+            &format!("{{ as: backlog, via: {name},"),
+            1,
+        )
+    };
+    let top = |key: &str| edited("workers:\n", &format!("{key}\nworkers:\n"));
+    let refused = [
+        (via("c"), "no gateway is named `c`"),
+        (top("gateways: []"), "`gateways` names no gateway"),
+        (
+            top("controller: { replicas: [] }"),
+            "`controller.replicas` names no replica",
+        ),
+        // A null run word is told apart from a word the harness cannot run.
+        (top("gateways: ~"), "`gateways` is null"),
+        (top("controller:"), "`controller` is null"),
+    ];
+    for (text, says) in refused {
+        let refused = refusal(&text);
+        assert!(refused.contains(says), "{says}: {refused}");
+    }
+}
+
 /// A key of the format that the harness cannot run yet is read, and refused
 /// by name where it stands, before any program starts.
 #[test]
 fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
+    // The held cell is whole: its row is refused for its controller alone.
+    parse(HELD).unwrap();
     let top = |key: &str| edited("workers:\n", &format!("{key}\nworkers:\n"));
     let worker = |key: &str| edited("  - name: idle\n", &format!("  - name: idle\n    {key}\n"));
     let step = |step: &str| edited("- wait: { ms: 5 }", &format!("- {step}"));
@@ -1291,8 +1342,40 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             .replacen(from, to, 1)
     };
     let cases = [
-        (top("controller: { replicas: [ctl] }"), "`controller`"),
-        (top("gateways: [g1, g2]"), "`gateways`"),
+        (
+            top("controller: { replicas: [lead, standby] }"),
+            "`controller.replicas` beyond one",
+        ),
+        (
+            top("controller: { replicas: [lead], copies: false }"),
+            "`controller.copies`",
+        ),
+        (
+            top("controller: { replicas: [lead], dial: lead }"),
+            "`controller.dial`",
+        ),
+        (
+            top("controller: { replicas: [lead], copies: ~ }"),
+            "`controller.copies`",
+        ),
+        (
+            top("controller: { replicas: [lead], dial: ~ }"),
+            "`controller.dial`",
+        ),
+        // The controller, not a gateway under it, reads load and holds requests.
+        (
+            top("controller: { replicas: [lead] }"),
+            "step 2 of the script: `until.report_read` under `controller`",
+        ),
+        (
+            HELD.replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
+            "step 1 of the script: a held `send` under `controller`",
+        ),
+        // The gateway of a cell that names none is named `gateway`.
+        (
+            edited("      count: 20\n", "      count: 20\n      via: gateway\n"),
+            "step 4 of the script: `send.via`",
+        ),
         (
             top("not_under: [{ mode: controller, why: A reason. }]"),
             "`not_under`",
@@ -1363,7 +1446,11 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `state_load.rank`",
         ),
         (
-            edited("      count: 20\n", "      count: 20\n      via: g1\n"),
+            edited("      count: 20\n", "      count: 20\n      via: g1\n").replacen(
+                "workers:\n",
+                "gateways: [g1]\nworkers:\n",
+                1,
+            ),
             "step 4 of the script: `send.via`",
         ),
         (
@@ -1470,8 +1557,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 2 of the expected answers: `received.fleet`",
         ),
         // Written as `null`, a key is still written.
-        (top("controller:"), "`controller`"),
-        (top("gateways: ~"), "`gateways`"),
         (top("not_under: null"), "`not_under`"),
         (worker("role: ~"), "the worker `idle`: `workers[].role`"),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
