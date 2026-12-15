@@ -11,7 +11,10 @@ use std::{
 use axum::{
     body::{to_bytes, Body},
     extract::Request,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{
+        header::{CONTENT_ENCODING, CONTENT_TYPE},
+        HeaderMap, HeaderValue, Method, StatusCode,
+    },
     response::{IntoResponse, Response},
     Json,
 };
@@ -120,7 +123,7 @@ use crate::{
         },
         http::{
             request_body::{
-                ask_usage_frame, serialize_request_body, serialize_request_body_preserving_fields,
+                ask_usage_frame, serialize_request_body, serialize_request_body_with_edits,
                 RequestBodyError,
             },
             request_stream::{CappedBodyStream, StreamProgress},
@@ -1555,7 +1558,7 @@ impl Router {
     /// asks its worker for the usage frame ([`usage::asks_frame`]): its end
     /// states the stream's tokens by it. `keeps_frame` is set where the
     /// route wrote the ask, for a request that did not ask itself.
-    fn serialize_attempt_body<T: serde::Serialize>(
+    fn serialize_attempt_body<T: GenerationRequest + serde::Serialize>(
         attempt: &TypedAttempt<'_, T>,
         decision_adapter: Option<&SglangDecisionAdapter>,
         worker: &dyn Worker,
@@ -1570,15 +1573,15 @@ impl Router {
             .serialize_with(|view| {
                 let mut body = if let Some(adapter) = decision_adapter {
                     serialize_request_body(adapter.request(), canonical_model, worker, raw_body_len)
-                } else if matches!(route, "/v1/decisions" | "/v1/systemone") {
-                    serialize_request_body_preserving_fields(
+                } else {
+                    serialize_request_body_with_edits(
                         view.request,
                         canonical_model,
                         worker,
                         raw_body_len,
+                        !matches!(route, "/v1/decisions" | "/v1/systemone"),
+                        view.request.thinking_token_budget(),
                     )
-                } else {
-                    serialize_request_body(view.request, canonical_model, worker, raw_body_len)
                 }?;
                 if attempt.is_stream && usage::asks_frame(route, callers) {
                     *keeps_frame =
@@ -1591,6 +1594,9 @@ impl Router {
                     "serialization_failed",
                     format!("Failed to serialize request body: {e}"),
                 ),
+                RequestBodyError::ThinkingBudget(e) => {
+                    error::bad_request("invalid_thinking_token_budget", e)
+                }
                 RequestBodyError::Prepare(e) => error::bad_request(
                     "request_preparation_failed",
                     format!("Failed to prepare request: {e}"),
@@ -2748,6 +2754,10 @@ impl Router {
             .post(outbound.url())
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(reqwest::Body::wrap_stream(capped));
+        // The worker receives the original bytes, including any content coding.
+        for coding in headers.get_all(CONTENT_ENCODING) {
+            request_builder = request_builder.header(CONTENT_ENCODING, coding);
+        }
         request_builder = header_utils::apply_forwarded_request_headers(
             request_builder,
             Some(headers),
@@ -4131,9 +4141,8 @@ impl StreamBodyState {
     }
 }
 
-/// The typed routes whose bodies may be streamed, by path; `None` for any
-/// other route.
-fn streamable_route(path: &str) -> Option<&'static str> {
+/// Routes for which this layer decides whether to upload the request body verbatim.
+fn body_policy_route(path: &str) -> Option<&'static str> {
     Some(match path {
         "/generate" => "/generate",
         "/v1/chat/completions" => "/v1/chat/completions",
@@ -4190,7 +4199,7 @@ where
     }
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
-        let Some(route) = streamable_route(req.uri().path()) else {
+        let Some(route) = body_policy_route(req.uri().path()) else {
             return Either::Left(self.inner.call(req));
         };
         let resolved = match self.state.forward_capable_router() {
@@ -4200,7 +4209,11 @@ where
                 return Either::Left(self.inner.call(req));
             }
         };
-        let wasm_request_hooks = self.state.wasm_request_hooks();
+        // A plain chat can carry a budget in its last frame. The streaming path
+        // already hands gzip to the extractor and forwards other codings unchanged.
+        let validate_chat = route == "/v1/chat/completions"
+            && openai_protocol::validated::undecodable_content_encoding(&req).is_none();
+        let wasm_request_hooks = !validate_chat && self.state.wasm_request_hooks();
         let cancel = PreemptionGuard::from_extensions(req.extensions());
         // The route service a declined request is handed to is the one that
         // reported ready, as tower's contract has it; the clone stays here.
@@ -4209,6 +4222,10 @@ where
         Either::Right(Box::pin(async move {
             let response = cancel
                 .guard(async move {
+                    if validate_chat {
+                        Metrics::record_request_body_path(BODY_PATH_BUFFERED, "chat_validation");
+                        return route_request(inner, req).await;
+                    }
                     let Some(http) = resolved.as_any().downcast_ref::<Router>() else {
                         return route_request(inner, req).await;
                     };
@@ -10026,6 +10043,81 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn streamed_chat_upload_validates_and_translates_the_thinking_budget() {
+        use openai_protocol::validated::ValidatedJson;
+
+        const CHAT: &str = "/v1/chat/completions";
+        const HEAD: &[u8] =
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true"#;
+        let request = |first: &'static [u8], last: &'static [u8]| {
+            let mut req = streamed_request(&[HEAD, first, last]);
+            *req.uri_mut() = CHAT.parse().unwrap();
+            req
+        };
+
+        let (url, captured) =
+            spawn_capture_stub_on(CHAT, "text/event-stream", "data: [DONE]\n\n").await;
+        let worker = BasicWorkerBuilder::new(url)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build();
+        assert!(!worker.mutates_request());
+        let mut router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker]);
+        router.retry_config = fast_retry_config(1);
+        let router = Arc::new(router);
+        let state = StreamBodyState::new(router.clone(), create_test_app_context());
+        let app = axum::Router::new()
+            .route(CHAT, axum::routing::post(
+                move |headers: HeaderMap, ValidatedJson(body): ValidatedJson<ChatCompletionRequest>| {
+                    let router = Arc::clone(&router);
+                    async move {
+                        let tenant = TenantRequestMeta::new(TenantKey::new("test"));
+                        let model = body.model.clone();
+                        router.route_chat(Some(&headers), &tenant, Arc::new(body), &model).await
+                    }
+                },
+            ))
+            .route_layer(state.layer());
+
+        let (status, error) = posted(
+            app.clone(),
+            request(
+                br#","custom_params":{"thinking_budget":1}"#,
+                br#","thinking_token_budget":-2}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&error).unwrap()["error"]["code"],
+            "invalid_thinking_token_budget"
+        );
+        assert!(captured.lock().await.is_none());
+
+        let orders: [(&[u8], &[u8]); 2] = [
+            (
+                br#","thinking_token_budget":0"#,
+                br#","custom_params":{"thinking_budget":1}}"#,
+            ),
+            (
+                br#","custom_params":{"thinking_budget":1}"#,
+                br#","thinking_token_budget":0}"#,
+            ),
+        ];
+        for (first, last) in orders {
+            let (status, events) = posted(app.clone(), request(first, last)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(events.as_ref(), b"data: [DONE]\n\n");
+            let (_, bytes) = captured.lock().await.take().unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["custom_params"]["thinking_budget"], 0);
+            assert!(body.get("thinking_token_budget").is_none());
+        }
+    }
+
     /// The lean layer does what the `from_fn` form did on the paths that do
     /// not stream: a family that buffers, and a route outside the typed set,
     /// hand the request to the route with its body intact.
@@ -10090,6 +10182,32 @@ mod tests {
         assert_eq!(body.as_ref(), br#"{"text":"ok"}"#);
         let (_headers, forwarded) = captured.lock().await.take().unwrap();
         assert_eq!(forwarded.as_ref(), b"{\"text\":\"hello\"}");
+    }
+
+    #[tokio::test]
+    async fn preemption_interrupts_buffered_chat_body_extraction() {
+        use futures_util::poll;
+        use tokio_util::sync::CancellationToken;
+
+        let router = streaming_router(least_load_policy(), 1024, vec![]);
+        let app = echo_app(StreamBodyState::new(
+            Arc::new(router),
+            create_test_app_context(),
+        ));
+        let cancel = CancellationToken::new();
+        let body = stream::pending::<Result<Bytes, Infallible>>();
+        let req = Request::post("/v1/chat/completions")
+            .extension(cancel.clone())
+            .body(Body::from_stream(body))
+            .unwrap();
+        let response = posted(app, req);
+        tokio::pin!(response);
+        assert!(poll!(response.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            poll!(response),
+            Poll::Ready((StatusCode::SERVICE_UNAVAILABLE, _))
+        ));
     }
 
     /// A request preempted while its streamed forward is in flight gets the

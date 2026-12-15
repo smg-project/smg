@@ -397,6 +397,7 @@ fn an_epd_pair_needs_a_decode_with_vision_and_the_fields() {
             PlacementInputs::default(),
             &[],
             EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode,
                 decode_vision,
@@ -504,6 +505,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
     first.set_status(WorkerStatus::NotReady);
 
     let routing = RoutingSnapshot {
+        needs_thinking_budget: false,
         prefill_image_prefix: None,
         context_requirements: ContextRequirements::default(),
         routing_text: None,
@@ -572,6 +574,7 @@ fn an_epd_pair_gap_is_judged_before_the_encoder_health() {
             PlacementInputs::default(),
             &[vec![1]],
             EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands::NONE,
                 decode_vision: false,
@@ -658,6 +661,7 @@ fn an_epd_pair_gap_counts_only_the_pairs_that_the_encoder_feeds() {
             PlacementInputs::default(),
             &[vec![1]],
             EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands::NONE,
                 decode_vision: false,
@@ -715,6 +719,7 @@ fn an_epd_pair_gap_counts_the_decode_vision_that_the_request_needs() {
             PlacementInputs::default(),
             &[vec![1]],
             EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands::NONE,
                 decode_vision: true,
@@ -759,6 +764,7 @@ fn an_epd_pair_gap_is_judged_with_no_encoder_registered() {
             PlacementInputs::default(),
             &[vec![1]],
             EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands::NONE,
                 decode_vision: false,
@@ -805,6 +811,7 @@ fn under_grand_central_an_epd_request_goes_only_to_a_pair_that_applies_it() {
         ])
     };
     let demand = EpdDemands {
+        needs_thinking_budget: false,
         wire: None,
         encode: MediaDemands {
             vision: true,
