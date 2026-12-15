@@ -1254,8 +1254,8 @@ pub(crate) struct StopIdCaps {
 }
 
 /// The servicer's cap, `max`, on the ranks it launched, which inherit its
-/// environment; every other rank is presumed at vLLM's default, so only a
-/// lower `max` holds there.
+/// environment. Any other rank reports none and is held to at most vLLM's
+/// default: one set lower on its host is not seen, by vLLM's frontend either.
 struct ServicerCaps {
     max: usize,
     /// The ranks below it were launched by the servicer; `None`, every rank.
