@@ -242,16 +242,16 @@ def git(repository: Path, *args: str, stdin: bytes | None = None) -> bytes:
     return done.stdout
 
 
-def blobs(repository: Path, ids: list[bytes]) -> list[bytes]:
+def blobs(repository: Path, ids: list[str]) -> list[bytes]:
     """The content of each blob, by its id, read by one git process."""
     args = ["cat-file", "--batch"]
-    out = git(repository, *args, stdin=b"".join(blob + b"\n" for blob in ids))
+    out = git(repository, *args, stdin="".join(f"{blob}\n" for blob in ids).encode())
     contents, at = [], 0
     for blob in ids:
         end = out.index(b"\n", at)
         header = out[at:end].split(b" ")  # "<id> blob <size>", or "<id> missing"
         if header[-1] == b"missing":
-            raise subprocess.CalledProcessError(1, args, stderr=blob + b" is missing")
+            raise subprocess.CalledProcessError(1, args, stderr=f"{blob} is missing".encode())
         size = int(header[-1])
         contents.append(out[end + 1 : end + 1 + size])
         at = end + 2 + size  # past the newline that closes each content
@@ -277,10 +277,23 @@ def decoded(data: bytes) -> str:
         raise Unlexed("not UTF-8") from error
 
 
-@functools.cache
-def source(repository: Path, blob: str) -> Code:
-    """The code of a blob, read once however many passes judge its file."""
-    return read(decoded(git(repository, "cat-file", "blob", blob)))
+PARSED: dict[tuple[Path, str], Code] = {}
+
+
+def sources(repository: Path, ids: list[str], names: list[str] | None = None) -> list[Code]:
+    """The code of each blob. A blob is read and lexed once however many passes ask for it, and
+    the blobs not yet read are fetched by one git process. ``names``, one for each blob, put a
+    file's name before the reason an Unlexed gives."""
+    unread = list(dict.fromkeys(blob for blob in ids if (repository, blob) not in PARSED))
+    labels = dict(zip(ids, names or []))
+    for blob, content in zip(unread, blobs(repository, unread)):
+        try:
+            PARSED[repository, blob] = read(decoded(content))
+        except Unlexed as error:
+            if blob not in labels:
+                raise
+            raise Unlexed(f"{labels[blob]} is not readable as Rust: {error}") from error
+    return [PARSED[repository, blob] for blob in ids]
 
 
 def doc_readers(repository: Path, head: str) -> dict[str, str]:
@@ -295,13 +308,8 @@ def doc_readers(repository: Path, head: str) -> dict[str, str]:
         mode, _, blob = meta.split()
         if path.endswith(b".rs") and mode.decode() in REGULAR_FILE:
             paths.append(path.decode("utf-8", "replace"))
-            ids.append(blob)
-    renames: set[tuple[str, str]] = set()
-    for path, content in zip(paths, blobs(repository, ids)):
-        try:
-            renames |= read(decoded(content)).renames
-        except Unlexed as error:
-            raise Unlexed(f"{path} is not readable as Rust: {error}") from error
+            ids.append(blob.decode())
+    renames = {pair for code in sources(repository, ids, paths) for pair in code.renames}
     # a name two files give to different readers keeps both, so the reason names each
     readers = {name: {what} for name, what in DOC_READERS.items()}
     while new := [
@@ -328,7 +336,7 @@ def file_reason(
     if change.new_mode not in REGULAR_FILE:
         return f"not a regular file ({change.new_mode})"
     try:
-        before, after = source(repository, change.old_blob), source(repository, change.new_blob)
+        before, after = sources(repository, [change.old_blob, change.new_blob])
     except Unlexed as error:
         return f"not readable as Rust: {error}"
     if before.words != after.words:

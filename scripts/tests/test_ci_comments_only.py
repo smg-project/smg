@@ -428,21 +428,28 @@ def test_a_name_two_modules_give_to_different_readers_is_refused_with_both_named
     )
 
 
-def test_a_changed_file_is_read_once_however_many_passes_judge_it(
+def test_a_blob_is_read_once_however_many_passes_judge_its_file(
     mod, tree: Tree, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     head = tree.head(edited("src/lib.rs", "/// Says hello.", "/// Greets."))
-    reads = []
+    reads, scans = [], []
     real = mod.git
 
     def counting(repository, *args, **kwargs):
-        reads.append(args[:2])
+        if args[:2] == ("cat-file", "blob"):
+            reads.append(args[2])
+        elif args[:2] == ("cat-file", "--batch"):
+            reads.extend(kwargs["stdin"].decode().split())
+        elif args[:2] == ("ls-tree", "-r"):
+            scans.append(args)
         return real(repository, *args, **kwargs)
 
     monkeypatch.setattr(mod, "git", counting)
     assert verdict(mod, tree, head).comment_only
-    assert ("ls-tree", "-r") in reads, "the doc edit must reach the scan, the second pass"
-    assert reads.count(("cat-file", "blob")) == 2, reads
+    assert scans, "the doc edit must reach the scan, the second pass"
+    edited_head = tree.git("rev-parse", f"{head}:src/lib.rs")
+    assert reads.count(edited_head) == 1, reads
+    assert len(reads) == len(set(reads)), reads
 
 
 def test_a_doc_edit_is_judged_by_the_cheap_rules_before_the_scan_of_every_file(
