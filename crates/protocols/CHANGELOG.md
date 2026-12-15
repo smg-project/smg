@@ -6,6 +6,16 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- DeepSeek-profile Messages requests accept an absent, null or nonnegative integer
+  `thinking.budget_tokens` and ignore it, as the provider's compatibility contract does.
+  Other models retain their required-u32 budget shape, creation bounds and beta exception;
+  token counting retains its shape-only validation. Breaking: `ThinkingConfig::Enabled`
+  now holds `budget_tokens: Option<u64>` rather than `u32`; Rust constructors wrap a budget
+  in `Some(...)`. Its generated schema represents an optional, nullable unsigned 64-bit
+  integer; model-dependent requirements remain runtime validation. Missing, null or
+  out-of-range non-DeepSeek budgets remain 400 errors, now reported by validation rather
+  than deserialization.
+
 - A stop sequence longer than 1,024 bytes is refused on every request form (`stop` of a
   chat, completion or responses request and of the generate `sampling_params`,
   `stop_sequences` of an interactions or messages request) with the code
