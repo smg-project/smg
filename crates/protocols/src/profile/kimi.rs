@@ -914,7 +914,7 @@ impl<'a> SchemaGraph<'a> {
     }
 
     /// What missing a schema asks of a container of this kind, when the
-    /// schema asks only for a size cap or of one named property.
+    /// schema asks only for a size cap, of one named property or for literals.
     fn settled_miss(&mut self, schema: &'a Value, kind: Kinds) -> WalkResult<Option<Miss<'a>>> {
         let target = self.resolved(schema)?;
         let (_, Some(keywords)) = self.reference_and_keywords(target)? else {
@@ -935,6 +935,18 @@ impl<'a> SchemaGraph<'a> {
             (OBJECT, "properties", Value::Object(properties)) if properties.len() == 1 => {
                 let first = properties.iter().next();
                 first.map(|(name, missed)| Miss::Property(name.as_str(), missed))
+            }
+            // Missing only the empty container of this kind leaves larger ones.
+            (OBJECT | ARRAY, "const" | "enum", _) => {
+                let literals = match value {
+                    Value::Array(list) if word == "enum" => list.as_slice(),
+                    _ => std::slice::from_ref(value),
+                };
+                self.spend(literals.len())?;
+                let mut of_kind = literals.iter().filter(|&literal| kind_of(literal) == kind);
+                let first = of_kind.next();
+                (first.is_some_and(is_empty_container) && of_kind.all(is_empty_container))
+                    .then_some(Miss::Above(0))
             }
             _ => None,
         })
@@ -1025,16 +1037,32 @@ impl<'a> SchemaGraph<'a> {
                 slots.maximum = slots.maximum.min(max);
             }
         }
+        let mut every_position = Vec::new();
         for (min, max, schema) in clauses {
             if min > max || matches!(schema, Value::Bool(true)) {
                 continue;
             } else if max == 0 {
                 slots.excluded.push(schema);
             } else if slots.maximum == min && slots.maximum != u64::MAX {
-                entries[0].items_starting_here.push(schema);
+                let kinds = self.named_bounds(schema)?.kinds;
+                if kinds.possible == kinds.guaranteed {
+                    slots.matches.push((min, max, schema));
+                } else {
+                    every_position.push((min, max, schema));
+                }
             } else if min > 0 || max < slots.maximum {
                 slots.matches.push((min, max, schema));
             }
+        }
+        // A clause every position meets that asks more than kinds becomes their
+        // items when no clause to place is left that could narrow one position.
+        if slots.matches.is_empty() {
+            if let Some(first) = entries.first_mut() {
+                let schemas = every_position.into_iter().map(|(.., schema)| schema);
+                first.items_starting_here.extend(schemas);
+            }
+        } else {
+            slots.matches.extend(every_position);
         }
         if slots.matches.len() > 1 {
             let mut counts = HashMap::from([(0_u16, 0_u64)]);
@@ -1637,8 +1665,12 @@ impl<'a> SchemaGraph<'a> {
         let mut named = IndexMap::new();
         let mut closures = IndexMap::new();
         let mut choices = Vec::new();
-        // No name brings more names than there are.
+        let mut optional = Vec::new();
+        // No name brings more names than there are. Whether optional names fit
+        // is read within the object's own size; past it none is declared.
         let capped = object.maximum < self.property_names.len() as u64;
+        let dependencies = object.dependencies.values().map(Vec::len).sum::<usize>();
+        let mut fit_reads = Some(object.fields.len() + dependencies);
         for (name, mut schemas) in object.fields {
             let (declared, before) = (!schemas.is_empty(), schemas.len());
             self.apply_rules(&name, &mut schemas, &object.rules)?;
@@ -1650,14 +1682,18 @@ impl<'a> SchemaGraph<'a> {
                     None => self.id(&schemas, ANY, &[])?,
                 };
                 let (required, rules) = (&object.required, &object.dependencies);
-                let closure = if minimum > 0 || (declared && capped) {
-                    self.names_brought_by(id, required, rules, object.maximum)?
+                let closure = if minimum > 0 || (declared && capped && fit_reads.is_some()) {
+                    let closure = self.names_brought_by(id, required, rules, object.maximum)?;
+                    if minimum == 0 {
+                        fit_reads = fit_reads.and_then(|left| left.checked_sub(closure.len()));
+                    }
+                    closure
                 } else {
                     IndexSet::from([id])
                 };
                 // The required names may leave no room for this name and those it requires.
                 if declared && closure.len() as u64 <= object.maximum {
-                    self.nodes[owner].optional.push(child);
+                    optional.push(child);
                 }
                 if minimum > 0 {
                     named.insert(id, child);
@@ -1666,6 +1702,9 @@ impl<'a> SchemaGraph<'a> {
             } else if !schemas.iter().any(|s| matches!(s, Value::Bool(false))) {
                 choices.push((self.id(&schemas, ANY, &[])?, minimum));
             }
+        }
+        if fit_reads.is_some() {
+            self.nodes[owner].optional.extend(optional);
         }
         let other_names = choices.len();
         // Names that require each other occur together, so they count as one group.
@@ -1694,10 +1733,22 @@ impl<'a> SchemaGraph<'a> {
             }
         }
         let sizes: Vec<_> = groups.iter().map(|&(size, _)| size).collect();
-        if !self.groups_fit(&sizes, minimum, object.maximum)? {
+        // One sum of whole groups tells both whether a count fits and how many
+        // single names it needs.
+        let single_count = sizes.iter().filter(|&&size| size == 1).count() as u64;
+        let group_sum = self.largest_group_sum(&sizes, object.maximum, minimum)?;
+        if group_sum + single_count < minimum {
             choices.truncate(other_names);
-        } else if minimum > 0 && other_names == 0 {
-            // Without other names, a group no count fits without is needed.
+        } else if minimum > 0 {
+            // Other names fill any gap as single names do, so any of them stands
+            // in for a needed group and for the single names.
+            let others = (other_names > 0).then(|| {
+                let id = self.new_node();
+                let names = choices[..other_names].iter().map(|&(child, _)| (child, 1));
+                self.nodes[id].alternatives.push((1, names.collect()));
+                id
+            });
+            // A group no count fits without is needed.
             let mut needed_by_size = HashMap::new();
             for (position, &(size, child)) in groups.iter().enumerate() {
                 let needed = match needed_by_size.get(&size) {
@@ -1712,16 +1763,24 @@ impl<'a> SchemaGraph<'a> {
                     }
                 };
                 if needed {
-                    self.nodes[owner].needs.push(child);
+                    match others {
+                        Some(others) => {
+                            let either = vec![(child, 1), (others, 1)];
+                            self.nodes[owner].alternatives.push((1, either));
+                        }
+                        None => self.nodes[owner].needs.push(child),
+                    }
                 }
             }
-            let fewest = self.fewest_singles(&sizes, minimum, object.maximum)?;
-            let singles: Vec<_> = (groups.iter())
-                .filter(|&&(size, _)| size == 1)
-                .map(|&(_, child)| (child, 1))
-                .collect();
-            if fewest > 0 && !singles.is_empty() {
-                self.nodes[owner].alternatives.push((fewest, singles));
+            let fewest = minimum - group_sum;
+            if fewest > 0 {
+                let singles = (groups.iter())
+                    .filter(|&&(size, _)| size == 1)
+                    .map(|&(_, child)| (child, 1));
+                let fillers = singles.chain(others.map(|others| (others, fewest)));
+                self.nodes[owner]
+                    .alternatives
+                    .push((fewest, fillers.collect()));
             }
         }
         if minimum > 0 {
@@ -1736,12 +1795,6 @@ impl<'a> SchemaGraph<'a> {
         let singles = sizes.iter().filter(|&&size| size == 1).count() as u64;
         let wanted = minimum.saturating_sub(singles);
         Ok(self.largest_group_sum(sizes, maximum, wanted)? >= wanted)
-    }
-
-    /// The fewest single names a count within the bounds needs.
-    fn fewest_singles(&mut self, sizes: &[usize], minimum: u64, maximum: u64) -> WalkResult<u64> {
-        let groups = self.largest_group_sum(sizes, maximum, minimum)?;
-        Ok(minimum.saturating_sub(groups))
     }
 
     /// The largest sum of whole groups of more than one name within the

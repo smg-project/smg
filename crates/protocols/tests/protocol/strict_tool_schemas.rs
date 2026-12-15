@@ -1041,6 +1041,13 @@ fn strict_tool_names_that_require_each_other_fit_the_size_limits_together() {
             "dependentRequired": pairs, "additionalProperties": false});
         assert_strict_tool_verdict(&schema, refusal);
     }
+    // Other names fill that gap only if one of them is finite.
+    for (additional, refusal) in [(&recursive, true), (&json!({}), false)] {
+        let schema = json!({"type": "object", "minProperties": 3, "maxProperties": 3,
+            "properties": {"a": {}, "b": {}, "c": {}, "d": {}}, "dependentRequired": pairs,
+            "additionalProperties": additional, "allOf": [{"properties": {"e": {}}}]});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
 }
 
 #[test]

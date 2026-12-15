@@ -367,6 +367,21 @@ fn independent_matches_survive_a_wide_array_choice() {
 }
 
 #[test]
+fn an_array_read_with_no_schema_object_is_unconstrained() {
+    for schema in [
+        json!({"type": "array", "contains": {"type": "array"}}),
+        json!({"type": "array", "items": true, "contains": {"type": "array"}}),
+        json!({"type": "array", "contains": {"type": ["object", "array"]}}),
+        json!({"type": "object", "properties": {"next": {"$ref": "#"},
+               "xs": {"type": "array", "contains": {"type": "array"}}}}),
+    ] {
+        let graph = read(&schema);
+        assert!(!graph.stopped, "{schema}");
+        assert!(!graph.has_endless_schema(), "{schema}");
+    }
+}
+
+#[test]
 fn a_large_minimum_needs_only_one_node_for_interchangeable_children() {
     for schema in [
         json!({"type": "object", "minProperties": u64::MAX, "additionalProperties": {"$ref": "#"}}),
@@ -620,7 +635,7 @@ fn a_cycle_outlasts_a_choice_that_spends_the_work() {
         ),
         (
             "a size minimum that recursive names meet, in pairs that require each other",
-            json!({"type": "object", "minProperties": 1, "maxProperties": 399,
+            json!({"type": "object", "minProperties": 398, "maxProperties": 399,
                    "properties": pairs, "dependentRequired": partners,
                    "additionalProperties": false}),
         ),
@@ -791,6 +806,10 @@ fn a_settled_miss_asks_more_of_a_container() {
     let chosen_item = json!({"type": "object", "properties": {"v": list_item},
                              "anyOf": [{"$ref": "#/contains"},
                                        {"properties": {"v": {"maxItems": 0}}}]});
+    let forced_item = json!({"type": "array", "items": list_item,
+                             "anyOf": [{"$ref": "#/contains"},
+                                       {"contains": {"const": []},
+                                        "minContains": 0, "maxContains": 0}]});
     for (item, endless_loop, missed, endless) in [
         (
             &boxed_item,
@@ -817,6 +836,11 @@ fn a_settled_miss_asks_more_of_a_container() {
             true,
         ),
         (&list_item, &lists, json!({"maxItems": 1}), true),
+        (&list_item, &lists, json!({"const": []}), true),
+        (&list_item, &lists, json!({"enum": [[], null]}), true),
+        (&list_item, &lists, json!({"enum": [[0], null]}), false),
+        (&map_item, &maps, json!({"const": {}}), true),
+        (&forced_item, &lists, json!({"maxItems": 0}), true),
         (
             &list_item,
             &lists,
@@ -1143,6 +1167,8 @@ fn finite_schemas_are_served_on_the_work_they_need() {
         json!({"items": {"$ref": "#/$defs/FlagOrList"}}),
     ];
     item_rules.extend(vec![json!({"anyOf": [{"maxItems": 0}, false]}); 8]);
+    let endless_list = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
+    let choices = vec![json!({"anyOf": [{}, {}]}); 12];
     let mut pairs: Map<String, Value> = (0..600).map(|i| (format!("p{i}"), json!({}))).collect();
     let partners: Map<String, Value> = (0..600)
         .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
@@ -1153,6 +1179,12 @@ fn finite_schemas_are_served_on_the_work_they_need() {
         .map(|i| (format!("r{i}"), json!([format!("r{}", (i + 1) % 600)])))
         .collect();
     ring.insert("next".to_owned(), json!({"$ref": "#"}));
+    let mut exact_pairs: Map<String, Value> =
+        (0..602).map(|i| (format!("p{i}"), json!({}))).collect();
+    exact_pairs.insert("p601".to_owned(), json!({"$ref": "#"}));
+    let exact_partners: Map<String, Value> = (0..602)
+        .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
+        .collect();
     let either: Vec<_> = (0..7)
         .map(|i| {
             json!({"anyOf": [{"required": [format!("a{i}")]},
@@ -1173,8 +1205,19 @@ fn finite_schemas_are_served_on_the_work_they_need() {
         ),
         (
             "a ring of names longer than the size limit, beside an optional recursive name",
-            json!({"type": "object", "maxProperties": 8, "properties": ring,
+            json!({"type": "object", "maxProperties": 8, "properties": ring.clone(),
+                   "dependentRequired": ring_order.clone()}),
+        ),
+        (
+            "a ring of names one longer than the size limit",
+            json!({"type": "object", "maxProperties": 599, "properties": ring,
                    "dependentRequired": ring_order}),
+        ),
+        (
+            "an exact size that pairs of finite names fill without the recursive pair",
+            json!({"type": "object", "minProperties": 600, "maxProperties": 600,
+                   "properties": exact_pairs, "dependentRequired": exact_partners,
+                   "additionalProperties": false}),
         ),
         (
             "seven choices of names beside a reference that closes no cycle",
@@ -1205,6 +1248,20 @@ fn finite_schemas_are_served_on_the_work_they_need() {
                              {"contains": {"type": "array", "minItems": 1},
                               "minContains": 0, "maxContains": 0}],
                    "$defs": lists}),
+        ),
+        (
+            "a position a later clause leaves empty, below a clause every position meets",
+            json!({"type": "array", "prefixItems": [{"type": "array"}, {"type": "null"}],
+                   "contains": {"items": {"$ref": "#/$defs/Loop"}}, "minContains": 2,
+                   "allOf": [{"contains": true, "maxContains": 2},
+                             {"contains": {"type": "array", "maxItems": 0}}],
+                   "$defs": {"Loop": endless_list}}),
+        ),
+        (
+            "a clause every position meets by its kind alone",
+            json!({"type": "array", "contains": {"type": "object", "allOf": choices},
+                   "items": {"type": "object", "properties": {"next": {"$ref": "#"}}},
+                   "allOf": [{"contains": true, "maxContains": 1}]}),
         ),
     ];
     let refused: Vec<_> = cases
