@@ -341,8 +341,8 @@ impl UnigramEncoder {
     }
 
     /// `text`, which holds a byte the map may change, as the map leaves it.
-    /// Kept out of line so that the encoder's loop over texts holds only
-    /// the check of a text the map keeps whole.
+    /// `#[inline(never)]`: a text the map keeps whole pays its check in
+    /// [`Self::normalized`] and nothing of this function.
     #[inline(never)]
     fn mapped<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
         self.stretches(text, out, |stretch, out| Self::stretch(map, stretch, out))
