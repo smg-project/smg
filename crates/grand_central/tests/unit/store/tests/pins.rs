@@ -1,11 +1,9 @@
-//! A key's session pins across its worker's lives: what a new life or a
-//! return takes of them, what stands through an absence and when it ends,
-//! and what a follower and a snapshot do with them.
+//! Retained pins follow the same worker to a new ID in place or on return within the absence limit.
+//! A role change means a different worker. Followers apply this rule to writes and snapshots.
 
 use super::*;
 
-/// Pins `key` to `worker` in the session table of `store`'s standing
-/// engine, as a keyed dispatch does.
+/// Simulates a keyed dispatch in the current engine's session table.
 pub(crate) fn pinned(store: &MemoryStore, key: u64, worker: WorkerId) {
     let world = store.snapshot();
     let table = world.spec().engine().sessions();
@@ -19,15 +17,10 @@ pub(crate) fn pin_of(store: &MemoryStore, key: u64) -> Option<WorkerId> {
     table.pins(Session::from_raw(key)).map(|pins| pins[0])
 }
 
-/// How many keys that table holds.
 fn pins_held(store: &MemoryStore) -> usize {
     store.snapshot().spec().engine().sessions().len()
 }
 
-/// A removed worker's session pins stand through its absence, and the
-/// worker it was takes them back where its key is registered again, under
-/// the id the registration makes. A new life of the same worker in place
-/// keeps its own. Another worker under the key takes none.
 #[test]
 fn a_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     let store = MemoryStore::new();
@@ -41,7 +34,6 @@ fn a_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     let of = |key: u64| pin_of(&store, key);
     let revision = store.row(a).expect("the row").revision;
     store.remove(a, revision).expect("removed");
-    // The removal drops none: the key may be registered again.
     assert_eq!((of(11), of(13)), (Some(a), Some(a)));
     let again = store.upsert(facts("http://a:8000", 2)).id();
     assert_ne!(again, a);
@@ -50,7 +42,6 @@ fn a_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     let life = store.upsert(facts("http://b:8000", 2)).id();
     assert_ne!(life, b);
     assert_eq!(of(12), Some(life), "a new life of the same worker");
-    // Removed again, then registered in another role: another worker.
     let revision = store.row(again).expect("the row").revision;
     store.remove(again, revision).expect("removed");
     store.upsert(WorkerFacts {
@@ -59,7 +50,6 @@ fn a_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     });
     assert_eq!((of(11), of(13)), (None, None));
     assert_eq!(pins_held(&store), 1);
-    // A new life in another role, in place: another worker too.
     store.upsert(WorkerFacts {
         role: Role::Prefill,
         ..facts("http://b:8000", 3)
@@ -67,18 +57,14 @@ fn a_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     assert_eq!(pins_held(&store), 0, "the old worker's pin");
 }
 
-/// What [`AtTheRelease`] runs for a case.
 type Hook = Box<dyn FnOnce()>;
 
 thread_local! {
-    /// The hook a case armed on this thread for the journal's next
-    /// release.
     static AT_RELEASE: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
-/// A journal that takes every write. Where the store has let a write's
-/// locks go it runs the hook a case armed on this thread, once: the hook
-/// is taken out first, so a write the hook itself makes meets none.
+/// Accepts writes and runs this thread's hook after the store releases the write locks.
+/// Take the hook first so a nested write cannot invoke it again.
 struct AtTheRelease;
 
 impl Journal for AtTheRelease {
@@ -139,17 +125,13 @@ impl Journal for AtTheRelease {
     }
 }
 
-/// Two registrations of one key rename its session pins in their order.
-/// The second lands where the first has let the workers lock go, and the
-/// pin names the last life: in place, and for a key that left.
+/// The journal runs the third registration at the second's lock release.
 #[test]
 fn registrations_of_one_key_rename_its_pins_in_their_order() {
     use std::rc::Rc;
 
     let store = Rc::new(MemoryStore::journaled(Arc::new(AtTheRelease)));
     let of = |key: u64| pin_of(&store, key);
-    // The third life of `key`, registered behind the next registration:
-    // the journal hears there that the write's locks are let go.
     let third_behind = |key: &'static str| {
         let third = Rc::new(Cell::new(None));
         let (behind, seen) = (Rc::clone(&store), Rc::clone(&third));
@@ -157,14 +139,12 @@ fn registrations_of_one_key_rename_its_pins_in_their_order() {
         AT_RELEASE.set(Some(Box::new(register)));
         third
     };
-    // In place: the key's second life is replaced by its third at once.
     let a = ready(&store, "http://a:8000");
     pinned(&store, 11, a);
     let third = third_behind("http://a:8000");
     store.upsert(facts("http://a:8000", 2));
     assert!(third.get().is_some(), "the hook ran");
     assert_eq!(of(11), third.get());
-    // A key that left: registered again, and that life replaced at once.
     let b = ready(&store, "http://b:8000");
     pinned(&store, 12, b);
     let revision = store.row(b).expect("the row").revision;
@@ -175,9 +155,7 @@ fn registrations_of_one_key_rename_its_pins_in_their_order() {
     assert_eq!(of(12), third.get());
 }
 
-/// A key that comes back as another worker takes no pin, and the pins of
-/// the worker it was are forgotten with the workers lock let go: where the
-/// journal hears of the release, the old pin still stands.
+/// On a role change at return, the old pin must still be visible at unlock and disappear afterward.
 #[test]
 fn a_returned_keys_old_pins_are_forgotten_behind_the_workers_lock() {
     use std::rc::Rc;
@@ -198,8 +176,7 @@ fn a_returned_keys_old_pins_are_forgotten_behind_the_workers_lock() {
     assert_eq!(pin_of(&store, 11), None, "another worker takes no pin");
 }
 
-/// A key that stays away longer than the absence's time takes no pin
-/// back: the time is the longest TTL among the document's session rules.
+/// The longest session TTL in the spec bounds the absence.
 #[test]
 fn a_key_registered_again_past_the_absences_time_takes_no_pin() {
     let store = MemoryStore::new();
@@ -215,8 +192,7 @@ fn a_key_registered_again_past_the_absences_time_takes_no_pin() {
     assert_eq!(pin_of(&store, 11), None);
 }
 
-/// A key that stays away is forgotten at the store's tick, in the engine's
-/// table: no membership write and no decision has to follow.
+/// Expiry needs no further membership write or decision.
 #[test]
 fn the_tick_ends_the_absence_of_a_key_that_stays_away() {
     let store = MemoryStore::new();
@@ -232,11 +208,6 @@ fn the_tick_ends_the_absence_of_a_key_that_stays_away() {
     assert_eq!(pin_of(&store, 21), None);
 }
 
-/// A follower takes its leader's steps for a key's session pins, in its
-/// engine's table. A followed removal drops none. The worker it was takes
-/// them back at its followed registration, under the id that registration
-/// made. A followed new life of the same worker keeps its own. Another
-/// worker under the key takes none.
 #[test]
 fn a_followed_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
@@ -266,7 +237,6 @@ fn a_followed_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     let life = join(facts("http://b:8000", 2));
     assert_ne!(life, b);
     assert_eq!(of(12), Some(life), "a new life of the same worker");
-    // Removed again, then registered in another role: another worker.
     leave(again);
     join(WorkerFacts {
         role: Role::Decode,
@@ -274,7 +244,6 @@ fn a_followed_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     });
     assert_eq!(of(11), None);
     assert_eq!(pins_held(&follower), 1);
-    // A new life in another role, in place: another worker too.
     join(WorkerFacts {
         role: Role::Prefill,
         ..facts("http://b:8000", 3)
@@ -282,9 +251,7 @@ fn a_followed_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     assert_eq!(pins_held(&follower), 0, "the old worker's pin");
 }
 
-/// A follower counts a key's absence by its own clock, from the removal
-/// it followed. A key registered again past that time takes no pin, at
-/// its followed registration and at a snapshot that holds it again.
+/// A follower times absence locally from the removal it applied, even for a return by snapshot.
 #[test]
 fn a_followed_key_registered_again_past_the_absences_time_takes_no_pin() {
     let leader = MemoryStore::new();
@@ -313,8 +280,7 @@ fn a_followed_key_registered_again_past_the_absences_time_takes_no_pin() {
     }
 }
 
-/// A follower files the key of a removal it followed. Where it leads
-/// next, its own registration of the key takes the pins.
+/// The follower must retain the absence across promotion.
 #[test]
 fn a_key_a_follower_saw_leave_takes_its_pins_at_the_followers_own_write() {
     let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
@@ -328,12 +294,7 @@ fn a_key_a_follower_saw_leave_takes_its_pins_at_the_followers_own_write() {
     assert_eq!(pin_of(&follower, 11), Some(again));
 }
 
-/// A snapshot's rows move a key's session pins as the writes it stands
-/// for would have, in the engine's table, at a gateway's watch and at a
-/// standby's restore. A key the cut holds under a new id
-/// takes its pins where it is the worker it was. Another worker's pins
-/// leave. A key the cut drops keeps its pins on file, and takes them at
-/// its followed registration.
+/// Watch and restore must account for keys that left even when the follower missed the writes.
 #[test]
 fn a_snapshot_moves_the_pins_of_the_rows_it_drops() {
     for restore in [false, true] {
@@ -358,7 +319,6 @@ fn a_snapshot_moves_the_pins_of_the_rows_it_drops() {
             pinned(&follower, key, worker);
         }
         let of = |key: u64| pin_of(&follower, key);
-        // The follower hears none of these writes.
         let leave = |id: WorkerId| {
             let revision = leader.row(id).expect("the row").revision;
             leader.remove(id, revision).expect("removed");
@@ -381,11 +341,7 @@ fn a_snapshot_moves_the_pins_of_the_rows_it_drops() {
     }
 }
 
-/// A cut names an id once. One that names it again lays its last row
-/// alone, and a key's pins move by the row that stands under its id, at
-/// a gateway's watch and at a standby's restore. The cut holds a dropped
-/// key again as the worker it was, and then its id again under another
-/// key as another worker: the key's pins leave.
+/// For duplicate IDs, both watch and restore must use the final row for pins and the key index.
 #[test]
 fn a_cut_that_names_an_id_twice_moves_a_keys_pins_by_its_last_row() {
     for restore in [false, true] {
@@ -419,11 +375,6 @@ fn a_cut_that_names_an_id_twice_moves_a_keys_pins_by_its_last_row() {
     }
 }
 
-/// The key an earlier row of a twice named id held names no member once
-/// the cut is laid: the index holds a key for the member whose row holds
-/// it. The id's last row stands under its own key, and the earlier key is
-/// free for a registration, at a gateway's watch and at a standby's
-/// restore.
 #[test]
 fn a_cut_that_names_an_id_twice_leaves_its_earlier_key_free() {
     for restore in [false, true] {
@@ -450,8 +401,6 @@ fn a_cut_that_names_an_id_twice_leaves_its_earlier_key_free() {
         assert_eq!(follower.by_key("http://a:8000"), None, "the earlier key");
         let last = follower.by_key("http://b:8000").map(|row| row.id);
         assert_eq!(last, Some(first.id), "the id's last row");
-        // The earlier key is free: a write under it is a registration,
-        // and the id's last row stands as it stood.
         let back = follower.upsert(facts("http://a:8000", 2));
         assert!(
             matches!(back, MembershipChange::Registered { .. }),
@@ -462,11 +411,7 @@ fn a_cut_that_names_an_id_twice_leaves_its_earlier_key_free() {
     }
 }
 
-/// A snapshot by a bare door files a member it drops as gone by the row
-/// the store kept, and the key's pins stand on file. Of a member the
-/// handed entry wrote the store kept no row: where the cut drops it,
-/// nothing is filed and its pins leave at once, at a gateway's watch and
-/// at a standby's restore.
+/// A bare watch or restore needs the old row to record an absence. `follow_handed` kept none.
 #[test]
 fn a_bare_snapshot_that_drops_a_member_the_handed_entry_wrote_files_nothing() {
     for restore in [false, true] {
@@ -489,7 +434,6 @@ fn a_bare_snapshot_that_drops_a_member_the_handed_entry_wrote_files_nothing() {
         assert_eq!(follower.row(handed), None, "the store kept no row of it");
         pinned(&follower, 11, kept);
         pinned(&follower, 12, handed);
-        // The leader holds neither: its cut drops both.
         let cut = leader.checkpoint();
         let laid = if restore {
             follower.restore_from(cut)
@@ -502,12 +446,7 @@ fn a_bare_snapshot_that_drops_a_member_the_handed_entry_wrote_files_nothing() {
     }
 }
 
-/// A snapshot by a bare door that holds a key again under a new id tells
-/// the worker by the row the store kept: where it is the worker it was,
-/// the key's pins follow to the new id. Of a member the handed entry wrote
-/// the store kept no row: where the cut holds its key again under a new
-/// id, the key's pins leave, at a gateway's watch and at a standby's
-/// restore.
+/// For a handed member, a bare snapshot lacks the old row needed to match a new ID.
 #[test]
 fn a_bare_snapshot_that_holds_a_handed_members_key_again_ends_its_pins() {
     for restore in [false, true] {
@@ -530,8 +469,6 @@ fn a_bare_snapshot_that_holds_a_handed_members_key_again_ends_its_pins() {
         assert_eq!(follower.row(handed), None, "the store kept no row of it");
         pinned(&follower, 11, kept);
         pinned(&follower, 12, handed);
-        // The leader holds both keys in their next lives: the workers they
-        // were, each under a new id.
         let next = ["http://a:8000", "http://b:8000"].map(|key| leader.upsert(facts(key, 2)).id());
         assert_ne!(next, [kept, handed]);
         let cut = leader.checkpoint();
@@ -546,9 +483,7 @@ fn a_bare_snapshot_that_holds_a_handed_members_key_again_ends_its_pins() {
     }
 }
 
-/// A key on file when a snapshot comes stays there where the cut does not
-/// hold it. Where the cut holds it again as the worker it was, it takes
-/// its pins.
+/// Omitting a key again preserves its recorded absence while it remains within the time limit.
 #[test]
 fn a_snapshot_returns_a_key_that_had_left_to_its_pins() {
     let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
@@ -575,8 +510,7 @@ fn a_snapshot_returns_a_key_that_had_left_to_its_pins() {
     assert_eq!(of(12), Some(back.id()), "still on file behind two cuts");
 }
 
-/// The rows a snapshot drops are filed while the list has room. Past it
-/// a row's pins leave at once.
+/// With the list full, a snapshot drops pins for keys it would otherwise record as absent.
 #[test]
 fn a_snapshot_files_no_more_keys_than_the_list_holds() {
     use super::super::memory::GONE_KEYS;

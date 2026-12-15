@@ -1,0 +1,20 @@
+# A manual profile leaves every placement to its binding's sessions rule,
+# keyed by the manual picker's header. The rule places a new key at
+# random, and with no cap every request of a key follows its pin. The
+# filter leaves out a worker over the overload thresholds.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-smg-routing-key]
+profiles:
+  by-rule:
+    filter: [not-overloaded]
+    pick: manual
+sessions:
+  pinned:
+    sticky_header: x-smg-routing-key
+    assignment: random
+    inflight_cap: 65535
+bindings:
+  - match: { model: "*" }
+    profile: by-rule
+    sessions: pinned
