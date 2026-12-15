@@ -597,8 +597,159 @@ pub(crate) mod tests {
     use crate::{
         huggingface::HuggingFaceTokenizer,
         sequence::Sequence,
-        traits::{Decoder, Encoder, Tokenizer},
+        traits::{AppendedStep, DecodeStep, Decoder, Encoder, Encoding, SpecialTokens, Tokenizer},
     };
+
+    /// A delegating wrapper that forwards every `Encoder`, `Decoder`
+    /// (including `sequence_decoder`), and `Tokenizer` method while returning
+    /// itself from `as_any`, hiding the wrapped tokenizer from downcasts.
+    struct ForwardingTokenizer(Arc<dyn Tokenizer>);
+
+    impl Encoder for ForwardingTokenizer {
+        fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
+            self.0.encode(input, add_special_tokens)
+        }
+
+        fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
+            self.0.encode_batch(inputs, add_special_tokens)
+        }
+    }
+
+    impl Decoder for ForwardingTokenizer {
+        fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
+            self.0.decode(token_ids, skip_special_tokens)
+        }
+
+        fn uses_byte_fallback(&self) -> bool {
+            self.0.uses_byte_fallback()
+        }
+
+        fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
+            self.0.token_bytes(token_id)
+        }
+
+        fn finish_decode(
+            &self,
+            ids: &mut Vec<TokenIdType>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+        ) -> Result<DecodeStep> {
+            self.0
+                .finish_decode(ids, prefix, prefix_index, skip_special_tokens)
+        }
+
+        fn finish_unseeded_decode(
+            &self,
+            ids: &mut Vec<TokenIdType>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+        ) -> Result<DecodeStep> {
+            self.0
+                .finish_unseeded_decode(ids, prefix, prefix_index, skip_special_tokens)
+        }
+
+        fn decode_step(
+            &self,
+            token_id: TokenIdType,
+            ids: &mut Vec<TokenIdType>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+        ) -> Result<Option<String>> {
+            self.0
+                .decode_step(token_id, ids, prefix, prefix_index, skip_special_tokens)
+        }
+
+        fn decode_step_eager(
+            &self,
+            token_id: TokenIdType,
+            ids: &mut Vec<TokenIdType>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+        ) -> Result<Option<String>> {
+            self.0
+                .decode_step_eager(token_id, ids, prefix, prefix_index, skip_special_tokens)
+        }
+
+        fn decode_step_reporting(
+            &self,
+            token_id: TokenIdType,
+            ids: &mut Vec<TokenIdType>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+            eager: bool,
+        ) -> Result<DecodeStep> {
+            self.0.decode_step_reporting(
+                token_id,
+                ids,
+                prefix,
+                prefix_index,
+                skip_special_tokens,
+                eager,
+            )
+        }
+
+        fn decode_step_into(
+            &self,
+            token_id: TokenIdType,
+            ids: &mut Vec<TokenIdType>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+            eager: bool,
+            out: &mut String,
+        ) -> Result<AppendedStep> {
+            self.0.decode_step_into(
+                token_id,
+                ids,
+                prefix,
+                prefix_index,
+                skip_special_tokens,
+                eager,
+                out,
+            )
+        }
+
+        fn incremental_decoder(
+            &self,
+            skip_special_tokens: bool,
+        ) -> Option<Box<dyn IncrementalDecoder>> {
+            self.0.incremental_decoder(skip_special_tokens)
+        }
+
+        fn sequence_decoder(
+            &self,
+            skip_special_tokens: bool,
+        ) -> Option<Box<dyn IncrementalDecoder>> {
+            self.0.sequence_decoder(skip_special_tokens)
+        }
+    }
+
+    impl Tokenizer for ForwardingTokenizer {
+        fn vocab_size(&self) -> usize {
+            self.0.vocab_size()
+        }
+
+        fn get_special_tokens(&self) -> &SpecialTokens {
+            self.0.get_special_tokens()
+        }
+
+        fn token_to_id(&self, token: &str) -> Option<TokenIdType> {
+            self.0.token_to_id(token)
+        }
+
+        fn id_to_token(&self, id: TokenIdType) -> Option<String> {
+            self.0.id_to_token(id)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
 
     /// A small WordPiece vocabulary: words and continuations, the
     /// punctuation and clitics the cleanup reads, tokens with spaces in them
@@ -1156,12 +1307,22 @@ pub(crate) mod tests {
                 Arc::clone(&smg),
                 CacheConfig::default(),
             ));
+            let cached_twice: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+                Arc::clone(&cached),
+                CacheConfig::default(),
+            ));
+            let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
 
             for &seed in seeds {
                 for &ids in sequences {
                     for skip in [false, true] {
                         let (want_steps, want_tail) = window_stream(smg.as_ref(), seed, ids, skip);
-                        for (wrap, tok) in [("direct", &smg), ("cached", &cached)] {
+                        for (wrap, tok) in [
+                            ("direct", &smg),
+                            ("cached", &cached),
+                            ("cached_twice", &cached_twice),
+                            ("forwarded", &forwarded),
+                        ] {
                             // `append_token_into`
                             let mut seq = if seed.is_empty() {
                                 Sequence::new_with_options(Arc::clone(tok), skip)
@@ -1178,6 +1339,11 @@ pub(crate) mod tests {
                                 let appended = seq.append_token_into(id, &mut out).expect("into");
                                 got_steps.push((appended, out));
                             }
+                            assert_eq!(
+                                seq.token_ids(),
+                                seed,
+                                "{wrap} must stream without retaining generated ids in the window"
+                            );
                             let got_tail = seq.finish().expect("finish");
                             assert_eq!(
                                 got_steps, want_steps,
@@ -1195,6 +1361,10 @@ pub(crate) mod tests {
                                 let text = seq.append_token(id).expect("owned");
                                 owned_steps.push((!text.is_empty(), text));
                             }
+                            assert!(
+                                seq.token_ids().is_empty(),
+                                "{wrap} reused stream must retain no window ids"
+                            );
                             let owned_tail = seq.finish().expect("owned finish");
                             let (fresh_steps, fresh_tail) =
                                 window_stream(smg.as_ref(), &[], ids, skip);
@@ -1205,37 +1375,45 @@ pub(crate) mod tests {
                 }
             }
 
-            // Through `StopSequenceDecoder` (`new` and `for_stop_matching`).
+            // Through `StopSequenceDecoder` (`new` and `for_stop_matching`, direct and cached).
             for &ids in sequences {
                 for skip in [false, true] {
                     let (want_steps, want_tail) = window_stream(smg.as_ref(), &[], ids, skip);
-                    for eager in [false, true] {
-                        let cfg = StopSequenceConfig::default();
-                        let mut dec = if eager {
-                            StopSequenceDecoder::for_stop_matching(Arc::clone(&smg), cfg, skip)
-                        } else {
-                            StopSequenceDecoder::new(Arc::clone(&smg), cfg, skip)
-                        };
-                        let mut got_steps = Vec::with_capacity(ids.len());
-                        for &id in ids {
-                            let mut out = String::new();
-                            let step = dec.process_token_into(id, &mut out).expect("stop step");
-                            let appended = matches!(
-                                step,
-                                SequenceDecoderStep::Text | SequenceDecoderStep::StoppedWithText
+                    for (wrap, tok) in [("direct", &smg), ("cached", &cached)] {
+                        for eager in [false, true] {
+                            let cfg = StopSequenceConfig::default();
+                            let mut dec = if eager {
+                                StopSequenceDecoder::for_stop_matching(Arc::clone(tok), cfg, skip)
+                            } else {
+                                StopSequenceDecoder::new(Arc::clone(tok), cfg, skip)
+                            };
+                            let mut got_steps = Vec::with_capacity(ids.len());
+                            for &id in ids {
+                                let mut out = String::new();
+                                let step = dec.process_token_into(id, &mut out).expect("stop step");
+                                let appended = matches!(
+                                    step,
+                                    SequenceDecoderStep::Text
+                                        | SequenceDecoderStep::StoppedWithText
+                                );
+                                got_steps.push((appended, out));
+                            }
+                            assert_eq!(
+                                dec.sequence_window_len(),
+                                0,
+                                "stop {wrap} eager={eager} must not retain a decode window"
                             );
-                            got_steps.push((appended, out));
+                            let mut tail = String::new();
+                            dec.finish_into(&mut tail).expect("stop finish");
+                            assert_eq!(
+                                got_steps, want_steps,
+                                "stop {wrap} eager={eager} {scheme:?} ids={ids:?} skip={skip}"
+                            );
+                            assert_eq!(
+                                tail, want_tail,
+                                "stop finish {wrap} eager={eager} {scheme:?} ids={ids:?} skip={skip}"
+                            );
                         }
-                        let mut tail = String::new();
-                        dec.finish_into(&mut tail).expect("stop finish");
-                        assert_eq!(
-                            got_steps, want_steps,
-                            "stop eager={eager} {scheme:?} ids={ids:?} skip={skip}"
-                        );
-                        assert_eq!(
-                            tail, want_tail,
-                            "stop finish eager={eager} {scheme:?} ids={ids:?} skip={skip}"
-                        );
                     }
                 }
             }
@@ -1277,6 +1455,126 @@ pub(crate) mod tests {
                 "reused stream after held finish must not re-emit pending or prepend space"
             );
             assert_eq!(seq.finish().expect("second finish"), "");
+        }
+    }
+
+    /// A wrapper that forwards `sequence_decoder` and returns itself from
+    /// `as_any` seeds `MetaspaceStream` identically to the direct tokenizer
+    /// and window step, including when the seed renders ending in U+FFFD.
+    #[test]
+    fn forwarding_wrapper_seeds_metaspace_without_downcasting() {
+        use crate::{cache::CachedTokenizer, CacheConfig};
+
+        let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
+        let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        let cached: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+            Arc::clone(&smg),
+            CacheConfig::default(),
+        ));
+        let cached_twice: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+            Arc::clone(&cached),
+            CacheConfig::default(),
+        ));
+        let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
+        assert!(forwarded
+            .as_any()
+            .downcast_ref::<HuggingFaceTokenizer>()
+            .is_none());
+        assert!(forwarded
+            .as_any()
+            .downcast_ref::<CachedTokenizer>()
+            .is_none());
+
+        for skip in [false, true] {
+            let (want_steps, want_tail) = window_stream(smg.as_ref(), &[5, 12], &[6], skip);
+            assert_eq!(
+                want_steps,
+                vec![(true, "hello x\u{FFFD} world".to_string())]
+            );
+            for (wrap, tok) in [
+                ("direct", &smg),
+                ("cached", &cached),
+                ("cached_twice", &cached_twice),
+                ("forwarded", &forwarded),
+            ] {
+                let mut seq = Sequence::with_tokens_and_options(Arc::clone(tok), vec![5, 12], skip);
+                let mut out = String::new();
+                let appended = seq.append_token_into(6, &mut out).expect("step");
+                assert_eq!(
+                    (appended, out),
+                    want_steps[0],
+                    "{wrap} seed [5, 12] + 6 skip={skip}"
+                );
+                assert_eq!(
+                    seq.token_ids(),
+                    &[5, 12],
+                    "{wrap} must retain only seed ids"
+                );
+                assert_eq!(seq.finish().expect("finish"), want_tail);
+            }
+        }
+    }
+
+    /// An unseeded Metaspace `Sequence` (bare, cached, or forwarded) retains no
+    /// token ids after a plain token, and `StopSequenceDecoder` keeps a zero
+    /// window length — catching any regression that falls back to the window.
+    #[test]
+    fn unseeded_metaspace_stream_retains_no_window_ids() {
+        use crate::{
+            cache::CachedTokenizer,
+            stop::{SequenceDecoderStep, StopSequenceConfig, StopSequenceDecoder},
+            CacheConfig,
+        };
+
+        let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
+        let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        let cached: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+            Arc::clone(&smg),
+            CacheConfig::default(),
+        ));
+        let cached_twice: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+            Arc::clone(&cached),
+            CacheConfig::default(),
+        ));
+        let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
+
+        for skip in [false, true] {
+            for (wrap, tok) in [
+                ("direct", &smg),
+                ("cached", &cached),
+                ("cached_twice", &cached_twice),
+                ("forwarded", &forwarded),
+            ] {
+                let mut seq = Sequence::new_with_options(Arc::clone(tok), skip);
+                assert_eq!(seq.append_token(5).expect("plain"), "hello");
+                assert_eq!(seq.len(), 1);
+                assert!(
+                    seq.token_ids().is_empty(),
+                    "{wrap} skip={skip} must not populate the decode window"
+                );
+                assert_eq!(seq.finish().expect("finish"), "");
+
+                for eager in [false, true] {
+                    let cfg = StopSequenceConfig::default();
+                    let mut dec = if eager {
+                        StopSequenceDecoder::for_stop_matching(Arc::clone(tok), cfg, skip)
+                    } else {
+                        StopSequenceDecoder::new(Arc::clone(tok), cfg, skip)
+                    };
+                    let mut out = String::new();
+                    let step = dec.process_token_into(5, &mut out).expect("stop plain");
+                    assert_eq!(step, SequenceDecoderStep::Text);
+                    assert_eq!(out, "hello");
+                    assert_eq!(
+                        dec.sequence_window_len(),
+                        0,
+                        "stop {wrap} eager={eager} skip={skip} must keep window len 0"
+                    );
+                    out.clear();
+                    dec.finish_into(&mut out).expect("stop finish");
+                    assert!(out.is_empty());
+                }
+            }
         }
     }
 }
