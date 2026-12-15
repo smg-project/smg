@@ -68,7 +68,7 @@ fn a_host_that_lends_its_ring_binds_a_ring_beside_any_block_size() {
             let applied = validated_lent(&both);
             let applied = applied.unwrap_or_else(|refusal| panic!("{named}: {refusal}"));
             let place = applied.engine().place_for("", Phase::Single);
-            assert_ne!(place, Place::NoSide, "{named}");
+            assert_ne!(place, Place::Unbound, "{named}");
             assert_eq!(
                 settings.left_out_in(&both, &lending),
                 Ok(Vec::new()),

@@ -19,6 +19,7 @@ use smg_worker::{
     jobs::WorkerJobAsker,
     workflow::WorkerKind,
 };
+use tokio::sync::oneshot;
 use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
 use ts::token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer};
 use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
@@ -723,33 +724,37 @@ async fn a_registration_without_a_path_defers_to_the_models_load_in_flight() {
         .expect("utf-8 path")
         .to_string();
 
-    // A load of `m` held on the registry's per-name lock for 1.5 s: worker
-    // A's job, submitted next, waits behind it; worker B registers without
-    // a path meanwhile.
+    // A load of `m` held on the registry's per-name lock until the model has
+    // answered: worker A's job, submitted next, waits behind it; worker B
+    // registers without a path meanwhile.
+    let (locked, lock_taken) = oneshot::channel();
+    let (release, released) = oneshot::channel::<()>();
     let held_path = path.clone();
     let held = ctx
         .tokenizer_registry
         .load("held", "m", &path, move || async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = locked.send(());
+            let _ = released.await;
             factory::create_tokenizer_with_chat_template(&held_path, None)
                 .map_err(|e| e.to_string())
         });
     let registrations = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        lock_taken.await.expect("the held load takes the lock");
         let mut step = tokenizer_step_input(&ctx, &worker, &[("tokenizer_path", &path)]);
         SubmitTokenizerJobStep
             .execute(&mut step)
             .await
             .expect("the step runs");
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let mut step = tokenizer_step_input(&ctx, &worker, &[]);
         SubmitTokenizerJobStep
             .execute(&mut step)
             .await
             .expect("the step runs");
-        router
+        let response = router
             .route_messages_count_tokens(None, &tenant_meta, count_request("m"), "m")
-            .await
+            .await;
+        release.send(()).expect("the held load waits");
+        response
     };
     let (held, response) = tokio::join!(held, registrations);
     held.expect("the held load succeeds");
@@ -2185,7 +2190,9 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     let settings = RouterConfig::default();
     let spec = settings.hosted_policy(&document, &settings.stage_table(None));
     engine_on(

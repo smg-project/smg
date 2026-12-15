@@ -1,18 +1,14 @@
-//! The cases of a pair's call held to the workers its route's rule takes
-//! ([`hold_to_rule`]): behind the first decision no target of which can be
-//! sent to, the rule is asked of the pair's two lists, and the call's
-//! later decisions are made among the workers it takes on each.
+//! When none of the first decision's targets can be used, `hold_to_rule` restricts
+//! later decisions to workers the route accepts. After a miss, the call checks each
+//! list against the rule at most once. It releases both sides of a failed pick before
+//! checking the lists, so a panic there cannot strand a lease.
 //!
-//! The classic router asks the rule ahead of its selection. Its pair pass
-//! counts a worker of either list only where the rule takes it
-//! (`model_gateway/src/routers/common/placement.rs:2495-2500` on main
-//! `77d6a42d3`), as its selection for a single request narrows the list by
-//! the rule first (`accepted_by`, `:474-483` there).
+//! The classic gateway filters before selection for both pairs and single requests.
+//! It counts available workers that pass the rule. See `rows` for which first
+//! saturation sheds survive filtering and `waits` for the order of capacity checks.
 
 use super::*;
 
-/// What the stages hear of a pair's decision that is given up: both sides
-/// issued, then both released.
 fn both_given_up(prefill: WorkerId, decode: WorkerId) -> [(String, WorkerId); 4] {
     [
         ("issued at 0".to_owned(), prefill),
@@ -22,7 +18,6 @@ fn both_given_up(prefill: WorkerId, decode: WorkerId) -> [(String, WorkerId); 4]
     ]
 }
 
-/// What the stages hear of a pair's decision that is taken.
 fn both_issued(prefill: WorkerId, decode: WorkerId) -> [(String, WorkerId); 2] {
     [
         ("issued at 0".to_owned(), prefill),
@@ -30,18 +25,7 @@ fn both_issued(prefill: WorkerId, decode: WorkerId) -> [(String, WorkerId); 2] {
     ]
 }
 
-/// The one pair of two long lists the rule takes is found by the call's
-/// second decision. The first names one prefill and four decodes, and the
-/// rule refuses them. The rule is then asked of the thirteen workers of
-/// each list, and the second decision is held to the prefill and the
-/// decode it takes. Over the whole lists three decisions name three
-/// prefills and twelve decodes, never the thirteenth of either, and the
-/// request has no worker.
-///
-/// The classic router places such a request: its pair pass pairs among the
-/// workers the rule takes
-/// (`model_gateway/src/routers/common/placement.rs:2495-2500` on main
-/// `77d6a42d3`).
+/// Three decisions on whole lists reach only three prefills and twelve decodes here.
 #[test]
 fn the_one_pair_a_rule_takes_in_two_long_lists_is_found_by_the_second_decision() {
     let (engine, heard) = paired(false);
@@ -76,18 +60,8 @@ fn the_one_pair_a_rule_takes_in_two_long_lists_is_found_by_the_second_decision()
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A prefill the rule takes that is over its overload thresholds is placed
-/// beside a prefill the rule refuses that is under them. Over the whole
-/// list the overload filter leaves the first out while the second stands,
-/// so every decision names the refused prefill and the request has no
-/// worker. Held to the rule's prefill, the decision is over a list wholly
-/// over the thresholds, and the binding's rule for such a list answers:
-/// it falls back, and the prefill is taken.
-///
-/// The classic router lifts the thresholds the same way, where no worker
-/// the rule takes is under them
-/// (`model_gateway/src/routers/common/placement.rs:2501-2515` on main
-/// `77d6a42d3`, over the rule's test at `:2495-2500`).
+/// Excluding the prefill below threshold leaves only an overloaded prefill.
+/// This binding and the classic gateway both allow fallback here.
 #[test]
 fn a_pair_is_placed_on_the_rules_prefill_though_it_is_overloaded() {
     let (engine, heard) = paired(false);
@@ -113,17 +87,7 @@ fn a_pair_is_placed_on_the_rules_prefill_though_it_is_overloaded() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A prefill the rule takes that an earlier attempt tried is handed again
-/// beside a prefill the rule refuses. Over the whole list the filter of
-/// tried workers passes it over while the refused prefill stands, and
-/// keeps both once the call missed that one: every decision names the
-/// refused prefill, and the request has no worker. Held to the rule's
-/// prefill, the filter would leave nobody, and steps aside.
-///
-/// The classic router steps a retry aside from the prefills it tried while
-/// another open prefill is left, among the workers the rule takes
-/// (`model_gateway/src/routers/common/placement.rs:2679-2688` on main
-/// `77d6a42d3`, over the rule's test at `:2495-2500`).
+/// As in the classic gateway, skip tried prefills only while another accepted one is open.
 #[test]
 fn a_pair_is_placed_on_the_rules_prefill_though_an_earlier_attempt_tried_it() {
     let (engine, heard) = paired(false);
@@ -153,19 +117,8 @@ fn a_pair_is_placed_on_the_rules_prefill_though_an_earlier_attempt_tried_it() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair whose rule takes no worker of one list is shed with no endpoint
-/// under the rule's name, behind one decision that picked. The rule is
-/// asked of that decision's picks, then of every prefill, then of every
-/// decode, ready or not, and of nobody more. One decision more is held
-/// to the rule's prefills, with no decode lent: it picks nobody, and its
-/// shed leaves that answer. Behind a first
-/// decision that sheds the request as saturated, that shed stands in two
-/// cases ([`rows`](super::rows)).
-///
-/// The classic router's pair pass finds nobody open on a side none of
-/// whose workers the rule takes
-/// (`model_gateway/src/routers/common/placement.rs:2495-2500` on main
-/// `77d6a42d3`).
+/// With no accepted decode, the extra decision gets just the accepted prefills.
+/// Its shed leaves the rule's answer intact here.
 #[test]
 fn a_pair_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name() {
     let (engine, heard) = paired(false);
@@ -192,8 +145,7 @@ fn a_pair_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name() {
     };
     assert_eq!(engine.place(&request).err(), Some(shed));
     let (first, decodes) = (prefills[0], [0, 1].map(|at| lists.decode_id(at)));
-    // The decision's two targets name the first prefill with each decode,
-    // and the decode that is not ready is not asked as a pick.
+    // The unready decode is checked on the list but skipped when checking picks.
     let picks = [first, decodes[0], first];
     assert_eq!(
         *asked.borrow(),
@@ -205,8 +157,7 @@ fn a_pair_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A caller's admission that answers a count of reads of a prefill's limit
-/// and panics at the next: a decision reads each prefill's limit once.
+/// One limit read per decision on a single prefill lets the test fault the second decision.
 #[derive(Debug)]
 struct FailsBehind(Cell<usize>);
 
@@ -223,18 +174,12 @@ impl PairAdmission for FailsBehind {
     }
 }
 
-/// The one decision more that panics is refused as any decision is, and
-/// that refusal is the call's answer: not the shed under the rule's name
-/// that stood ahead of it. The first decision picked the one pair, and
-/// the rule takes the prefill alone: it was asked of both lists behind
-/// that decision, so the fault is the next decision's. It is counted once.
+/// A fault in the extra decision overrides the rule's shed.
 #[test]
 fn a_decision_more_that_panics_is_the_calls_refusal() {
     let (engine, _) = paired(false);
     let lists = Lists::of(1, 1);
     let classes = lists.every();
-    // The first decision reads the one prefill's limit, and the decision
-    // held to the rule's prefills reads it again.
     let failing = FailsBehind(Cell::new(1));
     let pair = lists.under(&classes, &failing);
     let (prefill, decode) = (lists.prefill_id(0), lists.decode_id(0));
@@ -257,15 +202,11 @@ fn a_decision_more_that_panics_is_the_calls_refusal() {
     assert_eq!(engine.faults(), 1);
 }
 
-/// A rule that takes a worker of each list is the decision's to answer
-/// where those workers do not pair: held to them, the decision finds no
-/// prefill with a partner, and its shed names what left nobody. The rule
-/// sheds nothing itself here.
+/// With an accepted worker on each side, the decision owns the partner check.
 #[test]
 fn a_rule_whose_workers_do_not_pair_is_answered_by_the_decision() {
     let (engine, _) = paired(false);
     let lists = Lists::of(2, 2);
-    // Prefill 0 pairs with decode 0 alone, and prefill 1 with decode 1.
     let classes = PartnerClasses::number(2, [&[0_u32][..], &[1][..]]);
     let pair = lists.under(&classes, &Open);
     let (prefill, decode) = (lists.prefill_id(0), lists.decode_id(1));
@@ -287,19 +228,8 @@ fn a_rule_whose_workers_do_not_pair_is_answered_by_the_decision() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair whose first decision names a prefill that is not ready has its
-/// rule asked of the two lists behind that decision, though the rule
-/// refused nobody: a side that is not ready is not asked of it, so such a
-/// decision learns nothing of the rule. Under a profile with no health
-/// filter, three decisions over the whole lists name the three prefills
-/// that are not ready, and the request had no worker though a ready
-/// prefill and a ready decode stood that the rule takes. Held to them,
-/// the second decision names that pair.
-///
-/// The classic router places it: its pair pass counts a prefill only while
-/// it is available and the rule takes it
-/// (`model_gateway/src/routers/common/placement.rs:2495-2500` on main
-/// `77d6a42d3`).
+/// Without a health filter, three unready prefills could exhaust the attempts.
+/// The first decision triggers list checks even though the rule refused no pick.
 #[test]
 fn a_pair_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
     let (engine, heard) = paired(false);
@@ -330,22 +260,11 @@ fn a_pair_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair held to the rule's workers answers the word its caller waits on
-/// where each prefill the rule takes stands but for the caller's admission
-/// limit beside an open partner, as a pair over whole lists does. The
-/// decision that names a prefill with room is given up first, and nothing
-/// is issued for the one that sheds.
-///
-/// The classic router asks a prefill's limit of the open prefills the rule
-/// takes, and answers that they are at capacity
-/// (`model_gateway/src/routers/common/placement.rs:2664-2674` on main
-/// `77d6a42d3`, over the rule's test at `:2495-2500`).
 #[test]
 fn a_held_pair_whose_prefills_are_at_their_limit_answers_the_word_its_caller_waits_on() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(2, 1);
     let classes = lists.every();
-    // The second prefill is at its limit.
     let gates = Gates(|prefill| prefill != 1, |_| true);
     let pair = lists.under(&classes, &gates);
     let (refused, decode) = (lists.prefill_id(0), lists.decode_id(0));
@@ -363,16 +282,8 @@ fn a_held_pair_whose_prefills_are_at_their_limit_answers_the_word_its_caller_wai
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Under a binding that sheds a list wholly over its overload thresholds,
-/// a pair held to a decode the rule takes that is over them is shed as
-/// saturated, at once. The prefill the rule takes is at its limit, and the
-/// request does not wait for it beside a partner that cannot be sent to.
-///
-/// The classic router counts a prefill only while one of its partners is
-/// open, ahead of the prefill's limit, and sheds such a request by its
-/// overload protection
-/// (`model_gateway/src/routers/common/placement.rs:2583-2588`,
-/// `:2632-2659` on main `77d6a42d3`).
+/// With shedding enabled, the only accepted decode is overloaded. As in the gateway,
+/// this leaves no open partner to justify waiting for prefill capacity.
 #[test]
 fn a_held_pair_whose_decode_is_overloaded_is_shed_ahead_of_its_prefills_limit() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -384,8 +295,6 @@ fn a_held_pair_whose_decode_is_overloaded_is_shed_ahead_of_its_prefills_limit() 
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(2, 2);
     let classes = lists.every();
-    // The second prefill is at its limit, and the second decode over its
-    // thresholds.
     let gates = Gates(|prefill| prefill != 1, |_| true);
     lists.decodes[1].set_overloaded(true);
     let pair = lists.under(&classes, &gates);
@@ -407,12 +316,8 @@ fn a_held_pair_whose_decode_is_overloaded_is_shed_ahead_of_its_prefills_limit() 
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair's decision that stores where its prompt went asks the rule
-/// itself, of its targets' workers, and the walk takes its answers. A
-/// refusal it was given there holds the call's later decisions to the
-/// rule's workers, as one the walk is given does: under the `cache_aware`
-/// presets a prompt lands on the one pair of two long lists its rule
-/// takes.
+/// When recording a prompt's destination, the decision checks targets itself.
+/// The walk reuses those answers, including refusals that constrain later decisions.
 #[test]
 fn a_pair_whose_decision_asks_the_rule_itself_is_held_to_the_rules_workers() {
     let mut document = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("presets");
@@ -438,22 +343,17 @@ fn a_pair_whose_decision_asks_the_rule_itself_is_held_to_the_rules_workers() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The rule is asked among the places a pair's caller states for a list,
-/// and of no worker outside them: the call's later decisions are held to
-/// places of the caller's that the rule takes. A place past a list's end
-/// names no worker.
+/// Ask only about workers at the caller's places. An out-of-range place names no worker.
 #[test]
 fn the_rule_is_asked_among_the_places_a_pairs_caller_states() {
     let (engine, _) = paired(false);
     let lists = Lists::of(5, 2);
     let classes = lists.every();
-    // The caller holds the request to the first three prefills.
     let stated = [0, 1, 2];
     let pair = PairLists {
         prefill_places: Some(&stated),
         ..lists.under(&classes, &Open)
     };
-    // The rule takes the third prefill and the fifth, and every decode.
     let refused = [0, 1, 3].map(|at| lists.prefill_id(at));
     let asked = RefCell::new(Vec::new());
     let admits = |worker: &dyn Worker| {
@@ -474,17 +374,14 @@ fn the_rule_is_asked_among_the_places_a_pairs_caller_states() {
     );
     drop(placement);
 
-    // The places kept for a list are the caller's that the rule takes.
     let older = [1, 2, 9];
-    let mut kept = None;
+    let mut kept: Option<Vec<u32>> = None;
     let held = hold_to_rule(&request, Some(pair.prefill), Some(&older), &mut kept);
     held.expect("the rule takes a stated prefill");
     assert_eq!(kept.as_deref(), Some(&[2][..]));
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Three lists with no item stated are placed as their pair, and held to
-/// the workers the rule takes as a pair is.
 #[test]
 fn three_lists_with_no_item_are_held_to_the_rules_workers_as_their_pair() {
     let (engine, heard) = paired(false);
@@ -512,17 +409,14 @@ fn three_lists_with_no_item_are_held_to_the_rules_workers_as_their_pair() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair that states no rule keeps no places: the hold asks nothing of a
-/// list, and the call's later decisions are made over both lists whole.
-/// Without that test such a pair would be held to every place of each
-/// list behind its first decision that takes no target.
+/// With no rule, later decisions still use whole lists here, without enumerating places.
 #[test]
 fn a_pair_that_states_no_rule_keeps_no_places() {
     let lists = Lists::of(3, 2);
     let classes = lists.every();
     let pair = lists.under(&classes, &Open);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-    let (mut prefills, mut decodes) = (None, None);
+    let (mut prefills, mut decodes) = (None::<Vec<u32>>, None::<Vec<u32>>);
     let asked = hold_to_rule(&request, Some(pair.prefill), None, &mut prefills);
     asked.expect("no rule sheds nothing");
     let asked = hold_to_rule(&request, Some(pair.decode), None, &mut decodes);
@@ -530,13 +424,8 @@ fn a_pair_that_states_no_rule_keeps_no_places() {
     assert_eq!((prefills, decodes), (None, None));
 }
 
-/// The rule is asked of a pair's lists once a call, behind its first
-/// decision: a later decision none of whose targets holds asks it of no
-/// list again. The rule's one prefill is not ready. Under a profile with
-/// no `healthy` filter the two decisions held to it name it and are given
-/// up, so the request has no worker behind three decisions, and the rule
-/// was asked of that prefill once: with the list, and at no pick, where
-/// a worker that is not ready is not asked of it.
+/// Without a health filter both later decisions pick the unready prefill.
+/// The rule sees that worker only in the list check.
 #[test]
 fn a_pairs_lists_are_asked_of_the_rule_once_a_call() {
     let (engine, _heard) = paired(false);
@@ -560,12 +449,8 @@ fn a_pairs_lists_are_asked_of_the_rule_once_a_call() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A held pair's third decision is held as its second was: each later
-/// ask is lent the lists with the places the rule takes. The rule takes
-/// the last prefill of six where it is asked of the list, refuses it at
-/// the second decision's pick, and takes it at the third's. Over the
-/// whole lists the third decision would name the one prefill no decision
-/// tried, which the rule refuses, and the request would have no worker.
+/// Refuse the last prefill only on its first pick. A third decision on whole lists
+/// would try a different, refused prefill.
 #[test]
 fn a_held_pairs_third_decision_is_held_to_the_rules_workers_too() {
     let (engine, _heard) = paired(false);
@@ -590,11 +475,6 @@ fn a_held_pairs_third_decision_is_held_to_the_rules_workers_too() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The rule is asked of a pair's lists while the call holds no decision:
-/// where it panics there, the decision it refused was given up by name
-/// already, both its sides, and no lease is left behind. A single
-/// request's list is held the same way
-/// (`a_rule_that_panics_at_the_list_leaves_no_lease_behind`).
 #[test]
 fn a_pairs_rule_that_panics_at_a_list_leaves_no_lease_behind() {
     let (engine, heard) = paired(false);
@@ -602,8 +482,6 @@ fn a_pairs_rule_that_panics_at_a_list_leaves_no_lease_behind() {
     let classes = lists.every();
     let pair = lists.under(&classes, &Open);
     let calls = Cell::new(0);
-    // The decision's prefill and its decode are refused, and the first
-    // prefill of the list panics.
     let admits = |_: &dyn Worker| {
         calls.set(calls.get() + 1);
         assert!(calls.get() <= 2, "this rule panics");
@@ -621,24 +499,11 @@ fn a_pairs_rule_that_panics_at_a_list_leaves_no_lease_behind() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair whose first decision sheds the request has its rule asked of the
-/// two lists too. The decode the rule takes is over its thresholds, and an
-/// idle decode stands that the rule refuses and that no prefill pairs
-/// with: no decision names it, and it keeps the decode list from being
-/// wholly over its thresholds, so the first decision sheds the request
-/// with no endpoint. Held to the rule's workers, the second decision
-/// judges the overload over that decode alone, and the binding falls back
-/// to it.
-///
-/// The classic router lifts the thresholds of a pool where no worker the
-/// rule takes is under them
-/// (`model_gateway/src/routers/common/placement.rs:2663-2677` on main
-/// `cf6f0c15e`).
+/// The idle decode has no partner but blocks overload fallback until the rule excludes it.
 #[test]
 fn a_pair_shed_by_its_first_decision_is_decided_again_among_the_rules_workers() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(1, 2);
-    // The prefill pairs with the first decode alone.
     let classes = PartnerClasses::number(2, [&[0_u32][..]]);
     let pair = lists.under(&classes, &Open);
     lists.decodes[0].set_overloaded(true);
@@ -656,16 +521,10 @@ fn a_pair_shed_by_its_first_decision_is_decided_again_among_the_rules_workers() 
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair that states no rule keeps the shed of its first decision: no
-/// rule narrows the lists that decision judged, and the call decides no
-/// more. The idle decode no prefill pairs with keeps the decode list from
-/// being wholly over its thresholds: the request has no endpoint, and the
-/// shed names `partnered` for that decode.
 #[test]
 fn a_pair_shed_under_no_rule_keeps_its_shed() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(1, 2);
-    // The prefill pairs with the first decode alone.
     let classes = PartnerClasses::number(2, [&[0_u32][..]]);
     let pair = lists.under(&classes, &Open);
     lists.decodes[0].set_overloaded(true);
@@ -681,24 +540,12 @@ fn a_pair_shed_under_no_rule_keeps_its_shed() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A shed stands where the decision among the rule's workers sheds the
-/// request too. The rule takes the idle decode no prefill pairs with, so
-/// its decodes are not wholly over their thresholds, and it refuses the
-/// one prefill under its limit. The request is shed with no endpoint,
-/// under `partnered`, and does not wait for the prefill at its limit: no
-/// decode would pair with that prefill.
-///
-/// The classic router counts a prefill only while one of its partners is
-/// open, and judges such a miss from the decode side, ahead of the
-/// prefills' limit
-/// (`model_gateway/src/routers/common/placement.rs:2778-2822` on main
-/// `cf6f0c15e`).
+/// Keeping the idle decode blocks fallback. Neither prefill has an open partner,
+/// so the classic gateway also judges the decode side before checking prefill capacity.
 #[test]
 fn a_pair_shed_twice_does_not_wait_for_its_prefills_limit() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(2, 2);
-    // Both prefills pair with the first decode alone, and the first
-    // prefill is at its limit.
     let classes = PartnerClasses::number(2, [&[0_u32][..], &[0][..]]);
     let gates = Gates(|prefill| prefill != 0, |_| true);
     let pair = lists.under(&classes, &gates);
@@ -725,29 +572,12 @@ fn a_pair_shed_twice_does_not_wait_for_its_prefills_limit() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair shed with no endpoint by its first decision, whose rule takes no
-/// worker of one list, keeps that decision's shed. The rule is asked of
-/// the prefill and then of the two decodes, and it takes neither decode.
-/// One decision more is held to the rule's prefill, with no decode lent:
-/// it picks nobody, and its shed leaves that answer. An idle decode that
-/// pairs with no prefill
-/// keeps the decode list from being wholly over its thresholds: the first
-/// decision sheds the request with no endpoint under `partnered`, and
-/// that shed is the call's answer, with no side: the rule narrowed the
-/// lists that decision judged. Where a first decision sheds as saturated,
-/// its shed stands where the rule's prefills let it
-/// ([`rows`](super::rows)).
-///
-/// The classic router's pair pass judges the decode list whole where the
-/// rule takes none of it, and answers that it has no worker where a decode
-/// of that list is under its thresholds
-/// (`model_gateway/src/routers/common/placement.rs:2909-2936`,
-/// `:1831-1852` on main `56773d28d`).
+/// Here the extra decision leaves the first `NoEndpoints` intact except for its side.
+/// With no accepted decode, the gateway checks all decodes and finds one below threshold.
 #[test]
 fn a_pair_shed_with_no_endpoint_whose_rule_takes_no_worker_of_a_list_keeps_its_shed() {
     let (engine, heard) = paired(false);
     let lists = Lists::of(1, 2);
-    // The prefill pairs with the first decode alone.
     let classes = PartnerClasses::number(2, [&[0_u32][..]]);
     let pair = lists.under(&classes, &Open);
     lists.decodes[0].set_overloaded(true);
@@ -779,21 +609,11 @@ fn a_pair_shed_with_no_endpoint_whose_rule_takes_no_worker_of_a_list_keeps_its_s
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair shed by its first decision, whose rule takes a worker of each
-/// list that do not pair, is the held decision's to answer. The rule
-/// refuses the overloaded decode and takes the idle one no prefill pairs
-/// with: the decision among the rule's workers finds no prefill with a
-/// partner, and its shed names what left nobody. The first shed does not
-/// stand: the rule takes a worker of each list.
-///
-/// The classic router counts a prefill only while one of its partners is
-/// open (`model_gateway/src/routers/common/placement.rs:2778-2822` on main
-/// `cf6f0c15e`).
+/// With a worker accepted on each side, the held decision supersedes the first shed.
 #[test]
 fn a_pair_shed_whose_rules_workers_do_not_pair_is_answered_by_the_decision() {
     let (engine, _) = paired(false);
     let lists = Lists::of(1, 2);
-    // The prefill pairs with the first decode alone.
     let classes = PartnerClasses::number(2, [&[0_u32][..]]);
     let pair = lists.under(&classes, &Open);
     lists.decodes[0].set_overloaded(true);
@@ -814,20 +634,13 @@ fn a_pair_shed_whose_rules_workers_do_not_pair_is_answered_by_the_decision() {
         panic!("a shed");
     };
     assert_eq!((reason, emptied_by), (ShedReason::NoEndpoints, "partnered"));
-    // The first decision's shed has that reason and stage too, so the
-    // answer alone does not tell the two apart here: the rule was asked
-    // of both lists behind it. The pair's rows hold states where the two
-    // differ.
+    // Both sheds name the same reason and stage here. See `rows` for cases where they differ.
     assert_eq!(asked.get(), 3, "the two lists, once");
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A held pair's call makes three decisions, as any call does: the two
-/// behind its first are made among the rule's workers, and no fourth
-/// follows them. Under a profile with no `healthy` filter the rule takes
-/// three prefills of four, two of them not ready. The second decision and
-/// the third each name one of those two and are given up, and the request
-/// has no worker though the rule's third prefill is ready.
+/// Without a health filter two unready picks exhaust the remaining attempts,
+/// even though the rule also accepts a ready prefill.
 #[test]
 fn a_held_pairs_call_makes_three_decisions() {
     let (engine, heard) = paired(false);

@@ -1,58 +1,45 @@
-//! An encode request under an admission of its binding. A request with an
-//! item is asked of its admission ahead of its call's first decision, as
-//! its pair is: its rate limits charge it, and its load limits judge it
-//! over the pools of its prefills and of its decodes. Under `count-only` it
-//! is counted and placed at once. Three lists with no item take the pair's
-//! own road, and are asked there: at a `share` under 1 such a request books
-//! as a pair.
+//! Here admission runs once before the first decision. Each rate limit with room charges
+//! once per request. Load limits judge the pair by role. Without items, the pair path
+//! handles admission even with three lists. `count-only` records what would have been
+//! held or refused and allows placement either way.
 
 use serde_json::{json, Value};
 
 use super::*;
 use crate::{
-    document::spec::{Admission, BindingAdmission},
+    document::spec::Admission,
     engine::{decision::ADMISSION_LIMIT, framework::admission::AdmissionResult},
     tracking::lease::Side,
 };
 
-/// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// The encode presets, each side by turns.
 pub(super) fn by_turns() -> PolicySpec {
     PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("the presets")
 }
 
-/// An engine under `document`, whose first binding names the admission
-/// `batch` as `written` states it, under a host that states each request's
-/// priority band.
 pub(super) fn admitting(mut document: PolicySpec, written: Value) -> &'static InProcess {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
-    // The host holds a binding's labels too: one case lists them.
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_labels();
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// An admission of `load_limits` that is on under `count-only`: it holds every
-/// band under zero.
+/// The scheduler defaults to `count-only`. The queue covers priorities below zero.
 pub(super) fn load_limited(load_limits: Value) -> Value {
     json!({
         "load_limits": load_limits,
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     })
 }
 
-/// What `engine` counted of the admission `batch` in the band -100: the
-/// requests that passed, then those it would hold.
+/// Passed and would-hold counts for `batch` at priority -100.
 pub(super) fn counted(engine: &InProcess) -> (u64, u64) {
     let mut counts = (0, 0);
     engine.admission_counts(|row| {
@@ -60,7 +47,6 @@ pub(super) fn counted(engine: &InProcess) -> (u64, u64) {
             match row.result {
                 AdmissionResult::Passed => counts.0 = row.count,
                 AdmissionResult::WouldHold => counts.1 = row.count,
-                // The answers of an admission that holds requests.
                 AdmissionResult::Held
                 | AdmissionResult::Full
                 | AdmissionResult::Closed
@@ -71,7 +57,6 @@ pub(super) fn counted(engine: &InProcess) -> (u64, u64) {
     counts
 }
 
-/// Each load limit of `engine` as a reader is told it: its use and its ceiling.
 fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64)> {
     let mut load_limits = Vec::new();
     engine.admission_load_limits(|load_limit| {
@@ -80,23 +65,14 @@ fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64)> {
     load_limits
 }
 
-/// An encode request with an item is judged once, ahead of its decision,
-/// over the pool of each side of its pair: its prefills' load limit reads the
-/// prefills and its decodes' load limit the decodes. Under `count-only` it is
-/// placed at once whatever the answer. Its part is a pair's. Its decode is
-/// in the decodes' load limit from its issue, as a pair's decode that is issued
-/// with its prefill, and nothing of it is in the prefills' load limit ahead of
-/// the prefill's send. Behind its sends each side's load limit holds one
-/// request, with an item as with none. A request of a band the admission
-/// does not hold is not judged. Three lists with no item take the pair's
-/// road, and are judged there.
+/// In this `count-only` case the decode counts at issue and the prefill at send. A request
+/// outside the queue's priorities skips this check but its sends still count.
 #[test]
 fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
-    // Two prefills of one send each, and two decodes of two.
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let engine = admitting(by_turns(), load_limited(load_limits));
     let three = Three::of([2, 2, 1], |_, _| false);
     let item = EncodeItems {
@@ -155,24 +131,18 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
     drop((first, second, third, other, bare));
 }
 
-/// The load limits of an admission on an `epd` binding that lists labels count
-/// the workers that carry them, a list at a time: the prefills' load limit the
-/// prefills that do, and the decodes' load limit the decodes that do. So each
-/// load limit's ceiling is that of those workers, and a request is judged over
-/// them alone. The request goes to workers that carry the labels on each
-/// of its three lists, as under no admission.
+/// Labels restrict the prefill and decode ceilings independently. Placement still checks
+/// labels on all three lists.
 #[test]
 fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels() {
-    // Each prefill takes one send, and each decode two.
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let mut document = by_turns();
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let engine = admitting(document, load_limited(load_limits));
-    // Prefills 0 and 2 carry the label, decode 1 and the one encoder.
     let three = named::gold_lists([&[true, false, true], &[false, true], &[true]]);
     let item = EncodeItems {
         keys: &KEYS,
@@ -213,16 +183,13 @@ fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels()
     drop((first, second, third));
 }
 
-/// A call that decides again judges its request once: the request was
-/// asked at the call's first decision. The first decision takes an encoder
-/// whose breaker is open, so the call gives it up and decides again.
+/// The lighter encoder's open breaker forces a second decision after admission.
 #[test]
 fn an_encode_requests_call_that_decides_again_judges_it_once() {
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
+        json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = admitting(keeping(), load_limited(load_limits));
     let three = Three::of([1, 1, 2], |_, _| false);
-    // The first encoder holds fewer requests, and its breaker is open.
     three.workers[2][1].increment_load();
     trip(&three.workers[2][0]);
     let item = EncodeItems {
@@ -238,11 +205,6 @@ fn an_encode_requests_call_that_decides_again_judges_it_once() {
     assert_eq!(counted(engine), (1, 0), "two decisions, one answer");
 }
 
-/// An encode request is charged once in each limit of its admission, at
-/// its call's first decision, with an item as with none: three lists with
-/// no item are charged on the pair's road. A limit in `enforce` that has
-/// no room refuses the request: the limits' shed is its answer, and it is
-/// placed nowhere.
 #[test]
 fn an_encode_request_is_charged_at_its_first_decision() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
@@ -271,9 +233,7 @@ fn an_encode_request_is_charged_at_its_first_decision() {
     }
 }
 
-/// A limit under `count-only` charges an encode request too, and refuses
-/// none. One with no room counts the request as one it would refuse, and
-/// the request is placed all the same, with an item as with none.
+/// The rate limit defaults to `count-only` when the spec omits its mode.
 #[test]
 fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
@@ -291,8 +251,7 @@ fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
         };
         drop(engine.place(&request).expect("a placement"));
     };
-    // What the limit counted: the requests it passed, then those it
-    // would refuse.
+    // Result slots 0 and 2 count passes and would-be refusals.
     let charged = || {
         let document = engine.in_force();
         let admitted = document.spec.engine().admitted();
@@ -318,19 +277,11 @@ fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
     );
 }
 
-/// At a `share` under 1 an admission under `count-only` keeps a booking. An
-/// encode request books its part as a pair does, with an item as with
-/// none: the part is kept under its pair's lease, and that lease's word
-/// ends the booking. A request that finds no room behind the kept bookings
-/// is counted as one the admission would hold, and is placed all the same
-/// with nothing booked. The host's half of the room and one part more
-/// book: the request behind them is the one that finds no room.
 #[test]
 fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
-    // Two prefills of two sends each: this host's half of that room is two,
-    // and it places one part more.
+    // Half of two sends per prefill lets this host book one on each, even under `count-only`.
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+        json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut written = load_limited(load_limits);
     written["share"] = json!(0.5);
     let engine = admitting(by_turns(), written);
@@ -349,40 +300,36 @@ fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
         engine.place(&request).expect("a placement")
     };
 
-    // With an item, three requests book their parts: this host's half and
-    // one part more.
-    let mut with_item: Vec<_> = (0..3).map(|_| place(Some(item))).collect();
-    assert_eq!(counted(engine), (3, 0));
+    let mut with_item: Vec<_> = (0..2).map(|_| place(Some(item))).collect();
+    assert_eq!(counted(engine), (2, 0));
     assert_eq!(
         load_limits_of(engine),
-        [(3.0, 4.0)],
-        "three parts stand booked"
+        [(2.0, 4.0)],
+        "two parts stand booked"
     );
-    let fourth = place(Some(item));
-    assert_eq!(counted(engine), (3, 1), "no room behind the kept bookings");
+    let third = place(Some(item));
+    assert_eq!(counted(engine), (2, 1), "no room behind the kept bookings");
     let late = place(None);
     assert_eq!(
         counted(engine),
-        (3, 2),
+        (2, 2),
         "three lists with no item are judged against that room too"
     );
-    assert_eq!(load_limits_of(engine), [(3.0, 4.0)], "neither books a part");
+    assert_eq!(load_limits_of(engine), [(2.0, 4.0)], "neither books a part");
 
     // A lease's word ends its booking: the host gives one placement up.
     drop(with_item.pop());
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 4.0)],
+        [(1.0, 4.0)],
         "the given-up part ended"
     );
-    // Three lists with no item book in the room that opened: the one part
-    // past the half.
     let bare = place(None);
-    assert_eq!(counted(engine), (4, 2));
+    assert_eq!(counted(engine), (3, 2));
     assert_eq!(
         load_limits_of(engine),
-        [(3.0, 4.0)],
+        [(2.0, 4.0)],
         "its part stands booked"
     );
-    drop((with_item, bare, fourth, late));
+    drop((with_item, bare, third, late));
 }

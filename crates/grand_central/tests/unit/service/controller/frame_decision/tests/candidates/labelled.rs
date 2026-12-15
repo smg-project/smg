@@ -1,12 +1,10 @@
-//! The cases of a frame whose model's binding holds its workers to labels
-//! (`match.labels`): the served decision is made among the workers whose
-//! registrations carry them, a single request's and a pair's.
+//! Binding labels must match the registrations of singles and both sides of an initial pair,
+//! including alternates. The controller's stage registry advertises label support.
+//! Each pair plan here uses seeded draws on both sides.
 
 use super::*;
 use crate::service::controller::Controller;
 
-/// A ready single worker of [`MODEL`] named `name`, whose registration
-/// carries `tier` under the label of that name.
 fn of_tier(store: &MemoryStore, objects: &Objects<Members>, name: &str, tier: &str) -> WorkerId {
     let key = format!("http://{name}:8000");
     let facts = WorkerFacts {
@@ -23,17 +21,13 @@ fn of_tier(store: &MemoryStore, objects: &Objects<Members>, name: &str, tier: &s
     written_ready(store, objects, facts)
 }
 
-/// The document of generation `generation` whose one binding holds every
-/// request to the workers of `tier`, as a controller's store applies it:
-/// validated over the catalog a controller serves, which says of itself
-/// that it holds a binding's labels.
 fn held_to(tier: &str, generation: u64) -> AppliedSpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
             "view":{{"labels":["tier={tier}"]}},
             "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "bindings":[
-              {{"match":{{"model":"*","labels":["tier={tier}"]}},"profile":"turns"}}]}}"#
+              {{"match":{{"model":"*"}},"labels":["tier={tier}"],"profile":"turns"}}]}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
     staged(
@@ -42,11 +36,6 @@ fn held_to(tier: &str, generation: u64) -> AppliedSpec {
     )
 }
 
-/// A frame of a model whose binding lists labels is answered workers that
-/// carry them and no other. Over two workers of each of two tiers, 48
-/// frames name the two of the binding's tier, alternates too. Under a
-/// document whose binding asks a tier no worker carries, the frame is shed
-/// with no endpoint under the engine's own name for the labels.
 #[test]
 fn a_frame_is_decided_among_the_workers_that_carry_its_bindings_labels() {
     let store = Arc::new(MemoryStore::new());
@@ -76,8 +65,6 @@ fn a_frame_is_decided_among_the_workers_that_carry_its_bindings_labels() {
     assert_eq!(shed, Some((ShedReason::NoEndpoints, "binding-labels")));
 }
 
-/// A ready member `name` of [`PAIRED`] on `role`'s side, on the HTTP wire,
-/// whose registration carries `tier` under the label of that name.
 fn side_of_tier(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -100,9 +87,6 @@ fn side_of_tier(
     written_ready(store, objects, facts)
 }
 
-/// The pair plan's document of generation `generation` whose pair binding
-/// holds its workers to those of `tier`, each side by a seeded draw, as a
-/// controller's store applies it.
 fn pair_held_to(tier: &str, generation: u64) -> AppliedSpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
@@ -111,8 +95,8 @@ fn pair_held_to(tier: &str, generation: u64) -> AppliedSpec {
               "prefills":{{"filter":["healthy"],"pick":"random"}},
               "decodes":{{"filter":["healthy"],"pick":"random"}}}},
             "bindings":[
-              {{"match":{{"phase":["prefill","decode"],"labels":["tier={tier}"]}},
-                "plan":"pd-pair","profiles":{{"prefill":"prefills","decode":"decodes"}}}},
+              {{"labels":["tier={tier}"],
+                "plan":"pd-pair","profile":{{"prefill":"prefills","decode":"decodes"}}}},
               {{"profile":"prefills"}}]}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
@@ -122,12 +106,6 @@ fn pair_held_to(tier: &str, generation: u64) -> AppliedSpec {
     )
 }
 
-/// A pair's frame of a model whose binding lists labels is answered a
-/// prefill and a decode that carry them, and no other. Over two workers of
-/// the binding's tier and one of another on each side, 48 frames name the
-/// two of its tier on each side, alternates too. Under a document whose
-/// binding asks a tier no worker carries, the frame is shed with no
-/// endpoint under the engine's own name for the labels.
 #[test]
 fn a_pairs_frame_is_decided_among_the_workers_of_each_side_that_carry_its_labels() {
     let store = Arc::new(MemoryStore::new());
@@ -160,11 +138,7 @@ fn a_pairs_frame_is_decided_among_the_workers_of_each_side_that_carry_its_labels
     assert_eq!(shed, Some((ShedReason::NoEndpoints, "binding-labels")));
 }
 
-/// The pair plan's document of two pair bindings told apart by a prompt's
-/// size, each side by a seeded draw, as a controller's store applies it.
-/// The first takes a prompt of 1,024 tokens and more and holds its workers
-/// to those of the tier `gold`. The second takes the rest and lists no
-/// label.
+/// The gold tier applies from 1,024 prompt tokens inclusive. Shorter prompts have no tier limit.
 fn long_pairs_held_to_gold() -> AppliedSpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
@@ -172,11 +146,11 @@ fn long_pairs_held_to_gold() -> AppliedSpec {
           "prefills":{"filter":["healthy"],"pick":"random"},
           "decodes":{"filter":["healthy"],"pick":"random"}},
         "bindings":[
-          {"match":{"phase":["prefill","decode"],"prompt_tokens":{"min":1024},
-                    "labels":["tier=gold"]},
-           "plan":"pd-pair","profiles":{"prefill":"prefills","decode":"decodes"}},
-          {"match":{"phase":["prefill","decode"]},
-           "plan":"pd-pair","profiles":{"prefill":"prefills","decode":"decodes"}},
+          {"match":{"prompt_tokens":{"min":1024}},
+           "labels":["tier=gold"],
+           "plan":"pd-pair","profile":{"prefill":"prefills","decode":"decodes"}},
+          {
+           "plan":"pd-pair","profile":{"prefill":"prefills","decode":"decodes"}},
           {"profile":"prefills"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     staged(
@@ -185,13 +159,7 @@ fn long_pairs_held_to_gold() -> AppliedSpec {
     )
 }
 
-/// A fact of the request chooses the labels a pair is held to through a
-/// served controller: each frame states the request's facts, and the
-/// pair's binding is found by them. One prefill stands, and one decode of
-/// three carries the tier. A long prompt's frame is the labelled binding's:
-/// it is answered that decode, at the pair's first frame and at its decode
-/// call. A short prompt's frame is the binding's that lists no label: its
-/// frames are answered each of the three decodes.
+/// Here each frame selects a binding by its own prompt size, even the call after prefill.
 #[test]
 fn a_fact_of_the_request_chooses_a_pairs_labels_through_a_served_controller() {
     let store = Arc::new(MemoryStore::new());
@@ -206,18 +174,15 @@ fn a_fact_of_the_request_chooses_a_pairs_labels_through_a_served_controller() {
     applied.expect("above the unbound start");
     let now = Instant::now();
     let unread = Arc::new(LoadSnapshot::default());
-    // A frame that states its prompt's size.
     let sized = |mut frame: proto::DecideRequest, tokens: u32| {
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
         facts.prompt_tokens = tokens;
         frame
     };
-    // The decode a pair's first frame is given.
     let pair = |n: u8, tokens: u32| {
         let frame = sized(at_prefill(n, WireModes::HTTP, None), tokens);
         served_pair(&store, &objects, frame, GATEWAY, now)
     };
-    // The decode of the call behind the pair's prefill, which was sent.
     let call = |n: u8, tokens: u32| {
         let frame = sized(at_call(n, LeaseId(1), WireModes::HTTP, None), tokens);
         let (asked, given) = ((GATEWAY, now), (&unread, None));
@@ -239,18 +204,7 @@ fn a_fact_of_the_request_chooses_a_pairs_labels_through_a_served_controller() {
     assert_eq!(short_call.len(), 3, "a short call");
 }
 
-/// A gateway's veto holds its worker back from a frame that worker alone
-/// can take by its binding's labels, to the veto's own end. One worker of
-/// the binding's tier stands beside one of another tier. With no veto a
-/// frame is answered the tier's worker. While the gateway's veto stands on
-/// it, the frame is shed with no endpoint under `healthy`: the binding
-/// holds the request to that worker, and the filter that reads the veto
-/// takes it. At the veto's end the frame is answered the worker again.
-///
-/// The veto ends by its length alone, and a controller reads no breaker of
-/// its gateway. So a gateway whose breaker lets a request through ahead of
-/// its veto's end is answered the shed until then, where its own engine,
-/// which holds the labels too, would place the request on the worker.
+/// `healthy` applies the gateway's veto to the sole label match. See `vetoes` for breaker timing.
 #[test]
 fn a_veto_sheds_the_frame_its_bindings_one_worker_alone_can_take_until_the_veto_ends() {
     let store = Arc::new(MemoryStore::new());
@@ -261,8 +215,6 @@ fn a_veto_sheds_the_frame_its_bindings_one_worker_alone_can_take_until_the_veto_
     applied.expect("above the unbound start");
     let now = Instant::now();
     let end = now + Duration::from_secs(60);
-    // The workers that eight answers at `at` name, alternates too, or the
-    // one shed each of them was.
     let answered = |at: Instant| -> Result<BTreeSet<WorkerId>, Shed> {
         let picks = together((1..=8).map(|id: u8| {
             let frame = frame_for(MODEL, id, u64::from(id));

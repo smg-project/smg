@@ -329,7 +329,7 @@ impl fmt::Display for StreamFailure {
                 rendezvous,
                 ..
             } => {
-                write!(f, "Stream error: {}", status.message())?;
+                write!(f, "Stream error: {}", status.client_message())?;
                 match rendezvous {
                     Some(rendezvous) => write!(f, "; {rendezvous}"),
                     None => Ok(()),
@@ -339,7 +339,7 @@ impl fmt::Display for StreamFailure {
                 status,
                 stream: UpstreamStream::Prefill,
                 ..
-            } => write!(f, "Prefill stream error: {}", status.message()),
+            } => write!(f, "Prefill stream error: {}", status.client_message()),
             Self::Internal(message) => f.write_str(message),
             Self::Panicked(panicked) => write!(f, "{panicked}"),
         }

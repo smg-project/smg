@@ -1,6 +1,5 @@
-//! The cases of a pair's two sides: each side reads the named values of its
-//! own list. Each decides through the engine's own entries, over two lists
-//! of worker objects and a load snapshot, and hands no cell.
+//! Signal positions belong to each side's own worker list. Neither side uses caller-indexed cells,
+//! even without a snapshot.
 
 use super::*;
 use crate::engine::{
@@ -9,12 +8,9 @@ use crate::engine::{
     view::Phase,
 };
 
-/// What a side's stage read of the signal `held`: the side, each row it was
-/// asked about by the row's place in that side's list, and the value read.
+/// Each read records the phase, position in that phase's list and `held` in tokens.
 type SideRead = Arc<Mutex<Vec<(Phase, u32, Option<f64>)>>>;
 
-/// A scorer of a host's own build that reads the signal `held` of every row
-/// it is asked about, and keeps what it read with the side it was asked on.
 #[derive(Debug)]
 struct ReadsSide {
     held: SignalColumn,
@@ -50,8 +46,7 @@ impl Scorer for ReadsSide {
     }
 }
 
-/// A scorer of a host's own build that reads no signal, and keeps the side
-/// of each decision it scored with whether its facts carried signal cells.
+/// Observe cell availability without requesting signals.
 #[derive(Debug)]
 struct SeesSide(Arc<Mutex<Vec<(Phase, bool)>>>);
 
@@ -76,15 +71,12 @@ impl Scorer for SeesSide {
     }
 }
 
-/// An engine of a pair document with the two scorers above among its
-/// stages, and what each kept.
 struct Sides {
     engine: InProcess,
     read: SideRead,
     seen: Arc<Mutex<Vec<(Phase, bool)>>>,
 }
 
-/// The engine of `document`, a pair document as JSON.
 fn sides(document: &str) -> Sides {
     let document: PolicySpec = serde_json::from_str(document).expect("a well-formed document");
     let (read, seen) = (SideRead::default(), Arc::new(Mutex::new(Vec::new())));
@@ -107,29 +99,23 @@ fn sides(document: &str) -> Sides {
     }
 }
 
-/// A pair document under the signals `signals` declares: the profile of
-/// each side as JSON, bound to every model.
+/// Pass the signal declarations without outer braces and each profile as a JSON object.
 fn pair(signals: &str, prefill: &str, decode: &str) -> String {
     format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "signals":{{{signals}}},
             "profiles":{{"prefill":{prefill},"decode":{decode}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
-                          "profiles":{{"prefill":"prefill","decode":"decode"}}}}]}}"#
+                          "profile":{{"prefill":"prefill","decode":"decode"}}}}]}}"#
     )
 }
 
-/// The signal `held`, in tokens.
 const HELD: &str = r#""held":{"unit":"tokens"}"#;
-/// The two token counts a report offers by name.
 const COUNTS: &str = r#""kv_tokens_capacity":{"unit":"tokens"},"kv_tokens_used":{"unit":"tokens"}"#;
-/// A side's profile that reads `held` of every worker it scores.
 const READS: &str = r#"{"score":["reads-side"],"pick":"best"}"#;
-/// A side's profile that reads no signal.
 const SEES: &str = r#"{"score":["sees-side"],"pick":"best"}"#;
 
-/// A ready worker of `worker_type` at `url`: one rank of a data-parallel
-/// worker of two where `rank` names it, and a worker of one rank otherwise.
+/// `None` gives a single-rank worker. `Some` selects one of two data-parallel ranks.
 fn typed(url: &str, worker_type: WorkerType, rank: Option<usize>) -> Arc<dyn Worker> {
     let builder = <BasicWorkerBuilder>::new(url)
         .worker_type(worker_type)
@@ -144,8 +130,6 @@ fn typed(url: &str, worker_type: WorkerType, rank: Option<usize>) -> Arc<dyn Wor
     Arc::new(worker)
 }
 
-/// A host with no limit of its own: every prefill has capacity and every
-/// decode a room.
 #[derive(Debug)]
 struct Open;
 
@@ -159,15 +143,12 @@ impl PairAdmission for Open {
     }
 }
 
-/// A pair's host: its two lists of ready workers as it publishes them, the
-/// prefills' first, and every prefill paired with every decode.
+/// Prefills come first. Every prefill can pair with every decode.
 struct Lists {
     members: [PublishedList; 2],
     classes: PartnerClasses,
 }
 
-/// A pair's request stated ahead over its host's two lists, with the
-/// snapshot its host gives it, where it gives one.
 struct AsksPair<'a> {
     request: Request<'a>,
     lists: PairLists<'a>,
@@ -195,7 +176,6 @@ impl LendsLists for AsksPair<'_> {
 }
 
 impl Lists {
-    /// `prefills` prefills and `decodes` decodes, each a worker of one rank.
     fn of(prefills: usize, decodes: usize) -> Self {
         let side = |name: &str, worker_type, count: usize| -> Arc<[Arc<dyn Worker>]> {
             let url = |at: usize| format!("http://{name}-{at}:8000");
@@ -207,7 +187,6 @@ impl Lists {
         Self::over(prefills, side("decode", WorkerType::Decode, decodes))
     }
 
-    /// The two lists as their host built them.
     fn over(prefills: Arc<[Arc<dyn Worker>]>, decodes: Arc<[Arc<dyn Worker>]>) -> Self {
         let all: Vec<u32> = (0..decodes.len() as u32).collect();
         let every = (0..prefills.len()).map(|_| all.as_slice());
@@ -217,8 +196,7 @@ impl Lists {
         }
     }
 
-    /// A snapshot of the report `of` makes for the worker at each place of
-    /// each side: the prefills are side `0` and the decodes side `1`.
+    /// `of` takes the side (0 for prefill, 1 for decode) and the position within that side.
     fn reports(&self, of: impl Fn(usize, usize) -> WorkerLoadResponse) -> Arc<LoadSnapshot> {
         let sides = self.members.iter().enumerate();
         let reports = sides.flat_map(|(side, list)| {
@@ -229,14 +207,11 @@ impl Lists {
         LoadSnapshot::from_loads_for_test(reports.collect())
     }
 
-    /// A snapshot in which each worker states `held` at its side's base
-    /// more than its place in its list: the prefills' base first.
     fn stepped(&self, bases: [f64; 2]) -> Arc<LoadSnapshot> {
         self.reports(|side, at| report(held(bases[side] + at as f64)))
     }
 
-    /// A snapshot in which the decode at `fits` alone has room for a
-    /// request, by the two token counts its report offers.
+    /// Only decode `fits` has enough token capacity for the test request.
     fn room_at(&self, fits: usize) -> Arc<LoadSnapshot> {
         self.reports(|side, at| {
             let used = if side == 1 && at == fits { 100 } else { 2_000 };
@@ -244,8 +219,6 @@ impl Lists {
         })
     }
 
-    /// The pair's request of `seed` over the two lists, every pair open,
-    /// with the snapshot its host gives.
     fn asks(&self, seed: u64, loads: Option<&Arc<LoadSnapshot>>) -> AsksPair<'_> {
         let [prefill, decode] = &self.members;
         let lists = PairLists {
@@ -279,16 +252,12 @@ impl Lists {
     }
 }
 
-/// The whole first decision of a pair's request at `now`, by the entry that
-/// issues its lease.
 fn pair_decided(engine: &InProcess, asks: &AsksPair<'_>, now: Instant) -> Decision {
     let decided = engine.decide_under(GatewayId::LOCAL, asks, now);
     let whole = decided.expect("an answer").whole();
     whole.expect("a whole decision").0.decision
 }
 
-/// The pair a decision names first: its prefill's place in the prefill
-/// list and its decode's place in the decode list.
 fn pair_of(decision: &Decision) -> (usize, usize) {
     let pick = decision.pick().expect("a pick");
     let first = pick.targets.first().expect("a target");
@@ -296,8 +265,7 @@ fn pair_of(decision: &Decision) -> (usize, usize) {
     (first.position as usize, pair.decode_position as usize)
 }
 
-/// What the sides' stages read since the last call: each row a side was
-/// asked about once, the prefills' first, in each list's order.
+/// Drain reads in list order, prefills first, collapsing adjacent duplicates after sorting.
 fn read_of(sides: &Sides) -> Vec<(Phase, u32, Option<f64>)> {
     let mut read = mem::take(&mut *sides.read.lock());
     read.sort_by_key(|&(side, place, _)| (side == Phase::Decode, place));
@@ -305,17 +273,12 @@ fn read_of(sides: &Sides) -> Vec<(Phase, u32, Option<f64>)> {
     read
 }
 
-/// What a side reads under [`Lists::stepped`] at its `base`, over `workers`
-/// workers.
 fn stepped_side(side: Phase, workers: u32, base: f64) -> Vec<(Phase, u32, Option<f64>)> {
     let value = |at| Some(base + f64::from(at));
     (0..workers).map(|at| (side, at, value(at))).collect()
 }
 
-/// Each side of a pair reads its own list's values, each at the worker's
-/// place in that side's list. The two lists here are of different lengths
-/// and state different values at the same places. The host hands the
-/// snapshot and no cell.
+/// Unequal lengths and distinct values at matching positions expose a swapped list.
 #[test]
 fn each_side_of_a_pair_reads_its_own_lists_values() {
     let sides = sides(&pair(HELD, READS, READS));
@@ -334,11 +297,7 @@ fn each_side_of_a_pair_reads_its_own_lists_values() {
     assert_eq!(converted, [1, 1], "one conversion a list for the snapshot");
 }
 
-/// A rule bounded by a named value keeps the decodes of a pair that the
-/// request fits: the pair's decode is the one decode whose report says so,
-/// at the entry that issues a lease and at the entry that issues none. The
-/// decode decided again behind that entry's first decision reads the
-/// snapshot of its own call, where another decode alone has room.
+/// With or without a lease, use the current call's snapshot, including on a lease-free retry.
 #[test]
 fn a_rule_bounded_by_a_named_value_keeps_the_decodes_the_request_fits() {
     let plain = r#"{"score":["least-requests"],"pick":"best"}"#;
@@ -367,9 +326,6 @@ fn a_rule_bounded_by_a_named_value_keeps_the_decodes_the_request_fits() {
     }
 }
 
-/// The stock scorer of costs reads a named signal on a pair's prefill side
-/// (`signal.<name>`): the prefill whose report states the least is the
-/// pair's, wherever it stands in its list.
 #[test]
 fn a_cost_term_of_a_named_signal_names_the_prefill_that_states_the_least() {
     let costed = r#"{"score":[{"least-cost":{"terms":{"signal.held":1},
@@ -394,10 +350,7 @@ fn a_cost_term_of_a_named_signal_names_the_prefill_that_states_the_least() {
     }
 }
 
-/// Each rank of a data-parallel decode that is a row of its own in the
-/// decode list reads its own rank's value. The two decodes here are the two
-/// ranks of one worker, and each pushes its records through the worker
-/// crate's own monitor, whose report of a row holds that rank alone.
+/// For ranks with separate decode rows on one engine, the monitor splits pushed values by rank.
 #[tokio::test]
 async fn each_rank_that_is_a_row_of_the_decode_list_reads_its_own_value() {
     let sides = sides(&pair(HELD, SEES, READS));
@@ -418,21 +371,13 @@ async fn each_rank_that_is_a_row_of_the_decode_list_reads_its_own_value() {
     );
 }
 
-/// What a polled engine of two ranks answers on its load route: both ranks
-/// in one answer, each stating `held` in tokens. The second rank's value
-/// was 200 ms old when the engine made the answer.
+/// The polled engine returns both ranks in one response. Rank 1's value is already 200 ms old.
 const TWO_RANKS: &str = r#"{"loads":[
     {"dp_rank":0,"values":[{"name":"held","unit":"tokens","value":5.0}]},
     {"dp_rank":1,"values":[{"name":"held","unit":"tokens","value":7.0,"age_ms":200}]}]}"#;
 
-/// Each rank of a polled data-parallel engine that is a row of its own
-/// reads its own rank's values, on a single request's list and on a pair's
-/// decode side. No rank pushes here: the worker crate's own monitor polls
-/// the engine's load route once for its two rank workers and publishes
-/// each the report of its one rank, which counts one rank and is read. The
-/// second rank's value states an age of its own and ends by it on both
-/// paths, counted from the report's sample instant, the monitor's read of
-/// the answer.
+/// One poll supplies a separate single-rank report for each row.
+/// Both paths add elapsed time since the monitor read the response to the value's reported age.
 #[tokio::test]
 async fn each_rank_row_of_a_polled_engine_reads_its_own_values() {
     let aged = r#""held":{"unit":"tokens","max_age_ms":500}"#;
@@ -469,12 +414,7 @@ async fn each_rank_row_of_a_polled_engine_reads_its_own_values() {
     }
 }
 
-/// The decode decided again reads the values of the snapshot of its own
-/// call, and none its pair's first decision read: here every worker's value
-/// moved between the two calls. That call asks no prefill stage, so
-/// nothing is read on the prefill side and the prefill list is asked
-/// nothing: its host hands new values of the two lists for the call, and
-/// the prefills' keeps no word behind it.
+/// A decode retry skips prefill stages. Fresh lists reveal any lookup of the prefill `ahead` entry.
 #[test]
 fn the_decode_decided_again_reads_the_snapshot_of_its_own_call() {
     let sides = sides(&pair(HELD, READS, READS));
@@ -508,10 +448,6 @@ fn the_decode_decided_again_reads_the_snapshot_of_its_own_call() {
     );
 }
 
-/// A side whose profile reads no signal is lent no cells, while the other
-/// side of the same pair reads its list's values: the prefill side alone
-/// under the first document here, and the decode side alone under the
-/// second.
 #[test]
 fn a_side_that_reads_no_signal_is_lent_no_cells() {
     for (prefill, decode, reads, base) in [
@@ -531,10 +467,6 @@ fn a_side_that_reads_no_signal_is_lent_no_cells() {
     }
 }
 
-/// Under no snapshot every worker of both sides reads no value, and the
-/// pair is still decided. Cells a caller put on the request are read by
-/// neither side: they are by the caller's own positions, here a value at
-/// every place, and each side reads what the snapshot states.
 #[test]
 fn under_no_snapshot_both_sides_read_no_value_and_the_pair_is_decided() {
     let sides = sides(&pair(HELD, READS, READS));
@@ -559,10 +491,7 @@ fn under_no_snapshot_both_sides_read_no_value_and_the_pair_is_decided() {
     assert_eq!(read_of(&sides), both);
 }
 
-/// A list's word is of the model and the phase it was first asked for, and
-/// a decision of another phase asks the document. Under a document whose
-/// decode side alone reads a signal, one list asked for both phases answers
-/// each by that phase's profile, whichever phase is asked first.
+/// The cached word applies to the first model and phase only. Other phases consult the spec.
 #[test]
 fn a_lists_word_is_of_the_phase_it_was_first_asked_for() {
     let sides = sides(&pair(HELD, SEES, READS));
@@ -581,8 +510,6 @@ fn a_lists_word_is_of_the_phase_it_was_first_asked_for() {
     }
 }
 
-/// [`pair`]'s document whose one binding names the admission `batch`: on,
-/// under one rate limit of its own.
 fn admitted_pair(signals: &str, prefill: &str, decode: &str) -> String {
     let named = r#""admissions":{"batch":{"rate_limits":[
             {"by":"admission","requests_per_minute":600}]}},
@@ -590,21 +517,14 @@ fn admitted_pair(signals: &str, prefill: &str, decode: &str) -> String {
     pair(signals, prefill, decode).replacen(r#""bindings":[{"#, named, 1)
 }
 
-/// Whether the list at `side` of `lists`, the prefills' at 0 and the
-/// decodes' at 1, has kept its words of a model ahead of a decision, as it
-/// stands now. A list that a decision asks for its signal cells keeps them
-/// at that first asking.
+/// The first request for a list's signal cells initializes its `ahead` entry.
 fn kept_ahead(engine: &InProcess, lists: &Lists, side: usize) -> bool {
     let members = engine.members_of(lists.members[side].lent());
     members.ahead.get().is_some()
 }
 
-/// A pair under a document that names an admission that is on asks its
-/// lists for their signal cells where a stage of the document reads a named
-/// signal, and under no other document. Where no stage reads one, neither
-/// list keeps a word ahead behind the pair's decision, and no side's stage
-/// sees a cell. Where the decode side reads one, each list keeps its word
-/// and the decode side reads its own list's values, as under no admission.
+/// With admission on, neither list caches a word here unless a stage reads a named signal.
+/// When only decode reads one, both lists cache their words.
 #[test]
 fn a_pair_under_an_admission_asks_its_lists_for_cells_under_a_signal_alone() {
     let unread = sides(&admitted_pair("", SEES, SEES));

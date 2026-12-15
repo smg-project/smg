@@ -1,33 +1,30 @@
-//! The cases of the two warnings a document gets at its start: for a hash
-//! ring that no request of its binding can key
-//! ([`InForce::warn_of_keyless_rings`]), and for an estimate of a request's
-//! uncached tokens that its view reads at 256 block hashes or fewer
-//! ([`InForce::warn_of_estimate_depth`]). The engine says each where it
-//! takes the document, and a document that is checked and not taken says
-//! none. The rule of the second has its rows beside the load limit that
-//! reads the estimate.
+//! The engine emits each applicable warning once when it takes a spec, including through
+//! the store. Validation alone is silent. Hosts that start no engine can explicitly call
+//! `InProcess::warn_of_start`.
+//! The ring warning lists binding positions, including rings used only by a pair side,
+//! shadow or canary. The depth warning requires a match or load limit that uses the
+//! uncached-token estimate and a depth of at most 256 block hashes. The load limit tests
+//! cover the boundary. See `hold::tests::put_out` for `preemptible` queues with no higher
+//! queue acting on them.
 
 use std::{collections::BTreeMap, fmt};
 
 use super::*;
 use crate::{
-    document::spec::{Bounds, CanarySpec, ConsistentHashParams, ScoreStage, ShadowSpec},
+    document::spec::{Bounds, CanarySpec, ConsistentHashParams, Match, ScoreStage, ShadowSpec},
     engine::{
         framework::admission::edges::tests::logged,
         in_process::policy_labels::{PolicyLabelHost, PolicyLabels},
-        view::Phase,
     },
     stages::registry::StageRegistry,
     store::MemoryStore,
 };
 
-/// A document under the generation `number` that gets both warnings: its
-/// one binding names no source of a key for its ring, and matches by a
-/// request's estimated uncached tokens under a view of the default depth.
+/// The keyless ring and the uncached-token match at default depth trigger both warnings.
 fn both(number: u64) -> PolicySpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = number;
-    document.bindings[0].routing_key = None;
+    document.view.routing_key = None;
     document.bindings[0].matcher.uncached_tokens = Some(Bounds {
         min: Some(1),
         max: None,
@@ -35,45 +32,25 @@ fn both(number: u64) -> PolicySpec {
     document
 }
 
-/// The catalog of a host whose placing calls take a request's estimate:
-/// under it a binding may match by that estimate.
+/// Placing calls supply the estimate, so bindings may match on it.
 fn estimating() -> StageRegistry {
     StageRegistry::builtin().asking_by_placing_calls()
 }
 
-/// How many lines of `said` hold each warning: the ring's, then the
-/// estimate's.
 fn each_warned(said: &str) -> [usize; 2] {
     let lines = |words: &str| said.lines().filter(|line| line.contains(words)).count();
     [
-        lines("names no source of a routing key"),
+        lines("reads no source of a routing key"),
         lines("estimated uncached tokens"),
     ]
 }
 
-/// A document is warned of once at its start where a binding names no
-/// source of a routing key and a profile it names scores by a
-/// `consistent-hash` stage with no `prefix_tokens`: no request of that
-/// binding carries a key, and the stage scores every worker 0 for a request
-/// with none. The warning names each such binding by its place. A document
-/// put in force is warned of as the first is, and so is one a store
-/// applies: a store's engine takes it by the same call.
-///
-/// Each arm of the rule has its row. A binding of the encode phase alone
-/// counts: under one profile its request stands alone, keyed by the
-/// binding's own sources. So does a pair's side, and a ring that a shadow
-/// or a canary alone names: a shadow by name and by side, a canary by its
-/// `profile` and by its `profiles`.
-///
-/// Other documents get none. The presets name their sources as they
-/// stand, a pair of them too. A ring with `prefix_tokens` keys a request
-/// with no key by its prefix. And the ring on the encode side of an `epd`
-/// binding places an item by the item's content, whatever keys the
-/// request.
+/// A ring with neither a routing key source nor `prefix_tokens` scores every worker zero.
+/// An `epd` encoder keys by item content instead and gets no warning.
 #[test]
-fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
+fn a_ring_whose_requests_have_no_key_source_is_warned_of_at_its_start() {
     let warned = |said: &str| {
-        let of_ring = |line: &&str| line.contains("names no source of a routing key");
+        let of_ring = |line: &&str| line.contains("reads no source of a routing key");
         said.lines().filter(of_ring).count()
     };
     let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
@@ -84,7 +61,7 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
     let started = |document: PolicySpec| logged(|| _ = InProcess::new(checked(document, 1)));
     let keyless = || {
         let mut document = preset("consistent_hashing");
-        document.bindings[0].routing_key = None;
+        document.view.routing_key = None;
         document
     };
 
@@ -106,16 +83,16 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
         applied.expect("a number above the standing one");
     });
     assert_eq!(warned(&said), 1, "a document a store applies: {said}");
-    let mut encodes = keyless();
-    encodes.bindings[0].matcher.phase = vec![Phase::Encode];
-    assert_eq!(warned(&started(encodes)), 1, "a lone encode request");
     let pair = |prefill| PolicySpec::pair_presets(prefill, "round_robin").expect("two presets");
     let mut sided = pair("consistent_hashing");
-    assert_eq!(warned(&started(sided.clone())), 0, "a pair's own sources");
-    sided.bindings[0].routing_key = None;
+    assert_eq!(
+        warned(&started(sided.clone())),
+        0,
+        "the pair preset's sources"
+    );
+    sided.view.routing_key = None;
     assert_eq!(warned(&started(sided)), 1, "a pair's prefill side");
 
-    // A ring that a shadow or a canary alone names.
     let ringed = |mut document: PolicySpec| {
         let ring = preset("consistent_hashing").profiles.into_values().next();
         let ring = ring.expect("the preset's profile");
@@ -123,9 +100,8 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
         document
     };
     let under = |side: &str| BTreeMap::from([(side.to_owned(), "ring".to_owned())]);
-    let canary = |profile: &str, profiles| CanarySpec {
-        profile: profile.to_owned(),
-        profiles,
+    let canary = |profile: &str| CanarySpec {
+        profile: profile.into(),
         percent: Some(10),
         tenants: Vec::new(),
         header: None,
@@ -137,15 +113,8 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
     shadowed.bindings[0].shadow = Some(ShadowSpec::Sides(under("prefill")));
     assert_eq!(warned(&started(shadowed)), 1, "the ring of a side's shadow");
     let mut drawn = ringed(preset("round_robin"));
-    drawn.bindings[0].canary = Some(canary("ring", BTreeMap::new()));
+    drawn.bindings[0].canary = Some(canary("ring"));
     assert_eq!(warned(&started(drawn)), 1, "a canary's ring");
-    let mut drawn = ringed(preset("round_robin"));
-    drawn.bindings[0].canary = Some(canary("", under("single")));
-    assert_eq!(
-        warned(&started(drawn)),
-        1,
-        "the ring a canary's profiles name"
-    );
 
     for stock in ["consistent_hashing", "prefix_hash", "round_robin"] {
         assert_eq!(warned(&started(preset(stock))), 0, "{stock} as it stands");
@@ -160,20 +129,15 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
     assert_eq!(warned(&started(by_prefix)), 0, "a ring keyed by a prefix");
     let encode_side = PolicySpec::epd_presets("consistent_hashing", "round_robin", "round_robin");
     let encode_side = encode_side.expect("three presets");
-    assert!(encode_side.bindings[0].routing_key.is_none(), "no source");
+    assert!(encode_side.view.routing_key.is_none(), "no source");
     assert_eq!(warned(&started(encode_side)), 0, "an encode side's ring");
 }
 
-/// The document of both warnings as a host checks it, under the generation
-/// `number`.
 fn checked(number: u64) -> AppliedSpec {
     let applied = AppliedSpec::validate_in(&both(number), &estimating(), &[]);
     applied.expect("the document validates")
 }
 
-/// A host's start says each warning of its document once. The document's
-/// check says none: the engine says both where it takes the checked
-/// document. A document put in force says each once the same way.
 #[test]
 fn a_start_says_each_warning_of_its_document_once() {
     let mut taken = None;
@@ -193,19 +157,13 @@ fn a_start_says_each_warning_of_its_document_once() {
     assert_eq!(each_warned(&said), [1, 1], "put in force: {said}");
 }
 
-/// The rows of `said` that hold one of the two warnings, each behind its
-/// clock.
 fn warning_rows(said: &str) -> Vec<&str> {
     let ours = said.lines().filter(|line| each_warned(line) != [0, 0]);
     ours.map(|line| line.split_once(" WARN ").map_or(line, |(_, row)| row))
         .collect()
 }
 
-/// The engine's own door says each warning for a host that checks a
-/// document and starts no engine, once where the document earns it
-/// ([`InProcess::warn_of_start`]). It reads a checked document as a start
-/// reads the one it takes: for each stock preset and for the documents of
-/// these cases, the door's rows are the start's, word for word.
+/// After stripping timestamps, the ring and estimate warnings must match startup verbatim.
 #[test]
 fn the_engines_door_says_of_a_checked_document_what_a_start_says() {
     let earned = checked(1);
@@ -216,7 +174,7 @@ fn the_engines_door_says_of_a_checked_document_what_a_start_says() {
     let preset = |name| PolicySpec::preset(name).expect("a built-in preset");
     let presets = crate::document::PRESETS.map(preset);
     let mut keyless = preset("consistent_hashing");
-    keyless.bindings[0].routing_key = None;
+    keyless.view.routing_key = None;
     let both = both(1);
     let held = presets.iter().chain([&keyless]).map(|held| (held, &stock));
     let mut rows = 0;
@@ -231,11 +189,7 @@ fn the_engines_door_says_of_a_checked_document_what_a_start_says() {
     assert_eq!(rows, 3, "the keyless ring's row and the two of both");
 }
 
-/// A spec that a controller pushes says no warning at its pass. A
-/// controller pushes its standing spec at every session: the pass finds the
-/// document that the engine runs, nothing is put in force, and the log holds
-/// neither warning. The pass of a spec that differs says none either: the
-/// engine says each once where it takes that spec.
+/// The controller resends its current spec each session. Checking a push emits neither warning.
 #[cfg(feature = "follower")]
 #[test]
 fn a_pushed_spec_says_no_warning_at_its_pass() {
@@ -264,8 +218,6 @@ fn a_pushed_spec_says_no_warning_at_its_pass() {
     assert_eq!(each_warned(&said), [1, 1], "where it is taken: {said}");
 }
 
-/// A host of policy labels whose every build is the document of both
-/// warnings, under the number asked.
 struct Unchanged;
 
 impl PolicyLabelHost for Unchanged {
@@ -287,9 +239,6 @@ impl PolicyLabelHost for Unchanged {
     fn stale(&self, _: Option<PolicySpec>, _: &dyn fmt::Display) {}
 }
 
-/// A spec built for a worker's policy label that says what the standing
-/// one says is checked by its host and dropped: nothing is put in force,
-/// and the log holds neither warning.
 #[test]
 fn a_labels_spec_that_says_what_stands_says_no_warning() {
     let engine = InProcess::new(checked(1));
@@ -299,4 +248,246 @@ fn a_labels_spec_that_says_what_stands_says_no_warning() {
     assert!(!put, "nothing is put in force");
     assert_eq!(engine.spec().generation(), 1, "the standing one stays");
     assert_eq!(each_warned(&said), [0, 0], "a spec that stands: {said}");
+}
+
+/// The warning names the first earlier `single` that can decline a pair for a shared model.
+#[test]
+fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
+    let warned = |said: &str| {
+        let of_order = |line: &&str| line.contains("stands behind a binding of the single plan");
+        said.lines().filter(of_order).count()
+    };
+    let started = |document: &PolicySpec| {
+        let checked = AppliedSpec::validate(document).expect("the document validates");
+        logged(|| _ = InProcess::new(checked))
+    };
+    let ordered = |mut sided: PolicySpec, model: &str, ahead: bool| {
+        let one = PolicySpec::preset("random").expect("a built-in preset");
+        sided.profiles.extend(one.profiles);
+        let mut single = one.bindings.into_iter().next().expect("its binding");
+        model.clone_into(&mut single.matcher.model);
+        "pd/*".clone_into(&mut sided.bindings[0].matcher.model);
+        sided.bindings.insert(usize::from(!ahead), single);
+        sided
+    };
+    let pair = || PolicySpec::pair_presets("round_robin", "round_robin").expect("two presets");
+    let epd = || {
+        let sided = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+        sided.expect("three presets")
+    };
+
+    let said = started(&ordered(pair(), "*", true));
+    assert_eq!(warned(&said), 1, "once: {said}");
+    let cure = "write the pair's bindings first";
+    for stated in ["WARN", "generation=1", "bindings=1 behind 0", cure] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
+    let said = started(&ordered(epd(), "pd/small", true));
+    assert_eq!(warned(&said), 1, "an epd binding, one model shared: {said}");
+
+    let mut two = ordered(pair(), "chat-*", true);
+    let mut every = two.bindings[0].clone();
+    "*".clone_into(&mut every.matcher.model);
+    two.bindings.insert(1, every);
+    let mut second = two.bindings[2].clone();
+    "pe/*".clone_into(&mut second.matcher.model);
+    two.bindings.push(second);
+    let said = started(&two);
+    assert_eq!(warned(&said), 1, "one row for the document: {said}");
+    assert!(said.contains("bindings=2 behind 1, 3 behind 1"), "{said}");
+
+    let said = started(&ordered(pair(), "*", false));
+    assert_eq!(warned(&said), 0, "the pair's binding first: {said}");
+    let said = started(&ordered(pair(), "chat-*", true));
+    assert_eq!(warned(&said), 0, "no model shared: {said}");
+    assert_eq!(warned(&started(&pair())), 0, "a pair's binding alone");
+}
+
+const PAIR: bool = true;
+const SINGLE: bool = false;
+
+/// A `pd-pair` binding where `order` says `PAIR`, else a `single` one, each of its model.
+fn ordered(order: &[(bool, &str)]) -> PolicySpec {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("two presets");
+    let one = PolicySpec::preset("random").expect("a built-in preset");
+    document.profiles.extend(one.profiles);
+    let pair = document.bindings.remove(0);
+    let single = one.bindings.into_iter().next().expect("its binding");
+    for &(sided, model) in order {
+        let mut binding = if sided { pair.clone() } else { single.clone() };
+        model.clone_into(&mut binding.matcher.model);
+        document.bindings.push(binding);
+    }
+    document
+}
+
+/// The one row the engine says at its start of the warning whose line holds `words`.
+fn row_of(document: &PolicySpec, words: &str) -> String {
+    let checked = AppliedSpec::validate(document).expect("the document validates");
+    let said = logged(|| _ = InProcess::new(checked));
+    let rows: Vec<&str> = said.lines().filter(|line| line.contains(words)).collect();
+    assert!(rows.len() <= 1, "one row at the most: {said}");
+    rows.concat()
+}
+
+#[test]
+fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
+    let row =
+        |document: &PolicySpec| row_of(document, "stands behind a binding of the single plan");
+
+    let said = row(&ordered(&[(PAIR, "m"), (SINGLE, "m"), (PAIR, "*")]));
+    assert_eq!(said, "", "every pair of the shared model is taken ahead");
+    let said = row(&ordered(&[
+        (PAIR, "pd/*"),
+        (SINGLE, "*"),
+        (PAIR, "pd/small"),
+    ]));
+    assert_eq!(said, "", "every pair of the binding behind is taken ahead");
+
+    let said = row(&ordered(&[(SINGLE, "a"), (SINGLE, "*")]));
+    assert_eq!(said, "", "single bindings alone");
+    let said = row(&ordered(&[(PAIR, "m"), (SINGLE, "m"), (SINGLE, "*")]));
+    assert_eq!(said, "", "every pair's binding first");
+
+    let said = row(&ordered(&[(SINGLE, "m"), (PAIR, "m")]));
+    assert!(said.contains("bindings=1 behind 0"), "{said}");
+    // Models outside `a*` still reach the single binding first.
+    let said = row(&ordered(&[(PAIR, "a*"), (SINGLE, "*"), (PAIR, "*")]));
+    assert!(said.contains("bindings=2 behind 1"), "{said}");
+    let said = row(&ordered(&[(SINGLE, "*"), (SINGLE, "m"), (PAIR, "m")]));
+    assert!(said.contains("bindings=2 behind 0"), "{said}");
+    // `ab*` shields `abc` but leaves `ax` exposed to the single binding.
+    let said = row(&ordered(&[
+        (PAIR, "ab*"),
+        (SINGLE, "a*"),
+        (PAIR, "abc"),
+        (PAIR, "ax"),
+    ]));
+    assert!(said.contains("bindings=3 behind 1"), "{said}");
+    let said = row(&ordered(&[
+        (PAIR, "*-a"),
+        (PAIR, "*-b"),
+        (SINGLE, "*-a"),
+        (SINGLE, "*-b"),
+        (PAIR, "x-*"),
+        (PAIR, "y-*"),
+    ]));
+    assert_eq!(said, "", "each single binding is shielded");
+
+    // Matching on a request fact leaves some pairs of `m` uncovered, so validation fails here.
+    let mut asking = ordered(&[(PAIR, "m"), (SINGLE, "m"), (PAIR, "*")]);
+    asking.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(4_096),
+        max: None,
+    });
+    let refused = AppliedSpec::validate(&asking).expect_err("a single binding behind it");
+    assert!(
+        refused.to_string().contains("bindings[1].plan"),
+        "{refused}"
+    );
+}
+
+/// The warning names the first binding of the plan ahead that asks nothing of a request and names
+/// every model of the binding behind.
+#[test]
+fn a_binding_an_earlier_one_hides_is_warned_of_at_its_start() {
+    let row = |document: &PolicySpec| row_of(document, "stands behind one of its plan");
+
+    let said = row(&ordered(&[(SINGLE, "*"), (SINGLE, "m")]));
+    let cure = "write it first or remove it";
+    for stated in ["WARN", "generation=1", "bindings=1 behind 0", cure] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
+    let said = row(&ordered(&[
+        (SINGLE, "*-b"),
+        (SINGLE, "a*"),
+        (SINGLE, "*"),
+        (SINGLE, "abc"),
+        (SINGLE, "x-b"),
+    ]));
+    assert!(said.contains("bindings=3 behind 1, 4 behind 0"), "{said}");
+    let said = row(&ordered(&[
+        (SINGLE, "m"),
+        (PAIR, "pd/*"),
+        (PAIR, "pd/small"),
+    ]));
+    assert!(
+        said.contains("bindings=2 behind 1"),
+        "a pair's binding: {said}"
+    );
+    let mut every = ordered(&[(SINGLE, "m"), (SINGLE, "a*")]);
+    let mut empty = every.bindings[0].clone();
+    empty.matcher = Match::default();
+    every.bindings.insert(0, empty);
+    let said = row(&every);
+    assert!(
+        said.contains("bindings=1 behind 0, 2 behind 0"),
+        "behind `match: {{}}`: {said}"
+    );
+
+    let said = row(&ordered(&[
+        (SINGLE, "m"),
+        (SINGLE, "ab*"),
+        (SINGLE, "a*"),
+        (SINGLE, "*-b"),
+        (SINGLE, "*"),
+    ]));
+    assert_eq!(said, "", "each takes a model no binding ahead names");
+    let said = row(&ordered(&[(PAIR, "*"), (SINGLE, "*")]));
+    assert_eq!(said, "", "a single request passes over a pair's binding");
+    let mut asking = ordered(&[(SINGLE, "*"), (SINGLE, "m")]);
+    asking.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(4_096),
+        max: None,
+    });
+    assert_eq!(
+        row(&asking),
+        "",
+        "the smaller prompts of `m` reach the binding behind"
+    );
+}
+
+/// The warning lists only priorities above every cap. A spec that neither sets nor reads
+/// priorities has no priority table.
+#[test]
+fn the_values_above_every_cap_are_warned_of_at_the_start() {
+    let warned = |said: &str| {
+        let of_values = |line: &&str| line.contains("no request can claim these values");
+        said.lines().filter(of_values).count()
+    };
+    let started = |more: &str| {
+        let written = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"p":{{"pick":"random"}}}}{more}}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&written).expect("a well-formed document");
+        let host = StageRegistry::builtin().stating_tenants();
+        let checked = AppliedSpec::validate_in(&document, &host, &[]);
+        let checked = checked.expect("the document validates");
+        logged(|| _ = InProcess::new(checked))
+    };
+    let table =
+        r#","view":{"priority":{"default":4,"values":{"base":4,"team":5,"rush":6,"top":7}}}"#;
+    let capped = r#","tenants":{"*":{"max_priority":5},"acme":{"max_priority":-1}}"#;
+    let said = started(&format!("{table}{capped}"));
+    assert_eq!(warned(&said), 1, "once: {said}");
+    for stated in ["WARN", "generation=1", "rush (6), top (7)"] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
+    assert!(
+        !said.contains("team (5)") && !said.contains("base (4)"),
+        "{said}"
+    );
+    let reached = r#","tenants":{"acme":{"max_priority":7}}"#;
+    assert_eq!(warned(&started(&format!("{table}{reached}"))), 0);
+    // On the default table, a priority without a cap leaves `interactive` unreachable too.
+    let said = started(r#","tenants":{"acme":{"max_priority":100}}"#);
+    assert!(said.contains("values=system (200)"), "{said}");
+    let said = started(r#","tenants":{"acme":{"priority":-5}}"#);
+    assert!(
+        said.contains("values=interactive (100), system (200)"),
+        "{said}"
+    );
+    assert_eq!(warned(&started(r#","tenants":{"acme":{}}"#)), 0);
+    assert_eq!(warned(&started("")), 0);
 }

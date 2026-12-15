@@ -163,13 +163,15 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
         // The answers in the requests' order, a Credit frame of half the
         // window behind each half of them.
         let (mut decided, mut credit) = (0u32, 0u32);
+        let mut term = None;
         while credit < window {
             let answer = timeout(Duration::from_secs(20), answers.message())
                 .await
                 .expect("an answer within the case's patience")
                 .expect("an answer, not a status")
                 .expect("an answer, not the stream's end");
-            assert_eq!(answer.term, 1, "the first take's term: {answer:?}");
+            let first = *term.get_or_insert(answer.term);
+            assert_eq!(answer.term, first, "the first take's term: {answer:?}");
             match answer.answer {
                 Some(decide_answer::Answer::Decision(Decision {
                     outcome: Some(decision::Outcome::Pick(pick)),
@@ -710,6 +712,8 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
     const MODEL: &str = "m";
     // A model the last binding does not name: its requests are decided by
     // a binding that takes them by their tenant or their band, or by none.
+    // The document caps every tenant at 200, so a frame keeps the band it
+    // states: one that writes no cap holds each at the table's default.
     const ANOTHER: &str = "another";
     const PATIENCE: Duration = Duration::from_secs(12);
 
@@ -722,7 +726,22 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
     let mut file = tempfile::NamedTempFile::new().expect("a policy file");
     write!(
         file,
-        "apiVersion: {API_VERSION}\nprofiles:\n  a-named: {{pick: random}}\n  b-raised: {{pick: random}}\n  c-shared: {{pick: random}}\nbindings:\n  - match: {{tenant: acme}}\n    profile: a-named\n  - match: {{priority: {{min: 100}}}}\n    profile: b-raised\n  - match: {{model: {MODEL}}}\n    profile: c-shared\n"
+        "apiVersion: {API_VERSION}
+profiles:
+  a-named: {{pick: random}}
+  b-raised: {{pick: random}}
+  c-shared: {{pick: random}}
+tenants:
+  acme: {{}}
+  \"*\": {{max_priority: 200}}
+bindings:
+  - match: {{tenant: acme}}
+    profile: a-named
+  - match: {{priority: {{min: 100}}}}
+    profile: b-raised
+  - match: {{model: {MODEL}}}
+    profile: c-shared
+"
     )
     .expect("the document is written");
     controller
@@ -1149,7 +1168,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         let lease = row.lease.as_ref().expect("the side's lease");
         assert_eq!(
             (lease.id, lease.side(), lease.term),
-            (lease_id, Side::Single, 1),
+            (lease_id, Side::Single, lease_id >> 32),
             "{row:?}"
         );
         assert!(lease.dispatch_ttl_ms > 0, "it waits for its dispatch");

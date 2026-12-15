@@ -65,6 +65,10 @@ pub type TrtllmClient = Client<TrtllmProtocol>;
 /// The per-request output stream for the TensorRT-LLM connector.
 pub type TrtllmStream = RequestStream<TrtllmProtocol>;
 
+/// Run for a submit's caller once the request's frame is queued for the input
+/// writer, past every refusal of the client: a refused request never runs it.
+pub type AtSend<'a> = &'a mut (dyn FnMut() + Send);
+
 /// Per-request output channels are unbounded on purpose. The dispatcher fans
 /// one engine tick out to every request in it while holding the registry lock,
 /// so a bounded channel would let one slow consumer stall delivery for every
@@ -909,31 +913,36 @@ impl<P: EngineProtocol> ClientInner<P> {
             .await
     }
 
-    /// Admit an Add and transfer the frame to the writer. A managed owner can
-    /// take the output stream as soon as the frame is queued.
+    /// Admit an Add and transfer the frame to the writer, running `at_send`
+    /// once the frame is queued for it. A managed owner can take the output stream
+    /// as soon as the frame is queued.
     async fn send_add_to_engine(
         &self,
         engine_id: &EngineId,
         payload: Vec<u8>,
         aux_frames: Vec<Bytes>,
         owned_queue: bool,
+        at_send: AtSend<'_>,
     ) -> Result<()> {
         let bytes = aux_frames.iter().fold(payload.len(), |total, frame| {
             total.saturating_add(frame.len())
         });
         self.admit_add(bytes)?;
         if owned_queue {
-            return self.queue_frame(
+            self.queue_frame(
                 engine_id,
                 P::add_frame(),
                 payload,
                 aux_frames,
                 None,
                 Some(bytes),
-            );
+            )?;
+            at_send();
+            return Ok(());
         }
-        self.send_frame(engine_id, P::add_frame(), payload, aux_frames, Some(bytes))
-            .await
+        let done = self.queue_write(engine_id, P::add_frame(), payload, aux_frames, Some(bytes))?;
+        at_send();
+        self.await_writes([done]).await
     }
 
     /// Admit an add-request of `bytes` to the input queue. Free while the
@@ -1789,6 +1798,25 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_inner(request, extra_aux_frames, false).await
     }
 
+    /// [`submit_with_aux`](Self::submit_with_aux) running `at_send` once
+    /// the request's frame is queued for the input writer: a request refused
+    /// here before that never runs it.
+    pub async fn submit_with_aux_at_send(
+        &self,
+        request: P::Request,
+        extra_aux_frames: Vec<Bytes>,
+        at_send: AtSend<'_>,
+    ) -> Result<RequestStream<P>> {
+        self.submit_encoded(
+            request,
+            extra_aux_frames,
+            false,
+            at_send,
+            |req, layout, _| P::encode_add(req, layout),
+        )
+        .await
+    }
+
     /// Ordinary submission waits for socket admission. A managed owner instead
     /// takes the queued frame and its output registration together, without an
     /// await between enqueue and handoff: a send window cannot roll back native
@@ -1799,9 +1827,14 @@ impl<P: EngineProtocol> Client<P> {
         extra_aux_frames: Vec<Bytes>,
         owned_queue: bool,
     ) -> Result<RequestStream<P>> {
-        self.submit_encoded(request, extra_aux_frames, owned_queue, |req, layout, _| {
-            P::encode_add(req, layout)
-        })
+        let at_send = &mut || ();
+        self.submit_encoded(
+            request,
+            extra_aux_frames,
+            owned_queue,
+            at_send,
+            |req, layout, _| P::encode_add(req, layout),
+        )
         .await
     }
 
@@ -1810,6 +1843,7 @@ impl<P: EngineProtocol> Client<P> {
         request: P::Request,
         extra_aux_frames: Vec<Bytes>,
         owned_queue: bool,
+        at_send: AtSend<'_>,
         encode: impl FnOnce(&P::Request, &P::Layout, &ConnectedEngine) -> Result<(Vec<u8>, Vec<Bytes>)>,
     ) -> Result<RequestStream<P>> {
         P::validate(&request)?;
@@ -1880,7 +1914,7 @@ impl<P: EngineProtocol> Client<P> {
         aux_frames.extend(extra_aux_frames);
         if let Err(error) = self
             .inner
-            .send_add_to_engine(&guard.engine_id, payload, aux_frames, owned_queue)
+            .send_add_to_engine(&guard.engine_id, payload, aux_frames, owned_queue, at_send)
             .await
         {
             // A frame the engine has not accepted is still queued for it: the
@@ -1958,13 +1992,30 @@ impl<P: EngineProtocol> Client<P> {
         payload: Vec<u8>,
         aux_frames: Vec<Bytes>,
     ) -> Result<()> {
+        self.send_typed_at_send(engine_id, request_type, payload, aux_frames, &mut || ())
+            .await
+    }
+
+    /// [`send_typed`](Self::send_typed) running `at_send` once the
+    /// frame is queued for the input writer: a frame refused here before that
+    /// never runs it.
+    pub async fn send_typed_at_send(
+        &self,
+        engine_id: &EngineId,
+        request_type: Bytes,
+        payload: Vec<u8>,
+        aux_frames: Vec<Bytes>,
+        at_send: AtSend<'_>,
+    ) -> Result<()> {
         let bytes = aux_frames.iter().fold(payload.len(), |total, frame| {
             total.saturating_add(frame.len())
         });
         self.inner.admit_add(bytes)?;
-        self.inner
-            .send_frame(engine_id, request_type, payload, aux_frames, Some(bytes))
-            .await
+        let done =
+            self.inner
+                .queue_write(engine_id, request_type, payload, aux_frames, Some(bytes))?;
+        at_send();
+        self.inner.await_writes([done]).await
     }
 }
 
@@ -1975,7 +2026,19 @@ impl Client<TokenSpeedProtocol> {
         request: <TokenSpeedProtocol as EngineProtocol>::Request,
         session_id: &str,
     ) -> Result<TokenSpeedStream> {
-        self.submit_encoded(request, Vec::new(), false, |req, _, engine| {
+        self.submit_with_cache_session_at_send(request, session_id, &mut || ())
+            .await
+    }
+
+    /// [`submit_with_cache_session`](Self::submit_with_cache_session) running
+    /// `at_send` once the request's frame is queued for the input writer.
+    pub async fn submit_with_cache_session_at_send(
+        &self,
+        request: <TokenSpeedProtocol as EngineProtocol>::Request,
+        session_id: &str,
+        at_send: AtSend<'_>,
+    ) -> Result<TokenSpeedStream> {
+        self.submit_encoded(request, Vec::new(), false, at_send, |req, _, engine| {
             if !TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response) {
                 return Err(Error::UnsupportedField {
                     context: "the connected TokenSpeed engine's declared request layout",

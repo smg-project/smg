@@ -1,9 +1,5 @@
-//! The id a pair's request states to Grand Central on the pair route. The
-//! engine is stated the body's own id, as the regular route states it, and
-//! derives the request's key of it by its document's rule. The first
-//! case's gateway starts the engine by its own start, under a supplied
-//! document. The others stand with the sticky override on, under the
-//! document the gateway's settings make or one that keeps the lineage.
+//! As on the regular route, the pair route passes the body's ID to Grand Central.
+//! The spec determines the key. Retained decisions are indexed by the stated ID.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -36,23 +32,19 @@ use crate::{
     tenant::TenantKey,
 };
 
-// ---- under a supplied spec -----------------------------------------------------------------
+// The stage registry and the supplied spec must use the same scorer name.
 
-/// The case's stage, as its table and its document name it.
 const STAGE: &str = "notes-the-key";
 
 /// The id the first case's body states: a conversation's second turn.
 const OWN_ID: &str = "conversation-1_t2";
 
-/// What a prefill engine answers a pair that goes out prefill first.
 const PREFILL_ANSWER: &str =
     r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#;
 
-/// What a decode engine answers a chat.
 const CHAT_ANSWER: &str = r#"{"object":"chat.completion"}"#;
 
-/// What the scorer and the prefill's server said, in the order they said
-/// it.
+/// Scorer and server observations in order.
 pub(super) type Said = Arc<Mutex<Vec<String>>>;
 
 pub(super) fn say(said: &Said, word: impl Into<String>) {
@@ -60,14 +52,11 @@ pub(super) fn say(said: &Said, word: impl Into<String>) {
     said.push(word.into());
 }
 
-/// The word [`NotesKey`] writes down for a request keyed by `key`.
 fn keyed_by(key: &str) -> String {
     format!("key {}", fingerprint(key.as_bytes()))
 }
 
-/// A scorer that writes down the fingerprint of each request's key, as the
-/// engine derived the key of the id it was stated. A request with no key
-/// reads zero.
+/// The engine reports a zero hash for a missing key.
 #[derive(Debug)]
 struct NotesKey(Said);
 
@@ -91,15 +80,9 @@ impl Scorer for NotesKey {
     }
 }
 
-/// A pair router of a gateway that runs Grand Central under a supplied
-/// document, and the load monitor its engine reads. The document is the
-/// stock pair document with four things of the case's own: its bindings
-/// read a request's key from the body's own id alone and take no lineage
-/// off, [`STAGE`] alone ranks the decode side, the decode is picked behind
-/// the prefill, and the engine keeps every decision an id names. The
-/// gateway's sticky override is off, so the route derives no key of the
-/// id: beside that override the gateway's start takes a supplied document
-/// only where it is the one the flags make.
+/// With the sticky override off, the route derives no key from the ID. The engine needs
+/// the ID itself. This spec uses the full ID alone, including the turn, and retains every
+/// decision named by an ID.
 fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
@@ -110,18 +93,14 @@ fn pair_router_keyed_by_id(stages: &StageRegistry) -> (PDRouter, WorkerMonitor) 
     side.pick = "best".into();
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.explain.sample = 1;
-    for binding in &mut document.bindings {
-        let mut source = KeySourceSpec::default();
-        source.rid = true;
-        binding.routing_key = Some(RoutingKeySpec::of(vec![source]));
-    }
+    let mut source = KeySourceSpec::default();
+    source.rid = true;
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     pair_router_under(document, Some(stages))
 }
 
-/// A pair router of a gateway that runs Grand Central under the supplied
-/// `document`, and the load monitor its engine reads. The gateway's own
-/// start checks the document and starts the engine, over `stages` or over
-/// the gateway's own table.
+/// Use gateway startup validation with `stages` or the default table. The engine reads the
+/// returned load monitor.
 pub(super) fn pair_router_under(
     document: PolicySpec,
     stages: Option<&StageRegistry>,
@@ -159,8 +138,6 @@ pub(super) fn pair_router_under(
     (router, monitor)
 }
 
-/// A server that answers `reply`, and writes `word` down for each request
-/// where it is given one.
 async fn spawn_answering(said: &Said, word: Option<&'static str>, reply: &'static str) -> String {
     let said = Arc::clone(said);
     spawn_stub(axum::Router::new().fallback(axum::routing::any(move || {
@@ -185,21 +162,7 @@ fn decode_row(url: &str) -> Arc<dyn Worker> {
     row
 }
 
-/// Under a supplied spec whose bindings read a request's key from the
-/// body's own id, the engine keys a pair by the id its body states, whole:
-/// the document takes no lineage off, so the turn stays. The decode side's
-/// scorer is asked at the pair's first decision and again behind the
-/// prefill's answer, and each request it is shown is keyed by that id. How
-/// often one decision asks its scorer is the engine's own, so each side of
-/// the prefill's answer holds one ask or more.
-///
-/// The gateway's sticky override is off, so the route derives no key of
-/// the id: stated that key in the id's place, the engine keyed no pair. It
-/// holds under prefill admission too.
-///
-/// The decision the engine kept of the pair is found by that id too, as a
-/// single request's is: the id a request states is what its kept decision
-/// is filed under.
+/// The initial decision and the one after prefill each call the decode scorer at least once.
 #[tokio::test]
 async fn the_engine_keys_a_pair_by_the_id_its_body_states() {
     for admission in [false, true] {
@@ -256,16 +219,10 @@ async fn the_engine_keys_a_pair_by_the_id_its_body_states() {
     }
 }
 
-// ---- with the sticky override on -----------------------------------------------------------
+// With the sticky override on, gateway startup accepts only the spec generated from flags.
 
-/// A pair router of a gateway that runs Grand Central with its sticky
-/// override on, under the document its own settings make:
-/// `consistent_hashing` sides. Where `keeps_lineage` is set the document
-/// differs in one thing: its bindings take no lineage off a key. A gateway
-/// runs such a document beside the override where a controller pushes it:
-/// its own start takes none there but the one its flags make. So the engine
-/// is set by hand. One prefill engine and three decode engines stand in
-/// the registry, and no request is sent to any.
+/// Install the engine by hand to model a controller push, which can preserve lineage.
+/// These workers are for selection only.
 fn pair_router_with_the_override_on(keeps_lineage: bool) -> PDRouter {
     let settings = RouterConfig {
         mode: RoutingMode::PrefillDecode {
@@ -287,10 +244,8 @@ fn pair_router_with_the_override_on(keeps_lineage: bool) -> PDRouter {
     );
     let mut document = settings.policy_document().expect("the settings' document");
     if keeps_lineage {
-        let bindings = document.bindings.iter_mut();
-        for key in bindings.filter_map(|binding| binding.routing_key.as_mut()) {
-            key.strip_lineage = false;
-        }
+        let key = document.view.routing_key.as_mut().expect("the ring's key");
+        key.strip_lineage = false;
     }
     engine_on(
         &policies,
@@ -309,11 +264,8 @@ fn pair_router_with_the_override_on(keeps_lineage: bool) -> PDRouter {
     router
 }
 
-/// How the pair's selection keys a request whose body states `id`: the
-/// decode worker's count of keyed requests in flight, and its count under
-/// `key`, both read while the pair's guards hold. The inputs are the
-/// attempt's own: the key the route derives of the id, which it states as
-/// the id too, and the body's own id by its reader.
+/// Match the route's inputs. Both fields carry the derived key, but the reader supplies the
+/// body ID. Read the decode's total keyed load and count for `key` while the guards hold.
 async fn keyed(router: &PDRouter, id: &str, key: &str) -> (usize, usize) {
     let policies = &router.policy_registry;
     let rid_key = policies.derive_rid_key(Some(id));
@@ -337,11 +289,7 @@ async fn keyed(router: &PDRouter, id: &str, key: &str) -> (usize, usize) {
     counts
 }
 
-/// Under the document the gateway's own settings make, a pair keys as it
-/// did at the two edges of the classic key. An id over the key's byte cap
-/// gives no key: the route derives none, and the engine passes the id over
-/// by the same bound. An id that is nothing but a suffix keys as itself,
-/// by the route's rule and by the document's.
+/// The route and generated spec must agree on the byte cap and preserve a suffix-only ID.
 #[tokio::test]
 async fn a_pair_keys_as_before_at_the_edges_of_the_classic_key() {
     let router = pair_router_with_the_override_on(false);
@@ -350,11 +298,7 @@ async fn a_pair_keys_as_before_at_the_edges_of_the_classic_key() {
     assert_eq!(keyed(&router, "_t2", "_t2").await, (1, 1));
 }
 
-/// Under that document a pair whose id holds two turn suffixes keys as the
-/// classic override keys it: the document's rule takes one suffix off the
-/// id the body states. Stated the route's derived key in the id's place,
-/// the engine took the second suffix off too, and keyed the pair one level
-/// coarser.
+/// Passing the derived key as the ID would strip a second turn suffix.
 #[tokio::test]
 async fn a_pair_of_two_turn_suffixes_keys_as_the_classic_override_keys_it() {
     let router = pair_router_with_the_override_on(false);
@@ -364,10 +308,7 @@ async fn a_pair_of_two_turn_suffixes_keys_as_the_classic_override_keys_it() {
     assert_eq!(keyed(&router, id, "conversation_t1").await, (1, 1));
 }
 
-/// Under a document that keeps the lineage, with the override on, the
-/// engine keys a pair turn by turn: by the id its body states, whole.
-/// Stated the route's derived key in the id's place, which has lost the
-/// turn, the engine keyed every turn of a conversation as one.
+/// Passing the derived key would merge turns even when the spec preserves lineage.
 #[tokio::test]
 async fn a_pair_keys_turn_by_turn_under_a_document_that_keeps_the_lineage() {
     let router = pair_router_with_the_override_on(true);

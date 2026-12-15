@@ -625,6 +625,33 @@ fn least_requests_scores_drawn_rows_as_the_same_rows_ascending() {
     assert_eq!(score(&[3, 4, 1]), [0.0, 1.0, 0.5]);
 }
 
+/// `least-requests` costs the rows it is handed by their counts in flight.
+/// Of the request it scores for it reads no fact, and it says so
+/// ([`Scorer::reads_request`]). So two requests that differ in every fact
+/// but their seed and the decision's instant are scored alike, over rows of
+/// three counts.
+#[test]
+fn least_requests_scores_by_no_fact_of_the_request() {
+    const NOW: u64 = 5_000;
+    assert!(!LeastRequests.reads_request());
+    let pool = [candidate(0, 4), candidate(1, 0), candidate(2, 2)];
+    let plain = RequestFacts {
+        seed: 7,
+        now_micros: NOW,
+        ..RequestFacts::default()
+    };
+    let unlike = unlike_the_default(7, NOW);
+    let scored = |facts: &RequestFacts<'_>| {
+        let mut scores = [0.0f32; 3];
+        let band = LeastRequests.score(facts, &pool, &kept(3), &mut scores);
+        (band, scores)
+    };
+    let (band, scores) = scored(&plain);
+    assert_eq!((band, scores), scored(&unlike));
+    // The rows are told apart: the costs are no one level.
+    assert_eq!(scores, [0.0, 1.0, 0.5]);
+}
+
 /// `fewest-sessions` reads each row it is handed alone, so it may be handed
 /// the rows a picker drew: rows in a draw's order score as the same rows
 /// handed ascending, row for row. The counts of session keys are
@@ -1028,6 +1055,144 @@ fn equal_resident_work_ties_and_a_token_apart_does_not() {
     }
     assert!(picks[0] > 100 && picks[1] > 100, "{picks:?}");
     assert_eq!(picks[2], 0, "{picks:?}");
+}
+
+/// The resident work as costed when every row took its mean context.
+fn reported_cost_reference(
+    rw: &ResidentWork,
+    in_flight: u32,
+    r: &LoadRow,
+    credit_tokens: u64,
+    credit_requests: u64,
+) -> f32 {
+    let reported = u64::from(r.running) + u64::from(r.queued);
+    let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
+    let resident = r.resident_tokens as f32;
+    let mean_context = if reported > 0 {
+        resident / reported as f32
+    } else {
+        rw.mean_prefill_tokens as f32
+    };
+    let requests = reported + credit_requests + unaccounted;
+    resident
+        + credit_tokens as f32
+        + unaccounted as f32 * mean_context
+        + rw.request_tokens as f32 * requests as f32
+}
+
+#[test]
+fn reported_cost_is_bit_identical_to_its_reference() {
+    let reports: Vec<LoadRow> = [0, 1, 11, u32::MAX]
+        .into_iter()
+        .flat_map(|running| {
+            [0, 1, 8_191, u32::MAX].into_iter().flat_map(move |queued| {
+                [0, 1, 3_000, u32::MAX].map(move |resident_tokens| LoadRow {
+                    queued,
+                    ..resident(running, resident_tokens)
+                })
+            })
+        })
+        .collect();
+    let credits: Vec<(u64, u64)> = [0, 1, 1 << 40]
+        .into_iter()
+        .flat_map(|tokens| [0, 1, 1 << 33].map(move |requests| (tokens, requests)))
+        .collect();
+    let mut rows_by_unaccounted = [0usize; 2];
+    for (request_tokens, mean_prefill_tokens) in [(0, 0), (0, 1_024), (1_024, 0), (1_024, 1_024)] {
+        let rw = ResidentWork {
+            mean_prefill_tokens,
+            ..ResidentWork::new(request_tokens)
+        };
+        for r in &reports {
+            let reported = u64::from(r.running) + u64::from(r.queued);
+            for in_flight in [0, 1, 5, 40, u32::MAX] {
+                for &(tokens, requests) in &credits {
+                    rows_by_unaccounted[usize::from(u64::from(in_flight) > reported + requests)] +=
+                        1;
+                    assert_eq!(
+                        rw.reported_cost(in_flight, r, tokens, requests).to_bits(),
+                        reported_cost_reference(&rw, in_flight, r, tokens, requests).to_bits(),
+                        "{in_flight} in flight, {r:?}, {tokens} tokens over {requests} held"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        rows_by_unaccounted.iter().all(|&rows| rows > 0),
+        "{rows_by_unaccounted:?}"
+    );
+}
+
+/// Folds `word`'s bytes into `digest` by FNV-1a.
+fn fold_word(digest: u64, word: u64) -> u64 {
+    word.to_le_bytes().into_iter().fold(digest, |h, byte| {
+        (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The scores, bands and picks of seeded pools fold to the digest pinned on the scorer before.
+#[test]
+fn resident_work_scores_are_bit_identical_seed_for_seed() {
+    const PINNED: u64 = 0xdbae_817d_b9d5_1195;
+    let mut digest = 0xcbf2_9ce4_8422_2325;
+    for seed in 0..64u64 {
+        let mut draw = Draw::new(seed);
+        let rw = ResidentWork::new(draw.below(4_000) as u32);
+        let rows = 1 + draw.below(600);
+        let pool: Vec<Candidate> = (0..rows as u32)
+            .map(|position| {
+                let mut row = candidate(position, draw.below(64) as u32);
+                row.dp_rank = draw.below(2) as u16;
+                row.load_sampled_at_micros = draw.below(4) as u64 * 1_000;
+                row.load = match draw.below(8) {
+                    0 => None,
+                    1 => Some(uncounted(draw.below(16) as u32)),
+                    _ => Some(LoadRow {
+                        queued: draw.below(8) as u32,
+                        ..resident(draw.below(16) as u32, draw.below(40_000) as u32)
+                    }),
+                };
+                row
+            })
+            .collect();
+        for _ in 0..1 + draw.below(rows) {
+            let lease = Lease {
+                issued_micros: 500 + draw.below(3) as u64 * 1_000,
+                tokens: draw.below(3_000) as u32,
+                ..Lease::default()
+            };
+            let to = &pool[draw.below(rows)];
+            rw.on_dispatched(&lease, &target_of(to), Side::Single, 0);
+        }
+        let facts = RequestFacts {
+            seed,
+            ..RequestFacts::default()
+        };
+        // The second pass reads what the first left held.
+        for _ in 0..2 {
+            let mut scores = vec![0.0f32; rows];
+            let band = rw.score(&facts, &pool, &kept(rows as u32), &mut scores);
+            let mut picked = Targets::new();
+            Best.pick(
+                &facts,
+                &pool,
+                &kept(rows as u32),
+                &scores,
+                band,
+                &mut picked,
+            );
+            digest = scores
+                .iter()
+                .fold(digest, |d, score| fold_word(d, u64::from(score.to_bits())));
+            digest = fold_word(digest, u64::from(band.0.to_bits()));
+            digest = fold_word(
+                digest,
+                picked.first().map_or(u64::MAX, |t| u64::from(t.position)),
+            );
+        }
+    }
+    assert_eq!(digest, PINNED);
 }
 
 #[test]

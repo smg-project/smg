@@ -38,7 +38,7 @@ use smg_worker::load::state::{one_rank_load, LoadSnapshot};
 
 use super::{
     decide, decide_alone, decide_decode, decide_pair, generation_of, hands_reports, issue,
-    issue_decode, issue_pair, row_word, Booked, FrameBuffers,
+    issue_decode, issue_pair, row_word, Booked, FrameBuffers, HeldPair,
 };
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, SessionsSpec},
@@ -363,8 +363,8 @@ fn pair_plan(catalog: &StageRegistry, filter: &str, picks: [&str; 2]) -> Applied
             "decodes": {{ "filter": {filter}, "pick": "{decode}" }}
           }},
           "bindings": [
-            {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-              "profiles": {{ "prefill": "prefills", "decode": "decodes" }} }},
+            {{ "plan": "pd-pair",
+              "profile": {{ "prefill": "prefills", "decode": "decodes" }} }},
             {{ "profile": "prefills" }}
           ]
         }}"#
@@ -390,8 +390,8 @@ fn least_load_pair_plan() -> AppliedSpec {
         "side": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
       },
       "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "side", "decode": "side" } }
+        { "plan": "pd-pair",
+          "profile": { "prefill": "side", "decode": "side" } }
       ]
     }"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
@@ -429,7 +429,7 @@ fn stating_member(
     name: &str,
     role: Role,
     only: Option<GatewayId>,
-    stated: DemandFacts,
+    stated: DemandFacts<()>,
 ) -> WorkerId {
     let key = format!("http://{name}:8000");
     let facts = WorkerFacts {
@@ -684,15 +684,15 @@ fn served_call(
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let lent = generation_of(objects, request.model());
     let word = lent.and_then(|lent| row_word(objects, &lent, held.0, |_| None));
-    let held = (
-        held.0,
-        held.1,
-        Default::default(),
-        0,
-        false,
-        false,
-        word.unwrap_or(0),
-    );
+    let held = HeldPair {
+        prefill: held.0,
+        decode: held.1,
+        claimed: Default::default(),
+        issued_micros: 0,
+        untold: false,
+        canary: false,
+        prefill_row: word.unwrap_or(0),
+    };
     let decided = store.deciding(|world| {
         decide_decode(
             store,
@@ -915,7 +915,7 @@ fn keys_on<const N: usize>(objects: &Objects<Members>, names: [&str; N]) -> [usi
 fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_none() {
     let now = Instant::now();
     // A store under `plan` with one worker a role, and its prefill.
-    let fleet = |plan: AppliedSpec, stated: DemandFacts| {
+    let fleet = |plan: AppliedSpec, stated: DemandFacts<()>| {
         let store = Arc::new(MemoryStore::new());
         let objects = holder(&store);
         store.apply(plan).expect("above the unbound start");
@@ -941,7 +941,7 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         let sides = |target: &Target| (target.id, target.pair.map(|pair| pair.decode_id));
         pick.targets.iter().map(sides).collect()
     };
-    let answers = |stated: DemandFacts| {
+    let answers = |stated: DemandFacts<()>| {
         let asking = (GATEWAY, now);
         // Under the pair plan: a single request, a pair at its prefill and
         // a decode call behind a prefill that was sent.
@@ -959,7 +959,7 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         let (store, objects, _) = fleet(preset("random", 1), stated);
         let [ahead, behind] = [proto::Phase::Prefill, proto::Phase::Decode]
             .map(|phase| served_alone(&store, &objects, wide(alone_at(4, phase)), asking, None));
-        // Under the stock hash ring document, whose binding names a target
+        // Under the stock hash ring document, whose view names a target
         // source: a frame that names its worker.
         let (store, objects, _) = fleet(preset("consistent_hashing", 1), stated);
         let mut frame = wide(frame_for(PAIRED, 5, 5));
@@ -974,6 +974,7 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         window: 16,
         decoding: 3,
         realtime: true,
+        support: (),
     };
     assert_eq!(answers(stated), answers(DemandFacts::default()));
 }

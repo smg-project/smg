@@ -1,0 +1,16 @@
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  flags:
+    filter: [not-overloaded, healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [slow] } }
+    labels: [max_model_len=65536]
+    profile: flags
+    overload: { shed_when_all_vetoed: true }
+  - match: { model: "*", header: { name: x-pin, values: [all] } }
+    profile: flags
+    overload: { shed_when_all_vetoed: true }

@@ -27,10 +27,11 @@ use tokio::{process::Command, task, time};
 use tracing::debug;
 
 use crate::{
+    audio::reserve_refused,
     error::{MediaConnectorError, TransformError},
     media::{
-        external_decode_failed, ffmpeg_input_command, ffprobe_command, read_decoder_text,
-        read_pipe, VIDEO_COMMAND_TEXT_BYTES,
+        external_decode_failed, ffmpeg_input_command, ffprobe_command, out_of_memory,
+        read_decoder_text, read_pipe, VIDEO_COMMAND_TEXT_BYTES,
     },
 };
 
@@ -108,7 +109,8 @@ async fn decode_audio_with_symphonia_blocking(
 }
 
 /// What a decoder said about the clip: the media's fault; a clip over the decoded-size cap is the
-/// size refusal, told apart from a decode failure by its code.
+/// size refusal, told apart from a decode failure by its code. Storage the allocator refuses to
+/// the decoded samples is this process's own, as its scratch file is.
 fn audio_decode(error: TransformError) -> MediaConnectorError {
     match error {
         TransformError::DecodedTooLarge {
@@ -119,6 +121,7 @@ fn audio_decode(error: TransformError) -> MediaConnectorError {
             limit,
             knob,
         },
+        TransformError::ReserveRefused(message) => out_of_memory(message),
         other => MediaConnectorError::AudioDecode(other.to_string()),
     }
 }
@@ -203,9 +206,10 @@ fn decode_audio_mono_f32_symphonia_with_limits(
 
     let mut mono = Vec::new();
     mono.try_reserve_exact(reserved_samples).map_err(|error| {
-        TransformError::ShapeError(format!(
-            "failed to reserve {reserved_samples} decoded audio samples: {error}"
-        ))
+        reserve_refused(
+            format_args!("failed to reserve {reserved_samples} decoded audio samples"),
+            error,
+        )
     })?;
     let mut interleaved = Vec::new();
     loop {
@@ -254,9 +258,10 @@ fn decode_audio_mono_f32_symphonia_with_limits(
         let additional_samples = interleaved_samples / channels;
         ensure_decoded_sample_limit(mono.len(), additional_samples, max_decoded_bytes)?;
         mono.try_reserve(additional_samples).map_err(|error| {
-            TransformError::ShapeError(format!(
-                "failed to reserve {additional_samples} decoded audio samples: {error}"
-            ))
+            reserve_refused(
+                format_args!("failed to reserve {additional_samples} decoded audio samples"),
+                error,
+            )
         })?;
         if channels == 1 {
             // One channel is the mono clip itself: copied straight into place.
@@ -1128,6 +1133,22 @@ mod tests {
         .unwrap_or_else(|error| panic!("a packet the cap holds: {error}"));
         assert_eq!(decoded.sample_rate, 16_000);
         assert_eq!(decoded.samples.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_sample_reservation_is_no_fault_of_the_clip() {
+        let error = Vec::<f32>::new().try_reserve_exact(usize::MAX).unwrap_err();
+        let refused = audio_decode(reserve_refused(
+            "failed to reserve 1 decoded audio samples",
+            error,
+        ));
+
+        assert_eq!(refused.fault(), MediaFault::Internal, "{refused}");
+        assert!(
+            matches!(&refused, MediaConnectorError::DecodeIo(io)
+                if io.kind() == std::io::ErrorKind::OutOfMemory),
+            "{refused}"
+        );
     }
 
     #[test]

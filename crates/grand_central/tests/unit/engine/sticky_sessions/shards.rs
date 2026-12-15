@@ -10,7 +10,7 @@ impl SessionTable {
     /// room. The count is written out and not read from the table's
     /// bound, so a case of a full table holds the bound itself.
     pub(crate) fn one_room_left(&self) {
-        self.held.keys.store(4_194_303, Ordering::Relaxed);
+        self.room.keys.store(4_194_303, Ordering::Relaxed);
     }
 }
 
@@ -77,7 +77,7 @@ fn a_full_table_records_no_further_key_and_answers_the_keys_it_holds() {
     table.one_room_left();
     table.lookup(s(9), 10, &RULE);
     table.dispatched(s(9), SessionVerdict::Pinned, WorkerId(1), 0);
-    assert_eq!(table.held.keys.load(Ordering::Relaxed), KEYS);
+    assert_eq!(table.room.keys.load(Ordering::Relaxed), KEYS);
     // A key of another shard finds the table full.
     let fresh = s(1 << 32);
     let none = [WorkerId(0); 2];
@@ -91,20 +91,20 @@ fn a_full_table_records_no_further_key_and_answers_the_keys_it_holds() {
     // A key the table holds is read and renewed as before.
     assert_eq!(table.lookup(s(1), 500, &RULE), [WorkerId(1), WorkerId(0)]);
     // The other eight end at 1 100 and leave at the pass.
-    let room = table.shards[0].0.lock().capacity();
+    let capacity = table.shards[0].0.lock().capacity();
     table.sweep_due(1_200);
-    assert_eq!(table.held.keys.load(Ordering::Relaxed), KEYS - 8);
-    assert!(table.shards[0].0.lock().capacity() < room);
+    assert_eq!(table.room.keys.load(Ordering::Relaxed), KEYS - 8);
+    assert!(table.shards[0].0.lock().capacity() < capacity);
     assert_eq!(table.lookup(fresh, 1_200, &RULE), none);
     assert_eq!(
         table.claim(fresh, none, WorkerId(2), 0, &RULE),
         Claim::Made(WorkerId(2))
     );
-    assert_eq!(table.held.keys.load(Ordering::Relaxed), KEYS - 7);
+    assert_eq!(table.room.keys.load(Ordering::Relaxed), KEYS - 7);
 }
 
 #[test]
-fn a_shard_stands_on_cache_lines_of_its_own() {
+fn a_shard_sits_on_cache_lines_of_its_own() {
     assert_eq!(align_of::<Shard>(), 128);
     assert_eq!(size_of::<Shard>(), 128);
 }

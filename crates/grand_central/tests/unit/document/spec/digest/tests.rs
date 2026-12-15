@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::document::spec::{
-    tests::{doc, least_admission},
+    tests::{doc, least_admission, spec_with_view},
     AcrossRanks, Pairing, PdPairPlanSpec, PluginFailure, PRESETS,
 };
 
@@ -37,6 +37,7 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
                 failure: PluginFailure::Closed,
             },
         )]),
+        sessions: PolicySpec::preset("manual").expect("a preset").sessions,
         admissions: BTreeMap::from([("held".to_owned(), least_admission())]),
         tenants: BTreeMap::from([("acme".to_owned(), TenantSpec::default())]),
         plans: PlansSpec {
@@ -80,14 +81,30 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
     }
 }
 
+/// The priority table is a word of the document: a change of it alone is
+/// another view and another digest. No stage is built from it, so the two
+/// views are the same for a profile's stages.
+#[test]
+fn a_change_to_only_the_priority_table_changes_the_view_and_the_digest() {
+    let first = spec_with_view(r#"{"headers":["x-team"]}"#);
+    let mut next = first.clone();
+    next.view.priority.default = -1;
+    assert_ne!(first.view, next.view);
+    #[cfg(feature = "in-process")]
+    assert!(first.view.same_for_stages(&next.view));
+    assert_ne!(
+        first.digest().expect("a digest"),
+        next.digest().expect("a digest")
+    );
+}
+
 /// A document that lists runtimes is hashed with the list under the key's
 /// first name, `engines`. Its canonical form is the JSON the document
 /// itself writes, but for that key: held for a view that writes the list
 /// alone and for one that writes every field the schema names for a view.
-/// So its digest is the one it had while `engines` was the key: the text
-/// below is that digest, as the build before the key's change printed it.
-/// A document that still writes the first name is the same document, and
-/// has the same digest.
+/// The digest below is the one the build printed for the list alone
+/// while `engines` was the key. Either name reads as the same document
+/// and gives the same digest.
 #[test]
 fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
     let document = |view: &str| {
@@ -96,7 +113,7 @@ fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
         ))
     };
     let list_alone = r#"{"runtimes":["alpha","beta"]}"#;
-    let every_field = r#"{"headers":["x-team"],"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"max_report_age_ms":4000,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"]}"#;
+    let every_field = r#"{"headers":["x-team"],"priority":{"default":4},"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"max_report_age_ms":4000,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"],"routing_key":{"sources":[{"rid":true}]}}"#;
     let fields = |of: &serde_json::Value| -> BTreeSet<String> {
         let fields = of.as_object().expect("a map of fields");
         fields.keys().cloned().collect()

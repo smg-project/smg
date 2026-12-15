@@ -257,7 +257,7 @@ cargo test -p llm-tokenizer --lib python_chat
 Run the portable offline regression with Transformers installed.
 
 ```sh
-cargo test -p smg --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
+cargo test -p smg-gateway-tests --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
 ```
 
 Set `SMG_TEST_PYTHON_CHAT_CHECKPOINT` to a local checkpoint and drop the skip
@@ -376,7 +376,10 @@ adapter per implementation, so every implementation runs the same cells on the s
   the reference's time divided by SMG's, minus one: positive means SMG is faster.
 - **decode**: a full decode of 2,048 ids of a 32k-token text (30 repetitions); the same ids stepped through one
   `Sequence` (incremental decode and the latency of the first delta); 64 interleaved streams of 256 steps (the step
-  and the first delta as wall time).
+  and the first delta as wall time). The incremental decode figures below (the 1.16.0 run) were measured with the
+  clock read around every step inside the timed stream, so each implementation's figure holds two clock reads, a
+  conversion and a push per token on top of the stream's cost, and that column's margins and changes read closer
+  to zero than the streams' own; the harness has since timed the stream whole (`benches/compare/README.md`).
 - **batch**: the first 1,000 texts of the parity corpus through `encode_batch` on one thread.
 - **load and memory**: one process per implementation and family: the load time and the resident memory after it, the
   high-water mark after one encode of a 1M-token text, and the resident memory per thread with 64 threads alive: its

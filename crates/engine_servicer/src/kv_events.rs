@@ -152,6 +152,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use engine_zmq_adapter::ZmqEngineClient;
 use engine_zmq_client::codec::TrailingTolerant;
 use futures::stream;
 use smg_grpc_client::common_proto::{self as common};
@@ -168,6 +169,7 @@ use crate::{
     kv_history::{EncodedBatch, History, Window},
     kv_state::{LiveState, RankCut, Snapshot, SnapshotChunks},
     kv_wire::{low64_big_endian, Counts as WireCounts, Normalizer, WireBatch, WireEvent},
+    servicer::{KvRelayState, Shared as ServicerShared},
     BoxStream,
 };
 
@@ -541,8 +543,7 @@ pub(crate) fn sources_from_engines(
                         kind,
                         "engine reported a {kind} KV-event {field} on tcp:// transport; refusing \
                          to install a partial or loopback-rewritten KV-event relay (configure \
-                         --kv-events-config with endpoint \"tcp://*:0\" and VLLM_HOST_IP if needed \
-                         so each node binds and reports its reachable IP)"
+                         --kv-events-config so each node binds and reports its reachable IP)"
                     );
                     return HandshakeKvSources::Unroutable;
                 }
@@ -593,6 +594,101 @@ pub(crate) fn sources_from_engines(
     }
     HandshakeKvSources::Ready {
         sources: by_rank.into_values().collect(),
+    }
+}
+
+/// Initial KV-event relay state for a servicer at boot.
+///
+/// Over `tcp://` (multi-node DP), remote ranks' publisher addresses are not
+/// known until the engines report `kv_events_config` at handshake, so the relay
+/// starts in [`KvRelayState::Pending`] and is installed in
+/// [`install_handshake_relay`] once all ranks connect. Same-host `ipc://`
+/// launches install the boot relay immediately (rank `r` on `base_port + r`).
+pub(crate) fn boot_relay_state(
+    ipc_base_url: &str,
+    endpoint: &str,
+    replay_endpoint: Option<&str>,
+    topic: &str,
+    ranks: u32,
+) -> KvRelayState {
+    if ipc_base_url.starts_with("tcp://") {
+        KvRelayState::Pending
+    } else {
+        KvRelayState::from(KvEventRelay::for_publisher(
+            endpoint,
+            replay_endpoint,
+            topic,
+            ranks,
+        ))
+    }
+}
+
+/// Complete deferred KV-event relay setup after a `tcp://` engine handshake.
+///
+/// No-op on same-host `ipc://` transport (where the boot relay is already
+/// installed). Over `tcp://`, installs a relay from handshake-reported per-rank
+/// `kv_events_config` sources when all connected ranks report distinct routable
+/// endpoints, falls back to single-host port-offsetting only when safe, or
+/// transitions the relay to [`KvRelayState::Disabled`].
+pub(crate) fn install_handshake_relay(
+    shared: &ServicerShared,
+    client: &ZmqEngineClient,
+    locality: EndpointLocality,
+    boot_endpoint: &str,
+    boot_replay_endpoint: &str,
+    boot_topic: &str,
+) {
+    if locality == EndpointLocality::SameHost {
+        return;
+    }
+    match sources_from_engines(client.engines(), locality) {
+        HandshakeKvSources::Ready { sources } => {
+            let relay = KvEventRelay::new(RelayConfig::from_sources(sources, ""));
+            shared.install_kv_relay(relay);
+        }
+        HandshakeKvSources::Unroutable => {
+            shared.disable_kv_relay();
+        }
+        HandshakeKvSources::NoneReported => {
+            if shared.kv_relay().is_none() && !boot_endpoint.is_empty() {
+                if let Some(reason) = fallback_refusal_reason(
+                    boot_endpoint,
+                    boot_replay_endpoint,
+                    locality,
+                    client.engine_count(),
+                ) {
+                    warn!(
+                        endpoint = %boot_endpoint,
+                        replay_endpoint = %boot_replay_endpoint,
+                        ranks = client.engine_count(),
+                        reason,
+                        "connected engines reported no kv_events_config at handshake; \
+                         leaving KV-event relay disabled"
+                    );
+                    shared.disable_kv_relay();
+                } else {
+                    warn!(
+                        endpoint = %boot_endpoint,
+                        ranks = client.engine_count(),
+                        "connected engines reported no kv_events_config at handshake; \
+                         falling back to port-offsetting kv_events_endpoint on a \
+                         single host"
+                    );
+                    if let Some(relay) = KvEventRelay::for_publisher(
+                        boot_endpoint,
+                        Some(boot_replay_endpoint),
+                        boot_topic,
+                        u32::try_from(client.engine_count()).unwrap_or(1),
+                    ) {
+                        shared.install_kv_relay(relay);
+                    } else {
+                        shared.disable_kv_relay();
+                    }
+                }
+            } else if shared.kv_relay().is_none() {
+                shared.disable_kv_relay();
+            }
+        }
     }
 }
 

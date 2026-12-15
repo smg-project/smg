@@ -1,12 +1,7 @@
-//! The cases of a hash ring on a side of an `epd` binding whose document
-//! asks a fact of the request. The document holds one profile that reads
-//! a ring. An encode request's pair is placed as a pair is: the side that
-//! names the profile walks the ring its caller lends. Its items are lent
-//! that ring by the word of the encode profile of the binding that takes
-//! the request. A request may name the profile too, under a binding that
-//! lets it: the ring then places its pair's two sides. Under a host that
-//! keys a request by the request's own binding, a side that reads the ring
-//! by the routing key walks it from the key of that binding.
+//! In `by_ring`, a pair side using `ring` takes the first worker in its list reached on
+//! the caller's ring, even with the loads here. An allowed `ring` override applies to
+//! both pair sides by prompt prefix or key. Items still use the binding's encode profile,
+//! walking from each item's text when that profile reads the ring.
 
 use super::{
     super::{
@@ -17,18 +12,12 @@ use super::{
     *,
 };
 
-/// The sides of an `epd` binding that read no ring: its encoders and its
-/// prefill by `turns`, its decode by `idle`.
 const UNREAD: &str = r#""encode":"turns","prefill":"turns","decode":"idle""#;
 
 /// The labels of the profiles that decided a pair's two sides.
 type Labels = (&'static str, Option<&'static str>);
 
-/// What an encode request of one item and a prompt of `tokens` token ids
-/// is placed on, by its places in `three`'s lists of two workers each:
-/// its prefill and its decode, with the labels of the profiles that
-/// decided them. `ring` is lent, `headers` are stated, and the request
-/// names the profile `name`, or none.
+/// Returns prefill and decode positions and labels for lists of two workers each.
 fn asked(
     engine: &'static InProcess,
     three: &Three,
@@ -67,13 +56,6 @@ fn asked(
     ((prefill, decode), labels)
 }
 
-/// An encode request's pair is placed as a pair is beside a match on the
-/// request: the side of its `epd` binding that names the profile that
-/// reads the ring walks the ring the request's caller lends. Here a long
-/// prompt's decode, and then a long prompt's prefill, is the lent ring's
-/// owner, though that worker holds two requests. A short prompt takes the
-/// other binding: neither side of its pair reads the places, and the ring
-/// is walked no more.
 #[test]
 fn an_encode_requests_pair_walks_the_lent_ring_on_the_side_that_names_its_profile() {
     for (list, sides) in [
@@ -96,12 +78,6 @@ fn an_encode_requests_pair_walks_the_lent_ring_on_the_side_that_names_its_profil
     }
 }
 
-/// An encode request's items are lent the ring its request states by the
-/// word of the encode profile of the binding that takes the request. A
-/// long prompt's binding names the profile that reads the ring on its
-/// encode side: each of its items goes to the encoder the lent ring's
-/// walk reaches from where the item's text stands. A short prompt's
-/// binding places its items by `turns`, and they walk no ring.
 #[test]
 fn an_encode_requests_items_are_lent_the_ring_by_their_bindings_encode_profile() {
     let sides = r#""encode":"ring","prefill":"turns","decode":"idle""#;
@@ -111,11 +87,9 @@ fn an_encode_requests_items_are_lent_the_ring_by_their_bindings_encode_profile()
     let order = [6usize, 1, 4, 0, 7, 2, 5, 3];
     let owners = order.map(|at| &three.workers[2][at]);
     let ring = owned_by(&owners);
-    // Six texts at six places of the ring's eight: the case's ring places
-    // a text by its fingerprint, whose last bits read each byte's alone.
+    // The low fingerprint bits give these six texts distinct positions on this eight-place ring.
     let texts = ["a0", "a1", "a2", "a3", "a4", "a5"];
     let keys = texts.map(Identity::plain);
-    // Each item's encoder for a prompt of `tokens` token ids.
     let encoders = |tokens: u32| {
         let items = EncodeItems {
             keys: &keys,
@@ -133,7 +107,6 @@ fn an_encode_requests_items_are_lent_the_ring_by_their_bindings_encode_profile()
         let placement = engine.place(&request).expect("a placement");
         three.places(&placement).2
     };
-    // The encoder the ring's walk reaches first from each text's place.
     let first = |text: &&str| order[(ring.0.position(text) % 8) as usize];
     let homes: Vec<usize> = texts.iter().map(first).collect();
     assert_eq!(encoders(1024), homes, "a long prompt's items");
@@ -143,31 +116,20 @@ fn an_encode_requests_items_are_lent_the_ring_by_their_bindings_encode_profile()
     assert_eq!(walks(&ring), walked, "a short prompt's items walk none");
 }
 
-/// A prompt the first binding of [`by_ring`] takes, and one it leaves to
-/// the second.
 const LONG: &[u32] = &[7; 1024];
 const SHORT: &[u32] = &[7; 64];
 
-/// A routing key that an `epd` binding states beside a match on the
-/// request places the ring side of its pair, under a host that keys a
-/// request by the request's own binding, as a pair's binding's does. Here
-/// the decode side of both bindings reads the ring by the key's own text.
-/// A long prompt's key is the value of `x-talk`, and every other
-/// request's the value of `x-chat`. An encode request's decode is the
-/// first decode the ring's walk reaches from where its own binding's key
-/// stands, at its first decision and where its decode is decided again. A
-/// decode call that states a prompt of the other binding walks from that
-/// binding's key. The keys spread over the decodes.
+/// Only prefill is pinned. Each decode walk starts at the key from that call's binding.
 #[test]
-fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_own_bindings_routing_key() {
+fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     let sides = r#""encode":"turns","prefill":"turns","decode":"ring""#;
     let mut document = by_ring("epd", BY_KEY, [sides, sides], "");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers.push("x-chat".to_owned());
-    for (binding, header) in document.bindings.iter_mut().zip(["x-talk", "x-chat"]) {
-        let block = format!(r#"{{"sources":[{{"header":"{header}"}}]}}"#);
-        let block = serde_json::from_str(&block).expect("a routing key");
-        binding.routing_key = Some(block);
+    for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
+        let rule = format!(r#"{{"sticky_header":"{header}","sides":["prefill"]}}"#);
+        let rule = serde_json::from_str(&rule).expect("a sessions rule");
+        document.set_rule(at, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -197,7 +159,6 @@ fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_own_bindings_rout
             decode_again: true,
             ..asking(three.lists((&[PLAIN; 2], &[1; 2])), items)
         };
-        // The prompt each call states, and the key each call reads.
         for (first, again, keys) in [
             (LONG, LONG, [talk, talk]),
             (SHORT, SHORT, [chat, chat]),
@@ -219,17 +180,6 @@ fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_own_bindings_rout
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encode request may name the profile that reads the ring, under an
-/// `epd` binding that says `override: allowed`: the document held for the
-/// name writes the profile on the binding's prefill and decode sides, and
-/// it stands beside the match. A long prompt that names `ring` is placed
-/// by the ring on its pair's two sides, by its heads or from where its key
-/// stands, and its item's encoder stays the binding's own encode side's.
-/// Over a lent ring each side takes the first worker of its own list that
-/// the walk reaches, though those two hold a request each. With no ring
-/// lent each side's stage places by its own ring, and one request keeps
-/// one pair. A long prompt that names no profile is placed by the
-/// binding's own sides, and walks no ring.
 #[test]
 fn an_encode_request_that_names_the_ring_profile_is_placed_by_it_on_its_pairs_sides() {
     for (form, rule) in [
@@ -255,8 +205,7 @@ fn an_encode_request_that_names_the_ring_profile_is_placed_by_it_on_its_pairs_si
         assert_eq!(labels, ("turns", Some("idle")), "{form}: no name");
         assert_eq!(pair.1, 0, "{form}: the idle decode");
         assert_eq!(walks(&ring), walked, "{form}: no name walks no ring");
-        // With no ring lent each side's stage places by its own ring: a key
-        // that holds no pin yet.
+        // A fresh key avoids an existing pin when each stage falls back to its own ring.
         let other = [("x-talk", "t-2")];
         let own = asked(engine, &three, None, 1024, &other, Some("ring"));
         assert_eq!(own.1, ringed, "{form}: the stage's own ring");

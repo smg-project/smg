@@ -22,8 +22,8 @@ use tokio::{
 };
 
 use super::{
-    decode_call, watched, Clock, DecideStats, Deciding, DecisionCall, DecisionSlots, FiledBeside,
-    Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
+    decode_call, watched, Clock, DecideCounter, DecideStats, Deciding, DecisionCall, DecisionSlots,
+    FiledBeside, Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
 };
 use crate::{
     document::spec::{self, AppliedSpec, PolicySpec},
@@ -74,17 +74,56 @@ use crate::{
     },
 };
 
+impl DecideStats {
+    pub(in crate::service::controller) fn count(&self, key: DecideCounter) -> u64 {
+        let mut found = None;
+        self.observe(|counter, value| {
+            if counter == key {
+                found = Some(value);
+            }
+        });
+        found.expect("the scrape includes this counter")
+    }
+
+    pub(in crate::service::controller) fn set_distinct_counts(&self) {
+        let all = self.busy.iter().chain([
+            &self.faults,
+            &self.pair_sides,
+            &self.texts,
+            &self.gone,
+            &self.dropped_full,
+            &self.dropped_gone,
+            &self.outlasted,
+            &self.unleased,
+            &self.awaited,
+            &self.again[0],
+            &self.again[1],
+            &self.no_member,
+        ]);
+        for (count, value) in all.zip(1..) {
+            count.store(value, Ordering::Relaxed);
+        }
+        // Scrapes sum these two counters across decider parts.
+        let (first, fourth) = (self.part(0), self.part(3));
+        first.undialed.store(14, Ordering::Relaxed);
+        fourth.undialed.store(17, Ordering::Relaxed);
+        first.hashes_cut.store(20, Ordering::Relaxed);
+        fourth.hashes_cut.store(22, Ordering::Relaxed);
+    }
+}
+
 impl DecisionSlots {
-    /// What a decider's thread tells at its unwind, told by a case.
     pub(in crate::service::controller) fn tell_unwound(&self) {
         self.told.send_replace(true);
     }
 }
 
 pub(crate) mod admitted;
+mod answer_times;
 #[path = "deciders/busy.rs"]
 mod busy;
 mod canary_holders;
+mod each_worker;
 pub(crate) mod encode;
 #[path = "deciders/faults.rs"]
 mod faults;
@@ -104,22 +143,16 @@ mod trees;
 mod watches;
 pub(crate) mod would_refuse;
 
-/// How long a case waits for a decider before it fails.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 pub(crate) const MODEL: &str = "model-a";
 pub(crate) const GATEWAY: GatewayId = GatewayId(11);
 const OTHER: GatewayId = GatewayId(12);
-/// The budget a case's frame gives its decision.
 pub(crate) const BUDGET: Duration = Duration::from_secs(5);
 /// Past the renew deadline of the bed's election.
 const FENCED: Duration = Duration::from_secs(1_801);
 
-/// Waits until what a handed frame changes shows, [`PATIENCE`] at
-/// most. The frame's file applies it by its decider, as that leaves
-/// its work or at its next look, or by the hand: a case that reads at
-/// once reads ahead of a decider still at work, or of its look. A
-/// case waits by it too for what a decider shows behind its answer:
-/// its watch, or that it left its work.
+/// A hand may apply a frame itself or leave it to a decider. An answer can precede a watch
+/// change or the end of work. Allow up to `PATIENCE` for the expected effect to appear.
 pub(crate) async fn settled(mut shows: impl FnMut() -> bool) {
     let since = Instant::now();
     while !shows() {
@@ -131,12 +164,10 @@ pub(crate) async fn settled(mut shows: impl FnMut() -> bool) {
     }
 }
 
-/// What one read of the case's clock does before it shows the hour.
 pub(crate) enum Step {
     /// Shows the taken instant plus this much, from this read on.
     At(Duration),
-    /// Tells the case a decider reached this read, then waits for the
-    /// case's word.
+    /// The test must send `go` after receiving `reached`.
     Hold {
         reached: std_mpsc::SyncSender<()>,
         go: std_mpsc::Receiver<()>,
@@ -146,7 +177,6 @@ pub(crate) enum Step {
     Bomb,
 }
 
-/// A panic's payload whose own drop panics.
 struct Bomb;
 
 impl Drop for Bomb {
@@ -155,9 +185,7 @@ impl Drop for Bomb {
     }
 }
 
-/// The clock of a case: each read takes the script's next step, and a
-/// read past the script shows what the last one showed. It keeps the
-/// name of every thread that read it.
+/// Each read consumes one step while any remain. Afterward the clock holds its last offset.
 pub(crate) struct Script {
     /// When the bed's candidate took its lease.
     pub(crate) taken: Instant,
@@ -186,15 +214,11 @@ impl Script {
     }
 }
 
-/// The holder of a case's worker objects over `store`, built as the
-/// controller builds its own. A case writes its rows through it.
 pub(crate) fn holder(store: &Arc<MemoryStore>) -> Arc<Objects<Members>> {
     WorkerObjects::new(Arc::clone(store)).holder()
 }
 
-/// A store, its log and that log's feed with the holder of its worker
-/// objects and a load channel nobody publishes on, as the service's shared
-/// state takes the five.
+/// The load channel stays silent.
 pub(crate) fn followed(
     (store, log, feed): (Arc<MemoryStore>, Arc<Log>, Feed),
 ) -> (
@@ -208,8 +232,6 @@ pub(crate) fn followed(
     (store, log, feed, objects, frame_loads::tests::silent())
 }
 
-/// The four of a run loop's side, as the service's shared state takes
-/// them.
 pub(crate) type RunSide = (
     watch::Receiver<ElectionObservation>,
     watch::Receiver<bool>,
@@ -217,40 +239,32 @@ pub(crate) type RunSide = (
     Arc<Lag>,
 );
 
-/// `standing` with the rest of a run loop's side where no serve runs,
-/// as the service's shared state takes the four: the listeners' close
-/// nobody says, the role's word nobody tells, and a lag under the bound
-/// of no load poll interval. The two words' senders stand to the
-/// process's end, so a stream over the state reads no word and no end
-/// of its telling. The lag's writer is dropped here: a case that writes
-/// the lag takes [`written`].
+/// Drops the lag writer. Use `written` to update lag or build a standby.
 pub(crate) fn unserved(standing: watch::Receiver<ElectionObservation>) -> RunSide {
     written(standing).0
 }
 
-/// [`unserved`]'s four, and the one writer of their lag: for a case that
-/// writes the lag as a standby does, or builds a standby.
+/// Static senders keep the stop and role channels silent and open for the process lifetime.
+/// The lag bound assumes a zero load poll interval.
 pub(crate) fn written(standing: watch::Receiver<ElectionObservation>) -> (RunSide, LagWriter) {
     static UNTOLD: OnceLock<(watch::Sender<bool>, watch::Sender<Option<u64>>)> = OnceLock::new();
     let (stop, role) = UNTOLD.get_or_init(|| (watch::Sender::new(false), watch::Sender::new(None)));
     let (writer, lag) = Lag::new(standby::synced_within(Duration::ZERO));
+    writer.of_one_take();
     ((standing, stop.subscribe(), role.subscribe(), lag), writer)
 }
 
-/// A store, a candidate of its election and the deciders over both.
 struct Bed {
     elector: Elector,
     standing: watch::Sender<ElectionObservation>,
     store: Arc<MemoryStore>,
     script: Arc<Script>,
-    /// What the bed's deciders read, for a decider of the case's own.
     reads: Reads,
     counts: Arc<DecideStats>,
     deciders: DecisionSlots,
     /// The members serving [`MODEL`] in the single role, ready.
     workers: Vec<WorkerId>,
-    /// The teller of the load channel the bed's deciders hold: a case
-    /// publishes a snapshot as the load monitor does.
+    /// Tests publish snapshots here in place of the load monitor.
     loads: watch::Sender<Arc<LoadSnapshot>>,
     sender: mpsc::Sender<wire::Decided>,
     answers: mpsc::Receiver<wire::Decided>,
@@ -260,27 +274,22 @@ fn applied(document: &PolicySpec) -> AppliedSpec {
     AppliedSpec::validate(document).expect("the document validates")
 }
 
-/// A preset of this build as generation `generation`.
 pub(crate) fn preset(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
     applied(&document)
 }
 
-/// The `round_robin` preset as generation `generation`, with the admission
-/// of [`holding_under`].
 pub(crate) fn holding_requests(generation: u64) -> AppliedSpec {
     holding_under("round_robin", generation)
 }
 
-/// The preset `name` as generation `generation`, with an admission that
-/// holds every band under zero ([`holding_with`]), over this build's own
-/// stages. The admission has one load limit of one send a worker.
+/// `holding_with` with a limit of one sent request per single worker.
 pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
     let load_limits =
-        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+        serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     holding_with(document, load_limits, StageRegistry::builtin())
 }
 
@@ -293,11 +302,8 @@ pub(crate) fn holding_with(
     holding_at(1.0, document, load_limits, catalog)
 }
 
-/// `document` with an admission that holds every band under zero, which its
-/// first binding names, over the stages of `catalog`. The admission has the
-/// load limits `load_limits`, the share `share` of their room, a wait of a
-/// second and eight tickets at most. It is validated for a host that states
-/// bands and holds requests.
+/// The first binding's admission queues negative priorities for up to one second, eight tickets
+/// at most. `share` sets the fraction of each load limit's room available to the admission.
 pub(crate) fn holding_at(
     share: f64,
     mut document: PolicySpec,
@@ -310,25 +316,20 @@ pub(crate) fn holding_at(
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
-    let named = spec::BindingAdmission::Named("batch".to_owned());
-    document.bindings[0].admission = Some(named);
-    let catalog = catalog.stating_priorities().holding_requests();
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = catalog.holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates for a host that holds requests")
 }
 
-/// The `cache_aware` preset as generation `generation` under a hash index
-/// whose view holds a boundary at every block, as deep as a request
-/// carries hashes. A decision that is named its rows can then read and
-/// write the engine's record of sent prefixes. Under a tree index such a
-/// decision reads no record, and the bed's store is lent no tree, so
-/// the preset itself is named no holder here
-/// ([`a_served_request_named_its_rows_goes_by_load`]).
+/// With supplied rows, a hash index with boundaries at every block up to the view's limit
+/// lets decisions read and write the sent-prefix record. The preset's tree index bypasses
+/// that record for supplied rows. A controller lends the store its replica's tree (see `trees`).
 pub(crate) fn keyed_cache_aware(generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset("cache_aware").expect("a preset of this build");
     document.generation = generation;
@@ -344,8 +345,7 @@ pub(crate) fn keyed_cache_aware(generation: u64) -> AppliedSpec {
     applied(&document)
 }
 
-/// The `random` preset as generation 1 with the case's picker, laid
-/// under `name`, in its profile's pick.
+/// Generation 1 of `random` with the supplied picker.
 fn picking(
     name: &'static str,
     picker: impl Fn() -> Box<dyn Picker> + Send + Sync + 'static,
@@ -360,10 +360,7 @@ fn picking(
         .expect("the catalog holds the stage")
 }
 
-/// The row of `facts`, written through the holder of `store`'s worker
-/// objects: the row's id. A new row, and a key's next life, is made
-/// ready by its connect signal. A row written again where it stood
-/// keeps the status its object stands in.
+/// The connect signal makes new and replacement rows ready. In-place updates preserve status.
 pub(crate) fn written_ready(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -382,8 +379,7 @@ pub(crate) fn written_ready(
     id
 }
 
-/// The member `name`, serving `model` in `role` and stating `wires`,
-/// ready: written again where it stood, with its status as it was.
+/// See `written_ready` for the status of an existing member.
 pub(crate) fn ready(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -419,9 +415,7 @@ fn serving(
     written_ready(store, objects, facts)
 }
 
-/// Three ready members serving [`MODEL`] in the single role, and one in
-/// each other role beside the phase that role serves. None states a
-/// wire.
+/// On a fresh store all six workers start ready and declare no wires.
 pub(crate) fn fleet(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -436,12 +430,8 @@ pub(crate) fn fleet(
     (singles.to_vec(), sides)
 }
 
-/// A store under `spec` that is lent its holder's indexes of cache events,
-/// as a controller's build lends them, with one ready worker of `model`
-/// on the HTTP wire that reports cache events. That index says that the
-/// worker stored the chain of blocks `chain`, from the root. The store
-/// mints its leases under term 1. The answer is the store, the holder of
-/// its worker objects, the tables that the index reads, and the worker.
+/// The store borrows the worker cache indexes as in a controller. The ready HTTP worker
+/// has stored `chain` from the root. The store issues leases under term 1.
 pub(crate) fn hearing_events(
     spec: AppliedSpec,
     model: &str,
@@ -478,25 +468,20 @@ pub(crate) fn hearing_events(
     (store, objects, tables, worker)
 }
 
-/// The fleet under `spec` (the unbound generation with none), a
-/// candidate that took its lease at the script's instant under term 1
-/// when it `leads`, and `deciders` deciders behind queues of `depth`
-/// whose clock runs `steps`.
+/// `None` leaves the store unbound. A leader takes term 1 at the script's origin.
+/// `slots` gives the decider count and queue depth.
 fn bed(
     spec: Option<AppliedSpec>,
     leads: bool,
     slots: (usize, usize),
     steps: impl IntoIterator<Item = Step>,
 ) -> Bed {
-    // The bed's store journals to a log of its own, as a replica's does:
-    // the reader of who leads stands over that log.
+    // Leadership reads the same log the store journals to.
     let journaled = journaled_at(&LeasePlace::Process, 0, slots.0);
     bed_over(journaled, spec, leads, slots, steps)
 }
 
-/// [`bed`] over a journaled store the case made for its count of
-/// deciders, as the case left it: the fleet is written behind what the
-/// case did there.
+/// Size the journaled store for one lease file per decider. The fleet follows any prior writes.
 fn bed_over(
     (store, log, _): (Arc<MemoryStore>, Arc<Log>, Feed),
     spec: Option<AppliedSpec>,
@@ -509,16 +494,13 @@ fn bed_over(
     if let Some(spec) = spec {
         store.apply(spec).expect("above the unbound start");
     }
-    // The bed's lease is its own, handed to nobody: an elector alone,
-    // which leads at its take.
     let mut elector =
         Elector::alone("controller-0@10.0.0.7:30100", PATIENT).expect("the settings are in order");
     let taken = Instant::now();
     if leads {
         let tick = elector.tick(taken).expect("the take");
         assert_eq!(tick, TickOutcome::Acquired { term: 1 });
-        // The election's report tells the store the term it took: a
-        // lease is minted under the store's own term.
+        // The store mints leases under its own term, which must match the election.
         store.set_term(1);
     }
     let script = Arc::new(Script {
@@ -564,8 +546,7 @@ fn bed_over(
     }
 }
 
-/// A decider of the case's own over the bed's reads, for the case's
-/// thread. It is not at work until its case seats it.
+/// The test's local decider starts without a place at the lease files.
 fn deciding(bed: &Bed) -> Deciding {
     Deciding {
         reads: bed.reads.clone(),
@@ -582,8 +563,6 @@ fn deciding(bed: &Bed) -> Deciding {
     }
 }
 
-/// A decider issues into a file of leases of its own: the deciders do
-/// not start over a store made for another count of them.
 #[tokio::test]
 async fn the_deciders_do_not_start_over_a_store_made_for_another_count() {
     let bed = leading([]);
@@ -593,13 +572,11 @@ async fn the_deciders_do_not_start_over_a_store_made_for_another_count() {
     assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
 }
 
-/// The bed most cases stand on: the `random` preset as generation 1, a
-/// leader, two deciders behind queues of eight.
+/// A generation 1 `random` leader with two deciders and queue depth eight.
 fn leading(steps: impl IntoIterator<Item = Step>) -> Bed {
     bed(Some(preset("random", 1)), true, (2, 8), steps)
 }
 
-/// A frame for `model` with the case's budget.
 pub(crate) fn frame_for(model: &str, id: u8, seed: u64) -> proto::DecideRequest {
     proto::DecideRequest {
         request_id: vec![id],
@@ -619,8 +596,7 @@ pub(crate) fn frame(id: u8, seed: u64) -> proto::DecideRequest {
     frame_for(MODEL, id, seed)
 }
 
-/// [`frame`] with a prompt of eight hashed blocks, the same for every
-/// id and seed.
+/// The eight-block prompt is independent of request ID and seed.
 pub(crate) fn hashed(id: u8, seed: u64) -> proto::DecideRequest {
     let mut frame = frame(id, seed);
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -629,14 +605,12 @@ pub(crate) fn hashed(id: u8, seed: u64) -> proto::DecideRequest {
     frame
 }
 
-/// `frame` with `budget` in place of the case's.
 fn budgeted(mut frame: proto::DecideRequest, budget: Duration) -> proto::DecideRequest {
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
     facts.budget_micros = u32::try_from(budget.as_micros()).expect("a budget of seconds");
     frame
 }
 
-/// `frame` in `phase`.
 fn phased(mut frame: proto::DecideRequest, phase: proto::Phase) -> proto::DecideRequest {
     frame
         .facts
@@ -650,9 +624,7 @@ fn checked(frame: proto::DecideRequest) -> Box<Checked> {
     Checked::new(frame).expect("a frame the record holds")
 }
 
-/// `request` as a decider takes it for `gateway` under the term 1,
-/// received and taken at the two instants with budget left, with the
-/// decider's `place` at the leases' files.
+/// The term is 1. The request must have budget left at `now`.
 pub(crate) fn taken_at<'a>(
     request: &'a Checked,
     gateway: GatewayId,
@@ -663,10 +635,7 @@ pub(crate) fn taken_at<'a>(
     taken.expect("budget is left").placed(place)
 }
 
-/// The worker the in-process front names first for `frame`, over the
-/// list `objects` lends as it stands: the
-/// answer reads what the holder held when it was asked. `None` where
-/// the front names no worker.
+/// First in-process target from the holder's list at call time, or `None` without a target.
 pub(crate) fn lent_pick(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -693,8 +662,7 @@ pub(crate) fn lent_pick(
 }
 
 impl Bed {
-    /// Hands `frame` over as `gateway`'s, received `received` after the
-    /// take; why it took no place, if it took none.
+    /// `received` is an offset from the election take. `None` means the queue accepted the job.
     fn submit_at(
         &self,
         frame: proto::DecideRequest,
@@ -714,8 +682,6 @@ impl Bed {
         self.submit_at(frame, GATEWAY, Duration::ZERO)
     }
 
-    /// The next answer, within the case's patience, as its stream
-    /// would send it.
     async fn answer(&mut self) -> proto::DecideAnswer {
         timeout(PATIENCE, self.answers.recv())
             .await
@@ -724,15 +690,12 @@ impl Bed {
             .frame()
     }
 
-    /// `frame`'s answer: handed over and waited for.
     async fn ask(&mut self, frame: proto::DecideRequest) -> proto::DecideAnswer {
         assert_eq!(self.submit(frame), None);
         self.answer().await
     }
 
-    /// The engine's own decision for `frame`, made in the case's thread
-    /// by the in-process front over the list the bed's holder lends at
-    /// the take, as the wire carries it.
+    /// In-process comparison using the holder's list and the election take as decision time.
     fn engines(&self, frame: &proto::DecideRequest, term: u64) -> proto::DecideAnswer {
         let request = checked(frame.clone());
         let wire = frame.facts.as_ref().expect("the case's frame has facts");
@@ -757,7 +720,6 @@ impl Bed {
     }
 }
 
-/// The reason of a `Busy` answer.
 pub(crate) fn busy(answer: &proto::DecideAnswer) -> Reason {
     match &answer.answer {
         Some(Answer::Busy(busy)) => busy.reason(),
@@ -765,7 +727,6 @@ pub(crate) fn busy(answer: &proto::DecideAnswer) -> Reason {
     }
 }
 
-/// The outcome of a decision's answer.
 pub(crate) fn outcome(answer: &proto::DecideAnswer) -> &Outcome {
     match &answer.answer {
         Some(Answer::Decision(proto::Decision {
@@ -776,7 +737,6 @@ pub(crate) fn outcome(answer: &proto::DecideAnswer) -> &Outcome {
     }
 }
 
-/// The worker a pick names first.
 pub(crate) fn picked(answer: &proto::DecideAnswer) -> WorkerId {
     match outcome(answer) {
         Outcome::Pick(pick) => WorkerId(pick.targets.first().expect("a target").id),
@@ -795,7 +755,6 @@ pub(crate) fn lease_of(answer: &proto::DecideAnswer) -> &proto::Lease {
     }
 }
 
-/// `answer` less the lease it carries: what the engine alone decided.
 fn unleased(mut answer: proto::DecideAnswer) -> proto::DecideAnswer {
     if let Some(Answer::Decision(decision)) = &mut answer.answer {
         decision.leases.clear();
@@ -803,7 +762,6 @@ fn unleased(mut answer: proto::DecideAnswer) -> proto::DecideAnswer {
     answer
 }
 
-/// A shed as the engine declines: its reason beside its stage.
 fn declined(reason: proto::ShedReason, stage: &str) -> Outcome {
     Outcome::Shed(proto::Shed {
         reason: reason.into(),
@@ -814,8 +772,6 @@ fn declined(reason: proto::ShedReason, stage: &str) -> Outcome {
     })
 }
 
-/// The rows of the sheds' family on the page of `store`'s engine, as a
-/// scrape of its controller reads them.
 pub(crate) fn sheds(store: &MemoryStore) -> Vec<String> {
     let mut page = String::new();
     store.deciding(|world| world.applied().render_series(&mut page));
@@ -831,14 +787,11 @@ async fn a_decision_names_a_registered_worker_under_the_leaders_term() {
         let answer = bed.ask(frame.clone()).await;
         assert_eq!((answer.request_id.as_slice(), answer.term), (&[id][..], 1));
         assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
-        // The answer is the engine's own decision over the list its
-        // worker objects lend, with its lease.
         assert_eq!(unleased(answer), bed.engines(&frame, 1));
     }
 }
 
-/// A scorer that ranks every worker alike and says that it keeps a
-/// number of each load report: no stage of this build says so.
+/// No built-in stage declares that it retains values from load reports.
 #[derive(Debug)]
 pub(crate) struct KeepsReports;
 
@@ -859,10 +812,7 @@ impl Scorer for KeepsReports {
     }
 }
 
-/// A decision reads a worker's status on its object, and the object's
-/// leads its record's. A worker a drain marks on its object, and one
-/// a verdict sets not ready there, are passed by at the next decision,
-/// and one set ready again is picked again.
+/// The worker object's status takes precedence over its record.
 #[tokio::test]
 async fn a_worker_whose_object_leaves_ready_is_passed_by_at_the_next_decision() {
     let mut bed = leading([]);
@@ -895,24 +845,11 @@ async fn a_worker_whose_object_leaves_ready_is_passed_by_at_the_next_decision() 
     assert_eq!(named, BTreeSet::from([unready, kept]));
 }
 
-/// Same request, same answer, whichever way the engine is asked. Two
-/// stores are laid alike under one document, each with its own engine
-/// and its own worker objects. One engine is asked in process, at its
-/// entry that issues a lease, over the list its holder lends and the
-/// places the case states by hand. The other is asked by frames,
-/// through a deciding thread. Under each stock policy every request of
-/// a run is answered the same workers in the same order, or the same
-/// shed under the same stage: for a gateway that dials every worker,
-/// for one whose wires take workers, and for one under a standing veto.
-/// Each side counts a request in flight on its worker's object: the
-/// store by the lease it files, the host in process as a load guard
-/// does.
+/// Compare ordered targets or shed reason and stage across separate engines and worker objects.
 #[tokio::test]
 async fn the_in_process_front_and_the_served_path_decide_alike() {
     const WIRED: GatewayId = GatewayId(21);
     const VETOING: GatewayId = GatewayId(22);
-    // A request that states what the stock policies read: a seed, a
-    // client key, a session key, a prompt's block hashes and its size.
     let asked = |id: u8| {
         let mut frame = keyed(u64::from(id % 5) + 1, 500 + u64::from(id));
         frame.request_id = vec![id];
@@ -922,8 +859,6 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
         facts.prompt_tokens = 8 * 16;
         frame
     };
-    // The workers an answer names in their order, or its shed's reason
-    // and stage.
     let said = |answer: &proto::DecideAnswer| match outcome(answer) {
         Outcome::Pick(pick) => Ok(pick.targets.iter().map(|to| to.id).collect::<Vec<_>>()),
         Outcome::Shed(shed) => Err((shed.reason(), shed.emptied_by.clone())),
@@ -936,8 +871,6 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
         fleet(&beside, &objects);
         let applied = beside.apply(preset(name, 1));
         applied.expect("above the unbound start");
-        // Three more workers on each side, which state their wires: a
-        // gateway that states gRPC dials the last two of them alone.
         let both = WireModes::HTTP.union(WireModes::GRPC);
         let stating = [
             ("h0", WireModes::HTTP),
@@ -975,9 +908,7 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
                     let at = ids.iter().position(|id| id == worker);
                     u32::try_from(at.expect("a worker of the list")).expect("a short list")
                 };
-                // What the gateway may take of the list, by hand: the
-                // places its wires leave it, and the place its veto
-                // holds back, which no rule lifts.
+                // Mirror the gateway's wire restrictions and its veto, which no rule can lift here.
                 let mut left: Vec<u32> = dialed.iter().map(place).collect();
                 left.sort_unstable();
                 let held_back = [place(&vetoed)];
@@ -995,9 +926,7 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
                     Ok(Decided::Whole(decided, _)) => decided.decision,
                     other => panic!("{name}, request {id}: a whole decision: {other:?}"),
                 };
-                // A host in process counts the request it sends on its
-                // worker's object, by a load guard. The store counts a
-                // lease on file there.
+                // Mirror the in-process load guard. The served path counts the filed lease instead.
                 let pick = decision.pick();
                 if let Some(first) = pick.and_then(|pick| pick.targets.first()) {
                     let sent = usize::try_from(first.position).expect("a place of the list");
@@ -1011,31 +940,19 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
     }
 }
 
-/// Under a hash index a served decision can write the record of sent
-/// prefixes behind its pick: on workers that publish no cache events a
-/// request then lands where its prefix was sent.
+/// With a hash index, a repeat can find the worker through sent prefixes even without cache events.
 #[tokio::test]
 async fn a_served_request_lands_where_its_prefix_was_sent() {
     let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
-    // Each lease on file books its worker: load alone would send the
-    // next request to another.
+    // Load alone would favor a worker without the first lease.
     for (id, seed) in (2..=4).zip(101..) {
         let returned = picked(&bed.ask(hashed(id, seed)).await);
         assert_eq!(returned, sent, "request {id}");
     }
 }
 
-/// Under a tree index a served decision that is named its rows reads and
-/// writes no record of sent prefixes: the `cache_aware` preset's. Its
-/// holders are the index's or a lent tree's, and this bed's store is lent
-/// neither, as an engine whose host keeps none. So on workers that publish
-/// no cache events the request is named no holder: the record holds no
-/// worker behind it, and the next request of its prefix goes by load, to
-/// another worker than the one a lease books. A controller's build lends
-/// its store the replica's own tree, and the request then lands where its
-/// prefix was sent
-/// ([`trees::a_served_request_under_a_tree_index_lands_where_its_prefix_was_sent`]).
+/// This bed lacks both the borrowed tree described in `keyed_cache_aware` and cache events.
 #[tokio::test]
 async fn a_served_request_named_its_rows_goes_by_load() {
     let mut bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
@@ -1046,15 +963,11 @@ async fn a_served_request_named_its_rows_goes_by_load() {
     assert_eq!(sent_prefixes(&bed).unwrap_or_default(), Vec::new());
 }
 
-/// An entry of the record of sent prefixes is a prediction made at the
-/// decision. A served decision whose last read of the clock finds its
-/// budget gone leaves as `Busy` and gives its lease up. Its entry
-/// stays, and the next request with that prefix follows it.
+/// Giving up the lease on budget expiry leaves the prediction made at decision time intact.
 #[tokio::test]
 async fn a_decision_that_leaves_as_busy_keeps_its_prefix_for_the_next_request() {
     let fresh = |steps: Vec<Step>| bed(Some(keyed_cache_aware(1)), true, (1, 8), steps);
-    // Where the late request lands, and a second request that lands
-    // elsewhere as the first of its prefix, each on a bed of its own.
+    // Choose a seed that would pick elsewhere without the prediction.
     let late = picked(&fresh(Vec::new()).ask(hashed(1, 100)).await);
     let mut elsewhere = None;
     for seed in 101..=132 {
@@ -1064,9 +977,7 @@ async fn a_decision_that_leaves_as_busy_keeps_its_prefix_for_the_next_request() 
         }
     }
     let seed = elsewhere.expect("a seed that lands on another worker");
-    // The same two requests on one bed. The first decision's last read
-    // of the clock shows its budget gone, and the second is taken at
-    // the first's instant again.
+    // Expire the first budget at the final read, then reset time for the second request.
     let steps = [Duration::ZERO, BUDGET, Duration::ZERO].map(Step::At);
     let mut bed = fresh(steps.into());
     let answer = bed.ask(hashed(1, 100)).await;
@@ -1076,19 +987,14 @@ async fn a_decision_that_leaves_as_busy_keeps_its_prefix_for_the_next_request() 
     assert_eq!(next, late, "the late decision's entry is followed");
 }
 
-/// The workers the engine's record of the prefixes sent for [`MODEL`]
-/// holds a place for, in the bed's store: `None` where the engine keeps
-/// no record of the model.
+/// `None` means the engine has no sent-prefix record for `MODEL`.
 fn sent_prefixes(bed: &Bed) -> Option<Vec<WorkerId>> {
     let held = bed.store.deciding(|world| world.front().affinity().held());
     let of_model = |(model, _): &(Box<str>, _)| **model == *MODEL;
     held.into_iter().find(of_model).map(|(_, workers)| workers)
 }
 
-/// The bed under the `cache_aware` preset and a hash index
-/// ([`keyed_cache_aware`]) behind one request of a hashed prompt, with the
-/// worker the request was sent to and the facts that worker is registered
-/// under: the model's record holds a place for that worker alone.
+/// Returns the sole recorded worker and its registration facts alongside the hash-index bed.
 async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
     let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
@@ -1097,29 +1003,20 @@ async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
     (bed, sent, row.facts)
 }
 
-/// The record of sent prefixes stands across an apply: the store keeps
-/// one engine for its life, and the record is that engine's. A request
-/// whose prefix was sent under the generation before lands where the
-/// prefix was sent.
+/// The store keeps one engine across generations. Its sent-prefix record survives this apply.
 #[tokio::test]
 async fn a_request_lands_where_its_prefix_was_sent_under_the_generation_before() {
     let (mut bed, sent, _) = sent_one_prefix().await;
     let next = keyed_cache_aware(2);
     bed.store.apply(next).expect("a later generation");
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    // Each lease on file books its worker: load alone would send the
-    // next request to another.
     for (id, seed) in (2..=4).zip(101..) {
         let returned = picked(&bed.ask(hashed(id, seed)).await);
         assert_eq!(returned, sent, "request {id}");
     }
 }
 
-/// The store tells its one engine each word of its membership, under
-/// whichever generation stands. A worker that leaves behind an apply
-/// leaves the record of the prefixes it was sent under the generation
-/// before, and registered again under its id it is named for none of
-/// them.
+/// The same engine receives membership changes even after an apply.
 #[tokio::test]
 async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_before() {
     let (bed, sent, facts) = sent_one_prefix().await;
@@ -1137,17 +1034,13 @@ async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_befor
     assert_eq!(sent_prefixes(&bed), Some(Vec::new()));
 }
 
-/// `facts` written through the bed's holder, as a registration call
-/// writes a row: the row's id.
+/// Use the registration path through the holder.
 fn rewritten(bed: &Bed, facts: WorkerFacts) -> WorkerId {
     let (store, objects) = (&bed.store, &bed.reads.objects);
     let written = objects.upsert(store, facts, Registrant::Control);
     written.expect("the store takes the write").id()
 }
 
-/// A served engine's records of sent prefixes hear the store's word of
-/// a replacement. A key registered again under a new incarnation is a
-/// new id, and the records keep no place for the id that went.
 #[tokio::test]
 async fn the_sent_prefixes_of_a_replaced_incarnation_are_forgotten() {
     let (bed, sent, facts) = sent_one_prefix().await;
@@ -1160,11 +1053,7 @@ async fn the_sent_prefixes_of_a_replaced_incarnation_are_forgotten() {
     assert_eq!(sent_prefixes(&bed), Some(Vec::new()));
 }
 
-/// The records hear the store's word of a worker that stands under its
-/// id and serves a model no more. A registration that keeps the
-/// worker's models keeps what the worker was sent, whether it changes a
-/// limit of the worker or its width. One that takes the model off
-/// leaves the records no place for the worker.
+/// A worker that keeps its ID and models retains its prefix entries across limit or width changes.
 #[tokio::test]
 async fn the_sent_prefixes_of_a_worker_that_left_its_model_are_forgotten() {
     let (bed, sent, facts) = sent_one_prefix().await;
@@ -1188,8 +1077,7 @@ async fn the_sent_prefixes_of_a_worker_that_left_its_model_are_forgotten() {
     assert_eq!(sent_prefixes(&bed), Some(Vec::new()));
 }
 
-/// Sixteen requests of one stream in flight at once, and their answers:
-/// a pick's lease id, or the reason of a `Busy`.
+/// Submit all 16 requests on one stream before reading any lease IDs or `Busy` reasons.
 pub(crate) async fn burst(
     deciders: &DecisionSlots,
     sender: &mpsc::Sender<wire::Decided>,
@@ -1232,8 +1120,7 @@ pub(crate) async fn burst_of(
     read
 }
 
-/// The word a term's mark says, as a case hears it: each call tells the
-/// case, then waits for its go.
+/// Each term mark blocks until the test replies on the second channel.
 fn heard(bed: &Bed) -> (std_mpsc::Receiver<()>, std_mpsc::SyncSender<()>) {
     let (reached, words) = std_mpsc::sync_channel(8);
     let (go, held) = std_mpsc::sync_channel::<()>(8);
@@ -1245,11 +1132,9 @@ fn heard(bed: &Bed) -> (std_mpsc::Receiver<()>, std_mpsc::SyncSender<()>) {
     (words, go)
 }
 
-/// What the engine told a stage of leases: an issue by its id, a release
-/// by its id and reason.
+/// `None` marks issue and `Some(reason)` marks release for the lease ID.
 pub(crate) type Calls = Vec<(u64, Option<ReleaseReason>)>;
 
-/// The `random` picker, keeping what the engine tells it of leases.
 #[derive(Debug)]
 struct Told(Arc<Mutex<Calls>>);
 
@@ -1285,9 +1170,7 @@ impl Picker for Told {
     }
 }
 
-/// The `random` preset as `generation`, picking through [`Told`]: what
-/// that generation's engine tells its stage of leases is kept in
-/// `told`.
+/// Each generation gets a fresh registry so its `Told` picker records its own lease events.
 pub(crate) fn hearing(told: &Arc<Mutex<Calls>>, generation: u64) -> AppliedSpec {
     let kept = Arc::clone(told);
     let mut catalog = StageRegistry::builtin();
@@ -1303,22 +1186,19 @@ pub(crate) fn hearing(told: &Arc<Mutex<Calls>>, generation: u64) -> AppliedSpec 
         .expect("the catalog holds the stage")
 }
 
-/// `frame` as its gateway sends it again, holding no answer to the
-/// first ask.
+/// Model a gateway resending a request for which it holds no answer.
 fn again(mut frame: proto::DecideRequest) -> proto::DecideRequest {
     frame.again = true;
     frame
 }
 
-/// The requests the bed's deciders counted as asked again: those that
-/// found no lease waiting, and those whose earlier lease was ended.
+/// Retry counts for a missing prior lease and an ended prior lease, in that order.
 fn asked_again(bed: &Bed) -> [u64; 2] {
     let again = bed.counts.again.each_ref();
     again.map(|count| count.load(Ordering::Relaxed))
 }
 
-/// [`Seen`], as a stage that says it may refuse by a report of
-/// leases.
+/// `Seen` with a declaration that the stage may refuse based on lease reports.
 #[derive(Debug)]
 struct Counted(Seen);
 
@@ -1346,9 +1226,7 @@ impl Picker for Counted {
     }
 }
 
-/// The `random` preset as generation 1 with the case's picker in its
-/// profile's pick: a picker that keeps what each decision reads in
-/// `rows`, made by `stage`.
+/// Build the test stage around `Seen` to capture each decision's reads.
 fn seeing<P: Picker + 'static>(
     rows: &Arc<Mutex<Vec<SeenRows>>>,
     stage: impl Fn(Seen) -> P + Send + Sync + 'static,
@@ -1360,12 +1238,9 @@ fn seeing<P: Picker + 'static>(
     })
 }
 
-/// Two leases on the second file of `store`, booked on `member`, under
-/// the watch of that file's place, and the release of the first handed
-/// and left in the file's ring. The place is the case's own, so no
-/// decider's look applies the frame: its next look says whether the
-/// frame still waited ([`LookOutcome::Fed`]) or was applied meanwhile
-/// ([`LookOutcome::Quiet`]).
+/// The test owns the second file's watch, so no background look drains the first release.
+/// The second lease keeps the watch active. On the next look, `Fed` means the release was
+/// still queued and `Quiet` means it was already applied.
 pub(crate) fn a_frame_under_the_second_files_watch(
     store: &Arc<MemoryStore>,
     member: WorkerId,
@@ -1408,8 +1283,7 @@ pub(crate) fn a_frame_under_the_second_files_watch(
     place
 }
 
-/// One model a decider, in the deciders' order: the first names of an
-/// endless run whose requests each of `count` deciders takes.
+/// One model per decider in slot order. `count` must match the number of deciders.
 fn a_model_each(deciders: &DecisionSlots, count: usize) -> Vec<String> {
     let mut models: Vec<Option<String>> = vec![None; count];
     for name in (0_u32..).map(|at| format!("model-{at}")) {
@@ -1424,11 +1298,9 @@ fn a_model_each(deciders: &DecisionSlots, count: usize) -> Vec<String> {
     models.into_iter().flatten().collect()
 }
 
-/// What one decision was handed of each row's requests in flight: the
-/// count the request's facts read, and the row's own field.
+/// In-flight counts per candidate, first from request facts and then from the row.
 type SeenRows = Vec<(u32, u32)>;
 
-/// The `random` picker, keeping the reads of every decision.
 #[derive(Debug)]
 struct Seen {
     rows: Arc<Mutex<Vec<SeenRows>>>,
@@ -1441,7 +1313,6 @@ impl Picker for Seen {
         "seen"
     }
 
-    // Keeps what a decision reads and picks as the random picker.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -1463,8 +1334,7 @@ impl Picker for Seen {
     }
 }
 
-/// The deciders as they stand once their one thread ended: its queue
-/// has no reader.
+/// A queue without a reader models a decider whose thread has exited.
 pub(crate) fn gone(reads: &Reads) -> DecisionSlots {
     let (queue, jobs) = std_mpsc::sync_channel(1);
     drop(jobs);
@@ -1476,8 +1346,6 @@ pub(crate) fn gone(reads: &Reads) -> DecisionSlots {
     }
 }
 
-/// A decider's thread that ended takes no request: each one for its
-/// models comes back whole, as gone and never as a full queue.
 #[test]
 fn a_request_for_a_decider_whose_thread_ended_comes_back_as_gone() {
     let deciders = gone(&leading([]).reads);
@@ -1494,9 +1362,7 @@ fn a_request_for_a_decider_whose_thread_ended_comes_back_as_gone() {
     assert_eq!(back, Some((Refused::Gone, vec![1])));
 }
 
-/// A job is a few words, within one cache line: its frame's record lies
-/// on the heap and goes by its pointer. A queue's slot then holds no
-/// frame, and a hand that takes the job copies none.
+/// A heap-backed frame keeps the job within one cache line and avoids copying the frame.
 #[test]
 fn a_job_holds_its_frame_by_one_pointer() {
     let (job, frame) = (size_of::<Job>(), size_of::<Checked>());
@@ -1516,7 +1382,6 @@ async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_han
     let readers = mem::take(&mut *bed.script.readers.lock());
     assert_eq!(readers.len(), 96, "two reads a decision");
     assert!(readers.iter().all(|reader| *reader == own), "{readers:?}");
-    // A model with another key is another decider's, whoever asks.
     let other = (0..64)
         .map(|index| format!("model-{index}"))
         .find(|model| bed.deciders.of(model) != bed.deciders.of(MODEL))
@@ -1534,11 +1399,8 @@ async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_han
     );
 }
 
-/// Takes the row of `worker` out of the bed's store around its holder,
-/// which is told nothing. The worker's object stands as it stood, and
-/// neither the standing world nor the store's table lists it: what the
-/// removal of a worker a world listed leaves between its store's write and
-/// its object's end.
+/// Bypass the holder to reproduce the interval after store removal but before the worker
+/// object disappears. Neither the published world nor the store table lists the worker.
 fn row_taken_out(bed: &Bed, worker: WorkerId) {
     let row = bed.reads.objects.read_row(worker).expect("the row");
     bed.store.remove_handed(row).expect("removed");
@@ -1549,33 +1411,27 @@ fn row_taken_out(bed: &Bed, worker: WorkerId) {
     assert!(stands.is_some(), "the worker's object left");
 }
 
-/// The bed's one worker of `role`: its fleet holds one a side.
 fn side_of(bed: &Bed, role: Role) -> WorkerId {
     let (_, rows) = bed.reads.objects.all_rows(&bed.store);
     let row = rows.iter().find(|row| row.facts.role == role);
     row.expect("the fleet holds one worker a side").id
 }
 
-/// What the engine told a stage of a lease's sides: an issue and a
-/// release, each by the side and the worker its lease books.
+/// Side and booked worker, with the same issue and release convention as `Calls`.
 type SideCalls = Vec<(Side, WorkerId, Option<ReleaseReason>)>;
 
-/// A pair's one request under `id`, whose decode is asked for after
-/// its prefill where `later`.
 fn pair_frame(id: u8, later: bool) -> proto::DecideRequest {
     let mut frame = phased(frame(id, 77), proto::Phase::Prefill);
     frame.decode_later = later;
     frame
 }
 
-/// The decode call of the pair's lease `lease`, for the request `id`.
 fn call(id: u8, lease: u64) -> proto::DecideRequest {
     let mut frame = pair_frame(id, false);
     frame.decode_of = Some(lease);
     frame
 }
 
-/// A dispatch of `side` to the pick's first target.
 fn sent(side: Side) -> Dispatch {
     Dispatch {
         side,
@@ -1584,8 +1440,7 @@ fn sent(side: Side) -> Dispatch {
     }
 }
 
-/// The worker and the decode of each target of a pick's answer, and
-/// each lease's id, side and target index.
+/// Target and optional decode IDs, then each lease's ID, side and target index.
 type PairAnswer = (Vec<(u64, Option<u64>)>, Vec<(u64, proto::Side, u32)>);
 
 fn pair_of(answer: &proto::DecideAnswer) -> PairAnswer {
@@ -1608,8 +1463,6 @@ fn sides_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u32)> {
     decision.leases.iter().map(side).collect()
 }
 
-/// What the leases on file book on each of `workers`, as the worker
-/// objects count it.
 fn booked<const N: usize>(bed: &Bed, workers: [WorkerId; N]) -> [usize; N] {
     workers.map(|id| {
         let row = bed.reads.objects.read_row(id).expect("the row");
@@ -1618,7 +1471,6 @@ fn booked<const N: usize>(bed: &Bed, workers: [WorkerId; N]) -> [usize; N] {
     })
 }
 
-/// The decode side of `lease` as the file holds it.
 fn decode_on_file(bed: &Bed, lease: u64) -> (LeaseState, WorkerId) {
     let sides = bed.store.sides(GATEWAY, LeaseId(lease));
     let decode = sides.and_then(|sides| sides.decode);
@@ -1626,10 +1478,7 @@ fn decode_on_file(bed: &Bed, lease: u64) -> (LeaseState, WorkerId) {
     (decode.state, decode.target)
 }
 
-/// A model no member serves: its decider hands the engine no list, and
-/// the answer is the engine's own for a host that holds no worker of a
-/// model (`single::over_none`): no endpoint, under no stage's name,
-/// whatever the document.
+/// Given no list, `single::over_none` returns `NoEndpoints` because no stage emptied the pool.
 #[tokio::test]
 async fn the_engine_answers_where_no_member_serves_the_model() {
     let none = declined(proto::ShedReason::NoEndpoints, "none");
@@ -1641,16 +1490,11 @@ async fn the_engine_answers_where_no_member_serves_the_model() {
     assert_eq!(bed.counts.awaited.load(Ordering::Relaxed), 0);
 }
 
-/// A controller that holds no document decides nothing. Its store runs
-/// the unbound start: it was given no source, its spec store is empty, or
-/// its start's document waits for its replica's first lead. Under it a
-/// request is no decision: `Busy` with no reason, so with no lease and no
-/// trace, under a count of its own, and its gateway decides it. So it is
-/// for a model the members serve and for one nobody serves. A shed would
-/// say that a document refuses the request, and none has read it. The
-/// first request behind a document's landing is decided under it.
+/// Without a spec, `Busy` carries no trace. The gateway decides even for an unserved model.
 #[tokio::test]
 async fn a_request_under_no_document_is_no_decision() {
+    // No source, an empty spec store or a startup spec awaiting first leadership
+    // can leave the controller unbound. A policy shed would imply a spec decided.
     let mut bed = bed(None, true, (2, 8), []);
     let counted = |count: &AtomicU64| count.load(Ordering::Relaxed);
     let frames = [frame(1, 1), frame_for("model-nobody-serves", 3, 3)];
@@ -1668,7 +1512,6 @@ async fn a_request_under_no_document_is_no_decision() {
         assert_eq!(counts, (asked, 0));
     }
     assert_eq!(bed.store.live(GATEWAY), 0, "no lease is filed");
-    // The document lands, and the unbound start goes.
     bed.store
         .apply(preset("random", 1))
         .expect("above the unbound start");
@@ -1677,7 +1520,6 @@ async fn a_request_under_no_document_is_no_decision() {
     assert_eq!(counted(&bed.counts.awaited), 2);
 }
 
-/// `frame` with what its gateway alone knows.
 fn constrained(
     mut frame: proto::DecideRequest,
     wires: u32,
@@ -1691,12 +1533,7 @@ fn constrained(
     frame
 }
 
-/// The counts a made decision can move are kept in parts, a decider's
-/// own at its index, so no line is written by two of them, and each is
-/// read whole. A model on each of the bed's two deciders, each with one
-/// member its gateway cannot dial, and each decider's first request
-/// with one block hash more than the view reads: a decision counts in
-/// its own decider's part, and deciders past the parts share one.
+/// Separate parts share no cache line. Further deciders share the existing parts in turn.
 #[tokio::test]
 async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
     let mut bed = leading([]);
@@ -1721,8 +1558,6 @@ async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
             Role::Single,
             WireModes::HTTP,
         );
-        // One decision on the first decider, two on the second, and
-        // the first of each with its hashes past the cap.
         for seed in 0..=decider {
             id += 1;
             let mut frame = constrained(frame_for(&model, id, seed as u64), 0b010, None);
@@ -1743,9 +1578,9 @@ async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
         ((1, 1), (2, 1))
     );
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (3, 2));
-    // A part stands on cache lines of its own, so two deciders' parts
-    // share none.
-    assert_eq!((size_of::<Part>(), align_of::<Part>()), (128, 128));
+    let (buckets, nanos) = bed.counts.answer_times(0);
+    assert_eq!((buckets[0], nanos), (3, 0), "all three sheds");
+    assert_eq!((size_of::<Part>(), align_of::<Part>()), (640, 128));
     let counts = DecideStats::default();
     for index in 0..PARTS + 2 {
         let part = counts.part(index);
@@ -1761,7 +1596,6 @@ async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
     assert_eq!((counts.undialed(), counts.hashes_cut()), (whole, 3 * whole));
 }
 
-/// The bed's frame under a session key.
 fn keyed(key: u64, seed: u64) -> proto::DecideRequest {
     let mut frame = frame(u8::try_from(seed % 251).expect("under 251"), seed);
     frame
@@ -1774,23 +1608,15 @@ fn keyed(key: u64, seed: u64) -> proto::DecideRequest {
     frame
 }
 
-/// The pins the engine of `store` holds for `session`.
 pub(crate) fn pins_of(store: &MemoryStore, session: view::Session) -> Option<[WorkerId; 2]> {
     store.with_snapshot(|world| world.spec().engine().sessions().pins(session))
 }
 
-/// Stands the bed's worker `worker` in `status`: on its object, as a
-/// verdict leaves it, and the store is told.
 fn set_status(bed: &Bed, worker: WorkerId, status: WorkerStatus) {
     stand(&bed.reads.objects, &bed.store, worker, status);
 }
 
-/// A worker told not ready, or draining, is passed over by the very
-/// next decision, and the store publishes no world for its status: a
-/// decision reads a worker's status on its worker object, so none waits
-/// a publication for a worker that left rotation. Under `round_robin`
-/// the three ready workers take requests by turns, so six in a row on
-/// one worker show the two others passed over.
+/// Six round-robin picks would visit each of three ready workers twice without a status change.
 #[tokio::test]
 async fn a_worker_told_out_of_rotation_is_passed_over_with_no_publication() {
     for out in [WorkerStatus::NotReady, WorkerStatus::Draining] {

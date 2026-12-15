@@ -1,50 +1,27 @@
-//! The trees of the prompts a host sent to its workers, one token tree a
-//! model, kept beside the worker objects for a host whose engine decides
-//! over their lists.
+//! The host lends the engine one sent-prefix tree per model through
+//! [`CacheIndexes::token_tree`](crate::engine::CacheIndexes::token_tree). For requests
+//! that name an entry, the tree matches whole hashes of token blocks or text windows.
+//! The host holds no prompt token IDs. The first page separates cache partitions by
+//! seed, with all bits inverted for text to keep the two kinds apart.
 //!
-//! The engine over worker lists keeps no tree. It asks its host for a
-//! model's ([`CacheIndexes::token_tree`]), calls that tree's match for a
-//! request whose maker names its entry, and leaves the rest to the host:
-//! the tree's size, and a worker that left. This is that rest, for a host
-//! that keeps its worker objects here.
+//! Only the deepest matching node supplies tenants. A stale or ineligible worker can
+//! therefore hide another worker's shorter match. The holder calls [`SentTrees::left`]
+//! when an object ends, including when a standby restore ends the old object first.
 //!
-//! **A tree's page is two ids** ([`SentTrees::PAGE`]). Such a host holds no
-//! token id of a prompt. Its requests name their entries by the hashes of
-//! their blocks, each hash as two ids, so a page is one hash and a match is
-//! whole hashes. One page leads an entry, the request's cache partition as
-//! a seed, so two partitions share no entry. A request hashed by its text
-//! is named by the hashes of its windows the same way, behind that seed
-//! with every bit turned: the two kinds share no entry in the one tree.
+//! On a leader write or follower event, `Held::tell_a_list_left` in `objects` checks a
+//! key's next life replacing the object at the same address. It queues removal if the
+//! worker leaves a registered list, changes role or changes any fact besides models
+//! that the comparison covers. Such changes can affect eligibility. Adding a first
+//! model loses no list because the wildcard covers all workers. The comparison skips
+//! incarnation and nonempty KV transfer engine IDs, which a health loop sets as a field.
+//! Empty IDs remain labels and count.
 //!
-//! **A worker that left** is told by the holder of the worker objects, in
-//! the turn that takes its row out ([`SentTrees::left`]). The turn queues
-//! the worker's address and walks no tree. The next pass takes out every
-//! entry under that address. So a worker whose next life takes the address
-//! ahead of that pass loses what that life was sent by then too.
+//! As in a gateway, adding models alone in such a replacement preserves prefixes.
+//! A restarted engine can then look warm until each prefix is sent again, costing
+//! one cold run per prefix.
 //!
-//! **The size** is the model's `index` entry of the document in force: its
-//! `max_size`, in tokens summed over the workers, met once every `sweep_s`
-//! seconds. A page counts as one block of the document's size, whatever
-//! size its request stated: the tree is held to `max_size` divided by that
-//! size, in pages, and to one page at least. The engine's own record of
-//! sent prefixes is held by the same rule under a tree index, over the
-//! size its model's workers registered where they registered one. Between
-//! two passes a tree grows past it. An entry whose cadence is the longest
-//! starts no pass, and its tree is held to no size, as a gateway's is. A
-//! document that changes a model's entry changes what the tree that stands
-//! is held to from its next pass on: the tree is the same tree, and
-//! nothing of it leaves at the apply.
-//!
-//! Both run in one pass, off every decision and off the holder's turn
-//! ([`SentTrees::due`], [`Pass::run`]): the host asks what is due on a tick
-//! of its own and hands the work to a thread that may block. One pass runs
-//! at a time, and a tick that finds one running starts none.
-//!
-//! A tree is made at its model's first ask and stands for the host's life.
-//! Nothing empties it where a replica stops leading: a replica that leads
-//! again reads what it wrote before, less the workers that left since.
-//!
-//! [`CacheIndexes::token_tree`]: crate::engine::CacheIndexes::token_tree
+//! Trees may exceed their limits between size sweeps. A spec change leaves the tree
+//! intact and takes effect at the next pass.
 
 use std::{
     collections::HashMap,
@@ -61,41 +38,31 @@ use parking_lot::Mutex;
 
 use crate::document::AppliedSpec;
 
-/// One model's tree, and when its size was last met.
 struct Kept {
     tree: Arc<TokenTree>,
     met: Instant,
 }
 
-/// What stands between two passes.
 #[derive(Default)]
 struct Standing {
-    /// A model's tree, by the id the engine asks it by: the first worker's
-    /// card that answers the request's model name, else the id that worker
-    /// registered. The size's pass reads the model's `index` entry by the
-    /// same id.
+    /// The tree and spec lookup share a model ID. Use the first worker's matching card ID
+    /// for the requested name, falling back to that worker's registered ID.
     models: HashMap<Box<str>, Kept>,
-    /// The addresses of the workers that left since the last pass.
     left: Vec<TenantId>,
 }
 
-/// A host's trees of sent prefixes, a model each.
 #[derive(Default)]
 pub(crate) struct SentTrees {
     standing: Mutex<Standing>,
-    /// Whether a pass's work runs. The tick alone sets it, and the pass
-    /// clears it at its end.
     passing: Arc<AtomicBool>,
 }
 
 impl SentTrees {
-    /// The page of every tree made here, in ids: one block hash, as the two
-    /// ids a request names it by.
+    /// IDs per page. Matching must stop at a whole hash (two halves).
     pub(crate) const PAGE: usize = 2;
 
-    /// The tree of `model`, made at its first ask. Every later ask is handed
-    /// the same tree. The engine asks where it reads a list's table, not
-    /// for a request.
+    /// The engine asks when reading a list's table, outside individual requests.
+    /// The same tree survives for the host's lifetime. Losing leadership never clears it.
     pub(crate) fn token_tree(&self, model: &str) -> Arc<TokenTree> {
         let mut standing = self.standing.lock();
         if let Some(kept) = standing.models.get(model) {
@@ -110,17 +77,18 @@ impl SentTrees {
         tree
     }
 
-    /// The worker at `address` left: its entries leave every tree at the
-    /// next pass. Called in the holder's turn, which waits for one push.
+    /// Queue only the address in the holder's turn. The next pass removes it from every tree,
+    /// including entries sent to a new worker at that address before the pass.
     pub(crate) fn left(&self, address: &str) {
         self.standing.lock().left.push(TenantId::from(address));
     }
 
-    /// The work that is due at `now` under `spec`, the document in force:
-    /// the workers that left since the last pass, and each tree whose
-    /// `index` entry's cadence is past. `None` where nothing is due, and
-    /// while an earlier pass still runs: the workers that left then wait
-    /// for the next tick. One caller asks, on its own tick.
+    /// One caller ticks outside decisions and the holder's turn. Return `None` if nothing
+    /// is due or a pass is outstanding. Departures during a pass wait for another tick.
+    /// Check size every `sweep_s` seconds unless `u32::MAX` disables sizing, as in a gateway.
+    /// Each model's `max_size` counts tokens across workers. Allow at least one page and
+    /// charge one spec block per page regardless of request size. The engine's own record
+    /// under a tree index uses the registered block size when available.
     pub(crate) fn due(&self, spec: &AppliedSpec, now: Instant) -> Option<Pass> {
         if self.passing.load(Ordering::Acquire) {
             return None;
@@ -129,9 +97,6 @@ impl SentTrees {
         let left = mem::take(&mut standing.left);
         let mut trees = Vec::new();
         let mut sized = Vec::new();
-        // A page is one block: the bound's tokens over the document's block
-        // size, and one page at least. The engine's own record is held by
-        // the same rule, over the size its workers registered.
         let block = u64::from(spec.block_size().max(1));
         for (model, kept) in &mut standing.models {
             if !left.is_empty() {
@@ -160,18 +125,14 @@ impl SentTrees {
 
 /// One pass's work, for a thread that may block: it walks whole trees.
 pub(crate) struct Pass {
-    /// The workers that left, taken out of each of `trees`.
     left: Vec<TenantId>,
     trees: Vec<Arc<TokenTree>>,
-    /// The trees whose cadence is past, each with the size it is held to.
     sized: Vec<(Arc<TokenTree>, usize)>,
     passing: Arc<AtomicBool>,
 }
 
 impl Pass {
-    /// Takes the workers that left out of every tree, then brings each tree
-    /// that is due down to its size. It runs beside the decisions that walk
-    /// the same trees, as a gateway's pass over its trees does.
+    /// Remove departed workers before sizing, concurrently with decisions as in a gateway.
     pub(crate) fn run(self) {
         for tree in &self.trees {
             for worker in &self.left {
@@ -185,8 +146,7 @@ impl Pass {
 }
 
 impl Drop for Pass {
-    /// The next tick may start a pass: said where the work ends, and where
-    /// it never ran.
+    /// Even an unrun pass must release the next tick.
     fn drop(&mut self) {
         self.passing.store(false, Ordering::Release);
     }

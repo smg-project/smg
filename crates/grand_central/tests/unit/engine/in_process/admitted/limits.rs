@@ -1,12 +1,14 @@
-//! The cases of an admission's limits at the engine over worker lists: a
-//! request is charged once, at its call's first decision, in each limit
-//! of its own binding's admission, ahead of its judge. The cases of a
-//! request that an admission holds stand with the hold's
-//! (tests/unit/engine/in_process/hold). The counters' own cases stand
-//! with them
-//! (tests/unit/engine/framework/limits), and those of what the engine
-//! keeps of a document's limits with the admission's
-//! (tests/unit/engine/framework/admission).
+//! The first decision checks each rate limit of the binding's admission before either side
+//! of a pair and before load limits. Rate limits apply at every priority. Load limits judge
+//! only priorities the admission holds. Retries, further decisions in one call and asks
+//! marked `asked_again` skip the rate check. A gateway's tenant fingerprint gets its own
+//! counter under a tenant limit.
+//!
+//! For plain requests here, request-only limits can charge before a pick or draw without
+//! building a request. A same-attempt `asked_again` can still use that path. A retry takes
+//! a whole decision. A token charge needs a lease for settlement (see `trued`).
+//! In these tests a whole decision consults the list's load limits, leaving a record that
+//! picks and draws alone do not.
 
 use std::{
     cell::Cell,
@@ -29,7 +31,7 @@ use smg_worker::{
 
 use super::{admitting, counted, pool, side, stock, Open};
 use crate::{
-    document::spec::{Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec},
+    document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec},
     engine::{
         framework::{AloneAsks, InTheWay, Place, ADMISSIONS},
         in_process::{
@@ -47,28 +49,24 @@ mod drawn;
 mod enforced;
 mod kinds;
 mod narrowed;
+mod refusal_block;
+mod tenants;
 mod trued;
 mod would_refuse;
 
-/// The prompt of each request of these cases: four token ids.
 const PROMPT: [u32; 4] = [7; 4];
 
-/// `document` under the generation `number`, whose first binding names
-/// the admission `batch`: on, with no load limit, under `limits`.
+/// `batch` has no load limit. Its rate limits default to `count-only`.
 fn limiting(mut document: PolicySpec, number: u64, limits: Value) -> PolicySpec {
     let written = json!({ "rate_limits": limits });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
-/// The stock rotation's spec under `limits` ([`limiting`]), with a place
-/// of another kind ahead of its own: the model `whole` under a rotation
-/// that tests two of the three stock filters, which a whole decision
-/// decides. Its binding names no admission, and no stage of the spec
-/// takes a word on a lease.
+/// The two-filter rotation for `whole` requires a whole decision. No stage here needs lease events.
 fn mixed(limits: Value) -> PolicySpec {
     let mut document = limiting(stock("round_robin"), 1, limits);
     let two = json!({ "filter": ["healthy", "not-tried"], "pick": "round-robin" });
@@ -82,9 +80,7 @@ fn mixed(limits: Value) -> PolicySpec {
     document
 }
 
-/// [`mixed`] with the place of the model `whole` under the stock
-/// `least_load`: a stage of the spec takes a word on a lease, and the spec
-/// keeps no sample.
+/// Like [`mixed`], with a stage that needs lease events and sampling off.
 fn heard(limits: Value) -> PolicySpec {
     let mut document = mixed(limits);
     document.profiles.extend(stock("least_load").profiles);
@@ -92,31 +88,32 @@ fn heard(limits: Value) -> PolicySpec {
     document
 }
 
-/// `document` as applied by a host that states each request's tenant and
-/// its priority band.
 fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().stating_tenants();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
 
-/// The engine of `document`, as its host holds it: for the life of the
-/// process.
 fn hosted(document: &PolicySpec) -> &'static InProcess {
     hosted_as(applied(document))
 }
 
-/// The engine of a document as `applied`, for the life of the process.
 fn hosted_as(applied: AppliedSpec) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(applied)))
 }
 
-/// What each limit of the admission `batch` counted under the document
-/// `engine` runs, in its list's order: its counts by the series' five
-/// results (`passed`, `refused`, `would-refuse`, `no-tenant`,
-/// `past-bound`), and the counters it holds.
+/// The host supplies tenant, priority and host count. Omitting `share` selects `auto`.
+pub(super) fn among_hosts(limits: Value) -> &'static InProcess {
+    let document = limiting(stock("round_robin"), 1, limits);
+    let mut admissions = document.admissions.values();
+    assert!(admissions.all(Admission::share_is_auto), "a share left out");
+    let catalog = StageRegistry::builtin().stating_tenants().stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted_as(applied.expect("the document validates"))
+}
+
+/// For each `batch` limit in order, results are `passed`, `refused`, `would-refuse`,
+/// `no-tenant`, `past-bound`, followed by the number of counters held.
 fn limits_of(engine: &InProcess) -> Vec<([u64; 5], usize)> {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -130,9 +127,6 @@ fn limits_of(engine: &InProcess) -> Vec<([u64; 5], usize)> {
     limits
 }
 
-/// One request of the tenant `tenant` over `lists`, of [`PROMPT`] and of
-/// a body that its host sizes at as many tokens, at the decision `attempt`
-/// of its call.
 fn asked<'a>(tenant: Option<&'a str>, attempt: u8, lists: WorkerLists<'a>) -> PlaceRequest<'a> {
     PlaceRequest {
         tenant,
@@ -146,15 +140,10 @@ fn asked<'a>(tenant: Option<&'a str>, attempt: u8, lists: WorkerLists<'a>) -> Pl
     }
 }
 
-/// A request is charged at its first decision in each limit of its
-/// binding's admission: one request, and its body's tokens. Each limit
-/// judges alone: one with no room takes nothing and counts the request as
-/// one it would refuse, and the request is placed all the same. A request
-/// that states no tenant passes a limit by tenant uncounted. A retry
-/// charges nothing: its first attempt was charged.
+/// In `count-only`, a limit without room records `would-refuse` without spending or blocking
+/// another limit's charge. A tenant limit passes requests without a tenant uncounted.
 #[test]
 fn a_request_is_charged_at_its_first_decision_in_each_limit_of_its_admission() {
-    // Three requests a minute for the admission, and ten tokens a tenant.
     let limits = json!([
         { "by": "admission", "requests_per_minute": 3 },
         { "by": "tenant", "tokens_per_minute": 10 },
@@ -178,14 +167,12 @@ fn a_request_is_charged_at_its_first_decision_in_each_limit_of_its_admission() {
         [([2, 0, 0, 0, 0], 1), ([2, 0, 0, 0, 0], 1)],
         "each limit charged each request: eight of the tenant's ten tokens"
     );
-    // The tenant's third request asks four tokens of the two it has left.
     place(Some("a"), 0);
     assert_eq!(
         limits_of(engine),
         [([3, 0, 0, 0, 0], 1), ([2, 0, 1, 0, 0], 1)],
         "each limit judges alone"
     );
-    // The admission's three are spent: another tenant's own budget has room.
     place(Some("b"), 0);
     assert_eq!(
         limits_of(engine),
@@ -205,12 +192,8 @@ fn a_request_is_charged_at_its_first_decision_in_each_limit_of_its_admission() {
     );
 }
 
-/// A limit of tokens charges the size that a request's host states of its
-/// body, and nothing else: a request that states a prompt and no such
-/// size is charged one request and no token.
 #[test]
 fn a_request_that_states_no_size_of_its_body_is_charged_no_token() {
-    // One token a minute for the tenant: no stated size has room.
     let limits = json!([
         { "by": "tenant", "requests_per_minute": 100, "tokens_per_minute": 1 },
     ]);
@@ -239,18 +222,7 @@ fn a_request_that_states_no_size_of_its_body_is_charged_no_token() {
     );
 }
 
-/// Under two limits of tokens a request's size is one word: the size its
-/// host makes of its body once and states with the request
-/// ([`PlaceRequest::body_tokens`]). The charge reads that word once and
-/// charges it in each limit: no limit asks a size of its own, and none
-/// reads the prompt.
-///
-/// Here a body of five tokens beside a prompt of four ids stands under
-/// twelve tokens a minute for the admission and six for its tenant. The
-/// admission's budget takes two such bodies and no third, and the
-/// tenant's takes one: each holds the stated size once a request it
-/// passed. A request that states no size passes both limits, which have
-/// no room for its prompt's four ids: it is charged no token.
+/// The host sizes the body once. One read supplies both limits, regardless of prompt length.
 #[test]
 fn two_limits_of_tokens_charge_the_one_size_a_request_states() {
     let limits = json!([
@@ -293,9 +265,8 @@ fn two_limits_of_tokens_charge_the_one_size_a_request_states() {
     );
 }
 
-/// A document that validates with a limit of tokens says so
-/// ([`AppliedSpec::limits_tokens`]): its host then states the size of
-/// each request's body. A limit of requests alone asks no size.
+/// When [`AppliedSpec::limits_tokens`] is true, the host supplies [`PlaceRequest::body_tokens`]
+/// for each request. Request limits alone need no size.
 #[test]
 fn a_validated_document_says_whether_it_limits_tokens() {
     let of_tokens = json!([{ "by": "admission", "tokens_per_minute": 9000 }]);
@@ -305,11 +276,7 @@ fn a_validated_document_says_whether_it_limits_tokens() {
     assert!(!limits(of_requests).limits_tokens());
 }
 
-/// Every road a single request takes to its worker charges it once: its
-/// pick under the two stock pickers that one pick decides, its draw under
-/// the one that draws two rows, and its whole decision under the last,
-/// whether the profile counts sends or not.
-/// A document of rate limits alone leases no send for a load limit.
+/// Rate limits alone require no lease for a load limit, even if a profile counts sends.
 #[test]
 fn a_single_request_is_charged_under_each_stock_profile() {
     for name in ["round_robin", "random", "power_of_two", "least_load"] {
@@ -325,9 +292,6 @@ fn a_single_request_is_charged_under_each_stock_profile() {
     }
 }
 
-/// A call that decides again decides the same request: where none of a
-/// decision's targets can be sent to, the call makes three decisions, and
-/// its request is charged once.
 #[test]
 fn a_call_that_decides_again_charges_its_request_once() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -350,8 +314,6 @@ fn a_call_that_decides_again_charges_its_request_once() {
     );
 }
 
-/// A pair is charged once, at its first decision, ahead of its two sides:
-/// its decode charges nothing more.
 #[test]
 fn a_pair_is_charged_once_ahead_of_its_two_sides() {
     let limits = json!([
@@ -395,8 +357,7 @@ fn a_pair_is_charged_once_ahead_of_its_two_sides() {
     );
 }
 
-/// A pair's host whose prefills have no room, or have it: the word of its
-/// own admission of prefills ([`PairAdmission`]).
+/// The host's prefill capacity can change between asks.
 #[derive(Debug)]
 struct Room(Cell<bool>);
 
@@ -410,12 +371,8 @@ impl PairAdmission for Room {
     }
 }
 
-/// A pair that waits for a prefill's room is charged once. Its first ask
-/// is charged and answered the prefills' wait: its host keeps the
-/// request and asks again at the same attempt, with no ticket, and says
-/// so ([`PlaceRequest::asked_again`]). That ask is the same request's,
-/// and no limit counts it again, placed or not. An ask that does not say
-/// so is a new request's.
+/// After a prefill wait without a ticket, the host must set [`PlaceRequest::asked_again`] for
+/// the same attempt, even if it may wait again. Omitting it starts a new request.
 #[test]
 fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -475,12 +432,10 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
     );
 }
 
-/// A single request that its host asks again at one attempt is neither
-/// charged nor judged again: under a load limit and a rate limit, a request
-/// of a held band reads one charge and one judgement behind its two asks.
 #[test]
 fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
     for admission in document.admissions.values_mut() {
@@ -503,13 +458,10 @@ fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
     assert_eq!(counted(engine, Some(-100)), (1, 0), "and one judgement");
 }
 
-/// A limit counts a request of every band: the band is the hold's word.
-/// Under an admission of a load limit and a rate limit, a request of a band the
-/// admission does not hold is charged and not judged against the load limit,
-/// and one of a held band is charged first and judged then.
 #[test]
 fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_own() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
     for admission in document.admissions.values_mut() {
@@ -546,11 +498,8 @@ fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_o
     );
 }
 
-/// A limit goes on under a later document by its admission's name and its
-/// place in the list, where that place keeps its key: what was spent is
-/// spent, the counts go on, and the later document's amount applies at
-/// once. A place whose key changed starts full, at zero. A document that
-/// names no admission charges nothing.
+/// A push preserves spending and counts by admission name, limit position and key. The new
+/// amount applies immediately. A different key starts with a full budget and zero counts.
 #[test]
 fn a_limit_goes_on_under_a_later_document_where_its_place_keeps_its_key() {
     let by_admission = |amount: u32| json!([{ "by": "admission", "requests_per_minute": amount }]);
@@ -599,16 +548,8 @@ fn a_limit_goes_on_under_a_later_document_where_its_place_keeps_its_key() {
     assert!(document.spec.engine().admitted().is_none());
 }
 
-/// A pushed document's amounts pay a counter the time behind the push
-/// alone: the time it idled ahead of the push is paid by the amounts it
-/// was spent under, where the push settles it. Here three requests are
-/// spent of an amount that fills ten again in a microsecond, and a
-/// document of one request a minute is pushed two milliseconds behind
-/// them. The counter is full again under the pushed document, by
-/// admission and by tenant, and a limit by tenant holds no counter for
-/// the tenant until its next request. Paid by the pushed amount, the two
-/// milliseconds give nothing back, and the tenant's next request counts as
-/// one the limit would refuse.
+/// Settle idle time at the old rate. Two milliseconds refill all three requests at ten per
+/// microsecond, but would leave too little for the next request at one per minute.
 #[test]
 fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
     for by in ["admission", "tenant"] {
@@ -648,15 +589,13 @@ fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
     }
 }
 
-/// A document says once, where it is applied, whether an admission of it
-/// that is on states a limit: a request is charged under such a document
-/// alone. A document whose admissions state none tests that byte on its
-/// admission's road, and runs no other instruction of a limit.
+/// Applying the spec sets `charges` once so admission can skip rate limits when none are active.
 #[test]
 fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
     let charges = |document: &PolicySpec| hosted(document).in_force().charges;
     let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let limited = limiting(stock("round_robin"), 1, limits.clone());
     assert!(charges(&limited), "limits alone");
     let load_limited = admitting(stock("round_robin"), 1, load_limits);
@@ -674,15 +613,8 @@ fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
     assert!(!hosted(&off).in_force().admits, "nothing is on");
 }
 
-/// A place whose binding names an admission of limits alone asks more
-/// than one pick of a caller's own, and says so by name: such a pick
-/// charges none. The call that places a request charges the request and
-/// picks its place where nothing else stands in the way: the engine
-/// names the place's profile, and the document asks a request's place
-/// first. An admission that states a load limit
-/// beside its rate limits judges a request, and no pick decides its place.
-/// A document of rate limits alone reads no band, and leases no send for a
-/// load limit. It reads each request's tenant where a limit counts by it.
+/// A caller's own pick skips charging. Placement can charge before a pick when nothing else
+/// requires a decision. Rate limits alone need no priority and read the tenant for tenant limits.
 #[test]
 fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     let by = |key: &str| json!([{ "by": key, "requests_per_minute": 3 }]);
@@ -703,9 +635,9 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     let engine = hosted(&limiting(stock("round_robin"), 1, by("tenant")));
     let document = engine.in_force();
     assert_eq!(document.spec.engine().asks_of_callers(), (true, false));
-    // A load limit beside the rate limit: the admission judges, and no pick
-    // decides.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    // A load limit on the same admission rules out a pick alone.
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut both = admitting(stock("round_robin"), 1, load_limits);
     for admission in both.admissions.values_mut() {
         admission.rate_limits =
@@ -718,8 +650,6 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert!(!asked.picks_charged() && !asked.singles_alone());
     assert!(!document.first_ask.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Decision);
-    // A place of another kind beside the charged one: the call asks a
-    // decision first, and the list's word names the charged place.
     let engine = hosted(&mixed(by("admission")));
     let document = engine.in_force();
     let asked = document.spec.engine();
@@ -728,11 +658,8 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert_eq!(words, (Some(AloneAsks::Charged), None));
     assert!(document.first_ask.picks_charged && !asked.singles_alone());
     assert_eq!(document.single_first, SingleFirst::Decision);
-    // Beside a place whose stage takes a word on a lease, no pick is the
-    // whole of an answer, by the first word. The second says that the
-    // charged place's pick goes on as a pick of no limit does. So it is
-    // where the charged place's own stage takes that word. Under a spec
-    // that keeps a sample its request is made, as before.
+    // In these unsampled cases a stage needing lease events on either binding requires
+    // noting the charged pick. Sampling requires building the request instead.
     let words = |document: &PolicySpec| {
         let document = hosted(document).in_force();
         (
@@ -748,30 +675,7 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert_eq!(words(&sampled), (false, false));
 }
 
-/// A plain single request of a place that one pick decides but for a
-/// limit is picked and charged, and no request is made. Under a document
-/// of limits alone whose every single place is such a place, the placing
-/// call asks a request's place first, as under no admission. The pick
-/// takes the rotation's turn. The request is charged once ahead of it, in
-/// each limit, by the tenant and the size that it states. No request of
-/// the list is judged behind the picks: the judge stands at the head of a
-/// whole decision under such a document, and it asks the list its word.
-///
-/// A request that its host says it asks again is picked too, and charged
-/// nothing. A retry is a request made, as before: its whole decision
-/// charges nothing.
-///
-/// So it is under a spec that mixes such a place with a place of another
-/// kind. Its call asks a decision first, and the charge and the pick
-/// stand inside that decision's pass, ahead of the request's making.
-///
-/// And so it is beside a place whose stage takes a word on a lease: the
-/// pick then goes on as a pick of no limit does there, and no request is
-/// made for it.
-///
-/// The limits state requests alone. Under a limit of tokens the place's
-/// request takes its whole decision and a lease, whose end trues it up
-/// (`limits/trued.rs`).
+/// With mixed profiles, the decision can still charge and pick before building the request.
 #[test]
 fn a_plain_request_under_a_limit_alone_is_picked_and_charged() {
     let limits = json!([
@@ -784,7 +688,6 @@ fn a_plain_request_under_a_limit_alone_is_picked_and_charged() {
     picked_and_charged(&heard(limits), SingleFirst::Decision);
 }
 
-/// The requests of that case under `document`, whose call asks `first`.
 fn picked_and_charged(document: &PolicySpec, first: SingleFirst) {
     let engine = hosted(document);
     assert_eq!(engine.in_force().single_first, first);
@@ -820,8 +723,6 @@ fn picked_and_charged(document: &PolicySpec, first: SingleFirst) {
     turn(&asked(Some("a"), 1, lists));
     assert_eq!(limits_of(engine), six, "a retry charges nothing");
     assert!(judged(), "a retry is a request made");
-    // A tenant stated by its fingerprint, as a gateway states it, is
-    // charged in a counter of its own.
     let hashed = PlaceRequest {
         tenant_hash: 9,
         ..asked(None, 0, lists)
@@ -831,11 +732,7 @@ fn picked_and_charged(document: &PolicySpec, first: SingleFirst) {
     assert_eq!(limits_of(engine), seven);
 }
 
-/// A request whose pick keeps nobody is charged once: ahead of the pick.
-/// It is then made, and its whole decision names its shed and charges
-/// nothing more. So it is beside a place of another kind, whose own
-/// request is charged nothing, and beside one whose stage takes a word on
-/// a lease.
+/// An empty pick falls back to a whole decision for the shed without charging again.
 #[test]
 fn a_request_whose_pick_keeps_nobody_is_charged_once() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -844,10 +741,6 @@ fn a_request_whose_pick_keeps_nobody_is_charged_once() {
     charged_once(&heard(limits), Some("whole"));
 }
 
-/// A charged place whose own stage takes a word on a lease: under the
-/// stock `bucket` beneath a limit, a plain request is charged and picked,
-/// and the pick is noted as under no limit. Its placement owes the lease's
-/// words, and no whole decision ran over the list.
 #[test]
 fn a_charged_pick_is_noted_where_its_own_stage_takes_a_lease() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -866,14 +759,8 @@ fn a_charged_pick_is_noted_where_its_own_stage_takes_a_lease() {
     assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
 }
 
-/// A charged place where a count of sends is all that takes a word on a
-/// lease: another binding's admission states a load limit over sends, and the
-/// model `plain` is bound under an admission of rate limits alone. A plain
-/// request of that place is charged once and picked, and it holds no
-/// lease: it takes no id of the engine's counter. No stage reads the
-/// count, so its placement owes its send where a pool of that load limit ever
-/// named a worker of its list, and none ahead of that. That send is
-/// counted to the other binding's load limit by its worker, as a dispatch is.
+/// Here only load limits read sends. A charged pick owes its send once a pool has named a
+/// worker on its list. The worker determines which limit counts it, just as for a dispatch.
 #[test]
 fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_in_the_load_limit()
 {
@@ -903,8 +790,6 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
         assert_eq!(placement.owes_events(), owes, "whether a send is owed");
         placement
     };
-    // No pool of the load limit named a worker of the list: no load limit
-    // reads a send over it, and neither pick owes one.
     for _ in 0..2 {
         drop(plain(false));
     }
@@ -913,14 +798,11 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
     assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
     let twice = [("capped".to_owned(), 0, [2, 0, 0, 0, 0], 1)];
     assert_eq!(capped_of(engine), twice, "one charge a pick");
-    // A request of the load-limited binding is judged: its list staffs the load
-    // limits.
     let judged = engine.place(&super::request(-100, 0, lists()));
     let mut judged = judged.expect("a placement");
     let leased = ids();
     assert!(leased > before, "the load limit's own binding is leased");
     assert_eq!(super::load_limits_of(engine), [(0.0, 200.0, 2)]);
-    // From there a pick over the list owes its send, and holds no lease.
     let mut later = [plain(true), plain(true)];
     assert_eq!(ids(), leased, "neither takes an id");
     let four = [("capped".to_owned(), 0, [4, 0, 0, 0, 0], 1)];
@@ -945,11 +827,9 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
     );
 }
 
-/// The spec of that case: the stock rotation's, whose binding's admission
-/// states a load limit over sends, with a binding of the model `plain` ahead of
-/// it under the admission `capped`, of rate limits alone.
 fn capped_beside_a_load_limit() -> PolicySpec {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let load_limited = admitting(stock("round_robin"), 1, load_limits);
     let mut document = super::beside_a_plain_model(load_limited);
     let capped = json!({
@@ -957,13 +837,11 @@ fn capped_beside_a_load_limit() -> PolicySpec {
     });
     let capped: Admission = serde_json::from_value(capped).expect("a well-formed admission");
     document.admissions.insert("capped".to_owned(), capped);
-    document.bindings[0].admission = Some(BindingAdmission::Named("capped".to_owned()));
+    document.bindings[0].admission = Some("capped".to_owned());
     document
 }
 
-/// What each limit counted under the document `engine` runs: its
-/// admission, its place in that admission's list, its counts by the
-/// series' five results, and the counters it holds.
+/// Like [`limits_of`], with the admission and limit position for each row.
 fn capped_of(engine: &InProcess) -> Vec<(String, usize, [u64; 5], usize)> {
     let standing = engine.in_force();
     let admitted = standing.spec.engine().admitted();
@@ -976,14 +854,8 @@ fn capped_of(engine: &InProcess) -> Vec<(String, usize, [u64; 5], usize)> {
     charged
 }
 
-/// That spec with a third binding, of the model `free`, which names no
-/// admission: one pick decides its place for every request, so the placing
-/// call asks first for a place that owes its send. A request of `free` is
-/// picked there, ahead of its maker, and charged nothing. No pool of the
-/// load limit named a worker of its list, so it owes no send. The list of the
-/// charged place keeps a word that names no pick by itself, so its request
-/// is asked its decision behind that word, and the decision's pass is
-/// asked no pick: the request is made, charged once and leased, as before.
+/// Here one pick suffices for `free`, so placement tries `Owing` first. The charged list
+/// caches that a pick alone cannot decide. Its decision skips the early pick and issues a lease.
 #[test]
 fn a_charged_request_is_made_where_the_call_asks_first_for_a_place_that_owes_its_send() {
     let mut document = capped_beside_a_load_limit();
@@ -1023,8 +895,6 @@ fn a_charged_request_is_made_where_the_call_asks_first_for_a_place_that_owes_its
     assert!(own.load_limits[0].get().is_some(), "a whole decision ran");
 }
 
-/// The requests of that case under `document`, behind one of the model
-/// `other` where the document names a place of another kind for it.
 fn charged_once(document: &PolicySpec, other: Option<&str>) {
     let engine = hosted(document);
     let list = pool(2);
@@ -1042,9 +912,6 @@ fn charged_once(document: &PolicySpec, other: Option<&str>) {
     assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
 }
 
-/// The charge is the binding's: under a spec of two bindings that one
-/// pick decides, a request of the binding that names the limit is picked
-/// and charged, and a request of the other is picked and charged nothing.
 #[test]
 fn a_pick_charges_the_binding_that_names_the_limit_alone() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -1068,13 +935,7 @@ fn a_pick_charges_the_binding_that_names_the_limit_alone() {
     assert_eq!(limits_of(engine), [([2, 0, 0, 0, 0], 1)]);
 }
 
-/// A limit beside a place that a fact of the request finds: under a spec
-/// of two bindings that one pick decides, where the first asks a prompt's
-/// size in its `match` and the other names the limit, neither word of a
-/// pick holds. A pick under the binding a request finds charges nothing,
-/// so the call asks a decision first. A request of the binding that names
-/// the limit is charged by its decision, once, and a request of the other
-/// is charged nothing.
+/// Here a pick by prompt length would skip charging, so the decision applies the matched limit.
 #[test]
 fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
     const LONG: [u32; 8] = [7; 8];
@@ -1121,8 +982,6 @@ fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
     assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)], "none more");
 }
 
-/// The upkeep's pass drops the counters that have filled again: behind a
-/// minute with no request, a limit by tenant holds no counter.
 #[test]
 fn the_engines_upkeep_drops_the_counters_that_have_filled_again() {
     let limits = json!([{ "by": "tenant", "requests_per_minute": 60 }]);
@@ -1144,9 +1003,7 @@ fn the_engines_upkeep_drops_the_counters_that_have_filled_again() {
     assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 0)]);
 }
 
-/// The page shows what each limit counted, under a limit's two families:
-/// a row for each result, a count of zero too, and the counters it holds.
-/// A document of rate limits alone shows none of the families of a load limit.
+/// Even zero results get rows. Rate limits alone expose no load-limit families.
 #[test]
 fn a_page_shows_what_each_limit_counted() {
     let limits = json!([
@@ -1181,14 +1038,12 @@ fn a_page_shows_what_each_limit_counted() {
         let times = page.lines().filter(|line| **line == row).count();
         assert_eq!(times, 1, "{row}: {page}");
     }
-    // The limit's two, and the spec's two behind them.
-    assert_eq!(page.matches("# TYPE ").count(), 4, "{page}");
-    // The spec's two heads of two lines, its gauge's row and its two counts.
-    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 7, "{page}");
+    // The limit's two, then the hosts' two and the spec's two.
+    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
+    // Host and spec families contribute six and seven lines respectively, including headers.
+    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 6 + 7, "{page}");
 }
 
-/// A ready worker at `place` of a case's list whose registration carries
-/// `labels`.
 fn carrying(place: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
     let mut made = <BasicWorkerBuilder>::new(format!("http://worker-{place}:8000"))
         .worker_type(WorkerType::Regular)
@@ -1203,15 +1058,11 @@ fn carrying(place: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// The engine of a document whose one binding lists the label `tier=gold`
-/// under the crate's own rotation and names an admission of `limits`
-/// alone, with a list whose second worker alone carries the label.
 fn labelled_under(limits: &str) -> (&'static InProcess, Arc<[Arc<dyn Worker>]>) {
     labelled_picked(r#""pick":"round-robin""#, limits)
 }
 
-/// [`labelled_under`] for a profile that picks as `pick` writes, the
-/// rows of its profile behind its filter.
+/// `pick` supplies the profile fields after the filters.
 fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dyn Worker>]>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
@@ -1219,7 +1070,7 @@ fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dy
           PICK}},
         "admissions":{"batch":{"rate_limits":[LIMITS]}},
         "bindings":[
-          {"match":{"model":"*","labels":["tier=gold"]},"profile":"gold",
+          {"match":{"model":"*"},"labels":["tier=gold"],"profile":"gold",
            "admission":"batch"}]}"#;
     let text = text.replace("PICK", pick).replace("LIMITS", limits);
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
@@ -1232,13 +1083,8 @@ fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dy
     )
 }
 
-/// A binding that lists labels may name an admission of limits alone: a
-/// limit reads no pool, so it asks nothing of the workers the labels
-/// hold. Each request of the binding is charged once, and goes to a
-/// worker that carries the label.
-///
-/// Under one of the crate's own pickers no request of it is made: the
-/// call charges the request, and then picks among the labelled workers.
+/// These request limits read no pool. The charge precedes selection among matching workers.
+/// The list caches charged and uncharged labelled picks separately.
 #[test]
 fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
     let (engine, list) = labelled_under(r#"{"by":"admission","requests_per_minute":2}"#);
@@ -1254,21 +1100,16 @@ fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
         [([2, 0, 1, 0, 0], 1)],
         "each request is charged once"
     );
-    // The labels stand beside the charge, and no pick decides every worker.
     let document = engine.in_force();
     assert!(!document.spec.engine().picks_charged() && !document.first_ask.picks_charged);
     assert!(document.picks_labelled && document.first_ask.charges_labelled);
     let own = engine.loaded().members_of(members.lent());
     assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
-    // The list keeps the place's word apart from an uncharged place's.
     assert!(own.labelled(&document.spec, MODEL).is_none());
     let word = own.labelled_charged(&document.spec, MODEL);
     assert!(word.is_some(), "charged ahead of its pick");
 }
 
-/// A limit in `enforce` refuses a request of a labelled place ahead of its
-/// pick, by the limit's shed. A request whose pick keeps nobody is made:
-/// its whole decision names its shed and charges nothing more.
 #[test]
 fn a_labelled_request_is_refused_ahead_of_its_pick_and_charged_once() {
     let limit = r#"{"by":"admission","requests_per_minute":1,"mode":"enforce"}"#;
@@ -1293,10 +1134,7 @@ fn a_labelled_request_is_refused_ahead_of_its_pick_and_charged_once() {
     assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
 }
 
-/// Each of the crate's own pickers that pick among a part of a list
-/// decides a labelled place under a limit by one pick: its request is
-/// charged once, ahead of the pick, and none is made. A request whose pick
-/// keeps nobody is made, and its whole decision charges nothing more.
+/// These pickers can select from a subset without building the request unless the pick fails.
 #[test]
 fn a_labelled_place_is_charged_ahead_of_its_pick_under_each_own_picker() {
     for pick in ["round-robin", "random", "passthrough"] {
@@ -1330,8 +1168,6 @@ fn a_labelled_place_is_charged_ahead_of_its_pick_under_each_own_picker() {
     }
 }
 
-/// A labelled place under a limit whose profile's picker is none of those
-/// three keeps its whole decision, which charges its request once.
 #[test]
 fn a_labelled_place_under_another_picker_is_decided_whole_under_a_limit() {
     let limit = r#"{"by":"admission","requests_per_minute":2}"#;

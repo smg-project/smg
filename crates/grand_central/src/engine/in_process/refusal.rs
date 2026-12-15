@@ -1,0 +1,269 @@
+//! Prepare admission refusal blocks once when applying the spec. Writing a handle to
+//! [`PlaceRequest::refusal_block_kept`] needs no allocation.
+//!
+//! If lending a cell, supply an empty one per call and read it alongside the refusal.
+//! Local rate limit refusals, scheduler holds and full queues write it. Other answers
+//! leave it untouched. Controller responses supply no block here. If the controller
+//! gives no answer, a local ticket or shed at the admission cap uses the scheduler's
+//! block (see [`PlaceRequest::refusal_block`]).
+
+use std::{cell::Cell, sync::Arc};
+
+use http::{HeaderName, HeaderValue, StatusCode};
+
+use super::{loaded::Loaded, request::PlaceRequest};
+use crate::{
+    document::spec::{Admission, AdmissionMode, AdmissionRateLimit, PolicySpec, RefusalSpec},
+    engine::{decision::LimitAmount, framework::limits::AMOUNTS, view::RequestFacts},
+};
+
+/// Shared HTTP status and headers for a rate limit or scheduler refusal. The status
+/// defaults to 429 in either case. The refusal itself supplies any retry hint.
+/// Cloning this handle copies no headers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusalBlock(Arc<Stated>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Stated {
+    status: StatusCode,
+    headers: Box<[(HeaderName, HeaderValue)]>,
+}
+
+impl RefusalBlock {
+    /// Validation checks any stated status and headers. For unchecked input, use
+    /// `unstated` for a status outside 400–599 and omit headers that fail to parse.
+    fn of(stated: &RefusalSpec, unstated: u16) -> Self {
+        let errors = RefusalSpec::LEAST_STATUS..=RefusalSpec::MOST_STATUS;
+        let status = stated.status.filter(|status| errors.contains(status));
+        let status = StatusCode::from_u16(status.unwrap_or(unstated));
+        let status = status.unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+        let headers = stated.headers.iter().filter_map(|(name, text)| {
+            let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+            Some((name, HeaderValue::from_str(text).ok()?))
+        });
+        Self(Arc::new(Stated {
+            status,
+            headers: headers.collect(),
+        }))
+    }
+
+    #[must_use]
+    pub fn status(&self) -> StatusCode {
+        self.0.status
+    }
+
+    /// Headers in name order, ready to clone into a header map without copying bytes.
+    #[must_use]
+    pub fn headers(&self) -> &[(HeaderName, HeaderValue)] {
+        &self.0.headers
+    }
+}
+
+/// One bit per amount. `AdmissionRateLimit::amounts` must follow [`AMOUNTS`] order.
+#[derive(Clone, Copy, Debug)]
+struct Amounts(u8);
+
+impl Amounts {
+    fn of(limit: &AdmissionRateLimit) -> Self {
+        let stated = limit.amounts().into_iter().enumerate();
+        let bits = stated.filter(|(_, (_, amount))| amount.is_some());
+        Self(bits.fold(0, |bits, (at, _)| bits | 1 << at))
+    }
+
+    fn holds(self, amount: LimitAmount) -> bool {
+        let at = AMOUNTS.iter().position(|known| *known == amount);
+        at.is_some_and(|at| self.0 & 1 << at != 0)
+    }
+}
+
+#[derive(Debug)]
+struct OfAdmission {
+    /// In spec order. `count-only` limits cannot refuse a request.
+    limits: Box<[(Amounts, RefusalBlock)]>,
+    scheduler: RefusalBlock,
+}
+
+/// Bindings naming the same admission share its blocks. Unstated blocks share the
+/// default for their kind.
+#[derive(Debug)]
+pub(crate) struct Refusals {
+    /// `None` where the binding names no admission.
+    by_binding: Box<[Option<Arc<OfAdmission>>]>,
+    /// Only admissions named by a binding appear here.
+    by_name: Box<[(Box<str>, Arc<OfAdmission>)]>,
+    /// Default when the binding names no admission or no enforced limit matches.
+    limit: RefusalBlock,
+    scheduler: RefusalBlock,
+    /// Without custom blocks, skip binding resolution by facts and scheduler name searches.
+    written: bool,
+}
+
+impl Default for Refusals {
+    fn default() -> Self {
+        let unwritten = RefusalSpec::default();
+        Self {
+            by_binding: Box::default(),
+            by_name: Box::default(),
+            limit: RefusalBlock::of(&unwritten, RefusalSpec::RATE_LIMIT_STATUS),
+            scheduler: RefusalBlock::of(&unwritten, RefusalSpec::SCHEDULER_STATUS),
+            written: false,
+        }
+    }
+}
+
+impl Refusals {
+    pub(crate) fn of(spec: &PolicySpec) -> Self {
+        let unwritten = RefusalSpec::default();
+        let Self {
+            limit, scheduler, ..
+        } = Self::default();
+        let written = Cell::new(false);
+        let prepared = |stated: &RefusalSpec, unstated, shared: &RefusalBlock| {
+            if *stated == unwritten {
+                shared.clone()
+            } else {
+                written.set(true);
+                RefusalBlock::of(stated, unstated)
+            }
+        };
+        let of_admission = |admission: &Admission| {
+            let stated = admission.rate_limits.iter();
+            let enforced = stated.filter(|stated| stated.mode == AdmissionMode::Enforce);
+            let limits = enforced.map(|stated| {
+                let own = RefusalSpec::RATE_LIMIT_STATUS;
+                (Amounts::of(stated), prepared(&stated.refusal, own, &limit))
+            });
+            let limits = limits.collect();
+            let stated = admission.scheduler.as_ref().map(|stated| &stated.refusal);
+            let own = RefusalSpec::SCHEDULER_STATUS;
+            let held = stated.map(|stated| prepared(stated, own, &scheduler));
+            Arc::new(OfAdmission {
+                limits,
+                scheduler: held.unwrap_or_else(|| scheduler.clone()),
+            })
+        };
+        let mut made: Vec<(&str, Arc<OfAdmission>)> = Vec::new();
+        let by_binding = spec.bindings.iter().map(|binding| {
+            let name = binding.admission.as_ref()?;
+            if let Some((_, known)) = made.iter().find(|(known, _)| known == name) {
+                return Some(Arc::clone(known));
+            }
+            let blocks = of_admission(spec.admissions.get(name)?);
+            made.push((name, Arc::clone(&blocks)));
+            Some(blocks)
+        });
+        let by_binding = by_binding.collect();
+        let by_name = made.into_iter().map(|(name, blocks)| (name.into(), blocks));
+        Self {
+            by_binding,
+            by_name: by_name.collect(),
+            limit,
+            scheduler,
+            written: written.get(),
+        }
+    }
+
+    fn at(&self, binding: Option<u32>) -> Option<&OfAdmission> {
+        let named = self.by_binding.get(usize::try_from(binding?).ok()?)?;
+        named.as_deref()
+    }
+
+    /// Use the scheduler default if no binding names this admission.
+    fn of_named(&self, name: &str) -> RefusalBlock {
+        if !self.written {
+            return self.scheduler.clone();
+        }
+        let found = self.by_name.iter().find(|(known, _)| **known == *name);
+        found.map_or_else(
+            || self.scheduler.clone(),
+            |(_, blocks)| blocks.scheduler.clone(),
+        )
+    }
+
+    /// A rate limit refusal may name an amount but identifies no specific limit.
+    /// Validation requires enforced limits in one admission to agree on status and
+    /// headers for a shared amount, so the first match suffices. Without an amount,
+    /// use a common block only if all enforced limits in that admission agree.
+    fn of_limit(&self, binding: Option<u32>, amount: Option<LimitAmount>) -> RefusalBlock {
+        let limits = self.at(binding).map_or(&[][..], |blocks| &blocks.limits);
+        let found = match amount {
+            Some(amount) => limits.iter().find(|(amounts, _)| amounts.holds(amount)),
+            None => {
+                let first = limits.first();
+                first.filter(|(_, first)| limits.iter().all(|(_, block)| block == first))
+            }
+        };
+        found.map_or_else(|| self.limit.clone(), |(_, block)| block.clone())
+    }
+}
+
+/// On a hold or full queue, the scheduler knows the admission by name and can
+/// record its block without resolving the binding.
+#[inline(always)]
+pub(super) fn told_scheduler(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, admission: &str) {
+    if request.refusal_block_kept.is_some() {
+        scheduler_written_in(own, request, admission);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn scheduler_written_in(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, admission: &str) {
+    if let Some(kept) = request.refusal_block_kept {
+        kept.set(Some(own.document.spec.refusals().of_named(admission)));
+    }
+}
+
+/// Before making the request, use the facts that selected its binding under `own`
+/// to record the rate limit block.
+#[inline(always)]
+pub(super) fn told_by(
+    own: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    facts: &RequestFacts<'_>,
+    amount: Option<LimitAmount>,
+) {
+    if request.refusal_block_kept.is_some() {
+        told_by_lent(own, request, facts, amount);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn told_by_lent(
+    own: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    facts: &RequestFacts<'_>,
+    amount: Option<LimitAmount>,
+) {
+    let spec = &own.document.spec;
+    let written = spec.refusals().written;
+    let binding = written.then(|| spec.engine().binding_position_of(facts, facts.phase));
+    written_in(own, request, binding.flatten(), amount);
+}
+
+/// For a made request, reuse the binding position that selected its limits.
+#[inline(always)]
+pub(super) fn told_at(
+    own: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    binding: u32,
+    amount: Option<LimitAmount>,
+) {
+    if request.refusal_block_kept.is_some() {
+        written_in(own, request, Some(binding), amount);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn written_in(
+    own: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    binding: Option<u32>,
+    amount: Option<LimitAmount>,
+) {
+    if let Some(kept) = request.refusal_block_kept {
+        kept.set(Some(own.document.spec.refusals().of_limit(binding, amount)));
+    }
+}

@@ -2060,9 +2060,9 @@ fn guarded_import_keeps_the_completed_post_during_rank_turnover() {
 
         let check_claim = || {
             registry.transition_test_hooks.lock().on_alias_scan = Some(|order| {
-                // Both inserting and removing a rank take the read side of this lock.
+                // Both inserting and removing a rank take this lock.
                 assert!(
-                    order.try_read().is_none(),
+                    order.try_lock().is_none(),
                     "membership can change during the alias scan"
                 );
             });
@@ -2475,7 +2475,7 @@ fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
     let registry = WorkerRegistry::new();
     let regular =
         |url: &str, model: &str| worker_with_model_aliases(url, model, &[], WorkerType::Regular);
-    let counts = || (registry.model_count(), registry.get_models().len());
+    let counts = || (registry.indexed_model_count(), registry.get_models().len());
 
     // A model enters with its first worker, not with its second.
     let first = registry
@@ -2512,7 +2512,7 @@ fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
     let writing = registry.model_index.get_mut("qwen").unwrap();
     let (said, heard) = mpsc::channel();
     std::thread::scope(|scope| {
-        scope.spawn(|| said.send(registry.model_count()));
+        scope.spawn(|| said.send(registry.indexed_model_count()));
         let read = heard.recv_timeout(std::time::Duration::from_secs(5));
         drop(writing);
         assert_eq!(read, Ok(2), "the count waits for no writer of the index");

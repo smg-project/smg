@@ -42,6 +42,7 @@ fn row(facts: WorkerFacts) -> WorkerRow {
         id: WorkerId(1),
         facts,
         status: WorkerStatus::Ready,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::Control,
@@ -313,7 +314,7 @@ fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
             host_pipeline,
             window: 4_096,
             decoding: 2,
-            realtime: false,
+            ..DemandFacts::default()
         },
     );
     let none = DemandFacts::default();
@@ -331,7 +332,7 @@ fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
         ];
         // The worker's own words, laid on a block.
         let (references, host_pipeline) = label.map_or((false, false), |_| one.words());
-        let own = |block: DemandFacts| DemandFacts {
+        let own = |block: DemandFacts<()>| DemandFacts {
             references,
             host_pipeline,
             ..block
@@ -879,7 +880,7 @@ fn carded(mode: ConnectionMode, windows: &[Option<u32>]) -> impl Worker {
 }
 
 /// The demand facts of a row that states `window` and nothing else.
-fn windowed(window: u32) -> DemandFacts {
+fn windowed(window: u32) -> DemandFacts<()> {
     DemandFacts {
         window,
         ..DemandFacts::default()
@@ -970,7 +971,7 @@ fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
         host_pipeline: true,
         window: 1_024,
         decoding: 3,
-        realtime: false,
+        ..DemandFacts::default()
     };
     let standing = WorkerFacts {
         demand_facts: row,
@@ -1253,3 +1254,5 @@ fn an_end_takes_references_under_a_push_or_a_prepared_input_alone() {
         }
     }
 }
+
+mod next_engine;

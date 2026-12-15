@@ -1,29 +1,21 @@
 use super::*;
-use crate::document::spec::{BindingSpec, Match, Pairing};
+use crate::document::spec::{BindingSpec, Match, Pairing, ProfileNames};
 
 const OWN: &str = "round_robin";
 
-/// What a case's host is told to do at its next build.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Build {
-    /// The document of the labels, numbered as asked.
     #[default]
     Labelled,
-    /// No spec: the maker refuses the labels.
     Refused,
-    /// The standing document's text under the number asked: a spec that
-    /// says what the standing one says.
+    /// Same spec content as at startup, with the requested generation.
     Unchanged,
-    /// The document of the labels under the number before the one asked:
-    /// the engine refuses its apply.
+    /// One generation behind the request so the engine refuses the apply.
     Stale,
-    /// The document of the labels, pairing strictly and keeping a sample
-    /// of its decisions: the two words an engine's host reads by one load.
+    /// Change both settings the host reads in one load.
     Worded,
 }
 
-/// A host that makes the `round_robin` preset's document with a profile
-/// of its own for each label, and notes every call the table makes it.
 #[derive(Default)]
 struct Noted {
     build: Mutex<Build>,
@@ -43,8 +35,7 @@ impl Noted {
     }
 }
 
-/// The preset's document with a copy of its profile for each label, named
-/// for the label's policy and its model and bound to that model.
+/// Each labelled model gets a copy of `round_robin` even when its label names another policy.
 fn document(labels: &BTreeMap<String, String>, generation: u64) -> PolicySpec {
     let mut document = PolicySpec::preset(OWN).expect("a built-in preset");
     document.generation = generation;
@@ -57,7 +48,7 @@ fn document(labels: &BTreeMap<String, String>, generation: u64) -> PolicySpec {
                 model: model.clone(),
                 ..Match::default()
             },
-            profile: Some(name),
+            profile: Some(ProfileNames::One(name)),
             ..BindingSpec::default()
         };
         document.bindings.insert(0, binding);
@@ -111,8 +102,6 @@ impl PolicyLabelHost for Noted {
     }
 }
 
-/// An engine under the preset's own document, numbered 1, and a table
-/// over a host that notes its calls.
 fn started() -> (InProcess, PolicyLabels<Noted>) {
     let document = document(&BTreeMap::new(), 1);
     let spec = AppliedSpec::validate(&document).expect("the document validates");
@@ -123,12 +112,6 @@ fn generation(engine: &InProcess) -> u64 {
     engine.spec().generation()
 }
 
-/// The model's first registration decides its policy by its label: the
-/// host makes the spec that names it, is called ahead of the apply and
-/// behind it, and a profile of the model's own places its single requests.
-/// A later registration's label changes nothing and asks the host nothing.
-/// The decision goes with the model's last worker: the spec is built
-/// without the label.
 #[test]
 fn the_first_registration_decides_and_the_last_worker_takes_the_label_away() {
     let (engine, labels) = started();
@@ -151,15 +134,11 @@ fn the_first_registration_decides_and_the_last_worker_takes_the_label_away() {
         told,
         ["respec 3 [] added None", "before 3", "applied 3 of 0"]
     );
-    // The model is undecided again: its next first registration decides.
     assert!(labels.registered(&engine, "m-a", Some("power_of_two")));
     assert_eq!(generation(&engine), 4);
 }
 
-/// A registration with no label decides its model, and so does a label
-/// that names no policy: neither asks the host anything, and neither
-/// lets a later label of the model in. A label is read in lower case,
-/// with or without its preset's underscores.
+/// Preset names match after lowercasing with all underscores present or all omitted.
 #[test]
 fn a_registration_that_names_no_policy_decides_and_builds_nothing() {
     let (engine, labels) = started();
@@ -184,10 +163,7 @@ fn a_registration_that_names_no_policy_decides_and_builds_nothing() {
     }
 }
 
-/// A label the host's maker refuses fails alone: the spec in force stays,
-/// the model stays decided, and its label is handed with no later build.
-/// Another model's label builds beside it, and the refused model's last
-/// worker builds nothing.
+/// The refused label stays out of later builds while the model remains decided.
 #[test]
 fn a_refused_label_fails_alone_and_stays_decided() {
     let (engine, labels) = started();
@@ -207,9 +183,7 @@ fn a_refused_label_fails_alone_and_stays_decided() {
     assert_eq!(generation(&engine), 2);
 }
 
-/// A spec that says what the standing one says is not put in force: the
-/// host is called for no apply, and the engine keeps its number. The
-/// label stands all the same, and is handed with the next build.
+/// An unchanged spec skips apply but the label still counts in the next build.
 #[test]
 fn a_spec_that_says_what_stands_is_not_put_in_force() {
     let (engine, labels) = started();
@@ -225,9 +199,7 @@ fn a_spec_that_says_what_stands_is_not_put_in_force() {
     assert_eq!(labels.host().told(), [both, "before 2", "applied 2 of 2"]);
 }
 
-/// Behind an apply the engine refuses, the host is handed back what it
-/// answered ahead of the apply, with the engine's own words. The label
-/// does not stand: its model's last worker builds nothing.
+/// If the engine refuses an apply, `stale` gets the refusal and the exact return of `before_apply`.
 #[test]
 fn a_refused_apply_hands_the_host_back_what_it_followed() {
     let (engine, labels) = started();
@@ -247,10 +219,7 @@ fn a_refused_apply_hands_the_host_back_what_it_followed() {
     assert_eq!(labels.host().told(), [""; 0]);
 }
 
-/// A label names what places its model where it names the policy that
-/// stands for the model, or the settings' own for a model none stands
-/// for. Beside a supplied spec the placing profile's name alone is read.
-/// A name that is no policy's places nothing.
+/// For single requests under settings, match the standing preset or fall back to the settings' own.
 #[test]
 fn a_label_names_what_places_its_model() {
     let (engine, labels) = started();
@@ -263,17 +232,13 @@ fn a_label_names_what_places_its_model() {
     assert!(!places("m-b", "random", false));
     assert!(!places("m-a", "no_such_policy", false));
 
-    // Beside a supplied spec: the model's own profile is named for the
-    // policy and the model, so no policy's name is its name.
+    // A supplied spec compares just the profile name, which includes the model for m-a.
     assert!(!places("m-a", "random", true));
     assert!(places("m-b", OWN, true));
     assert!(!places("m-b", "random", true));
 }
 
-/// A change of labels puts its spec in force by the engine's own apply, so
-/// the two words a host reads of the engine by one load turn there too:
-/// the labels' document says them, and the document built without the
-/// label says them back.
+/// Applying the spec with or without the label updates both settings through the engine.
 #[test]
 fn a_change_of_labels_turns_the_two_words_a_host_reads_by_one_load() {
     let (engine, labels) = started();

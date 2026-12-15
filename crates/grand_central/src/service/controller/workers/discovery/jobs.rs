@@ -43,14 +43,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use smg_grpc_client::engine_port::GrpcConnector;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
-    identity::{
-        basic::RuntimeType,
-        endpoint::{grpc_base_url, Endpoint},
-    },
+    identity::{basic::RuntimeType, endpoint::Endpoint},
     jobs::{
         queue::{JobHost, JobQueue, JobQueueConfig, JobRun, QueueJob},
         WorkerJob, WorkerJobAsker, WorkerJobs,
@@ -59,10 +55,10 @@ use smg_worker::{
     settings::{
         RegistrationSettings, RetryConfig, UnhealthyRemovalScope, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
-    worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
+    worker::{ConnectionMode, EngineDial, HealthCheckConfig, WorkerSpec},
     workflow::{
-        discover_engine_labels_guarded, find_workers_by_url, require_host, RegistrationGates,
-        WorkerKind, WorkerRegistrationWorkflowData, WorkerRemovalRequest,
+        connect_grpc_for_probe, discover_engine_labels_guarded, find_workers_by_url, require_host,
+        RegistrationGates, WorkerKind, WorkerRegistrationWorkflowData, WorkerRemovalRequest,
         WorkerRemovalWorkflowData, WorkflowHost, DISCOVER_DP_STEP, WORKER_REGISTRATION_WORKFLOW,
         WORKER_REMOVAL_WORKFLOW,
     },
@@ -168,6 +164,15 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
             Some(mode @ (ConnectionMode::Http | ConnectionMode::Grpc)) => mode,
             Some(ConnectionMode::Zmq) | None => return Ok(StepResult::Skip),
         };
+        let key = data.config.api_key.as_deref();
+        if mode.requires_local_grpc_key(key) {
+            return Err(WorkflowError::StepFailed {
+                step_id: StepId::new(CONFIRM_ENGINE_READ_STEP),
+                message: "a following gateway has no copy of the gRPC worker key. \
+                          Register this worker on a standalone gateway"
+                    .to_owned(),
+            });
+        }
         // The read behind a return is confirmed whole. Any other one is
         // confirmed where it came back with nothing: a call of it failed,
         // or the engine offers none.
@@ -194,7 +199,6 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
             url.as_str()
         };
         let connector = host.engine_connector();
-        let key = data.config.api_key.as_deref();
         let read = discover_engine_labels_guarded(
             &client,
             connector.as_ref(),
@@ -214,7 +218,13 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
                     // as it was read, as before.
                     let absent = !behind
                         && mode == ConnectionMode::Grpc
-                        && implements_no_model_info(connector.as_ref(), url, &runtime).await;
+                        && implements_no_model_info(
+                            connector.as_ref(),
+                            url,
+                            &runtime,
+                            &EngineDial::for_key(key).with_policy_guard(policy_guard.clone()),
+                        )
+                        .await;
                     if absent {
                         Ok(None)
                     } else {
@@ -252,21 +262,17 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
     }
 }
 
-/// Whether the engine at `url` implements no model info: it answers that
-/// call with the gRPC status `Unimplemented`. The worker crate's reader
-/// fails on that status for model info, where its own page calls the
-/// status tolerated, so the step asks the engine's connection itself.
-/// Any other answer reads as an engine that has the call, and so does an
-/// engine that is not reached.
+/// Only an explicit `Unimplemented` excuses the failed read. The strict reader erases the status.
 async fn implements_no_model_info(
     connector: &dyn EngineConnector,
     url: &str,
     runtime: &str,
+    dial: &EngineDial,
 ) -> bool {
     let Ok(runtime) = runtime.parse::<RuntimeType>() else {
         return false;
     };
-    let Ok(engine) = connector.connect_grpc(&grpc_base_url(url), runtime).await else {
+    let Ok(engine) = connect_grpc_for_probe(connector, url, runtime, dial).await else {
         return false;
     };
     let answer = engine.model_labels().await;
@@ -423,14 +429,10 @@ impl Jobs {
         // found ones where the start gave an identity or a CA, else its
         // own. A holder that was handed none leaves the jobs a cache of
         // `dial`'s.
-        let held = if dial.is_empty() {
-            objects.http_clients()
-        } else {
-            objects.found_http_clients()
-        };
+        let held = objects.registration_clients(!dial.is_empty(), || clients(dial));
         Ok(Arc::new(Self {
             registry: Arc::clone(objects.registry()),
-            clients: held.map_or_else(|| Arc::new(clients(dial)), Arc::clone),
+            clients: held,
             settings,
             registration,
             removal,
@@ -564,10 +566,7 @@ impl WorkflowHost for Jobs {
     // and that worker's object dial through one connector. A holder that
     // was handed none leaves the jobs the engine clients' own.
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
-        match self.objects.connector() {
-            Some(handed) => Arc::clone(handed),
-            None => Arc::new(GrpcConnector),
-        }
+        self.objects.registration_connector()
     }
 }
 

@@ -51,7 +51,7 @@ const TURNS: &str = "round_robin";
 /// A store under the stock pair of the presets `prefill` and `decode` as
 /// generation 1, with the stages of `catalog` and what `edit` changes of
 /// the document. It mints leases under term 1 and holds no member yet. A
-/// side that is the hash ring brings the binding its target source.
+/// side that is the hash ring sets the view's target source.
 fn pair_store_in(
     catalog: &StageRegistry,
     (prefill, decode): (&str, &str),
@@ -79,25 +79,25 @@ fn rings() -> Arc<MemoryStore> {
     pair_store(RING, RING)
 }
 
-/// Takes the target source out of the block of `document`'s one binding:
-/// a frame's host then read its number under another document.
+/// Takes the target source out of the view's block in `document`.
+/// A frame's host then read its number under another document.
 fn without_target(document: &mut PolicySpec) {
-    let block = document.bindings[0].routing_key.as_mut();
+    let block = document.view.routing_key.as_mut();
     let block = block.expect("the ring's block of sources");
     block.sources.retain(|source| !source.target);
 }
 
-/// Gives `document`'s one binding the stock ring pair's target source,
+/// Gives `document`'s view the stock ring pair's target source,
 /// behind that pair's routing key's header: a pair none of whose sides is
-/// the ring then stands under a binding that names a target.
+/// the ring then stands under a view that names a target.
 fn with_target(document: &mut PolicySpec) {
     let rings = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
-    let block = rings.bindings[0].routing_key.clone();
+    let block = rings.view.routing_key.clone();
     let mut block = block.expect("the ring's block of sources");
     // The routing key's header and, last, the target source.
     block.sources.drain(1..block.sources.len() - 1);
     assert!(block.sources.last().is_some_and(|source| source.target));
-    document.bindings[0].routing_key = Some(block);
+    document.view.routing_key = Some(block);
 }
 
 /// The ready members `names` on `role`'s side, written through `objects`,
@@ -347,7 +347,7 @@ fn each_sides_number_counts_the_workers_its_gateway_can_be_sent_to() {
 /// its hold and is decided as one that names no worker, whatever its
 /// number. Over prefills that are all over their thresholds the frame is
 /// answered as the same frame is with no number, and that answer names the
-/// prefill with the fewest leases on file. The leases of its pick take the
+/// prefill its profile places on. The leases of its pick take the
 /// frame's sessions, as those of the frame that names none do.
 ///
 /// The one call: `where_no_prefill_is_counted_the_pair_leaves_its_hold`
@@ -369,8 +369,7 @@ fn where_no_prefill_is_counted_the_pair_leaves_its_hold() {
     for key in 1..=6_u64 {
         let unnamed = keyed(pair_frame(1, None), key);
         let (pairs, keyless) = asked(unnamed.clone());
-        let least = pairs.first().map(|&(prefill, _)| prefill);
-        assert_eq!(least, Some(ahead[0]), "key {key}: the fewest leases");
+        assert!(!pairs.is_empty(), "key {key}: a pair");
         assert_eq!(keyless, [false; 2], "key {key}: its leases count for it");
         for number in [0, 1, 7, u32::MAX] {
             let named = asked(naming(unnamed.clone(), number));
@@ -506,10 +505,10 @@ fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
 /// a ring prefill beside a round robin decode the prefill is the one named
 /// and the decode takes its turns: the frame's decision is held to the
 /// prefill's place alone. A pair none of whose sides is the ring is read
-/// for no number, though its binding names a target source, and neither is
-/// one under a document whose binding names none: sixteen frames that name
+/// for no number, though its view names a target source, and neither is
+/// one under a document whose view names none: sixteen frames that name
 /// one place take their turns on both sides, and the widest number sheds
-/// none. Two rings under a binding that names no target source read no
+/// none. Two rings under a view that names no target source read no
 /// number either: a frame goes to its key's owners, whatever number it
 /// states.
 ///
@@ -636,8 +635,8 @@ fn a_named_pairs_frame_is_answered_workers_that_meet_its_demand_whichever_sides_
 /// A pair that reads the number on neither side leaves it unread where its
 /// frame states a demand, as where it states none: the frame is decided as
 /// one that names no worker. Three such pairs: two presets that take
-/// turns, the same two under a binding that names a target source, and two
-/// rings whose binding names none. One prefill and one decode meet every
+/// turns, the same two under a view that names a target source, and two
+/// rings whose view names none. One prefill and one decode meet every
 /// demand asked. A frame that states the number 1, past the one worker of
 /// each side, is answered that pair with no demand, and with each of five:
 /// a runtime, media by reference, an input of 32 tokens, a completion of
@@ -701,9 +700,9 @@ fn a_pair_that_reads_no_number_leaves_it_unread_under_a_demand() {
 }
 
 /// The sides of a pair that read a frame's number are those whose profile
-/// is the plain hash ring, under a binding that names a target source.
+/// is the plain hash ring, under a view that names a target source.
 /// Neither side reads it under a pair of two other presets, or under two
-/// rings whose binding names no target source.
+/// rings whose view names no target source.
 ///
 /// Two presets that take turns name no target source as their presets
 /// make the document. Under [`with_target`] the spec as applied names
@@ -816,12 +815,10 @@ fn a_decode_named_alone_is_counted_behind_the_prefill_the_decision_picks() {
 
 /// Where no decode can be sent to, the decode's number is not read: the
 /// frame is decided as one that names no worker. Over decodes that are all
-/// over their thresholds the binding's rule takes the one with the fewest
-/// leases on file, whatever the number. So is it where no prefill opens
-/// the pair. Here no prefill is available: the pair's default for such a
-/// pool pairs by load, and the frame is answered the prefill with the
-/// fewest leases beside the decode the same frame is answered with no
-/// number.
+/// over their thresholds the decode profile places it, whatever the
+/// number. So is it where no prefill opens the pair: here no prefill is
+/// available, the prefills take their turns, and the frame is answered the
+/// decode the same frame is answered with no number.
 ///
 /// The one call:
 /// `where_no_decode_can_be_sent_to_the_decodes_number_is_not_read` and
@@ -839,26 +836,26 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     };
     let numbers = [0, 1, 9, u32::MAX].map(Some);
 
-    // No decode can be sent to: the decode of the least load, and the
+    // No decode can be sent to: the decode of the unnamed frame, and the
     // prefills take their turns.
     for name in ["d0", "d1"] {
         overload(&objects, name, true);
     }
-    for number in [None].into_iter().chain(numbers) {
-        assert_eq!(asked(number).1, behind[1], "{number:?}: the fewest leases");
+    let decode = asked(None).1;
+    for number in numbers {
+        assert_eq!(asked(number).1, decode, "{number:?}: as with none");
     }
     for name in ["d0", "d1"] {
         overload(&objects, name, false);
     }
 
-    // No prefill opens the pair: the prefill of the least load.
+    // No prefill opens the pair: the prefills take their turns.
     for name in ["p0", "p1"] {
         overload(&objects, name, true);
     }
-    let unnamed = asked(None);
-    assert_eq!(unnamed.0, ahead[0], "the fewest leases");
+    let decode = asked(None).1;
     for number in numbers {
-        assert_eq!(asked(number), unnamed, "{number:?}");
+        assert_eq!(asked(number).1, decode, "{number:?}");
     }
 }
 
