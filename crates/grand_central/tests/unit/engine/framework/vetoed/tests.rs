@@ -46,6 +46,7 @@ mod overload;
 mod pair;
 mod pair_lift;
 mod pair_shadows;
+mod weighed_fallback;
 
 thread_local! {
     pub(super) static PAIR_ROW_READS: Cell<usize> = const { Cell::new(0) };

@@ -1,0 +1,16 @@
+# A round-robin profile; the sessions rule places a new key on a random
+# worker and pins it.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    assignment: random
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky

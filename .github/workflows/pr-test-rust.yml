@@ -2484,6 +2484,8 @@ jobs:
           source "$HOME/.cargo/env"
           cargo build --locked -p smg -p mock-worker -p gateway-e2e \
             --bin smg --bin mock-worker --bin gateway-e2e
+          cargo build --locked -p smg-grand-central --features controller,discovery \
+            --bin smg-grand-central
 
       # A failed cell fails the step on a pull request only: outside one the
       # release check reads this job. Every other failure fails it on every
