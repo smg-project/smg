@@ -949,3 +949,74 @@ fn a_reference_chain_many_schemas_share_is_followed_once() {
         assert!(read(cycle).has_endless_schema());
     }
 }
+
+/// Running out refuses, so a finite schema's walk must neither start on data
+/// nor read what a forced limit or an exclusion rules out.
+#[test]
+fn finite_schemas_are_served_on_the_work_they_need() {
+    let lists = json!({
+        "NullOrList": {"type": ["null", "array"], "items": {"$ref": "#/$defs/NullOrList"}},
+        "FlagOrList": {"type": ["boolean", "array"], "minItems": 1,
+                       "items": {"$ref": "#/$defs/FlagOrList"}}});
+    let mut item_rules = vec![
+        json!({"items": {"$ref": "#/$defs/NullOrList"}}),
+        json!({"items": {"$ref": "#/$defs/FlagOrList"}}),
+    ];
+    item_rules.extend(vec![json!({"anyOf": [{"maxItems": 0}, false]}); 8]);
+    let cases = [
+        (
+            "a reference only in example data",
+            json!({"type": "object", "allOf": vec![json!({"anyOf": [{}, {}]}); 12],
+                   "examples": [{"$ref": "#"}]}),
+        ),
+        (
+            "one forced alias many times",
+            json!({"type": "object", "$defs": {"A": {}},
+                   "allOf": vec![json!({"anyOf": [{"$ref": "#/$defs/A"}, false]}); 9_000]}),
+        ),
+        (
+            "items a forced limit leaves out",
+            json!({"type": "array", "allOf": item_rules, "$defs": lists}),
+        ),
+        (
+            "a needed position an exclusion leaves empty",
+            json!({"type": "array", "minItems": 2, "maxItems": 2,
+                   "items": {"$ref": "#/$defs/NullOrList"},
+                   "contains": {"type": "null"}, "maxContains": 1,
+                   "allOf": [{"items": {"items": {"$ref": "#/$defs/FlagOrList"}},
+                              "contains": {"type": "null"}, "maxContains": 1},
+                             {"contains": {"type": "array", "minItems": 1},
+                              "minContains": 0, "maxContains": 0}],
+                   "$defs": lists}),
+        ),
+    ];
+    let refused: Vec<_> = cases
+        .iter()
+        .filter(|(_, schema)| judge(schema, &mut WORK_PER_REQUEST.clone()) != Verdict::Finite)
+        .map(|(shape, _)| *shape)
+        .collect();
+    assert!(refused.is_empty(), "refused: {refused:?}");
+}
+
+/// Each finite alone, two such tools outgrow the request's work together.
+#[test]
+fn the_strict_tools_of_a_request_share_its_work() {
+    let open = json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                      "allOf": vec![json!({}); 22_000]});
+    let mut left = WORK_PER_REQUEST;
+    assert_eq!(judge(&open, &mut left), Verdict::Finite);
+    assert!(2 * (WORK_PER_REQUEST - left) > WORK_PER_REQUEST);
+    assert_eq!(judge(&open, &mut left), Verdict::Unchecked);
+    let tool = json!({"type": "function",
+                      "function": {"name": "open", "strict": true, "parameters": open}});
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "kimi-k3", "tools": [tool, tool],
+        "messages": [{"role": "user", "content": "hi"}]}))
+    .unwrap();
+    let error = validate_strict_tool_schemas(&request).unwrap_err();
+    let message = error.message.unwrap_or_default();
+    assert!(
+        message.contains("(tools[1].function.parameters)"),
+        "{message}"
+    );
+}

@@ -310,13 +310,11 @@ enum Verdict {
 /// a request is served depends neither on which work a walk reached first nor
 /// on the order of its tools.
 fn judge(schema: &Value, left: &mut usize) -> Verdict {
-    let referencing = values_in(schema)
-        .filter_map(Value::as_object)
-        .any(|map| map.keys().any(|key| reference(key)));
-    if !referencing {
+    let resources = Resources::new(schema);
+    if !resources.referencing {
         return Verdict::Finite;
     }
-    let mut graph = SchemaGraph::new(Resources::new(schema));
+    let mut graph = SchemaGraph::new(resources);
     *left -= graph.read(*left);
     match (graph.has_endless_schema(), graph.stopped) {
         (true, _) => Verdict::Endless,
@@ -458,6 +456,8 @@ struct Resources<'a> {
     anchors: IndexMap<&'a str, Option<&'a Value>>,
     schema_objects: HashSet<*const Value>,
     embedded: HashSet<*const Value>,
+    /// A schema object, not literal data, holds a reference.
+    referencing: bool,
 }
 
 impl<'a> Resources<'a> {
@@ -487,6 +487,7 @@ impl<'a> Resources<'a> {
                 continue;
             }
             resources.schema_objects.insert(from_ref(value));
+            resources.referencing |= schema.keys().any(|key| reference(key));
             // A pointer can still reach a resource inside an ignored sibling.
             let (prefix, items) = dialect.array_schemas(schema);
             pending.extend(prefix.iter().chain(items));
@@ -571,6 +572,8 @@ struct SchemaNode {
     /// these prove cycles but declare nothing.
     counts: Vec<Requirement>,
     optional: Vec<usize>,
+    /// A miss its kinds do not settle may rule out every optional child.
+    unsettled_miss: bool,
 }
 
 /// A weight counts interchangeable positions without expanding a large minimum.
@@ -742,12 +745,13 @@ impl<'a> SchemaGraph<'a> {
         mut outer: Kinds,
         excluded: &[&'a Value],
     ) -> WalkResult<usize> {
-        self.spend(sort_cost(schemas.len()) + sort_cost(excluded.len()))?;
+        self.spend(schemas.len() + sort_cost(excluded.len()))?;
         let mut distinct = IndexMap::with_capacity(schemas.len());
         for &schema in schemas {
             let target = self.resolved(schema)?;
             distinct.insert(from_ref(target), target);
         }
+        self.spend(sort_cost(distinct.len()) - distinct.len())?;
         let (mut places, schemas): (Vec<_>, Vec<_>) = distinct.into_iter().unzip();
         places.sort_unstable();
         let mut exclusions = Vec::with_capacity(excluded.len());
@@ -837,13 +841,19 @@ impl<'a> SchemaGraph<'a> {
                 pending.extend(list);
             }
         }
+        let Some(lists) = self.record_forced_branches(&next, lists)? else {
+            return Ok(());
+        };
+        for &schema in &next.excluded {
+            let kinds = self.named_bounds(schema)?.kinds;
+            self.nodes[index].unsettled_miss |= kinds.possible & named & !kinds.guaranteed != 0;
+        }
         let nonempty = u64::from(next.nonempty & named != 0);
         match named {
             OBJECT => self.properties(index, &parts, nonempty)?,
             ARRAY => self.array(index, &parts, nonempty)?,
             _ => {}
         }
-        let lists = self.record_forced_branches(&next, lists)?;
         if !lists.is_empty() {
             self.defer(Phase::Choices, Deferred::Branches(next, lists));
         }
@@ -851,13 +861,13 @@ impl<'a> SchemaGraph<'a> {
     }
 
     /// A list the value already meets asks nothing more, and one with no branch
-    /// or a single branch of the value's kinds is no choice: the single
-    /// branches are needed together, by one child. The lists left are choices.
+    /// or a single branch of the value's kinds is no choice. Single branches
+    /// make one child that reads the value in its place; else the rest are choices.
     fn record_forced_branches(
         &mut self,
         node: &NodeToRead<'a>,
         lists: Vec<Rc<Branches<'a>>>,
-    ) -> WalkResult<Vec<Rc<Branches<'a>>>> {
+    ) -> WalkResult<Option<Vec<Rc<Branches<'a>>>>> {
         let mut choices = Vec::with_capacity(lists.len());
         let mut forced = node.schemas.clone();
         for list in lists {
@@ -888,8 +898,9 @@ impl<'a> SchemaGraph<'a> {
         if forced.len() > node.schemas.len() {
             let child = self.id(&forced, node.named, &node.excluded)?;
             self.nodes[node.index].needs.push(child);
+            return Ok(None);
         }
-        Ok(choices)
+        Ok(Some(choices))
     }
 
     fn array(&mut self, owner: usize, parts: &[&'a Keywords], minimum: u64) -> WalkResult {
@@ -2070,7 +2081,10 @@ impl<'a> SchemaGraph<'a> {
                 Some(true) => {}
             }
             let node = &self.nodes[index];
-            declared.extend(node.needs.iter().chain(&node.optional).copied());
+            declared.extend(&node.needs);
+            if !node.unsettled_miss {
+                declared.extend(&node.optional);
+            }
             for (minimum, choices) in &node.alternatives {
                 let possible = choices
                     .iter()
