@@ -199,9 +199,9 @@ fn a_key_whose_owner_is_unusable_walks_the_ring() {
 
 /// The lift is the mark's alone: a request with no key under the ring's
 /// profile, and a keyed request under a profile with no ring, meet the
-/// veto as every request does. A pool over on every worker goes to the
-/// fewest in flight, and a worker under its thresholds takes the request
-/// when there is one.
+/// veto as every request does. A pool over on every worker is placed past
+/// the veto, and a worker under its thresholds takes the request when
+/// there is one.
 #[test]
 fn a_request_the_ring_does_not_place_gets_no_lift() {
     for (preset, request) in [
@@ -211,7 +211,8 @@ fn a_request_the_ring_does_not_place_gets_no_lift() {
     ] {
         let engine = engine_of(preset, false);
         let mut pool = [over(0, 3), over(1, 1), over(2, 2), over(3, 4)];
-        assert_eq!(order(&decide(&engine, &request, &pool))[0], 1, "{preset}");
+        let steered = decide(&engine, &request, &pool);
+        assert_eq!(steered.trace().lifted, LiftedVeto::Overload, "{preset}");
         pool[3].health.overloaded = false;
         assert_eq!(
             order(&decide(&engine, &request, &pool)),
@@ -223,8 +224,8 @@ fn a_request_the_ring_does_not_place_gets_no_lift() {
 
 /// The lift is the single plan's: an encode item of the `epd` plan is
 /// keyed by its content hash, and under the ring's profile it meets the
-/// veto as every item does. Encoders over on every worker take it by
-/// the fewest in flight, whichever of them the ring names.
+/// veto as every item does. The one encoder under its thresholds takes
+/// it, whichever encoder the ring names.
 #[test]
 fn an_encode_item_under_the_ring_keeps_the_veto() {
     let engine = PolicySpec::epd_presets("consistent_hashing", "round_robin", "round_robin")
@@ -235,13 +236,15 @@ fn an_encode_item_under_the_ring_keeps_the_veto() {
     for worker in &mut pool {
         worker.ec_compatible = true;
     }
+    let mut under = pool;
+    under[3].health.overloaded = false;
     for key in ["k1", "k2", "k3", "k4"] {
         let item = RequestFacts {
             phase: Phase::Encode,
             session_key: Identity::plain(key),
             ..facts(1)
         };
-        assert_eq!(order(&decide(&engine, &item, &pool))[0], 1, "{key}");
+        assert_eq!(order(&decide(&engine, &item, &under))[0], 3, "{key}");
     }
 }
 

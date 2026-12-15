@@ -41,7 +41,7 @@ use crate::{
     python_chat::PythonChatRenderer,
     traits::{
         AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
-        IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer,
+        IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer, ToolTurn,
     },
 };
 
@@ -427,6 +427,10 @@ impl Decoder for CachedTokenizer {
         self.inner.uses_byte_fallback()
     }
 
+    fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
+        self.inner.token_bytes(token_id)
+    }
+
     fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
         // Decoding is not cached (it's fast enough and rarely repeated)
         self.inner.decode(token_ids, skip_special_tokens)
@@ -612,6 +616,10 @@ impl Tokenizer for CachedTokenizer {
         self.inner.rendered_message_order(roles, tools)
     }
 
+    fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+        self.inner.rendered_tool_result_order(turns)
+    }
+
     fn thinking_toggle(&self) -> ThinkingToggle {
         self.inner.thinking_toggle()
     }
@@ -638,6 +646,10 @@ impl Tokenizer for CachedTokenizer {
 
     fn renderer_capabilities(&self) -> RendererCapabilities {
         self.inner.renderer_capabilities()
+    }
+
+    fn messages_thinking_overrides_effort(&self) -> bool {
+        self.inner.messages_thinking_overrides_effort()
     }
 
     fn native_thinking_mode(

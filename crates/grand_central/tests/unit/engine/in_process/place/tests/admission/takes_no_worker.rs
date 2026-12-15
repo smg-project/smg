@@ -1,16 +1,12 @@
-//! A rule that takes no worker of its list: its request is shed under the
-//! rule's name, ahead of a decision under a picker that takes turns and
-//! behind one decision under a picker that takes none, a demand no worker
-//! meets is the decision's to refuse, the list's records are read for a
-//! demand alone, and a rule whose workers are not ready is the decision's
-//! to answer.
+//! On these nonempty lists, a rule accepting nobody sheds under `admits` unless
+//! no worker meets the hard demand or reading the records faults.
+//! Turn-taking pickers check the list before deciding. Under `InOrder` the rule
+//! sees ready targets first, then the list once if none can take the request.
+//! The list check includes unready workers so a rule accepting only those leaves
+//! the refusal to the decision's health filter.
 
 use super::*;
 
-/// Under a picker that takes turns, a request whose route's rule takes no
-/// worker of its list is shed ahead of a decision: with no endpoint, under
-/// the rule's name. The rule is asked of each worker of the list once, in
-/// the list's order, and of no pick, and no turn of the list is taken.
 #[test]
 fn a_rule_that_takes_no_worker_sheds_ahead_of_a_decision_under_turns() {
     for (road, fresh) in turning() {
@@ -42,20 +38,8 @@ fn a_rule_that_takes_no_worker_sheds_ahead_of_a_decision_under_turns() {
     }
 }
 
-/// A request whose hard demands no worker of its list meets is its
-/// decision's to refuse, where its rule takes no worker either. A host's
-/// rule is its whole test of a worker, so it refuses every worker for
-/// such a request, and the cause is the demand. Under a picker that
-/// takes turns the rule is asked of the list once, ahead of that
-/// decision, and of no pick. The answer is the one the same request is
-/// given with no rule: with no endpoint, under the stage of the runtime
-/// it states. No turn of the list is taken.
-///
-/// The gateway's classic selection narrows a request's workers to its
-/// wire ahead of its route's rule, and words the refusal of a wire that
-/// leaves nobody. A recorded row of the media sheet holds a hinted retry
-/// whose pin leaves its wire nobody
-/// (`tests/classic/sheets/media_refs.json`).
+/// A host rule can reject everyone on demand alone. Classic selection checks the wire
+/// first, so the decision must report `wires` when no worker matches that runtime.
 #[test]
 fn a_demand_no_worker_meets_is_refused_by_the_decision_where_the_rule_takes_none() {
     for (road, fresh) in turning() {
@@ -71,7 +55,6 @@ fn a_demand_no_worker_meets_is_refused_by_the_decision_where_the_rule_takes_none
             asked.borrow_mut().push(worker_id(worker));
             false
         };
-        // No worker is of the second runtime.
         let plain = PlaceRequest {
             demands: Demands {
                 runtime: 2,
@@ -103,18 +86,12 @@ fn a_demand_no_worker_meets_is_refused_by_the_decision_where_the_rule_takes_none
     }
 }
 
-/// Where a worker of the list meets the request's hard demands and its
-/// rule takes no worker, the cause is the rule: under a picker that takes
-/// turns the request is shed ahead of a decision, with no endpoint, under
-/// the rule's name. The rule is asked of the list once and of no pick,
-/// and no turn of the list is taken.
 #[test]
 fn a_rule_that_takes_no_worker_sheds_where_a_worker_meets_the_demands() {
     for (road, fresh) in turning() {
         let list = pool(3);
         let members = PublishedList::with_facts(Arc::clone(&list), |worker| {
             let mut facts = FixedFacts::default();
-            // The last worker alone is of the request's runtime.
             let last = Arc::ptr_eq(worker, &list[2]);
             facts.demands.runtime = if last { 2 } else { 1 };
             facts
@@ -149,14 +126,8 @@ fn a_rule_that_takes_no_worker_sheds_where_a_worker_meets_the_demands() {
     }
 }
 
-/// A rule that takes no worker reads the records of its list for a demand
-/// alone, and under the engine's catch. Two workers lent with one fact, a
-/// fault of the host's that the first read of the list's records refuses.
-/// Under a picker that takes turns, a request that states no demand and
-/// whose rule takes neither worker is shed under the rule's name: no
-/// record is read for it, and no fault is counted. The same request with
-/// a demand is answered a fault, counted once, and nothing unwinds into
-/// its caller. The rule is asked of both workers each time.
+/// One fact for two workers faults on the first record read. With a demand, the engine
+/// must catch that fault. Without one, this refusal must leave the records unread.
 #[test]
 fn a_rule_that_takes_no_worker_reads_its_lists_records_for_a_demand_alone() {
     use crate::engine::in_process::lists::ListCell;
@@ -206,15 +177,7 @@ fn a_rule_that_takes_no_worker_reads_its_lists_records_for_a_demand_alone() {
     }
 }
 
-/// A request whose route's rule takes no worker of its list is shed with no
-/// endpoint under the rule's name, behind one decision: the rule is asked
-/// of that decision's picks, then once of every worker of the list, ready
-/// or not, and no second decision is made.
-///
-/// The classic gRPC route answers a refusal of its own where no worker can
-/// take a request's images, by what the workers can do and not by their
-/// health
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:1465-1472`).
+/// Classic gRPC has its own refusal when no worker supports the images, regardless of health.
 #[test]
 fn a_rule_that_takes_no_worker_is_shed_under_its_name() {
     let (engine, heard) = in_order(false);
@@ -244,9 +207,6 @@ fn a_rule_that_takes_no_worker_is_shed_under_its_name() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A rule that takes no worker sheds the request so where no pick of the
-/// first decision is ready too. No pick is asked of the rule: it is asked
-/// once of every worker of the list, and no second decision is made.
 #[test]
 fn a_rule_that_takes_no_worker_is_shed_where_no_pick_is_ready() {
     let (engine, heard) = in_order(false);
@@ -278,10 +238,6 @@ fn a_rule_that_takes_no_worker_is_shed_where_no_pick_is_ready() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A rule that takes workers none of which is ready is the decision's to
-/// answer: held to them, it sheds by its own filter and names it. The rule
-/// is asked of a worker that is not ready too, which tells this request
-/// from one whose rule takes no worker.
 #[test]
 fn a_rule_whose_workers_are_not_ready_is_answered_by_the_decision() {
     let engine = hosted(preset("round_robin"));

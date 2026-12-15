@@ -213,7 +213,7 @@ async fn held_by_another() -> (tempfile::TempDir, Config, Running) {
     config.election = ElectionConfig {
         lease: LeasePlace::File(directory.path().join("lease")),
         settings: QUICK,
-        advertise: None,
+        ..ElectionConfig::default()
     };
     let holder = "other@127.0.0.1:1";
     let other = election::elector(&config.election, holder.to_owned())

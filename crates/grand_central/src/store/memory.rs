@@ -265,6 +265,8 @@ impl MemoryStore {
         self.rise(&mut turns, term);
         self.empty(turns);
         self.forget_gone(&ended);
+        #[cfg(feature = "controller")]
+        self.leader_followed(term);
         true
     }
 
@@ -529,8 +531,13 @@ impl MemoryStore {
         door: Door,
     ) -> bool {
         let workers = self.writing_at(Some(at));
-        epoch == workers.epoch + 1
-            && self.decided(workers, Instant::now(), change, row, before, door)
+        let landed = epoch == workers.epoch + 1
+            && self.decided(workers, Instant::now(), change, row, before, door);
+        #[cfg(feature = "controller")]
+        if landed {
+            self.leader_followed(at.term);
+        }
+        landed
     }
 
     /// Follow a status and its veto at the next epoch, only from the
@@ -777,7 +784,12 @@ impl MemoryStore {
         if let Some(journal) = &self.journal {
             journal.term_followed(at);
         }
-        self.rise(&mut turns, at.term);
+        if self.rise(&mut turns, at.term) {
+            // Under every turn, which a take's rise waits for: no lead of
+            // this store's own starts ahead of the read.
+            #[cfg(feature = "controller")]
+            self.leader_followed(at.term);
+        }
     }
 
     /// Applies a generation: every world from now on is published under `spec`, the first at
@@ -2193,24 +2205,25 @@ pub(crate) enum Listed {
 #[cfg(feature = "controller")]
 type Replaced = (DecodeSide, Instant);
 
-/// What a decode call reads of the lease it names ([`MemoryStore::held_pair`]), in order: the held
-/// prefill's worker; the worker and rank of the decode its first decision chose; that decision's
-/// claim for the decode side (its key, and the worker it claimed, `WorkerId(0)` for none); the
-/// instant the lease was issued; whether the side is kept from its profile ([`DecodeSide::untold`])
-/// as its first decision filed it, which a decode decided again keeps where it names the same
-/// decode; whether the binding's canary decided the pair, as that decision said, which a decode
-/// decided again follows; and that decision's value for the held prefill's row
-/// ([`FiledDecode::prefill_row`], `0` for none), which the call checks the prefill's row against.
+/// What a decode call reads of the lease it names ([`MemoryStore::held_pair`]).
 #[cfg(feature = "controller")]
-pub(crate) type HeldPair = (
-    WorkerId,
-    Option<(WorkerId, u16)>,
-    (Session, WorkerId),
-    u64,
-    bool,
-    bool,
-    u64,
-);
+pub(crate) struct HeldPair {
+    /// The held prefill's worker.
+    pub(crate) prefill: WorkerId,
+    /// The worker and rank of the decode the first decision chose for the target the prefill took.
+    pub(crate) decode: Option<(WorkerId, u16)>,
+    /// That decision's claim for the decode side: its key and the worker (`WorkerId(0)`: none).
+    pub(crate) claimed: (Session, WorkerId),
+    /// The lease's issue instant (`Lease::issued_micros`).
+    pub(crate) issued_micros: u64,
+    /// Whether the side is kept from its profile ([`DecodeSide::untold`]), as first filed; a decode
+    /// decided again keeps it where it names the same decode.
+    pub(crate) untold: bool,
+    /// Whether the binding's canary decided the pair; a decode decided again follows it.
+    pub(crate) canary: bool,
+    /// What the call checks the prefill's row against ([`FiledDecode::prefill_row`]; `0`: none).
+    pub(crate) prefill_row: u64,
+}
 
 /// Two values of a pair's first decision, as that decision hands them to
 /// the file (`MemoryStore::issue_decided_pair`): whether the binding's
@@ -3698,10 +3711,8 @@ impl MemoryStore {
     /// The pair of the lease a decode call names ([`HeldPair`]), where the lease still takes a
     /// decode side: its prefill is dispatched and held and its decode side is chosen. The call
     /// reads this before it decides, and its issue checks the same again under its own turn. The
-    /// decode is the one the first decision chose for the target the prefill's dispatch took (the
-    /// pick's first target, or the one that dispatch named). The issue instant is the record's
-    /// lease's (`Lease::issued_micros`): every event of the lease is notified under that date, and
-    /// a claim the call makes is dated by it.
+    /// prefill took the pick's first target, or the one its dispatch named. Every event of the
+    /// lease is notified under its issue instant, and a claim the call makes is dated by it.
     ///
     /// # Errors
     ///
@@ -3715,17 +3726,14 @@ impl MemoryStore {
     ) -> Result<HeldPair, DecodeRefused> {
         self.turn_of(self.file_of(lease))
             .chosen_decode(&(gateway, lease))
-            .map(|(held, decode)| {
-                let issued_micros = held.record.lease.issued_micros;
-                (
-                    held.record.target,
-                    decode.taken_decode(),
-                    decode.claimed(),
-                    issued_micros,
-                    decode.side.untold,
-                    decode.canary,
-                    decode.prefill_row,
-                )
+            .map(|(held, decode)| HeldPair {
+                prefill: held.record.target,
+                decode: decode.taken_decode(),
+                claimed: decode.claimed(),
+                issued_micros: held.record.lease.issued_micros,
+                untold: decode.side.untold,
+                canary: decode.canary,
+                prefill_row: decode.prefill_row,
             })
     }
 

@@ -938,7 +938,7 @@ fn a_pair_held_to_its_prefill_alone_that_spends_its_asks_names_the_side_its_last
 /// Where no decode can be sent to, a decode over its overload thresholds
 /// alone counts as a prefill's partner: the prefill's number is read, and
 /// the decode's is not. The decode goes by the binding's rule for decodes
-/// that are all over them, to the one that holds the fewest requests.
+/// that are all over them, where the decode profile places it.
 /// Under a binding that sheds such a pool no decode counts so: no prefill
 /// is counted, the header is not read, and the pair is shed as saturated,
 /// as the same pair is with no named worker.
@@ -959,7 +959,8 @@ fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
     }
     lists.decodes[0].increment_load();
     let at = |number: &str| named(engine, &lists, lists.under(&classes, &Open), number);
-    assert_eq!((at("0"), at("1")), (Ok((0, 1)), Ok((1, 1))));
+    let prefill = |number| at(number).map(|(prefill, _)| prefill);
+    assert_eq!((prefill("0"), prefill("1")), (Ok(0), Ok(1)));
     assert_eq!(
         at("2"),
         Err(missed_on(PairSide::Prefill)),
@@ -991,9 +992,8 @@ fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
 /// Where no prefill is counted there is nobody to name: the pair leaves
 /// its hold and is placed as one that names no worker, whatever its
 /// header's text. Over prefills that are all over their thresholds it goes
-/// to the one that holds the fewest requests, under each routing value,
-/// as the same pair does with no named worker: a pair's routing value
-/// keeps no prefill over a veto, so the pair is made with its own.
+/// where its profile places it, under each routing value, as the same pair
+/// does with no named worker.
 ///
 /// The classic router finds no prefill its policy could be handed, and
 /// pairs by load with no read of the header (`P:2729-2747`).
@@ -1005,12 +1005,7 @@ fn where_no_prefill_is_counted_the_pair_leaves_its_hold() {
     for prefill in lists.prefills.iter() {
         prefill.set_overloaded(true);
     }
-    lists.prefills[1].increment_load();
     let at = |number: &str| named(engine, &lists, lists.under(&classes, &Open), number);
-    for number in ["1", "7", "one"] {
-        let (prefill, _) = at(number).expect("a placement");
-        assert_eq!(prefill, 0, "names {number}: the prefill of the least load");
-    }
     let prefill_of = |carried: &[(&str, &str)]| {
         let headers = Counted::of(carried);
         let request = PlaceRequest {
@@ -1019,10 +1014,13 @@ fn where_no_prefill_is_counted_the_pair_leaves_its_hold() {
         };
         placed(engine, &lists, &request).expect("a placement").0
     };
+    for number in ["1", "7", "one"] {
+        assert!(at(number).is_ok(), "names {number}: a placement");
+    }
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         let keyed = (MANUAL_SESSION_HEADER, key);
-        assert_eq!(prefill_of(&[keyed]), 0, "{key}, no named worker");
-        assert_eq!(prefill_of(&[keyed, (TARGET, "1")]), 0, "{key}, names 1");
+        let alone = prefill_of(&[keyed]);
+        assert_eq!(prefill_of(&[keyed, (TARGET, "1")]), alone, "{key}, names 1");
     }
 }
 
