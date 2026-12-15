@@ -1,30 +1,17 @@
-//! The program's own hash ring.
+//! This host builds one ring per model generation and lends it with that generation's lists.
+//! [`LentRing`] leaves point placement to the host. Here each address hashes to one point.
+//! The gateway gives each worker many points and checks `InProcess::needs_ring` for the
+//! request's phases before reading the ring.
+//! Hosts with costly rings can check the spec's `Needs::ring` before building one.
 //!
-//! A program that routes by a ring of its own keeps one for each membership
-//! generation of a model, and lends it with every request ([`LentRing`]).
-//!
-//! Under a document whose ring stage places a routing value by its text, the
-//! value goes to the worker this ring's walk reaches from where the value
-//! stands. So it stays where the program's own ring policy puts it.
-//!
-//! The program's ring places no request by a head of its prompt, so it answers
-//! no place for one ([`LentRing::head_position`], as provided). The prefix form
-//! of the ring then places such a request by its own ring. Under any other
-//! document the engine asks the ring for an encode request's items alone.
-//!
-//! The program makes its ring with each generation and lends it always. A host
-//! whose ring is costly makes it only where its document places by one. The
-//! document's needs say so (`Needs::ring`), and a gateway asks them before it
-//! reads its own ring.
-//!
-//! The recipe is the program's own, and the engine reads none of it. On this
-//! ring a worker stands once, where a hash of its address puts it. A gateway's
-//! ring gives each worker many places.
+//! A ring stage routing by key text follows the host's walk. This host leaves
+//! [`LentRing::head_position`] at `None`, so a side routing by prefix uses its stage's ring.
+//! For an item whose key carries text, the encode profile alone determines whether to
+//! consult the ring for that text, even when the request profile ignores the ring.
 
 use smg_grand_central::{engine::WorkerId, policies::consistent_hashing::LentRing};
 
-/// One worker of the ring: where it stands, its address, and the id a list
-/// states for that address.
+/// Cache the worker list's ID for this address so `walk_ids` need not hash it on each visit.
 #[derive(Debug)]
 struct Node {
     at: u64,
@@ -32,13 +19,11 @@ struct Node {
     id: WorkerId,
 }
 
-/// The ring of one generation: its workers in the order of their places.
 #[derive(Debug)]
 pub struct Ring(Box<[Node]>);
 
-/// Where `text` stands on the ring: a 64-bit FNV-1a hash of its bytes, mixed
-/// once more so that texts that differ in their last letters stand far
-/// apart. It is the same in every process.
+/// 64-bit FNV-1a gives the same position across processes. The final mix spreads
+/// keys that differ only in their last bytes.
 fn place(text: &str) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -51,7 +36,6 @@ fn place(text: &str) -> u64 {
 }
 
 impl Ring {
-    /// The ring of the workers registered at `addresses`.
     pub fn of<'a>(addresses: impl Iterator<Item = &'a str>) -> Self {
         let node = |address: &str| Node {
             at: place(address),
@@ -66,16 +50,14 @@ impl Ring {
         Self(nodes.into())
     }
 
-    /// The workers in the order a walk from `position` asks about them:
-    /// from the first that stands at the position or past it, round once.
+    /// Walk once from the first point at or past `position`, wrapping at the end.
     fn from(&self, position: u64) -> impl Iterator<Item = &Node> {
         let start = self.0.partition_point(|node| node.at < position);
         let (before, behind) = self.0.split_at(start);
         behind.iter().chain(before)
     }
 
-    /// The addresses a walk from where `value` stands asks about, in the
-    /// walk's order: the first is the worker the ring puts the value on.
+    /// The first address in the walk, if any, owns `value` on this ring.
     pub fn walked(&self, value: &str) -> impl Iterator<Item = &str> {
         self.from(place(value)).map(|node| &*node.address)
     }
@@ -90,7 +72,6 @@ impl LentRing for Ring {
         let _ = self.from(position).any(|node| take(&node.address));
     }
 
-    // The ids were hashed where the ring was made: a decision hashes none.
     fn walk_ids(&self, position: u64, take: &mut dyn FnMut(WorkerId) -> bool) {
         let _ = self.from(position).any(|node| take(node.id));
     }
