@@ -76,6 +76,12 @@ fn deadline_micros() -> u64 {
     u64::try_from(settings().renew_deadline.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// The holder's stall ends when another holder is on the record, or when the taker has written
+/// its log (its last write) and no take can follow.
+fn stall_is_over(record_holder: Option<&str>, own: &str, taker_finished: bool) -> bool {
+    taker_finished || record_holder.is_some_and(|holder| holder != own)
+}
+
 fn run_child(role: &str, path: &Path) -> Vec<String> {
     let mut elector = Elector::new(
         Box::new(FileLease::new(path)),
@@ -93,13 +99,12 @@ fn run_child(role: &str, path: &Path) -> Vec<String> {
             }
             // Suspend renewals until takeover, with a timeout so a failed handover cannot hang.
             let mut watch = FileLease::new(path);
+            let taker_log = format!("{}.taker.log", path.display());
             let stalled = Instant::now();
             while stalled.elapsed() < CHILD_START_LIMIT {
-                let moved = watch
-                    .read()
-                    .expect("read")
-                    .is_some_and(|record| record.holder != elector.identity());
-                if moved {
+                let record = watch.read().expect("read");
+                let holder = record.as_ref().map(|record| record.holder.as_str());
+                if stall_is_over(holder, elector.identity(), Path::new(&taker_log).exists()) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -378,5 +383,25 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn the_holders_stall_ends_on_a_take_or_when_the_taker_is_finished() {
+    let own = "holder@host:1";
+    let cases = [
+        (None, false, false),
+        (Some(own), false, false),
+        (Some("taker@host:1"), false, true),
+        (Some(own), true, true),
+        (None, true, true),
+        (Some("taker@host:1"), true, true),
+    ];
+    for (record_holder, taker_finished, over) in cases {
+        assert_eq!(
+            stall_is_over(record_holder, own, taker_finished),
+            over,
+            "record {record_holder:?}, taker finished {taker_finished}"
+        );
     }
 }
