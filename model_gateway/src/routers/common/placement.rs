@@ -4399,11 +4399,13 @@ fn pair_unplaced(
                 .candidate_filter
                 .is_none_or(|accepts| accepts(worker.as_ref()))
     };
-    // A side stands trusted where a worker of it that the request may use is
-    // not refused by its certificate.
+    // What a side holds for the request, read in one pass over its workers:
+    // `None` where it has no worker the request may use, and otherwise
+    // whether one of those is not refused by its certificate.
     let trusted = |pool: &[Arc<dyn Worker>]| {
-        pool.iter()
-            .any(|worker| admitted(worker) && worker.peer_refusal().is_none())
+        let mut usable = pool.iter().filter(|worker| admitted(worker)).peekable();
+        usable.peek()?;
+        Some(usable.any(|worker| worker.peer_refusal().is_none()))
     };
     match unplaced.declined() {
         Some(Declined::Unbound) => {
@@ -4422,16 +4424,29 @@ fn pair_unplaced(
             return fail(role, PlacementFailure::PolicyDeclined(name));
         }
         // A side with no worker the request may use is a lasting gap, answered ahead of overload.
-        // So is a side whose every such worker is refused by its certificate: no load keeps
-        // a request from it, and its pool's own verdict says so below ([`no_trusted_workers`]).
-        _ if refuses_overloaded(unplaced)
-            && trusted(&pairs.prefill)
-            && trusted(&pairs.decode_pool) =>
-        {
-            let role = named.unwrap_or(WorkerRole::Decode);
-            row(role);
-            let refusal = overload::selection_shed(model_id);
-            return fail(role, PlacementFailure::AllOverloaded(refusal));
+        _ if refuses_overloaded(unplaced) => {
+            let sides = trusted(&pairs.prefill)
+                .and_then(|prefill| trusted(&pairs.decode_pool).map(|decode| (prefill, decode)));
+            if let Some((prefill, decode)) = sides {
+                // So is a side whose every such worker is refused by its certificate: no
+                // load keeps a request from it. It is answered here, the prefills first
+                // ([`no_trusted_workers`]). The role the sides' availability gives below is
+                // not always that side's: a refused worker may be ready still, and the other
+                // side may be closed too.
+                let refused = match (prefill, decode) {
+                    (false, _) => Some(WorkerRole::Prefill),
+                    (true, false) => Some(WorkerRole::Decode),
+                    (true, true) => None,
+                };
+                let role = refused.or(named).unwrap_or(WorkerRole::Decode);
+                row(role);
+                let verdict = if refused.is_some() {
+                    PlacementFailure::Refused(no_trusted_workers(model_id))
+                } else {
+                    PlacementFailure::AllOverloaded(overload::selection_shed(model_id))
+                };
+                return fail(role, verdict);
+            }
         }
         _ => {}
     }

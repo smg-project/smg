@@ -1026,92 +1026,74 @@ fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_reque
 /// it, out of service. Or it is ready still, in the moment before it is
 /// taken out, and over.
 ///
-/// Rows: the refused side's worker, its role, whether it is ready still,
-/// the side the engine named.
+/// The answer is the refused side's whatever the other side's state and
+/// whichever side the engine named. The role a miss is judged for by the
+/// sides' availability is not always that side's: with a refused prefill
+/// that is ready still, it is the decode's, and with a decode out of
+/// service beside a prefill that is over, the prefill's.
 #[test]
 fn a_saturated_pair_with_a_side_refused_whole_is_answered_no_trusted_workers() {
     use openai_protocol::worker::WorkerStatus;
 
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    for (url, role, ready, side) in [
-        (
-            "grpc://p:1",
-            WorkerRole::Prefill,
-            false,
-            Some(PairSide::Prefill),
-        ),
-        (
-            "grpc://p:1",
-            WorkerRole::Prefill,
-            false,
-            Some(PairSide::Decode),
-        ),
-        ("grpc://p:1", WorkerRole::Prefill, false, None),
-        (
-            "grpc://d:1",
-            WorkerRole::Decode,
-            false,
-            Some(PairSide::Decode),
-        ),
-        (
-            "grpc://d:1",
-            WorkerRole::Decode,
-            false,
-            Some(PairSide::Prefill),
-        ),
-        ("grpc://d:1", WorkerRole::Decode, false, None),
-        (
-            "grpc://d:1",
-            WorkerRole::Decode,
-            true,
-            Some(PairSide::Decode),
-        ),
-        ("grpc://d:1", WorkerRole::Decode, true, None),
-    ] {
-        let registry = one_pair();
-        let standing = registry.get_by_url(url).expect("one worker");
-        let refused = BasicWorkerBuilder::carrying(&standing).engine_connection(RefusedEngine);
-        registry.register_or_replace(Arc::new(refused.build()));
-        let worker = registry
-            .get_by_url(url)
-            .expect("the worker laid in its place");
-        worker.set_status(if ready {
-            WorkerStatus::Ready
-        } else {
-            WorkerStatus::NotReady
-        });
-        registry.set_worker_overloaded(&worker, ready);
-        let pairs = pairs_of(&registry, &policies);
-        let saturated = Unplaced::Shed {
-            reason: ShedReason::Saturated,
-            emptied_by: "not-overloaded",
-            retry_after_secs: 1,
-            side,
-        };
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let _guard = metrics::set_default_local_recorder(&recorder);
-        let inputs = PlacementInputs::default();
-        let PairFailure {
-            role: answered,
-            verdict,
-        } = *pair_unplaced(
-            &registry, &policies, MODEL, &pairs, None, &inputs, &saturated, None, None, None,
-        );
-        let case = format!("{url}, ready={ready}, {side:?}");
-        let PlacementFailure::Refused(refusal) = verdict else {
-            panic!("{case}: {verdict:?}");
-        };
-        assert_eq!(answered, role, "{case}");
-        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
-        assert_eq!(
-            error::extract_error_code_from_response(&refusal),
-            NO_TRUSTED_WORKERS_CODE,
-            "{case}"
-        );
-        let page = recorder.handle().render();
-        assert!(
-            !page.contains("smg_worker_overload_shed_total"),
-            "{case}: an overload shed was counted"
-        );
+    let sides = [
+        ("grpc://p:1", "grpc://d:1", WorkerRole::Prefill),
+        ("grpc://d:1", "grpc://p:1", WorkerRole::Decode),
+    ];
+    let named = [None, Some(PairSide::Prefill), Some(PairSide::Decode)];
+    for (url, other, role) in sides {
+        for (ready, other_over, side) in [false, true]
+            .into_iter()
+            .flat_map(|ready| [false, true].map(|over| (ready, over)))
+            .flat_map(|(ready, over)| named.map(|side| (ready, over, side)))
+        {
+            let registry = one_pair();
+            let standing = registry.get_by_url(url).expect("one worker");
+            let refused = BasicWorkerBuilder::carrying(&standing).engine_connection(RefusedEngine);
+            registry.register_or_replace(Arc::new(refused.build()));
+            let worker = registry
+                .get_by_url(url)
+                .expect("the worker laid in its place");
+            worker.set_status(if ready {
+                WorkerStatus::Ready
+            } else {
+                WorkerStatus::NotReady
+            });
+            registry.set_worker_overloaded(&worker, ready);
+            let trusted = registry.get_by_url(other).expect("the other side's worker");
+            registry.set_worker_overloaded(&trusted, other_over);
+            let pairs = pairs_of(&registry, &policies);
+            let saturated = Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                retry_after_secs: 1,
+                side,
+            };
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let inputs = PlacementInputs::default();
+            let PairFailure {
+                role: answered,
+                verdict,
+            } = *pair_unplaced(
+                &registry, &policies, MODEL, &pairs, None, &inputs, &saturated, None, None, None,
+            );
+            let case = format!("{url}, ready={ready}, other over={other_over}, {side:?}");
+            let PlacementFailure::Refused(refusal) = verdict else {
+                panic!("{case}: {verdict:?}");
+            };
+            assert_eq!(answered, role, "{case}");
+            assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            assert_eq!(
+                error::extract_error_code_from_response(&refusal),
+                NO_TRUSTED_WORKERS_CODE,
+                "{case}"
+            );
+            let page = recorder.handle().render();
+            assert!(
+                !page.contains("smg_worker_overload_shed_total"),
+                "{case}: an overload shed was counted"
+            );
+        }
     }
 }
