@@ -213,7 +213,7 @@ mod upstream_effort_alias_tests {
         );
 
         for request in [
-            // A template kwarg `medium` is a level of V4.1's own table: it
+            // A template kwarg `medium` is a level (the API's `high`): it
             // switches thinking on ahead of the typed toggle.
             json!({
                 "messages": [{"role": "user", "content": "Hello"}],
