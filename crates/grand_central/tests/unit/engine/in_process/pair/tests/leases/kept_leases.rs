@@ -1,14 +1,9 @@
-//! Which pair holds a lease: one of which nothing is owed holds none, one
-//! that states a later decode keeps its own, one the session table is told
-//! nothing of holds none, a keyless pair keeps its own where a stage or a
-//! count takes its word, and a keyed pair whichever side its rule covers.
+//! If a stage or send count consumes even one kind of lease event, every pair needs a lease.
+//! A later decode also requires a lease so the guard can hold the first decision.
 
 use super::*;
 
-/// [`hearing`]'s document with its decode side picking through the
-/// built-in stage that stage picks as, which takes no word. No stage of
-/// the document takes a word of a lease, it counts no send and it keeps
-/// no table of sessions.
+/// Picks like `hearing` with no lease listener, send count or session table.
 fn deaf() -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
     let mut document =
         PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
@@ -19,14 +14,6 @@ fn deaf() -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
     (spec, Arc::default())
 }
 
-/// A pair's first pick takes a lease only where a word of it reaches
-/// somebody. Two engines pick alike, one through a stage that takes
-/// every word of a lease and one under a document that takes none: call
-/// by call both name the same two workers. The first issues a lease a
-/// call. The second issues none, takes no id, states no decode session
-/// and tells nobody. A document one of whose stages takes one word of a
-/// lease, whichever it is, keeps the pair's lease. Before, every pair's
-/// first pick took an id and a lease.
 #[test]
 fn a_pair_of_which_nothing_is_owed_holds_no_lease_and_takes_no_id() {
     let (hears, deaf) = (Host::of(2, 2), Host::under(deaf(), 2, 2));
@@ -60,9 +47,6 @@ fn a_pair_of_which_nothing_is_owed_holds_no_lease_and_takes_no_id() {
     }
 }
 
-/// A pair that states a later decode keeps its lease under a document
-/// that takes no word of one: its decode stands chosen in its guard, and
-/// the engine decides it again under the held decision.
 #[test]
 fn a_pair_that_states_a_later_decode_keeps_its_lease_where_no_word_is_taken() {
     let host = Host::under(deaf(), 1, 2);
@@ -76,7 +60,6 @@ fn a_pair_that_states_a_later_decode_keeps_its_lease_where_no_word_is_taken() {
     assert_eq!(host.engine.leases.0.load(Ordering::Relaxed) - before, 1);
     let chosen = host.picked(guard.decision()).1;
     guard.dispatched(now);
-    // The decode the first pick named stops being ready behind it.
     host.decodes[chosen].set_status(WorkerStatus::NotReady);
     let call = now + Duration::from_millis(1);
     let again = *guard.decide_decode_under(&asks, call).expect("a decision");
@@ -86,12 +69,7 @@ fn a_pair_that_states_a_later_decode_keeps_its_lease_where_no_word_is_taken() {
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 0));
 }
 
-/// Under the `manual` presets and the stock sessions rule the session
-/// table alone takes a word of a lease. A pair that states no session key
-/// is one the table has no word for: it holds no lease, takes no id and
-/// states no decode session, as a single request with no key holds none.
-/// A pair that states a key is claimed by the table and keeps its lease,
-/// and so does a pair with no key whose decode is decided later.
+/// With `manual` and the stock rule, only the session table listens, and only for keyed pairs.
 #[test]
 fn a_pair_the_session_table_is_told_nothing_of_holds_no_lease() {
     let pair = PolicySpec::pair_presets("manual", "manual");
@@ -118,10 +96,7 @@ fn a_pair_the_session_table_is_told_nothing_of_holds_no_lease() {
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 0));
 }
 
-/// A stage or a count of sends that takes a word of a lease takes it of
-/// every pair, keyed or not. Under such a document a pair that states no
-/// session key holds its lease and takes its id, as it did: the session
-/// table's word is asked of no pair there.
+/// When a stage or count needs the lease, the engine skips the session table's lease check.
 #[test]
 fn a_keyless_pair_keeps_its_lease_where_a_stage_or_a_count_takes_its_word() {
     let counting = PolicySpec::pair_presets("least_load", "least_load");
@@ -137,11 +112,7 @@ fn a_keyless_pair_keeps_its_lease_where_a_stage_or_a_count_takes_its_word() {
     }
 }
 
-/// A pair that states a session key keeps its lease whichever side its
-/// sessions rule covers. Under a rule that covers the decode side alone
-/// the table claims the decode's key and has no word for the prefill.
-/// Under one that covers the prefill side alone it is the other way
-/// round. The same pair with no key holds no lease under either rule.
+/// The table claims only the covered side's key, which suffices for the pair.
 #[test]
 fn a_keyed_pair_keeps_its_lease_whichever_side_its_rule_covers() {
     use crate::document::spec::Assignment;

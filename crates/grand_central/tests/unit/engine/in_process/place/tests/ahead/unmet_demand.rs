@@ -1,21 +1,8 @@
-//! The cases of a single request whose hard demand a worker of its list
-//! fails, asked through the call ([`held_to_demand`]). Under the crate's
-//! own rotation a first attempt is held to the workers that meet the
-//! demand and is one pick among them. It lands where its decision landed
-//! it, turn for turn, and where a rule that takes the same workers lands
-//! a request, and no request is made for it. Its demand holds where no
-//! worker that meets it is ready, and a demand no worker meets is refused
-//! as it was. A retry, a ruled request and a request of a place that takes
-//! no turns are asked their decision, as they were. So is every such
-//! request under a document that names a source of a routing value, or
-//! that asks more of a pick than its place.
-//!
-//! A pick and a decision answer alike, so a case tells the two apart by
-//! what the request was shown. Its document lists a header in its view
-//! ([`showing`]): a request that is made is shown the header, and a pick
-//! reads none. A case reads too whether a call was held, and to which
-//! places, in a call of its own ([`asked`]): the hold opens where one pick
-//! can follow it, and nowhere else.
+//! Hard demands on a single request when some workers fail the demand.
+//! Once the list has records, stock rotation can pick directly for an otherwise plain
+//! first attempt if some workers qualify. Retries, route rules and nonrotating profiles
+//! use the decision path here. So do specs naming a routing source or requiring a lease
+//! or sample. The call holds matching places only when a pick can follow.
 
 use super::{
     met_demand::{kinds, over, stating, stating_facts, HELD},
@@ -23,24 +10,20 @@ use super::{
 };
 use crate::engine::{in_process::place::single::not_plain, records::HeldPlaces};
 
-/// The header a case's document lists in its view. No stage reads it: a
-/// request that is made is shown it, and a pick reads no header.
+/// No stage reads this header. Building a request reads it, but a direct pick skips it.
 const SHOWN: &str = "x-shown";
 
-/// `document` at its first generation, with [`SHOWN`] in its view.
 fn showing(mut document: PolicySpec) -> &'static InProcess {
     document.generation = 1;
     document.view.headers.push(SHOWN.to_owned());
     hosted(engine_of(&document))
 }
 
-/// The stock preset `name` under [`showing`].
 fn preset_showing(name: &str) -> &'static InProcess {
     showing(PolicySpec::preset(name).expect("a built-in preset"))
 }
 
-/// A request over `members`, held to [`HELD`] or stating no demand, whose
-/// headers count their reads.
+/// `held` selects the `HELD` runtime demand. `shown` counts header reads.
 fn shown_over<'a>(
     members: &'a PublishedList,
     held: bool,
@@ -52,21 +35,15 @@ fn shown_over<'a>(
     }
 }
 
-/// What the not-plain arm of a first ask did with a request ([`asked`]).
 #[derive(Debug)]
 struct Asked {
-    /// The place of the list the request landed on, or its refusal.
     landed: Result<usize, Unplaced>,
     /// Whether the request was made: it was shown a header.
     made: bool,
-    /// The places the call was held to: `None` where to none.
     held_to: Option<Vec<u32>>,
 }
 
-/// `request` over `members`, asked of the not-plain arm of a first ask
-/// ([`not_plain`]) as the call asks it: with a call of its own. That call
-/// is read behind the answer, and `shown`, the request's headers, says
-/// whether a header was read for it.
+/// Pass the request's own headers as `shown` to distinguish a decision from an identical pick.
 fn asked(
     engine: &'static InProcess,
     request: &PlaceRequest<'_>,
@@ -84,8 +61,6 @@ fn asked(
     }
 }
 
-/// A routing value by the request's own id, as the view states its
-/// source.
 fn by_id() -> RoutingKeySpec {
     let rid = KeySourceSpec {
         rid: true,
@@ -97,13 +72,10 @@ fn by_id() -> RoutingKeySpec {
     }
 }
 
-/// A list of four whose first worker states another runtime than
-/// [`HELD`].
 fn first_on_another() -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
     stating(4, |at| if at == 0 { HELD + 1 } else { HELD })
 }
 
-/// A request held to [`HELD`] over `members` that states an id.
 fn held_with_id(members: &PublishedList) -> PlaceRequest<'_> {
     PlaceRequest {
         request_id: Some("request-1"),
@@ -111,16 +83,7 @@ fn held_with_id(members: &PublishedList) -> PlaceRequest<'_> {
     }
 }
 
-/// A first attempt whose demand a worker of its list fails lands where its
-/// decision landed it, turn for turn, and where a rule that takes the same
-/// workers lands a request. Three engines of the stock rotation's document
-/// each take a list of six whose first and fourth workers state another
-/// runtime and whose fifth is not ready. One is asked twenty held requests
-/// through the call. One is asked the decision of each such request, as
-/// the call asked it before. One is asked twenty requests that state no
-/// demand, under a rule that takes the four workers on the runtime. The
-/// three land on the same workers in the same order: the second, the third
-/// and the sixth by turns. None takes a turn of the whole list.
+/// Stock rotation must give a demand and an equivalent route rule the same turn order.
 #[test]
 fn a_demand_a_worker_fails_lands_where_its_decision_landed_it() {
     let places = [0, 1, 2].map(|road| {
@@ -161,24 +124,8 @@ fn a_demand_a_worker_fails_lands_where_its_decision_landed_it() {
     assert_eq!(places[0], by_turns, "by turns");
 }
 
-/// A first attempt held to the workers that meet its demand takes the turn
-/// its decision takes, request for request, at every size. Over a list at
-/// rest no pass runs for it. Where one kind of worker alone meets the
-/// demand and its workers are more than four, the pick turns their set by
-/// the key their list keeps. Four workers or fewer are folded from the
-/// list's rows, and so are the workers of two kinds that meet the demand.
-/// A whole decision held to the same workers folds the key of the rows it
-/// kept, so the two turn one rotation. While a worker that meets the
-/// demand is not ready the pass picks among the others, as before, and the
-/// two still land alike.
-///
-/// Two engines of the stock rotation's document are each asked the same
-/// run of held requests over fresh lists of 4, 6, 8, 17, 64 and 200
-/// workers: one through the call, one its decision. Every third worker
-/// states another runtime, so 2, 4, 5, 11, 42 and 133 workers meet the
-/// demand. In the second layout the workers state two windows by turns,
-/// so two kinds are on the runtime. The last worker on the runtime is not
-/// ready for a stretch of the run: the list rests, moves and rests again.
+/// At rest the direct pick must use the same rotation key as the full decision.
+/// Here one kind above four workers uses its cached key. Smaller sets or two kinds fold rows.
 #[test]
 fn a_held_demands_turn_at_rest_is_its_decisions_at_every_size() {
     let on_runtime = |at: usize| !at.is_multiple_of(3);
@@ -189,7 +136,6 @@ fn a_held_demands_turn_at_rest_is_its_decisions_at_every_size() {
                 facts.demands.window = 4_096 * (at % windows) as u32;
             };
             let stretch = size + 2..2 * size;
-            // Each request's place, and whether a pass picked it.
             let run = |through_call: bool| {
                 let engine = hosted(preset("round_robin"));
                 let (list, members) = stating_facts(size, stated);
@@ -232,14 +178,7 @@ fn a_held_demands_turn_at_rest_is_its_decisions_at_every_size() {
     }
 }
 
-/// A call held to the workers that meet its request's demand is lent their
-/// places by the list where they are one kind's, and keeps a list of its
-/// own where they are two kinds'. Under the stock rotation, over a list of
-/// four whose first worker states another runtime and whose records stand,
-/// the call of a held request is held to the three others. Where those
-/// state alike they are the list's second kind: two calls hold the very
-/// same places, the list's own. Where they state two windows, each call
-/// holds a list of its own.
+/// Two matching kinds need a separate list per call, even when the places agree.
 #[test]
 fn a_held_call_is_lent_the_places_of_the_one_kind_that_meets_its_demand() {
     let engine = hosted(preset("round_robin"));
@@ -273,18 +212,7 @@ fn a_held_call_is_lent_the_places_of_the_one_kind_that_meets_its_demand() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// A first attempt whose demand a worker of its list fails is held to the
-/// workers that meet it, once the list's records stand, and one pick among
-/// them answers it: no request is made. Under the stock rotation, over a
-/// list of four whose first worker states another runtime: the list's
-/// first held request is made, and its call is held to no place. Its
-/// decision makes the list's records. Each of the twelve behind it is
-/// shown no header, and its call is held to the places of the three other
-/// workers. So it is for one that states a budget, and for one of another
-/// model than the list's first, whose place the document is asked. A
-/// retry is made, as it was, and its call is held to no place. None of
-/// them lands on the first worker. Through the call itself, six more held
-/// requests are shown no header.
+/// The first decision builds the list's records. A budget alone does not prevent later picks.
 #[test]
 fn a_first_attempt_is_held_and_picked_among_the_workers_that_meet_its_demand() {
     let engine = preset_showing("round_robin");
@@ -329,14 +257,7 @@ fn a_first_attempt_is_held_and_picked_among_the_workers_that_meet_its_demand() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// Under a document that names a source of a routing value, such a
-/// request is decided, as it was, and its placement names the value: a
-/// pick names none, so no call is held there. Under the stock
-/// rotation with a routing value by the request's id, over a list of four
-/// whose first worker states another runtime and whose records stand,
-/// each of twelve held requests through the call names its id, on a
-/// worker that meets the demand. The call of one more is held to no
-/// place.
+/// A direct pick cannot supply the routing value.
 #[test]
 fn a_spec_that_names_a_routing_value_keeps_it() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -361,12 +282,6 @@ fn a_spec_that_names_a_routing_value_keeps_it() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// Each kind of demand behind a request's runtime holds a first attempt
-/// the same way where a worker of the list fails it. Under the stock
-/// rotation, the first worker of a list of four fails the demand and the
-/// list's records stand: each of nine requests of a kind is one pick, its
-/// call held to the places of the three other workers, which take three
-/// each.
 #[test]
 fn each_kind_of_demand_a_worker_fails_is_picked_among_the_rest() {
     let engine = preset_showing("round_robin");
@@ -397,12 +312,6 @@ fn each_kind_of_demand_a_worker_fails_is_picked_among_the_rest() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// The demand holds where no worker that meets it is ready: the request
-/// is refused as its decision refuses it, and goes to no worker that fails
-/// the demand. Two engines of the stock rotation's document each take a
-/// list of four whose first worker states another runtime and is ready,
-/// and whose three others are not. Three held requests through the call,
-/// and the decisions of three such requests, are answered alike.
 #[test]
 fn a_demand_holds_where_no_worker_that_meets_it_is_ready() {
     let said = [true, false].map(|through_call| {
@@ -429,11 +338,6 @@ fn a_demand_holds_where_no_worker_that_meets_it_is_ready() {
     assert_eq!(said[0], said[1]);
 }
 
-/// A demand that no worker of the list meets is refused by the request's
-/// decision, as it was, and takes no turn. Under the stock rotation, over
-/// a list of four that states another runtime, a held request through the
-/// call and the decision of the same request are answered one shed, with
-/// no endpoint, and the list's word stands. The call is held to no place.
 #[test]
 fn a_demand_no_worker_meets_is_refused_as_it_was() {
     let engine = hosted(preset("round_robin"));
@@ -468,14 +372,7 @@ fn a_demand_no_worker_meets_is_refused_as_it_was() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// A request of a place that takes no turns is asked its decision, as it
-/// was, with a rotation beside it or with none, and its call is held to
-/// no place: no pick would follow a hold. Under `random` and under
-/// `passthrough`, and under `random` beside the stock rotation's profile,
-/// which no binding names: over a list of four whose first worker states
-/// another runtime and whose records stand, each of eight held requests
-/// is made, lands on another worker, and leaves its call held to no
-/// place.
+/// An unbound rotation profile cannot make the selected profile take turns.
 #[test]
 fn a_place_that_takes_no_turns_holds_no_request() {
     fn beside_a_rotation() -> &'static InProcess {
@@ -507,16 +404,7 @@ fn a_place_that_takes_no_turns_holds_no_request() {
     }
 }
 
-/// A list keeps the word of its first model's place, and the call reads
-/// that word ahead of a hold, whatever model a request is of. A document
-/// binds one model to `random` and every other to the rotation. Over a
-/// list whose first request was the first model's, a held request of
-/// either model is made, as it was, and its call is held to no place: the
-/// list's word names no place the rotation picks at. Over a list whose
-/// first request was the rotation's, a held request of that model is one
-/// pick, its call held to the places of the workers that meet its demand,
-/// and one of the first model is made, its call held to none. None lands
-/// on the worker of another runtime.
+/// The first model's cached choice can veto a hold. Other models still need their own spec lookup.
 #[test]
 fn a_lists_kept_word_says_whether_a_hold_follows() {
     let text = r#"{
@@ -541,8 +429,6 @@ fn a_lists_kept_word_says_whether_a_hold_follows() {
             made: Default::default(),
             ..turned
         };
-        // The list's first request, a plain one, has the list keep the
-        // word of its model's place.
         let plain = shown_over(&members, false, &shown);
         let first = if first_is_drawn {
             PlaceRequest {
@@ -572,14 +458,6 @@ fn a_lists_kept_word_says_whether_a_hold_follows() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// A document that asks more of a pick than its place has a decision asked
-/// first, and such a request is decided under it, as it was. So the call
-/// holds a first attempt under no document whose pass would note the pick
-/// with a lease, or count it toward a sample. Under the stock rotation
-/// with a sample kept and a routing value by the request's id, over a list
-/// of four whose first worker states another runtime and whose records
-/// stand, each of nine held requests is decided: it names its id, and the
-/// three other workers take three each.
 #[test]
 fn a_document_that_asks_more_of_a_pick_decides_such_a_request() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
