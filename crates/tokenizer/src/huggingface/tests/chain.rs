@@ -32,19 +32,30 @@ fn answers(chain: &DecoderChain<'_>, ids: Range<u32>, sequences: &[Vec<u32>]) ->
         ));
     }
     for ids in sequences {
-        let raw: Vec<u8> = ids
-            .iter()
-            .enumerate()
-            .filter_map(|(at, &id)| chain.raw_bytes(id, at == 0))
-            .flatten()
-            .collect();
         let half = ids.len() / 2;
         let (window, rest) = ids.split_at(half);
+        let raw: Vec<u8> = rest
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &id)| chain.raw_bytes(id, window.is_empty() && at == 0))
+            .flatten()
+            .collect();
+        let preserved =
+            chain.preserved_range(window.iter().copied(), rest.iter().copied(), &[], &raw);
+        let preserved_pending =
+            chain.preserved_range(window.iter().copied(), rest.iter().copied(), &[0xE2], &raw);
+        for range in preserved.iter().chain(&preserved_pending) {
+            assert!(
+                range.end <= raw.len(),
+                "preserved_range {range:?} past scored raw length {}",
+                raw.len()
+            );
+        }
         answers.push(format!(
             "{:?} {:?} {:?}",
             chain.window_starts(ids),
-            chain.preserved_range(window.iter().copied(), rest.iter().copied(), &[], &raw),
-            chain.preserved_range(window.iter().copied(), rest.iter().copied(), &[0xE2], &raw),
+            preserved,
+            preserved_pending,
         ));
     }
     answers
@@ -216,7 +227,7 @@ fn the_crates_decoder_chain_answers_as_the_pipelines_and_builds_nothing() {
 }
 
 /// No decoder: no chain. A decoder the scores cannot follow: an error, as
-/// [`DecoderChain::new`] declines it; neither builds the model.
+/// [`DecoderChain::new`] declines it.
 #[test]
 fn a_chain_is_none_without_a_decoder_and_an_error_for_one_it_cannot_follow() {
     let (dir, path) = byte_fallback_file();
@@ -242,7 +253,9 @@ fn a_chain_is_none_without_a_decoder_and_an_error_for_one_it_cannot_follow() {
             Err(_) => "error",
         };
         assert_eq!(read, outcome);
-        assert_eq!(unbuilt(&ours), late, "the chain built the model");
+        // Only the piece table's decoder chain keeps the model unbuilt at
+        // load; under any other decoder the load builds it (`from_file`).
+        assert!(!late, "the load kept the model unbuilt under {outcome}");
         assert!(
             DecoderChain::new(ours.tokenizers_pipeline()).is_none(),
             "the pipeline's chain declines it too"
