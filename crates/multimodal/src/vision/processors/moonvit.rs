@@ -320,6 +320,29 @@ fn write_wire_patches<const N: usize>(
     }
 }
 
+/// Each channel's 256 levels as the two bytes of their narrow word.
+type WireLevels = [[[u8; 2]; 256]; 3];
+
+/// [`on_wire`]'s dtype: `bfloat16`.
+const BFLOAT16: bool = true;
+/// [`on_wire`]'s dtype: `float16`.
+const FLOAT16: bool = false;
+
+/// Each channel's levels as the two bytes of their word on a narrow wire,
+/// `bfloat16` where `BF16` holds and `float16` otherwise: one function a
+/// dtype, so the conversion is inlined in its loops rather than called
+/// once a level through a pointer.
+fn on_wire<const BF16: bool>(levels: [[f32; 256]; 3]) -> WireLevels {
+    let narrow = |level: f32| {
+        if BF16 {
+            f32_to_bf16_bits(level)
+        } else {
+            f32_to_f16_bits(level)
+        }
+    };
+    levels.map(|channel| channel.map(|level| narrow(level).to_le_bytes()))
+}
+
 /// How a narrow wire's patches are written, chosen once a request from the
 /// converter's patch formula and the config's patch side.
 enum PatchRoad {
@@ -365,9 +388,9 @@ const PLANE_STEP: usize = 16;
 /// it, which convert to the word of a zero byte; a patch right of the image
 /// is that word, its channel's `pad`, alone. The patch rows below them (the
 /// one the image's bottom edge cuts, and those below the image) are written
-/// by [`WireWriter::write_patches`], gathered from the pixels: a patch of a
-/// few rows on the image costs fewer instructions that way than split and
-/// converted whole.
+/// by [`WireWriter::write_patches`], gathered from the pixels, which
+/// converts only a patch's rows on the image and gives the rows below its
+/// channel's pad.
 ///
 /// A run is its plane's cells up to a whole number of sixteen-cell steps, so
 /// no run ends in a part of a step: the words past it land on the cells that
@@ -542,16 +565,13 @@ pub(crate) fn preprocess_wire(
     transparent_bg: Option<TransparentBg>,
     dtype: EncoderDtype,
 ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-    let narrow: fn(f32) -> u16 = match dtype {
-        EncoderDtype::BFloat16 => f32_to_bf16_bits,
-        EncoderDtype::Float16 => f32_to_f16_bits,
+    let on_wire: fn([[f32; 256]; 3]) -> WireLevels = match dtype {
+        EncoderDtype::BFloat16 => on_wire::<BFLOAT16>,
+        EncoderDtype::Float16 => on_wire::<FLOAT16>,
         EncoderDtype::Float32 => {
             return Some(preprocess_float32_wire(params, images, transparent_bg));
         }
         EncoderDtype::Uint8 => return None,
-    };
-    let on_wire = |levels: [[f32; 256]; 3]| {
-        levels.map(|channel| channel.map(|level| narrow(level).to_le_bytes()))
     };
     let norm = wire_norm(&params);
     let levels = on_wire(normalized_levels(&params.mean, &params.std));
