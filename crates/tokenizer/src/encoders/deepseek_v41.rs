@@ -72,7 +72,6 @@ const TOOL_CALLS_BLOCK_NAME: &str = " calls";
 const DSML_TAGS: DsmlTags = DsmlTags {
     invoke: " invoke",
     parameter: " parameter",
-    marks_grounding: true,
 };
 
 // ---------------------------------------------------------------------------

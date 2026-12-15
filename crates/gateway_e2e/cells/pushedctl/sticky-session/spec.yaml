@@ -1,0 +1,19 @@
+# A round-robin profile with a sessions rule: the controller places the
+# first request of a key by the profile, and pins the key to that worker.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    # The gateway tells the controller of a completion apart from its next
+    # ask, so a finished request can still count in flight there. No cap
+    # leaves the pin where it is.
+    inflight_cap: 65535
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky
