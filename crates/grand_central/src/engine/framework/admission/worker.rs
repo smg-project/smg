@@ -302,6 +302,10 @@ impl LoadLimits {
         self.moved_counted(pool, was, is);
     }
 
+    fn add_free(&self, pool: usize, level: usize, by: i32) {
+        self.pools[pool].free[level].fetch_add(by, SeqCst);
+    }
+
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
         let turned = |was: bool, is: bool, count: &AtomicU32| {
             if was && !is {
@@ -371,25 +375,21 @@ impl<'a> PendingFree<'a> {
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
             && (was ^ is) & queue_rules != 0
         {
-            let free = &self.load_limits.pools[self.pool].free;
-            for (level, free) in free
-                .iter()
-                .enumerate()
-                .take(self.load_limits.hold.entries.levels())
-            {
+            let levels = self.load_limits.hold.entries.levels();
+            for (level, deferred) in self.deltas.iter_mut().enumerate().take(levels) {
                 let had = has_room(was & queue_rules, level);
                 let has = has_room(is & queue_rules, level);
                 let delta = i32::from(has) - i32::from(had);
                 if delta < 0 {
-                    let cancel = self.deltas[level].min(-delta);
-                    self.deltas[level] -= cancel;
+                    let cancel = (*deferred).min(-delta);
+                    *deferred -= cancel;
                     let rem = delta + cancel;
                     if rem != 0 {
-                        free.fetch_add(rem, SeqCst);
+                        self.load_limits.add_free(self.pool, level, rem);
                         decreased = true;
                     }
                 } else if delta > 0 {
-                    self.deltas[level] += delta;
+                    *deferred += delta;
                     self.any = true;
                 }
             }
@@ -408,7 +408,6 @@ impl<'a> PendingFree<'a> {
         }
         self.any = false;
         let mut restored = false;
-        let free = &self.load_limits.pools[self.pool].free;
         for (level, delta) in self
             .deltas
             .iter_mut()
@@ -417,7 +416,7 @@ impl<'a> PendingFree<'a> {
         {
             let amount = std::mem::replace(delta, 0);
             if amount != 0 {
-                free[level].fetch_add(amount, SeqCst);
+                self.load_limits.add_free(self.pool, level, amount);
                 if amount > 0 {
                     restored = true;
                 }
@@ -470,24 +469,19 @@ impl Since {
             self.load.add_unsent(1);
         }
         if self.unobservable {
-            struct PickedRollback<'a> {
-                since: &'a Since,
-                part: Part,
-                left: i64,
+            struct UndoOnUnwind<F: FnMut()> {
+                undo: F,
                 armed: bool,
             }
-            impl Drop for PickedRollback<'_> {
+            impl<F: FnMut()> Drop for UndoOnUnwind<F> {
                 fn drop(&mut self) {
                     if self.armed {
-                        self.since
-                            .unpicked_without_rejudge(self.part, self.left, true);
+                        (self.undo)();
                     }
                 }
             }
-            let mut rollback = PickedRollback {
-                since: self,
-                part,
-                left,
+            let mut rollback = UndoOnUnwind {
+                undo: || self.unpicked_without_rejudge(part, left, true),
                 armed: true,
             };
             self.judged();
