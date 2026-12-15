@@ -116,11 +116,11 @@ fn names_the_encoding_limit(message: &str) -> bool {
     message.contains("encoded message length too large")
 }
 
-/// Match only the server prefix. `CLIENT:` can describe a response on a worker's own hop.
-/// Recheck gRPC core's wording on upgrades (grpcio 1.81.1+ rejects before the handler runs).
+/// grpcio 1.81.1+ uses this server prefix for size refusals before any handler runs.
+/// Recheck the wording on upgrades. `CLIENT:` can describe a response on a worker's own hop.
 /// Skipping retries assumes workers of the same kind agree on `grpc.max_receive_message_length`.
-/// Python servicers default to 256 MiB, but TokenSpeed reads `TOKENSPEED_GRPC_MAX_MESSAGE_BYTES`
-/// and the Rust servicer sets no explicit limit.
+/// Python servicers default to 256 MiB. TokenSpeed's Python servicer reads
+/// `TOKENSPEED_GRPC_MAX_MESSAGE_BYTES`. Rust generation servers set tonic's limit to `usize::MAX`.
 fn names_a_receive_limit(message: &str) -> bool {
     message.starts_with("SERVER: Received message larger than max")
 }
