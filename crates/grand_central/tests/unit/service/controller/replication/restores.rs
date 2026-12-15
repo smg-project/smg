@@ -215,12 +215,12 @@ fn a_page_that_does_not_continue_the_copy_before_it_is_refused() {
         let (_, follower) = standby();
         let mut staged = follower.staging();
         for earlier in [&document, &first] {
-            assert!(staged.take(earlier, stream_now()).expect(case).is_none());
+            assert!(staged.take(earlier, leader.at).expect(case).is_none());
         }
         let mut sent = next.clone();
         let snapshot = sent.snapshot.as_mut().expect("the tenant part");
         change(snapshot.rate_limits.as_mut().expect("a page"));
-        let refused = staged.take(&sent, stream_now()).err();
+        let refused = staged.take(&sent, leader.at).err();
         refusals.push((case, refused.map(|refused| refused.path)));
     }
     assert_eq!(refusals[0], ("the next page", None));
