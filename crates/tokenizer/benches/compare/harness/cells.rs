@@ -561,10 +561,10 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         let _ = stream_all(tok, &ids, skip);
     }
     let mut inc_total = Vec::new();
-    // The sample buffer is written once before the timed streams: a non-zero fill, then cleared (a zeroed allocation
-    // does not touch its pages), so no stream times the first writes into its own samples. `--rawbuf 1` keeps
-    // an untouched allocation for a comparison; the cell says which form ran
-    // (sample_buf) and how many minor page faults the timed streams took (inc_faults).
+    // The sample buffer is written once before any stream runs: a non-zero fill, then cleared (a zeroed allocation
+    // does not touch its pages), so no sampled step times the first write into its own sample. `--rawbuf 1` keeps
+    // an untouched allocation for a comparison; the cell says which form ran (sample_buf). The streams that
+    // give the stepped figure write no sample; inc_faults is the minor page faults they took.
     let raw_buf = flags.contains_key("rawbuf");
     let buf_form = if raw_buf { "raw" } else { "written" };
     let mut step_ns = if raw_buf {

@@ -376,7 +376,9 @@ adapter per implementation, so every implementation runs the same cells on the s
   the reference's time divided by SMG's, minus one: positive means SMG is faster.
 - **decode**: a full decode of 2,048 ids of a 32k-token text (30 repetitions); the same ids stepped through one
   `Sequence` (incremental decode and the latency of the first delta); 64 interleaved streams of 256 steps (the step
-  and the first delta as wall time).
+  and the first delta as wall time). The incremental decode figures below were measured with the clock read around
+  every step inside the timed stream, so every column holds two clock reads per token on top of the stream's cost;
+  the harness now times the stream whole (`benches/compare/README.md`).
 - **batch**: the first 1,000 texts of the parity corpus through `encode_batch` on one thread.
 - **load and memory**: one process per implementation and family: the load time and the resident memory after it, the
   high-water mark after one encode of a 1M-token text, and the resident memory per thread with 64 threads alive: its
