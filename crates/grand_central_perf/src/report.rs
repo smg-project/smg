@@ -249,7 +249,8 @@ pub fn numbers(results: &Results, order: &[&str]) -> String {
 }
 
 /// The result lines of a run, a figure each: every id of the head by its middle and the
-/// width of its repeats, then each cell's growth with its pool.
+/// width of its repeats, rounded as the tables round, then each cell's growth with its
+/// pool.
 fn result_lines(results: &Results, scaling: &Scaling) -> String {
     let sides = per_side(results);
     let mut lines = Vec::new();
@@ -259,10 +260,14 @@ fn result_lines(results: &Results, scaling: &Scaling) -> String {
         };
         let named = METRICS.iter().find(|metric| metric.key == key);
         let (decimals, unit) = named.map_or((1, "count"), |metric| (metric.decimals, metric.unit));
-        lines.push(format!(
-            "RESULT metric=gc_perf.{cell}.{size}.{key} value={middle:.decimals$} unit={unit} spread={:.decimals$}",
-            width(values)
-        ));
+        let mut line = format!(
+            "RESULT metric=gc_perf.{cell}.{size}.{key} value={:.decimals$} unit={unit}",
+            shown(middle, decimals)
+        );
+        if let Some(spread) = width(values) {
+            line.push_str(&format!(" spread={:.decimals$}", shown(spread, decimals)));
+        }
+        lines.push(line);
     }
     lines.extend(scaling.lines());
     lines.join("\n") + "\n"
@@ -611,6 +616,24 @@ pub struct Pages {
     pub results: String,
     /// 1 where a row fails the run or a bar is missed, else 0.
     pub code: i32,
+}
+
+impl Pages {
+    /// The pages as a run and `report` print them: the result lines first, so the
+    /// print ends on what fails the run.
+    pub fn printed(&self) -> String {
+        [
+            &self.results,
+            &self.numbers,
+            &self.scaling,
+            &self.gate,
+            &self.bars,
+            &self.summary,
+            &self.failures,
+        ]
+        .map(String::as_str)
+        .join("\n")
+    }
 }
 
 /// The pages of a run's results: `gates` and `bars` name files in the place of the

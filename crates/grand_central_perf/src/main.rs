@@ -233,17 +233,12 @@ fn run_report(cmd: &ReportCmd) -> Result<i32> {
         cmd.bars.as_deref(),
         &failing,
     )?;
-    fs::write(cmd.out.join(RESULT_LINES_FILE), &pages.results)?;
-    println!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        pages.numbers,
-        pages.scaling,
-        pages.gate,
-        pages.bars,
-        pages.summary,
-        pages.failures,
-        pages.results
-    );
+    // The pages are what `report` is for: a folder it cannot write still gets them.
+    let lines = cmd.out.join(RESULT_LINES_FILE);
+    if let Err(err) = fs::write(&lines, &pages.results) {
+        eprintln!("grand-central-perf: writing {}: {err}", lines.display());
+    }
+    println!("{}", pages.printed());
     if warned > 0 {
         println!("{warned} cells carry a warning ({CELLS_FILE}): the run failed");
         return Ok(2);

@@ -843,16 +843,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     fs::write(out.join("bars.md"), &pages.bars)?;
     fs::write(out.join("failures.md"), &pages.failures)?;
     fs::write(out.join(RESULT_LINES_FILE), &pages.results)?;
-    println!(
-        "\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        pages.numbers,
-        pages.scaling,
-        pages.gate,
-        pages.bars,
-        pages.summary,
-        pages.failures,
-        pages.results
-    );
+    println!("\n{}", pages.printed());
     println!(
         "results: {} ({CELLS_FILE}, {RESULTS_FILE}, {RESULT_LINES_FILE}, summary.md, numbers.md, scaling.md, gate.md, bars.md, failures.md)",
         out.display()

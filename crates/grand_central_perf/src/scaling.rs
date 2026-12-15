@@ -2,10 +2,10 @@
 //! costs at 512 workers over the same at 64. A ratio over 1 is work that grows faster
 //! than the pool: a sort, a second pass, a structure that rehashes.
 //!
-//! A repeat gives one ratio, of its two figures. A cell's ratio is the middle of the
-//! head's. Its spread is the largest repeat's ratio less the smallest: the head's
-//! repeats, and the base's too where both sides ran the same programs, so that it is the
-//! method's own noise.
+//! A repeat gives one ratio, of its two figures, where both are counts above zero. A
+//! cell's ratio is the middle of the head's. Its spread is the largest repeat's ratio
+//! less the smallest: the head's repeats, and the base's too where both sides ran the
+//! same programs, so that it is the method's own noise.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,11 +28,14 @@ const COUNTED: [&str; 2] = [
 /// The name of a ratio in a result line.
 const NAME: &str = "instructions_a_candidate_512_over_64";
 
-/// The largest of `values` less the smallest.
-pub fn width(values: &[f64]) -> f64 {
+/// The largest of `values` less the smallest. Fewer than two values have no spread.
+pub fn width(values: &[f64]) -> Option<f64> {
+    if values.len() < 2 {
+        return None;
+    }
     let largest = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let smallest = values.iter().copied().fold(f64::INFINITY, f64::min);
-    largest - smallest
+    Some(largest - smallest)
 }
 
 /// One cell's ratio, and the head's middle instructions a decision at each size.
@@ -41,7 +44,7 @@ struct Ratio {
     small: f64,
     large: f64,
     value: f64,
-    spread: f64,
+    spread: Option<f64>,
 }
 
 /// The ratio of every cell of the head that has one, and why each other cell has none.
@@ -109,13 +112,15 @@ impl Scaling {
             ));
             lines.push("|---|---|---|---|---|".to_string());
             for row in rows {
+                let spread = row
+                    .spread
+                    .map_or_else(|| "-".to_string(), |spread| format!("{spread:.4}"));
                 lines.push(format!(
-                    "| {} | {} | {} | {:.4} | {:.4} |",
+                    "| {} | {} | {} | {:.4} | {spread} |",
                     row.cell,
                     thousands(row.small, 1, false),
                     thousands(row.large, 1, false),
                     row.value,
-                    row.spread
                 ));
             }
             lines.push(String::new());
@@ -134,26 +139,35 @@ impl Scaling {
         lines.join("\n") + "\n"
     }
 
-    /// The result lines: a cell's ratio each, then the largest.
+    /// The result lines: a cell's ratio each, then the largest, which names its cell.
     pub fn lines(&self) -> Vec<String> {
         let line = |name: String, ratio: &Ratio| {
-            format!(
-                "RESULT metric=gc_perf.{name} value={:.4} unit=ratio spread={:.4}",
-                ratio.value, ratio.spread
-            )
+            let mut line = format!(
+                "RESULT metric=gc_perf.{name} value={:.4} unit=ratio",
+                ratio.value
+            );
+            if let Some(spread) = ratio.spread {
+                line.push_str(&format!(" spread={spread:.4}"));
+            }
+            line
         };
         let cells = self
             .ratios
             .iter()
             .map(|ratio| line(format!("{}.{NAME}", ratio.cell), ratio));
-        let largest = self
-            .largest()
-            .map(|ratio| line(format!("{NAME}_largest"), ratio));
+        let largest = self.largest().map(|ratio| {
+            format!(
+                "{} cell={}",
+                line(format!("{NAME}_largest"), ratio),
+                ratio.cell
+            )
+        });
         cells.chain(largest).collect()
     }
 }
 
-/// Each repeat's two figures of `metric`, where the repeat has both.
+/// Each repeat's two figures of `metric`, where the repeat has both and both are counts
+/// above zero: a failed count, of zero or less, would make the ratio infinite or zero.
 fn pairs(side: &SideResults, cell: &str, metric: &str) -> Vec<[f64; 2]> {
     let figure = |run: &BTreeMap<String, f64>, size: u32| {
         run.get(&format!("{cell}/{size}/{metric}")).copied()
@@ -162,6 +176,10 @@ fn pairs(side: &SideResults, cell: &str, metric: &str) -> Vec<[f64; 2]> {
     side.runs
         .iter()
         .filter_map(|run| Some([figure(run, small)?, figure(run, large)?]))
+        .filter(|pair| {
+            pair.iter()
+                .all(|figure| figure.is_finite() && *figure > 0.0)
+        })
         .collect()
 }
 
@@ -211,7 +229,7 @@ fn why_none(head: &SideResults, cell: &str) -> String {
         return format!("no instructions counted at {size} workers");
     }
     let [small, large] = SIZES;
-    format!("no repeat counted its instructions at both {small} and {large} workers")
+    format!("no repeat counted instructions above zero at both {small} and {large} workers")
 }
 
 #[cfg(test)]
