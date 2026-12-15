@@ -2856,6 +2856,49 @@ fn the_text_matcher_answers_where_the_renders_do_not_say() {
     assert!(state.apply(&bare, params()).is_err(), "the bare turn");
 }
 
+/// DeepSeek-V4.1's templates (1017, 1214) branch on a `thinking_mode` whose
+/// words are `"thinking"` and `"chat"`, and take the `thinking` and
+/// `enable_thinking` booleans too. They are read through the boolean, so a
+/// switched-off request renders chat mode instead of a refused `"disabled"`.
+/// The excerpt is the switch of DeepSeek-V4.1-Flash-1214's template.
+#[test]
+fn a_template_with_thinking_and_chat_modes_takes_the_boolean() {
+    let excerpt = r#"{%- if thinking_mode is not defined -%}
+    {%- if thinking is defined and thinking is not none -%}
+        {%- set thinking_mode = "thinking" if thinking else "chat" -%}
+    {%- elif enable_thinking is defined and enable_thinking is not none -%}
+        {%- set thinking_mode = "thinking" if enable_thinking else "chat" -%}
+    {%- else -%}
+        {%- set thinking_mode = "chat" if (reasoning_effort is defined and reasoning_effort == "none") else "thinking" -%}
+    {%- endif -%}
+{%- endif -%}
+{%- if thinking_mode not in ["chat", "thinking"] -%}
+    {{- raise_exception("Invalid thinking_mode `" ~ thinking_mode ~ "`, should be \"chat\" or \"thinking\"") -}}
+{%- endif -%}
+{{- thinking_mode -}}"#;
+    let (_, key) = detect_thinking_toggle(excerpt);
+    assert!(
+        matches!(
+            key,
+            Some(ThinkingKeyName::EnableThinking | ThinkingKeyName::Thinking)
+        ),
+        "{key:?}"
+    );
+    let state = ChatTemplateState::new(Some(excerpt.to_string())).unwrap();
+    for (thinking, rendered) in [(true, "thinking"), (false, "chat")] {
+        let out = state
+            .apply(
+                &[],
+                ChatTemplateParams {
+                    thinking: Some(thinking),
+                    ..Default::default()
+                },
+            )
+            .expect("the template renders the switch");
+        assert_eq!(out, rendered, "{thinking}");
+    }
+}
+
 #[test]
 fn thinking_mode_detects_tristate_and_injects_strings() {
     // MiniMax M3-style tri-state toggle.

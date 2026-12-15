@@ -133,6 +133,17 @@ pub enum ThinkingToggle {
     DefaultOff,
 }
 
+/// Whether a template's `thinking_mode` takes the words `"thinking"` and
+/// `"chat"`, as DeepSeek-V4.1's templates do.
+fn names_chat_and_thinking_modes(template: &str) -> bool {
+    ["\"chat\"", "'chat'"]
+        .iter()
+        .any(|word| template.contains(word))
+        && ["\"thinking\"", "'thinking'"]
+            .iter()
+            .any(|word| template.contains(word))
+}
+
 /// Detect whether the chat template supports a thinking/reasoning toggle
 /// and what its default value is. A `thinking` variable counts where the
 /// template's code reads it (`mentions_thinking_variable`), not where its
@@ -151,10 +162,14 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
     }
     // Tri-state string toggle, detected only when the template actually
     // branches on the variable: only `thinking_mode == "enabled"` prefills
-    // the think-start token, so the toggle defaults OFF.
-    if template.contains("thinking_mode ==")
+    // the think-start token, so the toggle defaults OFF. A template whose
+    // modes are `"thinking"` and `"chat"` (DeepSeek-V4.1's) is not this
+    // switch: it refuses `"enabled"` and `"disabled"` and takes the
+    // `thinking` / `enable_thinking` booleans read below.
+    if (template.contains("thinking_mode ==")
         || template.contains("thinking_mode is defined")
-        || template.contains("if thinking_mode")
+        || template.contains("if thinking_mode"))
+        && !names_chat_and_thinking_modes(template)
     {
         return (
             ThinkingToggle::DefaultOff,
