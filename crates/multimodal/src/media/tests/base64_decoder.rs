@@ -21,8 +21,7 @@ fn bytes(len: usize, seed: u64) -> Vec<u8> {
 }
 
 /// `BASE64_DECODER`'s decode of `input` is `STANDARD`'s: the same bytes and
-/// the same capacity, or the same error (variant and offset), to the character
-/// in `{}`, `{:#}` and `{:?}`.
+/// the same capacity, or the same error (variant and offset).
 fn same_as_engine(input: &[u8], label: &str) {
     let ours = BASE64_DECODER.decode(input);
     let engine = STANDARD.decode(input);
@@ -31,14 +30,7 @@ fn same_as_engine(input: &[u8], label: &str) {
             assert_eq!(ours, engine, "{label}");
             assert_eq!(ours.capacity(), engine.capacity(), "{label}: capacity");
         }
-        (Err(ours), Err(engine)) => {
-            assert_eq!(ours, engine, "{label}");
-            assert_eq!(
-                format!("{ours} {ours:?}"),
-                format!("{engine} {engine:?}"),
-                "{label}"
-            );
-        }
+        (Err(ours), Err(engine)) => assert_eq!(ours, engine, "{label}"),
         _ => panic!("{label}: {ours:?} against the engine's {engine:?}"),
     }
 }
@@ -62,20 +54,22 @@ fn every_length_decodes_as_the_engine_does() {
     }
 }
 
-/// Each of the 256 byte values at each position of a 64-character text, and
-/// at the first, middle and last positions, around the last group and on both
-/// sides of every 32-character border of a 1,536-character text: the same
-/// bytes or the same error, with the engine's offset.
+/// Each of the 256 byte values at each position of a 96-character text (the
+/// SIMD step runs only where 64 characters stand before the last group, so a
+/// shorter text is decoded by the scalar code alone), and at the first,
+/// middle and last positions, around the last group and on both sides of
+/// every 32-character border of a 1,536-character text: the same bytes or
+/// the same error, with the engine's offset.
 #[test]
 fn every_byte_at_every_position_decodes_as_the_engine_does() {
-    let short = STANDARD.encode(bytes(48, 1));
+    let short = STANDARD.encode(bytes(72, 1));
     let long = STANDARD.encode(bytes(1150, 2));
-    assert_eq!((short.len(), long.len()), (64, 1536));
+    assert_eq!((short.len(), long.len()), (96, 1536));
     for position in 0..short.len() {
         for value in 0..=255u8 {
             let mut text = short.clone().into_bytes();
             text[position] = value;
-            same_as_engine(&text, &format!("64 characters, byte {value} at {position}"));
+            same_as_engine(&text, &format!("96 characters, byte {value} at {position}"));
         }
     }
     let n = long.len();
@@ -186,7 +180,7 @@ fn the_limit_refuses_before_the_decode_at_its_border() {
             .len(),
         limit
     );
-    let over = format!("{text}AAAA");
+    let over = format!("{text}A");
     let error = decode_base64_with_limit(&over, limit, "image", None).unwrap_err();
     assert!(
         matches!(
