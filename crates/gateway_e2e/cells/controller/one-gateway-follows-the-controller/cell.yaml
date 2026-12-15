@@ -1,0 +1,15 @@
+shows: A gateway given no worker serves every request over the controller's worker list, with no warm-up between its start and the first request.
+
+controller: { replicas: [lead] }
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: burst, count: 10 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
