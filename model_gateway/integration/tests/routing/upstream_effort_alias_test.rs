@@ -222,10 +222,11 @@ mod upstream_effort_alias_tests {
                 "chat_template_kwargs": {"reasoning_effort": "medium"},
                 "stream": false
             }),
-            // An integer budget is V4.1's extension.
+            // `thinking.effort` takes the vendor's aliases as the top-level
+            // field does.
             json!({
                 "messages": [{"role": "user", "content": "Hello"}],
-                "reasoning_effort": 62,
+                "thinking": {"effort": "xhigh"},
                 "stream": false
             }),
         ] {

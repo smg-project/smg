@@ -59,26 +59,6 @@ pub(super) fn matches_model(segment: &str) -> bool {
         .any(|model| segment.eq_ignore_ascii_case(model))
 }
 
-/// Whether any `/`-separated segment of a model id is a V4.1 name.
-fn is_v41_name(model: &str) -> bool {
-    model.split('/').any(|segment| {
-        V41_MODELS
-            .iter()
-            .any(|v41| segment.eq_ignore_ascii_case(v41))
-    })
-}
-
-/// Whether `model` is served as V4.1: an opaque alias of a V4.1 served
-/// model is, and so is an opaque served model whose vendor-named aliases
-/// are all V4.1 names, whichever name the request carries, and so is one
-/// vendor's name for a V4.1 model; an alias named for the vendor it resolves
-/// to and an unregistered name are read as they are. Every reader of the
-/// version goes through here, so normalization, the thinking toggle and
-/// validation agree with each other.
-fn is_v41_model(model: &str) -> bool {
-    super::served_under(model, is_v41_name)
-}
-
 /// The effort names the vendor's API reads as aliases of its levels:
 /// `minimal` means `low`; `medium` and `xhigh` mean `high` (its documentation);
 /// `ultra` means `max` (its list of accepted values names it, and its prompt
@@ -161,9 +141,9 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
             "thinking.type must be enabled or disabled for DeepSeek V4",
         ));
     }
-    // The V4.1 native renderer restores ASCII-digit strings to 1..=100
-    // budgets. Other V4 renderers do not support that extension.
-    let is_v41 = is_v41_model(&req.model);
+    // Both versions take the names alone, as the vendor's API does: it
+    // refuses an integer (a 400 for a JSON number, a 422 for a digit string,
+    // measured 2026-12-15), though V4.1's encoder reads one as a budget.
     // Validate both spellings, including one hidden by the other's precedence.
     for effort in [
         req.reasoning_effort.as_deref(),
@@ -174,24 +154,14 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
     .into_iter()
     .flatten()
     {
-        let native_budget = is_v41
-            && effort.bytes().all(|byte| byte.is_ascii_digit())
-            && effort
-                .parse::<u8>()
-                .is_ok_and(|budget| (1..=100).contains(&budget));
         if ![
             "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
         ]
         .contains(&effort)
-            && !native_budget
         {
             return Err(invalid(
                 "reasoning_effort_not_allowed",
-                if is_v41 {
-                    "DeepSeek V4.1 reasoning effort must be none, low, high, max or an integer budget from 1 to 100 (minimal is accepted as low, medium and xhigh as high, ultra as max)"
-                } else {
-                    "DeepSeek V4 reasoning effort must be none, low, high or max (minimal is accepted as low, medium and xhigh as high, ultra as max)"
-                },
+                "DeepSeek reasoning effort must be none, low, high or max (minimal is accepted as low, medium and xhigh as high, ultra as max)",
             ));
         }
     }

@@ -807,6 +807,17 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
             _ => &fixtures.effort_tiers,
         };
         tok.renderer = Renderer::DeepseekV41(effort_table_of(tiers));
+        // DeepSeek's API takes effort names alone, so the renderer refuses a
+        // case recorded with the encoder's integer budget (the render
+        // fixture test checks the refusal and the case's recorded ids).
+        if case.reasoning_effort.as_ref().is_some_and(Value::is_number) {
+            assert!(
+                tok.render_marked(&case.messages, params).is_err(),
+                "case {}",
+                case.name
+            );
+            continue;
+        }
         // Three cases were recorded with the recording script's
         // developer-to-system rewrite, which the engine's renderer does
         // not make (it hands the role to its encoder as written; the

@@ -308,30 +308,21 @@ fn deepseek_forwards_the_vendors_levels_to_an_upstream_renderer() {
 }
 
 #[test]
-fn deepseek_v41_accepts_native_integer_budgets() {
-    for budget in [1, 42, 75, 100] {
-        for mut body in [
-            json!({"reasoning_effort": budget}),
-            json!({"reasoning_effort": budget.to_string()}),
-            // ThinkingConfig.effort is a string; only the top-level field
-            // has the JSON integer-to-string compatibility deserializer.
-            json!({"thinking": {"effort": budget.to_string()}}),
-        ] {
-            body["model"] = json!("deepseek-ai/DeepSeek-V4.1-Flash");
-            let req = request(body.clone());
-            assert!(req.validate().is_ok(), "{body}");
-            assert_eq!(
-                req.effective_reasoning_effort(),
-                Some(budget.to_string().as_str())
-            );
-        }
-    }
-}
-
-#[test]
-fn deepseek_rejects_invalid_or_non_v41_budgets() {
-    for model in ["deepseek-v4.1-flash", "deepseek-flash", "deepseek-v4-pro"] {
+fn deepseek_refuses_an_integer_effort_as_its_api_does() {
+    // DeepSeek's API takes the effort names alone: it refuses a JSON number
+    // (400) and a digit string (422) on deepseek-flash (V4.1) and
+    // deepseek-v4-pro alike (measured 2026-12-15). Before, a V4.1 name took
+    // an integer from 1 to 100 as the checkpoint encoder's budget.
+    for model in [
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "deepseek-v4.1-flash",
+        "deepseek-flash",
+        "deepseek-v4-pro",
+    ] {
         for budget in [
+            "1",
+            "42",
+            "100",
             "0",
             "101",
             "-1",
@@ -342,28 +333,26 @@ fn deepseek_rejects_invalid_or_non_v41_budgets() {
             "999999999999999999999999999",
         ] {
             for extra in [
-                json!({"reasoning_effort":budget}),
-                json!({"reasoning_effort":"high","thinking":{"effort":budget}}),
+                json!({"reasoning_effort": budget}),
+                json!({"reasoning_effort": "high", "thinking": {"effort": budget}}),
             ] {
                 let mut extra = extra;
                 extra["model"] = json!(model);
                 assert!(request(extra.clone()).validate().is_err(), "{extra}");
             }
         }
-    }
-    for model in ["deepseek-flash", "deepseek-v4-pro"] {
-        assert!(request(json!({"model":model,"reasoning_effort":42}))
-            .validate()
-            .is_err());
+        for budget in [1, 42, 100] {
+            let body = json!({"model": model, "reasoning_effort": budget});
+            assert!(request(body.clone()).validate().is_err(), "{body}");
+        }
     }
 }
 
 #[test]
-fn deepseek_v41_keeps_its_reading_under_a_registered_alias() {
-    // An opaque alias of a V4.1 served model is judged as that model: the
-    // profile reads V4.1 from the name the alias resolves to, not from the
-    // name as sent, so a request normalizes and validates the same way under
-    // either name. Names unique to this test: the alias table is process-wide.
+fn deepseek_keeps_its_reading_under_a_registered_alias() {
+    // An opaque alias of a DeepSeek served model is judged as that model, so
+    // a request normalizes and validates the same way under either name.
+    // Names unique to this test: the alias table is process-wide.
     const ALIAS: &str = "chat-large-under-an-opaque-alias";
     ProviderProfile::register_model_aliases([(ALIAS, "deepseek-ai/DeepSeek-V4.1-Flash")]);
     assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::DeepSeek);
@@ -395,10 +384,10 @@ fn deepseek_v41_keeps_its_reading_under_a_registered_alias() {
         Some(&json!(true))
     );
 
-    // An integer budget is V4.1's extension and validates under the alias.
-    let req = request(json!({"model": ALIAS, "reasoning_effort": 62}));
-    assert!(req.validate().is_ok());
-    assert_eq!(req.effective_reasoning_effort(), Some("62"));
+    // An integer is refused under the alias as under the name.
+    assert!(request(json!({"model": ALIAS, "reasoning_effort": 62}))
+        .validate()
+        .is_err());
 
     // An upstream that renders the prompt itself gets the vendor's level.
     let mut req = request(json!({"model": ALIAS, "reasoning_effort": "medium"}));
@@ -407,75 +396,46 @@ fn deepseek_v41_keeps_its_reading_under_a_registered_alias() {
 }
 
 #[test]
-fn deepseek_v41_is_read_from_the_names_that_carry_the_contract() {
-    // A served model with an opaque name takes V4.1 from the V4.1-named
-    // alias it is served under, whichever name the request carries: V4.1's
-    // integer budget validates under both.
+fn deepseek_is_read_from_the_names_that_carry_the_contract() {
+    // A served model with an opaque name takes the contract from the
+    // DeepSeek-named alias it is served under, whichever name the request
+    // carries; so does one served under the names of both versions, and one
+    // vendor's name for a DeepSeek model.
     const SERVED: &str = "served-model-under-a-v41-name";
     const V41_NAME: &str = "alias-test/deepseek-v4.1-flash";
-    ProviderProfile::register_model_aliases([(V41_NAME, SERVED)]);
-    for model in [SERVED, V41_NAME] {
-        let req = request(json!({"model": model, "reasoning_effort": 62}));
-        assert!(req.validate().is_ok(), "{model}");
-    }
-
-    // A vendor-named alias is read as its own name, as a request naming it
-    // always was: under a V4 name the integer budget is refused, under a
-    // V4.1 name it validates, whatever the served model's own name.
-    const V4_NAME_OF_A_V41_MODEL: &str = "alias-test-v4/deepseek-v4-flash";
-    const V41_NAME_OF_A_V4_MODEL: &str = "alias-test-v41/deepseek-v4.1-flash";
-    ProviderProfile::register_model_aliases([
-        (V4_NAME_OF_A_V41_MODEL, "deepseek-v4.1-flash"),
-        (V41_NAME_OF_A_V4_MODEL, "deepseek-v4-pro"),
-    ]);
-    assert!(
-        request(json!({"model": V4_NAME_OF_A_V41_MODEL, "reasoning_effort": 62}))
-            .validate()
-            .is_err()
-    );
-    assert!(
-        request(json!({"model": V41_NAME_OF_A_V4_MODEL, "reasoning_effort": 62}))
-            .validate()
-            .is_ok()
-    );
-
-    // One vendor's name for another vendor's model is read as that model: a
-    // Kimi-named alias of the V4.1 model takes its profile and its budgets.
-    const KIMI_NAME_OF_A_V41_MODEL: &str = "cross-vendor/kimi-k2";
-    ProviderProfile::register_model_aliases([(KIMI_NAME_OF_A_V41_MODEL, "deepseek-v4.1-flash")]);
-    assert_eq!(
-        ProviderProfile::for_model(KIMI_NAME_OF_A_V41_MODEL),
-        ProviderProfile::DeepSeek
-    );
-    assert!(
-        request(json!({"model": KIMI_NAME_OF_A_V41_MODEL, "reasoning_effort": 62}))
-            .validate()
-            .is_ok()
-    );
-}
-
-#[test]
-fn an_opaque_model_under_the_names_of_two_versions_keeps_the_v4_reading() {
-    // One checkpoint served under a V4 name and a V4.1 name is an ambiguous
-    // configuration: each public name is read as itself, and the opaque name
-    // keeps the reading it had before any alias (V4: no integer budgets)
-    // instead of taking V4.1 from one of them. Both versions read the
-    // vendor's aliases alike.
-    const SERVED: &str = "served-model-under-two-versions";
+    const SERVED_UNDER_TWO: &str = "served-model-under-two-versions";
     const V4_NAME: &str = "two-versions/deepseek-v4-flash";
-    const V41_NAME: &str = "two-versions/deepseek-v4.1-flash";
-    ProviderProfile::register_model_aliases([(V4_NAME, SERVED), (V41_NAME, SERVED)]);
-    for model in [SERVED, V4_NAME, V41_NAME] {
+    const V41_NAME_TOO: &str = "two-versions/deepseek-v4.1-flash";
+    const KIMI_NAME_OF_A_V41_MODEL: &str = "cross-vendor/kimi-k2";
+    ProviderProfile::register_model_aliases([
+        (V41_NAME, SERVED),
+        (V4_NAME, SERVED_UNDER_TWO),
+        (V41_NAME_TOO, SERVED_UNDER_TWO),
+        (KIMI_NAME_OF_A_V41_MODEL, "deepseek-v4.1-flash"),
+    ]);
+    for model in [
+        SERVED,
+        V41_NAME,
+        SERVED_UNDER_TWO,
+        V4_NAME,
+        V41_NAME_TOO,
+        KIMI_NAME_OF_A_V41_MODEL,
+    ] {
+        assert_eq!(
+            ProviderProfile::for_model(model),
+            ProviderProfile::DeepSeek,
+            "{model}"
+        );
         let req = request(json!({"model": model, "reasoning_effort": "medium"}));
-        assert_eq!(ProviderProfile::for_model(model), ProviderProfile::DeepSeek);
+        assert!(req.validate().is_ok(), "{model}");
         assert_eq!(req.effective_reasoning_effort(), Some("high"), "{model}");
+        assert!(
+            request(json!({"model": model, "reasoning_effort": 62}))
+                .validate()
+                .is_err(),
+            "{model}"
+        );
     }
-    assert!(request(json!({"model": SERVED, "reasoning_effort": 62}))
-        .validate()
-        .is_err());
-    assert!(request(json!({"model": V41_NAME, "reasoning_effort": 62}))
-        .validate()
-        .is_ok());
 }
 
 /// The sampling and length fields leave this profile as the client wrote

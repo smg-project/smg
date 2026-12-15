@@ -873,39 +873,44 @@ DEFAULT_REASONING_EFFORT = "high""#;
             )
             .expect_err("expected an error for reasoning_effort=turbo")
             .to_string();
-        assert!(err.contains("Invalid reasoning effort"), "{err}");
+        assert!(
+            err.starts_with("DeepSeek V4.1 reasoning_effort invalid: \"turbo\""),
+            "{err}"
+        );
     }
 
+    /// DeepSeek's API takes effort names alone and refuses an integer: a
+    /// JSON number (400) and a digit string (422), measured 2026-12-15. The
+    /// renderer refuses one in either form, the string being what the
+    /// gateway makes of a top-level number, though the checkpoint's encoder
+    /// reads an integer as a budget. Before, `"42"` rendered
+    /// `Reasoning Effort: 42`.
     #[test]
-    fn v41_integer_effort_strings_are_restored_to_budgets() {
-        // The gateway deserialises a top-level `"reasoning_effort": 42` into
-        // the string "42" before forwarding it as a template kwarg; the shim
-        // must hand `parse_reasoning_effort` the integer budget again.
+    fn v41_an_integer_effort_is_refused_as_deepseeks_api_refuses_it() {
         let (_tmp, tokenizer) = v41_tokenizer();
-        let kw = HashMap::from([("reasoning_effort".to_string(), json!("42"))]);
-        let out = render_v41_turn(&tokenizer, Some(&kw), None).unwrap();
-        assert!(out.contains("Reasoning Effort: 42 (range"), "{out}");
-        assert!(out.ends_with(V41_THINKING_TAIL), "{out}");
-        // Out-of-range integers are still rejected by `parse_reasoning_effort`.
-        for bad in ["0", "101"] {
-            let kw = HashMap::from([("reasoning_effort".to_string(), json!(bad))]);
+        for bad in [
+            json!(42),
+            json!("42"),
+            json!(1),
+            json!(100),
+            json!("0"),
+            json!("101"),
+            json!("+42"),
+            json!(" 42 "),
+            json!(42.5),
+            json!(true),
+        ] {
+            let kw = HashMap::from([("reasoning_effort".to_string(), bad.clone())]);
             let err = render_v41_turn(&tokenizer, Some(&kw), None)
-                .expect_err(bad)
-                .to_string();
-            assert!(err.contains("Invalid reasoning effort"), "{bad}: {err}");
-        }
-        // Only the gateway's exact form, ASCII digits, is restored: a sign or
-        // surrounding whitespace is not an integer budget and reaches the
-        // strict parser as the string it is.
-        for bad in ["+42", " 42 "] {
-            let kw = HashMap::from([("reasoning_effort".to_string(), json!(bad))]);
-            let err = render_v41_turn(&tokenizer, Some(&kw), None)
-                .expect_err(bad)
+                .expect_err("an integer effort is refused")
                 .to_string();
             assert_eq!(
                 err,
-                format!("DeepSeek V4.1 reasoning_effort invalid: Invalid reasoning effort `{bad}`: expected an integer within [1, 100] or one of minimal, low, medium, high, xhigh, max, ultra"),
-                "{bad:?}"
+                format!(
+                    "DeepSeek V4.1 reasoning_effort invalid: {bad}, should be one of none, \
+                     minimal, low, medium, high, xhigh, max or ultra"
+                ),
+                "{bad}"
             );
         }
     }
@@ -1293,9 +1298,10 @@ DEFAULT_REASONING_EFFORT = "high""#;
             (json!("minimal"), 50),
             (json!("medium"), 75),
             (json!("xhigh"), 75),
-            (json!(42), 42),
-            (json!(1), 1),
-            (json!(100), 100),
+            (json!("low"), 50),
+            (json!("high"), 75),
+            (json!("max"), 100),
+            (json!("ultra"), 100),
         ] {
             let mut req: ChatCompletionRequest = serde_json::from_value(json!({
                 "model":"deepseek-ai/DeepSeek-V4.1-Flash", "messages":[{"role":"user","content":"hello"}],

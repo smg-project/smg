@@ -4694,21 +4694,6 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
     }
 }
 
-/// The gateway deserialises a top-level JSON number (`"reasoning_effort": 42`)
-/// into the string `"42"` before forwarding it as a template kwarg. Restore
-/// the number so [`deepseek_v41::parse_reasoning_effort`] sees the integer
-/// budget the client sent. Only that exact form, a non-empty string of ASCII
-/// digits, is restored: a signed or padded `"+42"` / `" 42 "` passes through
-/// untouched and is rejected there as the string it is, and an out-of-range
-/// `"101"` is restored and rejected there with the message a JSON number gets.
-fn restore_integer_reasoning_effort(value: &serde_json::Value) -> Option<serde_json::Value> {
-    let digits = value.as_str()?;
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u64>().ok().map(serde_json::Value::from)
-}
-
 /// Whether the conversation ends on an assistant message: the one shape the
 /// native encoders write no generation header for (closed with EOS, or
 /// continued).
@@ -4758,10 +4743,11 @@ fn continues_final_assistant_message(
 /// shape:
 /// 1. an explicit `template_kwargs["thinking"]` boolean decides;
 /// 2. else the `reasoning_effort` kwarg: `"none"` (DeepSeek's API's switch to
-///    non-thinking mode) switches thinking off, and every value the encoder
+///    non-thinking mode) switches thinking off, and every other value it
 ///    takes switches it on: an effort name of
 ///    [`deepseek_v41::NATIVE_EFFORT_VALUES`] (`minimal` included, which the
-///    API reads as `low`) or an integer budget;
+///    API reads as `low`). An integer budget, which the checkpoint's encoder
+///    reads, is refused as the API refuses it, whichever field carries it;
 /// 3. else `params.thinking` (the gateway's projection of the typed
 ///    `thinking.type` toggle, else the protocol's reading of the effective
 ///    `reasoning_effort`);
@@ -4798,22 +4784,27 @@ fn apply_deepseek_v41(
     let effort_name = effort_kwarg.and_then(serde_json::Value::as_str);
     // `"none"` is DeepSeek's API's switch to non-thinking mode, not a level.
     let effort_is_none = effort_name == Some("none");
-    let reasoning_effort = if effort_is_none {
-        None
-    } else {
-        let restored = effort_kwarg.and_then(restore_integer_reasoning_effort);
-        restored
-            .as_ref()
-            .or(effort_kwarg)
-            .map(deepseek_v41::parse_reasoning_effort)
-            .transpose()
-            .map_err(|e| Error::msg(format!("DeepSeek V4.1 reasoning_effort invalid: {e}")))?
-            .flatten()
+    // DeepSeek's API takes an effort name alone: a JSON number, and the
+    // string the gateway makes of a top-level one, is refused as the API
+    // refuses it, though the checkpoint's encoder reads an integer as a budget.
+    let reasoning_effort = match effort_kwarg {
+        Some(value) if !effort_is_none && !value.is_null() => Some(
+            value
+                .as_str()
+                .and_then(|_| deepseek_v41::parse_reasoning_effort(value).ok().flatten())
+                .ok_or_else(|| {
+                    Error::msg(format!(
+                        "DeepSeek V4.1 reasoning_effort invalid: {value}, should be one of none, \
+                         minimal, low, medium, high, xhigh, max or ultra"
+                    ))
+                })?,
+        ),
+        _ => None,
     };
     // The effort kwarg's opinion on the mode (step 2 above): `none` switches
-    // thinking off and every value the encoder takes, an integer budget
-    // included, switches it on. The gateway arms the parser by the same rule
-    // (`native_effort_thinking` for a renderer that declares its off word).
+    // thinking off and every name it takes switches it on. The gateway arms
+    // the parser by the same rule (`native_effort_thinking` for a renderer
+    // that declares its off word).
     let effort_mode = if effort_is_none {
         Some(false)
     } else {

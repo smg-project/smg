@@ -833,10 +833,10 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         ),
         Some(true)
     );
-    // Every value V4.1's encoder takes thinks, as DeepSeek's API reads it:
-    // `medium` and `minimal` (its compatibility names) and an integer budget
-    // alike; only `none` switches thinking off.
-    for effort in ["medium", "minimal", "42"] {
+    // Every name V4.1's renderer takes thinks, as DeepSeek's API reads it:
+    // `medium` and `minimal` (its compatibility names) alike; only `none`
+    // switches thinking off.
+    for effort in ["medium", "minimal"] {
         assert_eq!(
             resolve_user_thinking(
                 None,
@@ -886,9 +886,10 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
 
 /// DeepSeek-V4.1's parser is armed from the decision the prompt was
 /// rendered with, under a served name that selects no DeepSeek profile:
-/// `none` switches thinking off, every value the encoder takes (an
-/// integer budget and the API's compatibility names included) switches it
-/// on ahead of the typed toggle, and an explicit template toggle wins.
+/// `none` switches thinking off, every name the renderer takes (the API's
+/// compatibility names included) switches it on ahead of the typed toggle,
+/// and an explicit template toggle wins. An integer, which DeepSeek's API
+/// refuses, renders no prompt to arm.
 #[test]
 fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
     use crate::routers::grpc::utils::process_chat_messages;
@@ -930,7 +931,6 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
         opens_think
     };
     for effort in [
-        serde_json::json!(42),
         serde_json::json!("minimal"),
         serde_json::json!("medium"),
         serde_json::json!("high"),
@@ -946,8 +946,21 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
         "thinking": {"type": "enabled"}, "reasoning_effort": "none"
     })));
     assert!(!armed_like_the_prompt(serde_json::json!({
-        "chat_template_kwargs": {"thinking": false}, "reasoning_effort": 42
+        "chat_template_kwargs": {"thinking": false}, "reasoning_effort": "max"
     })));
+    for effort in [serde_json::json!(42), serde_json::json!("42")] {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+            "thinking": {"type": "disabled"},
+            "reasoning_effort": effort,
+        }))
+        .expect("chat request");
+        assert!(
+            process_chat_messages(&request, &tokenizer, None).is_err(),
+            "{effort}"
+        );
+    }
     assert!(armed_like_the_prompt(serde_json::json!({})));
 }
 
