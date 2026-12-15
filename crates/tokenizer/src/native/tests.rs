@@ -4424,6 +4424,112 @@ fn a_sentencepiece_load_seeds_every_entry_as_main_does() {
     assert_sentencepiece_loads_seed_as_main(6);
 }
 
+/// The sentencepiece load walks the merges from exactly `WHOLE_SAMPLE` merges
+/// on and declines below it (`WHOLE_SAMPLE - 1`); at each boundary length the
+/// seeded table equals the unwalked seed.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_sentencepiece_load_walks_from_whole_sample_merges_and_not_below() {
+    use super::merge::WHOLE_SAMPLE;
+
+    let mut base_vocab = std::collections::BTreeMap::new();
+    let mut next = 0u32;
+    let mut add = |vocab: &mut std::collections::BTreeMap<String, u32>, token: String| {
+        vocab.entry(token).or_insert_with(|| {
+            let id = next;
+            next += 1;
+            id
+        });
+    };
+    for token in ["<unk>", "<s>", "</s>"] {
+        add(&mut base_vocab, token.to_owned());
+    }
+    for byte in 0..=255u8 {
+        add(&mut base_vocab, format!("<0x{byte:02X}>"));
+    }
+    add(&mut base_vocab, WORD_MARKER.to_string());
+    let letters: Vec<char> = ('a'..='z').collect();
+    for &c in &letters {
+        add(&mut base_vocab, c.to_string());
+    }
+    let mut all_pairs: Vec<(String, String)> = Vec::new();
+    for &a in &letters {
+        for &b in &letters {
+            if all_pairs.len() == WHOLE_SAMPLE + 1 {
+                break;
+            }
+            all_pairs.push((a.to_string(), b.to_string()));
+        }
+    }
+    assert_eq!(all_pairs.len(), WHOLE_SAMPLE + 1);
+
+    for (count, expect_walk) in [
+        (WHOLE_SAMPLE - 1, 0usize),
+        (WHOLE_SAMPLE, 1),
+        (WHOLE_SAMPLE + 1, 1),
+    ] {
+        let mut vocab = base_vocab.clone();
+        let list = &all_pairs[..count];
+        for (id, (a, b)) in (vocab.len() as u32..).zip(list.iter()) {
+            vocab.insert(format!("{a}{b}"), id);
+        }
+        let mut entries: Vec<(&String, &u32)> = vocab.iter().collect();
+        entries.sort_by_key(|&(_, v)| *v);
+        let vocab_text = entries
+            .iter()
+            .map(|(t, v)| format!("{}:{v}", Value::from(t.as_str())))
+            .collect::<Vec<_>>()
+            .join(",");
+        let merges_text: Vec<String> = list.iter().map(|(a, b)| format!("{a} {b}")).collect();
+        let file = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": {"type": "Sequence", "normalizers": [
+                {"type": "Prepend", "prepend": "\u{2581}"},
+                {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"}]},
+            "pre_tokenizer": null, "post_processor": null,
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                {"type": "ByteFallback"}, {"type": "Fuse"},
+                {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+            "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>",
+                "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                "fuse_unk": true, "byte_fallback": true, "vocab": "VOCAB"}
+        })
+        .to_string()
+        .replace(
+            "\"VOCAB\"",
+            &format!("{{{vocab_text}}},\"merges\":{}", Value::from(merges_text)),
+        );
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, file).expect("written");
+        let path_str = path.to_str().expect("a path");
+        let tokenizer = HuggingFaceTokenizer::from_file(path_str).expect("loads");
+        let native = tokenizer.native_encoder().expect("the direct path");
+        let chars = native.chars.as_deref().expect("the sentencepiece path");
+        assert_eq!(
+            chars.table().walks.load(Ordering::Relaxed),
+            expect_walk,
+            "merges={count}"
+        );
+        let reference = tokenizers::Tokenizer::from_file(path_str).expect("the library loads it");
+        let main = seeded(&reference);
+        assert_eq!(native.seed.len(), main.seed.len(), "merges={count}");
+        for entry in vocab.keys() {
+            let Some(key) = CharSymbols::entry_key(entry) else {
+                continue;
+            };
+            let (mut ours, mut mains) = (Vec::new(), Vec::new());
+            assert_eq!(
+                native.seed.ids_into(key, &mut ours),
+                main.seed.ids_into(key, &mut mains),
+                "merges={count} {entry:?}"
+            );
+            assert_eq!(ours, mains, "merges={count} {entry:?}");
+        }
+    }
+}
+
 /// The byte-level alphabet as vocabulary entries: each byte's character
 /// under its byte as id.
 #[cfg(not(feature = "tokenizers-v1"))]
