@@ -710,18 +710,15 @@ impl PushedFile {
         }
     }
 
-    fn pushed_dp_ranks(&self) -> usize {
+    fn pushed_dp_ranks(&self, rows: usize) -> usize {
         let advertised = self
             .samples
             .iter()
             .map(|sample| sample.pushed_width)
             .max()
             .unwrap_or(0);
-        if advertised == 0 {
-            return 0;
-        }
         if self.samples.iter().any(|sample| sample.pushed_placeholder) {
-            advertised.max(self.report.loads.len().saturating_add(1))
+            advertised.max(rows.saturating_add(1))
         } else {
             advertised
         }
@@ -747,7 +744,7 @@ impl PushedFile {
             load.loads
                 .len()
                 .max(self.expected_dp_ranks)
-                .max(self.pushed_dp_ranks()),
+                .max(self.pushed_dp_ranks(load.loads.len())),
         )
         .unwrap_or(i32::MAX);
         Some(LoadOutcome::report(Arc::new(load)))
@@ -1358,7 +1355,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
         }
-        let pushed_floor = file.pushed_dp_ranks();
+        let pushed_floor = file.pushed_dp_ranks(file.report.loads.len());
         let report = &mut file.report;
         report.dp_rank_count = i32::try_from(
             report
@@ -1517,7 +1514,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let learned = match file {
                 Some(file) => file
                     .expected_dp_ranks
-                    .max(file.pushed_dp_ranks())
+                    .max(file.pushed_dp_ranks(load.loads.len().max(file.report.loads.len())))
                     .max(file.report.loads.len()),
                 None => self
                     .polled_dp_ranks
@@ -1592,6 +1589,8 @@ impl<G: Generation> WorkerMonitor<G> {
         let width = PolledWidth::of(&file.pusher, load);
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
         let clear_pushed_width = !stale_version && width.complete;
+        let clear_pushed_placeholder =
+            clear_pushed_width || (!stale_version && load.verified_dp_rank_count().is_some());
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
@@ -1614,11 +1613,12 @@ impl<G: Generation> WorkerMonitor<G> {
                 if let Some(i) = slot {
                     row.clone_from(&load.loads[i]);
                     row.sampled_at = Some(received);
-                    let (pushed_width, pushed_placeholder) = if clear_pushed_width {
-                        (0, false)
+                    let pushed_width = if clear_pushed_width {
+                        0
                     } else {
-                        (sample.pushed_width, sample.pushed_placeholder)
+                        sample.pushed_width
                     };
+                    let pushed_placeholder = !clear_pushed_placeholder && sample.pushed_placeholder;
                     *sample =
                         RankSample::polled(received, version, pushed_width, pushed_placeholder);
                     return true;
@@ -1656,7 +1656,7 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             file.expected_dp_ranks.max(width.polled).max(width.declared)
         };
-        let pushed_floor = file.pushed_dp_ranks();
+        let pushed_floor = file.pushed_dp_ranks(retained);
         let report = &mut file.report;
         report.dp_rank_count =
             i32::try_from(retained.max(file.expected_dp_ranks).max(pushed_floor))
@@ -5423,6 +5423,36 @@ mod native_loads_tests {
             );
         }
 
+        // A placeholder-only `Some(0)` push before any positive width arrives must
+        // stay partial (`1/2`, `!lists_every_rank()`) rather than publishing `1/1`.
+        let placeholder_only = reg_worker(&registry, "grpc://placeholder-only.invalid:9000", |b| b);
+        monitor.apply_pushed_load(
+            &placeholder_only,
+            1,
+            &crate::common_proto::EngineLoad {
+                running_requests: 0,
+                dp_rank_count: Some(0),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let ph_pub = monitor
+            .load_state
+            .snapshot()
+            .get(placeholder_only.url())
+            .expect("published placeholder-only push")
+            .clone();
+        assert_eq!(
+            (
+                ph_pub.loads.len(),
+                ph_pub.dp_rank_count,
+                ph_pub.lists_every_rank()
+            ),
+            (1, 2, false),
+            "placeholder-only Some(0) push must stay partial (1/2) before any positive width arrives"
+        );
+
         // Duplicate-only removal (no out-of-range rank) must also invalidate verification.
         let mut dup_only = host_answer(2);
         dup_only.loads.insert(1, dup_only.loads[0].clone());
@@ -8807,6 +8837,43 @@ mod native_loads_tests {
             )),
             (1, 1, true),
             "complete poll confirming 1 rank clears rank 0's pushed width 2"
+        );
+
+        // Merging a zero-capacity `[0, 1]` poll with an unpublished `Some(0)`
+        // placeholder rank 3 produces `[0, 1, 3]` and must floor to `3/4`
+        // (`!lists_every_rank()`) using the outgoing report's row count.
+        let merged_ph = reg_worker(&reg, "grpc://merged-placeholder.invalid:50051", vllm);
+        mon.apply_pushed_load(&merged_ph, 0, &width_rec(2), t0);
+        mon.flush_pushed();
+        mon.apply_pushed_load(&merged_ph, 3, &width_rec(0), t0 + Duration::from_secs(1));
+        let mut merged_ph_eng = vec![(Arc::clone(&merged_ph), Some(dp_poll(2, &[0, 1], 0)))];
+        let _ = mon.reconcile_engine(&mut merged_ph_eng, t0 + Duration::from_secs(1));
+        let merged_ph_out = merged_ph_eng[0].1.as_ref().unwrap();
+        assert_eq!(
+            shape(merged_ph_out),
+            (3, 4, false),
+            "merged poll carrying a Some(0) placeholder must stay partial (3/4)"
+        );
+
+        // A verified zero-capacity `[0, 1]` poll superseding a `Some(0)` placeholder
+        // clears the placeholder flag so the verified `2/2` poll stays verified `2/2`.
+        let verified_zcap = reg_worker(&reg, "grpc://verified-zcap-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&verified_zcap, 0, &width_rec(0), t0);
+        mon.apply_pushed_load(&verified_zcap, 1, &width_rec(2), t0);
+        mon.flush_pushed();
+        let mut verified_zcap_eng =
+            vec![(Arc::clone(&verified_zcap), Some(dp_poll(2, &[0, 1], 0)))];
+        let _ = mon.reconcile_engine(&mut verified_zcap_eng, t0 + Duration::from_secs(1));
+        let verified_zcap_out = verified_zcap_eng[0].1.as_ref().unwrap();
+        assert_eq!(
+            shape(verified_zcap_out),
+            (2, 2, true),
+            "verified zero-capacity [0, 1] poll clears superseded placeholder flag"
+        );
+        assert_eq!(
+            verified_zcap_out.verified_dp_rank_count(),
+            Some(2),
+            "verified zero-capacity [0, 1] poll remains verified after clearing placeholder"
         );
     }
 
