@@ -1,23 +1,15 @@
-//! Under a shared lease: the start's document and the lead that applies
-//! it, and the look of a replica that follows. Also the looks behind a
-//! take, a lost lead or a renewal, and a take past its window.
+//! Under a shared lease, startup validates the file but defers applying it so the replica can
+//! follow even generation 1. Followers run replicated specs. Only leaders can apply file edits.
+//! On takeover, recheck an unchanged file unless its validated spec ran here when shown or
+//! since, locally or by replication. A nonzero claim must match that generation. See `audited`
+//! for the exception when the file holds an audit's base.
 
 use super::*;
 
-/// [`bed`] whose generations are built under `fence`, as a replica's
-/// under a shared lease: its file's start passes the document and
-/// applies none.
 pub(super) fn bed_under(document: &[u8], fence: Arc<Fence>) -> Bed {
     bed_of(document, AppliedSpec::validate_digested, Some(fence))
 }
 
-/// The watch of a replica under a shared lease looks whether its
-/// replica leads or follows. While the replica follows, a look shows
-/// the door what the file became and applies nothing: the log writes at
-/// its door. Behind the replica's take the file is read again, though
-/// it never moved since: its document never stood there, and it is
-/// applied as a leader's is. Back under a leader, the watch looks on
-/// and applies nothing.
 #[tokio::test(start_paused = true)]
 async fn the_watch_of_a_replica_that_follows_looks_and_applies_nothing() {
     let mut elector = election();
@@ -43,15 +35,11 @@ async fn the_watch_of_a_replica_that_follows_looks_and_applies_nothing() {
     // Between two polls, so the take and a look never share an instant.
     replace(&bed.path, RANDOM.as_bytes());
     sleep(9 * POLL / 2).await;
-    // Four polls: the look that sees the file moved, the read between
-    // two looks, and two looks that find the file as it was shown.
+    // Four polls need five path lookups because confirming the edit takes a second lookup.
     assert_eq!(looks.load(Ordering::SeqCst), 5, "it looks while it follows");
     assert_eq!(bed.generation(), 2, "and applies nothing");
     assert_eq!(bed.rejected(), 0);
 
-    // The take: the file stands as it was shown, and its document never
-    // stood here. One look that settles it, then the read between two
-    // looks.
     elector.tick(Instant::now()).expect("a take");
     sleep(2 * POLL).await;
     assert_eq!(looks.load(Ordering::SeqCst), 8);
@@ -73,13 +61,11 @@ async fn the_watch_of_a_replica_that_follows_looks_and_applies_nothing() {
     ended(&mut watching).await.expect("the loop's last join");
 }
 
-/// `bed` follows the standing generation of a leader that applied
-/// `documents` in their order, as a stream that begins now brings it.
+/// Join after the leader's last apply, receiving only the standing generation.
 pub(super) fn follow(bed: &Bed, documents: &[&str]) {
     follow_at(&bed.generations, documents);
 }
 
-/// [`follow`] on a door.
 fn follow_at(door: &Generations, documents: &[&str]) {
     let leader = bed(b"");
     for document in documents {
@@ -95,16 +81,7 @@ fn follow_at(door: &Generations, documents: &[&str]) {
         .expect("above no generation");
 }
 
-/// The start of a replica under a shared lease passes its file and
-/// applies nothing: the document is applied under the replica's first
-/// lead, here at its take, where the replica followed nothing. Behind
-/// a take the watch reads the file as a start does, though it never
-/// moved, while its document has not stood on the replica since the
-/// file took it: a replica that followed another document applies its
-/// own file's as the next generation. A file whose document stood
-/// there since, applied or told, is a mount that lags: it is left for
-/// its next move. A file that does not run refuses this start as it
-/// refuses the other.
+/// With nothing followed, the takeover callback tries the startup spec under an open fence.
 #[test]
 fn a_start_under_a_shared_lease_passes_its_file_and_the_first_take_applies_it() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -114,10 +91,7 @@ fn a_start_under_a_shared_lease_passes_its_file_and_the_first_take_applies_it() 
     assert_eq!(bed.generation(), 1);
     assert_eq!(file.poll(), Look::Same, "the file's document stands");
 
-    // The rollout: a replica that starts over a new file follows its
-    // old leader's document. The take applies none of the start's
-    // bytes, and behind it the file is read though it never moved: the
-    // new document stands as the next generation.
+    // Following another spec supersedes the startup bytes. A fresh read can still apply the file.
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[RANDOM]);
     elector.tick(Instant::now()).expect("a take");
@@ -125,16 +99,11 @@ fn a_start_under_a_shared_lease_passes_its_file_and_the_first_take_applies_it() 
     assert_eq!(bed.answered().2, RANDOM.as_bytes());
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
     assert_eq!(bed.answered().2, LEAST_LOAD.as_bytes());
-    // Behind its next take the file's document stands: no read.
     bed.generations.at_take();
     assert_eq!(file.poll(), Look::Same);
-    // A file that moved is read at any look.
     replace(&bed.path, bound_to(1).as_bytes());
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(3)));
 
-    // A mount that lags: a standby's file holds the document it was
-    // told at its join, and its leader applied another since. The take
-    // brings nothing older back: the file is left for its next move.
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[LEAST_LOAD]);
     follow(&bed, &[LEAST_LOAD, RANDOM]);
@@ -154,9 +123,7 @@ fn a_start_under_a_shared_lease_passes_its_file_and_the_first_take_applies_it() 
     assert_eq!(unrun.generation(), 0);
 }
 
-/// A file that went bad between the start and the first lead leaves the
-/// start's document. The watch hands that document first, and the bad
-/// file is one rejected state behind it.
+/// The pending startup spec takes precedence over a later invalid edit.
 #[test]
 fn a_file_gone_bad_since_the_start_leaves_the_starts_document() {
     let mut elector = election();
@@ -164,8 +131,7 @@ fn a_file_gone_bad_since_the_start_leaves_the_starts_document() {
     let mut file =
         SpecFile::start(bed.path.clone(), Arc::clone(&bed.generations)).expect("a file that runs");
     replace(&bed.path, b"{ profiles");
-    // A take with no step: the start's document waits under an open
-    // fence, and the watch's look hands it.
+    // Without a takeover callback, the watch must offer the pending spec itself.
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(bed.generation(), 0);
     let read = settle(&mut file);
@@ -176,17 +142,12 @@ fn a_file_gone_bad_since_the_start_leaves_the_starts_document() {
     assert_eq!(file.poll(), Look::Same, "told once");
 }
 
-/// A start's document that its take's pass refuses is counted and let
-/// go, and the unbound start stands: no decision is made. The watch
-/// reads the file behind the take and lands its document, and the
-/// unbound start goes.
+/// Failed revalidation discards the pending spec. An unbound replica makes no decisions.
 #[test]
 fn a_starts_document_refused_at_its_take_is_landed_by_the_next_look() {
     thread_local! {
         static PASSES: Cell<u32> = const { Cell::new(0) };
     }
-    // The start's pass runs, the take's faults, and every later one
-    // runs.
     fn faulting_once(
         document: &PolicySpec,
         digest: Digest,
@@ -220,10 +181,6 @@ fn a_starts_document_refused_at_its_take_is_landed_by_the_next_look() {
     assert!(!unbound(), "the unbound start went at the publication");
 }
 
-/// A look that resumes behind a lost lead applies nothing: it is the
-/// look of a replica that follows, and shows the door the file. The
-/// looks of the replica's next lead read the state again, behind a
-/// take or behind none: its document has not stood there since.
 #[test]
 fn a_look_that_resumes_behind_a_lost_lead_shows_the_file_and_applies_nothing() {
     let mut elector = election();
@@ -236,32 +193,22 @@ fn a_look_that_resumes_behind_a_lost_lead_shows_the_file_and_applies_nothing() {
     assert_eq!(bed.generation(), 1, "the start's document, at the take");
     replace(&bed.path, bound_to(1).as_bytes());
     assert_eq!(file.poll(), Look::Settling);
-    // The replica is deposed here and follows its next leader, whose
-    // generation is above its own.
     assert!(elector.release().expect("a release"), "it held the lease");
     follow(&bed, &[RANDOM, &bound_to(2)]);
     assert_eq!(bed.generation(), 2);
-    // The look resumes: the door is shown the file and applies none of
-    // it.
     assert_eq!(file.poll(), Look::Shown);
     assert_eq!(file.poll(), Look::Same, "shown once");
     assert_eq!(bed.generation(), 2);
     assert_eq!(bed.answered().2, bound_to(2).as_bytes());
     assert_eq!(bed.rejected(), 0);
-    // Behind its next take the state is read again: its document has
-    // not stood here.
     elector.tick(Instant::now()).expect("a take");
     assert!(bed.generations.source_writes(), "it leads again");
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(3)));
     assert_eq!(bed.answered().2, bound_to(1).as_bytes());
 
-    // A lead comes back with no take as well: a fence closes by itself
-    // at the renew deadline, and the holder's next renewal opens it
-    // again under the same term. A take whose write returned past its
-    // window shows no term: it publishes nothing, and the start's
-    // document waits on. A look in between is a follower's, and shows
-    // the file. Behind the renewal that opens the fence the watch
-    // brings both: the start's document, then the file as it was shown.
+    // The fence closes at the renewal deadline. If the take returns past that deadline,
+    // publication waits. Renewal can reopen the fence in the same term. The pending
+    // startup spec then comes before the file shown while the fence was closed.
     let deadline = Duration::from_secs(1);
     let mut elector = election_under(deadline);
     let bed = bed_under(LEAST_LOAD.as_bytes(), elector.fence());
@@ -269,7 +216,6 @@ fn a_look_that_resumes_behind_a_lost_lead_shows_the_file_and_applies_nothing() {
         SpecFile::start(bed.path.clone(), Arc::clone(&bed.generations)).expect("a file that runs");
     let door = Arc::clone(&bed.generations);
     elector.at_take(move || door.at_take());
-    // The take's write lands two deadlines late: its fence is closed.
     let late = Instant::now()
         .checked_sub(2 * deadline)
         .expect("a host that is up for two seconds");
@@ -281,8 +227,7 @@ fn a_look_that_resumes_behind_a_lost_lead_shows_the_file_and_applies_nothing() {
     assert_eq!(file.poll(), Look::Settling);
     assert_eq!(file.poll(), Look::Shown);
     assert_eq!(bed.generation(), 0, "nothing is applied");
-    // A round whose window closed again ahead of its read waits, or
-    // finds the file as it was shown.
+    // The window may close again before the read.
     let read = (0..8).find_map(|_| {
         let renewed = elector.tick(Instant::now());
         assert!(
@@ -297,10 +242,7 @@ fn a_look_that_resumes_behind_a_lost_lead_shows_the_file_and_applies_nothing() {
     assert_eq!(bed.generations.takes(), 1, "no take since the first");
 }
 
-/// A file shown while its leader's fence stood closed is read behind
-/// the renewal that opens the fence. No take stands between the two
-/// leads, and the leader's own look had read behind its take: the look
-/// reads the state again because a follower's look showed it last.
+/// Renewal alone can require a recheck if the spec has not run since the file was shown.
 #[test]
 fn a_file_shown_under_a_closed_fence_is_read_behind_the_renewal_that_opens_it() {
     let deadline = Duration::from_secs(30);
@@ -312,13 +254,10 @@ fn a_file_shown_under_a_closed_fence_is_read_behind_the_renewal_that_opens_it() 
     elector.at_take(move || door.at_take());
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(bed.generation(), 1, "the start's document, at the take");
-    // A leader's look reads behind the take: no later look reads for
-    // the take's sake.
+    // Settle once as leader so the original takeover cannot explain the later recheck.
     replace(&bed.path, bound_to(1).as_bytes());
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
-    // A renewal whose write returns two deadlines late stamps a window
-    // that has ended: the replica holds its lease and shows no term.
-    // The file moves, and the look is a follower's.
+    // A late renewal can leave the lease held but the fence closed.
     let late = Instant::now()
         .checked_sub(2 * deadline)
         .expect("a host that is up for a minute");
@@ -329,9 +268,6 @@ fn a_file_shown_under_a_closed_fence_is_read_behind_the_renewal_that_opens_it() 
     );
     assert!(!bed.generations.source_writes(), "past its deadline");
     shown(&bed, &mut file, bound_to(2).as_bytes());
-    // The next renewal opens the fence under the same term, and the
-    // look reads the state it was shown: its document has not stood
-    // here.
     let renewed = elector.tick(Instant::now());
     assert!(
         matches!(renewed, Ok(TickOutcome::Renewed { .. })),
@@ -344,16 +280,12 @@ fn a_file_shown_under_a_closed_fence_is_read_behind_the_renewal_that_opens_it() 
     assert_eq!(file.poll(), Look::Same, "read once");
 }
 
-/// The loop sleeps no poll ahead of the start's document where its lead
-/// is open: the document is applied at once, by the loop's own clock.
 #[tokio::test(start_paused = true)]
 async fn the_loop_brings_the_starts_document_with_no_polls_sleep_ahead_of_it() {
     let mut elector = election();
     let bed = bed_under(LEAST_LOAD.as_bytes(), elector.fence());
     let file =
         SpecFile::start(bed.path.clone(), Arc::clone(&bed.generations)).expect("a file that runs");
-    // A take with no step of its own: the start's document waits under
-    // an open fence.
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(bed.generation(), 0);
     let (stop, stopped) = watch::channel(false);
@@ -373,17 +305,13 @@ async fn the_loop_brings_the_starts_document_with_no_polls_sleep_ahead_of_it() {
     ended(&mut watching).await.expect("the loop's last join");
 }
 
-/// Woken short of a poll, at the opening of a lead the start's document
-/// waited for, the watch hands the door that document and looks at
-/// nothing. Behind a whole poll it looks.
+/// A wake before a full poll interval is for the pending startup spec alone.
 #[test]
 fn woken_at_a_leads_opening_the_watch_hands_over_the_starts_document_and_looks_at_nothing() {
     let mut elector = election();
     let bed = bed_under(LEAST_LOAD.as_bytes(), elector.fence());
     let mut file =
         SpecFile::start(bed.path.clone(), Arc::clone(&bed.generations)).expect("a file that runs");
-    // A take with no step of its own: the start's document waits under
-    // an open fence.
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(bed.generation(), 0);
     assert_eq!(bed.generations.nap(POLL), Duration::ZERO);
@@ -400,7 +328,6 @@ fn woken_at_a_leads_opening_the_watch_hands_over_the_starts_document_and_looks_a
     assert_eq!(bed.generation(), 1);
 }
 
-/// Behind a take, a look applies the bytes its own read gave.
 #[test]
 fn a_read_behind_a_take_applies_the_bytes_its_look_read() {
     let mut elector = election();
@@ -435,9 +362,7 @@ fn a_read_behind_a_take_applies_the_bytes_its_look_read() {
     assert_eq!(reads.get(), 2, "one read a look");
 }
 
-/// A look whose replica was deposed and took again under its read
-/// applies nothing: its bytes were read under the term before. The
-/// state stays unread, and the next looks read the file as it stands.
+/// Even immediate reacquisition changes the term. Discard bytes read under the old term.
 #[test]
 fn a_look_whose_lead_changed_under_its_read_applies_nothing_and_reads_again() {
     let mut elector = election();
@@ -450,8 +375,6 @@ fn a_look_whose_lead_changed_under_its_read_applies_nothing_and_reads_again() {
     assert_eq!(bed.generation(), 1, "the start's document, at the take");
     replace(&bed.path, bound_to(1).as_bytes());
     assert_eq!(file.poll(), Look::Settling);
-    // The second look of a poll stands behind its read: there the
-    // replica is deposed and takes again.
     let mut looks = 0;
     let retaken = file.poll_looking(|path| {
         looks += 1;
@@ -464,20 +387,16 @@ fn a_look_whose_lead_changed_under_its_read_applies_nothing_and_reads_again() {
     assert_eq!(retaken, Look::Waits(1));
     assert_eq!(bed.generation(), 1);
     assert!(bed.generations.source_writes(), "it leads again");
-    // Read again under the term that shows now, the file is applied.
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
     assert_eq!(bed.answered().2, bound_to(1).as_bytes());
     assert_eq!(bed.rejected(), 0);
 }
 
-/// A replica under a shared lease that follows, over a file that holds
-/// `document`: its bed, built under the fence of its election, its
-/// watch and that election, the take's step wired.
+/// A standby with the election fence and takeover callback connected.
 pub(super) fn standby(document: &[u8]) -> (Bed, SpecFile, Elector) {
     standby_validating(document, AppliedSpec::validate_digested)
 }
 
-/// [`standby`] with the validator of its generations.
 fn standby_validating(document: &[u8], validate: Validate) -> (Bed, SpecFile, Elector) {
     let mut elector = election();
     let bed = bed_of(document, validate, Some(elector.fence()));
@@ -488,9 +407,6 @@ fn standby_validating(document: &[u8], validate: Validate) -> (Bed, SpecFile, El
     (bed, file, elector)
 }
 
-/// The file moves to `document`, and the watch of a replica that
-/// follows shows it to the door: two looks, nothing applied and nothing
-/// said.
 pub(super) fn shown(bed: &Bed, file: &mut SpecFile, document: &[u8]) {
     let before = (bed.generation(), bed.rejected());
     replace(&bed.path, document);
@@ -500,10 +416,7 @@ pub(super) fn shown(bed: &Bed, file: &mut SpecFile, document: &[u8]) {
     assert_eq!((bed.generation(), bed.rejected()), before);
 }
 
-/// A file that states its own generation stood only under that number:
-/// a digest reads no line. The standby's file states 10, and its
-/// leader runs the same document as generation 1 and then replaces it.
-/// The take reads the file, and its higher claim runs.
+/// The digest omits the generation, so seeing the same digest at 1 does not satisfy a claim of 10.
 #[test]
 fn a_numbered_file_above_the_generations_it_followed_runs_at_the_take() {
     let numbered = with_line(LEAST_LOAD, 10);
@@ -517,10 +430,7 @@ fn a_numbered_file_above_the_generations_it_followed_runs_at_the_take() {
     assert_eq!(bed.rejected(), 0);
 }
 
-/// A file the validator refuses never stood, whatever its digest. The
-/// standby's file gains a `kind` line, which no digest reads, under the
-/// document its replica runs. The take reads the file and tells the
-/// refusal once, and the running generation stays.
+/// `kind` leaves the digest unchanged, but a spec that fails validation cannot count as applied.
 #[test]
 fn a_file_the_validator_refuses_is_told_at_the_take_though_its_digest_stands() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -541,16 +451,12 @@ fn a_file_the_validator_refuses_is_told_at_the_take_though_its_digest_stands() {
     assert_eq!(file.poll(), Look::Same, "told once");
 }
 
-/// A generation that enters while a standby passes its file leaves the
-/// file's document one that stood: the pass found it standing. The
-/// file is a mount one step behind, and the take leaves it.
+/// A match at validation counts even if replication advances before we lock the document.
 #[test]
 fn a_generation_that_enters_under_a_standbys_pass_leaves_the_file_stood() {
     thread_local! {
         static DOOR: RefCell<Option<Arc<Generations>>> = const { RefCell::new(None) };
     }
-    // The pass of the file's document brings the leader's next
-    // generation first, once: it enters under the look's pass.
     fn entered_under(
         document: &PolicySpec,
         digest: Digest,
@@ -565,7 +471,6 @@ fn a_generation_that_enters_under_a_standbys_pass_leaves_the_file_stood() {
     let (bed, mut file, mut elector) = standby_validating(LEAST_LOAD.as_bytes(), entered_under);
     follow(&bed, &[LEAST_LOAD]);
     DOOR.with(|door| *door.borrow_mut() = Some(Arc::clone(&bed.generations)));
-    // The mount turns to the same document, and the look reads it.
     replace(&bed.path, LEAST_LOAD.as_bytes());
     assert_eq!(file.poll(), Look::Settling);
     assert_eq!(file.poll(), Look::Shown);
@@ -576,9 +481,6 @@ fn a_generation_that_enters_under_a_standbys_pass_leaves_the_file_stood() {
     assert_eq!(bed.answered().2, RANDOM.as_bytes());
 }
 
-/// A file that gains a number while its replica follows has not stood
-/// under it. The standby's file takes the running document under the
-/// line 10: the take reads it and runs it under that number.
 #[test]
 fn a_file_that_gains_a_number_while_its_replica_follows_runs_at_the_take() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -590,16 +492,11 @@ fn a_file_that_gains_a_number_while_its_replica_follows_runs_at_the_take() {
     assert_eq!(bed.answered().2, numbered);
 }
 
-/// A mount one step behind. The standby's file takes the first of two
-/// changes, and its leader applies both. That document stood on the
-/// replica since the file took it, so the take leaves the file: nothing
-/// older comes back. The file's next move is read as a leader's is.
 #[test]
 fn a_mount_one_step_behind_brings_nothing_older_back_at_a_take() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[LEAST_LOAD]);
-    // The first change reaches this mount ahead of its leader's word of
-    // it. The second reaches the leader's mount alone.
+    // Replication catches up with the first edit and overtakes the mount on the second.
     shown(&bed, &mut file, RANDOM.as_bytes());
     follow(&bed, &[LEAST_LOAD, RANDOM]);
     follow(&bed, &[LEAST_LOAD, RANDOM, &bound_to(1)]);
@@ -612,13 +509,10 @@ fn a_mount_one_step_behind_brings_nothing_older_back_at_a_take() {
         (3, bound_to(1).into())
     );
     assert_eq!(bed.rejected(), 0);
-    // The mount's sync is a move: it is read, the standing document
-    // again.
     replace(&bed.path, bound_to(1).as_bytes());
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Unchanged(3)));
 
-    // The same where the leader's word came first: the file takes the
-    // document that stands, and its leader replaces it.
+    // Here replication precedes the first mount update.
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[LEAST_LOAD, RANDOM]);
     shown(&bed, &mut file, RANDOM.as_bytes());
@@ -631,20 +525,13 @@ fn a_mount_one_step_behind_brings_nothing_older_back_at_a_take() {
     );
 }
 
-/// A rollback that reaches the standby's mount first. Its leader ran a
-/// document and replaced it, and then the standby's file takes the
-/// first one again. That document has not stood on the replica since
-/// the file took it: it is the newer word, and the take runs it as the
-/// next generation. The bytes are those of a mount that lags: the
-/// order of the hand and the generations tells the two apart.
+/// Here the old spec last ran before the file changed back, so the same bytes mean rollback.
 #[test]
 fn a_rollback_that_reaches_the_standby_first_runs_at_the_take() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[LEAST_LOAD]);
     shown(&bed, &mut file, RANDOM.as_bytes());
     follow(&bed, &[LEAST_LOAD, RANDOM]);
-    // The rollback: the file holds the first document again, behind the
-    // generation that replaced it.
     shown(&bed, &mut file, LEAST_LOAD.as_bytes());
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(3)));
@@ -652,10 +539,7 @@ fn a_rollback_that_reaches_the_standby_first_runs_at_the_take() {
     assert_eq!(file.poll(), Look::Same);
 }
 
-/// A replica that follows says nothing of a file it cannot read or
-/// parse: its look shows the door a file with no document, and no
-/// rejected state is told. The take reads the file again and tells it
-/// once, as a leader does, and the replica keeps what it followed.
+/// A standby defers rejection until takeover if the file stays missing or unparseable.
 #[test]
 fn a_file_a_standby_cannot_read_or_parse_is_told_once_at_the_take() {
     for gone in [false, true] {
@@ -686,10 +570,7 @@ fn a_file_a_standby_cannot_read_or_parse_is_told_once_at_the_take() {
     }
 }
 
-/// The look of a replica that follows publishes nothing, and none of
-/// the bytes it read are published later: the door takes their digest
-/// and keeps no byte. The take reads the file as it stands then, under
-/// its own term.
+/// Followers may keep a digest and claim but no bytes from a poll. Reread as leader to publish.
 #[test]
 fn a_standbys_look_publishes_nothing_and_its_bytes_are_never_published() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -703,22 +584,15 @@ fn a_standbys_look_publishes_nothing_and_its_bytes_are_never_published() {
     assert_eq!(bed.answered().2, bound_to(2).as_bytes());
 }
 
-/// What a document's own number does to a mount that lags. A file whose
-/// document never stood on the replica counts as the newer word: a
-/// replica that started over an older file runs it at its take. Where
-/// that document states its generation, a number at or under the
-/// standing one is refused by name and the standing generation stays:
-/// an author who numbers the documents gets no older one back.
+/// An older spec never run here can return unnumbered or with a claim above the running number.
 #[test]
 fn a_numbered_file_under_the_standing_generation_is_refused_at_the_take() {
-    // No number: the older file comes back, as the next generation.
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[RANDOM, &bound_to(1)]);
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(3)));
     assert_eq!(bed.answered().2, LEAST_LOAD.as_bytes());
 
-    // Numbered 1 under its leader's generation 2: refused, told once.
     let older = with_line(LEAST_LOAD, 1);
     let (bed, mut file, mut elector) = standby(&older);
     follow(&bed, &[RANDOM, &bound_to(1)]);
@@ -733,15 +607,11 @@ fn a_numbered_file_under_the_standing_generation_is_refused_at_the_take() {
     assert_eq!(file.poll(), Look::Same);
 }
 
-/// A file that never rests under a replica that follows is told by no
-/// look of it: the count waits one short of the event. The first look
-/// of the replica's lead that finds the file still moving tells it,
-/// once.
+/// Followers stop counting one short of the threshold so a leader can report continued movement.
 #[test]
 fn a_restless_file_is_told_by_no_look_of_a_replica_that_follows() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[RANDOM]);
-    // A writer that grows the file before every look.
     let mut writes = 0;
     let mut restless = |file: &mut SpecFile| {
         file.poll_looking(|path| {
@@ -761,10 +631,7 @@ fn a_restless_file_is_told_by_no_look_of_a_replica_that_follows() {
     assert_eq!((bed.rejected(), bed.generation()), (1, 1));
 }
 
-/// A file a leader's look cannot run is told once under that lead. The
-/// door knows the file holds no document that stood, so behind the
-/// replica's next take the file is read and told again, though it never
-/// moved.
+/// Recheck a missing or unparseable file at each takeover, even if the same replica leads again.
 #[test]
 fn a_file_a_leader_cannot_run_is_told_once_under_each_lead() {
     for gone in [false, true] {
@@ -782,7 +649,6 @@ fn a_file_a_leader_cannot_run_is_told_once_under_each_lead() {
             assert!(refused.is_err(), "{refused:?}");
             assert_eq!(bed.rejected(), told);
             assert_eq!(file.poll(), Look::Same, "one event under one lead");
-            // Deposed, and back by a take: the file never moved.
             assert!(elector.release().expect("a release"), "it held the lease");
             assert_eq!(file.poll(), Look::Same, "nothing new to show");
             elector.tick(Instant::now()).expect("a take again");
@@ -791,10 +657,7 @@ fn a_file_a_leader_cannot_run_is_told_once_under_each_lead() {
     }
 }
 
-/// A read that fails is told once under each lead. A release and a take
-/// between two looks leave the same error standing, and the look behind
-/// the take tells it again, as a leader's look tells any state it cannot
-/// run. The read that works applies the document.
+/// A new term resets read error reporting even if no poll observed the intervening release.
 #[test]
 fn a_read_that_fails_is_told_again_under_the_next_take() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -811,7 +674,6 @@ fn a_read_that_fails_is_told_again_under_the_next_take() {
             );
             assert_eq!(bed.rejected(), told, "once under one lead");
         }
-        // Deposed, and back by a take, with no look between the two.
         assert!(elector.release().expect("a release"), "it held the lease");
         elector.tick(Instant::now()).expect("a take again");
     }
@@ -819,9 +681,7 @@ fn a_read_that_fails_is_told_again_under_the_next_take() {
     assert_eq!(bed.answered().2, RANDOM.as_bytes());
 }
 
-/// A file its replica never applied is read at the take though it never
-/// moved. A read that fails there is told once and tried again at the
-/// look after, and the bytes that two reads give apply the document.
+/// With no pending digest at failure, recovery needs two matching reads here.
 #[test]
 fn a_read_that_fails_behind_a_take_is_tried_again_though_the_file_never_moved() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -871,8 +731,7 @@ fn a_read_that_failed_at_a_take_brings_no_older_document_back() {
     assert_eq!(bed.answered().2, RANDOM.as_bytes());
 }
 
-/// A standby's failed read leaves its state unread: once reads work it is
-/// shown, so a mount one step behind brings nothing older back.
+/// Retry an unread state on the standby so it can recognize a lagging mount at takeover.
 #[test]
 fn a_standbys_failed_read_is_read_again_and_brings_no_older_document_back() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -936,9 +795,7 @@ fn a_read_that_fails_while_a_take_is_counted_is_told_once_under_its_term() {
     );
 }
 
-/// A take that never led publishes nothing, so its replica follows the
-/// next leader under any number, the first included: no number of its
-/// own stands in the way.
+/// A first takeover past its window must leave the replica free to follow any generation.
 #[test]
 fn a_take_past_its_window_publishes_nothing_and_follows_any_number() {
     let deadline = Duration::from_secs(1);
@@ -952,8 +809,6 @@ fn a_take_past_its_window_publishes_nothing_and_follows_any_number() {
         .expect("a host that is up for two seconds");
     elector.tick(late).expect("a take");
     assert_eq!(bed.generation(), 0, "no term showed at the take's step");
-    // Another replica leads meanwhile, under generation 1 of another
-    // document.
     follow(&bed, &[RANDOM]);
     assert_eq!(bed.generation(), 1);
     assert_eq!(bed.answered().2, RANDOM.as_bytes());
