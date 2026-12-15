@@ -1,7 +1,8 @@
 //! Loopback decision costs for a gateway on the controller host. Each row has a session and
 //! warm `Decide` streams, each with its own client thread and connection.
 //!
-//! `DECIDE_STREAM_COUNT=<mode>:<members>:<decisions>` runs one allocator count cell
+//! `--count <mode> --members <n> --decisions <n>`, or the same three as
+//! `DECIDE_STREAM_COUNT=<mode>:<members>:<decisions>`, runs one allocator count cell
 //! (see `Road` and `count`). With `READS_LOADS` false, the wire rows below are skipped.
 //! `DECIDE_STREAM_ROWS` selects one of these `policy_decide_stream` measurements.
 //!
@@ -529,18 +530,23 @@ fn ties(counts: [u64; 4]) -> String {
     format!("{apart}/{one_then_two}/{two_then_one}/{alike}")
 }
 
+const COUNT_CELL: &str = "a count cell is --count <mode> --members <n> --decisions <n>, or \
+     DECIDE_STREAM_COUNT=<mode>:<members>:<decisions>, of one decision or more";
+
+const COUNT_MODES: &str = "a count row's mode is stream, pair, later, call, hashed, hashed-text, \
+     limited, pair-limited, encode, encode-limited, sent-tokens or sent-uncached";
+
 /// Count allocator calls process-wide, including the client. One request at a time
 /// keeps wakeups comparable across fleet sizes. For instructions, divide the difference
 /// in `perf stat -e instructions:u` counts by the difference in decisions across two
 /// run lengths. Single-run totals can vary by millions of instructions.
-fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
-    let mut parts = cell.split(':');
-    let mode = parts.next().unwrap_or_default();
-    let mut number = || parts.next().and_then(|part| part.parse::<u64>().ok());
-    let (Some(members), Some(decisions)) = (number(), number()) else {
-        return writeln!(out, "DECIDE_STREAM_COUNT is <mode>:<members>:<decisions>");
-    };
-    let road = match mode {
+fn count(cell: CountCell, out: &mut impl Write) -> io::Result<()> {
+    let CountCell {
+        mode,
+        members,
+        decisions,
+    } = cell;
+    let road = match mode.as_str() {
         "stream" => Road::Single,
         "pair" => Road::Pair,
         "later" => Road::Later,
@@ -553,16 +559,10 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         "encode-limited" => Road::EncodeLimited,
         "sent-tokens" => Road::SentTokens,
         "sent-uncached" => Road::SentUncached,
-        _ => {
-            return writeln!(
-                out,
-                "a count row's mode is stream, pair, later, call, hashed, hashed-text, limited, \
-                 pair-limited, encode, encode-limited, sent-tokens or sent-uncached"
-            )
-        }
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, COUNT_MODES)),
     };
     let shape = Shape {
-        members: u32::try_from(members).expect("a fleet that fits"),
+        members,
         deciders: 1,
         models: 1,
         fleet: Fleet::Shared,
@@ -579,13 +579,97 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         road,
     };
     let row = wire(shape);
-    let (calls, busy) = (row.calls, row.busy);
+    if row.busy > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} asks were answered busy: a count cell counts decisions alone",
+                row.busy
+            ),
+        ));
+    }
+    let calls = row.calls;
     writeln!(
         out,
-        "policy_decide_stream/count/{mode}/{members} decisions={decisions} allocator_calls={calls} calls_per_decision={}.{:02} busy={busy}",
-        calls / decisions.max(1),
-        calls % decisions.max(1) * 100 / decisions.max(1),
+        "policy_decide_stream/count/{mode}/{members} decisions={decisions} allocator_calls={calls} calls_per_decision={}.{:02} busy=0 allocations_per_decision={:.4}",
+        calls / decisions,
+        calls % decisions * 100 / decisions,
+        calls as f64 / decisions as f64,
     )
+}
+
+/// One allocator count cell: the road's mode, the fleet and the decisions counted.
+struct CountCell {
+    mode: String,
+    members: u32,
+    decisions: u64,
+}
+
+impl CountCell {
+    /// From `<mode>:<members>:<decisions>`, three fields and no more.
+    fn stated(cell: &str) -> io::Result<Self> {
+        let fields: Vec<&str> = cell.split(':').collect();
+        let [mode, members, decisions] = fields[..] else {
+            return Err(count_cell_refused());
+        };
+        Self::of(mode.to_owned(), members, decisions)
+    }
+
+    /// A cell of at least one decision.
+    fn of(mode: String, members: &str, decisions: &str) -> io::Result<Self> {
+        let members = members.parse().map_err(|_| count_cell_refused())?;
+        let decisions = decisions
+            .parse()
+            .ok()
+            .filter(|&decisions: &u64| decisions > 0);
+        let decisions = decisions.ok_or_else(count_cell_refused)?;
+        Ok(Self {
+            mode,
+            members,
+            decisions,
+        })
+    }
+}
+
+fn count_cell_refused() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, COUNT_CELL)
+}
+
+/// Whether the run is quick, and the count cell it asks: from its switches, all three or
+/// none, else from `DECIDE_STREAM_COUNT`. Cargo passes `--bench` for benchmarks and
+/// neither flag when testing all targets.
+fn asked() -> io::Result<(bool, Option<CountCell>)> {
+    let (mut bench, mut test) = (false, false);
+    let (mut mode, mut members, mut decisions) = (None, None, None);
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "--bench" => {
+                bench = true;
+                continue;
+            }
+            "--test" => {
+                test = true;
+                continue;
+            }
+            "--count" => &mut mode,
+            "--members" => &mut members,
+            "--decisions" => &mut decisions,
+            _ => continue,
+        };
+        *value = Some(args.next().ok_or_else(count_cell_refused)?);
+    }
+    let cell = match (mode, members, decisions) {
+        (None, None, None) => env::var("DECIDE_STREAM_COUNT")
+            .ok()
+            .map(|cell| CountCell::stated(&cell))
+            .transpose()?,
+        (Some(mode), Some(members), Some(decisions)) => {
+            Some(CountCell::of(mode, &members, &decisions)?)
+        }
+        _ => return Err(count_cell_refused()),
+    };
+    Ok((test || !bench, cell))
 }
 
 /// For eight deciders, compare rate and CPU per decision with one at the same member count.
@@ -677,14 +761,13 @@ fn main() -> io::Result<()> {
     // Without a subscriber, transport spans take a log path absent in the binary.
     tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default())
         .expect("no subscriber stands before the bench's");
-    // Cargo passes `--bench` for benchmarks and neither flag when testing all targets.
-    let quick = env::args().any(|arg| arg == "--test") || !env::args().any(|arg| arg == "--bench");
+    let (quick, count_cell) = asked()?;
     if !quick {
         GIVEN.get_or_init(kernel::given);
     }
     let mut out = io::stdout().lock();
-    if let Ok(cell) = env::var("DECIDE_STREAM_COUNT") {
-        return count(&cell, &mut out);
+    if let Some(cell) = count_cell {
+        return count(cell, &mut out);
     }
     let rows = env::var("DECIDE_STREAM_ROWS").unwrap_or_default();
     let (warm, measured) = if quick {
@@ -711,7 +794,7 @@ fn main() -> io::Result<()> {
             "sent-uncached:2:200",
         ];
         for cell in cells {
-            count(cell, &mut out)?;
+            count(CountCell::stated(cell)?, &mut out)?;
         }
     }
     if !READS_LOADS {

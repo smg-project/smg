@@ -37,6 +37,7 @@ use self::decision::{
 };
 use super::{
     hold::Step,
+    made::Made,
     overlap,
     pair::{
         listed, said_apart, sides_under, stamp, tried_engines, unanswered, undecided, Buffers,
@@ -235,6 +236,7 @@ impl EncodeLists<'_> {
             |_| true,
             SessionCountedUnder::default,
             None,
+            false,
             NoStep,
             &mut decision,
         );
@@ -296,6 +298,7 @@ impl EncodeLists<'_> {
             |_| true,
             SessionCountedUnder::default,
             None,
+            false,
             stepped,
             &mut decision,
         );
@@ -418,9 +421,12 @@ impl EncodeLists<'_> {
     ///   due is said as skipped, as beside a pair that was shed.
     /// - `stepped` steps a request sized by its prefills' column ([`PairStep`]): a step that
     ///   answers is the decision, with no encoder placed. Every other request hands [`NoStep`].
+    /// - `passed` says that the request's controller admitted it ([`Made::passed`]): such a
+    ///   request reads no worker verdict. A request the engine's own call made states no hint,
+    ///   places or mask of its own, so none is left to its pair.
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's inputs, the encode side's, the admission's step and the decision's room"
+        reason = "a pair's inputs, the encode side's, the controller's word, the admission's step and the decision's room"
     )]
     fn decide_over<'p, const TREES: bool>(
         &self,
@@ -437,6 +443,7 @@ impl EncodeLists<'_> {
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         mut room: Option<Room<'_, '_>>,
+        passed: bool,
         mut stepped: impl PairStep,
         into: &mut Decision,
     ) {
@@ -450,6 +457,10 @@ impl EncodeLists<'_> {
         // to answer.
         let demanded = !request.constraints.demands.is_none();
         if left_to_its_pair(&request.constraints) {
+            debug_assert!(
+                !passed,
+                "a made request states no hint, places or mask of its own"
+            );
             placed.clear();
             pair.decide_over(engine, (prefill, decode), loads, now, request, None, into);
             return;
@@ -468,7 +479,8 @@ impl EncodeLists<'_> {
         // takes one for its two.
         let encoders = encoders.unwrap_or_else(|| engine.members_of(self.encoders));
         let pools = [prefill, decode, encoders];
-        let verdicts = engine.worker_verdicts(&request.facts, &pools, loads, now);
+        let read = || engine.worker_verdicts(&request.facts, &pools, loads, now);
+        let verdicts = (!passed).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref());
         request.facts.now_micros = live.now_micros();
@@ -1046,7 +1058,7 @@ impl Loaded<'_, '_> {
             let into = &mut decision;
             decide(
                 self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
-                counted, room, NoStep, into,
+                counted, room, None, NoStep, into,
             );
             debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
             decision
@@ -1068,7 +1080,7 @@ impl Loaded<'_, '_> {
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
-        late: Option<&super::made::Made<'_, '_>>,
+        late: Option<&Made<'_, '_>>,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<(), DecisionRefused> {
         self.over_three(maker, late, placed, |lists, request, loads, placed| {
@@ -1119,7 +1131,7 @@ impl Loaded<'_, '_> {
     fn over_three<R>(
         self,
         maker: &impl LendsLists,
-        late: Option<&super::made::Made<'_, '_>>,
+        late: Option<&Made<'_, '_>>,
         placed: &mut EncodePlaced,
         decide: impl FnOnce(
             &EncodeLists<'_>,
