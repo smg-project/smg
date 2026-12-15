@@ -219,34 +219,13 @@ struct PagingIter {
 }
 
 impl PagingIter {
-    #[cfg(test)]
     fn new(
-        stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
-        session_id: Uuid,
-        model_id: String,
-        tree_kind: TreeKind,
-        byte_cap: usize,
-        start_skip: u64,
-        holds_key: &impl Fn() -> bool,
-    ) -> Self {
-        Self::new_for_policy(
-            stream, session_id, model_id, tree_kind, byte_cap, start_skip, 0, 0, holds_key,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal paging iterator constructor mirrors TreeRepairPage metadata plus stream binding"
-    )]
-    fn new_for_policy(
         mut stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
         session_id: Uuid,
         model_id: String,
         tree_kind: TreeKind,
         byte_cap: usize,
         start_skip: u64,
-        policy_id: u64,
-        responder_instance_id: u64,
         holds_key: &impl Fn() -> bool,
     ) -> Self {
         let entry_budget = byte_cap.saturating_sub(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
@@ -279,11 +258,21 @@ impl PagingIter {
             tree_kind,
             entry_budget,
             cumulative_consumed: start_skip,
-            policy_id,
-            responder_instance_id,
+            policy_id: 0,
+            responder_instance_id: 0,
             page_index: 0,
             finished: replaced,
         }
+    }
+
+    fn with_binding(mut self, policy_id: u64, responder_instance_id: u64) -> Self {
+        self.policy_id = policy_id;
+        self.responder_instance_id = if policy_id == 0 {
+            0
+        } else {
+            responder_instance_id
+        };
+        self
     }
 }
 
@@ -432,19 +421,13 @@ fn encode_cursor(skip: u64, policy_id: u64, responder_id: u64) -> Vec<u8> {
     }
 }
 
-/// Decoded repair resume cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodedCursor {
     Fresh,
-    /// Legacy 8-byte skip count (applied only when `policy_id == 0`).
     LegacySkip(u64),
-    Bound {
-        skip: u64,
-        policy_id: u64,
-    },
+    Bound(u64, u64),
 }
 
-/// Decode a [`TreeRepairRequest::cursor`] against `local_responder_instance_id`.
 fn decode_cursor(cursor: Option<&[u8]>, local_responder_instance_id: u64) -> DecodedCursor {
     let Some(bytes) = cursor else {
         return DecodedCursor::Fresh;
@@ -454,10 +437,7 @@ fn decode_cursor(cursor: Option<&[u8]>, local_responder_instance_id: u64) -> Dec
             Ok((0, BOUND_CURSOR_MAGIC, rid, pid, skip))
                 if rid == local_responder_instance_id && pid != 0 =>
             {
-                DecodedCursor::Bound {
-                    skip,
-                    policy_id: pid,
-                }
+                DecodedCursor::Bound(skip, pid)
             }
             _ => DecodedCursor::Fresh,
         };
@@ -483,6 +463,14 @@ struct CoalescedDelta {
     delta: TreeDelta,
     replay_hops: u8,
     revision: u64,
+    seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoalesceOutcome {
+    Queued,
+    QueueFull,
+    CompletingFull,
 }
 
 type CoalescedKey = (u64, String, u64);
@@ -511,20 +499,14 @@ struct RepairProgress {
     coalesced_deltas: Vec<CoalescedDelta>,
     /// `node_hash` index into `coalesced_deltas` for O(1) page-arrival checks.
     coalesced_hashes: HashSet<u64>,
+    /// Monotonic admission counter preserving scheduling age across duplicate deltas.
+    next_coalesced_seq: u64,
+    /// True while terminal page application and coalesced replay are draining this slot.
+    completing: bool,
 }
 
 impl RepairProgress {
-    #[cfg(test)]
     fn new(session_id: Uuid, target_peer_id: String, now: Instant) -> Self {
-        Self::with_trigger_hash(session_id, target_peer_id, now, 0)
-    }
-
-    fn with_trigger_hash(
-        session_id: Uuid,
-        target_peer_id: String,
-        now: Instant,
-        trigger_hash: u64,
-    ) -> Self {
         Self {
             session_id,
             target_peer_id,
@@ -533,10 +515,23 @@ impl RepairProgress {
             retry_count: 0,
             applied: BTreeMap::new(),
             terminal_page_index: None,
-            trigger_hash,
+            trigger_hash: 0,
             coalesced_deltas: Vec::new(),
             coalesced_hashes: HashSet::new(),
+            next_coalesced_seq: 0,
+            completing: false,
         }
+    }
+
+    fn with_trigger_hash(
+        session_id: Uuid,
+        target_peer_id: String,
+        now: Instant,
+        hash: u64,
+    ) -> Self {
+        let mut p = Self::new(session_id, target_peer_id, now);
+        p.trigger_hash = hash;
+        p
     }
 
     fn with_trigger_delta(
@@ -551,24 +546,32 @@ impl RepairProgress {
         progress
     }
 
-    fn push_coalesced_delta(&mut self, delta: &TreeDelta) {
+    fn push_coalesced_delta(&mut self, delta: &TreeDelta) -> CoalesceOutcome {
         if let Some(existing) = self.coalesced_deltas.iter_mut().find(|existing| {
             existing.delta.node_hash == delta.node_hash
                 && existing.delta.worker_url == delta.worker_url
         }) {
             existing.replay_hops = 0;
             existing.revision = existing.revision.wrapping_add(1);
-            return;
+            return CoalesceOutcome::Queued;
         }
         if self.coalesced_deltas.len() >= MAX_COALESCED_DELTAS_PER_REPAIR {
-            return;
+            return if self.completing {
+                CoalesceOutcome::CompletingFull
+            } else {
+                CoalesceOutcome::QueueFull
+            };
         }
+        let seq = self.next_coalesced_seq;
+        self.next_coalesced_seq = seq.wrapping_add(1);
         self.coalesced_hashes.insert(delta.node_hash);
         self.coalesced_deltas.push(CoalescedDelta {
             delta: delta.clone(),
             replay_hops: 0,
             revision: 0,
+            seq,
         });
+        CoalesceOutcome::Queued
     }
 
     fn retain_coalesced_deltas(&mut self, mut keep: impl FnMut(&mut CoalescedDelta) -> bool) {
@@ -644,6 +647,8 @@ pub struct TreeSyncAdapter {
     /// buffered-delta replay so neither a pre-purge snapshot nor a
     /// concurrently completing repair can resurrect a removed worker.
     replay_purge_lock: Mutex<()>,
+    #[cfg(test)]
+    completing_full_waits: AtomicU64,
     node_name: String,
     /// Keeps the drain registration alive; dropping it unregisters
     /// from the mesh. `OnceLock` guards against a second `start`.
@@ -744,6 +749,8 @@ impl TreeSyncAdapter {
                 id => id,
             },
             replay_purge_lock: Mutex::new(()),
+            #[cfg(test)]
+            completing_full_waits: AtomicU64::new(0),
             node_name,
             drain_handle: OnceLock::new(),
         })
@@ -1068,34 +1075,26 @@ impl TreeSyncAdapter {
         };
         let (policy_id, stream, start_skip) =
             match decode_cursor(request.cursor.as_deref(), self.responder_instance_id) {
-                DecodedCursor::Bound {
-                    skip,
-                    policy_id: target_pid,
-                } => open(Some(target_pid))
+                DecodedCursor::Bound(skip, target_pid) => open(Some(target_pid))
                     .map(|(pid, stream)| (pid, stream, skip))
                     .or_else(|| open(None).map(|(pid, stream)| (pid, stream, 0))),
-                DecodedCursor::LegacySkip(skip) => open(None)
-                    // Only apply an unbound legacy skip to unbound handles (`pid == 0`).
-                    .map(|(pid, stream)| (pid, stream, if pid == 0 { skip } else { 0 })),
+                DecodedCursor::LegacySkip(skip) => {
+                    open(None).map(|(pid, stream)| (pid, stream, if pid == 0 { skip } else { 0 }))
+                }
                 DecodedCursor::Fresh => open(None).map(|(pid, stream)| (pid, stream, 0)),
             }
             .unwrap_or_else(|| (0, Box::new(std::iter::empty()), 0));
 
-        let mut pager = PagingIter::new_for_policy(
+        let mut pager = PagingIter::new(
             stream,
             request.session_id,
             request.model_id.clone(),
             request.tree_kind,
             TREE_REPAIR_PAGE_BYTE_CAP,
             start_skip,
-            policy_id,
-            if policy_id == 0 {
-                0
-            } else {
-                self.responder_instance_id
-            },
             &holds_key,
-        );
+        )
+        .with_binding(policy_id, self.responder_instance_id);
 
         let mut pages_sent: u32 = 0;
         loop {
@@ -1196,21 +1195,44 @@ impl TreeSyncAdapter {
         (applied, missed)
     }
 
+    fn wait_after_completing_full(&self, model_id: &str, d: &TreeDelta) -> bool {
+        #[cfg(test)]
+        self.completing_full_waits.fetch_add(1, Ordering::Release);
+        drop(self.replay_purge_lock.lock());
+        !self
+            .tree
+            .apply_known_remote_insert(model_id, d.tree_kind, d.node_hash, &d.worker_url)
+            && !matches!(
+                self.tree.tree_seed_state(model_id, d.tree_kind),
+                TreeSeedState::NoPolicy
+            )
+    }
+
     /// Issue a `tree:req:` repair for an unknown hash, coalescing in-flight
     /// misses per `(model_id, tree_kind)` for completion replay.
     fn request_repair_for_unknown_hash(&self, model_id: &str, delta: &TreeDelta) {
+        while !self.try_request_repair_for_unknown_hash(model_id, delta) {
+            if !self.wait_after_completing_full(model_id, delta) {
+                return;
+            }
+        }
+    }
+
+    fn try_request_repair_for_unknown_hash(&self, model_id: &str, delta: &TreeDelta) -> bool {
         let tree_kind = delta.tree_kind;
         let node_hash = delta.node_hash;
         let key = (model_id.to_string(), tree_kind);
         if let Some(mut progress) = self.outstanding_repairs.get_mut(&key) {
-            progress.push_coalesced_delta(delta);
+            if progress.push_coalesced_delta(delta) == CoalesceOutcome::CompletingFull {
+                return false;
+            }
             trace!(
                 model_id,
                 kind = ?tree_kind,
                 hash = node_hash,
                 "repair already in flight, coalescing unknown-hash trigger",
             );
-            return;
+            return true;
         }
 
         let alive = self.peers.alive_peers();
@@ -1221,7 +1243,7 @@ impl TreeSyncAdapter {
                 hash = node_hash,
                 "no alive peers to request repair from; will retry on next unknown delta",
             );
-            return;
+            return true;
         };
 
         let request = TreeRepairRequest {
@@ -1238,7 +1260,7 @@ impl TreeSyncAdapter {
         let Some(bytes) = encode(&request, |err| {
             warn!(model_id, %err, "failed to serialize tree repair request");
         }) else {
-            return;
+            return true;
         };
 
         // Claim the `(model_id, tree_kind)` slot before publishing so concurrent
@@ -1246,14 +1268,17 @@ impl TreeSyncAdapter {
         // initiating delta in case the responder only holds a sibling policy).
         match self.outstanding_repairs.entry(key) {
             Entry::Occupied(mut occupied) => {
-                occupied.get_mut().push_coalesced_delta(delta);
+                if occupied.get_mut().push_coalesced_delta(delta) == CoalesceOutcome::CompletingFull
+                {
+                    return false;
+                }
                 trace!(
                     model_id,
                     kind = ?tree_kind,
                     hash = node_hash,
                     "repair started concurrently, coalescing unknown-hash trigger",
                 );
-                return;
+                return true;
             }
             Entry::Vacant(vacant) => {
                 vacant.insert(RepairProgress::with_trigger_delta(
@@ -1277,6 +1302,7 @@ impl TreeSyncAdapter {
             session_id = %request.session_id,
             "sent tree repair request",
         );
+        true
     }
 
     /// Decode an incoming `tree:page:`, validate against `(session_id, model_id, tree_kind)`,
@@ -1335,6 +1361,9 @@ impl TreeSyncAdapter {
                 entry.terminal_page_index = Some(page.page_index);
             }
             let done = entry.is_contiguously_complete();
+            if done {
+                entry.completing = true;
+            }
             (token_promotions, done, entry.trigger_hash)
         };
 
@@ -1384,11 +1413,19 @@ impl TreeSyncAdapter {
             if let Entry::Occupied(mut occ) = self.outstanding_repairs.entry(key) {
                 if occ.get().session_id == page.session_id {
                     let progress = occ.get_mut();
+                    let mut next_seq = progress.next_coalesced_seq;
                     progress.retain_coalesced_deltas(|q| {
-                        if !has_policy || has_coalesced_key(&applied_keys, q) {
+                        if !has_policy {
                             return false;
                         }
-                        if has_coalesced_key(&missed_keys, q) {
+                        if let Some(exact) = match_coalesced(&applied_keys, q) {
+                            if exact {
+                                return false;
+                            }
+                            q.seq = next_seq;
+                            next_seq = next_seq.wrapping_add(1);
+                        }
+                        if match_coalesced(&missed_keys, q) == Some(true) {
                             if q.delta.node_hash == trigger_hash
                                 || q.replay_hops >= MAX_COALESCED_REPLAY_HOPS
                             {
@@ -1398,13 +1435,16 @@ impl TreeSyncAdapter {
                         }
                         true
                     });
-                    // Prioritize oldest miss in the highest hop tier over concurrent hop-0 arrivals.
+                    progress.next_coalesced_seq = next_seq;
+                    // Rescue final-hop misses first; otherwise schedule by preserved admission seq.
+                    let key_of = |q: &CoalescedDelta| {
+                        (Reverse(q.replay_hops >= MAX_COALESCED_REPLAY_HOPS), q.seq)
+                    };
                     let next = progress
                         .coalesced_deltas
                         .iter()
-                        .enumerate()
-                        .min_by_key(|(idx, q)| (Reverse(q.replay_hops), *idx))
-                        .map(|(_, q)| q.delta.node_hash);
+                        .min_by_key(|q| key_of(q))
+                        .map(|q| q.delta.node_hash);
                     match (next, target) {
                         (Some(hash), Some(target)) => {
                             let sid = Uuid::now_v7();
@@ -1429,6 +1469,7 @@ impl TreeSyncAdapter {
                                 progress.applied.clear();
                                 progress.terminal_page_index = None;
                                 progress.trigger_hash = hash;
+                                progress.completing = false;
                                 follow_up = Some((target, sid, bytes, hash));
                             } else {
                                 occ.remove();
@@ -1462,7 +1503,19 @@ impl TreeSyncAdapter {
                 if entry.session_id == page.session_id {
                     entry.last_activity_at = Instant::now();
                     if !applied_keys.is_empty() {
-                        entry.retain_coalesced_deltas(|q| !has_coalesced_key(&applied_keys, q));
+                        let mut next_seq = entry.next_coalesced_seq;
+                        entry.retain_coalesced_deltas(|q| {
+                            match match_coalesced(&applied_keys, q) {
+                                Some(true) => false,
+                                Some(false) => {
+                                    q.seq = next_seq;
+                                    next_seq = next_seq.wrapping_add(1);
+                                    true
+                                }
+                                None => true,
+                            }
+                        });
+                        entry.next_coalesced_seq = next_seq;
                     }
                 }
             }
@@ -1611,6 +1664,7 @@ impl TreeSyncAdapter {
                     }
                     let coalesced_deltas = std::mem::take(&mut progress.coalesced_deltas);
                     let coalesced_hashes = std::mem::take(&mut progress.coalesced_hashes);
+                    let next_coalesced_seq = progress.next_coalesced_seq;
                     let stamp = now.max(Instant::now());
                     *progress = RepairProgress {
                         session_id: new_session_id,
@@ -1623,6 +1677,8 @@ impl TreeSyncAdapter {
                         trigger_hash,
                         coalesced_deltas,
                         coalesced_hashes,
+                        next_coalesced_seq,
+                        completing: false,
                     };
                     true
                 });
@@ -1653,10 +1709,12 @@ impl TreeSyncAdapter {
     }
 }
 
-fn has_coalesced_key(keys: &[CoalescedKey], queued: &CoalescedDelta) -> bool {
-    keys.iter().any(|(h, w, rev)| {
-        *h == queued.delta.node_hash && *rev == queued.revision && w == &queued.delta.worker_url
-    })
+/// Match `(node_hash, worker_url)` in `keys`: `Some(true)` if revision also matches,
+/// `Some(false)` if only the pair matched at an older revision, `None` otherwise.
+fn match_coalesced(keys: &[CoalescedKey], q: &CoalescedDelta) -> Option<bool> {
+    keys.iter()
+        .find(|(h, w, _)| *h == q.delta.node_hash && w == &q.delta.worker_url)
+        .map(|(_, _, rev)| *rev == q.revision)
 }
 
 fn collect_matched_page_promotions<'a>(

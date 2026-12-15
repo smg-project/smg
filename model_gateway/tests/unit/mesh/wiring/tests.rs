@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use openai_protocol::UNKNOWN_MODEL_ID;
+use kv_index::{hash_node_path, hash_token_path};
+use openai_protocol::{common::CachePartition, UNKNOWN_MODEL_ID};
 use parking_lot::RwLock;
 use smg_mesh::{gossip::NodeState, WorkerState};
 use smg_worker::{
@@ -11,7 +12,10 @@ use tokio::time::sleep;
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig, policies::SelectWorkerInfo,
+    config::{types::PolicyConfig, CacheIndexKind},
+    policies::{
+        CacheAwareConfig, CacheNamespace, LoadBalancingPolicy, SelectWorkerInfo, TreeSeedState,
+    },
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
@@ -275,86 +279,60 @@ async fn producer_hook_publishes_delta_on_select_worker() {
     );
 }
 
-#[tokio::test]
-async fn bridge_returns_fallbacks_and_dispatches_default_policy() {
-    use kv_index::hash_node_path;
-
-    use crate::{mesh::adapters::tree_sync::TreeRepairPage, policies::TreeSeedState};
-
-    let eh = PolicyRegistryTreeHandle::new(Arc::new(PolicyRegistry::new(PolicyConfig::Random)));
-    assert_eq!(
-        eh.tree_seed_state("m", TreeKind::String),
-        TreeSeedState::NoPolicy
-    );
-    assert!(!eh.supports_hash_lookup("m"));
-    assert!(eh.lookup_repair_entry("m", TreeKind::String, 42).is_none());
-    assert!(!eh.apply_known_remote_insert("m", TreeKind::String, 42, "http://w"));
-    assert!(eh.open_repair_stream("m", TreeKind::String).is_none());
-    let empty_page = TreeRepairPage {
+fn make_pg(model: &str, tree_kind: TreeKind, entries: Vec<RepairEntry>) -> TreeRepairPage {
+    TreeRepairPage {
         session_id: uuid::Uuid::nil(),
-        model_id: UNKNOWN_MODEL_ID.into(),
-        tree_kind: TreeKind::String,
-        page_index: 0,
-        entries: Vec::new(),
-        next_cursor: None,
-        is_last: true,
-    };
-    assert_eq!(eh.apply_repair_page(&empty_page), 0);
-
-    let reg = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
-    let def_pol = reg.get_default_policy();
-    let ca = as_cache_aware(def_pol.as_ref()).expect("default policy is cache-aware");
-    let text = "hello world";
-    assert_eq!(
-        ca.apply_repair_page(&TreeRepairPage {
-            entries: vec![str_entry(text, &[("http://w0:8000", 1)])],
-            ..empty_page.clone()
-        }),
-        1
-    );
-    let h = PolicyRegistryTreeHandle::new(reg);
-    let k = TreeKind::String;
-    assert!(h.apply_known_remote_insert(
-        UNKNOWN_MODEL_ID,
-        k,
-        hash_node_path(text),
-        "http://w1:8000"
-    ));
-    assert_eq!(h.apply_repair_page(&empty_page), 0);
-}
-
-fn tok_entry(tokens: Vec<u32>, tenants: &[(&str, u64)]) -> RepairEntry {
-    RepairEntry::Token {
-        tokens,
-        tenants: tenants.iter().map(|&(u, e)| (Arc::from(u), e)).collect(),
-    }
-}
-fn str_entry(path: &str, tenants: &[(&str, u64)]) -> RepairEntry {
-    RepairEntry::String {
-        path: path.into(),
-        tenants: tenants.iter().map(|&(u, e)| (Arc::from(u), e)).collect(),
-    }
-}
-fn seed(h: &dyn TreeHandle, kind: TreeKind, entries: Vec<RepairEntry>) -> usize {
-    h.apply_repair_page(&TreeRepairPage {
-        session_id: uuid::Uuid::nil(),
-        model_id: "glm-5".into(),
-        tree_kind: kind,
+        model_id: model.into(),
+        tree_kind,
         page_index: 0,
         entries,
         next_cursor: None,
         is_last: true,
-    })
+    }
+}
+
+#[tokio::test]
+async fn bridge_returns_fallbacks_and_dispatches_default_policy() {
+    let ks = TreeKind::String;
+    let eh = PolicyRegistryTreeHandle::new(Arc::new(PolicyRegistry::new(PolicyConfig::Random)));
+    assert_eq!(eh.tree_seed_state("m", ks), TreeSeedState::NoPolicy);
+    assert!(!eh.supports_hash_lookup("m") && eh.lookup_repair_entry("m", ks, 42).is_none());
+    assert!(!eh.apply_known_remote_insert("m", ks, 42, "http://w"));
+    assert!(eh.open_repair_stream("m", ks).is_none());
+    let empty_page = make_pg(UNKNOWN_MODEL_ID, ks, Vec::new());
+    assert_eq!(eh.apply_repair_page(&empty_page), 0);
+    let reg = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
+    let def_pol = reg.get_default_policy();
+    let ca = as_cache_aware(def_pol.as_ref()).expect("default policy is cache-aware");
+    let text = "hello world";
+    let e = vec![str_entry(text, "http://w0:8000", 1)];
+    assert_eq!(ca.apply_repair_page(&make_pg(UNKNOWN_MODEL_ID, ks, e)), 1);
+    let h = PolicyRegistryTreeHandle::new(reg);
+    let th = hash_node_path(text);
+    assert!(h.apply_known_remote_insert(UNKNOWN_MODEL_ID, ks, th, "http://w1:8000"));
+    assert_eq!(h.apply_repair_page(&empty_page), 0);
+}
+
+fn tok_entry(tokens: Vec<u32>, u: &str, e: u64) -> RepairEntry {
+    RepairEntry::Token {
+        tokens,
+        tenants: vec![(Arc::from(u), e)],
+    }
+}
+fn str_entry(path: &str, u: &str, e: u64) -> RepairEntry {
+    RepairEntry::String {
+        path: path.into(),
+        tenants: vec![(Arc::from(u), e)],
+    }
+}
+fn seed(h: &dyn TreeHandle, kind: TreeKind, entries: Vec<RepairEntry>) -> usize {
+    h.apply_repair_page(&make_pg("glm-5", kind, entries))
 }
 fn seed1_t(h: &dyn TreeHandle, tokens: &[u32], url: &str) -> usize {
-    seed(
-        h,
-        TreeKind::Token,
-        vec![tok_entry(tokens.to_vec(), &[(url, 1)])],
-    )
+    seed(h, TreeKind::Token, vec![tok_entry(tokens.to_vec(), url, 1)])
 }
 fn seed1_s(h: &dyn TreeHandle, path: &str, url: &str) -> usize {
-    seed(h, TreeKind::String, vec![str_entry(path, &[(url, 1)])])
+    seed(h, TreeKind::String, vec![str_entry(path, url, 1)])
 }
 fn ins_t(h: &dyn TreeHandle, hash: u64, url: &str) -> bool {
     h.apply_known_remote_insert("glm-5", TreeKind::Token, hash, url)
@@ -363,37 +341,29 @@ fn l_tok(h: &dyn TreeHandle, hash: u64) -> Option<RepairEntry> {
     h.lookup_repair_entry("glm-5", TreeKind::Token, hash)
 }
 fn mk_ca(bs: usize) -> Arc<CacheAwarePolicy> {
-    use crate::policies::CacheAwareConfig;
-    Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
-        block_size: bs,
-        eviction_interval_secs: 0,
-        ..Default::default()
-    }))
+    let mut cfg = CacheAwareConfig::default();
+    (cfg.block_size, cfg.eviction_interval_secs) = (bs, 0);
+    Arc::new(CacheAwarePolicy::with_config(cfg))
 }
 type Ca = Arc<CacheAwarePolicy>;
 fn pd_handle(p_blk: usize, d_blk: usize) -> (PolicyRegistryTreeHandle, Ca, Ca) {
-    let reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
-    let (p, d) = (mk_ca(p_blk), mk_ca(d_blk));
-    reg.set_prefill_policy(p.clone());
+    let (reg, p, h) = single_handle(p_blk);
+    let d = mk_ca(d_blk);
     reg.set_decode_policy(d.clone());
-    (PolicyRegistryTreeHandle::new(reg), p, d)
+    (h, p, d)
 }
 fn single_handle(bs: usize) -> (Arc<PolicyRegistry>, Ca, PolicyRegistryTreeHandle) {
-    let (reg, p) = (
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
-        mk_ca(bs),
-    );
+    let reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let p = mk_ca(bs);
     reg.set_prefill_policy(p.clone());
     (reg.clone(), p, PolicyRegistryTreeHandle::new(reg))
 }
 fn worker_of(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
-    Arc::new(
-        BasicWorkerBuilder::new(url)
-            .worker_type(worker_type)
-            .model(openai_protocol::model_card::ModelCard::new("glm-5"))
-            .health_config(no_health_check())
-            .build(),
-    )
+    let mc = openai_protocol::model_card::ModelCard::new("glm-5");
+    let b = BasicWorkerBuilder::new(url)
+        .worker_type(worker_type)
+        .model(mc);
+    Arc::new(b.health_config(no_health_check()).build())
 }
 fn dw(url: &str) -> Arc<dyn Worker> {
     worker_of(url, WorkerType::Decode)
@@ -401,13 +371,12 @@ fn dw(url: &str) -> Arc<dyn Worker> {
 fn pick<'a>(
     p: &CacheAwarePolicy,
     w: &'a [Arc<dyn Worker>],
-    tokens: Option<&[u32]>,
-    request_text: Option<&str>,
+    t: Option<&[u32]>,
+    s: Option<&str>,
 ) -> &'a str {
-    use crate::policies::LoadBalancingPolicy;
     let info = SelectWorkerInfo {
-        request_text,
-        tokens,
+        request_text: s,
+        tokens: t,
         ..Default::default()
     };
     w[p.select_worker(w, &info).unwrap()].url()
@@ -431,8 +400,7 @@ fn stream_strs(s: Box<dyn Iterator<Item = RepairEntry> + Send>) -> Vec<String> {
 
 #[tokio::test]
 async fn bridge_lookup_and_merge_across_policies_and_block_sizes() {
-    use kv_index::{hash_node_path, hash_token_path};
-
+    let (ks, kt) = (TreeKind::String, TreeKind::Token);
     let def_reg = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
     let def_pol = def_reg.get_default_policy();
     let toks: Vec<u32> = (0..32).collect();
@@ -440,104 +408,72 @@ async fn bridge_lookup_and_merge_across_policies_and_block_sizes() {
     let def = as_cache_aware(def_pol.as_ref()).unwrap();
     assert_eq!(seed1_t(def, &toks, "http://p0:8000"), 1);
     let def_h = PolicyRegistryTreeHandle::new(def_reg);
-    assert_eq!(urls_tok(&def_h, h_tok), ["http://p0:8000"]);
-    assert!(l_tok(&def_h, 12345).is_none());
-
-    // Split nodes (>8 tenants) still merge across prefill and decode by prefix.
+    assert!(urls_tok(&def_h, h_tok) == ["http://p0:8000"] && l_tok(&def_h, 12345).is_none());
     let (pd_s, pre_s, dec_s) = pd_handle(16, 16);
     assert_eq!(seed1_t(pre_s.as_ref(), &toks, "http://p0:8000"), 1);
     assert_eq!(seed1_t(dec_s.as_ref(), &toks, "http://d0:8000"), 1);
-    assert_eq!(
-        urls_tok(&pd_s, h_tok),
-        vec!["http://d0:8000", "http://p0:8000"]
-    );
-
+    assert_eq!(urls_tok(&pd_s, h_tok), ["http://d0:8000", "http://p0:8000"]);
     let s_hash = hash_node_path("abc");
     let eight: Vec<(Arc<str>, u64)> = (0..8)
-        .map(|i| (Arc::from(format!("http://d{i}:8000")), (i + 1) as u64))
+        .map(|i| (Arc::from(format!("http://d{i}:8000")), i + 1))
         .collect();
     assert_eq!(seed1_s(pre_s.as_ref(), "abc", "http://p0:8000"), 1);
-    let e_s = vec![
-        RepairEntry::String {
-            path: "abcX".into(),
-            tenants: eight.clone(),
-        },
-        str_entry("abcY", &[("http://d8:8000", 9)]),
-    ];
+    let sx = RepairEntry::String {
+        path: "abcX".into(),
+        tenants: eight.clone(),
+    };
+    let e_s = vec![sx, str_entry("abcY", "http://d8:8000", 9)];
     let d = dec_s.as_ref();
-    assert_eq!(seed(d, TreeKind::String, e_s), 2);
-    assert!(d
-        .lookup_repair_entry("glm-5", TreeKind::String, s_hash)
-        .is_none());
-
+    assert!(seed(d, ks, e_s) == 2 && d.lookup_repair_entry("glm-5", ks, s_hash).is_none());
     let s_toks: Vec<u32> = (1000..1032).collect();
     let s_th = hash_token_path(&s_toks);
     assert_eq!(seed1_t(pre_s.as_ref(), &s_toks, "http://p0:8000"), 1);
-    let mut ea = s_toks.clone();
+    let (mut ea, mut eb) = (s_toks.clone(), s_toks);
     ea.extend(100..116);
-    let mut eb = s_toks;
     eb.extend(200..216);
-    let e_t = vec![
-        RepairEntry::Token {
-            tokens: ea,
-            tenants: eight,
-        },
-        tok_entry(eb, &[("http://d8:8000", 9)]),
-    ];
-    assert_eq!(seed(d, TreeKind::Token, e_t), 2);
-    assert!(l_tok(d, s_th).is_none());
-
+    let tx = RepairEntry::Token {
+        tokens: ea,
+        tenants: eight,
+    };
+    let e_t = vec![tx, tok_entry(eb, "http://d8:8000", 9)];
+    assert!(seed(d, kt, e_t) == 2 && l_tok(d, s_th).is_none());
     let mut expected: Vec<String> = (0..9).map(|i| format!("http://d{i}:8000")).collect();
     expected.push("http://p0:8000".into());
     expected.sort();
-    let s_entry = pd_s
-        .lookup_repair_entry("glm-5", TreeKind::String, s_hash)
-        .unwrap();
-    assert_eq!(entry_urls(&s_entry), expected);
-    assert_eq!(urls_tok(&pd_s, s_th), expected);
+    let s_entry = pd_s.lookup_repair_entry("glm-5", ks, s_hash).unwrap();
+    assert!(entry_urls(&s_entry) == expected && urls_tok(&pd_s, s_th) == expected);
     let (bs_h, p32, _) = pd_handle(32, 16);
     let t48: Vec<u32> = (0..48).collect();
     let (h48, h32) = (hash_token_path(&t48), hash_token_path(&t48[..32]));
-    assert_eq!(seed1_t(&bs_h, &t48, "http://w0:8000"), 2);
-    assert!(l_tok(p32.as_ref(), h48).is_none());
-    assert!(
-        matches!(l_tok(&bs_h, h48).unwrap(), RepairEntry::Token { tokens, .. } if tokens == t48)
-    );
-    assert!(
-        matches!(l_tok(&bs_h, h32).unwrap(), RepairEntry::Token { tokens, .. } if tokens == t48[..32])
-    );
+    assert!(seed1_t(&bs_h, &t48, "http://w0:8000") == 2 && l_tok(p32.as_ref(), h48).is_none());
+    let (e48, e32) = (l_tok(&bs_h, h48).unwrap(), l_tok(&bs_h, h32).unwrap());
+    assert!(matches!(e48, RepairEntry::Token { tokens, .. } if tokens == t48));
+    assert!(matches!(e32, RepairEntry::Token { tokens, .. } if tokens == t48[..32]));
 }
 
 #[tokio::test]
 async fn bridge_seed_lifecycle_and_hash_mode_isolation() {
-    use kv_index::hash_node_path;
-
-    use crate::config::CacheIndexKind;
-
     let st = |h: &dyn TreeHandle, m, k| h.tree_seed_state(m, k);
+    let unseeded = |h: &dyn TreeHandle, m, k| match st(h, m, k) {
+        TreeSeedState::Unseeded(g) => g,
+        other => panic!("expected Unseeded, got {other:?}"),
+    };
     let (kt, ks) = (TreeKind::Token, TreeKind::String);
     let reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
     let h = PolicyRegistryTreeHandle::new(reg.clone());
     assert_eq!(st(&h, "llama-3", kt), TreeSeedState::NoPolicy);
     h.mark_tree_seeded("llama-3", kt, 1);
     assert_eq!(st(&h, "llama-3", kt), TreeSeedState::NoPolicy);
-
     reg.on_worker_added("llama-3", Some("cache_aware"));
-    let TreeSeedState::Unseeded(gen1) = st(&h, "llama-3", kt) else {
-        panic!()
-    };
+    let gen1 = unseeded(&h, "llama-3", kt);
     h.mark_tree_seeded("llama-3", kt, gen1);
     assert_eq!(st(&h, "llama-3", kt), TreeSeedState::Seeded(gen1));
-
     reg.on_model_unserved("llama-3");
     reg.on_worker_added("llama-3", Some("cache_aware"));
-    let TreeSeedState::Unseeded(gen2) = st(&h, "llama-3", kt) else {
-        panic!()
-    };
+    let gen2 = unseeded(&h, "llama-3", kt);
     assert_ne!(gen1, gen2);
     h.mark_tree_seeded("llama-3", kt, gen1);
     assert_eq!(st(&h, "llama-3", kt), TreeSeedState::Unseeded(gen2));
-
     let mut hash_cfg = cache_aware_policy_config();
     if let PolicyConfig::CacheAware { cache_index, .. } = &mut hash_cfg {
         *cache_index = CacheIndexKind::Hash;
@@ -545,26 +481,24 @@ async fn bridge_seed_lifecycle_and_hash_mode_isolation() {
     let hh = PolicyRegistryTreeHandle::new(Arc::new(PolicyRegistry::new(hash_cfg.clone())));
     let th = hash_node_path("hash-mode-prefix");
     assert_eq!(st(&hh, "glm-5", ks), TreeSeedState::NoPolicy);
-    assert!(!hh.supports_hash_lookup("glm-5"));
-    assert_eq!(seed1_s(&hh, "hash-mode-prefix", "http://w0:8000"), 0);
+    assert!(
+        !hh.supports_hash_lookup("glm-5")
+            && seed1_s(&hh, "hash-mode-prefix", "http://w0:8000") == 0
+    );
     assert!(hh.open_repair_stream("glm-5", ks).is_none());
     assert!(hh.lookup_repair_entry("glm-5", ks, th).is_none());
     assert!(!hh.apply_known_remote_insert("glm-5", ks, th, "http://w1:8000"));
-
     let mixed_reg = Arc::new(PolicyRegistry::new(hash_cfg));
     let def_pol = mixed_reg.get_default_policy();
     let p_tree = mk_ca(16);
     mixed_reg.set_prefill_policy(p_tree.clone());
     let mh = PolicyRegistryTreeHandle::new(mixed_reg);
-    assert!(mh.supports_hash_lookup("glm-5"));
-    let TreeSeedState::Unseeded(g) = st(&mh, "glm-5", ks) else {
-        panic!()
-    };
-    assert_eq!(seed1_s(&mh, "hash-mode-prefix", "http://w0:8000"), 1);
-    assert!(as_cache_aware(def_pol.as_ref())
-        .unwrap()
-        .open_repair_stream("glm-5", ks)
-        .is_none());
+    let g = unseeded(&mh, "glm-5", ks);
+    assert!(
+        mh.supports_hash_lookup("glm-5") && seed1_s(&mh, "hash-mode-prefix", "http://w0:8000") == 1
+    );
+    let def_ca = as_cache_aware(def_pol.as_ref()).unwrap();
+    assert!(def_ca.open_repair_stream("glm-5", ks).is_none());
     assert!(p_tree.open_repair_stream("glm-5", ks).is_some());
     mh.mark_tree_seeded("glm-5", ks, g);
     assert_eq!(st(&mh, "glm-5", ks), TreeSeedState::Seeded(g));
@@ -572,26 +506,25 @@ async fn bridge_seed_lifecycle_and_hash_mode_isolation() {
 
 #[tokio::test]
 async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap() {
-    use kv_index::{hash_node_path, hash_token_path};
-
-    let cnt = |h: &dyn TreeHandle, m| h.open_repair_stream(m, TreeKind::Token).map(|s| s.count());
-    let bound =
-        |h: &dyn TreeHandle, id| h.open_repair_stream_bound("glm-5", TreeKind::String, id, None);
+    let (ks, kt) = (TreeKind::String, TreeKind::Token);
+    let cnt = |h: &dyn TreeHandle, m| h.open_repair_stream(m, kt).map(|s| s.count());
+    let bound = |h: &dyn TreeHandle, id| h.open_repair_stream_bound("glm-5", ks, id, None);
     let (handle, prefill, decode) = pd_handle(16, 16);
     prefill.add_worker(worker_of("http://p0:8000", WorkerType::Prefill).as_ref());
-    assert_eq!(cnt(prefill.as_ref(), "glm-5"), Some(0));
-    assert_eq!(cnt(&handle, "glm-5"), Some(0));
-    assert!(cnt(&handle, "unknown-model").is_none());
-
+    let c = (
+        cnt(prefill.as_ref(), "glm-5"),
+        cnt(&handle, "glm-5"),
+        cnt(&handle, "unknown-model"),
+    );
+    assert_eq!(c, (Some(0), Some(0), None));
     let (ta, tb): (Vec<u32>, Vec<u32>) = ((0..32).collect(), (100..132).collect());
     let te = vec![
-        tok_entry(ta.clone(), &[("http://d0:8000", 1)]),
-        tok_entry(tb.clone(), &[("http://d1:8000", 2)]),
+        tok_entry(ta.clone(), "http://d0:8000", 1),
+        tok_entry(tb.clone(), "http://d1:8000", 2),
     ];
-    assert_eq!(seed(decode.as_ref(), TreeKind::Token, te), 2);
-    let streamed: Vec<_> = handle
-        .open_repair_stream("glm-5", TreeKind::Token)
-        .unwrap()
+    assert_eq!(seed(decode.as_ref(), kt, te), 2);
+    let ts = handle.open_repair_stream("glm-5", kt).unwrap();
+    let streamed: Vec<_> = ts
         .filter_map(|e| match e {
             RepairEntry::Token { tokens, .. } => Some(tokens),
             RepairEntry::String { .. } => None,
@@ -600,41 +533,35 @@ async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap()
     assert!(
         streamed.first() == Some(&Vec::new()) && streamed.contains(&ta) && streamed.contains(&tb)
     );
-
-    assert_eq!(
-        stream_strs(
-            prefill
-                .open_repair_stream("glm-5", TreeKind::String)
-                .unwrap()
-        ),
-        vec![String::new()]
-    );
+    let ps = prefill.open_repair_stream("glm-5", ks).unwrap();
+    assert_eq!(stream_strs(ps), vec![String::new()]);
     let se = vec![
-        str_entry("decode-a", &[("http://d0:8000", 1)]),
-        str_entry("decode-b", &[("http://d1:8000", 2)]),
+        str_entry("decode-a", "http://d0:8000", 1),
+        str_entry("decode-b", "http://d1:8000", 2),
     ];
-    assert_eq!(seed(decode.as_ref(), TreeKind::String, se), 2);
+    assert_eq!(seed(decode.as_ref(), ks, se), 2);
     let (bound_id, s) = bound(&handle, None).unwrap();
-    assert_eq!(bound_id, decode.instance_id());
-    assert!(stream_strs(s).contains(&"decode-a".to_string()));
+    assert!(bound_id == decode.instance_id() && stream_strs(s).contains(&"decode-a".to_string()));
     assert_eq!(
         seed1_s(prefill.as_ref(), "prefill-first", "http://p0:8000"),
         1
     );
     let (rid, rs) = bound(&handle, Some(bound_id)).unwrap();
     let rpaths = stream_strs(rs);
-    assert_eq!(rid, decode.instance_id());
-    assert!(rpaths.contains(&"decode-a".into()) && !rpaths.contains(&"prefill-first".into()));
+    assert!(
+        rid == decode.instance_id()
+            && rpaths.contains(&"decode-a".into())
+            && !rpaths.contains(&"prefill-first".into())
+    );
     assert!(bound(&handle, Some(u64::MAX)).is_none());
-
     let (ph, p_pop, d_root) = pd_handle(16, 16);
     d_root.add_worker(dw("http://d0:8000").as_ref());
     assert_eq!(seed1_s(p_pop.as_ref(), "prefill-live", "http://p0:8000"), 1);
     assert!(bound(&ph, Some(d_root.instance_id())).is_none());
     let (fb_id, fb_s) = bound(&ph, None).unwrap();
-    assert_eq!(fb_id, p_pop.instance_id());
-    assert!(stream_strs(fb_s).contains(&"prefill-live".to_string()));
-
+    assert!(
+        fb_id == p_pop.instance_id() && stream_strs(fb_s).contains(&"prefill-live".to_string())
+    );
     let (dh, _, d_sel) = pd_handle(16, 16);
     let (stoks, stext) = ((100..132).collect::<Vec<_>>(), "shared-pd-prefix");
     let (htok, htxt, cached) = (
@@ -648,10 +575,7 @@ async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap()
     );
     for i in 0..24 {
         let u = format!("http://p{i}:8000");
-        assert!(
-            ins_t(&dh, htok, &u)
-                && dh.apply_known_remote_insert("glm-5", TreeKind::String, htxt, &u)
-        );
+        assert!(ins_t(&dh, htok, &u) && dh.apply_known_remote_insert("glm-5", ks, htxt, &u));
     }
     let small = vec![dw("http://d-cold:8000"), dw(cached)];
     assert_eq!(pick(&d_sel, &small, None, Some(stext)), cached);
@@ -664,37 +588,27 @@ async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap()
 
 #[tokio::test]
 async fn heterogeneous_block_sizes_aliases_and_propagation() {
-    use kv_index::hash_token_path;
-
     let (_, p32, h32) = single_handle(32);
     let t48: Vec<u32> = (1..=48).collect();
     let (h48, k32) = (hash_token_path(&t48), hash_token_path(&t48[..32]));
     assert_eq!(seed1_t(&h32, &t48, "http://w0:8000"), 1);
     assert!(ins_t(&h32, h48, "http://w1:8000") && l_tok(&h32, h48).is_none());
-    assert_eq!(
-        urls_tok(&h32, k32),
-        vec!["http://w0:8000", "http://w1:8000"]
-    );
+    assert_eq!(urls_tok(&h32, k32), ["http://w0:8000", "http://w1:8000"]);
     p32.evict_cache(0);
     assert!(!ins_t(&h32, h48, "http://w2:8000"));
-
-    // Coarse prefill alias never suppresses repair for evicted finer/equal decode; >len skips.
     for (p_blk, d_blk, expect_hit) in [(32, 16, false), (32, 32, false), (32, 64, true)] {
         let (pd, _, dec) = pd_handle(p_blk, d_blk);
-        assert_eq!(seed1_t(&pd, &t48, "http://d0:8000"), 2);
-        assert!(ins_t(&pd, h48, "http://d1:8000"));
+        assert!(seed1_t(&pd, &t48, "http://d0:8000") == 2 && ins_t(&pd, h48, "http://d1:8000"));
         dec.evict_cache(0);
         assert_eq!(ins_t(&pd, h48, "http://d2:8000"), expect_hit);
         if p_blk == 32 && d_blk == 16 {
-            assert_eq!(seed1_t(&pd, &t48, "http://d0:8000"), 2);
-            assert!(ins_t(&pd, h48, "http://d3:8000"));
+            assert!(seed1_t(&pd, &t48, "http://d0:8000") == 2 && ins_t(&pd, h48, "http://d3:8000"));
             let urls = urls_tok(dec.as_ref(), h48);
             assert!(
                 urls.contains(&"http://d0:8000".into()) && urls.contains(&"http://d3:8000".into())
             );
         }
     }
-
     let (eh, ep32, _) = pd_handle(32, 16);
     let shared_32: Vec<u32> = (1..=32).collect();
     let hash_32 = hash_token_path(&shared_32);
@@ -702,7 +616,7 @@ async fn heterogeneous_block_sizes_aliases_and_propagation() {
         .map(|i| {
             let mut v = shared_32.clone();
             v.extend(20_000 + i * 16..20_016 + i * 16);
-            tok_entry(v, &[("http://p0:8000", 1)])
+            tok_entry(v, "http://p0:8000", 1)
         })
         .collect();
     let mut target_48 = shared_32.clone();
@@ -712,41 +626,34 @@ async fn heterogeneous_block_sizes_aliases_and_propagation() {
     assert!(!ins_t(ep32.as_ref(), target_h48, "http://p-check:8000"));
     assert!(ins_t(&eh, target_h48, "http://p-new:8000"));
     assert!(urls_tok(ep32.as_ref(), hash_32).contains(&"http://p-new:8000".into()));
-
     let (sh, s16, s64) = pd_handle(16, 64);
-    assert_eq!(seed1_t(s16.as_ref(), &target_48, "http://p0:8000"), 1);
     assert!(
-        ins_t(&sh, target_h48, "http://p1:8000")
-            && s64.open_repair_stream("glm-5", TreeKind::Token).is_none()
+        seed1_t(s16.as_ref(), &target_48, "http://p0:8000") == 1
+            && ins_t(&sh, target_h48, "http://p1:8000")
     );
-
+    assert!(s64.open_repair_stream("glm-5", TreeKind::Token).is_none());
     let (ah, ap, ad) = pd_handle(16, 16);
     let mut ext_48 = shared_32.clone();
     ext_48.extend(500..516);
-    assert_eq!(seed1_t(ad.as_ref(), &shared_32, "http://d-cached:8000"), 1);
-    assert_eq!(seed1_t(ap.as_ref(), &ext_48, "http://p0:8000"), 1);
-    assert!(ins_t(&ah, hash_token_path(&ext_48), "http://p1:8000"));
-    let workers = vec![dw("http://d-cold:8000"), dw("http://d-cached:8000")];
-    assert_eq!(
-        pick(&ad, &workers, Some(&ext_48), None),
-        "http://d-cached:8000"
+    let dc = "http://d-cached:8000";
+    assert!(
+        seed1_t(ad.as_ref(), &shared_32, dc) == 1
+            && seed1_t(ap.as_ref(), &ext_48, "http://p0:8000") == 1
     );
+    assert!(ins_t(&ah, hash_token_path(&ext_48), "http://p1:8000"));
+    let workers = vec![dw("http://d-cold:8000"), dw(dc)];
+    assert_eq!(pick(&ad, &workers, Some(&ext_48), None), dc);
 }
 
 #[tokio::test]
 async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
-    use kv_index::hash_token_path;
-    use openai_protocol::common::CachePartition;
-
-    use crate::policies::{CacheNamespace, LoadBalancingPolicy};
-
     let (handle, p16, d32) = pd_handle(16, 32);
-    let ns = CacheNamespace::derive(&CachePartition {
+    let part = CachePartition {
         cache_salt: Some("tenant-a"),
         extra_key: None,
         lora_path: None,
-    })
-    .unwrap();
+    };
+    let ns = CacheNamespace::derive(&part).unwrap();
     let prompt_32: Vec<u32> = (100..132).collect();
     let (keyed_16, keyed_32) = (
         ns.prefixed_tokens(&prompt_32, 16),
@@ -766,25 +673,21 @@ async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
     };
     assert_eq!(w[d32.select_worker(&w, &info).unwrap()].url(), dc);
     let (mh, mp64, md16) = pd_handle(64, 16);
-    assert_eq!(seed1_t(&mh, &keyed_32, "http://w0:8000"), 2);
+    assert!(seed1_t(&mh, &keyed_32, "http://w0:8000") == 2 && ins_t(&mh, h32, "http://w1:8000"));
     assert!(l_tok(md16.as_ref(), h16).is_some() && l_tok(mp64.as_ref(), h32).is_none());
-    assert!(ins_t(&mh, h32, "http://w1:8000"));
-    assert_eq!(
-        urls_tok(md16.as_ref(), h16),
-        vec!["http://w0:8000", "http://w1:8000"]
-    );
-
+    let u16 = urls_tok(md16.as_ref(), h16);
+    assert_eq!(u16, ["http://w0:8000", "http://w1:8000"]);
     let marker_only = ns.prefixed_tokens(&[], 16);
     let (lh, _, _) = pd_handle(16, 32);
-    assert_eq!(seed1_t(&lh, &marker_only, "http://w0:8000"), 2);
-    assert!(ins_t(&lh, hash_token_path(&marker_only), "http://w1:8000"));
+    assert!(
+        seed1_t(&lh, &marker_only, "http://w0:8000") == 2
+            && ins_t(&lh, hash_token_path(&marker_only), "http://w1:8000")
+    );
     let short_keyed = ns.prefixed_tokens(&(700..716).collect::<Vec<_>>(), 16);
     let short_h = hash_token_path(&short_keyed);
     let (reg, _, ch) = single_handle(32);
-    let chk = |u, expect_n| {
-        assert!(!ins_t(&ch, short_h, u));
-        assert_eq!(seed1_t(&ch, &short_keyed, u), expect_n);
-    };
+    let chk =
+        |u, expect_n| assert!(!ins_t(&ch, short_h, u) && seed1_t(&ch, &short_keyed, u) == expect_n);
     chk("http://w0:8000", 1);
     assert!(ins_t(&ch, short_h, "http://w1:8000"));
     let new_d16 = mk_ca(16);
@@ -795,7 +698,7 @@ async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
     let cap = MAX_CACHED_TOKEN_PROMPT_LENS;
     let prompt = |i| (10_000 + (i as u32) * 16..10_016 + (i as u32) * 16).collect::<Vec<_>>();
     let bulk: Vec<_> = (0..=cap)
-        .map(|i| tok_entry(prompt(i), &[("http://w0:8000", 1)]))
+        .map(|i| tok_entry(prompt(i), "http://w0:8000", 1))
         .collect();
     let (p0, p_last) = (prompt(0), prompt(cap));
     let (h0, h_last) = (hash_token_path(&p0), hash_token_path(&p_last));
