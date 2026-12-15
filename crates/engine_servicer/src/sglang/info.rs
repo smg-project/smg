@@ -14,7 +14,7 @@ use tonic::Status;
 use super::{embed, generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries, rank_entry, RankFigures},
+    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures},
     proto_json::{insert_capacity, struct_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
@@ -248,8 +248,8 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
     let client = state.shared.engine()?;
     let kv_capacity = state.shared.kv_capacity_tokens();
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
-    let (loads, aggregate) = rank_entries(
-        client.get_loads().loads,
+    let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
+        client.get_loads(),
         kv_capacity,
         ranks,
         dp_rank,
@@ -272,6 +272,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
         dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
         loads,
         aggregate: Some(aggregate),
+        dp_rank_count_verified,
     })
 }
 
@@ -280,10 +281,13 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
 /// rank's estimate only, for the record the relay attaches to every batch
 /// and tick. `None` names the answer's first entry, rank 0 (a connected
 /// engine makes it a rank); a rank past the connected ones has no entry.
-pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<sg::SchedulerLoad> {
+pub(super) fn rank_load_with_status(
+    state: &State,
+    dp_rank: Option<i32>,
+) -> Option<(sg::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
     let kv_capacity = state.shared.kv_capacity_tokens();
-    rank_entry(
+    rank_entry_with_status(
         |index| client.rank_load(index),
         kv_capacity,
         state.shared.rank_count(state.model.data_parallel_size),

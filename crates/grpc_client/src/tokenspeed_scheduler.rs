@@ -518,6 +518,7 @@ impl From<tokenspeed_proto::GetLoadsResponse> for openai_protocol::worker::Worke
             loads: resp.loads.into_iter().map(Into::into).collect(),
             aggregate,
             sampled_at: None,
+            dp_rank_count_unverified: !resp.dp_rank_count_verified,
         }
     }
 }
@@ -702,9 +703,11 @@ mod load_conversion_tests {
                 avg_throughput: 105.25,
                 avg_utilization: 0.5,
             }),
+            dp_rank_count_verified: true,
         };
 
         let converted = openai_protocol::worker::WorkerLoadResponse::from(response);
+        assert!(!converted.dp_rank_count_unverified);
         assert_eq!(converted.timestamp, "2026-08-09T12:34:56Z");
         assert_eq!(converted.version, "dsv4-engine/0.1.0");
         let load = &converted.loads[0];

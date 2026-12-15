@@ -895,13 +895,16 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         loads = [convert_loads_to_protobuf(r) for r in results]
 
-        return sglang_scheduler_pb2.GetLoadsResponse(
+        response = sglang_scheduler_pb2.GetLoadsResponse(
             timestamp=datetime.now(timezone.utc).isoformat(),
             version=sglang.__version__,
-            dp_rank_count=len(loads),
+            dp_rank_count=1 if dp_rank is not None else self._rank_count(),
             loads=loads,
             aggregate=_compute_aggregate_protobuf(loads),
         )
+        if "dp_rank_count_verified" in response.DESCRIPTOR.fields_by_name:
+            response.dp_rank_count_verified = True
+        return response
 
     async def FlushCache(
         self,
@@ -1081,7 +1084,10 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         scheduler's published snapshot as ``GetLoads`` reports it, read for
         every batch and heartbeat; ``None`` while none is published. A read
         that raises is the recorder's to report."""
-        return load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
+        record = load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
+        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = max(1, self._rank_count())
+        return record
 
     def _handle_epd_disaggregation_encode_request(
         self,

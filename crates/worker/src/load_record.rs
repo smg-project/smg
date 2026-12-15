@@ -173,6 +173,11 @@ impl LoadRecord for common::EngineLoad {
     fn prefill_pending(&self) -> Option<u64> {
         self.prefill_pending_tokens.map(u64::from)
     }
+
+    #[inline]
+    fn dp_rank_count(&self) -> Option<u32> {
+        self.dp_rank_count
+    }
 }
 
 #[cfg(test)]

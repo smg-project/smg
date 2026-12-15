@@ -634,6 +634,10 @@ message GetLoadsResponse {
 
   // Aggregate metrics across all DP ranks
   AggregateMetrics aggregate = 5;
+
+  // True when `dp_rank_count` states the servicer's managed rank width over
+  // real snapshots rather than a legacy `len(loads)` or placeholder rows.
+  bool dp_rank_count_verified = 6;
 }
 
 message SchedulerLoad {

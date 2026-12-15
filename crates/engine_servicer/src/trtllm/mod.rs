@@ -161,9 +161,12 @@ pub struct TrtllmServicerConfig {
 /// zero-filled before its first load tail; a rank past the connected ones
 /// gets no record (`info::rank_load`).
 impl RankLoads for State {
-    fn rank_load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
-        let load = info::rank_load(self, dp_rank)?;
-        Some(record_with_queue(&load, load.num_waiting_uncached_tokens))
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)> {
+        let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
+        Some((
+            record_with_queue(&load, load.num_waiting_uncached_tokens),
+            reported,
+        ))
     }
 
     fn engine_link(&self) -> &EngineLink {

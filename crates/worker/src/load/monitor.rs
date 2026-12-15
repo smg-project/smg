@@ -695,7 +695,10 @@ impl PushedFile {
             pushed_expected_dp_ranks(pusher).max(polled_expected)
         };
         Self {
-            report: WorkerLoadResponse::default(),
+            report: WorkerLoadResponse {
+                dp_rank_count_unverified: true,
+                ..WorkerLoadResponse::default()
+            },
             expected_dp_ranks,
             pusher: Arc::clone(pusher),
             next_completion: 0,
@@ -2834,14 +2837,17 @@ impl<G: Generation> WorkerMonitor<G> {
         if !answer.ranks_are_dp_ranks() {
             return None;
         }
+        let rows_untrusted = answer.rows_are_untrusted();
         let rank = i32::try_from(rank).ok()?;
         let mut of_rank = answer.loads.iter().filter(|load| load.dp_rank == rank);
         let mut loads = vec![of_rank.next()?.clone()];
         loads.extend(of_rank.cloned());
+        let single_unique = loads.len() == 1;
         Some(WorkerLoadResponse {
             timestamp: answer.timestamp.clone(),
             version: answer.version.clone(),
-            dp_rank_count: i32::try_from(loads.len()).ok()?,
+            dp_rank_count: 1,
+            dp_rank_count_unverified: rows_untrusted || !single_unique,
             loads,
             aggregate: None,
             sampled_at: answer.sampled_at,
@@ -3317,11 +3323,14 @@ impl<G: Generation> WorkerMonitor<G> {
             // never mistake a truncated report for a full listing.
             if let Some(answer) = report {
                 let one_engine = answer.ranks_are_dp_ranks();
-                value_bounds::bound_ranks(&mut answer.loads, member.dp_rank(), one_engine);
+                let left =
+                    value_bounds::bound_ranks(&mut answer.loads, member.dp_rank(), one_engine);
                 if member.dp_rank().is_some() {
                     // `for_dp_rank` counted the scoped rows, a repeated one
                     // among them: a pinned member's count is its rows kept.
                     answer.dp_rank_count = i32::try_from(answer.loads.len()).unwrap_or(i32::MAX);
+                } else if one_engine && left != 0 {
+                    answer.dp_rank_count_unverified = true;
                 }
             }
             let dropped: usize = report
@@ -5203,6 +5212,11 @@ mod native_loads_tests {
         assert_eq!(
             (polled.loads.len(), polled.dp_rank_count, pushed.len()),
             (64, 65, 64)
+        );
+        assert_eq!(
+            polled.verified_dp_rank_count(),
+            None,
+            "truncating rank 64 must not certify the remaining 64 rows as a complete total"
         );
         assert_eq!((last(&polled.loads), last(pushed)), (Some(63), Some(63)));
         assert_eq!((kept.loads.len(), kept.dp_rank_count), (1, 1));

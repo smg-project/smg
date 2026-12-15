@@ -516,6 +516,10 @@ message GetLoadsResponse {
 
   // Per-DP-rank load metrics.
   repeated SchedulerLoad loads = 4;
+
+  // True when `dp_rank_count` states the servicer's managed rank width over
+  // real snapshots rather than a legacy `len(loads)` or placeholder rows.
+  bool dp_rank_count_verified = 5;
 }
 
 // One rank's load, field for field the vLLM service's SchedulerLoad so the

@@ -2227,17 +2227,16 @@ impl ZmqEngineClient {
     /// engine's index.
     pub fn get_loads(&self) -> WorkerLoadResponse {
         let engines = self.engines();
-        let expected_ranks = engines
-            .iter()
-            .filter(|engine| engine.engine_id.engine_index().is_some())
-            .count();
+        let expected = self.engine_count();
         let loads: Vec<SchedulerLoadSnapshot> = engines
             .iter()
             .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
             .collect();
+        let all_covered = expected > 0 && loads.len() == expected;
         WorkerLoadResponse {
             timestamp: String::new(),
-            dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
+            dp_rank_count: i32::try_from(expected.max(loads.len())).unwrap_or(i32::MAX),
+            dp_rank_count_unverified: !all_covered,
             loads,
             ..Default::default()
         }
@@ -2254,13 +2253,22 @@ impl ZmqEngineClient {
         };
         // The rank table was read off the engines of this connection: every
         // index it holds is a connected engine's.
-        let expected_ranks = self.meta.tokenspeed.ranks.len();
+        let expected = self.engine_count();
+        let expected_ranks = self.meta.tokenspeed.ranks.len().max(expected);
         let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
             self.reported_load(index)
         });
+        let all_covered = expected > 0
+            && self.meta.tokenspeed.ranks.len() == expected
+            && loads.len() == expected
+            && loads
+                .iter()
+                .enumerate()
+                .all(|(rank, row)| i32::try_from(rank) == Ok(row.dp_rank));
         WorkerLoadResponse {
             timestamp: String::new(),
             dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
+            dp_rank_count_unverified: !all_covered,
             loads,
             ..Default::default()
         }
@@ -2280,6 +2288,47 @@ impl ZmqEngineClient {
             })
             .then(|| self.reported_load(dp_rank))
             .flatten()
+    }
+
+    /// Resolve a handshake DP rank to its connected engine index (through
+    /// TokenSpeed's handshake rank table when running on TokenSpeed).
+    fn engine_index_of_rank(&self, dp_rank: u32) -> Option<u32> {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return Some(dp_rank);
+        };
+        self.meta.tokenspeed.ranks.index_of(dp_rank)
+    }
+
+    /// One connected rank's entry of [`get_loads_by_rank`](Self::get_loads_by_rank),
+    /// numbered by the rank a pin reaches (for TokenSpeed, resolved through the
+    /// handshake rank table rather than raw engine index).
+    pub fn rank_load_by_rank(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return self.rank_load(dp_rank);
+        };
+        let index = self.engine_index_of_rank(dp_rank)?;
+        let mut load = self.reported_load(index)?;
+        load.dp_rank = i32::try_from(dp_rank).ok()?;
+        Some(load)
+    }
+
+    /// Raw engine load for `dp_rank`, resolved through TokenSpeed's handshake
+    /// rank table when running on TokenSpeed and by engine index otherwise.
+    pub fn engine_load_by_rank(&self, dp_rank: u32) -> Option<EngineLoad> {
+        self.engine_load(self.engine_index_of_rank(dp_rank)?)
+    }
+
+    /// Handshake DP rank for `engine_index`: resolves TokenSpeed's handshake
+    /// rank table when running on TokenSpeed and returns `Some(engine_index)`
+    /// otherwise.
+    pub fn rank_of_engine(&self, engine_index: u32) -> Option<u32> {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return Some(engine_index);
+        };
+        (0..self.meta.tokenspeed.ranks.len()).find_map(|rank| {
+            let rank = u32::try_from(rank).ok()?;
+            (self.meta.tokenspeed.ranks.index_of(rank) == Some(engine_index)).then_some(rank)
+        })
     }
 
     /// The entry of the engine at `engine_index`, `None` until it has
@@ -3836,6 +3885,12 @@ mod tests {
                 futures::future::join_all(ranks),
             );
             let client = client.expect("adapter connect");
+            assert_eq!(
+                client.get_loads().dp_rank_count,
+                i32::try_from(count).unwrap()
+            );
+            assert_eq!(client.get_loads().verified_dp_rank_count(), None);
+            assert_eq!(client.get_loads_by_rank().verified_dp_rank_count(), None);
             // Every engine reports a load that names it.
             let mut engines: Vec<MockEngine> = engines
                 .into_iter()
@@ -3864,6 +3919,7 @@ mod tests {
             let running_of = |index: u32| i32::try_from(index).unwrap() + 1;
             let entries = |read: WorkerLoadResponse| -> Vec<(i32, i32)> {
                 assert_eq!(read.dp_rank_count, i32::try_from(count).unwrap());
+                assert_eq!(read.verified_dp_rank_count(), Some(count));
                 read.loads
                     .iter()
                     .map(|load| (load.dp_rank, load.num_running_reqs))
