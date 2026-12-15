@@ -5469,6 +5469,73 @@ mod native_loads_tests {
             (1, 1, true),
             "pinned rank worker must ignore managed dp_rank_count=2 and publish 1/1"
         );
+        // 4 -> 2 transition with retained sibling rank 3 must keep `[0, 3]` partial
+        // (`!lists_every_rank()`) until rank 3 departs or is refreshed, whether
+        // rank 3 pushed `Some(4)` (`2/4`) or a `Some(0)` placeholder (`2/3`).
+        for (url, rank3_width, expected_count) in [
+            ("grpc://advertised-4to2.invalid:9000", 4, 4),
+            ("grpc://advertised-4to2-placeholder.invalid:9000", 0, 3),
+        ] {
+            let unpinned_4to2 = reg_worker(&registry, url, |b| b);
+            for (rank, width) in [(0, 4), (3, rank3_width), (0, 2)] {
+                monitor.apply_pushed_load(
+                    &unpinned_4to2,
+                    rank,
+                    &crate::common_proto::EngineLoad {
+                        running_requests: 1,
+                        dp_rank_count: Some(width),
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                );
+            }
+            monitor.flush_pushed();
+            let partial_4to2 = monitor
+                .load_state
+                .snapshot()
+                .get(unpinned_4to2.url())
+                .expect("published 4->2 partial push")
+                .clone();
+            assert_eq!(
+                (
+                    partial_4to2.loads.len(),
+                    partial_4to2.dp_rank_count,
+                    partial_4to2.lists_every_rank()
+                ),
+                (2, expected_count, false),
+                "{url}: retained rank 3 must keep [0, 3] partial after rank 0 shrinks to 2"
+            );
+        }
+
+        // A placeholder-only `Some(0)` push before any positive width arrives must
+        // stay partial (`1/2`, `!lists_every_rank()`) rather than publishing `1/1`.
+        let placeholder_only = reg_worker(&registry, "grpc://placeholder-only.invalid:9000", |b| b);
+        monitor.apply_pushed_load(
+            &placeholder_only,
+            1,
+            &crate::common_proto::EngineLoad {
+                running_requests: 0,
+                dp_rank_count: Some(0),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let ph_pub = monitor
+            .load_state
+            .snapshot()
+            .get(placeholder_only.url())
+            .expect("published placeholder-only push")
+            .clone();
+        assert_eq!(
+            (
+                ph_pub.loads.len(),
+                ph_pub.dp_rank_count,
+                ph_pub.lists_every_rank()
+            ),
+            (1, 2, false),
+            "placeholder-only Some(0) push must stay partial (1/2) before any positive width arrives"
+        );
 
         // Duplicate-only removal (no out-of-range rank) must also invalidate verification.
         let mut dup_only = host_answer(2);
@@ -8458,7 +8525,8 @@ mod native_loads_tests {
             (4, 4, true)
         );
 
-        // Multi-frontend vLLM ignores cluster-wide `dp_size` so 2-of-4 frontends report complete.
+        // Multi-frontend vLLM ignores cluster-wide `dp_size` so 2-of-4 frontends report complete,
+        // including when records stamp `dp_rank_count = Some(2)` on global ranks `[2, 3]`.
         for (url, ranks) in [
             ("grpc://vllm-a.invalid:50051", [0, 1]),
             ("grpc://vllm-b.invalid:50051", [2, 3]),
@@ -8474,6 +8542,40 @@ mod native_loads_tests {
                 "{url}"
             );
         }
+        let fe_b_stamped = reg_worker(&reg, "grpc://vllm-b-stamped.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .discovered_labels(dp4())
+        });
+        let stamped_two = crate::common_proto::EngineLoad {
+            running_requests: 1,
+            dp_rank_count: Some(2),
+            ..Default::default()
+        };
+        mon.apply_pushed_load(&fe_b_stamped, 2, &stamped_two, t0);
+        mon.flush_pushed();
+        assert_eq!(
+            shape(
+                mon.load_state
+                    .snapshot()
+                    .get(fe_b_stamped.url())
+                    .expect("first rank on stamped multi-frontend vLLM")
+            ),
+            (1, 2, false),
+            "first global rank 2 advertising dp_rank_count=2 stays 1/2"
+        );
+        mon.apply_pushed_load(&fe_b_stamped, 3, &stamped_two, t0);
+        mon.flush_pushed();
+        assert_eq!(
+            shape(
+                mon.load_state
+                    .snapshot()
+                    .get(fe_b_stamped.url())
+                    .expect("both ranks on stamped multi-frontend vLLM")
+            ),
+            (2, 2, true),
+            "global ranks [2, 3] advertising dp_rank_count=2 must publish 2/2, not 2/4"
+        );
 
         // Verified `zmq_engine_group(4)` survives short 1-row poll; absolute-token short poll is floored.
         let v4 = reg_worker(&reg, "grpc://vllm-4.invalid:50051", |b| {
@@ -8748,6 +8850,114 @@ mod native_loads_tests {
                 t0 + Duration::from_secs(2)
             )),
             (2, 4, false)
+        );
+
+        // Single-row pushed width survives an incomplete zero-capacity 1/1 fallback
+        // poll, while a complete profiled poll clears or drops superseded widths.
+        let width_rec = |n| crate::common_proto::EngineLoad {
+            running_requests: 1,
+            dp_rank_count: Some(n),
+            ..Default::default()
+        };
+        let single_zcap = reg_worker(&reg, "grpc://pushed-single-zcap.invalid:50051", vllm);
+        mon.apply_pushed_load(&single_zcap, 0, &width_rec(4), t0);
+        mon.flush_pushed();
+        let mut single_eng = vec![(Arc::clone(&single_zcap), Some(dp_poll(1, &[0], 0)))];
+        let _ = mon.reconcile_engine(&mut single_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(single_eng[0].1.as_ref().unwrap()),
+            (1, 4, false),
+            "zero-capacity 1/1 poll must preserve rank 0's pushed width 4"
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &single_zcap,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (1, 4, false),
+            "subsequent push after zero-capacity 1/1 poll must retain pushed width 4"
+        );
+
+        let pushed_4to2 = reg_worker(&reg, "grpc://pushed-4to2.invalid:50051", vllm);
+        for (rank, n) in [(0, 4), (3, 0), (0, 2)] {
+            mon.apply_pushed_load(&pushed_4to2, rank, &width_rec(n), t0);
+        }
+        mon.flush_pushed();
+        let _ = mon.apply_polled_load(
+            pushed_4to2.url(),
+            &dp_poll(2, &[0, 1], 1000),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &pushed_4to2,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (1, 2, false),
+            "complete poll dropping rank 3 removes its width-4 floor"
+        );
+
+        let pushed_2to1 = reg_worker(&reg, "grpc://pushed-2to1.invalid:50051", vllm);
+        mon.apply_pushed_load(&pushed_2to1, 0, &width_rec(2), t0);
+        mon.flush_pushed();
+        let _ = mon.apply_polled_load(
+            pushed_2to1.url(),
+            &dp_poll(1, &[0], 1000),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &pushed_2to1,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (1, 1, true),
+            "complete poll confirming 1 rank clears rank 0's pushed width 2"
+        );
+
+        // Merging a zero-capacity `[0, 1]` poll with an unpublished `Some(0)`
+        // placeholder rank 3 produces `[0, 1, 3]` and must floor to `3/4`
+        // (`!lists_every_rank()`) using the outgoing report's row count.
+        let merged_ph = reg_worker(&reg, "grpc://merged-placeholder.invalid:50051", vllm);
+        mon.apply_pushed_load(&merged_ph, 0, &width_rec(2), t0);
+        mon.flush_pushed();
+        mon.apply_pushed_load(&merged_ph, 3, &width_rec(0), t0 + Duration::from_secs(1));
+        let mut merged_ph_eng = vec![(Arc::clone(&merged_ph), Some(dp_poll(2, &[0, 1], 0)))];
+        let _ = mon.reconcile_engine(&mut merged_ph_eng, t0 + Duration::from_secs(1));
+        let merged_ph_out = merged_ph_eng[0].1.as_ref().unwrap();
+        assert_eq!(
+            shape(merged_ph_out),
+            (3, 4, false),
+            "merged poll carrying a Some(0) placeholder must stay partial (3/4)"
+        );
+
+        // A verified zero-capacity `[0, 1]` poll superseding a `Some(0)` placeholder
+        // clears the placeholder flag so the verified `2/2` poll stays verified `2/2`.
+        let verified_zcap = reg_worker(&reg, "grpc://verified-zcap-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&verified_zcap, 0, &width_rec(0), t0);
+        mon.apply_pushed_load(&verified_zcap, 1, &width_rec(2), t0);
+        mon.flush_pushed();
+        let mut verified_zcap_eng =
+            vec![(Arc::clone(&verified_zcap), Some(dp_poll(2, &[0, 1], 0)))];
+        let _ = mon.reconcile_engine(&mut verified_zcap_eng, t0 + Duration::from_secs(1));
+        let verified_zcap_out = verified_zcap_eng[0].1.as_ref().unwrap();
+        assert_eq!(
+            shape(verified_zcap_out),
+            (2, 2, true),
+            "verified zero-capacity [0, 1] poll clears superseded placeholder flag"
+        );
+        assert_eq!(
+            verified_zcap_out.verified_dp_rank_count(),
+            Some(2),
+            "verified zero-capacity [0, 1] poll remains verified after clearing placeholder"
         );
     }
 
