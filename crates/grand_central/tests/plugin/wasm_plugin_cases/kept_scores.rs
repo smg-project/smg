@@ -73,7 +73,6 @@ fn a_kept_row_the_guest_names_leads_over_finite_scores() {
 }
 
 #[test]
-#[ignore = "finding: a kept row scored NaN by a host's scorer makes a wasm pick of it invalid"]
 fn a_kept_row_scored_not_a_number_is_still_a_permitted_pick() {
     let plugin = load(
         &runtime(),

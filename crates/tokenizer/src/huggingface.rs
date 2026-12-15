@@ -50,7 +50,7 @@ use crate::{
     encode_path::{self, EncodePath},
     encoders::{
         deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header, glm53, inkling2,
-        marks, PromptSegment, RendererProfile, TemplateAnswers,
+        marks, tool_results_in_call_order, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
@@ -60,7 +60,7 @@ use crate::{
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
         Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
-        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
+        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
     unigram::UnigramEncoder,
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -4296,6 +4296,13 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         crate::chat_template::rendered_message_order(roles, rewrites, media_in_text)
     }
 
+    fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+        match self.renderer {
+            Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => tool_results_in_call_order(turns),
+            _ => None,
+        }
+    }
+
     fn thinking_toggle(&self) -> ThinkingToggle {
         self.template_answers().thinking_toggle()
     }
@@ -4325,6 +4332,10 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     fn renderer_capabilities(&self) -> RendererCapabilities {
         self.template_answers()
             .renderer_capabilities(self.media_handling)
+    }
+
+    fn messages_thinking_overrides_effort(&self) -> bool {
+        matches!(self.renderer, Renderer::DeepseekV41(_))
     }
 
     fn native_thinking_mode(
