@@ -28,6 +28,7 @@ fn seen() -> Seen {
         metrics: metrics::parse(
             "smg_worker_requests_total{worker=\"http://w1\"} 18\nsmg_worker_requests_total{worker=\"http://w2\"} 2\n",
         ),
+        ..Seen::default()
     }
 }
 

@@ -1,0 +1,11 @@
+# Requests go to two workers in turn, among those under the host's
+# overload thresholds. Shedding stays off: a request that finds both over
+# them falls back to the turn.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default

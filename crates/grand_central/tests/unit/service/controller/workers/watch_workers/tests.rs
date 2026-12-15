@@ -64,19 +64,16 @@ mod held_watches;
 mod standby_watches;
 
 impl Feed {
-    /// The kept cut, for a case.
     pub(in crate::service::controller) fn kept(&self) -> Option<Arc<StoreCheckpoint>> {
         self.rows.lock().clone()
     }
 }
 
 impl Readers {
-    /// The snapshots' turn, for a case that fills it or holds it.
     pub(in crate::service::controller) fn snapshots(&self) -> &SerialTurn {
         &self.snapshots
     }
 
-    /// The watches `by` holds open.
     fn open_of(&self, by: &Principal) -> usize {
         self.held.lock().get(&by.gateway()).copied().unwrap_or(0)
     }
@@ -85,43 +82,29 @@ impl Readers {
 /// A replica that leads under term 1, its store standing in that term.
 struct Leader {
     store: Arc<MemoryStore>,
-    /// The holder a watch's first copy is cut from. A case writes its
-    /// rows through it, as a registration call does.
+    /// Register through the same holder that supplies the snapshot rows.
     objects: Arc<Objects<Members>>,
     feed: Feed,
     elector: Elector,
     role: watch::Sender<Option<u64>>,
-    /// Who reads it: a table of two principals, and a snapshots' turn
-    /// that no case of this module takes.
     readers: Arc<Readers>,
-    /// What a watch under no term would ask. This replica follows nobody
-    /// and its lag holds no frame, so the answer is the refusal: a watch
-    /// under a term never asks.
+    /// A sync check would fail here. The leader follows nobody and has no frame.
     sync: Arc<Follows>,
 }
 
-/// The identities the kit's two replicas elect under.
 const LEADER: &str = "controller-0@127.0.0.1:1";
 const STANDBY: &str = "controller-1@127.0.0.1:2";
 
-/// What a kit's replica knows of who leads and of its own sync, with
-/// the two writers a case says them through.
+/// Tests set the observed lease and use the sole lag writer to apply or forget a frame
+/// at the head. Readiness reads lag. Only watches still without a term check sync at each step.
 struct Sight {
-    /// The election's sight of the lease, as a case says it.
     standing: watch::Sender<ElectionObservation>,
-    /// The lag's one writer: a case says that a frame of the leader's
-    /// landed at the head, or forgets it as the standby's loop does.
     lag: LagWriter,
-    /// That lag's reader, for a readiness over it.
     lagged: Arc<Lag>,
-    /// Whether the replica follows its leader in sync, as its watches
-    /// under no term ask at each step.
     sync: Arc<Follows>,
 }
 
-/// The sight of the replica `elector` stands for, over `feed`'s log. Its
-/// lag reads synced for `within` behind a frame, and holds none until
-/// its writer says one.
+/// Lag starts without a frame and reads synced for `within` after a frame at the head.
 fn sight(elector: &Elector, feed: &Feed, within: Duration) -> Sight {
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let (id, address) = elector
@@ -146,7 +129,6 @@ fn sight(elector: &Elector, feed: &Feed, within: Duration) -> Sight {
     }
 }
 
-/// The election's sight of a lease that `holder` holds under `term`.
 fn lease_names(holder: &str, term: u64) -> ElectionObservation {
     ElectionObservation {
         holder: holder.to_owned(),
@@ -159,12 +141,9 @@ fn leader() -> Leader {
     leading(journaled_from(&LeasePlace::Process, 0))
 }
 
-/// A replica over a store that takes the lease now: the store enters
-/// term 1 after whatever was written to it before. The candidate is
-/// alone over its lease, so each take of the kit leads at once.
+/// The lone candidate leads immediately. Any existing writes precede term 1.
 fn leading((store, _, feed): (Arc<MemoryStore>, Arc<Log>, Feed)) -> Leader {
-    // A lease no case outlasts: the fence closes when a case lets the
-    // lease go, never by the clock of a held host.
+    // Use a long lease so the test controls fence closure even on a busy host.
     let mut elector = Elector::alone(LEADER, PATIENT).expect("the settings are in order");
     assert_eq!(
         elector.tick(Instant::now()).expect("a tick"),
@@ -207,13 +186,11 @@ impl Leader {
         open(source, &self.readers, &told(by), start, models)
     }
 
-    /// `by`'s open watches read `want` at this instant: a stream's seat
-    /// goes back at its drop itself, with no turn of the runtime.
+    /// Dropping a stream must return its seat without yielding to the runtime.
     fn holds(&self, by: &str, want: usize) {
         assert_eq!(self.readers.open_of(&told(by)), want, "{by}'s watches");
     }
 
-    /// A registration of `facts` through the holder: the row's id.
     fn lays(&self, facts: WorkerFacts) -> WorkerId {
         let laid = self.objects.upsert(&self.store, facts, Registrant::Control);
         laid.expect("a registration").id()
@@ -230,8 +207,7 @@ impl Leader {
         })
     }
 
-    /// A row whose URL alone passes half a page's bytes: it goes alone
-    /// in a snapshot's page.
+    /// Encoding the URL as both key and URL takes over half a page, so two such rows cannot fit.
     fn register_wide(&self, n: usize) -> WorkerId {
         let url = format!("grpc://{n:03}.{}:8000", "u".repeat(PAGE_BYTES / 4));
         self.lays(WorkerFacts {
@@ -249,12 +225,8 @@ impl Leader {
     }
 }
 
-/// A replica that does not lead, over a lease another replica can take:
-/// its applier lands a leader's events on its own store, log and worker
-/// objects. Its candidate held term 1 once and let it go, so its fence is
-/// closed and its next take is term 2, above the term of the kit's leader.
-/// It is synced at its start: its lease names the kit's leader, and a
-/// frame of that leader stands at its head.
+/// Starts synced to the leader with a frame at the head. Releasing term 1 leaves the fence
+/// closed and makes the next take term 2. The observation and lag fields come from `Sight`.
 struct Standby {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -263,21 +235,13 @@ struct Standby {
     elector: Elector,
     role: watch::Sender<Option<u64>>,
     readers: Arc<Readers>,
-    /// The election's sight of the lease, as a case says it.
     standing: watch::Sender<ElectionObservation>,
-    /// The lag's one writer: a case says that a frame of the leader's
-    /// landed at the head, or forgets it as the standby's loop does.
     lag: LagWriter,
-    /// That lag's reader, for a readiness over it.
     lagged: Arc<Lag>,
-    /// Whether this replica follows its leader in sync, as its watches
-    /// ask at each step.
     sync: Arc<Follows>,
 }
 
-/// The bound a kit's standby reads synced under. No case outlasts it:
-/// the sync ends when a case forgets the frame, never by the clock of a
-/// held host.
+/// Long enough for tests to end sync by forgetting a frame without racing the clock.
 const SYNCED: Duration = Duration::from_secs(3600);
 
 fn standby() -> Standby {
@@ -322,9 +286,7 @@ fn standby_within(within: Duration) -> Standby {
 }
 
 impl Standby {
-    /// Applies what `leader`'s log holds after this replica's place, an
-    /// event a batch, as a standby's stream hands them to its applier. A
-    /// standby that applied nothing starts at the leader's first write.
+    /// Start at the leader's first write if this standby has applied nothing. See `lands`.
     fn follows(&self, leader: &Leader) {
         let log = &leader.feed.log;
         let mut place = match self.follower.place() {
@@ -344,8 +306,7 @@ impl Standby {
         }
     }
 
-    /// Applies one entry of a leader's log, in a batch of its own that
-    /// states it as the leader's head.
+    /// Each batch treats its one entry as the leader's head.
     fn lands(&self, entry: &Entry) {
         let batch = proto::ReplicationBatch {
             first_seq: entry.at.seq,
@@ -358,15 +319,13 @@ impl Standby {
         assert_eq!(applied, Ok(()), "{entry:?}");
     }
 
-    /// A watch as a standby admits it: under no term.
     fn watch(&self, start: Start, models: &[&str]) -> Watching {
         let opened = self.opens(self.role.subscribe(), start, models);
         opened.expect("a seat for the watch")
     }
 
-    /// The same, told its replica's role by `role`: the kit's own word,
-    /// or the word of a teller that a case runs. A principal past its
-    /// ceiling of watches is refused.
+    /// Standby watches open without a term. The principal's watch limit applies even when
+    /// a test supplies its own role notifications.
     fn opens(
         &self,
         role: watch::Receiver<Option<u64>>,
@@ -386,8 +345,7 @@ impl Standby {
         open(source, &self.readers, &told("gateway-a"), start, models)
     }
 
-    /// When this standby's sync lapses with no further frame, by one read
-    /// of its lag: none once it has lapsed.
+    /// The deadline without another frame, or `None` if sync has lapsed.
     fn lapse(&self) -> Option<Instant> {
         let read = self.lagged.read(Instant::now());
         read.and_then(|(_, lapse)| lapse.instant())
@@ -405,7 +363,6 @@ impl Wake for Woken {
 }
 
 impl Woken {
-    /// A counting waker, and its count.
     pub(crate) fn waker() -> (Arc<Self>, Waker) {
         let woken = Arc::new(Self::default());
         (Arc::clone(&woken), Waker::from(woken))
@@ -415,8 +372,7 @@ impl Woken {
         self.0.load(Ordering::SeqCst)
     }
 
-    /// The count reads `want` within a bound of the runtime's turns:
-    /// the feed's task wakes the parked streams at its next one.
+    /// Use yields to wait for the feed task's next turn without relying on the clock.
     async fn reads(&self, want: usize) {
         for _ in 0..10_000 {
             if self.wakes() == want {
@@ -427,8 +383,7 @@ impl Woken {
         assert_eq!(self.wakes(), want, "the wakes of the parked stream");
     }
 
-    /// The count passes `seen` within five seconds of the clock: a word
-    /// told at an instant of the clock wakes the parked stream there.
+    /// Use clock time for a wake scheduled at a particular instant.
     async fn passes(&self, seen: usize) {
         let woken = time::timeout(Duration::from_secs(5), async {
             while self.wakes() == seen {
@@ -442,23 +397,19 @@ impl Woken {
     }
 }
 
-/// One poll of `stream` under `waker`: what it has for its watcher at
-/// this instant, with no turn of the runtime.
+/// Poll without yielding to the runtime.
 fn poll(stream: &mut Watching, waker: &Waker) -> Poll<Option<Result<proto::WorkerEvent, Status>>> {
     Pin::new(stream).poll_next(&mut Context::from_waker(waker))
 }
 
-/// A hundred turns of the runtime: every task that could run has run.
-/// A feed's task starts with one wake kept from the writes before its
-/// first watch, and spends it here.
+/// Let the feed task consume any wake saved from writes before the first watch.
 async fn turns() {
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }
 }
 
-/// `stream` has nothing for its watcher at this instant: it parks
-/// `waker` with its feed.
+/// A pending poll parks the waker with the feed.
 fn parks(stream: &mut Watching, waker: &Waker) {
     assert!(
         poll(stream, waker).is_pending(),
@@ -466,7 +417,6 @@ fn parks(stream: &mut Watching, waker: &Waker) {
     );
 }
 
-/// The stream's next event, which the case expects within five seconds.
 async fn next(stream: &mut Watching) -> proto::WorkerEvent {
     time::timeout(Duration::from_secs(5), stream.next())
         .await
@@ -475,8 +425,6 @@ async fn next(stream: &mut Watching) -> proto::WorkerEvent {
         .expect("an event, not a status")
 }
 
-/// The status that ends the stream, which the case expects within five
-/// seconds.
 async fn last_word(stream: &mut Watching) -> Status {
     time::timeout(Duration::from_secs(5), stream.next())
         .await
@@ -545,21 +493,18 @@ fn a_page_is_cut_at_its_bytes_as_well_as_at_its_rows() {
     }
     assert_eq!(paged(&[]), [0], "an empty fleet is one empty page");
     assert_eq!(paged(&vec![row(16); PAGE + 2]), [PAGE, 2]);
-    // Rows past the door's bound of 16,384 bytes: a full page of them
-    // would pass a page's bytes, so the page ends where they fit.
+    // The row limit is 16,384 bytes. Larger rows exercise the page byte limit.
     let fat = row(8_192);
     let framed = message::encoded_len(1, &worker_wire::row(&fat));
     assert!(framed > 16_384 && PAGE * framed > PAGE_BYTES);
     let held = PAGE_BYTES / framed;
     assert_eq!(paged(&vec![fat; PAGE]), [held, PAGE - held]);
-    // A row past a page's bytes goes alone.
     assert_eq!(paged(&[row(16), row(PAGE_BYTES), row(16)]), [1, 1, 1]);
 }
 
 #[tokio::test]
 async fn a_snapshot_is_paged_at_one_place_and_its_last_page_is_marked() {
     let leader = leader();
-    // An empty fleet is one empty page, marked last, at the term's start.
     let mut stream = leader.watch(Start::Snapshot, &[]);
     let page = next(&mut stream).await;
     assert_eq!((page.seq, page.term, page.membership_epoch), (1, 1, 0));
@@ -590,7 +535,6 @@ async fn a_snapshot_is_paged_at_one_place_and_its_last_page_is_marked() {
     };
     assert_eq!((first.workers.len(), first.last), (PAGE, false));
     assert_eq!((second.workers.len(), second.last), (2, true));
-    // Every row of the store once, by registration key.
     let (_, rows) = leader.objects.all_rows(&leader.store);
     let mut keys: Vec<String> = rows.into_iter().map(|row| row.facts.key).collect();
     keys.sort();
@@ -636,8 +580,7 @@ async fn the_tail_tells_every_write_after_the_cut_in_the_logs_order() {
         labels: Some(labels),
         ..WorkerPatch::default()
     };
-    // The status change moved no revision: the patch names the one the
-    // registration gave.
+    // A status change leaves the registration revision valid for the patch.
     let patched = leader.objects.patch(&leader.store, id, patch, 1);
     patched.expect("patched");
     let relabelled = next(&mut stream).await;
@@ -662,8 +605,6 @@ async fn the_tail_tells_every_write_after_the_cut_in_the_logs_order() {
         }))
     );
 
-    // One position a write, in the store's order, under the term; the
-    // epochs are the store's.
     let told = [&cut, &registered, &ready, &relabelled, &removed];
     assert!(told.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
     assert!(told.iter().all(|event| event.term == 1));
@@ -674,16 +615,10 @@ async fn the_tail_tells_every_write_after_the_cut_in_the_logs_order() {
     );
 }
 
-/// A membership entry the wire has no form for is told to no watch. The
-/// store writes none; one that lands is logged once a replica, whatever
-/// the count of streams that read it, and the tail goes on with the
-/// write after it. One that names no row is logged as one that names
-/// one is, and so is one of a later term whose number a restart of the
-/// log left under the last one logged.
+/// Deduplicate warnings per replica by term and sequence, across all streams.
 #[tokio::test]
 async fn a_membership_entry_with_no_wire_form_is_logged_once_and_told_to_no_watch() {
-    // The case's own subscriber keeps this thread's lines, a second one
-    // registered beside it, as in the door's audit case.
+    // Keep a second subscriber registered alongside this thread's capture, as in the audit test.
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -703,9 +638,7 @@ async fn a_membership_entry_with_no_wire_form_is_logged_once_and_told_to_no_watc
     for stream in &mut streams {
         next(stream).await;
     }
-    // Two shapes the store never tells, written here by the journal's
-    // own calls: a removal that names no row at all, and a replacement
-    // that names no row it took out.
+    // The store supplies the old row in both cases. Use the journal to test its absence.
     let journal: &dyn Journal = leader.feed.log.as_ref();
     let logged = || {
         let text = String::from_utf8(lines.0.lock().clone()).expect("the lines as text");
@@ -724,9 +657,7 @@ async fn a_membership_entry_with_no_wire_form_is_logged_once_and_told_to_no_watc
     }
     assert_eq!(logged(), 2, "one line an entry, whatever the streams");
 
-    // The log starts again at a lower number and the store takes a
-    // later term: an entry there is under the last one logged by its
-    // number and past it by its term.
+    // A later term can have a lower sequence after a restart.
     leader
         .feed
         .log
@@ -745,13 +676,7 @@ async fn a_membership_entry_with_no_wire_form_is_logged_once_and_told_to_no_watc
     assert_eq!(logged(), 3, "the entry of the later term");
 }
 
-/// Where the lease lives in the process a term is taken again at each
-/// start, and each run's log starts at a place of its own. A watcher
-/// that resumes at a place of the run before is no reader of this
-/// run's log, whether that place lies under this run's first or ahead
-/// of its head: it is told to start again, and no place holds it. The
-/// kit's leader leads a list that is not unproven. A fresh run's is, and
-/// holds such a watcher for the list's sake: the cases that follow.
+/// This fixture skips `lead_taken`, so the unproven-list hold in `held_watches` cannot apply.
 #[tokio::test]
 async fn a_place_of_the_run_before_is_told_to_start_again() {
     for (earlier, later) in [(1_000, 9_000), (9_000, 1_000)] {
@@ -776,13 +701,10 @@ async fn a_place_of_the_run_before_is_told_to_start_again() {
     }
 }
 
-/// A leader as a controller's fresh run stands, its log starting after
-/// `first`: the replica took its first lead over a store with no row,
-/// which leaves its list unproven.
+/// A first lead over an empty store leaves the list unproven. See `held_watches`.
 fn fresh(first: u64) -> Leader {
     let (store, log, feed) = journaled_from(&LeasePlace::Process, first);
-    // The election's report tells the store a take ahead of its term,
-    // then the opening of its lead.
+    // The store must hear about the take before the term change and before the opening.
     store.lead_taken();
     store.lead_opened(clock());
     leading((store, log, feed))
@@ -793,9 +715,7 @@ fn clock() -> Instant {
     time::Instant::now().into_std()
 }
 
-/// A quarter of the time between two looks of the feed's task. A case
-/// writes and reads at quarters, so that none of its instants is one of
-/// that task's looks.
+/// Offset reads and writes by a quarter of `LOOK` to avoid the feed's timer ticks.
 const QUARTER: Duration = Duration::from_millis(250);
 
 #[tokio::test(start_paused = true)]
@@ -922,17 +842,14 @@ async fn a_resume_at_a_held_place_gets_the_tail_alone_and_any_other_starts_again
 
     let floor = leader.feed.log.floor();
     let lost = [
-        // Another term at the position.
         Position {
             term: held.term + 1,
             ..held
         },
-        // Past the head.
         Position {
             seq: leader.head().seq + 5,
             term: held.term,
         },
-        // No term names a history.
         Position { term: 0, ..held },
     ];
     for place in lost {
@@ -948,8 +865,7 @@ async fn a_resume_at_a_held_place_gets_the_tail_alone_and_any_other_starts_again
         assert!(stream.next().await.is_none(), "one word, then the end");
     }
 
-    // A place written under no term names no history, though the log
-    // has a position there: a store written before its first lease.
+    // Even a logged write before the first lease has no term to identify its history.
     let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let facts = |n: usize| WorkerFacts {
         key: key(n),
@@ -976,8 +892,7 @@ async fn a_watcher_the_ring_let_go_is_told_to_start_again() {
     let id = leader.register(0, 1, "model-a");
     let mut stream = leader.watch(Start::Snapshot, &[]);
     next(&mut stream).await;
-    // The watcher takes nothing while the log turns over more writes
-    // than it retains beyond all the stream can hold.
+    // Exceed both log retention and the stream's buffer while the watcher is idle.
     for flip in 0..WATCHED_EVENTS + 2 * HELD {
         let status = if flip % 2 == 0 {
             WorkerStatus::Ready
@@ -986,7 +901,6 @@ async fn a_watcher_the_ring_let_go_is_told_to_start_again() {
         };
         stand(&leader.objects, &leader.store, id, status);
     }
-    // It takes again: what its channel held, the word, the end.
     let word = loop {
         let event = next(&mut stream).await;
         if !matches!(event.event, Some(Event::Status(_))) {
@@ -1005,7 +919,6 @@ async fn the_word_that_its_replica_left_ends_a_stream_before_the_fence_closes() 
     let leader = leader();
     let mut stream = leader.watch(Start::Snapshot, &[]);
     next(&mut stream).await;
-    // The fence is open still: the word alone ends the stream.
     leader.role.send_replace(None);
     assert_eq!(last_word(&mut stream).await.code(), Code::Aborted);
     assert!(stream.next().await.is_none(), "the end");
@@ -1016,8 +929,7 @@ async fn a_write_that_lands_after_the_fence_closed_is_not_told() {
     let mut leader = leader();
     let mut stream = leader.watch(Start::Snapshot, &[]);
     next(&mut stream).await;
-    // The fence closes and nobody says so. The next write wakes the
-    // stream, which reads the fence before it reads the log.
+    // Without a role notification, the next poll must still check the fence before the log.
     assert!(leader.elector.release().expect("a release"));
     leader.register(0, 1, "model-a");
     assert_eq!(last_word(&mut stream).await.code(), Code::Aborted);
@@ -1029,9 +941,7 @@ async fn a_stream_of_an_earlier_term_is_ended_under_a_later_lead() {
     let mut leader = leader();
     let mut stream = leader.watch(Start::Snapshot, &[]);
     next(&mut stream).await;
-    // The lease is let go and taken again, and nobody says so: the fence
-    // is open, under term 2. The next write wakes the stream, which
-    // reads the fence for its own term and tells nothing of a later one.
+    // Without a role notification the stream must still check the open fence against its own term.
     assert!(leader.elector.release().expect("a release"));
     assert_eq!(
         leader.elector.tick(Instant::now()).expect("a tick"),
@@ -1058,8 +968,6 @@ async fn a_watch_of_one_model_is_told_the_rows_that_serve_it() {
         [mine.0]
     );
 
-    // A write about a row of another model is not told; the next about
-    // its own is.
     for id in [other, mine] {
         stand(&leader.objects, &leader.store, id, WorkerStatus::Ready);
     }
@@ -1069,9 +977,7 @@ async fn a_watch_of_one_model_is_told_the_rows_that_serve_it() {
     };
     assert_eq!(status.worker_id, mine.0);
 
-    // A replacement that takes the row out of the watcher's models
-    // names both rows, and the new incarnation's later writes are not
-    // told.
+    // Only the old row matches here. The watch sees both rows but skips later writes for model-b.
     let moved = leader.register(0, 2, "model-b");
     let replaced = next(&mut stream).await;
     let Some(Event::Replaced(replaced)) = replaced.event else {
@@ -1092,8 +998,7 @@ async fn a_watch_of_one_model_is_told_the_rows_that_serve_it() {
     assert_eq!(row.id, again.0);
 }
 
-/// A status entry names every model its row serves: a watch that asked
-/// for the second of a row's two models is told the row's status.
+/// The status entry carries every model the row serves.
 #[tokio::test]
 async fn a_watch_of_a_rows_second_model_is_told_its_status() {
     let leader = leader();
@@ -1116,8 +1021,7 @@ async fn a_watch_of_a_rows_second_model_is_told_its_status() {
     assert_eq!(status.worker_id, both.0);
 }
 
-/// A stream that is gone gives its slot among the parked streams to
-/// the next: the list is as long as the most watches open at once.
+/// Slot count is bounded by peak concurrent watches.
 #[tokio::test]
 async fn a_stream_that_is_gone_gives_its_slot_to_the_next() {
     let leader = leader();
@@ -1130,10 +1034,6 @@ async fn a_stream_that_is_gone_gives_its_slot_to_the_next() {
     assert_eq!(leader.feed.parked.lock().wakers.len(), WATCHES_MAX);
 }
 
-/// A stream that is gone takes its waker with it, and the slot it gives
-/// back is one stream's: a write behind its leave wakes it no more, and
-/// the two streams that open behind it park apart, from each other and
-/// from the stream that stayed.
 #[tokio::test]
 async fn a_stream_that_is_gone_is_woken_no_more_and_leaves_one_slot() {
     let leader = leader();
@@ -1170,9 +1070,7 @@ async fn a_stream_that_is_gone_is_woken_no_more_and_leaves_one_slot() {
     }
 }
 
-/// A burst past what a read takes, beside a watcher that takes nothing
-/// meanwhile, ends no watch and loses no event: what a stream has not
-/// read waits in the log, and the stream reads on from its place.
+/// The log retains this burst beyond a single read, so the stream can resume at its position.
 #[tokio::test]
 async fn a_burst_beside_a_slow_watcher_ends_no_watch_and_loses_no_event() {
     let leader = leader();
@@ -1195,8 +1093,6 @@ async fn a_burst_beside_a_slow_watcher_ends_no_watch_and_loses_no_event() {
     parks(&mut stream, Waker::noop());
 }
 
-/// The word that its replica left reaches a parked stream with no
-/// write to wake it, and is told ahead of an entry that landed since.
 #[tokio::test]
 async fn the_word_that_its_replica_left_wakes_a_parked_stream_ahead_of_its_next_entry() {
     let leader = leader();
@@ -1205,8 +1101,7 @@ async fn the_word_that_its_replica_left_wakes_a_parked_stream_ahead_of_its_next_
     turns().await;
     let (woken, waker) = Woken::waker();
     parks(&mut stream, &waker);
-    // The fence is open still, and nothing was written: the word alone
-    // wakes the stream, by the feed's task.
+    // With the fence open and no write, only the role notification can trigger this wake.
     leader.role.send_replace(None);
     woken.reads(1).await;
     leader.register(0, 1, "model-a");
@@ -1214,8 +1109,7 @@ async fn the_word_that_its_replica_left_wakes_a_parked_stream_ahead_of_its_next_
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// The bound runs from an event the transport took, never from a park:
-/// a stream that waits on the log is its watcher's fault at no time.
+/// `STALL` runs from delivery of an event and stops when the stream parks.
 #[tokio::test(start_paused = true)]
 async fn a_stream_that_waits_on_the_log_is_not_ended_at_the_bound() {
     let leader = leader();
@@ -1229,7 +1123,6 @@ async fn a_stream_that_waits_on_the_log_is_not_ended_at_the_bound() {
         matches!(told.event, Some(Event::Registered(_))),
         "a registration: {told:?}"
     );
-    // And an event taken just under the bound after the last is told.
     leader.register(1, 1, "model-a");
     time::sleep(STALL - Duration::from_secs(1)).await;
     next(&mut stream).await;
@@ -1245,19 +1138,15 @@ async fn watches_that_start_at_one_place_share_one_cut_and_a_write_ends_it() {
     let cut = kept();
     assert_eq!(cut.at, leader.head());
     assert_eq!((page.seq, page.term), (cut.at.seq, cut.at.term));
-    // A second watch at the same place takes no cut of its own.
     let mut second = leader.watch(Start::Snapshot, &[]);
     assert_eq!(next(&mut second).await, page);
     assert!(Arc::ptr_eq(&cut, &kept()), "the cut is shared");
-    // A cut at the log's head is kept: a watch that starts now shares it.
     leader.feed.let_go();
     assert!(Arc::ptr_eq(&cut, &kept()), "a cut at the head is kept");
-    // A write moves the place, and the tail that tells it lets the
-    // passed cut go: no watch that starts now shares it.
+    // The tail can release a cut once a write moves the head past it.
     leader.register(1, 1, "model-a");
     next(&mut first).await;
     assert!(leader.feed.rows.lock().is_none(), "a passed cut is let go");
-    // The next watch starts from the rows that write left, at its place.
     let mut third = leader.watch(Start::Snapshot, &[]);
     let later = next(&mut third).await;
     assert_eq!(later.seq, leader.head().seq);
@@ -1278,7 +1167,6 @@ async fn the_last_watch_to_leave_lets_the_kept_cut_go() {
         .expect("another principal's seat");
     next(&mut first).await;
     next(&mut second).await;
-    // A watch is still open: the cut stays for one that starts here.
     drop(first);
     leader.holds("gateway-a", 0);
     assert!(leader.feed.rows.lock().is_some(), "a watch is open");
@@ -1287,9 +1175,7 @@ async fn the_last_watch_to_leave_lets_the_kept_cut_go() {
     assert!(leader.feed.rows.lock().is_none(), "the last watch left");
 }
 
-/// The last watch to leave waits for the kept cut's lock, where a stream
-/// that reads behind a write only tries it: the cut goes whoever holds
-/// the lock at that moment.
+/// The last watch must wait to clear the cut. A tail after a write only tries the lock.
 #[tokio::test]
 async fn the_last_watch_to_leave_waits_for_the_kept_cuts_lock() {
     let leader = leader();
@@ -1306,8 +1192,7 @@ async fn the_last_watch_to_leave_waits_for_the_kept_cuts_lock() {
             drop(stream);
             let _ = left.send(());
         });
-        // The thread stands at its drop: a leave that only tried the lock
-        // would be over within the wait that follows.
+        // Signal just before drop so the timeout tests whether drop waits for the lock.
         assert_eq!(goes.recv_timeout(Duration::from_secs(10)), Ok(()));
         let early = leaves.recv_timeout(Duration::from_millis(200));
         drop(held);
@@ -1317,9 +1202,7 @@ async fn the_last_watch_to_leave_waits_for_the_kept_cuts_lock() {
     assert!(leader.feed.rows.lock().is_none(), "the last watch left");
 }
 
-/// A source over another feed than its readers' would keep a cut that
-/// no seat lets go, and a snapshot beside its watch would share none: a
-/// debug build stops at the open.
+/// Mismatched feeds would prevent snapshot sharing and leave a cut no seat releases.
 #[cfg(debug_assertions)]
 #[tokio::test]
 #[should_panic(expected = "the feed its readers were built over")]
@@ -1351,8 +1234,7 @@ async fn a_kept_cut_is_named_by_its_place_with_its_term() {
     let page = next(&mut first).await;
     let kept = leader.head();
     assert_eq!((page.seq, page.term), (kept.seq, kept.term));
-    // A restore leaves the log at the same sequence under another term,
-    // over other rows: the kept cut is not that place's.
+    // A restore can reuse the sequence for different rows under another term.
     leader.register(1, 1, "model-a");
     let restored = Position {
         seq: kept.seq,
@@ -1388,11 +1270,9 @@ async fn a_principal_holds_its_ceiling_of_watches_and_a_dropped_one_gives_its_se
             "this principal holds its ceiling of 4 open watches: end one, then watch again"
         )
     );
-    // Another principal's watches are its own.
     let other = leader
         .watch_as("gateway-b", Start::Snapshot, &[])
         .expect("another principal's seat");
-    // A watcher that leaves gives its seat back, and the next is seated.
     drop(streams.pop());
     leader.holds("gateway-a", WATCHES_MAX - 1);
     let mut again = leader
@@ -1406,7 +1286,6 @@ async fn a_principal_holds_its_ceiling_of_watches_and_a_dropped_one_gives_its_se
 
 #[tokio::test]
 async fn the_table_holds_its_ceiling_of_watching_principals() {
-    // The bed's table holds two principals.
     let leader = leader();
     let first = leader
         .watch_as("gateway-a", Start::Snapshot, &[])
@@ -1424,11 +1303,9 @@ async fn the_table_holds_its_ceiling_of_watching_principals() {
             "this replica holds its ceiling of 2 watching principals: watch again later"
         )
     );
-    // A principal that watches already takes no new row.
     let again = leader
         .watch_as("gateway-a", Start::Snapshot, &[])
         .expect("a seat in a standing row");
-    // A principal's last watch takes its row out with it.
     drop(first);
     leader.holds("gateway-a", 1);
     leader
@@ -1441,16 +1318,12 @@ async fn the_table_holds_its_ceiling_of_watching_principals() {
         .expect("the row given back");
 }
 
-/// A watcher that takes nothing for the bound after an event is ended
-/// with no error, at its stream's next poll, and no writer waited for
-/// it. The seat stays the stream's until its watcher lets it go.
+/// After `STALL` without a poll following an event, the stream ends cleanly on the next poll.
 #[tokio::test(start_paused = true)]
 async fn a_watcher_that_takes_nothing_is_ended_at_its_bound_and_no_writer_waits() {
     let leader = leader();
     let mut stream = leader.watch(Start::Snapshot, &[]);
     next(&mut stream).await;
-    // Twice what a read takes, each write made and done while the
-    // watcher takes nothing.
     for n in 0..2 * HELD {
         leader.register(n, 1, "model-a");
     }
@@ -1464,13 +1337,10 @@ async fn a_watcher_that_takes_nothing_is_ended_at_its_bound_and_no_writer_waits(
         "the stream ended at its bound, with no error"
     );
     leader.holds("gateway-a", 1);
-    // The stream let go gives the seat back.
     drop(stream);
     leader.holds("gateway-a", 0);
 }
 
-/// The events `stream` tells ahead of its last word, counted, and the
-/// word. A stream that tells more than `most` events fails here.
 async fn to_the_last_word(stream: &mut Watching, most: usize) -> (usize, Status) {
     for taken in 0..=most {
         let told = time::timeout(Duration::from_secs(5), stream.next())
@@ -1484,9 +1354,7 @@ async fn to_the_last_word(stream: &mut Watching, most: usize) -> (usize, Status)
     panic!("more than {most} events ahead of the last word");
 }
 
-/// A watcher that takes nothing keeps its stream, and the seat with it,
-/// for as long as it keeps its end: a principal's ceiling of watches is
-/// the ceiling of the streams it leaves unread.
+/// Unread streams still count against the principal's limit even past `STALL`.
 #[tokio::test(start_paused = true)]
 async fn a_stream_left_unread_holds_its_seat_until_its_watcher_lets_it_go() {
     let leader = leader();
@@ -1500,12 +1368,10 @@ async fn a_stream_left_unread_holds_its_seat_until_its_watcher_lets_it_go() {
         leader.register(n, 1, "model-a");
     }
     time::sleep(STALL + Duration::from_secs(1)).await;
-    // Past the bound and unread still: each stream holds its seat.
     let refused = leader
         .watch_as("gateway-a", Start::Snapshot, &[])
         .expect_err("a watch past four streams left unread");
     assert_eq!(refused.code(), Code::ResourceExhausted);
-    // A stream let go gives its seat back.
     drop(streams.pop());
     leader.holds("gateway-a", WATCHES_MAX - 1);
     leader
@@ -1513,9 +1379,7 @@ async fn a_stream_left_unread_holds_its_seat_until_its_watcher_lets_it_go() {
         .expect("the seat given back");
 }
 
-/// The fence is read before each hand-over. A watcher inside a read of
-/// the log is told that its replica stopped leading ahead of the read's
-/// next entry, though that entry was written before the fence closed.
+/// Check the fence before handing over each page or entry, even within one buffered batch.
 #[tokio::test]
 async fn a_batchs_next_entry_is_not_told_after_the_fence_closed() {
     let mut leader = leader();
@@ -1537,8 +1401,6 @@ async fn a_batchs_next_entry_is_not_told_after_the_fence_closed() {
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// And before each page of a snapshot. A row past half a page of bytes
-/// goes alone, so a few rows make as many pages.
 #[tokio::test]
 async fn a_snapshots_next_page_is_not_handed_after_the_fence_closed() {
     let mut leader = leader();
@@ -1555,8 +1417,6 @@ async fn a_snapshots_next_page_is_not_handed_after_the_fence_closed() {
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// A watch whose term ended between its admission and its stream's
-/// first poll is sent no snapshot, and no cut is taken for it.
 #[tokio::test]
 async fn a_watch_whose_term_ended_before_its_start_is_sent_no_snapshot() {
     let mut leader = leader();
@@ -1568,8 +1428,6 @@ async fn a_watch_whose_term_ended_before_its_start_is_sent_no_snapshot() {
     assert!(leader.feed.rows.lock().is_none(), "no cut was taken for it");
 }
 
-/// The word that its replica left is told ahead of an entry in hand:
-/// the read's next entry is not told.
 #[tokio::test]
 async fn the_word_that_its_replica_left_is_told_ahead_of_an_entry_in_hand() {
     let leader = leader();
@@ -1579,7 +1437,6 @@ async fn the_word_that_its_replica_left_is_told_ahead_of_an_entry_in_hand() {
     for n in 0..written {
         leader.register(n, 1, "model-a");
     }
-    // One of the eight is taken: seven are in hand.
     next(&mut stream).await;
     // The fence is open still: the word alone ends the stream.
     leader.role.send_replace(None);
@@ -1589,19 +1446,13 @@ async fn the_word_that_its_replica_left_is_told_ahead_of_an_entry_in_hand() {
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// The last word waits on its watcher as an event does, and no longer:
-/// a watcher that takes nothing for [`STALL`] is ended with no error at
-/// its next poll, though the word that its replica left was told
-/// meanwhile. The bound is read ahead of the word, and the word is not
-/// told.
+/// The poll checks `STALL` before the role change, which otherwise precedes even buffered entries.
 #[tokio::test(start_paused = true)]
 async fn the_last_word_waits_on_a_watcher_that_takes_nothing_to_its_bound_and_no_longer() {
     let leader = leader();
     let mut stream = leader.watch(Start::Snapshot, &[]);
     next(&mut stream).await;
     leader.register(0, 1, "model-a");
-    // The word is told while the watcher takes nothing, the fence open
-    // still.
     leader.role.send_replace(None);
     time::sleep(STALL + Duration::from_secs(1)).await;
     assert!(
@@ -1610,9 +1461,6 @@ async fn the_last_word_waits_on_a_watcher_that_takes_nothing_to_its_bound_and_no
     );
 }
 
-/// A watcher that comes back inside [`STALL`] is told the word that its
-/// replica left at that poll, ahead of every entry the log holds for
-/// it: the word waits behind nothing.
 #[tokio::test(start_paused = true)]
 async fn the_last_word_is_told_to_a_watcher_that_comes_back_inside_its_bound() {
     let leader = leader();
@@ -1622,8 +1470,6 @@ async fn the_last_word_is_told_to_a_watcher_that_comes_back_inside_its_bound() {
     for n in 0..written {
         leader.register(n, 1, "model-a");
     }
-    // The word is told while the watcher takes nothing, the fence open
-    // still.
     leader.role.send_replace(None);
     time::sleep(STALL / 2).await;
     let (taken, word) = to_the_last_word(&mut stream, written).await;
@@ -1632,8 +1478,6 @@ async fn the_last_word_is_told_to_a_watcher_that_comes_back_inside_its_bound() {
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// A tail that lets the kept cut go waits behind no watch that holds
-/// the lock for its cut: the lock is tried.
 #[test]
 fn a_tail_waits_behind_no_watch_that_takes_its_cut() {
     let leader = leader();
@@ -1651,9 +1495,7 @@ fn a_tail_waits_behind_no_watch_that_takes_its_cut() {
     tail.join().expect("the tail's thread");
 }
 
-/// The draw is made wherever the lease lives. A later run takes a term
-/// again at each start where the lease lives in the process, and where
-/// a shared lease's record was lost.
+/// Terms can repeat on process restart with a local lease or after loss of a shared lease record.
 #[test]
 fn the_draw_is_made_wherever_the_lease_lives() {
     for place in [LeasePlace::Process, LeasePlace::File("lease".into())] {
@@ -1665,8 +1507,7 @@ fn the_draw_is_made_wherever_the_lease_lives() {
     }
 }
 
-/// The fence is read at each turn of the tail, before the log: once it
-/// closed, a write that is none of the watcher's ends its stream too.
+/// The tail checks the fence before reading the log, even for a write the model filter skips.
 #[tokio::test]
 async fn a_write_of_another_model_ends_a_stream_after_the_fence_closed() {
     let mut leader = leader();
@@ -1678,8 +1519,6 @@ async fn a_write_of_another_model_ends_a_stream_after_the_fence_closed() {
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// The word that its replica left, told between a watch's open and its
-/// task's first turn, is not lost: the stream ends at it.
 #[tokio::test]
 async fn the_word_told_before_a_streams_first_turn_ends_it() {
     let leader = leader();
@@ -1690,15 +1529,12 @@ async fn the_word_told_before_a_streams_first_turn_ends_it() {
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// A stream may find at its start the word of the time before the lead
-/// it was admitted under: that its replica does not lead. That word told
-/// again ends the stream, though it changes nothing.
+/// A leader watch can start with a stale `None`. A second `None` ends it even with an open fence.
 #[tokio::test]
 async fn the_word_told_again_ends_a_stream_that_started_under_it() {
     let leader = leader();
     leader.role.send_replace(None);
     let mut stream = leader.watch(Start::Snapshot, &[]);
-    // The fence is open: the stream is served under the word it found.
     let page = next(&mut stream).await;
     assert!(matches!(page.event, Some(Event::Snapshot(_))), "{page:?}");
     leader.role.send_replace(None);
@@ -1706,9 +1542,7 @@ async fn the_word_told_again_ends_a_stream_that_started_under_it() {
     assert!(stream.next().await.is_none(), "the end");
 }
 
-/// The tail starts at the snapshot's place, not where the log stands
-/// when the last page is handed over: a write that lands while the
-/// pages wait on the watcher is told after them.
+/// The tail starts at the snapshot cut even if the head moves before the last page goes out.
 #[tokio::test]
 async fn a_write_that_lands_while_a_snapshot_is_handed_over_is_told_after_it() {
     let leader = leader();
@@ -1717,7 +1551,6 @@ async fn a_write_that_lands_while_a_snapshot_is_handed_over_is_told_after_it() {
         leader.register_wide(n);
     }
     let mut stream = leader.watch(Start::Snapshot, &[]);
-    // The stream stands inside its snapshot, past its cut.
     let first = next(&mut stream).await;
     assert!(
         matches!(first.event, Some(Event::Snapshot(_))),
