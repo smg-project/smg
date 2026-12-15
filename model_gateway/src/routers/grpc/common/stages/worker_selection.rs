@@ -23,6 +23,7 @@ use smg_worker::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
+    labels::SUPPORTS_THINKING_TOKEN_BUDGET_LABEL,
     pd::{encode, prepared_input},
 };
 use tracing::{debug, error, warn};
@@ -223,6 +224,28 @@ pub(crate) enum WorkerSelectionMode {
     PrefillDecode,
     /// EPD mode: select encode + prefill + decode workers
     EncodePrefillDecode,
+}
+
+pub(crate) fn supports_thinking_budget(worker: &dyn Worker) -> bool {
+    let metadata = worker.metadata();
+    // An operator label cannot enable a capability the worker never reported.
+    metadata.spec.runtime_type == RuntimeType::Vllm
+        && metadata
+            .discovered_labels
+            .get(SUPPORTS_THINKING_TOKEN_BUDGET_LABEL)
+            .is_some_and(|value| value == "true")
+        && metadata
+            .spec
+            .labels
+            .get(SUPPORTS_THINKING_TOKEN_BUDGET_LABEL)
+            .is_some_and(|value| value == "true")
+}
+
+fn unsupported_thinking_budget(model_id: &str) -> Response {
+    error::bad_request(
+        "unsupported_thinking_token_budget",
+        format!("No compatible workers for model '{model_id}' advertise support for thinking_token_budget"),
+    )
 }
 
 impl WorkerSelectionStage {
@@ -601,6 +624,7 @@ impl<'a> SelectionInputs<'a> {
         // without a name mapping.
         let forwarded = cache_partition::request_partition(&input.request_type);
         let partition = CachePartitionDemand::of(&forwarded);
+        let needs_thinking_budget = matches!(&input.request_type, RequestType::Chat(chat) if chat.resolved_thinking_token_budget().ok().flatten().is_some());
         let demand = PairDemands::new(
             stage.prefill_side_needs_vision(needs_vision),
             stage.decode_side_needs_vision(&input.request_type, intermediate, media_refs),
@@ -609,7 +633,8 @@ impl<'a> SelectionInputs<'a> {
         .with_media_ref_detail(media_refs_detail)
         .with_refs_stripped_decode(refs_stripped_decode)
         .with_context(context_requirements)
-        .with_partition(partition);
+        .with_partition(partition)
+        .with_thinking_budget(needs_thinking_budget);
 
         let text = prep.routing_text();
 
@@ -702,6 +727,7 @@ impl<'a> SelectionInputs<'a> {
         RoutingSnapshot {
             context_requirements: self.context_requirements,
             prefill_image_prefix,
+            needs_thinking_budget: self.demand.needs_thinking_budget,
             routing_text: self
                 .keep_text
                 .then(|| self.text.map(str::to_string))
@@ -826,6 +852,9 @@ impl WorkerSelectionStage {
             let size = || u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX);
             callers.states_sized(stated, meta.as_ref(), size)
         };
+        if inputs.demand.needs_thinking_budget && self.mode != WorkerSelectionMode::Regular {
+            return Err(unsupported_thinking_budget(inputs.model_id));
+        }
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
                 let meets_partition = |worker: &dyn Worker| inputs.partition.met_by(worker);
@@ -842,6 +871,7 @@ impl WorkerSelectionStage {
                         inputs.model_id,
                         inputs.context_requirements,
                         inputs.media,
+                        inputs.demand.needs_thinking_budget,
                         admits,
                         scope_of_meta(ctx.input.tenant_request_meta.as_ref()),
                         inputs.text,
@@ -900,6 +930,7 @@ impl WorkerSelectionStage {
                             inputs.model_id,
                             inputs.context_requirements,
                             inputs.media,
+                            inputs.demand.needs_thinking_budget,
                             admits,
                             scope_of_meta(ctx.input.tenant_request_meta.as_ref()),
                             inputs.text,
@@ -988,6 +1019,7 @@ impl WorkerSelectionStage {
                             inputs.media,
                             inputs.partition,
                             inputs.context_requirements,
+                            inputs.demand.needs_thinking_budget,
                             miss,
                             scope,
                         ));
@@ -1346,6 +1378,7 @@ impl WorkerSelectionStage {
                     model_id,
                     context_requirements,
                     media,
+                    ctx.routing.needs_thinking_budget,
                     Some(&admits),
                     scope,
                     text,
@@ -1387,6 +1420,7 @@ impl WorkerSelectionStage {
                             media,
                             partition,
                             context_requirements,
+                            ctx.routing.needs_thinking_budget,
                             miss,
                             scope,
                         ));
@@ -2301,6 +2335,7 @@ fn stripped_side_exempts(refs_stripped_decode: bool, worker: &dyn Worker) -> boo
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PairDemands {
     context: ContextRequirements,
+    needs_thinking_budget: bool,
     prefill: bool,
     decode: bool,
     /// The request forwards media references, which only a worker that
@@ -2348,6 +2383,7 @@ impl PairDemands {
     fn new(pixel_media: bool, decode: bool) -> Self {
         Self {
             context: ContextRequirements::default(),
+            needs_thinking_budget: false,
             prefill: pixel_media || decode,
             decode,
             refs: false,
@@ -2411,6 +2447,13 @@ impl PairDemands {
     /// Context bounds shared by both token-processing sides, never the encoder.
     fn with_context(self, context: ContextRequirements) -> Self {
         Self { context, ..self }
+    }
+
+    fn with_thinking_budget(self, needs_thinking_budget: bool) -> Self {
+        Self {
+            needs_thinking_budget,
+            ..self
+        }
     }
 
     /// The cache partition fields of the request, for both sides.
@@ -2860,6 +2903,7 @@ impl WorkerSelectionStage {
         media: MediaDemands,
         partition: CachePartitionDemand,
         context: ContextRequirements,
+        needs_thinking_budget: bool,
         miss: placement::SingleMiss,
         scope: Option<&InferencePoolScope>,
     ) -> Response {
@@ -2877,6 +2921,12 @@ impl WorkerSelectionStage {
         capable.retain(|worker| partition.met_by(worker.as_ref()));
         if capable.is_empty() {
             return partition.refusal(model_id, "workers");
+        }
+        if needs_thinking_budget {
+            capable.retain(|worker| supports_thinking_budget(worker.as_ref()));
+            if capable.is_empty() {
+                return unsupported_thinking_budget(model_id);
+            }
         }
         if let Some(refusal) = unheld_by(&capable, context, model_id) {
             return refusal;
@@ -3465,6 +3515,7 @@ impl WorkerSelectionStage {
         model_id: &str,
         context: ContextRequirements,
         media: MediaDemands,
+        needs_thinking_budget: bool,
         admits: Option<CandidateFilter<'_>>,
         scope: Option<&InferencePoolScope>,
         text: Option<&str>,
@@ -3489,10 +3540,12 @@ impl WorkerSelectionStage {
             scope.is_none_or(|pool| pool.accepts(worker))
                 && admits.is_none_or(|admits| admits(worker))
                 && media.accepts(worker)
+                && (!needs_thinking_budget || supports_thinking_budget(worker))
                 && left.admits(worker, model_id)
         };
         let candidate_filter: Option<CandidateFilter<'_>> = if scope.is_none()
             && admits.is_none()
+            && !needs_thinking_budget
             && media == MediaDemands::NONE
             && left.binds_nobody()
         {
@@ -5248,6 +5301,7 @@ impl SelectionBench {
                 &self.model,
                 self.context,
                 media,
+                false,
                 admits,
                 None,
                 None,
@@ -5353,6 +5407,10 @@ impl SelectionBench {
 }
 
 #[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/thinking_budget.rs"]
+mod thinking_budget;
+
+#[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/callers.rs"]
 mod callers;
 
@@ -5417,6 +5475,7 @@ mod tests {
                     test_support::select_worker, PrefillLoadGuard, PrefillReservation,
                 },
                 retry::is_retryable_response,
+                snapshot::test_support::discovered_grpc_worker,
             },
             grpc::{
                 backend_client::BasicWorkerBuilder,
@@ -6438,6 +6497,7 @@ mod tests {
                 model_id,
                 ContextRequirements::default(),
                 MediaDemands::NONE,
+                false,
                 None,
                 None,
                 None,
@@ -9070,6 +9130,7 @@ mod tests {
                     model_id,
                     context,
                     MediaDemands::NONE,
+                    false,
                     None,
                     None,
                     None,
@@ -9448,6 +9509,7 @@ mod tests {
             routing: RoutingSnapshot {
                 prefill_image_prefix: None,
                 context_requirements: ContextRequirements::default(),
+                needs_thinking_budget: false,
                 routing_text: None,
                 rid: None,
                 cache_namespace: None,
@@ -16165,6 +16227,7 @@ mod tests {
                         model_id,
                         ContextRequirements::default(),
                         media,
+                        false,
                         None,
                         None,
                         None,
@@ -17926,14 +17989,8 @@ mod tests {
             PairDemands {
                 prefill: true,
                 decode: false,
-                refs: false,
-                context: ContextRequirements::default(),
-                pipeline: PipelinePin::Any,
-                refs_stripped_decode: false,
-                hints: false,
-                detail: false,
-                partition: CachePartitionDemand::default(),
                 windows: Windows::UnknownHolds,
+                ..PairDemands::default()
             },
             "a single-sample image: the prefill side takes the pixels, the decode side is stripped"
         );
@@ -17942,14 +17999,8 @@ mod tests {
             PairDemands {
                 prefill: true,
                 decode: true,
-                refs: false,
-                context: ContextRequirements::default(),
-                pipeline: PipelinePin::Any,
-                refs_stripped_decode: false,
-                hints: false,
-                detail: false,
-                partition: CachePartitionDemand::default(),
                 windows: Windows::UnknownHolds,
+                ..PairDemands::default()
             },
             "what the decode side cannot run without the encoder, the prefill side cannot either"
         );
@@ -18716,7 +18767,7 @@ mod tests {
     const NO_VISION_ENCODER: &[(&str, &str)] =
         &[(smg_worker::labels::SUPPORTS_VISION_LABEL, "false")];
     const VISION_ENCODER: &[(&str, &str)] = &[(smg_worker::labels::SUPPORTS_VISION_LABEL, "true")];
-    const UNLABELED: &[(&str, &str)] = &[];
+    pub(super) const UNLABELED: &[(&str, &str)] = &[];
 
     /// A gRPC worker of `worker_type`, with `labels`.
     fn labeled_worker(
@@ -18725,7 +18776,7 @@ mod tests {
         worker_type: WorkerType,
         labels: &[(&str, &str)],
     ) -> Arc<dyn Worker> {
-        labeled_worker_on(url, model_id, worker_type, labels, None)
+        discovered_grpc_worker(url, model_id, worker_type, RuntimeType::Vllm, labels)
     }
 
     /// [`labeled_worker`] on the KV connector `connector`, none when `None`.

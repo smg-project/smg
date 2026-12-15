@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -349,7 +350,7 @@ async def test_grammar_from_first_token_reaches_engine_as_reasoning_ended(
     assert seen == [True if handed else "unsaid"]
 
 
-def _converter(tagless_backend_validates=None, xgrammar_validates=None):
+def _converter(servicer, tagless_backend_validates=None, xgrammar_validates=None):
     """Compile the actual sampling-params conversion over plain records in
     place of the engine's parameter classes. ``tagless_backend_validates``
     stands in for the engine's own validation under each backend that
@@ -377,7 +378,7 @@ def _converter(tagless_backend_validates=None, xgrammar_validates=None):
         "CLIENT_ERRORS": (_Refused, ValueError),
     }
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
-    return namespace["_sampling_params_from_proto"]
+    return partial(namespace["_sampling_params_from_proto"], servicer)
 
 
 _SCHEMAS = {
@@ -437,11 +438,11 @@ async def _the_engine_is_handed(backend, tag, **validates):
         engine=engine,
         # The servicer's own read, the one its constructor makes once.
         _structured_outputs_backend=handler.__globals__["_structured_outputs_backend"](engine),
-        _sampling_params_from_proto=_converter(**validates),
         _tokenization_kwargs_from_proto=lambda _: {},
         _loads=Mock(),
         _notify_kv_transfer_rejected=AsyncMock(),
     )
+    servicer._sampling_params_from_proto = _converter(servicer, **validates)
     context = SimpleNamespace(abort=abort, invocation_metadata=lambda: ())
     assert [reply async for reply in handler(servicer, request, context)] == []
     (handed,) = seen
@@ -609,12 +610,12 @@ async def test_a_call_tag_is_refused_where_the_engine_admits_one_its_backend_can
         engine=engine,
         # The servicer's own read, the one its constructor makes once.
         _structured_outputs_backend=handler.__globals__["_structured_outputs_backend"](engine),
-        _sampling_params_from_proto=_converter(
-            validates and {"outlines": validates, "lm-format-enforcer": validates}
-        ),
         _tokenization_kwargs_from_proto=lambda _: {},
         _loads=Mock(),
         _notify_kv_transfer_rejected=AsyncMock(),
+    )
+    servicer._sampling_params_from_proto = _converter(
+        servicer, validates and {"outlines": validates, "lm-format-enforcer": validates}
     )
     context = SimpleNamespace(abort=abort, invocation_metadata=lambda: ())
     if refused:
