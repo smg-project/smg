@@ -96,6 +96,11 @@ struct Later {
 }
 
 impl Later {
+    #[inline(always)]
+    fn is_plain(text: &str) -> bool {
+        !text.is_empty() && !(text.as_bytes().last() == Some(&0xBD) && text.ends_with('\u{FFFD}'))
+    }
+
     fn of(kind: Token, (start, end): (u32, u32), text: &str) -> Option<Self> {
         let len = end.checked_sub(start)?;
         if len > MAX_LATER_LEN {
@@ -104,18 +109,14 @@ impl Later {
         let flag = match kind {
             Token::Absent => ABSENT,
             Token::Text => {
-                if !text.is_empty()
-                    && !(text.as_bytes().last() == Some(&0xBD) && text.ends_with('\u{FFFD}'))
-                {
+                if Self::is_plain(text) {
                     TEXT_PLAIN
                 } else {
                     TEXT_ODD
                 }
             }
             Token::Special => {
-                if !text.is_empty()
-                    && !(text.as_bytes().last() == Some(&0xBD) && text.ends_with('\u{FFFD}'))
-                {
+                if Self::is_plain(text) {
                     SPECIAL_PLAIN
                 } else {
                     SPECIAL_ODD

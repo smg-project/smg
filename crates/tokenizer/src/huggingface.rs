@@ -188,12 +188,7 @@ fn byte_level_sequence_stream(
     tokenizer: &HuggingFaceTokenizer,
     skip_special_tokens: bool,
 ) -> Option<Box<dyn IncrementalDecoder>> {
-    let table = tokenizer.byte_level.as_ref()?;
-    Some(Box::new(ByteLevelIncremental::new(
-        Arc::clone(table),
-        skip_special_tokens,
-        UnknownId::Drop,
-    )))
+    tokenizer.incremental_decoder(skip_special_tokens)
 }
 
 #[cold]
