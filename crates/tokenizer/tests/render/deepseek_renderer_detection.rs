@@ -701,7 +701,9 @@ DEFAULT_REASONING_EFFORT = "high""#;
     /// A request with tools renders `medium` as the budget of the checkpoint's
     /// template for tools (`tool_use` in `tokenizer_config.json`), the one such
     /// a request would render through, here one that writes it only when tools
-    /// are declared; a request without tools, the default's.
+    /// are declared; a request without tools, the default's; one with an empty
+    /// tool list, which renders through the template for tools and fails its
+    /// `{% if tools %}`, the effort table's 62.
     #[test]
     fn v41_medium_with_tools_renders_the_budget_of_the_template_for_tools() {
         let template = |medium: u8| {
@@ -736,6 +738,18 @@ DEFAULT_REASONING_EFFORT = "high""#;
             )
             .unwrap();
         assert!(out.contains("Reasoning Effort: 40 (range"), "{out}");
+        let out = tokenizer
+            .apply_chat_template(
+                &[json!({"role": "user", "content": "q"})],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    tools: Some(&[]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(out.contains("Reasoning Effort: 62 (range"), "{out}");
     }
 
     #[test]

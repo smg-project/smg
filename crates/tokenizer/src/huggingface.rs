@@ -120,9 +120,9 @@ pub struct HuggingFaceTokenizer {
     /// template is replaced.
     tools_block: bool,
     /// V4.1's `medium` budgets from the active template, for a request
-    /// without tools and one with them ([`template_medium_budgets`]);
-    /// refreshed when the template is replaced.
-    medium_budgets: [Option<u8>; 2],
+    /// without tools, with an empty tool list and with tools
+    /// ([`template_medium_budgets`]); refreshed when the template is replaced.
+    medium_budgets: [Option<u8>; 3],
     /// What that renderer answers around a render when it has an encoder of
     /// its own ([`Renderer::profile`]), built once with it.
     profile: Option<RendererProfile>,
@@ -2536,7 +2536,7 @@ impl HuggingFaceTokenizer {
             media_handling: Default::default(),
             deepseek_v31: None,
             tools_block: false,
-            medium_budgets: [None; 2],
+            medium_budgets: [None; 3],
             profile: None,
             has_byte_fallback,
             byte_fallback_values,
@@ -3997,8 +3997,13 @@ impl HuggingFaceTokenizer {
                 apply_deepseek_v4(messages, &params).map(|marked| (marked, false))
             }
             Renderer::DeepseekV41(table) => {
-                // The budget of the template this request renders through, with or without tools.
-                let medium_budget = self.medium_budgets[usize::from(params.tools.is_some())];
+                // The budget of the template this request renders through, as
+                // its tools would render it.
+                let medium_budget = self.medium_budgets[match params.tools {
+                    None => 0,
+                    Some([]) => 1,
+                    Some(_) => 2,
+                }];
                 apply_deepseek_v41(messages, &params, table, medium_budget)
                     .map(|marked| (marked, false))
             }
@@ -4463,39 +4468,20 @@ fn detect_dsv41_effort_table(dir: &Path) -> deepseek_v41::EffortTable {
     }
 }
 
-/// V4.1's `medium` budgets from `template`, for a request without tools and
-/// one with them, each read from a render that declares tools as such a
-/// request does, so the render goes through the same template. Read only under the
-/// rescaled effort table, whose numbers the templates carry; `[None; 2]`
-/// (the table's budget stands) under the first encoder's table and for any
-/// other renderer.
-fn template_medium_budgets(renderer: Renderer, template: &ChatTemplateState) -> [Option<u8>; 2] {
+/// V4.1's `medium` budgets from `template`, for a request without tools, with
+/// an empty tool list and with tools, each read from a render that declares
+/// tools as such a request does: a request with any tool list renders through
+/// the template for tools, and an empty one fails its `{% if tools %}`. Read
+/// only under the rescaled effort table, whose numbers the templates carry;
+/// `[None; 3]` (the table's budget stands) under the first encoder's table and
+/// for any other renderer.
+fn template_medium_budgets(renderer: Renderer, template: &ChatTemplateState) -> [Option<u8>; 3] {
     if !matches!(
         renderer,
         Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled)
     ) {
-        return [None; 2];
+        return [None; 3];
     }
-    let budgets = [false, true].map(|tools| template_medium_budget(template, tools));
-    debug!(
-        ?budgets,
-        "DeepSeek V4.1 `medium` budgets from the chat template, without and with tools \
-         (None: the effort table's)"
-    );
-    budgets
-}
-
-/// The budget `template` writes for `reasoning_effort: "medium"`: the number
-/// after the encoder's effort label (`Reasoning Effort: ` in
-/// [`deepseek_v41::REASONING_EFFORT_TEMPLATE`]) where the template's render of
-/// a thinking `medium` turn, with one function tool when `tools`, writes it. No V4.1
-/// encoder maps `medium` (DeepSeek's own refuses it), so the checkpoint's chat
-/// template is the one reference for it, and its revisions differ: 62 in
-/// DeepSeek-V4.1-Flash's, 75 in its 1017 and 1214 releases'. `None` (the
-/// effort table's budget stands) when the template refuses `medium`, writes
-/// no such label with a number after it, or a budget outside 1 to 100.
-fn template_medium_budget(template: &ChatTemplateState, tools: bool) -> Option<u8> {
-    let (label, _) = deepseek_v41::REASONING_EFFORT_TEMPLATE.split_once("{budget}")?;
     let tool = [serde_json::json!({
         "type": "function",
         "function": {
@@ -4504,6 +4490,30 @@ fn template_medium_budget(template: &ChatTemplateState, tools: bool) -> Option<u
             "parameters": {"type": "object", "properties": {}},
         },
     })];
+    let budgets =
+        [None, Some(&[][..]), Some(&tool[..])].map(|tools| template_medium_budget(template, tools));
+    debug!(
+        ?budgets,
+        "DeepSeek V4.1 `medium` budgets from the chat template, without tools, with an \
+         empty tool list and with tools (None: the effort table's)"
+    );
+    budgets
+}
+
+/// The budget `template` writes for `reasoning_effort: "medium"`: the number
+/// after the encoder's effort label (`Reasoning Effort: ` in
+/// [`deepseek_v41::REASONING_EFFORT_TEMPLATE`]) where the template's render of
+/// a thinking `medium` turn declaring `tools` writes it. No V4.1
+/// encoder maps `medium` (DeepSeek's own refuses it), so the checkpoint's chat
+/// template is the one reference for it, and its revisions differ: 62 in
+/// DeepSeek-V4.1-Flash's, 75 in its 1017 and 1214 releases'. `None` (the
+/// effort table's budget stands) when the template refuses `medium`, writes
+/// no such label with a whole number after it, or a budget outside 1 to 100.
+fn template_medium_budget(
+    template: &ChatTemplateState,
+    tools: Option<&[serde_json::Value]>,
+) -> Option<u8> {
+    let (label, _) = deepseek_v41::REASONING_EFFORT_TEMPLATE.split_once("{budget}")?;
     // A thinking turn, in each spelling V4.1's templates take: `thinking_mode`
     // and its `thinking` and `enable_thinking` aliases. (`params.thinking`
     // would set the toggle the template's source suggests, `thinking_mode:
@@ -4519,7 +4529,7 @@ fn template_medium_budget(template: &ChatTemplateState, tools: bool) -> Option<u
             &[serde_json::json!({"role": "user", "content": "probe"})],
             ChatTemplateParams {
                 add_generation_prompt: true,
-                tools: tools.then_some(&tool[..]),
+                tools,
                 template_kwargs: Some(&kwargs),
                 ..Default::default()
             },
@@ -4527,7 +4537,7 @@ fn template_medium_budget(template: &ChatTemplateState, tools: bool) -> Option<u
         .ok()?;
     let after = &rendered[rendered.find(label)? + label.len()..];
     after
-        .split(|c: char| !c.is_ascii_digit())
+        .split(char::is_whitespace)
         .next()?
         .parse::<u8>()
         .ok()

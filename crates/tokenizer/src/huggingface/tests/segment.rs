@@ -618,7 +618,8 @@ fn budget_written(tok: &HuggingFaceTokenizer, effort: Value) -> u8 {
 /// rescaled table whose numbers the templates carry; every other name keeps
 /// the effort table's budget. The template's budget is read from its render
 /// of a thinking turn, whatever else it writes there. A template that writes
-/// no budget, or no template, leaves the table's.
+/// no budget or one that is not a whole number, or no template, leaves the
+/// table's.
 #[test]
 fn medium_renders_the_budget_the_active_v41_template_writes() {
     let mut tok = v41_like(&ADDED);
@@ -686,6 +687,15 @@ fn medium_renders_the_budget_the_active_v41_template_writes() {
         budget_written(&tok, json!("medium")),
         62,
         "no medium in the map"
+    );
+    tok.set_chat_template(effort_template(
+        r#"{"low": 50, "medium": 100.5, "high": 75}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        62,
+        "a budget that is not a whole number"
     );
 }
 
