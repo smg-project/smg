@@ -652,9 +652,9 @@ pub struct NemotronOmniProcessor {
     geometry: NemotronGeometry,
     layout: Layout,
     /// The `bfloat16` wire writer for a kept-grid image in the packed layout,
-    /// built once from the processor's normalization. `None` for the reference
-    /// layout (which has no one-pass wire) or where no exact [`PixelNorm`]
-    /// matches.
+    /// built once from `CLIP_MEAN` and `CLIP_STD`, the constants the packed
+    /// walk reads. `None` for the reference layout (which has no one-pass wire)
+    /// or where no exact [`PixelNorm`] matches.
     kept_bf16: Option<Arc<WireWriter>>,
 }
 
@@ -684,7 +684,7 @@ impl NemotronOmniProcessor {
             video_temporal_patch_size: VIDEO_TEMPORAL_PATCH_SIZE,
             max_num_tiles: DEFAULT_MAX_NUM_TILES,
         };
-        let kept_bf16 = kept_bf16_writer(geometry.norm_mean, geometry.norm_std).map(Arc::new);
+        let kept_bf16 = kept_bf16_writer(CLIP_MEAN, CLIP_STD).map(Arc::new);
         Self {
             geometry,
             layout: Layout::Packed,
