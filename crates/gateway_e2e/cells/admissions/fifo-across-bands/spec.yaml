@@ -1,6 +1,8 @@
 # One worker may carry one request.
 # One queue holds the default band and every band under it, in order of
-# arrival. A caller may ask up to band 100, which no queue holds.
+# arrival. `fifo` is the default order: the cell reads that a queue files
+# its tickets by arrival, not by band. A caller may ask up to band 100,
+# which no queue holds.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 5000

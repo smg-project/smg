@@ -1,4 +1,4 @@
-shows: A top queue that reserves half of a limit of four holds a default-band request at two placed, and places an interactive one at once.
+shows: A top queue that reserves half of a limit of four holds a default-band request at two placed, and places an interactive one past it at once.
 
 workers:
   # One decode pass every 250 ms: a request of N output tokens runs N passes.
@@ -28,11 +28,6 @@ script:
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
       report_read: { worker: a, running: 2 }
-  # One word, one output token: placed at once, answered in one pass.
-  - send:
-      as: high
-      headers: { x-smg-priority: interactive }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   # Two of four is the whole of what the default band may take.
   - send:
       as: waits
@@ -41,6 +36,19 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # One word, one output token: placed at once past the held ticket,
+  # answered in one pass.
+  - send:
+      as: high
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # The room `high` left is the top queue's: `waits` stays held until `low` ends.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 0
+      within_ms: 1000
   - until:
       metric:
         name: smg_policy_admission_tickets_total
