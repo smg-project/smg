@@ -1,22 +1,9 @@
-//! TLS on a gateway's dial to its Grand Central controller
-//! (`--grand-central-ca-cert-path`), end to end: a controller is served on
-//! loopback and gateways are started under its address.
+//! `--grand-central-ca-cert-path` requires TLS to the controller with a certificate valid for
+//! the address's host under the configured root. Without the flag the gateway dials in clear.
 //!
-//! - Under the root that signed the controller's certificate a gateway
-//!   takes the controller's worker list over TLS.
-//! - Under another authority's root it takes none, and under no root it
-//!   takes none from a controller that serves TLS.
-//! - With a root the dial is never plain: a controller that serves in clear
-//!   gives such a gateway no list.
-//! - With no root the dial is plain, as it always was: a controller that
-//!   serves in clear gives the list.
-//! - A root nobody can read, a file that holds no certificate and a file
-//!   with a block that does not decode refuse the gateway's start, in words
-//!   that name the flag and the path and nothing of the file.
-//! - A block that is no certificate beside a root is passed over, as the
-//!   dial passes over it: the gateway takes the list under that root.
-//!
-//! The cases stand on the two targets that build a controller.
+//! Before dialing, reject unreadable root files, undecodable PEM blocks and files with no
+//! usable certificate. The root store skips decoded blocks that are not certificates, so a
+//! valid root alongside one still works. Errors must name the flag and path without file contents.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
@@ -38,26 +25,20 @@ use tokio::sync::oneshot;
 
 use crate::common::test_certs::TestCertificates;
 
-/// The URL of the one worker each controller here is told. Nobody dials it:
-/// a gateway that holds it took the controller's list.
+/// Only the controller knows this worker initially. Its URL is never dialed here.
 const WORKER: &str = "http://127.0.0.1:9";
 
-/// How long a gateway may take to hold the list: far more than a busy
-/// machine needs.
+/// Allow for a busy host when waiting for the worker list.
 const WITHIN: Duration = Duration::from_secs(20);
 
-/// How long a gateway that must take no list is given to take one, behind
-/// the instant another gateway of the same controller held it. The gateway
-/// was started ahead of that one, and its follower dials again inside this
-/// time.
+/// Start gateways that should receive no list first. Once a peer gets the same controller's
+/// list, allow a follower retry before checking the other registries.
 const SETTLE: Duration = Duration::from_secs(1);
 
 /// A PEM block that decodes and is no certificate: three zero bytes.
 const NO_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 
-/// Installs the process's TLS provider once. A controller binds its
-/// certificate ahead of any gateway's start here, and in a running gateway
-/// the start is what installs the provider.
+/// The controller binds its certificate before gateway startup would install the provider.
 fn tls_provider() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
@@ -65,9 +46,7 @@ fn tls_provider() {
     });
 }
 
-/// A controller's configuration on loopback ports the system picks, every
-/// gRPC listener under `tls` as the stock service's `--tls-cert` puts them,
-/// with short shutdown bounds.
+/// Apply `tls` to all gRPC listeners to match the service's `--tls-cert`.
 fn controller_config(tls: Option<&Tls>) -> Config {
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let listener =
@@ -87,11 +66,8 @@ fn controller_config(tls: Option<&Tls>) -> Config {
     config
 }
 
-/// Serves a controller whose every gRPC listener is under `tls`, tells it
-/// the one ready worker, and runs `gateways` against its gateway listener.
-/// The listener takes a gateway's name as told, as the stock service does
-/// for a gateway that presents no certificate. The controller stops when
-/// `gateways` ends.
+/// As in the service, the listener accepts the stated gateway name without a client certificate.
+/// The controller serves one ready worker until `gateways` completes.
 #[expect(
     clippy::expect_used,
     reason = "test helper: the controller of a case binds, serves and stops"
@@ -119,8 +95,6 @@ where
     });
     let cases = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        // The worker is the controller's alone, made ready there as a
-        // registration makes one.
         let stated = WorkerFacts {
             key: WORKER.to_owned(),
             engine: WORKER.to_owned(),
@@ -147,8 +121,6 @@ where
     serving.expect("the controller stops clean");
 }
 
-/// A gateway's start under the controller at `address`, with `root` as the
-/// root of its dial (`grand_central_ca_cert_path`), or the start's refusal.
 async fn gateway(address: SocketAddr, root: Option<&Path>) -> Result<Arc<AppContext>, String> {
     let config = RouterConfig {
         grand_central: true,
@@ -160,7 +132,6 @@ async fn gateway(address: SocketAddr, root: Option<&Path>) -> Result<Arc<AppCont
     started.map(Arc::new)
 }
 
-/// Whether `gateway` holds the controller's one worker inside [`WITHIN`].
 async fn takes_the_list(gateway: &AppContext) -> bool {
     let held = async {
         loop {
@@ -174,13 +145,6 @@ async fn takes_the_list(gateway: &AppContext) -> bool {
     tokio::time::timeout(WITHIN, held).await.is_ok()
 }
 
-/// Under the root that signed the controller's certificate a gateway takes
-/// the controller's list: the dial is TLS, that root proves the
-/// certificate, and the certificate names the address's host. Two more
-/// gateways dial the same controller from before that one: one under
-/// another authority's root, and one under no root, whose dial is plain.
-/// Neither holds a worker once the first holds the list and a second more
-/// has passed.
 #[tokio::test]
 async fn a_gateway_under_the_controllers_root_takes_its_list_over_tls() {
     let certs = TestCertificates::generate().expect("the controller's certificates");
@@ -215,10 +179,6 @@ async fn a_gateway_under_the_controllers_root_takes_its_list_over_tls() {
     .await;
 }
 
-/// With a root the dial is never plain. A controller that serves in clear
-/// gives its list to a gateway that names no root, as it always did. It
-/// gives none to a gateway that names one: that gateway speaks TLS or
-/// nothing, so nothing of it crosses in clear.
 #[tokio::test]
 async fn a_gateway_with_a_root_never_dials_in_clear() {
     let certs = TestCertificates::generate().expect("a root");
@@ -241,10 +201,6 @@ async fn a_gateway_with_a_root_never_dials_in_clear() {
     .await;
 }
 
-/// A root nobody can read refuses the gateway's start, and so does a file
-/// that holds no certificate: a start that went on would dial with no proof
-/// it could check. Each refusal names the flag and the path, and nothing of
-/// the file. Nobody serves the address: the start refuses ahead of a dial.
 #[tokio::test]
 async fn a_root_that_proves_nothing_refuses_the_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -271,10 +227,6 @@ async fn a_root_that_proves_nothing_refuses_the_start() {
     assert!(!refused.contains("words that are"), "{refused}");
 }
 
-/// A file whose one block decodes and is no certificate refuses the start.
-/// The dial's root store passes over such a block, so a start that went on
-/// would trust nobody and hold no worker. The refusal names the flag and
-/// the path, and nothing of the file.
 #[tokio::test]
 async fn a_root_whose_one_block_is_no_certificate_refuses_the_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -293,10 +245,7 @@ async fn a_root_whose_one_block_is_no_certificate_refuses_the_start() {
     assert!(!refused.contains("BEGIN CERTIFICATE"), "{refused}");
 }
 
-/// A file with a block cut short refuses the start, behind a root that
-/// reads: the dial reads the whole file at each dial, and fails on a block
-/// that does not decode. The file is an authority's root, and then the
-/// first four lines of it again with no end.
+/// Each dial reads the whole file, so a valid root cannot rescue a truncated block.
 #[tokio::test]
 async fn a_root_with_a_block_cut_short_refuses_the_start() {
     let certs = TestCertificates::generate().expect("an authority");
@@ -319,9 +268,6 @@ async fn a_root_with_a_block_cut_short_refuses_the_start() {
     assert!(!refused.contains("BEGIN CERTIFICATE"), "{refused}");
 }
 
-/// A root beside a block that decodes and is no certificate takes the list.
-/// The dial's root store passes over the block and trusts the root, so the
-/// start refuses nothing of such a file.
 #[tokio::test]
 async fn a_root_beside_a_block_of_no_certificate_takes_the_list() {
     let certs = TestCertificates::generate().expect("the controller's certificates");

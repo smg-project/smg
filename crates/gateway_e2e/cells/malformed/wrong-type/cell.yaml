@@ -1,0 +1,17 @@
+shows: A chat whose max_tokens is text is refused with 400 invalid_type, and reaches no worker.
+
+workers:
+  - name: a
+
+script:
+  - send:
+      as: text-tokens
+      count: 3
+      body: { model: mock-model, max_tokens: "ten", messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: text-tokens
+      status: 400
+      code: invalid_type
+  - received: { a: 0 }
