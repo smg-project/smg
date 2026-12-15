@@ -5,15 +5,18 @@ use std::sync::Arc;
 
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
-    pd::pairing::PdPairingMode,
+    pd::pairing::{PairingMismatch, PdPairingMode},
     worker::{RuntimeType, WorkerType},
 };
 
 use crate::{
     document::spec::Pairing,
     engine::{WireModes, WorkerId},
-    store::pairing::{mismatch, wire_mismatch, Member, PairingDescriptor},
-    worker_host::{found::left_to_object, object::runtime},
+    store::{
+        pairing::{wire_mismatch, Member},
+        WorkerFacts,
+    },
+    worker_host::{facts, found::left_to_object},
 };
 
 const MODES: [(Pairing, PdPairingMode); 3] = [
@@ -66,52 +69,54 @@ fn fleet(kind: WorkerType) -> Vec<Arc<dyn Worker>> {
     workers
 }
 
-/// What the controller's rule reads of a worker: its row's engine kind and
-/// the descriptor the worker host lays for it.
-fn descriptor(worker: &dyn Worker) -> Option<Arc<PairingDescriptor>> {
-    left_to_object(None, worker)
-}
-
-fn engine_kind(worker: &dyn Worker) -> &'static str {
-    let kind = worker.metadata().spec.runtime_type;
-    runtime(if kind.is_specified() {
-        kind.as_str()
-    } else {
-        ""
-    })
+fn member(id: usize, row: &WorkerFacts, wires: WireModes) -> Member<'_> {
+    Member::new(
+        WorkerId(id as u64),
+        wires,
+        &row.engine_kind,
+        row.pairing.as_deref(),
+    )
 }
 
 #[test]
 fn the_controller_pairs_a_fleet_as_the_gateway_does_under_every_mode() {
     let (prefills, decodes) = (fleet(WorkerType::Prefill), fleet(WorkerType::Decode));
-    let read = |workers: &[Arc<dyn Worker>]| -> Vec<_> {
+    let read = |workers: &[Arc<dyn Worker>]| -> Vec<WorkerFacts> {
         workers
             .iter()
-            .map(|worker| (engine_kind(worker.as_ref()), descriptor(worker.as_ref())))
+            .map(|worker| WorkerFacts {
+                pairing: left_to_object(None, worker.as_ref()),
+                ..facts(worker.as_ref(), None)
+            })
             .collect()
     };
     let (prefill_rows, decode_rows) = (read(&prefills), read(&decodes));
     let mut parted = Vec::new();
-    for (p, (prefill, (p_kind, p_row))) in prefills.iter().zip(&prefill_rows).enumerate() {
-        for (d, (decode, (d_kind, d_row))) in decodes.iter().zip(&decode_rows).enumerate() {
+    for (p, (prefill, prefill_row)) in prefills.iter().zip(&prefill_rows).enumerate() {
+        for (d, (decode, decode_row)) in decodes.iter().zip(&decode_rows).enumerate() {
             for (pairing, mode) in MODES {
+                let by_mode = prefill
+                    .pd_pairing()
+                    .mismatch(decode.pd_pairing(), mode)
+                    .map(PairingMismatch::describe);
                 for wires in [WireModes::HTTP, WireModes::GRPC] {
-                    let mine = Member::new(WorkerId(p as u64), wires, p_kind, p_row.as_deref());
-                    let theirs = Member::new(WorkerId(d as u64), wires, d_kind, d_row.as_deref());
-                    let offered = (prefill.pd_pairing(), decode.pd_pairing());
-                    let (controller, gateway) = if wires == WireModes::HTTP {
-                        let controller = mismatch(&mine, &theirs, pairing).is_some();
-                        (controller, offered.0.mismatch(offered.1, mode).is_some())
+                    let controller = wire_mismatch(
+                        &member(p, prefill_row, wires),
+                        &member(d, decode_row, wires),
+                        pairing,
+                    )
+                    .map(|component| component.to_string());
+                    // The gateway's rule as `PdWire::mismatch` composes it (model_gateway's
+                    // pair index): gRPC builds a pair's requests for one runtime.
+                    let differs = wires == WireModes::GRPC
+                        && prefill.pd_pairing().runtime_differs(decode.pd_pairing());
+                    let gateway = if differs {
+                        Some("runtime".to_owned())
                     } else {
-                        let controller = wire_mismatch(&mine, &theirs, pairing).is_some();
-                        let differs = offered.0.runtime_differs(offered.1);
-                        (
-                            controller,
-                            differs || offered.0.mismatch(offered.1, mode).is_some(),
-                        )
+                        by_mode.clone()
                     };
                     if controller != gateway {
-                        parted.push((p, d, mode, wires, controller));
+                        parted.push((p, d, mode, wires, controller, gateway));
                     }
                 }
             }
