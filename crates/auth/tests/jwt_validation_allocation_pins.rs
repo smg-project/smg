@@ -19,9 +19,8 @@ use common::counting_alloc::{allocations_during, Counting};
 use jsonwebtoken::{encode, get_current_timestamp, Algorithm, EncodingKey, Header};
 use rsa::{
     pkcs8::{EncodePrivateKey, LineEnding},
-    rand_core::OsRng,
     traits::PublicKeyParts,
-    RsaPrivateKey,
+    Generate, PrivateKey,
 };
 use serde_json::{json, Value};
 use smg_auth::{JwtConfig, JwtValidator};
@@ -41,15 +40,16 @@ struct KeyPair {
     e: String,
 }
 
+/// Generate an RSA key pair for signing test tokens and serving JWKS components.
 fn key_pair() -> KeyPair {
-    let private_key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let private_key = PrivateKey::generate();
     KeyPair {
         private_key_pem: private_key
             .to_pkcs8_pem(LineEnding::LF)
             .unwrap()
             .to_string(),
-        n: URL_SAFE_NO_PAD.encode(private_key.n().to_bytes_be()),
-        e: URL_SAFE_NO_PAD.encode(private_key.e().to_bytes_be()),
+        n: URL_SAFE_NO_PAD.encode(private_key.n_bytes()),
+        e: URL_SAFE_NO_PAD.encode(private_key.e_bytes()),
     }
 }
 

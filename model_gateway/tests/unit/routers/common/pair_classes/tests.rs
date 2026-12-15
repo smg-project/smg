@@ -1,6 +1,8 @@
+use std::{ptr, sync::Arc};
+
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    identity::basic::{ConnectionMode, RuntimeType, WorkerType},
+    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
     pd::pairing::PdPairingMode,
     test_support::no_health_check,
 };
@@ -64,7 +66,8 @@ fn classed(classes: &PartnerClasses) -> Vec<(usize, usize)> {
 /// two pools.
 fn indexed(index: &PdPairIndex) -> Vec<(usize, usize)> {
     let place = |pool: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>| {
-        pool.iter().position(|held| same(held, worker))
+        pool.iter()
+            .position(|held| ptr::addr_eq(Arc::as_ptr(held), Arc::as_ptr(worker)))
     };
     let mut pairs = Vec::new();
     for (prefill, partners) in index.prefill.iter().zip(&index.partners) {
@@ -75,19 +78,6 @@ fn indexed(index: &PdPairIndex) -> Vec<(usize, usize)> {
     }
     pairs.sort_unstable();
     pairs
-}
-
-#[test]
-fn a_partner_list_reads_as_places_in_the_decode_pool() {
-    let pool: Arc<[Arc<dyn Worker>]> = Arc::from([
-        decode("grpc://d:0", None),
-        decode("grpc://d:1", None),
-        decode("grpc://d:2", None),
-    ]);
-    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&pool[0]), Arc::clone(&pool[2])]);
-    assert_eq!(places(&pool, &list), [0, 2]);
-    assert_eq!(places(&pool, &pool), [0, 1, 2]);
-    assert_eq!(places(&pool, &Arc::from([])), [0u32; 0]);
 }
 
 #[test]

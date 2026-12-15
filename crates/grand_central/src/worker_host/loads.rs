@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use smg_worker::{
     identity::basic::Worker,
-    load::monitor::{LoadConsumer, WorkerMonitor},
+    load::monitor::{LoadConsumer, OverloadWriter, WorkerMonitor, LEAST_POLL_INTERVAL},
     registry::Generation,
 };
 
@@ -15,7 +15,10 @@ use super::Objects;
 /// over the host's lists, which read the snapshot the monitor publishes.
 /// They hold the holder of the objects, which says the workers its host
 /// dials.
-struct SnapshotReaders<G>(Arc<Objects<G>>);
+struct SnapshotReaders<G> {
+    objects: Arc<Objects<G>>,
+    write: Option<Box<dyn OverloadWriter>>,
+}
 
 impl<G: Generation> LoadConsumer for SnapshotReaders<G> {
     /// Always. The host runs the monitor only while a decision reads its
@@ -30,20 +33,28 @@ impl<G: Generation> LoadConsumer for SnapshotReaders<G> {
     /// the monitor.
     fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
 
+    fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+        self.write.as_deref()
+    }
+
     /// Whether the host dials the worker ([`Objects::dials`]): a host
     /// that is no gateway asks a worker one gateway alone reaches for no
     /// load. The answer stands for the object's life, so a worker left
     /// out leaves no report and no verdict of the monitor behind.
     fn polls(&self, worker: &dyn Worker) -> bool {
-        self.0.dials(worker)
+        self.objects.dials(worker)
     }
 }
 
 /// The worker crate's own load monitor over the holder's registry, for a
 /// host whose decisions read the monitor's snapshot.
 ///
-/// It polls every `Ready` object its host dials each `every`, cut to whole
-/// seconds: the monitor takes one second for less. An object whose load
+/// It polls every `Ready` object its host dials each `every`, as stated,
+/// a part of a second too ([`WorkerMonitor::with_interval`]), from 100
+/// milliseconds up, the worker crate's floor. Under that floor, and with
+/// no interval at all, it polls every second, as it did before it took a
+/// part of a second: no host is polled faster for an interval the monitor
+/// does not poll at. An object whose load
 /// stream pushed a record within that time on every rank that pushes is
 /// not polled. An object built for a
 /// row that one gateway alone reaches is asked for no load, where the
@@ -79,15 +90,35 @@ pub fn load_monitor<G: Generation>(
     objects: &Arc<Objects<G>>,
     every: Duration,
 ) -> Arc<WorkerMonitor<G>> {
-    Arc::new(WorkerMonitor::new(
+    monitor_with_writer(objects, every, None)
+}
+
+pub(crate) fn monitor_with_writer<G: Generation>(
+    objects: &Arc<Objects<G>>,
+    every: Duration,
+    write: Option<Box<dyn OverloadWriter>>,
+) -> Arc<WorkerMonitor<G>> {
+    let monitor = WorkerMonitor::new(
         Arc::clone(objects.registry()),
-        Arc::new(SnapshotReaders(Arc::clone(objects))),
+        Arc::new(SnapshotReaders {
+            objects: Arc::clone(objects),
+            write,
+        }),
         every.as_secs(),
         // No poll is forced for the gauges' sake and none is left out by
         // need: every group is polled.
         false,
         false,
-    ))
+    );
+    // The monitor's maker takes whole seconds, one for less. An interval
+    // the monitor polls at is said again as the host stated it, ahead of
+    // the monitor's first share. One under the floor keeps the maker's
+    // second.
+    Arc::new(if every < LEAST_POLL_INTERVAL {
+        monitor
+    } else {
+        monitor.with_interval(every)
+    })
 }
 
 #[cfg(test)]

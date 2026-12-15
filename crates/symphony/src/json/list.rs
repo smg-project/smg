@@ -387,12 +387,12 @@ impl Assembler {
                 }
             }
             Stage::Content => {
-                out.push(Event::Content(Text::uncounted(text.to_owned())));
+                out.push(Event::Content(Text::uncounted(text)));
                 ""
             }
             Stage::Malformed => {
                 out.push(Event::Malformed {
-                    text: Text::uncounted(text.to_owned()),
+                    text: Text::uncounted(text),
                     why: MalformedReason::TextInPlaceOfTheList,
                 });
                 ""
@@ -685,6 +685,21 @@ mod tests {
             })
             .collect();
         assert_eq!(dropped, ["[", ", ", "]"]);
+    }
+
+    #[test]
+    fn prose_after_the_first_delta_is_borrowed_from_its_delta() {
+        let mut assembler = Assembler::new(0, ids(), Framing::Bare);
+        let mut out = Events::new();
+        let second = "and more prose";
+        assembler.feed("Hello, ", &mut out);
+        out.consume().for_each(drop);
+        assembler.feed(second, &mut out);
+        let borrowed = out.as_slice().iter().any(|event| match event {
+            Event::Content(text) => text.text.as_ptr() == second.as_ptr(),
+            _ => false,
+        });
+        assert!(borrowed, "the content of a prose delta was copied");
     }
 
     #[test]

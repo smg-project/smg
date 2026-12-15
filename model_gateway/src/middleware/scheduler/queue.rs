@@ -1,10 +1,4 @@
-//! Per-class waiter queue used by [`super::engine`] to hold admission
-//! candidates while their class is at capacity.
-
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use smg_auth::RequestId;
@@ -12,18 +6,10 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{engine::SchedulerPermit, Class};
+use crate::middleware::fifo::Fifo;
 
-/// A request waiting for admission in a class queue.
-///
-/// Carries the class lane to admit under, the wait-start instant (used
-/// by the dispatcher's starvation override), the request id (carried
-/// so admit can build the inflight handle after dequeue), the
-/// cancellation token the client owns (lets the queue GC walkaway
-/// clients without admitting them), and the oneshot the dispatcher
-/// uses to hand back the [`SchedulerPermit`] when this waiter is
-/// admitted. Rejections (queue full, queue timeout, client cancelled)
-/// are returned synchronously from `admit` and never go through the
-/// channel, so this carries only the success case.
+/// `admit` returns rejections directly. Only a permit crosses the oneshot, and `request_id`
+/// identifies the inflight handle after dequeue.
 #[derive(Debug)]
 pub struct Waiter {
     pub class: Class,
@@ -50,84 +36,99 @@ impl Waiter {
     }
 }
 
-/// Per-class waiter queue.
-///
-/// Implemented as a trait so the v1 FIFO impl can be swapped for a
-/// per-tenant fair-queue implementation without touching the scheduler.
-/// All methods are sync; the queue is a contention point on slot release
-/// and admission, so it uses `parking_lot::Mutex` rather than an async
-/// mutex.
+/// The trait hides queue discipline from the scheduler. Admission and dispatch on slot release
+/// contend for the queue, so methods are synchronous and the FIFO uses `parking_lot::Mutex`.
 pub trait ClassQueue: Send + Sync {
-    /// Append a waiter. Returns `Err(waiter)` when the queue is at its
-    /// configured limit so the caller can convert the rejection into a
-    /// 429 response.
-    fn try_enqueue(&self, waiter: Waiter) -> Result<(), Waiter>;
+    /// Append and return a ticket for [`ClassQueue::leave`], or `Err(waiter)` at the limit
+    /// so the caller can return HTTP 429.
+    fn try_enqueue(&self, waiter: Waiter) -> Result<u64, Waiter>;
 
     /// Pop the next waiter, or `None` when empty.
     fn pop_eligible(&self) -> Option<Waiter>;
 
-    /// Wall-clock age of the head waiter (used by the dispatcher's
-    /// starvation override). `None` when empty.
+    /// Elapsed wait of the head for starvation checks, or `None` if empty.
     fn head_age(&self) -> Option<Duration>;
 
-    /// Current depth, including waiters whose cancel token has fired.
+    /// Count each waiter until it leaves or is popped.
     fn depth(&self) -> usize;
 
     /// Configured maximum depth (the queue-size limit), for metrics.
     fn capacity(&self) -> usize;
 
-    /// Drain any leading run of waiters whose cancel token has fired
-    /// (clients that walked away while queued). One call removes every
-    /// consecutive cancelled head in a single lock acquisition; the
-    /// first non-cancelled or empty position stops the scan.
+    /// If admission ends unsuccessfully, remove the waiter wherever it still sits so depth
+    /// falls immediately. Ignore tickets already popped.
+    fn leave(&self, ticket: u64);
+
+    /// Discard the entire cancelled prefix under one lock, stopping at the first live waiter
+    /// or an empty queue. This covers the gap between cancellation and [`ClassQueue::leave`].
     fn drop_cancelled_head(&self);
 }
 
 /// First-in, first-out per-class queue with a fixed maximum depth.
 pub struct FifoClassQueue {
-    waiters: Mutex<VecDeque<Waiter>>,
+    fifo: Mutex<Fifo<Waiter>>,
     max: usize,
 }
 
 impl FifoClassQueue {
     pub fn new(max: usize) -> Self {
         Self {
-            waiters: Mutex::new(VecDeque::with_capacity(max.min(64))),
+            fifo: Mutex::new(Fifo::with_capacity(max.min(64))),
             max,
         }
+    }
+
+    /// The places the queue holds, the empty ones among them.
+    #[cfg(test)]
+    fn places(&self) -> usize {
+        self.fifo.lock().places().len()
     }
 }
 
 impl ClassQueue for FifoClassQueue {
-    fn try_enqueue(&self, waiter: Waiter) -> Result<(), Waiter> {
-        let mut guard = self.waiters.lock();
-        if guard.len() >= self.max {
+    fn try_enqueue(&self, waiter: Waiter) -> Result<u64, Waiter> {
+        let mut fifo = self.fifo.lock();
+        if fifo.waiting() >= self.max {
             return Err(waiter);
         }
-        guard.push_back(waiter);
-        Ok(())
+        Ok(fifo.push(waiter))
     }
 
     fn pop_eligible(&self) -> Option<Waiter> {
-        self.waiters.lock().pop_front()
+        self.fifo.lock().pop().map(|(_, waiter)| waiter)
     }
 
     fn head_age(&self) -> Option<Duration> {
-        self.waiters.lock().front().map(|w| w.queued_at.elapsed())
+        let fifo = self.fifo.lock();
+        let (_, head) = fifo.front()?;
+        Some(head.queued_at.elapsed())
     }
 
     fn depth(&self) -> usize {
-        self.waiters.lock().len()
+        self.fifo.lock().waiting()
     }
 
     fn capacity(&self) -> usize {
         self.max
     }
 
+    fn leave(&self, ticket: u64) {
+        let mut fifo = self.fifo.lock();
+        if let Ok(at) = fifo
+            .places()
+            .binary_search_by_key(&ticket, |(ticket, _)| *ticket)
+        {
+            fifo.leave_at(at);
+        }
+    }
+
     fn drop_cancelled_head(&self) {
-        let mut guard = self.waiters.lock();
-        while guard.front().is_some_and(|w| w.cancel.is_cancelled()) {
-            guard.pop_front();
+        let mut fifo = self.fifo.lock();
+        while fifo
+            .front()
+            .is_some_and(|(_, head)| head.cancel.is_cancelled())
+        {
+            fifo.pop();
         }
     }
 }

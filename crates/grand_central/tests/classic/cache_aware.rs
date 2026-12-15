@@ -1,32 +1,10 @@
-//! The classic cache-aware rows in single placement: the policy's
-//! configuration, the matcher the row's requests reach (the tree of text,
-//! the tree of token ids, or the index of the blocks the workers report), a
-//! pool of workers, what a router holds of each one and a list of steps.
+//! Replay classic cache-aware single placements. Prompts and their shared prefixes span
+//! whole blocks in these rows. The direct replay reconstructs affinity from placement
+//! history for trees and from stored and removed blocks for the event index. See
+//! `Row::hosted` for rows requiring worker objects instead.
 //!
-//! A prompt is runs of token ids, `[first, count]` each: the ids `first`,
-//! `first + 1` and so on. Under the text matcher it is carried as text,
-//! four characters an id. Every prompt and every shared prefix of the rows
-//! is whole blocks.
-//!
-//! What a worker holds of a request reaches the decision as a host lends
-//! it. The matchers read apart, and the row's matcher says which reading
-//! the replay hands the engine:
-//!
-//! - the index: the affinity column, every worker holding its own depth,
-//!   by the blocks the row's `stored` and `removed` steps wrote for it;
-//! - a tree: the classic's tree names the holders of the deepest match over
-//!   the whole pool and nobody else, and reads the match by two numbers,
-//!   its size and the prompt's in the tree's own unit. The replay names
-//!   those holders as the rows of a tree's match, with the two numbers,
-//!   from the row's own history: each request wrote its prompt for the
-//!   worker it was placed on.
-//!
-//! A row under the index is handed that column by the replay's own count
-//! of the blocks each worker stored.
-//!
-//! The profile is stated here from the row's configuration ([`Row::spec`]).
-//! Every worker of a row is as young as the row, and no index holds a
-//! thousand blocks, so no row reaches the warm-up slice or the diversion.
+//! Workers are as young as the row and each index holds fewer than a thousand blocks,
+//! so these rows exercise neither the warm-up slice nor diversion.
 
 use std::time::Instant;
 
@@ -45,29 +23,24 @@ use smg_grand_central::{
 
 use crate::{Outcome, Recorded, Replayed};
 
-/// The classic policy these rows record, as a sheet's head names it.
 pub const POLICY: &str = "cache_aware";
 
 const MODEL: &str = "m";
 
-/// Characters of a text an id: a prompt carried as text spells each id as
-/// four hex digits.
+/// The recorder spells each text id as four hex digits, estimated as one token.
 const CHARS_PER_ID: u32 = 4;
 
-/// What a request's prompt is matched by.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Matcher {
-    /// The tree of text: the request carries its prompt as text.
     Text,
-    /// The tree of token ids.
     Tokens,
     /// The index of the blocks the workers report.
     Events,
 }
 
-/// The classic policy's configuration, each field in the spelling of the
-/// gateway's configuration file.
+/// Rows use gateway field names and omit unset temperature, decay, accounting time and
+/// uncached credit.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Config {
     cache_threshold: f32,
@@ -76,9 +49,16 @@ struct Config {
     block_size: u32,
     balance_token_usage_threshold: f32,
     overload_token_usage_threshold: f32,
+    #[serde(default)]
+    selection_temperature: f32,
+    #[serde(default)]
+    overlap_decay: f32,
+    #[serde(default)]
+    selection_accounting_ttl_ms: u64,
+    #[serde(default)]
+    balance_uncached_credit: bool,
 }
 
-/// What the router holds of a worker besides its requests and its report.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
@@ -99,9 +79,8 @@ impl State {
     }
 }
 
-/// What a worker's report says: running and waiting requests, the resident
-/// context tokens when the worker counts them, the token-work of its queue,
-/// the tokens per second it drains (`0`: unknown) and its KV-cache usage.
+/// Resident tokens count request contexts where reported. Waiting tokens measure queued
+/// work. Throughput is tokens per second, with zero meaning unknown.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Report {
     running: u32,
@@ -112,8 +91,6 @@ struct Report {
     kv_usage_permille: u16,
 }
 
-/// One worker of a row: the requests the host holds on it, its state and
-/// its report, if there is one.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct WorkerState {
     in_flight: u32,
@@ -127,11 +104,9 @@ type Prompt = Vec<[u32; 2]>;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: its prompt and the workers an earlier attempt of it
-    /// already tried. The picked worker then holds one more request.
+    /// `tried` lists workers from earlier attempts.
     Pick { prompt: Prompt, tried: Vec<usize> },
-    /// The request of an earlier `Pick` ends, named by its number among the
-    /// row's picks: its worker holds one fewer and the engine is told.
+    /// Count all picks. Completing an unplaced or future pick fails the row.
     Complete(usize),
     /// The requests the host holds on each worker, from here on.
     Loads(Vec<u32>),
@@ -141,13 +116,14 @@ enum Step {
     Reports(Vec<Option<Report>>),
     /// A worker reports that it stored the blocks of a prompt.
     Stored { worker: usize, prompt: Prompt },
-    /// A worker reports that it removed the blocks of a prompt past the
-    /// first `kept_blocks`.
+    /// Remove this prompt's blocks after the first `kept_blocks`.
     Removed {
         worker: usize,
         prompt: Prompt,
         kept_blocks: usize,
     },
+    /// That many milliseconds pass before the next step.
+    Wait(u64),
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,9 +136,7 @@ pub struct Row {
     outcome: Outcome,
 }
 
-/// The gateway's command line defaults. The crate's preset states the same
-/// numbers by stating none, so a row recorded under them asks the preset as
-/// it is named.
+/// Gateway command-line defaults, implicit in the named preset.
 const NAMED: Config = Config {
     cache_threshold: 0.3,
     balance_abs_threshold: 64,
@@ -170,22 +144,20 @@ const NAMED: Config = Config {
     block_size: 16,
     balance_token_usage_threshold: 1.0,
     overload_token_usage_threshold: 1.0,
+    selection_temperature: 0.0,
+    overlap_decay: 0.0,
+    selection_accounting_ttl_ms: 0,
+    balance_uncached_credit: false,
 };
 
-/// Whether two numbers of a configuration are the same number as written.
 fn same(one: f32, other: f32) -> bool {
     one.to_bits() == other.to_bits()
 }
 
 impl Row {
-    /// The row's profile: the crate's `cache_aware` preset, with each
-    /// number of the classic's configuration set on the preset's own stage
-    /// where it differs from the gateway's command line default. The
-    /// filters, the stages and their order, their weights and the pick are
-    /// the preset's, so a change of the preset reaches every row, and a row
-    /// recorded under those defaults asks the preset as it is named. A tree
-    /// is a predictor of placements: a tree row names that source, and an
-    /// index row names none.
+    /// Keep the preset's filters, stage order, weights and picker under test. Override
+    /// settings that differ from `NAMED`. At defaults only tree rows need a change because
+    /// trees predict placements.
     fn spec(&self) -> Result<PolicySpec, String> {
         let config = &self.config;
         let preset = PolicySpec::preset(POLICY).map_err(|err| err.to_string())?;
@@ -221,6 +193,21 @@ impl Row {
                         "rel": config.balance_rel_threshold
                     });
                 }
+                // Temperature controls the draw among holders.
+                if !same(config.selection_temperature, NAMED.selection_temperature) {
+                    affinity["temperature"] = config.selection_temperature.into();
+                }
+                // Backlog decays a holder's overlap.
+                if !same(config.overlap_decay, NAMED.overlap_decay) {
+                    affinity["decay"] = config.overlap_decay.into();
+                }
+                if config.selection_accounting_ttl_ms != NAMED.selection_accounting_ttl_ms {
+                    affinity["accounting_ttl_ms"] = config.selection_accounting_ttl_ms.into();
+                }
+                // Keep any spill thresholds when enabling credit for the remaining prefill work.
+                if config.balance_uncached_credit != NAMED.balance_uncached_credit {
+                    affinity["spill"]["uncached_credit"] = config.balance_uncached_credit.into();
+                }
             }
             // A stage at its defaults is stated by its bare name.
             if stage.as_str() == Some("kv-pressure") || stage.get("kv-pressure").is_some() {
@@ -239,9 +226,19 @@ impl Row {
         serde_json::from_value(document).map_err(|err| err.to_string())
     }
 
-    /// Token ids a block: the block size under the tree of token ids and
-    /// the index, a quarter of it under the tree of text, whose blocks are
-    /// characters.
+    /// The classic policy books dispatches for the accounting window only with the
+    /// event index. Tree rows ignore the TTL even when it is nonzero.
+    fn accounted(&self) -> bool {
+        self.matcher == Matcher::Events && self.config.selection_accounting_ttl_ms != 0
+    }
+
+    /// Uncached credit needs the decision's statement of what the worker holds at dispatch.
+    /// The direct replay omits that information.
+    fn hosted(&self) -> bool {
+        self.accounted() || self.config.balance_uncached_credit
+    }
+
+    /// Text blocks count characters. Token trees and the event index count ids.
     fn ids_per_block(&self) -> usize {
         let block = self.config.block_size as usize;
         match self.matcher {
@@ -251,7 +248,6 @@ impl Row {
     }
 }
 
-/// The token ids of a prompt.
 fn ids(prompt: &[[u32; 2]]) -> Vec<u32> {
     prompt
         .iter()
@@ -259,7 +255,6 @@ fn ids(prompt: &[[u32; 2]]) -> Vec<u32> {
         .collect()
 }
 
-/// The report as an engine of one rank sends it.
 fn wire(report: Report) -> WorkerLoadResponse {
     let count = |n: u32| i32::try_from(n).expect("a recorded count fits the wire's field");
     WorkerLoadResponse {
@@ -277,47 +272,33 @@ fn wire(report: Report) -> WorkerLoadResponse {
     }
 }
 
-/// The report as a host writes it into the view: through the crate's own
-/// row builder, as the polled report of a worker outside a pair, read at
-/// the instant it was sampled.
+/// Replay a polled report outside a pair, read at its sample instant.
 fn load_row(report: Report) -> LoadRow {
     let now = Instant::now();
     smg_grand_central::load::load_row(&wire(report), Role::Single, now, now, SignalSource::Poll)
 }
 
-/// The worker the row lists at `i`, as the view names it.
 fn id(i: usize) -> WorkerId {
     WorkerId(1_000 + i as u64)
 }
 
-/// The engine of the row's profile over the row's pool in its starting
-/// state, with the host's side of a dispatch and what each worker holds.
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
     scratch: Scratch,
-    /// The host's clock, microseconds: a report is sampled and a decision
-    /// issued each at its own instant.
+    /// Host microseconds, with distinct instants for report steps and decisions.
     clock: u64,
     matcher: Matcher,
     block_size: u32,
     ids_per_block: usize,
-    /// What each worker holds, as token ids. Under a tree: the prompts of
-    /// the requests placed on it. Under the index: every prefix of whole
-    /// blocks it stored and did not remove.
+    /// Token ids of placed prompts for trees, or of each stored, unremoved whole-block
+    /// prefix for the event index.
     held: Vec<Vec<Vec<u32>>>,
-    /// The lease, the target and the worker of each request so far, or
-    /// nothing where the request was not placed: a row numbers its
-    /// requests by every pick, as its recorder does.
     picked: Vec<Option<(Lease, Target, usize)>>,
-    /// What stops the row's run, in its own words: the end of a request
-    /// that no worker holds.
     parted: Option<String>,
 }
 
 impl Bed {
-    /// The bed, or the validator's words when this crate does not build the
-    /// row's profile.
     fn new(row: &Row, spec: &PolicySpec) -> Result<Self, String> {
         let engine = spec.validate().map_err(|err| err.to_string())?;
         let clock = 1_000;
@@ -351,9 +332,7 @@ impl Bed {
         })
     }
 
-    /// The affinity column of a request for `prompt` under the index: the
-    /// replay's own count. Every worker by its own depth: the leading
-    /// blocks of the prompt it holds, each as the prefix that ends at it.
+    /// Reconstruct each worker's index depth by counting consecutive leading blocks it holds.
     fn column(&self, prompt: &[u32]) -> Vec<AffinityFacts> {
         let per = self.ids_per_block;
         let depth = |held: &Vec<Vec<u32>>| {
@@ -369,12 +348,9 @@ impl Bed {
         self.held.iter().map(depth).collect()
     }
 
-    /// What a tree's match of a request for `prompt` names: the holders of
-    /// the deepest match alone, by the prompts placed on each worker, and
-    /// the match's two numbers in the tree's own unit. The tree of token
-    /// ids walks whole pages, a page a block. The tree of text matches
-    /// character by character, each id spelled as the recorder spells it.
-    /// A holder's row counts the whole blocks of its match.
+    /// Only holders of the deepest positive match in the pool qualify. Measure both match
+    /// and prompt in the tree's units. Token trees walk whole blocks and text trees compare
+    /// characters. Holder rows always count whole blocks.
     fn tree_rows(&self, prompt: &[u32]) -> (Vec<AffinityHolder>, TreeMatch) {
         let text = self.matcher == Matcher::Text;
         let asked = spelled(prompt);
@@ -413,14 +389,11 @@ impl Bed {
         (holders, tree)
     }
 
-    /// One request decided and, when it is placed, dispatched as a host
-    /// commits it. The answer is the worker's place in the row, or a number
-    /// past the last worker for a request placed nowhere: the count of the
-    /// workers for a shed as saturated, the count plus one for any other.
+    /// Both replays return the worker position, pool size for a saturation shed, or
+    /// pool size plus one for any other failure to place.
     fn pick(&mut self, prompt: &[[u32; 2]], tried: &[usize], seed: u64) -> usize {
         self.clock += 1_000;
         let prompt = ids(prompt);
-        // The index's column, or the rows a tree's match names.
         let (column, (holders, tree)) = if self.matcher == Matcher::Events {
             (self.column(&prompt), (Vec::new(), None))
         } else {
@@ -434,8 +407,6 @@ impl Bed {
         let text = self.matcher == Matcher::Text;
         let mut facts = RequestFacts::default();
         facts.model = MODEL;
-        // A text of four characters an id is an estimate of one token
-        // an id.
         facts.prompt_tokens = prompt.len() as u32;
         facts.hash_kind = if text {
             HashKind::Text
@@ -470,23 +441,18 @@ impl Bed {
         let target = *pick.targets.first().expect("a target");
         let mut lease = Lease::default();
         lease.issued_micros = self.clock;
-        // A request carried as text states no size: the load stage
-        // credits its dispatch at its own mean.
+        // Text dispatches omit size so the load stage credits its own mean.
         lease.tokens = if text { 0 } else { prompt.len() as u32 };
         self.engine.on_dispatched(&lease, &target, Side::Single, 0);
         let place = target.position as usize;
         self.pool[place].in_flight += 1;
         self.picked.push(Some((lease, target, place)));
-        // A tree is written at every request, for the worker it chose.
         if self.matcher != Matcher::Events {
             self.held[place].push(prompt);
         }
         place
     }
 
-    /// The request of pick `n` ends: its worker holds one fewer, and the
-    /// engine is told. A row that ends a request no worker holds, one
-    /// placed nowhere or one not picked yet, stops in those words.
     fn complete(&mut self, n: usize) {
         let Some((lease, target, place)) = self.picked.get(n).copied().flatten() else {
             self.parted.get_or_insert_with(|| {
@@ -501,7 +467,6 @@ impl Bed {
         self.engine.on_completed(&lease, &ended);
     }
 
-    /// One step of the row; a request answers where it was placed.
     fn step(&mut self, step: &Step, seed: u64) -> Option<usize> {
         let per = self.ids_per_block;
         match step {
@@ -546,29 +511,26 @@ impl Bed {
                 self.held[*worker]
                     .retain(|h| h.len() <= kept_blocks * per || !prompt.starts_with(h));
             }
+            Step::Wait(millis) => self.clock += millis * 1_000,
         }
         None
     }
 }
 
-/// A prompt carried as text, as the recorder spells it: four hex digits an
-/// id.
 fn spelled(prompt: &[u32]) -> String {
     prompt.iter().map(|id| format!("{id:04x}")).collect()
 }
 
-/// The leading whole blocks two prompts share.
 fn shared_blocks(a: &[u32], b: &[u32], ids_per_block: usize) -> u32 {
     let shared = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     (shared / ids_per_block) as u32
 }
 
-/// The row run once from a fresh engine: where each request was placed, or
-/// the validator's words, or what stopped the run: the end of a request
-/// that no worker holds. `draw` separates the seeds of a drawn row's
-/// runs; a sequence row is run `0`. `spec` is the row's profile, read once
-/// a row.
+/// Each draw gets a fresh engine and separate seeds. Sequence rows use draw zero.
 fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
+    if row.hosted() {
+        return accounted::run(row, spec, draw);
+    }
     let mut bed = Bed::new(row, spec)?;
     let picked = row
         .steps
@@ -582,8 +544,319 @@ fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
     }
 }
 
-/// This crate's outcome for the row, in the shape of the recorded one, or
-/// its refusal of the row's profile.
+/// The host lends its event index instead of a reconstructed affinity column.
+/// Dispatch through the guard lets the engine record sent prefixes for the accounting
+/// window. Decide and send one millisecond after the preceding step. A wait advances
+/// the clock by the recorded milliseconds in place of sleeping.
+mod accounted {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use kv_index::{
+        request_prefix_hashes, ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock,
+    };
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            CacheIndex, CacheIndexes, Decision, HashSeeds, InProcess, LendsLists, LentList,
+            ListCell, PromptHashes, Request, RequestFacts, RequestMaker, ShedReason, WorkerId,
+            WorkerLists,
+        },
+        store::GatewayId,
+        tracking::{self, DecisionGuard, TransportClass},
+    };
+    use smg_worker::{
+        identity::basic::Worker, load::state::LoadSnapshot, test_support::ready_worker,
+        worker::WorkerStatus,
+    };
+
+    use super::{ids, wire, Report, Row, State, Step, MODEL};
+
+    fn address(place: usize) -> String {
+        format!("http://worker-{place}:8000")
+    }
+
+    /// The row's block size stands in for the size a host learns from worker events.
+    struct Lends {
+        index: Arc<ChainIndex>,
+        block_size: u32,
+    }
+
+    impl CacheIndexes for Lends {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            Some(Arc::clone(&self.index) as Arc<dyn CacheIndex>)
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            Some(self.block_size)
+        }
+    }
+
+    struct Asks<'a> {
+        request: Request<'a>,
+        members: LentList<'a>,
+        loads: &'a Arc<LoadSnapshot>,
+    }
+
+    impl RequestMaker for Asks<'_> {
+        fn model(&self) -> &str {
+            MODEL
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            self.request
+        }
+
+        fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
+            Some(self.loads)
+        }
+    }
+
+    impl LendsLists for Asks<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members)
+        }
+    }
+
+    struct Host<'e> {
+        engine: &'e InProcess,
+        /// The row's document, for the hashes of a prompt's blocks.
+        document: &'e AppliedSpec,
+        list: Arc<[Arc<dyn Worker>]>,
+        cell: ListCell,
+        index: Arc<ChainIndex>,
+        /// The index's number of each worker and the map of its blocks.
+        stored: Vec<(u32, ChainBlockMap)>,
+        loads: Arc<LoadSnapshot>,
+        block_size: u32,
+        start: Instant,
+        /// Microseconds since `start`.
+        clock: u64,
+        picked: Vec<Option<(DecisionGuard<&'e InProcess>, usize)>>,
+        parted: Option<String>,
+    }
+
+    impl<'e> Host<'e> {
+        fn new(engine: &'e InProcess, document: &'e AppliedSpec, row: &Row) -> Self {
+            let list: Arc<[Arc<dyn Worker>]> = (0..row.workers.len())
+                .map(|place| ready_worker(&address(place), MODEL))
+                .collect();
+            let index = Arc::new(ChainIndex::new());
+            let stored = (0..list.len())
+                .map(|place| {
+                    let number = index.intern_worker(&address(place));
+                    (number.expect("an index number"), ChainBlockMap::new())
+                })
+                .collect();
+            let block_size = row.config.block_size;
+            engine.affinity().set_indexes(Arc::new(Lends {
+                index: Arc::clone(&index),
+                block_size,
+            }));
+            let mut host = Self {
+                engine,
+                document,
+                list,
+                cell: ListCell::default(),
+                index,
+                stored,
+                loads: LoadSnapshot::from_loads_for_test(Vec::new()),
+                block_size,
+                start: Instant::now(),
+                clock: 1_000,
+                picked: Vec::new(),
+                parted: None,
+            };
+            let workers = &row.workers;
+            host.loads(&workers.iter().map(|w| w.in_flight).collect::<Vec<_>>());
+            host.states(&workers.iter().map(|w| w.state).collect::<Vec<_>>());
+            host.publish(&workers.iter().map(|w| w.report).collect::<Vec<_>>());
+            host
+        }
+
+        fn now(&self) -> Instant {
+            self.start + Duration::from_micros(self.clock)
+        }
+
+        fn hashed(&self, ids: &[u32]) -> PromptHashes {
+            let block = Some(self.block_size);
+            PromptHashes::under_document(self.document, block, Some(ids), None, HashSeeds::PLAIN)
+        }
+
+        /// Use the same hashes for simulated worker events and requests. Each whole block
+        /// is keyed by the hash of the prefix ending there.
+        fn blocks(&self, ids: &[u32]) -> Vec<StoredBlock> {
+            let prompt = self.hashed(ids);
+            let mut facts = RequestFacts::default();
+            prompt.write_to(&mut facts);
+            let contents: Vec<ContentHash> = facts
+                .block_hashes
+                .iter()
+                .map(|&hash| ContentHash(hash))
+                .collect();
+            contents
+                .iter()
+                .zip(request_prefix_hashes(&contents))
+                .map(|(&content_hash, seq_hash)| StoredBlock {
+                    seq_hash,
+                    content_hash,
+                })
+                .collect()
+        }
+
+        fn loads(&self, loads: &[u32]) {
+            assert_eq!(loads.len(), self.list.len(), "a load of every worker");
+            for (worker, &want) in self.list.iter().zip(loads) {
+                while worker.load() < want as usize {
+                    worker.increment_load();
+                }
+                while worker.load() > want as usize {
+                    worker.decrement_load();
+                }
+            }
+        }
+
+        fn states(&self, states: &[State]) {
+            assert_eq!(states.len(), self.list.len(), "a state of every worker");
+            for (worker, &state) in self.list.iter().zip(states) {
+                worker.set_status(if state == State::Down {
+                    WorkerStatus::NotReady
+                } else {
+                    WorkerStatus::Ready
+                });
+                worker.set_overloaded(state == State::Over);
+            }
+        }
+
+        /// Sample all reports at the host clock's current instant.
+        fn publish(&mut self, reports: &[Option<Report>]) {
+            assert_eq!(reports.len(), self.list.len(), "a report of every worker");
+            let at = self.now();
+            let sampled = reports.iter().enumerate().filter_map(|(place, report)| {
+                let mut wire = wire((*report)?);
+                wire.sampled_at = Some(at);
+                Some((address(place), wire))
+            });
+            self.loads = LoadSnapshot::from_loads_for_test(sampled.collect());
+        }
+
+        /// Use the same placement codes as `Bed::pick`.
+        fn pick(&mut self, prompt: &[[u32; 2]], tried: &[usize], seed: u64) -> usize {
+            self.clock += 1_000;
+            let now = self.now();
+            let ids = ids(prompt);
+            let hashed = self.hashed(&ids);
+            let tried: Vec<WorkerId> = tried
+                .iter()
+                .map(|&place| WorkerId::from_address(&address(place)))
+                .collect();
+            let mut facts = RequestFacts::default();
+            facts.model = MODEL;
+            facts.prompt_tokens = ids.len() as u32;
+            facts.attempt = u8::from(!tried.is_empty());
+            facts.tried = &tried;
+            facts.seed = seed;
+            hashed.write_to(&mut facts);
+            let asks = Asks {
+                request: Request::of(b"request", facts),
+                members: LentList::of(&self.list, &self.cell),
+                loads: &self.loads,
+            };
+            let decided = DecisionGuard::decide_under(self.engine, GatewayId::LOCAL, &asks, now);
+            let count = self.list.len();
+            let Ok(mut guard) = decided else {
+                self.picked.push(None);
+                return count + 1;
+            };
+            let place = match guard.decision() {
+                Decision::Pick(pick) => pick.targets.first().expect("a target").position as usize,
+                Decision::Shed(shed) if shed.reason == ShedReason::Saturated => {
+                    self.picked.push(None);
+                    return count;
+                }
+                Decision::Shed(_) | Decision::Queue(_) => {
+                    self.picked.push(None);
+                    return count + 1;
+                }
+            };
+            guard.dispatched(now);
+            self.list[place].increment_load();
+            self.picked.push(Some((guard, place)));
+            place
+        }
+
+        fn complete(&mut self, n: usize) {
+            let now = self.now();
+            let Some((guard, place)) = self.picked.get_mut(n).and_then(Option::as_mut) else {
+                self.parted.get_or_insert_with(|| {
+                    format!("the row ends the request of pick {n}, which no worker holds")
+                });
+                return;
+            };
+            let pick = guard.decision().pick().expect("a placed request");
+            let served = pick.targets.first().expect("a target").id;
+            let ended = tracking::Outcome::reported(200, TransportClass::Ok)
+                .with_served(tracking::Side::Single, served);
+            guard.completed(&ended, now);
+            self.list[*place].decrement_load();
+        }
+
+        fn step(&mut self, step: &Step, seed: u64) -> Option<usize> {
+            match step {
+                Step::Pick { prompt, tried } => return Some(self.pick(prompt, tried, seed)),
+                Step::Complete(n) => self.complete(*n),
+                Step::Loads(loads) => self.loads(loads),
+                Step::States(states) => self.states(states),
+                Step::Reports(reports) => {
+                    self.clock += 1_000;
+                    self.publish(reports);
+                }
+                Step::Stored { worker, prompt } => {
+                    let blocks = self.blocks(&ids(prompt));
+                    let (number, map) = &mut self.stored[*worker];
+                    let stored = self.index.apply_stored(*number, &blocks, None, map);
+                    stored.expect("the blocks are stored");
+                }
+                Step::Removed {
+                    worker,
+                    prompt,
+                    kept_blocks,
+                } => {
+                    let blocks = self.blocks(&ids(prompt));
+                    let hashes: Vec<SequenceHash> = blocks
+                        .iter()
+                        .skip(*kept_blocks)
+                        .map(|block| block.seq_hash)
+                        .collect();
+                    let (number, map) = &mut self.stored[*worker];
+                    self.index.apply_removed(*number, &hashes, map);
+                }
+                Step::Wait(millis) => self.clock += millis * 1_000,
+            }
+            None
+        }
+    }
+
+    pub(super) fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
+        let applied = || AppliedSpec::validate(spec).map_err(|err| err.to_string());
+        let engine = InProcess::new(applied()?);
+        let document = applied()?;
+        let mut host = Host::new(&engine, &document, row);
+        let picked = row
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(n, step)| host.step(step, draw * 1_000 + n as u64 + 1))
+            .collect();
+        match host.parted.take() {
+            Some(why) => Err(why),
+            None => Ok(picked),
+        }
+    }
+}
+
 fn replay(row: &Row) -> Replayed {
     let spec = match row.spec() {
         Ok(spec) => spec,
@@ -595,10 +868,8 @@ fn replay(row: &Row) -> Replayed {
             Err(why) => Replayed::Refused(why),
         },
         Outcome::Counts { draws, .. } => {
-            // Each draw runs the row from a fresh engine, as the recorder
-            // ran it from a fresh policy. The row's last request is the one
-            // counted. A drawn row places every request: a draw that places
-            // one nowhere answers as its sequence, which no count equals.
+            // As in the recording, count only the last request. Every request must place,
+            // so return a mismatching sequence if even an earlier pick failed.
             let mut counts = vec![0u32; row.workers.len()];
             for draw in 1..=u64::from(*draws) {
                 match run(row, &spec, draw) {
@@ -632,17 +903,52 @@ impl Recorded for Row {
     }
 
     fn replay(&self) -> Replayed {
-        replay(self)
+        held(self, replay(self))
     }
 }
 
-/// Rows copied from the recorded sheet: under the tree of token ids a holder
-/// kept, the count gate with its spill, a match at the threshold, the deepest
-/// holder tried and a KV gate; under the index the deepest holder and equal
-/// holders, the deepest holder tried, a removed block and a drawn pair of
-/// holders; under the tree of text a match at the threshold.
+/// An exception must match `here` and still differ from the recording.
+/// With uncached credit the gateway charges the remainder only for picks among the
+/// deepest holders kept by its count gate. All other picks cost the full prompt.
+struct Apart {
+    row: &'static str,
+    here: &'static [usize],
+    rule: &'static str,
+}
+
+/// With uncached credit the engine charges only what the decision says remains to
+/// prefill, even after a spill to a shallower match.
+const APART: &[Apart] = &[Apart {
+    row: "events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt",
+    here: &[1, 1],
+    rule: "a send counts the prompt its worker has left to prefill, after a spill too",
+}];
+
+fn held(row: &Row, here: Replayed) -> Replayed {
+    let Some(apart) = APART.iter().find(|apart| apart.row == row.name) else {
+        return here;
+    };
+    match (&here, &row.outcome) {
+        (Replayed::Ran(Outcome::Sequence(picks)), Outcome::Sequence(recorded))
+            if picks == recorded =>
+        {
+            Replayed::Refused(format!(
+                "it replays as recorded now ({}): take the row out of APART",
+                apart.rule
+            ))
+        }
+        (Replayed::Ran(Outcome::Sequence(picks)), Outcome::Sequence(recorded))
+            if picks == apart.here =>
+        {
+            Replayed::Ran(Outcome::Sequence(recorded.clone()))
+        }
+        _ => here,
+    }
+}
+
+/// Recorded examples for both trees and the event index.
 pub const INLINE: &str = r#"{
-  "recorded_from": "bfe189b332349c44cf7e3b6e1102a9b5a2699d9d",
+  "recorded_from": "c980fab8e689d8286ee55d6932b0669c2b4c46b1",
   "policy": "cache_aware",
   "rows": [
     {
@@ -800,7 +1106,41 @@ pub const INLINE: &str = r#"{
         {"stored": {"worker": 1, "prompt": [[1000, 64]]}},
         {"pick": {"prompt": [[1000, 64]], "tried": []}}
       ],
-      "outcome": {"counts": {"draws": 6000, "counts": [3013, 2987, 0]}}
+      "outcome": {"counts": {"draws": 6000, "counts": [2957, 3043, 0]}}
+    },
+    {
+      "name": "events-at-a-temperature-of-0.3-holders-of-two-depths-are-drawn-by-depth",
+      "matcher": "events",
+      "config": {"cache_threshold": 0.3, "balance_abs_threshold": 64, "balance_rel_threshold": 1.5, "block_size": 16, "balance_token_usage_threshold": 1.0, "overload_token_usage_threshold": 1.0, "selection_temperature": 0.3},
+      "workers": [
+        {"in_flight": 3, "state": "free", "report": null},
+        {"in_flight": 1, "state": "free", "report": null},
+        {"in_flight": 0, "state": "free", "report": null},
+        {"in_flight": 0, "state": "free", "report": null}
+      ],
+      "steps": [
+        {"stored": {"worker": 0, "prompt": [[1000, 64]]}},
+        {"stored": {"worker": 1, "prompt": [[1000, 32]]}},
+        {"pick": {"prompt": [[1000, 64]], "tried": []}}
+      ],
+      "outcome": {"counts": {"draws": 6000, "counts": [5783, 217, 0, 0]}}
+    },
+    {
+      "name": "events-under-a-decay-of-0.5-a-backlog-gives-the-request-to-a-shallower-holder",
+      "matcher": "events",
+      "config": {"cache_threshold": 0.3, "balance_abs_threshold": 64, "balance_rel_threshold": 1.5, "block_size": 16, "balance_token_usage_threshold": 1.0, "overload_token_usage_threshold": 1.0, "overlap_decay": 0.5},
+      "workers": [
+        {"in_flight": 0, "state": "free", "report": {"running": 0, "queued": 0, "resident_tokens": null, "waiting_tokens": 64, "throughput": 0, "kv_usage_permille": 100}},
+        {"in_flight": 0, "state": "free", "report": {"running": 0, "queued": 0, "resident_tokens": null, "waiting_tokens": 0, "throughput": 0, "kv_usage_permille": 100}},
+        {"in_flight": 0, "state": "free", "report": {"running": 0, "queued": 0, "resident_tokens": null, "waiting_tokens": 0, "throughput": 0, "kv_usage_permille": 100}},
+        {"in_flight": 0, "state": "free", "report": {"running": 0, "queued": 0, "resident_tokens": null, "waiting_tokens": 0, "throughput": 0, "kv_usage_permille": 100}}
+      ],
+      "steps": [
+        {"stored": {"worker": 0, "prompt": [[1000, 64]]}},
+        {"stored": {"worker": 1, "prompt": [[1000, 48]]}},
+        {"pick": {"prompt": [[1000, 64]], "tried": []}}
+      ],
+      "outcome": {"sequence": [1]}
     },
     {
       "name": "text-a-match-at-the-threshold-is-a-miss",
@@ -821,10 +1161,6 @@ pub const INLINE: &str = r#"{
   ]
 }"#;
 
-/// A row recorded under the gateway's command line defaults sets no number
-/// on the preset: an index row asks it as it is named, and a tree row names
-/// its source alone. The sheet holds such rows under both readings, so the
-/// preset's own numbers are held to the gateway's.
 #[test]
 fn a_row_at_the_command_lines_defaults_asks_the_preset_as_it_is_named() {
     let sheet: serde_json::Value =
@@ -846,7 +1182,10 @@ fn a_row_at_the_command_lines_defaults_asks_the_preset_as_it_is_named() {
             && same(
                 config.overload_token_usage_threshold,
                 NAMED.overload_token_usage_threshold,
-            );
+            )
+            && same(config.selection_temperature, NAMED.selection_temperature)
+            && same(config.overlap_decay, NAMED.overlap_decay)
+            && config.selection_accounting_ttl_ms == NAMED.selection_accounting_ttl_ms;
         if !at_defaults {
             continue;
         }
@@ -875,10 +1214,6 @@ fn a_row_at_the_command_lines_defaults_asks_the_preset_as_it_is_named() {
     );
 }
 
-/// A row that parts from what its recorder holds fails by its name, not by
-/// a panic of the walk. The end of a request that no worker holds stops the
-/// row in those words. A draw that places a request nowhere answers as its
-/// sequence, though its last request is placed.
 #[test]
 fn a_request_placed_nowhere_fails_its_row() {
     let row = |steps: serde_json::Value, outcome: serde_json::Value| -> Row {
@@ -906,21 +1241,17 @@ fn a_request_placed_nowhere_fails_its_row() {
         Replayed::Ran(outcome) => panic!("the row ran: {outcome:?}"),
     };
 
-    // No worker is ready, so the pick places nothing, and the row ends it.
     let ended = row(
         serde_json::json!([pick, {"complete": 0}]),
         serde_json::json!({"sequence": [4]}),
     );
     assert!(refused(&ended).contains("pick 0"), "{}", refused(&ended));
-    // A row that ends a request ahead of its pick stops the same way.
     let early = row(
         serde_json::json!([{"complete": 1}, pick]),
         serde_json::json!({"sequence": [4]}),
     );
     assert!(refused(&early).contains("pick 1"), "{}", refused(&early));
 
-    // The first pick places nothing and the last, with every worker back,
-    // is placed: no draw of the row is counted.
     let drawn = row(
         serde_json::json!([pick, {"states": ["free", "free", "free"]}, pick]),
         serde_json::json!({"counts": {"draws": 6, "counts": [2, 2, 2]}}),

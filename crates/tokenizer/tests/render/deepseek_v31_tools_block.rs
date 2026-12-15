@@ -155,6 +155,10 @@ fn user(text: &str) -> Value {
     json!({"role": "user", "content": text})
 }
 
+/// A replacement template with the thinking switch that takes a parts list
+/// and writes nothing for the tools: `<IMG>` stands for each image part.
+const PARTS_TEMPLATE: &str = r"{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<IMG>{% endif %}{% endfor %}{% endif %}{% endfor %}{% if add_generation_prompt %}<｜Assistant｜>{% if not thinking %}</think>{% else %}<think>{% endif %}{% endif %}";
+
 /// A model directory with the architecture, the template inside
 /// `tokenizer_config.json` beside the checkpoint's special tokens, and a
 /// tokenizer that loads.
@@ -422,4 +426,48 @@ fn a_history_call_renders_with_its_arguments_as_the_request_sent_them() {
         user("Thanks."),
     ];
     assert_eq!(render(&tokenizer, &messages, &[]), ARGUMENTS_AS_WRITTEN);
+}
+
+/// Under a template that takes a parts list the block merges a leading
+/// developer message no other message would merge, and the merge keeps the
+/// text of that message alone: the prompt holds no image of it, and the
+/// order the tokenizer answers for the request leaves its place out. The
+/// same request without tools, or with a declared list that holds no tool,
+/// gets no block and keeps both images, in request order.
+#[test]
+fn a_message_the_block_merges_under_a_parts_list_is_left_out_of_the_rendered_order() {
+    let (_dir, tokenizer) = load("DeepseekV3ForCausalLM", PARTS_TEMPLATE);
+    let image = |name: &str| json!({"type": "image_url", "image_url": {"url": name}});
+    let messages = [
+        json!({"role": "developer", "content": [
+            {"type": "text", "text": "Be brief."}, image("https://example.com/a.png")
+        ]}),
+        json!({"role": "user", "content": [
+            image("https://example.com/b.png"), {"type": "text", "text": "Describe it."}
+        ]}),
+    ];
+    let roles = ["developer", "user"];
+
+    let with_tools = render(&tokenizer, &messages, &[weather_tool()]);
+    assert!(with_tools.contains("## Tools"), "{with_tools}");
+    assert_eq!(with_tools.matches("<IMG>").count(), 1, "{with_tools}");
+    assert_eq!(
+        tokenizer.rendered_message_order(&roles, Some(1)),
+        Some(vec![1])
+    );
+
+    let without_tools = render(&tokenizer, &messages, &[]);
+    assert_eq!(without_tools.matches("<IMG>").count(), 2, "{without_tools}");
+    assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
+
+    // `render` hands an empty list on as no tools: the declared empty list
+    // goes to the template by its own parameters.
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        tools: Some(&[]),
+        ..ChatTemplateParams::default()
+    };
+    let empty_tools = tokenizer.apply_chat_template(&messages, params).unwrap();
+    assert_eq!(empty_tools, without_tools);
+    assert_eq!(tokenizer.rendered_message_order(&roles, Some(0)), None);
 }

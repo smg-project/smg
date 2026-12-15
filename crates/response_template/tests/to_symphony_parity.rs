@@ -430,7 +430,8 @@ fn replay_sessions(
 ///   With the saying left out, it reads as transformers reads it.
 /// - X1: a field that does not repeat was written more than once; the table keeps every stay
 ///   where transformers keeps the last. The table reads what the template's reader closes in
-///   each field, joined.
+///   each field, joined. Such a field has no join of its own (loading refuses a join without
+///   repeats), so its stays are joined in order with nothing between them.
 fn explain(
     session: &Session,
     format: &Format,

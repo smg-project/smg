@@ -253,7 +253,8 @@ async fn a_rotated_key_is_fetched_once_the_interval_has_passed() {
     assert_eq!(server.hits(), 1);
 
     // ... and once the interval has passed, one refetch picks it up.
-    *provider.last_fetch_attempt.lock() = Some(Instant::now() - UNKNOWN_KID_REFRESH_INTERVAL);
+    *provider.last_fetch_attempt.lock() =
+        Some(tokio::time::Instant::now() - UNKNOWN_KID_REFRESH_INTERVAL);
     assert_eq!(
         provider
             .get_key("k2")
@@ -281,7 +282,8 @@ async fn a_failed_refetch_counts_against_the_interval() {
     let provider = server.provider();
     provider.get_key("k1").await.unwrap();
     *server.failing.write() = true;
-    *provider.last_fetch_attempt.lock() = Some(Instant::now() - UNKNOWN_KID_REFRESH_INTERVAL);
+    *provider.last_fetch_attempt.lock() =
+        Some(tokio::time::Instant::now() - UNKNOWN_KID_REFRESH_INTERVAL);
 
     assert!(matches!(
         provider.get_key("k2").await,
@@ -295,6 +297,87 @@ async fn a_failed_refetch_counts_against_the_interval() {
         Err(JwksError::KeyNotFound(_))
     ));
     assert_eq!(server.hits(), 2);
+}
+
+/// Lookups that find no key set side by side wait for one fetch and read the
+/// set it cached.
+#[tokio::test]
+async fn lookups_that_miss_together_share_one_fetch() {
+    let server = JwksServer::start(&["k1"]).await;
+    let provider = server.provider();
+
+    let (a, b, c, d) = tokio::join!(
+        provider.get_key("k1"),
+        provider.get_key("k1"),
+        provider.get_key("k1"),
+        provider.get_key("k1"),
+    );
+    assert!(a.is_ok() && b.is_ok() && c.is_ok() && d.is_ok());
+    assert_eq!(server.hits(), 1);
+}
+
+/// A key set that could not be fetched is not asked again by every lookup:
+/// lookups behind a failed fetch, one after another and side by side, read
+/// its error until the wait has passed, and each failure in a row doubles
+/// the wait.
+#[tokio::test]
+async fn lookups_behind_a_failed_fetch_wait_out_a_doubling_wait() {
+    let server = JwksServer::start(&["k1"]).await;
+    *server.failing.write() = true;
+    let provider = server.provider();
+
+    for _ in 0..3 {
+        assert!(matches!(
+            provider.get_key("k1").await,
+            Err(JwksError::JwksFetch(_))
+        ));
+    }
+    let (a, b, c, d) = tokio::join!(
+        provider.get_key("k1"),
+        provider.get_key("k1"),
+        provider.get_key("k1"),
+        provider.get_key("k1"),
+    );
+    assert!(a.is_err() && b.is_err() && c.is_err() && d.is_err());
+    assert_eq!(server.hits(), 1, "no fetch inside the wait");
+
+    // The first wait has passed: one fetch, and its failure doubles the wait.
+    step_clock(FIRST_RETRY_WAIT).await;
+    assert!(provider.get_key("k1").await.is_err());
+    assert_eq!(server.hits(), 2);
+    step_clock(FIRST_RETRY_WAIT).await;
+    assert!(provider.get_key("k1").await.is_err());
+    assert_eq!(server.hits(), 2, "no fetch inside the doubled wait");
+
+    // Once it has passed, a fetch that succeeds ends the wait.
+    step_clock(FIRST_RETRY_WAIT).await;
+    *server.failing.write() = false;
+    provider.get_key("k1").await.unwrap();
+    assert_eq!(server.hits(), 3);
+}
+
+#[test]
+fn the_wait_behind_a_failed_fetch_doubles_up_to_its_cap() {
+    let mut last: Option<FailedFetch> = None;
+    let mut waits = Vec::new();
+    for _ in 0..9 {
+        let wait = FailedFetch::next_wait(last.as_ref());
+        waits.push(wait.as_secs());
+        last = Some(FailedFetch {
+            at: tokio::time::Instant::now(),
+            wait,
+            error: JwksError::JwksFetch(String::new()),
+        });
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+}
+
+/// Moves the runtime clock on by `by`. The loopback server answers on real
+/// time, so the clock is paused only for the step.
+async fn step_clock(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
 }
 
 /// The expiry refresh and the unknown-`kid` refresh are one step: each
@@ -316,7 +399,8 @@ async fn an_expiry_refresh_and_an_unknown_kid_refresh_cache_the_fetched_set_alik
 
     // The unknown-kid refresh, once the interval has passed.
     *server.keys.write() = vec!["k2"];
-    *provider.last_fetch_attempt.lock() = Some(Instant::now() - UNKNOWN_KID_REFRESH_INTERVAL);
+    *provider.last_fetch_attempt.lock() =
+        Some(tokio::time::Instant::now() - UNKNOWN_KID_REFRESH_INTERVAL);
     provider.get_key("k2").await.unwrap();
     assert_eq!(cached_kids(&provider), ["k2"]);
     assert_eq!(server.hits(), 2);
@@ -512,4 +596,34 @@ async fn the_client_names_identity_so_a_server_compressing_unasked_answers_in_th
     let provider = JwksProvider::new(url, Duration::from_secs(3600)).unwrap();
     let key = provider.get_key("k1").await.unwrap();
     assert_eq!(key.jwk.common.key_id.as_deref(), Some("k1"));
+}
+
+/// Both an unknown JWK `kty` and a malformed known key type deserialize into
+/// `AlgorithmParameters::Other` under `jsonwebtoken` 12 and are rejected by
+/// `decoding_key` with a validation failure naming the `kty`.
+#[test]
+fn decoding_key_rejects_unknown_or_malformed_jwk_key_type() {
+    for (raw, expected_kty) in [
+        (
+            json!({ "kty": "AKP", "kid": "unknown-1", "alg": "RS256" }),
+            "AKP",
+        ),
+        (
+            json!({ "kty": "RSA", "kid": "malformed-rsa", "alg": "RS256", "n": "abc" }),
+            "RSA",
+        ),
+    ] {
+        let jwk: Jwk = serde_json::from_value(raw).unwrap();
+        assert!(
+            matches!(jwk.algorithm, AlgorithmParameters::Other(_)),
+            "expected AlgorithmParameters::Other for {expected_kty}, got {:?}",
+            jwk.algorithm
+        );
+
+        let err = decoding_key(&jwk).unwrap_err();
+        assert!(
+            matches!(&err, JwtValidatorError::ValidationFailed(msg) if msg.contains(expected_kty)),
+            "expected ValidationFailed naming {expected_kty}, got {err:?}"
+        );
+    }
 }

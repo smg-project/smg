@@ -1,0 +1,139 @@
+//! For these presets no stage reads counts. While every worker on all three lists publishes
+//! available, resting rows can be written without reading worker objects. Picks must agree
+//! with decisions that read the workers.
+
+use std::cell::RefCell;
+
+use super::*;
+
+const PRESETS: [&str; 3] = ["round_robin", "random", "passthrough"];
+
+thread_local! {
+    /// The workers a case's admission turns not ready while it answers.
+    static TURNED: RefCell<Vec<Arc<dyn Worker>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// All workers start ready and all gates open.
+fn rested(preset: &str, [prefills, decodes, encoders]: [usize; 3]) -> Host {
+    let spec = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
+    let spec = AppliedSpec::validate(&spec).expect("a valid document");
+    Host::under(spec, prefills, decodes, encoders)
+}
+
+fn rests(spec: &AppliedSpec) -> bool {
+    let request = RequestFacts {
+        model: "model-a",
+        ..RequestFacts::default()
+    };
+    spec.engine().rows_stand_under(&request, || true)
+}
+
+/// Admission runs after the availability check, with pair rows ready, but before encoder rows.
+/// As in the gateway and off the resting path, an encoder that loses readiness here is excluded.
+#[test]
+fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
+    let placed_on = PRESETS.map(|preset| {
+        let mut host = rested(preset, [1, 1, 3]);
+        let spec = host.engine.spec();
+        assert!(rests(&spec), "{preset}: its rows rest");
+        let said = (&[of(1), of(1), of(1)][..], &[1][..]);
+        let keys = [Identity::plain("item-a")];
+        let mut placed = EncodePlaced::new();
+        // Prime the cached availability of all three lists.
+        let (_, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
+        assert_eq!((prefill, encoders.len()), (Some(0), 1), "{preset}");
+        let turned = [0, 1].map(|place| Arc::clone(host.worker(2, place)));
+        TURNED.set(turned.to_vec());
+        let turns = |_| {
+            TURNED.with_borrow(|turned| {
+                for worker in turned {
+                    worker.set_status(WorkerStatus::NotReady);
+                }
+            });
+            true
+        };
+        host.gates = Gates(turns, |_| true);
+        let (_, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
+        assert_eq!(prefill, Some(0), "{preset}");
+        TURNED.take();
+        encoders
+    });
+    assert_eq!(placed_on, [[2], [2], [2]]);
+}
+
+/// Exclude a worker from the first decision after it loses readiness until it is ready again.
+/// A host mask can still exclude a ready worker.
+#[test]
+fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
+    for preset in PRESETS {
+        let mut host = rested(preset, [2, 2, 2]);
+        let spec = host.engine.spec();
+        assert!(rests(&spec), "{preset}: its rows rest");
+        let said = (&[of(1), of(1)][..], &[1, 1][..]);
+        let keys = [Identity::plain("item-a")];
+        let mut placed = EncodePlaced::new();
+        let mut named = |host: &Host| {
+            let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
+            [prefill, decode_of(&decision), encoders.first().copied()]
+        };
+        assert!(named(&host).iter().all(Option::is_some), "{preset}");
+        for list in 0..3 {
+            for place in 0..2 {
+                host.worker(list, place).set_status(WorkerStatus::NotReady);
+                for _ in 0..4 {
+                    let other = Some(1 - place);
+                    assert_eq!(named(&host)[list], other, "{preset}: list {list}");
+                }
+                host.worker(list, place).set_status(WorkerStatus::Ready);
+            }
+        }
+        for place in 0..2 {
+            let other = Some(1 - place as usize);
+            host.vetoes[0][0] = vec![place];
+            assert_eq!(named(&host)[0], other, "{preset}: a masked prefill");
+            host.vetoes[0][0].clear();
+            host.vetoes[1][0] = vec![place];
+            assert_eq!(named(&host)[1], other, "{preset}: a masked decode");
+            host.vetoes[1][0].clear();
+            host.encoder_vetoes[0] = vec![place];
+            assert_eq!(named(&host)[2], other, "{preset}: a masked encoder");
+            host.encoder_vetoes[0].clear();
+        }
+    }
+}
+
+/// Reusing pair rows on one thread must give the same picks as a fresh thread.
+#[test]
+fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
+    use std::{cell::Cell, thread};
+
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let hosts = [(); 2].map(|()| rested("round_robin", [3, 3, 2]));
+    let said = (&[of(1), of(1)][..], &[1, 1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    let named = |host: &Host, keys: &[Identity<'_>]| {
+        let mut placed = EncodePlaced::new();
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let (decision, prefill, encoders) = host.decide(said, keys, None, &mut placed);
+        let places = (prefill, decode_of(&decision), encoders);
+        (places, RECORDS_WRITTEN.with(Cell::get))
+    };
+    let turns: [&[Identity<'_>]; 6] = [&[], &keys, &[], &keys, &keys, &[]];
+    let mut written = Vec::new();
+    for (turn, keys) in turns.into_iter().enumerate() {
+        let (kept, records) = named(&hosts[0], keys);
+        let fresh = thread::scope(|scope| {
+            let decided = scope.spawn(|| named(&hosts[1], keys));
+            decided.join().expect("the thread's decision")
+        });
+        assert_eq!(kept, fresh.0, "turn {turn}");
+        written.push((records, fresh.1));
+    }
+    // Only encoder rows may need rewriting. A fresh thread also copies all six pair rows.
+    let (first, later) = written.split_first().expect("the first turn");
+    assert_eq!(first.0, first.1, "the first decision copies each list");
+    for (turn, (kept, fresh)) in later.iter().enumerate() {
+        assert_eq!(fresh - kept, 6, "turn {}: the pair's rows stand", turn + 1);
+    }
+}

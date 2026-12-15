@@ -8,6 +8,19 @@
 //! ([`Objects::connect`]): ready at once, unless the object drains or is
 //! ready. No status is decided over the store's row.
 //!
+//! A probe that passes can leave another KV transfer engine id in force on
+//! its object: the health loop reads the id again of an engine that came
+//! back. Ahead of the verdict, the adapter has the row written again where
+//! the id left the one the object was built with
+//! ([`Objects::tell_engine_id`]), under its term. It hands the verdict on
+//! over the object that write laid. So the store's log tells the row with
+//! the id ahead of the status the same probe gives: a follower of the log
+//! lays the object built with that id, then reads it ready. A leader that
+//! ends between the two writes leaves a row that is not ready yet, under
+//! the engine's own id. Where the store takes no write of an id that
+//! moved, the outcome answers as a stale one, and the next probe that
+//! passes asks again.
+//!
 //! The adapter reads the lead before it hands a verdict on. The tell reads
 //! it again under the object's mutation lock, and the store asks it once
 //! more behind its own lock, as an admitted apply asks its own: a term that
@@ -72,21 +85,16 @@ impl<G: Generation> HealthAdapter<G> {
     fn leads(&self) -> bool {
         self.lead.term() == Some(self.term)
     }
-}
 
-impl<G: Generation> HealthSink for HealthAdapter<G> {
     /// The registry's state machine judges the probe over the object, and
     /// a move is told to the store.
-    fn probe_outcome(
+    fn judged(
         &self,
         worker_id: &ObjectId,
         passed: bool,
         revision: u64,
         launched: ObjectStatus,
     ) -> ProbeAnswer {
-        if !self.leads() {
-            return ProbeAnswer::Stale;
-        }
         let registry = self.objects.registry().as_ref();
         let answer = HealthSink::probe_outcome(registry, worker_id, passed, revision, launched);
         let ProbeAnswer::Moved { old, new } = answer else {
@@ -105,6 +113,36 @@ impl<G: Generation> HealthSink for HealthAdapter<G> {
         // status the object's row holds or, where none stands, to the
         // one it left. The outcome is stale.
         ProbeAnswer::Stale
+    }
+}
+
+impl<G: Generation> HealthSink for HealthAdapter<G> {
+    /// The registry's state machine judges the probe over the object, and
+    /// a move is told to the store. Ahead of it, a probe that passed has
+    /// the row written again where the engine id in force on the object
+    /// moved, and is judged over the object that write laid: the store's
+    /// log tells the row with the id, then the status.
+    fn probe_outcome(
+        &self,
+        worker_id: &ObjectId,
+        passed: bool,
+        revision: u64,
+        launched: ObjectStatus,
+    ) -> ProbeAnswer {
+        if !self.leads() {
+            return ProbeAnswer::Stale;
+        }
+        let judged_at = if passed {
+            self.objects
+                .tell_engine_id(&self.store, worker_id, revision, self.term)
+        } else {
+            Some(revision)
+        };
+        let Some(built) = judged_at else {
+            // The id moved and no row took it: the outcome is not told.
+            return ProbeAnswer::Stale;
+        };
+        self.judged(worker_id, passed, built, launched)
     }
 
     fn connected(

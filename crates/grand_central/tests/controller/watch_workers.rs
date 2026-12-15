@@ -1,15 +1,12 @@
-//! `WatchWorkers` end to end (design 5.2): this package's binary as a
-//! process, two replicas over one lease file. A watcher on the leader's
-//! gateway listener learns the fleet an operator registers through the
-//! control listener: a snapshot at one place of the log, then every event
-//! after it in the log's order, each the event the door answered at the
-//! place it answered it. It resumes after the last event it took, and where
-//! no log holds that place under its term it is told to start again, never
-//! skipped ahead.
+//! Two controller processes share a lease file. The generated client registers workers
+//! on control and calls `WatchWorkers` on gateway. Both calls require a principal.
 //!
-//! No stub server: the client is the generated one and the server is the
-//! binary. Both listeners are ones their operator named, and every call
-//! states its caller's name.
+//! Snapshot pages share one log position and follow registration key order.
+//! The unfiltered watch must then match control replies in log order and position.
+//! A valid resume starts after the last event without a snapshot. If the log lacks
+//! that position in that term, the leader tells the watcher to start again without
+//! skipping ahead. It can defer that notice for another run's position while its
+//! list is unproven.
 #![expect(
     clippy::expect_used,
     reason = "the case's helpers run inside the test; a failure there is the test's failure"
@@ -41,10 +38,8 @@ use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request, Str
 /// One page of a snapshot is 128 rows: this fleet is two.
 const FLEET: usize = 130;
 
-/// Long against a loaded host: the leader of the case's start leads until
-/// the case ends it. The renew deadline stays well under the kit's room for
-/// an agreement, so a leader whose lead opens one deadline after its take
-/// is seen in time.
+/// Keep the initial leader stable under load while leaving time for agreement
+/// even if leadership opens one renew deadline after acquisition.
 fn settings() -> ElectionSettings {
     let mut settings = ElectionSettings::default();
     settings.duration = Duration::from_secs(60);
@@ -62,7 +57,6 @@ async fn client(addr: SocketAddr) -> GrandCentralClient<Channel> {
     GrandCentralClient::new(channel)
 }
 
-/// `message` as a call that states its caller's name.
 fn stated<T>(name: &'static str, message: T) -> Request<T> {
     let mut request = Request::new(message);
     request
@@ -93,36 +87,50 @@ async fn opened(
     }
 }
 
-/// The stream's next event, which the case expects within ten seconds.
 async fn next(stream: &mut Streaming<proto::WorkerEvent>) -> proto::WorkerEvent {
-    tokio::time::timeout(Duration::from_secs(10), stream.message())
+    told_within(stream, Duration::from_secs(10)).await
+}
+
+async fn told_within(
+    stream: &mut Streaming<proto::WorkerEvent>,
+    bound: Duration,
+) -> proto::WorkerEvent {
+    tokio::time::timeout(bound, stream.message())
         .await
-        .expect("an event within ten seconds")
+        .expect("an event within the bound")
         .expect("an event, not a status")
         .expect("the stream is open")
 }
 
-/// A checked worker nobody dials: it stays pending.
+const HELD: Duration = Duration::from_millis(500);
+
+/// Allow for five seconds without row or status writes once a row exists and none
+/// are pending, plus the leader's next check and scheduling delays.
+const PROVEN: Duration = Duration::from_secs(30);
+
+async fn silent(stream: &mut Streaming<proto::WorkerEvent>) {
+    let told = tokio::time::timeout(HELD, stream.message()).await;
+    assert!(told.is_err(), "a held watch tells nothing: {told:?}");
+}
+
+/// Without a successful health check, the phantom workers stay pending.
 fn spec(url: &str, model: &str) -> proto::WorkerSpec {
-    proto::WorkerSpec {
-        url: url.to_owned(),
-        wire: proto::WireMode::Grpc as i32,
-        role: proto::Role::Single as i32,
-        models: vec![model.to_owned()],
-        ..Default::default()
-    }
+    let mut worker_spec = proto::WorkerSpec::default();
+    url.clone_into(&mut worker_spec.url);
+    worker_spec.wire = proto::WireMode::Grpc as i32;
+    worker_spec.role = proto::Role::Single as i32;
+    worker_spec.models = vec![model.to_owned()];
+    worker_spec
 }
 
 fn add(spec: proto::WorkerSpec) -> Request<proto::RegisterWorkerRequest> {
-    let request = proto::RegisterWorkerRequest {
-        spec: Some(spec),
-        mode: Mode::Add as i32,
-        wait_ready: false,
-    };
+    let mut request = proto::RegisterWorkerRequest::default();
+    request.spec = Some(spec);
+    request.mode = Mode::Add as i32;
+    request.wait_ready = false;
     stated("operator-a", request)
 }
 
-/// The row of a registration's answer.
 fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
     match event.event.clone() {
         Some(Event::Registered(row)) => Some(row),
@@ -131,13 +139,11 @@ fn row_of(event: &proto::WorkerEvent) -> proto::WorkerRow {
     .expect("a registration's answer")
 }
 
-/// A watch that starts after `seq` under `term`.
 fn after(seq: u64, term: u64) -> proto::WatchWorkersRequest {
-    proto::WatchWorkersRequest {
-        resume_seq: seq,
-        resume_term: term,
-        ..Default::default()
-    }
+    let mut watch_workers_request = proto::WatchWorkersRequest::default();
+    watch_workers_request.resume_seq = seq;
+    watch_workers_request.resume_term = term;
+    watch_workers_request
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -156,8 +162,7 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     let follower = 1 - leader;
     let all = proto::WatchWorkersRequest::default;
 
-    // A follower follows no leader's log in this build: it refuses the
-    // watch as a standby not yet synced, and names the leader.
+    // The replication listeners accept no stated identity, so this standby cannot sync.
     let mut at_follower = client(replicas[follower].gateway).await;
     let refused = at_follower
         .watch_workers(stated("gateway-a", all()))
@@ -167,13 +172,12 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         (refused.code(), refused.message()),
         (
             Code::Unavailable,
-            "this replica does not lead and follows no leader's log"
+            "this replica does not lead and is not synced with a leader's log"
         )
     );
     let named = replicas::not_leader(&refused);
     assert_eq!(named.leader_address, replicas[leader].gateway.to_string());
 
-    // The call is the gateway scope's, to a caller that states its name.
     let mut gateway = client(replicas[leader].gateway).await;
     let mut operator = client(replicas[leader].control).await;
     let unnamed = gateway
@@ -187,21 +191,19 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         .expect_err("the control listener mounts no watch");
     assert_eq!(denied.code(), Code::PermissionDenied);
 
-    // An empty fleet is one empty page, the last, under the leader's term.
     let mut first = opened(&mut gateway, "gateway-a", all()).await;
     let page = next(&mut first).await;
     assert_eq!(
         page.event,
-        Some(Event::Snapshot(proto::WorkerSnapshot {
-            workers: Vec::new(),
-            last: true,
+        Some(Event::Snapshot({
+            let mut worker_snapshot = proto::WorkerSnapshot::default();
+            worker_snapshot.workers = Vec::new();
+            worker_snapshot.last = true;
+            worker_snapshot
         }))
     );
     assert_eq!((page.term, page.membership_epoch), (term, 0));
 
-    // Two pages of workers through the door. Each answer stands at the
-    // place after the one before it, and the watcher is told that event at
-    // that place.
     let phantom = |n: usize| format!("http://127.0.0.1:9/engine-{n:03}");
     let mut told = Vec::new();
     for n in 0..FLEET {
@@ -219,8 +221,6 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         assert_eq!(&next(&mut first).await, answer);
     }
 
-    // A watcher that joins now gets the fleet as two pages at one place,
-    // the last registration's, by registration key.
     let mut second = opened(&mut gateway, "gateway-a", all()).await;
     let (head, tail) = (next(&mut second).await, next(&mut second).await);
     let epoch = u64::try_from(FLEET).expect("a count");
@@ -246,7 +246,6 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         .collect();
     assert_eq!(urls, (0..FLEET).map(phantom).collect::<Vec<_>>());
 
-    // A watch of one model holds the rows that serve it.
     let other = "http://127.0.0.1:9/other-model";
     let answer = operator
         .register_worker(add(spec(other, "model-b")))
@@ -258,10 +257,8 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     }
     let other_row = row_of(&answer);
     told.push(answer);
-    let only = proto::WatchWorkersRequest {
-        models: vec!["model-b".to_owned()],
-        ..Default::default()
-    };
+    let mut only = proto::WatchWorkersRequest::default();
+    only.models = vec!["model-b".to_owned()];
     let mut narrow = opened(&mut gateway, "gateway-a", only).await;
     let page = next(&mut narrow).await;
     let Some(Event::Snapshot(page)) = page.event else {
@@ -276,14 +273,12 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         [other]
     );
 
-    // It is told the events of those rows alone: the drain of a worker of
-    // another model passes it by.
+    // The model filter applies to status events as well as snapshot rows.
     let drain = |row: &proto::WorkerRow| {
-        let request = proto::DeregisterWorkerRequest {
-            worker_id: row.id,
-            revision: row.revision,
-            drain: true,
-        };
+        let mut request = proto::DeregisterWorkerRequest::default();
+        request.worker_id = row.id;
+        request.revision = row.revision;
+        request.drain = true;
         stated("operator-a", request)
     };
     let passed = operator
@@ -298,11 +293,13 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         .into_inner();
     assert_eq!(
         mine.event,
-        Some(Event::Status(proto::StatusChanged {
-            worker_id: other_row.id,
-            old: proto::WorkerStatus::Pending as i32,
-            new: proto::WorkerStatus::Draining as i32,
-            health: proto::HealthFlag::Draining as u32,
+        Some(Event::Status({
+            let mut status_changed = proto::StatusChanged::default();
+            status_changed.worker_id = other_row.id;
+            status_changed.old = proto::WorkerStatus::Pending as i32;
+            status_changed.new = proto::WorkerStatus::Draining as i32;
+            status_changed.health = proto::HealthFlag::Draining as u32;
+            status_changed
         }))
     );
     assert_eq!(next(&mut narrow).await, mine);
@@ -312,14 +309,11 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     }
     told.extend([passed, mine]);
 
-    // The revision the registration gave guards the removal still (a status
-    // change moves none), and the removal is told to every watch the row
-    // was in.
-    let removal = proto::DeregisterWorkerRequest {
-        worker_id: other_row.id,
-        revision: other_row.revision,
-        drain: false,
-    };
+    // Draining changes status, so the registration revision still guards removal.
+    let mut removal = proto::DeregisterWorkerRequest::default();
+    removal.worker_id = other_row.id;
+    removal.revision = other_row.revision;
+    removal.drain = false;
     let removed = operator
         .deregister_worker(stated("operator-a", removal))
         .await
@@ -334,16 +328,13 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     }
     told.push(removed);
 
-    // A watcher resumes after the last event it took: the tail from there
-    // and no snapshot.
     let taken = told[99].clone();
     let mut resumed = opened(&mut gateway, "gateway-a", after(taken.seq, taken.term)).await;
     for answer in &told[100..] {
         assert_eq!(&next(&mut resumed).await, answer);
     }
 
-    // Four watches of one caller stand at this replica: its ceiling. One
-    // more is refused by name; another caller's watches are its own.
+    // The four-watch limit applies per principal per replica.
     let refused = gateway
         .watch_workers(stated("gateway-a", all()))
         .await
@@ -356,25 +347,17 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         )
     );
 
-    // A place the log does not hold: another term at the position, or a
-    // position past the head. One word under no position, then the end.
+    // This leader first took over an empty store. With checks still pending, its
+    // list is unproven. It holds these resumes from another history open and silent
+    // so the watcher keeps its previous list.
     let head = told.last().expect("a fleet").seq;
     for lost in [after(taken.seq, term + 1), after(head + 1_000, term)] {
         let mut stream = opened(&mut gateway, "gateway-b", lost).await;
-        let word = next(&mut stream).await;
-        assert!(
-            matches!(word.event, Some(Event::SnapshotRequired(_))),
-            "{word:?}"
-        );
-        assert_eq!((word.seq, word.term), (0, 0));
-        assert_eq!(stream.message().await.expect("a clean end"), None);
+        silent(&mut stream).await;
     }
 
-    // A request this build cannot serve is refused by its field's name.
-    let needs = proto::WatchWorkersRequest {
-        with_needs: true,
-        ..Default::default()
-    };
+    let mut needs = proto::WatchWorkersRequest::default();
+    needs.with_needs = true;
     for (request, field) in [(needs, "with_needs: "), (after(0, term), "resume_term: ")] {
         let refused = gateway
             .watch_workers(stated("gateway-a", request))
@@ -388,8 +371,7 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         );
     }
 
-    // The leader leaves: every open watch ends ABORTED, and the watcher
-    // goes where `Leader` sends it.
+    // When the leader stops, watchers should follow the address from `Leader`.
     replicas[leader].terminate().expect("a signal");
     for stream in [&mut first, &mut second, &mut narrow, &mut resumed] {
         let ended = tokio::time::timeout(Duration::from_secs(20), stream.message())
@@ -398,10 +380,8 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
             .expect_err("a status ends the stream");
         assert_eq!(ended.code(), Code::Aborted, "{ended:?}");
     }
-    // The follower takes the lease at the leader's release. A release that
-    // did not land inside the leader's grace period leaves the lease to run
-    // out, and the follower leads once it has: the wait is the lease's own
-    // timing and the kit's room.
+    // If release misses the shutdown grace period, the follower must wait
+    // for the lease to expire.
     let timing = settings();
     let promoted = record
         .promoted(
@@ -412,25 +392,42 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         .await
         .expect("the follower leads");
 
-    // The new leader's log is its own. The place the watcher took under the
-    // old term is not held there: it is told to start again, and the fleet
-    // it then learns is what is registered with this leader (a standby's
-    // copy of the rows is replication's step).
+    // Without replication this new leader starts empty and lacks the old position.
+    // It holds the resume while its list is unproven. Explicit snapshots never wait for proof.
     let mut gateway = client(replicas[follower].gateway).await;
-    let mut stream = opened(&mut gateway, "gateway-a", after(taken.seq, term)).await;
-    let word = next(&mut stream).await;
-    assert!(
-        matches!(word.event, Some(Event::SnapshotRequired(_))),
-        "{word:?}"
-    );
+    let mut held = opened(&mut gateway, "gateway-a", after(taken.seq, term)).await;
+    silent(&mut held).await;
     let mut stream = opened(&mut gateway, "gateway-a", all()).await;
     let page = next(&mut stream).await;
     assert_eq!(
         page.event,
-        Some(Event::Snapshot(proto::WorkerSnapshot {
-            workers: Vec::new(),
-            last: true,
+        Some(Event::Snapshot({
+            let mut worker_snapshot = proto::WorkerSnapshot::default();
+            worker_snapshot.workers = Vec::new();
+            worker_snapshot.last = true;
+            worker_snapshot
         }))
     );
     assert_eq!(page.term, promoted.info.term);
+
+    // Disabling checks makes the sole row ready at registration. Once the list is proven,
+    // the held watch ends with a single `SnapshotRequired` carrying no position.
+    let mut operator = client(replicas[follower].control).await;
+    let mut unchecked = spec("http://127.0.0.1:9/engine-unchecked", "model-a");
+    unchecked.health_policy = Some({
+        let mut health_policy = proto::HealthPolicy::default();
+        health_policy.disabled = true;
+        health_policy
+    });
+    operator
+        .register_worker(add(unchecked))
+        .await
+        .expect("registered");
+    let word = told_within(&mut held, PROVEN).await;
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+    assert_eq!((word.seq, word.term), (0, 0));
+    assert_eq!(held.message().await.expect("a clean end"), None);
 }

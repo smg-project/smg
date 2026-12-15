@@ -9,8 +9,12 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use mock_worker::config::SchedulerWire;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use mock_worker::config::{ApiKey, Role, SchedulerWire};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+};
 use tonic::transport::server::{Router, TcpIncoming};
 
 /// A mock engine serving `model_id` on a loopback port, as its URL and its
@@ -21,13 +25,37 @@ pub(crate) async fn mock_engine(model_id: &str) -> (String, JoinHandle<()>) {
 
 /// A mock engine as [`mock_engine`] makes it, on the gRPC wire the test
 /// names.
+pub(crate) async fn mock_engine_on_wire(
+    model_id: &str,
+    wire: SchedulerWire,
+) -> (String, JoinHandle<()>) {
+    serve_mock_engine(model_id, wire, None, None).await
+}
+
+/// A mock engine as [`mock_engine`] makes it, whose every gRPC call must
+/// carry `key` as `authorization: Bearer KEY`.
+pub(crate) async fn mock_engine_asking(model_id: &str, key: &str) -> (String, JoinHandle<()>) {
+    let key = ApiKey(key.to_owned());
+    serve_mock_engine(model_id, SchedulerWire::default(), None, Some(key)).await
+}
+
+/// A TokenSpeed encode worker whose every gRPC call must carry `key` as
+/// `authorization: Bearer KEY`.
+pub(crate) async fn mock_encoder_asking(key: &str) -> (String, JoinHandle<()>) {
+    let key = ApiKey(key.to_owned());
+    let wire = SchedulerWire::TokenSpeed;
+    serve_mock_engine("encoder", wire, Some(Role::Encode), Some(key)).await
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "bounded test fixture; server task is explicitly aborted"
 )]
-pub(crate) async fn mock_engine_on_wire(
+async fn serve_mock_engine(
     model_id: &str,
     wire: SchedulerWire,
+    role: Option<Role>,
+    grpc_api_key: Option<ApiKey>,
 ) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -51,6 +79,8 @@ pub(crate) async fn mock_engine_on_wire(
         output_tokens: 0,
         realistic: false,
         engine: mock_worker::engine::EngineParams::default(),
+        role,
+        grpc_api_key,
         ..mock_worker::config::Config::default()
     });
     // A port an earlier test's engine served on keeps that engine's
@@ -87,8 +117,12 @@ pub(crate) async fn serve_on_loopback(router: Router) -> (SocketAddr, JoinHandle
 /// `router` served on `listener`, a socket the caller bound, until `stopped`
 /// resolves (its sender sends or is dropped), as the server task: a worker
 /// that goes away in the case. The task then stops listening, closes every
-/// connection it serves with a GOAWAY and ends once they are closed, so on a
-/// port that stays reserved after it the next dial is refused.
+/// connection it serves with a GOAWAY and ends once they are closed and the
+/// port refuses a dial, so on a port that stays reserved after it the next
+/// dial is refused. The listening socket can outlive the task's own
+/// descriptor: a child process the test executable starts holds a copy of it
+/// from its fork to its exec, and a dial that copy takes is reset. The task
+/// waits such a copy out.
 #[expect(
     clippy::disallowed_methods,
     reason = "bounded test fixture; the task ends at the caller's signal or with the test"
@@ -98,6 +132,9 @@ pub(crate) fn serve_until(
     listener: TcpListener,
     stopped: oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
+    let address = listener
+        .local_addr()
+        .expect("the address of the test's engine server");
     tokio::spawn(async move {
         router
             .serve_with_incoming_shutdown(
@@ -108,5 +145,8 @@ pub(crate) fn serve_until(
             )
             .await
             .expect("the test's engine server");
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     })
 }

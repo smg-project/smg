@@ -91,6 +91,7 @@ pub(crate) const TYPES: &[Item] = &[
             "commit-failed",
             "expired",
             "worker-removed",
+            "preempted",
         ],
         blank_before: false,
     },
@@ -324,6 +325,9 @@ pub(crate) const TYPES: &[Item] = &[
             " `block-hashes` is empty unless the plugin's row declares `token_hashes` or",
             " `text_hashes` among its needs. `prompt-tokens` is zero unless the row",
             " declares `prompt_size`: a plugin that reads the request's size declares it.",
+            " `block-size` is zero for a request the engine's own placing call made,",
+            " where no stage of the document declares the hashes or the affinity: a",
+            " plugin that reads the size of a block declares the hashes.",
         ],
         fields: &[
             Field {
@@ -491,9 +495,9 @@ pub(crate) const TYPES: &[Item] = &[
             " LeaseOrigin states in the proto) and re-mints a gateway-minted fallback",
             " id before it reaches a plugin. Under an engine in a gateway's own process",
             " the ids that engine mints are that gateway's own: bit 63 set over a count",
-            " from 1, so such an id is past the greatest signed 64-bit number. Under an",
-            " engine in a gateway's own process an id that gateway makes itself reaches",
-            " a plugin as made.",
+            " from 1, so such an id is past the greatest signed 64-bit number. An id",
+            " that a gateway makes itself, under an engine in that gateway's own",
+            " process, stands in this record as made.",
         ],
         fields: &[
             Field {

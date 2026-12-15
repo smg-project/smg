@@ -7,7 +7,7 @@ use std::{
 };
 
 use engine_zmq_adapter::{connect_with_eos, EosTokenIds, Handshake, ZmqEngineClient};
-use engine_zmq_client::{EngineLiveness, StartupBudget};
+use engine_zmq_client::{EngineLiveness, LoadSignal, StartupBudget};
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::worker::RuntimeType;
 use tracing::{error, info, warn};
@@ -59,6 +59,8 @@ pub(crate) struct ConnectInputs {
     pub(crate) ipc_base_url: String,
     pub(crate) handshake_address: String,
     pub(crate) engine_count: usize,
+    pub(crate) parallel_config:
+        std::collections::BTreeMap<String, engine_zmq_client::codec::OpaqueValue>,
     pub(crate) startup_timeout: Duration,
     pub(crate) startup_ceiling: Option<Duration>,
     pub(crate) silence: SilenceBounds,
@@ -91,6 +93,7 @@ pub(crate) async fn connect_engine(
         ipc_base_url,
         handshake_address,
         engine_count,
+        parallel_config,
         startup_timeout,
         startup_ceiling,
         silence,
@@ -102,12 +105,24 @@ pub(crate) async fn connect_engine(
     } else {
         EosTokenIds::from_ids(eos_token_ids)
     };
+    // A `tcp://<host>:<port>` base IS the handshake address itself (the data
+    // plane binds ephemeral ports on `<host>`): passing `Handshake::Derived`
+    // lets `zmq_socket_addresses` derive both without rejecting a separate
+    // handshake override.
+    let handshake = if ipc_base_url.starts_with("tcp://") {
+        Handshake::Derived
+    } else {
+        Handshake::TcpOrIpc(&handshake_address)
+    };
     match connect_with_eos(
         &ipc_base_url,
         model_path,
         runtime,
-        Handshake::TcpOrIpc(&handshake_address),
-        engine_count,
+        handshake,
+        engine_zmq_client::HandshakeConfig {
+            engine_count: engine_count.into(),
+            parallel_config,
+        },
         eos,
         StartupBudget {
             silence: startup_timeout,
@@ -129,6 +144,10 @@ pub(crate) async fn connect_engine(
                 return;
             }
             silence.apply(&client);
+            // From here on the client's own writes (dispatches, routed
+            // batches, releases) are told to the load records' readers, as
+            // the load tracker's are.
+            client.signal_loads(link.load_signal.clone());
             info!(
                 handshake = %handshake_address,
                 engines = engine_count,
@@ -138,6 +157,8 @@ pub(crate) async fn connect_engine(
                 words.peer
             );
             let _ = link.client.set(client);
+            // The ranks, their capacity and their entries appeared.
+            link.load_signal.bump();
         }
         Err(connect_error) => {
             let ceiling = startup_ceiling
@@ -164,6 +185,20 @@ pub(crate) struct EngineLink {
     /// (it polls the engine process it launched); they extend the handshake's
     /// silence bound.
     pub(crate) liveness: EngineLiveness,
+    /// Bumped at every write that may move a rank's load record: by the
+    /// connected client at its own (dispatches, routed batches, releases),
+    /// by the servicer's load tracker at its own, and at the connect and the
+    /// state's end. The records-only stream waits on it
+    /// ([`crate::load_stream`]).
+    pub(crate) load_signal: LoadSignal,
+}
+
+impl Drop for EngineLink {
+    /// The servicer state is going: its records-only streams wake, find it
+    /// gone and end.
+    fn drop(&mut self) {
+        self.load_signal.bump();
+    }
 }
 
 impl EngineLink {

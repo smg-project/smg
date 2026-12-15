@@ -1,0 +1,26 @@
+# Two profiles for one worker a request: a model family takes the first and
+# sheds where every worker is vetoed, and every other model takes the second.
+apiVersion: smg.policy/v1
+generation: 7
+view:
+  headers: [x-session-id]
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load
+    pick:
+      best: { sample: 16 }
+  spread:
+    filter: [healthy]
+    score: []
+    pick: round-robin
+bindings:
+  - match: { model: "chat-*" }
+    profile: cache_aware
+    overload: { shed_when_all_vetoed: true }
+  - match: { model: "*" }
+    profile: spread

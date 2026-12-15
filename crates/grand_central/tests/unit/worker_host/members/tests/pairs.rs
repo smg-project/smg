@@ -1,6 +1,6 @@
 //! The cases of the pair classes a holder hands beside its two lent lists.
 
-use std::{ptr, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, ptr, sync::Arc, time::Instant};
 
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
@@ -10,7 +10,6 @@ use smg_worker::{
 };
 
 use super::{Replica, DECODE, MODEL, PREFILL, STRAY};
-// The cases of a debug build's own checks.
 #[cfg(debug_assertions)]
 use crate::store::pairing::{Member, PairClasses};
 use crate::{
@@ -19,8 +18,8 @@ use crate::{
         Constraints, Decision, InProcess, PairAdmission, PairLists, Phase, Request, RequestFacts,
         Role, WireModes, WorkerId,
     },
-    store::{pairing::PairingDescriptor, Registrant, WorkerFacts},
-    worker_host::OpenAdmission,
+    store::{pairing::PairingDescriptor, Registrant, WorkerFacts, WorkerPatch},
+    worker_host::{found::tests::PREPARED, pairing_descriptor, OpenAdmission},
 };
 
 const PREFILL_1: &str = "http://prefill-1:8000";
@@ -28,7 +27,6 @@ const PREFILL_2: &str = "http://prefill-2:8000";
 const DECODE_1: &str = "http://decode-1:8000";
 const DECODE_2: &str = "http://decode-2:8000";
 
-/// Write the row `facts` state through the holder: the row's id.
 pub(super) fn state(replica: &Replica, facts: WorkerFacts) -> WorkerId {
     let written = replica
         .objects
@@ -36,8 +34,6 @@ pub(super) fn state(replica: &Replica, facts: WorkerFacts) -> WorkerId {
     written.expect("the store takes the write").id()
 }
 
-/// What the row of a pair's worker at `url` states: its side, and the KV
-/// transport it offers a partner.
 pub(super) fn pair_side(url: &str, role: Role, transport: &str) -> WorkerFacts {
     let descriptor = PairingDescriptor {
         transport: Some(transport.to_string()),
@@ -111,7 +107,8 @@ fn a_pairs_classes_are_by_the_lent_lists_places_under_the_stores_rule() {
     assert_eq!([partners(0), partners(1), partners(2)], [[2], [0], [2]]);
 
     // Strict refuses a pair whose runtime neither side names, and off
-    // compares nothing.
+    // compares nothing of the handoff: no worker here states a
+    // prepared-input contract.
     let strict = ask(Pairing::Strict);
     assert_eq!(
         (strict.prefills(), strict.decodes()),
@@ -158,12 +155,11 @@ fn a_pairs_classes_read_each_rows_wires_and_engine_kind() {
     );
 }
 
-/// A row keeps its runtime's name as its host wrote it, and the holder
-/// hands the rule the worker crate's reading of that name. Two spellings of
-/// one runtime are one name on either side, and so are two names that
-/// crate reads as one runtime. Beside that name the two here state one
-/// transport and no other fact of a handoff, and pair under every mode, on
-/// a wire whose requests are one runtime's.
+/// The rule gets the worker crate's reading of a row's runtime name: two
+/// spellings of one runtime, or two names that crate reads as one, are one
+/// name. Beside that name the two here state one transport and no other
+/// handoff fact, so they pair under every mode, on a wire whose requests are
+/// one runtime's.
 #[test]
 fn two_spellings_of_one_runtime_are_one_name_to_a_pairs_classes() {
     use smg_worker::worker::RuntimeType;
@@ -221,7 +217,6 @@ fn the_word_for_no_runtime_is_no_name_to_a_pairs_classes() {
         (classes.prefills().to_vec(), classes.decodes().to_vec())
     };
 
-    // Two rows on the HTTP wire that state one protocol.
     let agreed = |url: &str, role: Role, kind: &str| {
         let descriptor = PairingDescriptor {
             protocol: Some("p".to_string()),
@@ -234,7 +229,6 @@ fn the_word_for_no_runtime_is_no_name_to_a_pairs_classes() {
             ..pair_side(url, role, "a")
         }
     };
-    // Both write the word alike, in three letter cases.
     for word in [none, upper.as_str(), mixed.as_str()] {
         let alike = Replica::new();
         state(&alike, agreed(PREFILL, Role::Prefill, word));
@@ -242,14 +236,12 @@ fn the_word_for_no_runtime_is_no_name_to_a_pairs_classes() {
         assert_eq!(ask(&alike, Pairing::Strict), (vec![0], vec![0]), "{word}");
         assert_eq!(ask(&alike, Pairing::Lenient), (vec![1], vec![1]), "{word}");
     }
-    // Each writes it in a letter case of its own.
     let apart = Replica::new();
     state(&apart, agreed(PREFILL, Role::Prefill, none));
     state(&apart, agreed(DECODE, Role::Decode, &mixed));
     assert_eq!(ask(&apart, Pairing::Strict), (vec![0], vec![0]));
     assert_eq!(ask(&apart, Pairing::Lenient), (vec![1], vec![1]));
 
-    // Such a row beside a decode that names its runtime.
     let sided = |url: &str, role: Role, kind: &str| WorkerFacts {
         wire_modes: WireModes::GRPC,
         engine_kind: kind.to_string(),
@@ -264,11 +256,10 @@ fn the_word_for_no_runtime_is_no_name_to_a_pairs_classes() {
     assert_eq!(ask(&named, Pairing::Strict), (vec![0], vec![0]));
 }
 
-/// A name the worker crate does not know stays the row's own word to the
-/// rule, compared as the row wrote it. One that is not empty is one known
-/// runtime on both sides, under strict too, and two spellings of it are
-/// two runtimes, which no mode pairs on a wire whose requests are one
-/// runtime's.
+/// A name the worker crate does not know is compared as written. One that is
+/// not empty is one known runtime on both sides, under strict too; two
+/// spellings of it are two runtimes, which no mode pairs on a wire whose
+/// requests are one runtime's.
 #[test]
 fn a_name_the_worker_crate_does_not_know_is_compared_as_the_row_wrote_it() {
     let replica = Replica::new();
@@ -296,10 +287,10 @@ fn a_name_the_worker_crate_does_not_know_is_compared_as_the_row_wrote_it() {
     }
 }
 
-/// A row that states no pairing descriptor pairs by what its worker object
-/// offers: the pairing facts of the row's labels and engine kind, as the
-/// worker's own rule reads them. A row that states a descriptor is read by
-/// it, whatever its labels say. A row that is relabelled pairs by its new
+/// A row with no pairing descriptor pairs by its labels and engine kind, as
+/// the worker's own rule reads them; one with a descriptor is read by it whole,
+/// whatever its labels say, but for its prepared-input contract, read of its
+/// worker object (the cases behind this one). A relabelled row pairs by its new
 /// labels in the generation its new object publishes.
 #[test]
 fn a_row_that_states_no_descriptor_pairs_by_its_labels() {
@@ -337,7 +328,6 @@ fn a_row_that_states_no_descriptor_pairs_by_its_labels() {
         (0..2).filter(pairs).collect()
     };
     assert_eq!([partners(0), partners(1)], [[1], [0]]);
-    // Strict reads the same facts: each side reports its transport.
     let strict = replica.objects.pair_classes(&generation, Pairing::Strict);
     assert!(
         strict.pairs(1, 0),
@@ -358,6 +348,354 @@ fn a_row_that_states_no_descriptor_pairs_by_its_labels() {
     assert_eq!(now(0), now(1), "one transport, one partner");
     assert_eq!(now(0).len(), 1);
     assert_eq!([partners(0), partners(1)], [[1], [0]]);
+}
+
+/// The transport the contract cases' labels report and [`stating`] states.
+const TRANSPORT: &str = "nixl";
+
+/// A descriptor that states [`TRANSPORT`] and, where given, `contract`.
+fn stating(contract: Option<&str>) -> PairingDescriptor {
+    PairingDescriptor {
+        prepared_input: contract.map(str::to_string),
+        transport: Some(TRANSPORT.to_string()),
+        ..PairingDescriptor::default()
+    }
+}
+
+/// The labels of a worker that reports `transport` and states the
+/// prepared-input contract `contract`, each where one is given.
+fn labels_stating(transport: Option<&str>, contract: Option<&str>) -> BTreeMap<String, String> {
+    let label = |name: &str, value: &str| (name.to_string(), value.to_string());
+    let transport = transport.map(|name| label("disaggregation_transfer_backend", name));
+    let contract = contract.map(|contract| label(PREPARED, contract));
+    transport.into_iter().chain(contract).collect()
+}
+
+fn contract_labels(contract: Option<&str>) -> BTreeMap<String, String> {
+    labels_stating(Some(TRANSPORT), contract)
+}
+
+/// The row at `url` whose worker object states the contract `object`, or none,
+/// and which states the descriptor `stated`, or none.
+fn contract_side(
+    url: &str,
+    role: Role,
+    object: Option<&str>,
+    stated: Option<PairingDescriptor>,
+) -> WorkerFacts {
+    WorkerFacts {
+        engine_kind: "sglang".to_string(),
+        labels: contract_labels(object),
+        pairing: stated.map(Arc::new),
+        ..pair_side(url, role, TRANSPORT)
+    }
+}
+
+fn paired(replica: &Replica) -> [bool; 3] {
+    let generation = replica.generation();
+    let pair = |mode: Pairing| replica.objects.pair_classes(&generation, mode).pairs(0, 0);
+    [Pairing::Off, Pairing::Lenient, Pairing::Strict].map(pair)
+}
+
+/// Whether the prefill and decode of `sides` pair, under off, lenient and
+/// strict; asserts the HTTP and gRPC wires agree for one engine kind.
+fn pair_in_each_mode(sides: [WorkerFacts; 2]) -> [bool; 3] {
+    let on = |wire_modes: WireModes| {
+        let replica = Replica::new();
+        for side in &sides {
+            let side = WorkerFacts {
+                wire_modes,
+                ..side.clone()
+            };
+            state(&replica, side);
+        }
+        paired(&replica)
+    };
+    let (http, grpc) = (on(WireModes::HTTP), on(WireModes::GRPC));
+    assert_eq!(http, grpc, "one answer on both wires");
+    http
+}
+
+/// A descriptor that states no prepared-input contract leaves that fact to the
+/// worker object. Such a row pairs, in every mode, with a row read by its
+/// labels where both workers state one contract, on either side, and with none
+/// whose worker states another. The rest of the descriptor stands as stated.
+#[test]
+fn a_descriptor_that_states_no_contract_leaves_it_to_the_worker_object() {
+    let stated = |url: &str, role: Role, contract: &str| {
+        contract_side(url, role, Some(contract), Some(stating(None)))
+    };
+    let silent =
+        |url: &str, role: Role, contract: &str| contract_side(url, role, Some(contract), None);
+    let one = [
+        stated(PREFILL, Role::Prefill, "v1"),
+        silent(DECODE, Role::Decode, "v1"),
+    ];
+    assert_eq!(pair_in_each_mode(one), [true; 3]);
+    let other_side = [
+        silent(PREFILL, Role::Prefill, "v1"),
+        stated(DECODE, Role::Decode, "v1"),
+    ];
+    assert_eq!(pair_in_each_mode(other_side), [true; 3]);
+    let another = [
+        stated(PREFILL, Role::Prefill, "v1"),
+        silent(DECODE, Role::Decode, "v2"),
+    ];
+    assert_eq!(pair_in_each_mode(another), [false; 3]);
+
+    // The object's contract is read in the letter case its worker states:
+    // it meets that contract, and no other letter case of it.
+    let same_case = [
+        stated(PREFILL, Role::Prefill, "V1"),
+        silent(DECODE, Role::Decode, "V1"),
+    ];
+    assert_eq!(pair_in_each_mode(same_case), [true; 3]);
+    let another_case = [
+        stated(PREFILL, Role::Prefill, "V1"),
+        silent(DECODE, Role::Decode, "v1"),
+    ];
+    assert_eq!(pair_in_each_mode(another_case), [false; 3]);
+
+    // And whole, past the twelve bytes a key prints of it: two contracts
+    // that share those bytes are two contracts.
+    let long = [
+        stated(PREFILL, Role::Prefill, "abcdefghijkl-one"),
+        silent(DECODE, Role::Decode, "abcdefghijkl-one"),
+    ];
+    assert_eq!(pair_in_each_mode(long), [true; 3]);
+    let long_apart = [
+        stated(PREFILL, Role::Prefill, "abcdefghijkl-one"),
+        silent(DECODE, Role::Decode, "abcdefghijkl-two"),
+    ];
+    assert_eq!(pair_in_each_mode(long_apart), [false; 3]);
+
+    // The row takes the contract alone of its object: a transport the
+    // descriptor states stands over the one the labels report. The two
+    // contracts agree, so off pairs the two, and a mode that compares
+    // transports does not.
+    let other_transport = PairingDescriptor {
+        transport: Some("mooncake".to_string()),
+        ..stating(None)
+    };
+    let kept = [
+        contract_side(PREFILL, Role::Prefill, Some("v1"), Some(other_transport)),
+        silent(DECODE, Role::Decode, "v1"),
+    ];
+    assert_eq!(pair_in_each_mode(kept), [true, false, false]);
+}
+
+/// Two descriptors that state no contract say nothing of one: their rows pair
+/// by their worker objects' contracts. Two contracts, or a contract and none,
+/// pair under no mode; one contract, or none, under every mode.
+#[test]
+fn two_descriptors_that_state_no_contract_pair_by_their_workers_contracts() {
+    let sides = |prefill: Option<&str>, decode: Option<&str>| {
+        [
+            contract_side(PREFILL, Role::Prefill, prefill, Some(stating(None))),
+            contract_side(DECODE, Role::Decode, decode, Some(stating(None))),
+        ]
+    };
+    let two = sides(Some("v1"), Some("v2"));
+    assert_eq!(pair_in_each_mode(two), [false; 3]);
+    assert_eq!(pair_in_each_mode(sides(Some("v1"), None)), [false; 3]);
+    assert_eq!(pair_in_each_mode(sides(None, Some("v1"))), [false; 3]);
+    let one = sides(Some("v1"), Some("v1"));
+    assert_eq!(pair_in_each_mode(one), [true; 3]);
+    assert_eq!(pair_in_each_mode(sides(None, None)), [true; 3]);
+}
+
+/// A descriptor that states another contract than its worker object's does
+/// not replace it. The row pairs with the worker that states its object's
+/// contract, as a gateway's own rule pairs the two workers, and not with
+/// one that states the descriptor's.
+#[test]
+fn the_worker_objects_contract_stands_over_the_descriptors() {
+    let stated = || {
+        let descriptor = Some(stating(Some("stated")));
+        contract_side(PREFILL, Role::Prefill, Some("object"), descriptor)
+    };
+    let silent = |contract: &str| contract_side(DECODE, Role::Decode, Some(contract), None);
+    let the_descriptors = [stated(), silent("stated")];
+    assert_eq!(pair_in_each_mode(the_descriptors), [false; 3]);
+    let the_objects = [stated(), silent("object")];
+    assert_eq!(pair_in_each_mode(the_objects), [true; 3]);
+}
+
+/// A row laid with a descriptor that states its worker's contract keeps that
+/// descriptor behind a label patch, which gets the row a new object; the
+/// descriptor states the old contract from then on. The row pairs by its
+/// object's contract in each patch's generation: the new one where the patch
+/// moves the label, none where it takes the label off. On either wire. A
+/// gateway's own index answers so: it reads each worker object's descriptor
+/// and no row's (`model_gateway/src/routers/common/pair_index.rs:138`, `:143`,
+/// on main `24a03d717`).
+#[test]
+fn a_patched_label_moves_the_contract_a_stated_descriptor_keeps() {
+    for wire_modes in [WireModes::HTTP, WireModes::GRPC] {
+        let on_wire = |facts: WorkerFacts| WorkerFacts {
+            wire_modes,
+            ..facts
+        };
+        let replica = Replica::new();
+        // A descriptor a host wrote for a worker labelled so: its transport
+        // and its contract. The mapping of a worker states no contract.
+        let laid = Some(stating(Some("v1")));
+        let prefill = contract_side(PREFILL, Role::Prefill, Some("v1"), laid);
+        state(&replica, on_wire(prefill));
+        let decode = contract_side(DECODE, Role::Decode, Some("v2"), None);
+        state(&replica, on_wire(decode));
+        assert_eq!(paired(&replica), [false; 3], "two contracts");
+
+        // The labels of the row at `url` patched to state `contract`, or
+        // none. The prefill's descriptor states its first contract behind
+        // every patch.
+        let relabel = |url: &str, contract: Option<&str>| {
+            let row = replica.objects.read_row_under(url).expect("the row");
+            let patch = WorkerPatch {
+                labels: Some(contract_labels(contract)),
+                ..WorkerPatch::default()
+            };
+            let patched = replica
+                .objects
+                .patch(&replica.store, row.id, patch, row.revision);
+            assert!(patched.is_some(), "the store takes the patch");
+            let kept = replica
+                .objects
+                .read_row_under(PREFILL)
+                .expect("the prefill's row");
+            let descriptor = kept.facts.pairing.as_deref().expect("its descriptor");
+            assert_eq!(descriptor.prepared_input.as_deref(), Some("v1"));
+        };
+        relabel(PREFILL, Some("v2"));
+        assert_eq!(paired(&replica), [true; 3], "one contract, the objects'");
+        relabel(PREFILL, None);
+        assert_eq!(paired(&replica), [false; 3], "none beside a contract");
+        relabel(DECODE, None);
+        assert_eq!(paired(&replica), [true; 3], "no contract on either side");
+    }
+}
+
+/// A contract a row's descriptor states is not read: the worker object's
+/// contract stands alone. A row whose object states none has none, whatever
+/// its descriptor states; it pairs with a worker that states none and with no
+/// worker that states a contract, the descriptor's own included.
+///
+/// A gateway's own index answers so: it reads each worker object's descriptor
+/// and nothing else (`model_gateway/src/routers/common/pair_index.rs:138`,
+/// `:143`). The worker crate's rule compares the contracts first, returns there
+/// under off, and compares transports behind that
+/// (`crates/worker/src/pd/pairing.rs:304`, `:307`, `:332`, each on main
+/// `24a03d717`).
+#[test]
+fn a_descriptors_contract_is_not_read_for_a_worker_object_that_states_none() {
+    let stated = || {
+        let descriptor = Some(stating(Some("stated")));
+        contract_side(PREFILL, Role::Prefill, None, descriptor)
+    };
+    let silent = |contract: Option<&str>| contract_side(DECODE, Role::Decode, contract, None);
+    assert_eq!(pair_in_each_mode([stated(), silent(None)]), [true; 3]);
+    assert_eq!(
+        pair_in_each_mode([stated(), silent(Some("stated"))]),
+        [false; 3]
+    );
+    assert_eq!(
+        pair_in_each_mode([stated(), silent(Some("another"))]),
+        [false; 3]
+    );
+
+    // Two transports, stated alike by labels and descriptor; the objects state
+    // no contract and the descriptors' two contracts are not read. Off pairs
+    // them and a transport-comparing mode refuses them, as the gateway's rule
+    // does.
+    let on = |url: &str, role: Role, transport: &str, contract: &str| {
+        let descriptor = PairingDescriptor {
+            transport: Some(transport.to_string()),
+            ..stating(Some(contract))
+        };
+        WorkerFacts {
+            labels: labels_stating(Some(transport), None),
+            ..contract_side(url, role, None, Some(descriptor))
+        }
+    };
+    let two = [
+        on(PREFILL, Role::Prefill, "nixl", "one"),
+        on(DECODE, Role::Decode, "mooncake", "two"),
+    ];
+    assert_eq!(pair_in_each_mode(two), [true, false, false]);
+}
+
+/// A worker whose one pairing fact is its contract is laid with no descriptor:
+/// the mapping answers none of its worker object. Every pairing fact stays the
+/// object's, so a transport its labels state by a later patch is read. Beside
+/// a decode of its contract on another transport, off pairs them and a
+/// transport-comparing mode refuses them; on its own transport every mode pairs
+/// them, none once a patch states another contract there. A gateway's own index
+/// answers so (`model_gateway/src/routers/common/pair_index.rs:138`, `:143`,
+/// on main `24a03d717`). On either wire.
+#[test]
+fn a_worker_laid_with_its_contract_alone_pairs_by_the_transport_it_states_later() {
+    for wire_modes in [WireModes::HTTP, WireModes::GRPC] {
+        let replica = Replica::new();
+        let prefill = WorkerFacts {
+            wire_modes,
+            labels: labels_stating(None, Some("c")),
+            ..contract_side(PREFILL, Role::Prefill, None, None)
+        };
+        let id = state(&replica, prefill);
+        let object = replica.objects.object(id).expect("the row's object");
+        let registry = replica.objects.registry();
+        let worker = registry.get(&object).expect("the worker object");
+        assert_eq!(pairing_descriptor(worker.as_ref()), None);
+        let decode = WorkerFacts {
+            wire_modes,
+            ..contract_side(DECODE, Role::Decode, Some("c"), None)
+        };
+        state(&replica, decode);
+        // One contract, and a transport one side alone reports.
+        assert_eq!(paired(&replica), [true, true, false]);
+
+        // The prefill's labels state another transport, then the decode's,
+        // then another contract on the decode's transport.
+        let steps = [
+            ("mooncake", "c", [true, false, false]),
+            (TRANSPORT, "c", [true; 3]),
+            (TRANSPORT, "d", [false; 3]),
+        ];
+        for (transport, contract, pairs) in steps {
+            let row = replica
+                .objects
+                .read_row_under(PREFILL)
+                .expect("the prefill's row");
+            let patch = WorkerPatch {
+                labels: Some(labels_stating(Some(transport), Some(contract))),
+                ..WorkerPatch::default()
+            };
+            let patched = replica
+                .objects
+                .patch(&replica.store, row.id, patch, row.revision);
+            assert!(patched.is_some(), "the store takes the patch");
+            let kept = replica
+                .objects
+                .read_row_under(PREFILL)
+                .expect("the prefill's row");
+            assert_eq!(kept.facts.pairing, None, "no descriptor behind the patch");
+            assert_eq!(paired(&replica), pairs, "{transport}, {contract}");
+        }
+    }
+}
+
+/// A blank contract on a descriptor states none: the door drops it. The
+/// row pairs by its worker object's contract, as every row a host keeps a
+/// worker object for does.
+#[test]
+fn a_blank_contract_on_a_descriptor_states_none_and_takes_the_worker_objects() {
+    let blank = || {
+        let descriptor = Some(stating(Some("  ")));
+        contract_side(PREFILL, Role::Prefill, Some("v1"), descriptor)
+    };
+    let silent = |contract: &str| contract_side(DECODE, Role::Decode, Some(contract), None);
+    assert_eq!(pair_in_each_mode([blank(), silent("v1")]), [true; 3]);
+    assert_eq!(pair_in_each_mode([blank(), silent("v2")]), [false; 3]);
 }
 
 /// A generation asked for its pair classes once the objects of workers it
@@ -401,11 +739,9 @@ fn a_lent_worker_whose_object_was_replaced_pairs_with_nobody() {
     );
 }
 
-/// A row whose pairing facts move gets a new object, and the registry
-/// publishes another generation for it: the holder keeps no object over a
-/// row that moved. So the generation that stood keeps the one set it
-/// derived under the mode, and the new generation's classes say what the
-/// row states now.
+/// A row whose pairing facts move gets a new object and the registry publishes
+/// another generation. The generation that stood keeps its one derived set per
+/// mode; the new generation's classes say what the row states now.
 #[test]
 fn a_row_whose_pairing_facts_move_gets_a_new_object_and_a_new_generation() {
     let replica = Replica::new();
@@ -419,7 +755,6 @@ fn a_row_whose_pairing_facts_move_gets_a_new_object_and_a_new_generation() {
     let paired = replica.objects.pair_classes(&before, Pairing::Lenient);
     assert_eq!((paired.prefills(), paired.decodes()), (&[1][..], &[1][..]));
 
-    // The decode offers another transport, in place: its row keeps its id.
     let moved = state(&replica, pair_side(DECODE, Role::Decode, "b"));
     assert_eq!(moved, decode, "the row's id stands");
     let after = replica.generation();
@@ -433,8 +768,7 @@ fn a_row_whose_pairing_facts_move_gets_a_new_object_and_a_new_generation() {
     assert_eq!((apart.prefills(), apart.decodes()), (&[0][..], &[0][..]));
 }
 
-/// The classes the rule derived over `prefills` prefills and `decodes`
-/// decodes that report nothing.
+/// Classes derived over members that report nothing.
 #[cfg(debug_assertions)]
 fn derived_over(prefills: u64, decodes: u64) -> PairClasses {
     let side = |ids: std::ops::Range<u64>| -> Vec<Member<'static>> {
@@ -445,10 +779,9 @@ fn derived_over(prefills: u64, decodes: u64) -> PairClasses {
     PairClasses::derive(&prefills, &decodes, Pairing::Lenient)
 }
 
-/// The holder hands the rule's classes on by the places of its two lists,
-/// and says of each place whether a member was derived for it. A debug
-/// build holds it to that word: a place said to hold a member that no
-/// derivation made is refused.
+/// The holder hands the classes on by list place and says of each place whether
+/// a member was derived for it. A debug build refuses a place said to hold a
+/// member that no derivation made.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "a member derived for every place given")]
@@ -464,10 +797,9 @@ fn a_member_derived_with_no_place_given_is_refused_in_a_debug_build() {
     let _ = derived_over(1, 2).by_place([true], [false, true]);
 }
 
-/// One fleet under the stock pair document, decided over the lists the
-/// holder lends, with the holder's pair classes and a controller's open
-/// admission. One prefill and one decode share a transport, so the fleet
-/// holds one pair, and the decision picks it.
+/// One fleet under the stock pair document, decided over the lent lists with
+/// the holder's pair classes and an open admission. One prefill and one decode
+/// share a transport, so the decision picks that pair.
 #[test]
 fn the_lent_lists_and_the_holders_classes_pick_the_one_pair_of_one_fleet() {
     let replica = Replica::new();
@@ -486,8 +818,7 @@ fn the_lent_lists_and_the_holders_classes_pick_the_one_pair_of_one_fleet() {
             .objects
             .upsert(&replica.store, facts, Registrant::Control);
         let id = written.expect("the store takes the write").id();
-        replica.store.publish_now();
-        let row = replica.store.by_key(url).expect("a row");
+        let row = replica.objects.read_row_under(url).expect("a row");
         replica
             .objects
             .connect_row(&replica.store, id, row.revision);
@@ -506,7 +837,6 @@ fn the_lent_lists_and_the_holders_classes_pick_the_one_pair_of_one_fleet() {
         },
         constraints: Constraints::default(),
     };
-    // The pair a decision picked: its first target's prefill and decode.
     let picked = |decision: &Decision| -> Option<(WorkerId, WorkerId)> {
         let first = decision.pick()?.targets.iter().next()?;
         Some((first.id, first.pair?.decode_id))

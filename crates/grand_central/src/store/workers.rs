@@ -1,6 +1,6 @@
 //! The membership store: the worker row the handshake produces, the writes
-//! that change it and the watch the gateways' pools derive from (design 5.1,
-//! the workers row; 5.2, `WatchWorkers`).
+//! that change it and the watch the gateways' pools derive from (design 10.1,
+//! the worker records row and `WatchWorkers`).
 
 #![expect(
     clippy::exhaustive_enums,
@@ -16,7 +16,7 @@ use crate::{
         view::{fingerprint, Role, WireModes, WorkerId},
     },
     store::{encoding::EncodeOffer, pairing::PairingDescriptor, GatewayId},
-    tracking::{in_flight::HostCount, lease::Membership},
+    tracking::lease::Membership,
 };
 
 /// The stable identity of a registration: the key (the URL today) and the
@@ -116,15 +116,29 @@ pub enum Reachability {
     Gateway(GatewayId),
 }
 
+/// The HTTP version a worker answered on a clear-text URL, as the
+/// registration that probed it found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpVersion {
+    /// No registration found one: the worker is dialed over HTTP/1.1.
+    #[default]
+    Unknown,
+    /// HTTP/1.1. The worker answered no HTTP/2 by prior knowledge, or its
+    /// registration probed for none.
+    Http11,
+    /// HTTP/2 by prior knowledge.
+    Http2,
+}
+
 /// What the registration handshake learned about a worker before its row
 /// exists: the workers row of the design, in the host's own words.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkerFacts {
     /// The registration key: the URL a gateway dials, unique per row.
     pub key: String,
-    /// The engine the row belongs to, equal for the ranks of one
-    /// data-parallel engine and equal to `key` for a single-rank worker: the
-    /// subscription is per engine, the rows per rank.
+    /// The row's engine: equal for the ranks of one data-parallel engine (one
+    /// subscription, a row per rank) and `key` itself for a single-rank worker.
     pub engine: String,
     /// The store's number for this life of the key; a same-key upsert with
     /// another incarnation is a replacement.
@@ -137,30 +151,18 @@ pub struct WorkerFacts {
     pub models: Vec<String>,
     pub dp_rank: u16,
     pub dp_size: u16,
-    /// The labels of record: the registration's, over those discovered from
-    /// the engine (`policy`, zone, the discovery provenance, the pairing
-    /// descriptor's fields).
+    /// Registration labels over discovered ones. A registration in place that
+    /// omits `kv_engine_id` keeps the standing label (`keep_engine_id`).
     pub labels: BTreeMap<String, String>,
     pub zone: Option<String>,
-    /// What the worker offers a prefill-decode partner, when the handshake
-    /// learned any of it. A worker host derives its pair classes from it,
-    /// with the engine kind as the runtime ([`pairing`](super::pairing)): a
-    /// registration hands no class in, and the store derives none. The
-    /// door drops a blank value and reads a name past its blanks. Behind a
-    /// shared pointer: a worker that reports none holds one word for it,
-    /// and every copy of a row shares the one its worker reported.
+    /// The worker's prefill-decode offer, if the handshake learned one; pair
+    /// classes derive from it but for [`PairingDescriptor::prepared_input`].
     pub pairing: Option<Arc<PairingDescriptor>>,
-    /// The worker's end of the encode handoff, as its registration states
-    /// it; the default states none. A worker host derives its encode classes
-    /// from it by the engine's rule, with the engine kind as the runtime
-    /// ([`EncodeClasses`](crate::engine::EncodeClasses)). The door drops a
-    /// blank connector and reads its name past its blanks.
+    /// The worker's end of the encode handoff; a host derives encode classes
+    /// from it ([`EncodeClasses`](crate::engine::EncodeClasses)).
     pub encode: EncodeOffer,
-    /// The worker takes images, as its registration states: an encoder
-    /// encodes them and a decode attends to them. A request that needs
-    /// vision ([`Demands::vision`](crate::engine::demands::Demands::vision)) takes
-    /// no other worker, so a registration that changes the bit starts
-    /// another life ([`Self::compare_to_standing`]).
+    /// The worker takes images, as registered. A vision request takes no other
+    /// worker but a decode a worker host lends as one (`lends_images`).
     pub vision: bool,
     /// The engine's admission window (maximum running requests); `None`
     /// when it reports none.
@@ -172,19 +174,18 @@ pub struct WorkerFacts {
     pub signals: Signals,
     pub health: HealthPolicy,
     pub overload: Overload,
-    /// The seconds a removal waits behind a drain, where the row states a
-    /// window: a control call's registration states any, and a found
-    /// worker's is a fact of its row where it is not the default. At the
-    /// default a found worker's row keeps the number where the standing
-    /// row states it, and states none at a replacement by id. A host that
-    /// builds the worker's object from the row gives the object this
-    /// window.
+    /// Seconds a removal waits behind a drain, if stated; a found worker states
+    /// the default only as its standing row does: never at a replacement by id.
     pub drain_settle_secs: Option<u32>,
-    /// What the worker states for a request's hard demands beside its
-    /// vision ([`DemandFacts`]), in its registering host's own numbers. A
-    /// host that states none registers a worker that meets no demand that
-    /// reads them.
-    pub demand_facts: DemandFacts,
+    /// The worker's facts for hard demands beside vision, in its host's
+    /// numbers; [`DemandFacts`] says what the default meets.
+    pub demand_facts: DemandFacts<()>,
+    /// The HTTP version a clear-text URL answered, if the writing registration
+    /// probed (a controller's does); none on another wire or under `https://`.
+    pub http_version: HttpVersion,
+    /// On a row a gateway follows, the number its controller gives the row's
+    /// runtime over its transport (`told_rows::followed_row`); `0` elsewhere.
+    pub wire_number: u32,
 }
 
 /// The bytes of a URL: the bound of a worker's URL and of a provider's key.
@@ -217,6 +218,111 @@ impl WorkerFacts {
         }
         self.models == other.models || named(&self.models) == named(&other.models)
     }
+
+    /// Whether these facts and `other` state one worker but for its
+    /// models and its incarnation: every other fact of the two is equal,
+    /// and their labels are alike by `labels`. Each fact is named here, so
+    /// a fact that a row gains is decided here before the crate builds.
+    #[cfg(feature = "controller")]
+    pub(crate) fn alike_but_models(
+        &self,
+        other: &Self,
+        labels: impl FnOnce(&BTreeMap<String, String>, &BTreeMap<String, String>) -> bool,
+    ) -> bool {
+        let Self {
+            key,
+            engine,
+            incarnation: _,
+            role,
+            wire_modes,
+            engine_kind,
+            models: _,
+            dp_rank,
+            dp_size,
+            labels: own,
+            zone,
+            pairing,
+            encode,
+            vision,
+            max_running,
+            kv_block_size,
+            bootstrap_port,
+            priority,
+            reachable_from,
+            signals,
+            health,
+            overload,
+            drain_settle_secs,
+            demand_facts,
+            http_version,
+            wire_number,
+        } = self;
+        *key == other.key
+            && *engine == other.engine
+            && *role == other.role
+            && *wire_modes == other.wire_modes
+            && *engine_kind == other.engine_kind
+            && *dp_rank == other.dp_rank
+            && *dp_size == other.dp_size
+            && *zone == other.zone
+            && *pairing == other.pairing
+            && *encode == other.encode
+            && *vision == other.vision
+            && *max_running == other.max_running
+            && *kv_block_size == other.kv_block_size
+            && *bootstrap_port == other.bootstrap_port
+            && *priority == other.priority
+            && *reachable_from == other.reachable_from
+            && *signals == other.signals
+            && *health == other.health
+            && *overload == other.overload
+            && *drain_settle_secs == other.drain_settle_secs
+            && *demand_facts == other.demand_facts
+            && *http_version == other.http_version
+            && *wire_number == other.wire_number
+            && labels(own, &other.labels)
+    }
+}
+
+/// What a registration's facts make of the row that stands under their key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerFactsChange {
+    /// The facts are equal.
+    Unmoved,
+    /// The facts change within the same life.
+    InPlace,
+    /// The facts start another life.
+    Another,
+}
+
+impl WorkerFacts {
+    /// How these facts change a standing registration under the same key.
+    ///
+    /// The facts carry the standing row's incarnation (the asking write copies
+    /// it first) and are compared whole: another number is never `Unmoved`.
+    ///
+    /// `Another` where they register another worker (`same_worker`): its role,
+    /// wires or models moved. The store publishes at that write: a decision
+    /// that starts once the write is answered reads none of the old life's
+    /// facts; one that loaded its publication before still decides over it.
+    ///
+    /// Any other change is `InPlace`, vision and hard-demand facts included:
+    /// the worker keeps its id, running work, health and a gateway's veto.
+    pub fn compare_to_standing(&self, standing: &Self) -> WorkerFactsChange {
+        if self == standing {
+            WorkerFactsChange::Unmoved
+        } else if same_worker(standing, self) {
+            WorkerFactsChange::InPlace
+        } else {
+            WorkerFactsChange::Another
+        }
+    }
+}
+
+/// Whether `new` registers the worker `old` was: its role, its models and
+/// its wires. A registration that differs in one is another worker.
+pub(super) fn same_worker(old: &WorkerFacts, new: &WorkerFacts) -> bool {
+    old.role == new.role && old.same_models(new) && old.wire_modes == new.wire_modes
 }
 
 /// Who made a row: the caller whose registration put it there. A row has
@@ -231,9 +337,8 @@ pub enum Registrant {
     /// A control call. Any caller of the control scope changes the row.
     #[default]
     Control,
-    /// A provider that finds workers by itself. Its key stands apart from
-    /// the row, held once for every copy of it: a copy of the row copies no
-    /// string of its maker.
+    /// A provider that finds workers by itself; every copy of the row shares
+    /// one copy of its key.
     Provider(Arc<ProviderKey>),
 }
 
@@ -340,11 +445,9 @@ pub struct WorkerRow {
     pub id: WorkerId,
     pub facts: WorkerFacts,
     pub status: WorkerStatus,
-    /// Counts the row's stated facts: it moves on every write of them (a
-    /// registration's refresh, a patch) and on no status change. The guard
-    /// a racing write names. The world's writer carries what a member reads
-    /// under the view's lists while it stands, so a write of the facts must
-    /// move it.
+    /// The controller's veto. False gives no opinion.
+    pub overloaded: bool,
+    /// Each write of facts advances this guard for racing writes and cached list entries.
     pub revision: u64,
     /// When the row was created on the host's clock.
     pub admitted_at: Instant,
@@ -382,6 +485,7 @@ pub enum MembershipChange {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
     },
     /// The facts of a row changed without a new incarnation.
     Relabelled {
@@ -394,6 +498,18 @@ pub enum MembershipChange {
 }
 
 impl MembershipChange {
+    pub(super) fn status_change(self) -> Option<(WorkerId, WorkerStatus, WorkerStatus, bool)> {
+        match self {
+            Self::StatusChanged {
+                id,
+                from,
+                to,
+                overloaded,
+            } => Some((id, from, to, overloaded)),
+            _ => None,
+        }
+    }
+
     /// The engine's membership event for this change; a status change is a
     /// health signal, not a membership event, so it maps to none.
     pub fn as_lifecycle(&self) -> Option<Membership<'static>> {
@@ -417,66 +533,5 @@ impl MembershipChange {
             | Self::Resized { id } => id,
             Self::Replaced { new, .. } => new,
         }
-    }
-}
-
-/// The membership store, as its host reads it: the epoch of its last write,
-/// and a count the host keeps beside a row. No entry reads a row.
-///
-/// The trait holds no write. A host writes a row through the holder of its
-/// worker objects. A store with no holder takes a decided change
-/// ([`crate::store::MemoryStore::follow`]). Its own write hands that call
-/// the default place. A journaled store journals it only under a term the
-/// store took.
-///
-/// Every write moves the store's epoch; a write of a row's facts moves the
-/// row's revision, a status change does not. The store keeps no log of
-/// its changes. A journaled store tells each write to its journal
-/// ([`Journal::member`](super::Journal::member), and a status write
-/// [`Journal::status`](super::Journal::status)), and a watcher reads
-/// the journal's log. A
-/// snapshot carries the
-/// facts the gateways' pools derive from (role, wire modes, engine kind,
-/// reachability), never a pool list.
-///
-/// A write is answered once its row is written, told to the journal and
-/// counted in the epoch. What a decision reads follows it. The crate's
-/// store builds its pools from the membership once a publication window
-/// ([`crate::store::PUBLISH_WINDOW`]), however many writes the window
-/// took. The build of a registration, its refresh and a patch starts
-/// within one window of their answer, where the store's host pays the due
-/// instant ([`crate::store::MemoryStore::publish_due`]), and they are in force
-/// for decisions when it ends. A caller that needs its own write in force
-/// at once, or whose host runs no loop, asks for the build
-/// ([`crate::store::MemoryStore::publish_now`]). A removal and a replaced
-/// incarnation pay the build before they answer, and so does a
-/// registration that takes its worker off a model, for the pools it
-/// leaves. A status change builds no pool and publishes nothing: a
-/// decision reads a worker's status on its worker object, which the holder
-/// of the objects moves with the row's.
-///
-/// A host with a holder reads a row off its worker objects:
-/// `Objects::read_row`, `Objects::read_row_under` and
-/// `Objects::checkpoint`, under the `worker-host` feature. Each takes the
-/// holder's turn, so code that runs inside that turn calls none of them:
-/// the read never returns there. The store calls its journal inside the
-/// turn of a holder's write of a row,
-/// [`Journal::released`](super::Journal::released) too, and of its cut
-/// ([`Journal::head`](super::Journal::head)). A journal is told the row a
-/// write leaves and the one it takes out
-/// ([`Journal::member`](super::Journal::member)). A host with no holder
-/// reads no row of the store: it keeps the rows it handed the store.
-pub trait WorkersStore: Send + Sync {
-    /// The epoch of the last write.
-    fn epoch(&self) -> u64;
-
-    /// Takes the count the store's host keeps for the row `id`
-    /// ([`HostCount`]): the store keeps it equal to the count its leases
-    /// on file book on that worker. Whether the store keeps it: `false`
-    /// for a row that is gone. The holder of a host's worker objects hands
-    /// one as it lays a row's object. A store that books no count keeps
-    /// none, which is the default.
-    fn host_count(&self, _id: WorkerId, _count: Box<dyn HostCount>) -> bool {
-        false
     }
 }

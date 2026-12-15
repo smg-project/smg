@@ -11,13 +11,14 @@ use std::{
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_grand_central::engine::FixedFacts;
 use smg_worker::{
-    identity::basic::BasicWorker,
+    identity::basic::{BasicWorker, ConnectionMode, RuntimeType, WorkerType},
     test_support::{no_health_check, worker_with_model_aliases},
 };
 
 use super::*;
 use crate::routers::{
-    common::place_request::wire_number, grpc::backend_client::BasicWorkerBuilder,
+    common::place_request::{stated_facts, wire_number},
+    grpc::backend_client::BasicWorkerBuilder,
 };
 
 /// A gRPC worker of `model` whose card names `window` as its context
@@ -53,16 +54,6 @@ fn the_narrowest_window(model_id: &str) -> impl Fn(&[Arc<dyn Worker>]) -> Window
     }
 }
 
-/// Whether a worker of the list names `window` for qwen: an answer read
-/// from the cards, as a snapshot keeps them.
-fn a_worker_names(window: u32) -> impl Fn(&[Arc<dyn Worker>]) -> bool {
-    move |workers| {
-        workers
-            .iter()
-            .any(|worker| worker.context_length("qwen") == Some(window))
-    }
-}
-
 #[test]
 fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
     let registry = WorkerRegistry::new();
@@ -79,7 +70,6 @@ fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
     let global = registry.global_generation();
     assert_eq!(floor(&model), Some(a_regular_floor_of(8_192)));
     assert_eq!(floor(&global), Some(a_regular_floor_of(8_192)));
-    assert!(!model.harmony(a_worker_names(4_096)));
 
     assert!(registry.refresh_models(
         &worker,
@@ -89,14 +79,12 @@ fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
     // ones a request draws now read the cards again.
     assert_eq!(floor(&model), Some(a_regular_floor_of(8_192)));
     assert_eq!(floor(&global), Some(a_regular_floor_of(8_192)));
-    assert!(!model.harmony(a_worker_names(4_096)));
     let model = registry.model_routing_snapshot("qwen").unwrap();
     assert_eq!(floor(&model), Some(a_regular_floor_of(4_096)));
     assert_eq!(
         floor(&registry.global_generation()),
         Some(a_regular_floor_of(4_096))
     );
-    assert!(model.harmony(a_worker_names(4_096)));
 }
 
 /// A reader of what a list's workers say together for qwen: the reasoning
@@ -109,6 +97,7 @@ fn the_reasoning_parser_named(
     move |workers| {
         readings.fetch_add(1, Ordering::Relaxed);
         ModelLabels {
+            table: None,
             tool_parser: None,
             reasoning_parser: workers.iter().find_map(|worker| {
                 let card = worker.models().into_iter().find(|card| card.id == "qwen")?;
@@ -154,17 +143,14 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
 
     assert!(registry.refresh_models(
         &worker,
-        vec![ModelCard::new("qwen").with_reasoning_parser("deepseek_r1")],
+        vec![ModelCard::new("qwen").with_reasoning_parser("olmo3")],
     ));
     // The snapshot drawn before the refresh keeps what it answered; the one
     // a request draws now reads the cards again, once.
     assert_eq!(parser(&model, "qwen"), Some(Some("qwen3".to_string())));
     let model = registry.model_routing_snapshot("qwen").unwrap();
     for _request in 0..3 {
-        assert_eq!(
-            parser(&model, "qwen"),
-            Some(Some("deepseek_r1".to_string()))
-        );
+        assert_eq!(parser(&model, "qwen"), Some(Some("olmo3".to_string())));
     }
     assert_eq!(readings.load(Ordering::Relaxed), 2);
 }
@@ -349,10 +335,10 @@ fn a_refresh_keeps_the_list_its_order_and_its_handles() {
 }
 
 /// A pool's list is lent to Grand Central with what the gateway states
-/// of each worker: the number of its runtime and transport and nothing
-/// else, in the list's order. The list, its cell and its facts are made at
-/// the pool's first lending and handed again at every later one, and each
-/// pool has its own.
+/// of each worker, in the list's order ([`stated_facts`]): the number of
+/// its runtime and transport among it. The list, its cell and its facts
+/// are made at the pool's first lending and handed again at every later
+/// one, and each pool has its own.
 #[test]
 fn a_pool_is_lent_with_the_wire_each_of_its_workers_is_on() {
     let registry = WorkerRegistry::new();
@@ -380,10 +366,12 @@ fn a_pool_is_lent_with_the_wire_each_of_its_workers_is_on() {
         assert!(Arc::ptr_eq(lent.workers, snapshot.pool(pool)));
         let facts = lent.facts.expect("one fact a worker");
         assert_eq!(facts.len(), lent.workers.len());
+        assert_eq!(
+            facts,
+            &*stated_facts(lent.workers),
+            "what the gateway states"
+        );
         let wire_of = |(worker, facts): (&Arc<dyn Worker>, &FixedFacts)| {
-            let mut wire_alone = FixedFacts::default();
-            wire_alone.demands.runtime = facts.demands.runtime;
-            assert_eq!(*facts, wire_alone, "the wire and nothing else");
             (worker.url().to_owned(), facts.demands.runtime)
         };
         let mut stated: Vec<_> = lent.workers.iter().zip(facts).map(wire_of).collect();
@@ -513,7 +501,7 @@ fn wildcard_routing_pool_reuses_global_snapshot() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].url(), "http://worker1:8080");
     assert!(Arc::ptr_eq(&first, &second));
-    assert!(after_first > before);
+    assert_eq!(after_first, before, "publication already built the pool");
     assert_eq!(Arc::strong_count(&http_worker), after_first);
 
     registry

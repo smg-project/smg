@@ -13,9 +13,9 @@
 /// until the first shipped release that carries it; the rule binds from then
 /// on. Until then a shape changes in place under the next minor and the
 /// host's floor rises with it: 1.1 added `left` to `membership`, 1.2 gave
-/// `score` its answer record, and a module built against 1.0 or 1.1 is
-/// refused. The loader's error names the module's version and the accepted
-/// range.
+/// `score` its answer record, 1.3 added `preempted` to `release-reason`, and
+/// a module built against 1.0, 1.1 or 1.2 is refused. The loader's error
+/// names the module's version and the accepted range.
 ///
 /// Sandbox (design 4.5): no WASI, the only imports are `host` below. One
 /// instance per module per decider, created at apply and kept; the call
@@ -23,7 +23,7 @@
 /// a decline falls back to the configured stage; a trap or an exhausted
 /// budget re-instantiates the instance, a decline keeps it.
 
-package smg:policy@1.2.0;
+package smg:policy@1.3.0;
 
 /// The view (design 4.1) and the lifecycle (4.3) as the guest sees them.
 interface types {
@@ -44,7 +44,7 @@ interface types {
   /// The transport outcome of a dispatch, beside its status.
   enum transport-class { ok, client-error, server-error, connect-failed, timeout, cancelled }
   /// Why a lease was released before its completion.
-  enum release-reason { abandoned, late-decision, client-gone, commit-failed, expired, worker-removed }
+  enum release-reason { abandoned, late-decision, client-gone, commit-failed, expired, worker-removed, preempted }
 
   /// A tenant or a session key under the plugin's exposure: `hash` unless the
   /// spec says `plain`, `none` when withheld. A tenant's hash is its key's
@@ -123,6 +123,9 @@ interface types {
   /// `block-hashes` is empty unless the plugin's row declares `token_hashes` or
   /// `text_hashes` among its needs. `prompt-tokens` is zero unless the row
   /// declares `prompt_size`: a plugin that reads the request's size declares it.
+  /// `block-size` is zero for a request the engine's own placing call made,
+  /// where no stage of the document declares the hashes or the affinity: a
+  /// plugin that reads the size of a block declares the hashes.
   record request {
     model: string,
     namespace-seed: u64,
@@ -172,9 +175,9 @@ interface types {
   /// LeaseOrigin states in the proto) and re-mints a gateway-minted fallback
   /// id before it reaches a plugin. Under an engine in a gateway's own process
   /// the ids that engine mints are that gateway's own: bit 63 set over a count
-  /// from 1, so such an id is past the greatest signed 64-bit number. Under an
-  /// engine in a gateway's own process an id that gateway makes itself reaches
-  /// a plugin as made.
+  /// from 1, so such an id is past the greatest signed 64-bit number. An id
+  /// that a gateway makes itself, under an engine in that gateway's own
+  /// process, stands in this record as made.
   record lease {
     id: u64,
     kind: lease-kind,

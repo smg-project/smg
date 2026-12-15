@@ -8,7 +8,8 @@ use std::{
 
 use dashmap::DashMap;
 use serde::Serialize;
-use tokio::sync::Notify;
+use tokio::sync::{futures::OwnedNotified, Notify};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
@@ -33,10 +34,18 @@ pub struct InFlightRequestTracker {
     count: AtomicUsize,
     next_id: AtomicU64,
     sampler: OnceLock<PeriodicTask>,
-    /// Monotonic flag: false → true. Never reset.
     draining: AtomicBool,
+    drain_signal: CancellationToken,
+    upgraded: AtomicUsize,
     /// Signaled when requests drain to zero during shutdown.
     drain_complete: Notify,
+    /// Monotonic flag: false → true. Never reset. Raised when the shutdown's
+    /// drain gives up on what is still in flight.
+    gave_up: AtomicBool,
+    /// Wakes the requests that are waiting for their handler at that moment
+    /// (see `middleware::shutdown_notice`): nothing else polls a handler
+    /// parked on a worker that does not answer.
+    gave_up_notice: Arc<Notify>,
 }
 
 impl InFlightRequestTracker {
@@ -48,7 +57,11 @@ impl InFlightRequestTracker {
             next_id: AtomicU64::new(0),
             sampler: OnceLock::new(),
             draining: AtomicBool::new(false),
+            drain_signal: CancellationToken::new(),
+            upgraded: AtomicUsize::new(0),
             drain_complete: Notify::new(),
+            gave_up: AtomicBool::new(false),
+            gave_up_notice: Arc::new(Notify::new()),
         })
     }
 
@@ -106,20 +119,50 @@ impl InFlightRequestTracker {
 
     /// Begin graceful shutdown: mark as draining. Idempotent.
     pub fn begin_drain(&self) {
-        self.draining.store(true, Ordering::Release);
+        // Pair with upgrade admission: either the upgrade sees drain, or
+        // shutdown sees the upgrade registered before its drain check.
+        self.draining.store(true, Ordering::SeqCst);
+        self.drain_signal.cancel();
     }
 
     /// Returns `true` if drain has been initiated.
     #[inline]
     pub fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn draining(&self) {
+        self.drain_signal.cancelled().await;
+    }
+
+    /// Upgraded sessions keep the shutdown alive through their close frames.
+    /// They are tracked separately from requests and worker-drain snapshots.
+    pub(crate) fn track_upgrade(self: &Arc<Self>) -> UpgradeGuard {
+        self.upgraded.fetch_add(1, Ordering::SeqCst);
+        UpgradeGuard(self.clone())
+    }
+
+    pub(crate) fn upgraded_sessions(&self) -> usize {
+        self.upgraded.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn shutdown_pending(&self) -> bool {
+        !self.is_empty() || self.upgraded_sessions() != 0
+    }
+
+    pub(crate) async fn wait_for_shutdown(&self, timeout: Duration) -> bool {
+        self.wait_until(timeout, || !self.shutdown_pending()).await
     }
 
     /// Wait until all in-flight requests complete, or until `max_timeout` elapses.
     ///
     /// Returns `true` if all requests drained, `false` if timed out.
     pub async fn wait_for_drain(&self, max_timeout: Duration) -> bool {
-        if self.is_empty() {
+        self.wait_until(max_timeout, || self.is_empty()).await
+    }
+
+    async fn wait_until(&self, max_timeout: Duration, done: impl Fn() -> bool) -> bool {
+        if done() {
             return true;
         }
         tokio::time::timeout(max_timeout, async {
@@ -127,7 +170,7 @@ impl InFlightRequestTracker {
                 // Create the notified future BEFORE checking the condition
                 // to avoid TOCTOU race where a guard drops between check and wait.
                 let notified = self.drain_complete.notified();
-                if self.is_empty() {
+                if done() {
                     return;
                 }
                 notified.await;
@@ -135,6 +178,28 @@ impl InFlightRequestTracker {
         })
         .await
         .is_ok()
+    }
+
+    /// The drain gave up: every request still waiting for its handler is
+    /// woken to answer for itself (see `middleware::shutdown_notice`)
+    /// before the listeners close what stands. Idempotent.
+    pub fn give_up_drain(&self) {
+        self.gave_up.store(true, Ordering::Release);
+        self.gave_up_notice.notify_waiters();
+    }
+
+    /// Returns `true` once the drain gave up.
+    #[inline]
+    pub fn gave_up_drain(&self) -> bool {
+        self.gave_up.load(Ordering::Acquire)
+    }
+
+    /// Resolves when the drain gives up, for a request to park on. One made
+    /// after the drain gave up never resolves: a waiter registers it (polls
+    /// it once) and then reads [`Self::gave_up_drain`], so a giving up on
+    /// either side of the registration is seen.
+    pub fn drain_given_up(&self) -> OwnedNotified {
+        Arc::clone(&self.gave_up_notice).notified_owned()
     }
 
     pub fn compute_bucket_counts(&self) -> Vec<usize> {
@@ -172,6 +237,16 @@ pub struct InFlightSnapshot {
     pub request_ids: Vec<u64>,
 }
 
+pub(crate) struct UpgradeGuard(Arc<InFlightRequestTracker>);
+
+impl Drop for UpgradeGuard {
+    fn drop(&mut self) {
+        if self.0.upgraded.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drain_complete.notify_waiters();
+        }
+    }
+}
+
 pub struct InFlightGuard {
     tracker: Arc<InFlightRequestTracker>,
     request_id: u64,
@@ -184,7 +259,7 @@ impl Drop for InFlightGuard {
         // Notify drain waiters when we hit zero. `wait_for_drain()` re-checks
         // the condition after waking, so spurious wakeups are harmless.
         // We unconditionally notify (without checking is_draining()) to avoid a
-        // race where the last guard drops before begin_drain()'s Release store
+        // race where the last guard drops before begin_drain()'s store
         // is visible, which would skip the notification entirely.
         if was == 1 {
             self.tracker.drain_complete.notify_waiters();

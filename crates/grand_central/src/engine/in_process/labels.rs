@@ -1,34 +1,42 @@
-//! The profiles' labels: each profile's name as a string that lives as long
-//! as the process, which a host counts a decision under.
-//!
-//! The engine makes the list once, at its start ([`of`]). A placement's
-//! label is one read of it ([`Loaded::label_at`]).
+//! Hosts count decisions by profile label. Build the labels once at startup and
+//! on each apply so a placement needs only an indexed read.
 
 use super::Loaded;
-use crate::{document::spec::AppliedSpec, names::intern};
+use crate::{
+    document::{
+        spec::{AppliedSpec, PRESETS},
+        RoutingSettings,
+    },
+    engine::view::Phase,
+    names::intern,
+};
 
-/// The labels of `spec`'s profiles, each at its profile's position in the
-/// document. One allocation a distinct name, for the life of the process.
+/// Labels in profile order. For a name of the form `preset:model` (split at the first
+/// colon, nonempty model ID), use the preset's own string if the engine routes that
+/// model's single requests to this profile. Exact and pattern bindings both count,
+/// including in supplied specs. This avoids interning a name per model.
+///
+/// The label applies to every request the profile places, even for other models.
+/// Intern all other profile names once per distinct name for the life of the process.
 pub(super) fn of(spec: &AppliedSpec) -> Box<[&'static str]> {
-    spec.engine().profile_names().map(intern).collect()
+    let engine = spec.engine();
+    let labels = engine.profile_names().enumerate().map(|(at, name)| {
+        let named = RoutingSettings::label_policy(name);
+        let policy = named.and_then(|(policy, model)| {
+            let preset = PRESETS.into_iter().find(|preset| *preset == policy)?;
+            let (placed, _) = engine.profile_for(model, Phase::Single)?;
+            (usize::from(placed) == at).then_some(preset)
+        });
+        policy.unwrap_or_else(|| intern(name))
+    });
+    labels.collect()
 }
 
 impl Loaded<'_, '_> {
-    /// The label of the profile at `position` of the document: the
-    /// profile's name as the document writes it, as a string that lives as
-    /// long as the process. A placement holds it
-    /// ([`Placement::profile`](crate::tracking::Placement::profile)).
-    ///
-    /// The position is the number an answer names its profile by
-    /// ([`AlonePick::profile`](crate::engine::decision_engine::AlonePick::profile),
-    /// a trace's `profile`), and it is a position in the document that
-    /// decided. So the call that made the answer reads the label, under the
-    /// document it decided with: a number kept past that call names nothing
-    /// once another document is in force.
-    ///
-    /// One read of a list: no lock, no hash, no allocation. The empty label
-    /// where the document holds no profile at the position, as for a
-    /// decision made ahead of every profile.
+    /// Read the placement's label under the document that decided the request.
+    /// A profile position from a pick or trace has meaning only within that document.
+    /// Save the label before the call ends. A missing position yields the empty label,
+    /// as for decisions made before profile selection. See [`of`].
     #[must_use]
     pub(crate) fn label_at(self, position: u16) -> &'static str {
         self.document.label_at(position)

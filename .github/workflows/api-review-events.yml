@@ -1,0 +1,29 @@
+name: API Review Events
+
+on:
+  pull_request:
+    types: [opened, reopened, closed, synchronize, edited, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  event:
+    # Filter PR body/title edits, non-api-change label edits, and plain review
+    # comments at job level so ignored events never cancel active runs (a trigger
+    # filter cannot inspect changes.base or label.name, and workflow-level
+    # concurrency cancels before job `if` runs), while base retargets run.
+    if: >-
+      (github.event_name == 'pull_request' &&
+        (github.event.action != 'edited' || github.event.changes.base) &&
+        ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'api-change')) ||
+      (github.event_name == 'pull_request_review' && (github.event.action != 'submitted' || github.event.review.state != 'commented'))
+    concurrency:
+      group: api-review-events-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      # No checkout, PR code, artifacts, or write token in this event relay.
+      - run: echo 'API review evaluation requested.'

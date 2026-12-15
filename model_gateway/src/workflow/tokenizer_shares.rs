@@ -140,11 +140,18 @@ pub(super) struct TokenizerShares {
     slots: DashMap<FilesRead, Slot>,
 }
 
-/// The gateway's shares: one table a process, as a tokenizer is the same
-/// whichever registry holds it.
-pub(super) fn shares() -> &'static TokenizerShares {
-    static SHARES: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
-    &SHARES
+/// Share a tokenizer across registries with the same remote-code policy:
+/// `None` is a gateway started without remote code, whose loads read the
+/// files as the release did.
+pub(super) fn shares(trust_remote_code: Option<bool>) -> &'static TokenizerShares {
+    static TRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
+    static UNTRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
+    static RELEASED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
+    match trust_remote_code {
+        Some(true) => &TRUSTED,
+        Some(false) => &UNTRUSTED,
+        None => &RELEASED,
+    }
 }
 
 impl TokenizerShares {
@@ -178,7 +185,12 @@ impl TokenizerShares {
 
         let slot = Arc::clone(&self.slots.entry(files.clone()).or_default());
         let mut held = slot.lock().await;
-        if let Some(tokenizer) = held.as_ref().and_then(Weak::upgrade) {
+        if let Some(tokenizer) = held.as_ref().and_then(Weak::upgrade).filter(|tokenizer| {
+            !tokenizer.python_chat_startup_failed()
+                && tokenizer
+                    .python_chat_renderer()
+                    .is_none_or(|renderer| !renderer.is_closed())
+        }) {
             return Ok(tokenizer);
         }
 

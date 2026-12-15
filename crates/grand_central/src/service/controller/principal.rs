@@ -1,41 +1,82 @@
-//! Who a call is from (design 5.2): the principal is transport metadata,
-//! never a field a peer fills in. A listener's layer places a [`Principal`]
-//! on the call and [`principal`] is its one reader: a call body acts for
-//! the peer that function hands it and for no other.
-//!
-//! A listener has one [`Layer`]. One exists, [`as_told`], on a listener the
-//! operator named
-//! ([`Controller::identity_as_told`](super::Controller::identity_as_told)).
-//! It takes the name a caller states in the [`ENTRY`] metadata entry and
-//! verifies nothing: whoever reaches such a listener acts as any principal
-//! of its scopes. A listener that was not named has no layer, so every call
-//! of its scopes that needs a principal is refused: nothing unplaced is
-//! served by default. Where a verifying layer stands, the stated name is
-//! never read.
+//! Only `Replicate` uses a verified client certificate to identify its caller.
 
+use std::{net::Ipv4Addr, sync::Arc};
+
+use rustls::{client::verify_server_name, pki_types::CertificateDer, server::ParsedCertificate};
+use smg_worker::connection::backend_tls::has_exact_dns_name;
 use tonic::{Request, Status};
 
+// The store's key for a gateway's subject stands there too: a host that
+// follows a controller derives its own by it.
+pub(super) use crate::service::protocol::gateway_id;
+// The entry stands in `service::protocol`: the reference client states
+// its name in it, in a build that holds no controller.
+pub use crate::service::protocol::PRINCIPAL_ENTRY as ENTRY;
 use crate::{
-    engine::view,
     service::proto::principal::Method,
     store::{token, GatewayId},
 };
 
-/// The metadata entry a caller states its name in, on a listener that takes
-/// identities as told.
-pub const ENTRY: &str = "x-smg-principal";
-
 /// The longest name a caller states: a DNS name's bound.
-const NAME_MAX: usize = 253;
+pub(crate) const NAME_MAX: usize = 253;
 
 /// How a listener's calls come by a principal: its one layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Layer {
-    /// No layer: no call of the listener has a principal, so each that
-    /// needs one is refused.
     Off,
     /// [`as_told`]: the name the caller states, nothing verified.
     AsTold,
+}
+
+pub(super) enum ReplicaIdentity {
+    Stated(String),
+    Certified(Arc<Vec<CertificateDer<'static>>>),
+}
+
+impl ReplicaIdentity {
+    pub(super) fn from_request<T>(request: &Request<T>) -> Result<Self, Status> {
+        match request.peer_certs() {
+            Some(chain) => Ok(Self::Certified(chain)),
+            None => Ok(Self::Stated(principal(request)?.subject.clone())),
+        }
+    }
+
+    pub(super) fn matches(&self, id: &str) -> bool {
+        match self {
+            Self::Stated(name) => name == id,
+            Self::Certified(chain) => chain
+                .first()
+                .is_some_and(|leaf| certificate_names(leaf, id)),
+        }
+    }
+}
+
+/// Whether `id` has a controller id's form: its characters are letters,
+/// digits, `.`, `_` and `-`.
+///
+/// One rule is read in two places. `Config::validate` holds a replica's
+/// own id to it, and a `StepDown` holds the successor it names to it.
+pub(super) fn id_formed(id: &str) -> bool {
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+pub(super) fn names_a_standby(id: &str) -> bool {
+    !id.is_empty() && id.len() <= NAME_MAX && id_formed(id)
+}
+
+pub(super) fn certificate_names(leaf: &CertificateDer<'_>, id: &str) -> bool {
+    if !names_a_standby(id) {
+        return false;
+    }
+    if has_exact_dns_name(leaf, id) {
+        return true;
+    }
+    let Ok(address) = id.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    ParsedCertificate::try_from(leaf)
+        .is_ok_and(|cert| verify_server_name(&cert, &address.into()).is_ok())
 }
 
 /// What a listener's layer placed on a call.
@@ -63,11 +104,6 @@ impl Principal {
             method: Method::Unspecified,
         }
     }
-}
-
-/// The store's key for a gateway's subject.
-pub(super) fn gateway_id(subject: &str) -> GatewayId {
-    GatewayId(view::fingerprint(subject.as_bytes()))
 }
 
 /// The layer of a listener that takes identities as told: the name the call

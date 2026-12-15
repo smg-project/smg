@@ -1,12 +1,6 @@
-//! A seat's holder counts picks and sheds before it takes the ring lock.
-//! The lock holds a push or a scan of the seat's recent decisions.
-//!
-//! The engine in a gateway's own process counts on each calling thread and
-//! keeps one ring a document (`InProcess::explained`).
-//!
-//! Its child modules:
-//! - `json`: a kept decision as JSON, under the contract's field names.
-//! - `shadow`: a binding's shadow profile next to a live decision.
+//! A seat's holder counts picks and sheds before locking the ring for one push. A reader
+//! locks it for one scan. In a gateway process, each calling thread counts separately and
+//! threads share one ring per document (`InProcess::explained`).
 
 #![cfg_attr(
     not(any(test, feature = "in-process")),
@@ -33,30 +27,25 @@ use crate::{
 mod json;
 pub(crate) mod shadow;
 
-/// The maximum records a decider holds.
 const SLOTS: usize = 1_024;
 
-/// The decision a door returned, kept by gateway and request fingerprint.
+/// A sampled decision keyed by gateway and request fingerprint. The record omits the raw
+/// request ID, routing value, session key, headers, prompt and credentials.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecisionRecord {
-    /// The decision and its trace, which carries the generation. A request
-    /// that one pick of a picker decided in a gateway's own process is kept
-    /// as that pick: its trace is a drawn pick's, with one target and no
-    /// survivor counted.
+    /// The trace carries the generation. When one pick decides an in-process request,
+    /// its drawn pick trace has one target and no survivors counted.
     pub decision: Decision,
-    /// The position in that generation of the binding the decision ran
-    /// under, if one matched. A decode decided after its prefill ran
-    /// under its pair's binding, whatever phase the call stated.
+    /// Binding position in that generation, if matched. A decode decided after prefill uses
+    /// the pair's binding regardless of the stated phase.
     pub binding: Option<u32>,
     /// The instant the request was taken.
     pub at: Instant,
-    /// What the binding's shadow said beside the decision, where one
-    /// was due.
+    /// The binding's shadow outcome when due, or the prefill side's for a pair.
     pub shadow: Option<ShadowKind>,
     /// The first target of the shadow's pick.
     pub shadow_target: Option<WorkerId>,
-    /// What the decode side's shadow said beside a pair's decode, where
-    /// one was due. A pair's prefill side reads in `shadow`.
+    /// The decode side's shadow outcome when due.
     pub decode_shadow: Option<ShadowKind>,
     /// The first target of the decode side's shadow.
     pub decode_shadow_target: Option<WorkerId>,
@@ -64,17 +53,17 @@ pub struct DecisionRecord {
     request: u64,
 }
 
-/// The names of a sampled decision, from the generation that decided.
+/// Names from the deciding generation. Profile and stage names stay empty for decisions
+/// made before any profile or under a profile outside a pair's binding. For `single`, use
+/// the trace's profile even when it differs from the binding's. A canary or a request
+/// with `override: allowed` may select another profile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DecisionNames {
     /// The binding's plan, spelled as in the policy document.
     pub plan: &'static str,
-    /// The profile named by the trace. This and the stage names are empty
-    /// where the decision was made ahead of every profile, or the trace's
-    /// profile is outside the binding.
+    /// The profile named by the trace.
     pub profile: String,
-    /// The profile's picker.
     pub picker: String,
     /// The profile's filters, in their declared order.
     pub filters: Vec<String>,
@@ -103,7 +92,12 @@ impl DecisionRecord {
         let Some(at) = trace.made_under() else {
             return Some(names);
         };
-        if let Some(profile) = engine.profile_under(binding, at) {
+        let named = || {
+            let named = engine.profiles().get(usize::from(at));
+            let named = named.filter(|_| binding.plan == Plan::Single);
+            named.map(|profile| &**profile)
+        };
+        if let Some(profile) = engine.profile_under(binding, at).or_else(named) {
             names.profile.clone_from(&profile.name);
             profile.picker.name().clone_into(&mut names.picker);
             names.filters = profile
@@ -121,9 +115,7 @@ impl DecisionRecord {
     }
 }
 
-/// A decider's count toward its next sample, kept under one term and
-/// generation. An engine that has no term counts under the number of its
-/// document.
+/// A decider without a term uses its document number as the sampling term.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SampleCount {
     term: u64,
@@ -132,8 +124,6 @@ pub(crate) struct SampleCount {
 }
 
 impl SampleCount {
-    /// A count that has counted nothing: what a thread's own count starts
-    /// as.
     #[cfg(feature = "in-process")]
     pub(crate) const NEW: Self = Self {
         term: 0,
@@ -147,8 +137,7 @@ impl SampleCount {
         matches!(decision, Decision::Pick(_) | Decision::Shed(_)) && self.steps(term, engine)
     }
 
-    /// Counts one pick or shed its caller holds, as [`Self::keeps`] counts
-    /// one: for a pick that is counted ahead of the decision that names it.
+    /// Like [`Self::keeps`] for a known pick or shed, even before the pick has a `Decision`.
     pub(crate) fn steps(&mut self, term: u64, engine: &Engine) -> bool {
         let generation = engine.generation();
         if self.term != term || self.generation != generation {
@@ -167,8 +156,6 @@ impl SampleCount {
     }
 }
 
-/// A seat's recent decisions. The seat's holder counts separately and
-/// takes the ring lock to push. A reader takes it for one scan.
 #[derive(Debug, Default)]
 pub(crate) struct Samples {
     records: VecDeque<DecisionRecord>,
@@ -176,11 +163,8 @@ pub(crate) struct Samples {
 }
 
 impl Samples {
-    /// Pushes one record, allocating the ring on its first write. A new
-    /// lead starts with an empty ring. `binding` is the position of the
-    /// binding the decision ran under. The argument behind it is the
-    /// instant the request was taken, the gateway that asked and the
-    /// request's id as stated.
+    /// A new leadership term starts with an empty ring, allocated on first write. Supply the
+    /// binding position if matched, when the request was taken, the gateway and the stated ID.
     #[cold]
     pub(crate) fn push(
         &mut self,
@@ -207,7 +191,6 @@ impl Samples {
         if self.records.len() == SLOTS {
             self.records.pop_front();
         }
-        // A single's shadow, or a pair's by its two sides.
         let [prefill, decode] = sides;
         self.records.push_back(DecisionRecord {
             decision: *decision,

@@ -85,3 +85,24 @@ async fn an_array_of_structured_members_is_refused_as_not_served_here() {
         "{body}"
     );
 }
+
+/// A member of a token-id batch that holds an id past the vocabulary is
+/// refused under its place in the batch, with the code of a token refusal.
+#[tokio::test]
+async fn a_refused_member_of_a_token_id_batch_is_named_by_its_place() {
+    let tokenizer = llm_tokenizer::MockTokenizer::new();
+    let Err(refused) = token_input(&tokenizer, vec![2, 424_242], "input[2]", || None) else {
+        panic!("an id past the vocabulary is refused");
+    };
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(refused.into_body(), 4096)
+        .await
+        .expect("the body");
+    let body: Value = serde_json::from_slice(&body).expect("the error envelope");
+    assert_eq!(body["error"]["code"], INVALID_INPUT_TOKEN_CODE, "{body}");
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("input[2][1] = 424242 is not a token of this model"),
+        "{body}"
+    );
+}

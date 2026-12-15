@@ -21,7 +21,7 @@ mod openai;
 mod zai;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock, RwLock},
 };
 
@@ -531,6 +531,10 @@ impl ProviderProfile {
         // The call ids of the assistant turn right before the current
         // message: empty when it issued none or another role spoke since.
         let mut issued: Vec<&str> = Vec::new();
+        // The same ids as a set, for a turn of more than `SCANNED_CALL_IDS`
+        // calls: each of its results costs one probe, not a search of the
+        // list, so a turn of many calls is read in proportion to its size.
+        let mut index: Option<HashSet<&str>> = None;
         for message in messages {
             match message {
                 ChatMessage::Assistant { tool_calls, .. } => {
@@ -539,13 +543,34 @@ impl ProviderProfile {
                         .flatten()
                         .map(|call| call.id.as_str())
                         .collect();
+                    index = (issued.len() > SCANNED_CALL_IDS).then(|| {
+                        #[cfg(test)]
+                        count_call_ids_read(issued.len());
+                        issued.iter().copied().collect()
+                    });
                 }
                 ChatMessage::Tool { tool_call_id, .. } => {
-                    if !issued.contains(&tool_call_id.as_str()) {
-                        return Some(tool_call_id.as_str());
+                    let id = tool_call_id.as_str();
+                    let issued_it = match &index {
+                        Some(index) => {
+                            #[cfg(test)]
+                            count_call_ids_read(1);
+                            index.contains(id)
+                        }
+                        None => issued.iter().any(|known| {
+                            #[cfg(test)]
+                            count_call_ids_read(1);
+                            *known == id
+                        }),
+                    };
+                    if !issued_it {
+                        return Some(id);
                     }
                 }
-                _ => issued.clear(),
+                _ => {
+                    issued.clear();
+                    index = None;
+                }
             }
         }
         None
@@ -578,6 +603,30 @@ impl ProviderProfile {
             ProviderProfile::Generic => reject_root(req),
         }
     }
+}
+
+/// The count of call ids of one assistant turn up to which a tool result
+/// searches their list; a turn of more calls answers its results from a set.
+const SCANNED_CALL_IDS: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    /// The call ids this thread read to find the calls of tool results: the
+    /// work a unit test counts, with the harness running each test on a
+    /// thread of its own.
+    static CALL_IDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `ids` call ids read on this thread.
+#[cfg(test)]
+fn count_call_ids_read(ids: usize) {
+    CALL_IDS_READ.with(|count| count.set(count.get() + ids as u64));
+}
+
+/// The call ids this thread read to find the calls of tool results so far.
+#[cfg(test)]
+fn call_ids_read() -> u64 {
+    CALL_IDS_READ.with(std::cell::Cell::get)
 }
 
 /// Case-insensitive ASCII prefix test that does not allocate.
@@ -1282,6 +1331,100 @@ mod tests {
         assert_eq!(
             ProviderProfile::Generic.unanswerable_tool_result(&orphan.messages),
             None
+        );
+    }
+
+    /// A history whose assistant turn issued more calls than a search of
+    /// their list is worth answers its tool results from a set: each id is
+    /// read once to index it and each result probes once, two reads a call
+    /// at any size, where the search read the list once a result. A turn of
+    /// up to 128 calls keeps the search (128 results in order read 8,256
+    /// ids). Both name a result the turn did not issue and pass the others.
+    #[test]
+    fn a_turn_of_many_tool_calls_finds_each_result_in_two_reads_a_call() {
+        let history = |calls: usize, stray: Option<&str>| -> ChatCompletionRequest {
+            let ids: Vec<String> = (0..calls).map(|index| format!("call_{index:05}")).collect();
+            let issued: Vec<serde_json::Value> = ids
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id, "type": "function",
+                        "function": {"name": "add_integers", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            let mut messages = vec![
+                serde_json::json!({"role": "user", "content": "Add them."}),
+                serde_json::json!({"role": "assistant", "content": null, "tool_calls": issued}),
+            ];
+            messages.extend(ids.iter().map(String::as_str).chain(stray).map(
+                |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "42"}),
+            ));
+            serde_json::from_value(
+                serde_json::json!({"model": "local-model", "messages": messages}),
+            )
+            .expect("a chat request")
+        };
+        let profile = ProviderProfile::OpenAi;
+        let reads = [128usize, 129, 1_000, 8_000].map(|calls| {
+            let stray = history(calls, Some("call_stray"));
+            assert_eq!(
+                profile.unanswerable_tool_result(&stray.messages),
+                Some("call_stray"),
+                "{calls} calls and a result none of them issued"
+            );
+            let answered = history(calls, None);
+            let before = call_ids_read();
+            assert_eq!(
+                profile.unanswerable_tool_result(&answered.messages),
+                None,
+                "{calls} calls, each answered"
+            );
+            call_ids_read() - before
+        });
+        assert_eq!(reads, [8_256, 258, 2_000, 16_000]);
+    }
+
+    /// The set of a long turn ends with its turn, as the list does: a result
+    /// behind another role, or behind a later assistant turn that issued
+    /// other calls, is not answered from the set of the turn before.
+    #[test]
+    fn the_calls_of_a_long_turn_end_with_the_turn() {
+        let history = |between: serde_json::Value| -> ChatCompletionRequest {
+            let issued: Vec<serde_json::Value> = (0..129)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("call_{index:05}"), "type": "function",
+                        "function": {"name": "add_integers", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({"model": "local-model", "messages": [
+                {"role": "user", "content": "Add them."},
+                {"role": "assistant", "content": null, "tool_calls": issued},
+                between,
+                {"role": "tool", "tool_call_id": "call_00000", "content": "42"}
+            ]}))
+            .expect("a chat request")
+        };
+        let profile = ProviderProfile::OpenAi;
+        let user_between = history(serde_json::json!({"role": "user", "content": "Never mind."}));
+        assert_eq!(
+            profile.unanswerable_tool_result(&user_between.messages),
+            Some("call_00000"),
+            "another role spoke since the turn of 129 calls"
+        );
+        let short_turn_between = history(serde_json::json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{
+                "id": "call_other", "type": "function",
+                "function": {"name": "add_integers", "arguments": "{}"}
+            }]
+        }));
+        assert_eq!(
+            profile.unanswerable_tool_result(&short_turn_between.messages),
+            Some("call_00000"),
+            "a later turn of one call issued another id"
         );
     }
 }

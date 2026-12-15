@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use axum::http::{HeaderName, HeaderValue, Uri};
+use axum::http::{uri::Authority, HeaderName, HeaderValue, Uri};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_worker::identity::url_door::listed_worker_url_refusal;
@@ -15,7 +15,10 @@ use smg_worker::{
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::{middleware::scheduler, policies::cost as selection_cost, tenant::MAX_TENANT_ID_LEN};
+use crate::{
+    middleware::scheduler, policies::cost as selection_cost,
+    routers::grpc::regular::symphony::check_names, tenant::MAX_TENANT_ID_LEN,
+};
 
 /// The credential header names `routing_key_override.headers` may not carry
 /// (see [`ConfigValidator::validate_routing_key_headers`]). The Grand
@@ -397,39 +400,24 @@ pub fn runtime_worker_threads_oversubscription(threads: usize, cpus: usize) -> O
     })
 }
 
-/// The deprecation line for `dp_aware` set (`--dp-aware`, the settings
-/// field, a binding's argument), `None` where it is left out. The setting is
-/// accepted and does nothing: every registration reads an engine's
-/// data-parallel size and registers one worker per rank, with it or without.
-/// Pure over the setting so the rule is testable; start-up logs it with the
-/// configuration's other warnings.
+/// The global DP-awareness switch is deprecated. Each disaggregated role now
+/// controls whether its routable ranks register as separate workers.
 pub fn dp_aware_deprecation_warning(dp_aware: bool) -> Option<String> {
     dp_aware.then(|| {
-        "dp_aware (--dp-aware) is deprecated and does nothing: every registration reads an \
-         engine's data-parallel size and registers one worker per rank; remove the setting"
+        "dp_aware (--dp-aware) is deprecated and does nothing. Registration exposes one worker per rank \
+         by default. Set --prefill-dp-aware, --decode-dp-aware or --encode-dp-aware to false to group that role."
             .to_string()
     })
 }
 
-/// The warning for `--dp-minimum-tokens-scheduler` set, `None` where it is
-/// not. The scheduler chooses a data-parallel rank for a request from the
-/// ranks' reported token loads where an engine is registered as one worker
-/// (the HTTP prefill-decode router's rank choice). An engine that reports
-/// its data-parallel size registers as one worker per rank, the routing
-/// policy's pick among those workers is the rank choice, and the scheduler,
-/// asked about a worker that is one rank, can only answer that rank: it
-/// chooses nothing there, and its cache of per-rank token loads is kept up
-/// for nothing. It still chooses for an engine that registered as one worker
-/// because the registration read no size. Advice at start-up, not a
-/// refusal. Pure over the setting so the rule is testable; start-up logs it
-/// with the configuration's other warnings.
+/// The HTTP PD router's token-load scheduler chooses among a grouped worker's
+/// ranks. A policy that selects a rank worker has already made that choice.
 pub fn dp_minimum_tokens_scheduler_scope_warning(
     dp_minimum_tokens_scheduler: bool,
 ) -> Option<String> {
     dp_minimum_tokens_scheduler.then(|| {
-        "dp_minimum_tokens_scheduler chooses nothing for an engine that reports its \
-         data-parallel size: the engine's ranks are registered as workers and the routing \
-         policy's pick among them is the rank choice; the scheduler applies to the HTTP \
+        "dp_minimum_tokens_scheduler chooses nothing for an engine registered as separate rank \
+         workers: the routing policy picks the rank; the scheduler applies to the HTTP \
          prefill-decode router for an engine registered as one worker"
             .to_string()
     })
@@ -507,11 +495,10 @@ impl ConfigValidator {
     /// The validator's checks of the routing part, in a start's order: its
     /// shapes, the overload thresholds, the tenant header's name, the
     /// discovery settings, then the fit of the policies to the pools. A
-    /// start runs them among its other checks ([`Self::validate`]), and
-    /// then resolves a discovery provider's runtime settings. Consul's
-    /// address syntax and environment are checked during that resolution.
-    /// `--print-policy-spec` runs these alone, over a configuration that
-    /// holds the routing part alone. None reads a file.
+    /// start runs them first in [`Self::validate`], then resolves a discovery
+    /// provider's runtime settings, which checks Consul's address syntax and
+    /// environment. `--print-policy-spec` runs these alone, over a
+    /// configuration that holds the routing part alone. None reads a file.
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_routing_shapes(config)?;
         Self::validate_overload_thresholds(config)?;
@@ -523,23 +510,29 @@ impl ConfigValidator {
     }
 
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
-        Self::validate_routing_shapes(config)?;
+        // Refuses an unloaded spec path before validate_scheduler_beside_a_waiting_pair reads it.
+        Self::validate_routing(config)?;
         Self::validate_server_settings(config)?;
+        Self::validate_server_tls(config)?;
         Self::validate_cors_allowed_origins(config)?;
         Self::validate_value_shapes(config)?;
         Self::validate_log_dir(config)?;
         Self::validate_access_log_fields(config)?;
         Self::validate_storage_context_headers(config)?;
-        Self::validate_tenant_resolution(config)?;
         Self::validate_tenant_api_keys(config)?;
         Self::validate_memory_history(config)?;
         Self::validate_model_aliases(config)?;
+        check_names(
+            config.tool_call_parser.as_deref(),
+            config.reasoning_parser.as_deref(),
+        )
+        .map_err(|error| ConfigError::ValidationFailed {
+            reason: error.to_string(),
+        })?;
+        Self::validate_scheduler_beside_a_waiting_pair(config)?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
-        if let Some(discovery) = &config.discovery {
-            Self::validate_discovery(discovery, &config.mode)?;
-        }
 
         if let Some(metrics) = &config.metrics {
             Self::validate_metrics(metrics)?;
@@ -548,8 +541,6 @@ impl ConfigValidator {
         if let Some(trace_config) = &config.trace_config {
             Self::validate_trace(trace_config)?;
         }
-
-        Self::validate_compatibility(config)?;
 
         let retry_cfg = config.effective_retry_config();
         let cb_cfg = config.effective_circuit_breaker_config();
@@ -602,6 +593,121 @@ impl ConfigValidator {
         Self::validate_tokenizer_sources(config)?;
 
         Ok(())
+    }
+
+    /// Validates inbound server TLS / mTLS configuration regardless of how
+    /// `RouterConfig` was constructed (CLI, Python binding, or Rust library).
+    fn validate_server_tls(config: &RouterConfig) -> ConfigResult<()> {
+        let has_cert = config.server_cert.is_some();
+        let has_key = config.server_key.is_some();
+        if has_cert != has_key {
+            return Err(ConfigError::ValidationFailed {
+                reason: "Both --tls-cert-path and --tls-key-path must be specified together"
+                    .to_string(),
+            });
+        }
+        let has_server_tls = has_cert && has_key;
+        if let Some(client_tls) = config.server_client_tls.as_deref() {
+            if !client_tls.ca_paths.is_empty() && client_tls.ca_certs.is_empty() {
+                return Err(ConfigError::ValidationFailed {
+                    reason:
+                        "--tls-client-ca-paths was specified without loaded client CA certificates"
+                            .to_string(),
+                });
+            }
+            if !client_tls.ca_certs.is_empty() && !has_server_tls {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--tls-client-ca-paths requires --tls-cert-path and --tls-key-path"
+                        .to_string(),
+                });
+            }
+            if client_tls.auth_mode.is_some() && client_tls.ca_certs.is_empty() {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--tls-client-auth requires --tls-client-ca-paths".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The refusal of the priority scheduler's switch beside Grand Central
+    /// (`--priority-scheduler-enabled` with `--grand-central on`) where this
+    /// gateway's flags make a pair wait. It reads the configuration alone,
+    /// and no file.
+    ///
+    /// The switch is refused where all three hold:
+    ///
+    /// - Grand Central places this gateway's requests by the document that
+    ///   its own flags mean (`RouterConfig::engine_decides`): no policy
+    ///   spec is loaded, and the gateway follows no controller. A path
+    ///   whose document was never loaded runs the flags' document too
+    ///   ([`Self::validate_policy_document`]).
+    /// - That document plans a pair: the gateway is in a pair mode, or it
+    ///   is one of many routers.
+    /// - A pair can wait: a prefill cap is set, or the decode admission
+    ///   holds a dispatch. A cap holds a pair in a pair mode and in a
+    ///   gateway of many routers, whose pair routers take the cap's queue.
+    ///   The decode admission holds for a pair over gRPC or ZMQ and in a
+    ///   gateway of many routers, unless `disable_pd_admission` is set or
+    ///   `pd_admission_wait_secs` is zero: with no wait the admission
+    ///   refuses at a full window and holds nobody.
+    ///
+    /// A request waits in one hold alone, and the scheduler holds it for
+    /// its class already: the reason a document's holding admission is
+    /// refused beside the scheduler (`RouterConfig::stage_table`). The
+    /// refusal names the flag that makes the pair wait, and three ways out.
+    ///
+    /// Every other gateway starts as it did. A gateway of single workers
+    /// takes both switches, and so does a pair gateway with no cap and no
+    /// decode admission that waits. Beside a loaded policy spec this rule
+    /// reads nothing, and under a controller's address neither: this
+    /// gateway's flags write no document there. Its decode admission still
+    /// runs by its flags beside either, so a request can wait twice there:
+    /// that is no part of this rule. With Grand Central off it reads
+    /// nothing either, and a prefill cap beside the scheduler keeps the
+    /// prefill admission's own refusal
+    /// ([`Self::validate_prefill_admission`]). This rule stands ahead of
+    /// that one, so under Grand Central a cap that holds a pair is refused
+    /// by this rule.
+    pub(crate) fn validate_scheduler_beside_a_waiting_pair(
+        config: &RouterConfig,
+    ) -> ConfigResult<()> {
+        // Where a spec is loaded, or a controller holds one, this gateway's
+        // flags write no document. A path alone leaves the flags' document
+        // in force.
+        let from_elsewhere = config.policy_spec.is_some() || config.grand_central_address.is_some();
+        if !config.priority_scheduler_enabled || from_elsewhere || !config.engine_decides() {
+            return Ok(());
+        }
+        let pair_mode = matches!(
+            config.mode,
+            RoutingMode::PrefillDecode { .. } | RoutingMode::EncodePrefillDecode { .. }
+        );
+        if !pair_mode && !config.enable_igw {
+            return Ok(());
+        }
+        let decodes_wait = !config.disable_pd_admission
+            && config.pd_admission_wait_secs > 0
+            && (config.enable_igw || config.connection_mode != ConnectionMode::Http);
+        let capped = config.prefill_max_inflight_requests_per_worker > 0;
+        // The start builds a cap's queue in every mode, and the pair routers
+        // of a gateway of many routers hold a pair in it. Outside a pair
+        // mode the decode admission is named first where it holds: the
+        // prefill admission refuses a cap in that mode by itself.
+        let waits = if capped && (pair_mode || !decodes_wait) {
+            "--prefill-max-inflight-requests-per-worker sets a prefill cap"
+        } else if decodes_wait {
+            "the decode admission holds a dispatch for --pd-admission-wait-secs, as it does for a pair over gRPC or ZMQ and in a gateway of many routers"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::invalid_value(
+            "priority_scheduler_enabled",
+            true,
+            format!(
+                "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission or --pd-admission-wait-secs 0; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place"
+            ),
+        ))
     }
 
     fn validate_prefill_admission(config: &RouterConfig) -> ConfigResult<()> {
@@ -693,6 +799,40 @@ impl ConfigValidator {
         let invalid = |field: &str, value: &str, reason: &str| {
             ConfigError::invalid_value(field, value, reason)
         };
+        for (field, count) in [
+            ("engine_count", config.engine_count),
+            ("zmq_engine_count", config.zmq_engine_count),
+            ("decode_zmq_engine_count", config.decode_zmq_engine_count),
+            ("prefill_engine_count", config.prefill_engine_count),
+            ("decode_engine_count", config.decode_engine_count),
+            ("encode_engine_count", config.encode_engine_count),
+        ] {
+            if let Some(count) = count {
+                require_positive(field, count)?;
+            }
+        }
+        for (field, count, legacy, old) in [
+            (
+                "engine_count",
+                config.engine_count,
+                "zmq_engine_count",
+                config.zmq_engine_count,
+            ),
+            (
+                "decode_engine_count",
+                config.decode_engine_count,
+                "decode_zmq_engine_count",
+                config.decode_zmq_engine_count,
+            ),
+        ] {
+            if let (Some(value), Some(_)) = (count, old) {
+                return Err(ConfigError::invalid_value(
+                    field,
+                    value,
+                    format!("also set through {legacy}"),
+                ));
+            }
+        }
         for name in config.request_id_headers.iter().flatten() {
             if HeaderName::try_from(name.as_str()).is_err() {
                 return Err(invalid(
@@ -1353,6 +1493,11 @@ impl ConfigValidator {
         let listeners: Vec<_> = listeners.into_iter().flatten().collect();
         validate_distinct_listener_ports(&listeners)?;
 
+        #[cfg(feature = "gateway-api")]
+        config
+            .gateway_api
+            .validate(config.port, config.admin_port, config.health_check_port)?;
+
         require_positive("max_payload_size", config.max_payload_size)?;
 
         if config.mm_per_request_image_limit == Some(0) {
@@ -1414,8 +1559,6 @@ impl ConfigValidator {
                 "Must be in 1..=100000",
             ));
         }
-
-        Self::validate_overload_thresholds(config)?;
 
         require_positive("request_timeout_secs", config.request_timeout_secs)?;
 
@@ -2008,8 +2151,117 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// Check every `--grand-central-address` entry even when startup skips full validation.
+    /// The gateway needs Grand Central and a routing policy to place requests itself over the
+    /// controller's list. That list replaces worker URLs and discovery. Tests for this mode
+    /// start a controller, which builds only on Linux and macOS. The root file supplied with
+    /// `--grand-central-ca-cert-path` verifies the controller's certificate and needs an address.
+    pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
+        if !bounds::CONTROLLER_ANSWER_WAIT_MS.contains(&config.grand_central_answer_wait_ms) {
+            return Err(ConfigError::invalid_value(
+                "grand_central_answer_wait_ms",
+                config.grand_central_answer_wait_ms,
+                bounds::ANSWER_WAIT_REQUIREMENT,
+            ));
+        }
+        let Some(address) = &config.grand_central_address else {
+            return match &config.grand_central_ca_cert_path {
+                Some(path) => Err(ConfigError::invalid_value(
+                    "grand_central_ca_cert_path",
+                    path,
+                    "the file proves a controller's certificate: set --grand-central-address",
+                )),
+                None => Ok(()),
+            };
+        };
+        let refuse = |reason: &str| {
+            Err(ConfigError::invalid_value(
+                "grand_central_address",
+                address,
+                reason,
+            ))
+        };
+        if !config.grand_central {
+            return refuse(
+                "a gateway under a controller decides with Grand Central: set --grand-central on",
+            );
+        }
+        if !config.engine_decides() {
+            return refuse(&format!(
+                "mode = {} places its requests by no routing policy: such a gateway goes under no controller",
+                config.mode_type()
+            ));
+        }
+        if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
+            return refuse("a controller is followed on Linux and macOS alone");
+        }
+        for (index, entry) in address.split(',').enumerate() {
+            let valid = entry.parse::<Authority>().is_ok_and(|authority| {
+                !entry.contains('@')
+                    && url::Host::parse(authority.host()).is_ok()
+                    && authority.port_u16().is_some_and(|port| port != 0)
+            });
+            if !valid {
+                let shape =
+                    "host:port, with a port from 1 to 65535 and brackets around an IPv6 address";
+                if address.contains(',') {
+                    return refuse(&format!("entry {} must be {shape}", index + 1));
+                }
+                return refuse(&format!("the address is {shape}"));
+            }
+        }
+        if config.mode.worker_count() != 0 {
+            return refuse(
+                "the controller supplies the workers: remove --worker-urls, --encode, --prefill and --decode",
+            );
+        }
+        if config.discovery.is_some() {
+            return refuse(
+                "the controller supplies the workers: remove --service-discovery and --discovery-provider",
+            );
+        }
+        Ok(())
+    }
+
+    /// Under a controller, warn about nondefault settings that reach no followed worker.
+    /// The controller probes and polls. The gateway still uses the answer wait, the breaker
+    /// settings (including the off switch) and `worker_wedge_secs` for prefill and decode.
+    /// It sends neither its client certificate nor its key to followed workers. List the
+    /// certificate alone because `api_key` still guards the gateway's own routes.
+    pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
+        // The name of each listed field that `$said` holds otherwise than
+        // `$stock` does, in the order of the list.
+        macro_rules! stated {
+            ($said:ident, $stock:ident: $($($field:ident).+)*) => {
+                [$(($said.$($field).+ != $stock.$($field).+).then_some(stringify!($($field).+))),*]
+            };
+        }
+        config.grand_central_address.as_ref()?;
+        let stock = RouterConfig::default();
+        let stated = stated!(config, stock:
+            health_check.failure_threshold health_check.success_threshold health_check.timeout_secs
+            health_check.check_interval_secs health_check.endpoint health_check.disable_health_check
+            health_check.remove_unhealthy_workers health_check.drain_settle_secs
+            load_monitor_interval_secs load_monitor_interval_ms disable_load_monitoring
+            engine_metrics worker_stall_secs worker_stale_secs
+            worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
+            worker_overload_shed client_identity
+        );
+        let stated: Vec<&str> = stated.into_iter().flatten().collect();
+        (!stated.is_empty()).then(|| {
+            format!(
+                "under grand_central_address (--grand-central-address) these settings reach no \
+                 followed worker: {}. The controller probes and polls its workers. A followed \
+                 worker is dialed with no client certificate (--client-cert-path) and no key \
+                 (--api-key) of this gateway; the key still guards the gateway's own routes",
+                stated.join(", ")
+            )
+        })
+    }
+
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_policy_document(config)?;
+        Self::validate_grand_central_address(config)?;
 
         let has_service_discovery = config.discovery.is_some();
         let invalid_decode_policy = match &config.mode {
@@ -2054,3 +2306,15 @@ impl ConfigValidator {
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/scheduler_beside_a_waiting_pair.rs"]
+mod scheduler_beside_a_waiting_pair;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/grand_central_address.rs"]
+mod grand_central_address;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/routing_checks.rs"]
+mod routing_checks;

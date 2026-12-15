@@ -1,4 +1,5 @@
 mod engine_connection;
+mod no_client;
 mod running_window_label;
 
 use std::{thread, time::Duration};
@@ -818,6 +819,41 @@ fn test_dp_aware_endpoint_url() {
 }
 
 #[test]
+fn test_endpoint_url_uses_http_request_base_url_override() {
+    let plain: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(plain.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(plain.http_base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        plain.endpoint_url("/v1/chat/completions"),
+        "https://10.0.0.5:8443/v1/chat/completions"
+    );
+
+    let sni_pinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .http_request_base_url("https://vllm.ml.svc:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(sni_pinned.http_base_url(), "https://vllm.ml.svc:8443");
+    assert_eq!(
+        sni_pinned.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+
+    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&sni_pinned).build());
+    assert_eq!(carried.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        carried.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+}
+
+#[test]
 fn test_dp_aware_worker_delegated_methods() {
     let dp_worker = BasicWorkerBuilder::new("http://worker1:8080")
         .dp_config(0, 2)
@@ -883,6 +919,34 @@ fn test_capacity_pushback_never_trips_circuit_breaker() {
         worker.record_outcome(500);
     }
     assert!(!worker.is_available());
+}
+
+/// The tables answer every code as the sets do, the shared tables of the
+/// default sets and the tables of other sets alike, codes past them too.
+#[test]
+fn status_tables_answer_as_the_sets() {
+    let other = ResolvedResilience {
+        retryable_status_codes: [0, 63, 64, 500, 1023, 1024, u16::MAX].into_iter().collect(),
+        capacity_status_codes: [64, 429, 1023, 2000].into_iter().collect(),
+        ..Default::default()
+    };
+    for resilience in [ResolvedResilience::default(), other] {
+        let worker = BasicWorkerBuilder::new("http://test:8080")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .resilience(resilience.clone())
+            .build();
+        for status in 0..=u16::MAX {
+            let capacity = resilience.capacity_status_codes.contains(&status);
+            let retryable = resilience.retryable_status_codes.contains(&status);
+            assert_eq!(worker.is_capacity_status(status), capacity, "{status}");
+            assert_eq!(
+                worker.is_breaker_failure(status),
+                retryable && !capacity,
+                "{status}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1221,6 +1285,71 @@ fn replacement_adopts_the_backend_client_only_at_the_same_base_address() {
         &moved.engine_connection.load_full(),
         &old.engine_connection.load_full()
     ));
+}
+
+#[test]
+fn a_grpc_replacement_cannot_adopt_a_different_pools_channel() {
+    use crate::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    let build = |guarded| {
+        let mut builder = BasicWorkerBuilder::new("grpc://engine:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("same-key");
+        if guarded {
+            let registry = Arc::new(PoolBackendTlsRegistry::new());
+            let pool = InferencePoolKey::new("ml", "pool").expect("a pool");
+            builder =
+                builder.http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool));
+        }
+        builder.build()
+    };
+    for (before, after) in [(false, true), (true, false), (true, true), (false, false)] {
+        let (old, new) = (build(before), build(after));
+        assert!(new.inherit_shared_state_from(&old));
+        let adopted = Arc::ptr_eq(
+            &old.engine_connection.load_full(),
+            &new.engine_connection.load_full(),
+        );
+        assert_eq!(adopted, !before && !after, "{before} to {after}");
+    }
+}
+
+#[test]
+fn a_grpc_replacement_adopts_the_backend_client_only_under_the_same_api_key() {
+    // A gRPC connection sends the key it was made with on every call: a
+    // replacement whose key changed makes its own. A ZMQ link sends no key,
+    // so a changed key leaves its adoption as it stood.
+    let build = |mode: ConnectionMode, key: Option<&str>| {
+        let mut spec = WorkerSpec::new("grpc://engine:30000");
+        spec.connection_mode = mode;
+        spec.api_key = key.map(str::to_owned);
+        BasicWorkerBuilder::from_spec(spec)
+            .health_config(no_health_check())
+            .build()
+    };
+    let adopted = |old: &BasicWorker, new: &BasicWorker| {
+        assert!(new.inherit_shared_state_from(old));
+        Arc::ptr_eq(
+            &new.engine_connection.load_full(),
+            &old.engine_connection.load_full(),
+        )
+    };
+
+    let grpc = ConnectionMode::Grpc;
+    let bare = build(grpc, None);
+    assert!(adopted(&bare, &build(grpc, None)), "a worker with no key");
+    let keyed = build(grpc, Some("made-up-key"));
+    assert!(adopted(&keyed, &build(grpc, Some("made-up-key"))));
+    assert!(!adopted(&keyed, &build(grpc, Some("another-key"))));
+    assert!(!adopted(&keyed, &build(grpc, None)));
+    assert!(!adopted(&bare, &build(grpc, Some("made-up-key"))));
+
+    let zmq = ConnectionMode::Zmq;
+    let linked = build(zmq, Some("made-up-key"));
+    assert!(adopted(&linked, &build(zmq, Some("another-key"))));
 }
 
 #[test]
@@ -1770,7 +1899,7 @@ async fn a_failed_http_health_check_is_logged_without_the_clients_url() {
 
     assert!(!logs_contain("s3cret"));
     assert!(logs_contain(&format!(
-        "HTTP health check failed for {}:",
+        "HTTP health check failed for {}/health:",
         refused.http_url()
     )));
 }

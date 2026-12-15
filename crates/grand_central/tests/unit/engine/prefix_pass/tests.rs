@@ -1,5 +1,11 @@
 use super::*;
 
+/// Forgets what a pass on this thread measured: a case's way to a slot no
+/// earlier case wrote.
+pub(crate) fn forget_prefix_pass() {
+    LAST_PASS.set(PrefixPass::NONE);
+}
+
 /// A take empties the slot whichever stage wrote it, and answers only
 /// the stage that wrote.
 #[test]

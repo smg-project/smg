@@ -92,3 +92,11 @@ fn test_as_str_returns_lowercase_variant_name() {
 fn test_priority_header_constant() {
     assert_eq!(PRIORITY_HEADER, "x-smg-priority");
 }
+
+/// A class's band is a hundred for each class from `default`: the numbers
+/// of a policy spec's unwritten priority table, and what the gateway writes
+/// for a tenant's cap in the spec it builds.
+#[test]
+fn test_band_counts_from_default() {
+    assert_eq!(Class::ALL.map(Class::band), [-100, 0, 100, 200]);
+}

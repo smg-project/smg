@@ -22,17 +22,19 @@ use engine_zmq_client::{
 };
 use futures::StreamExt;
 use mock_worker::{
-    config::{Config, ReplayConfig, Role},
+    config::{Config, ReplayConfig, Role, SchedulerWire},
     engine::{EngineParams, TimingModel},
-    grpc, http, script, zmq,
+    http, script, zmq,
 };
 use serde_json::{json, Value};
-use smg_grpc_client::{tokenspeed_proto as ts, TokenSpeedSchedulerClient};
-use tokio::net::TcpListener;
+use smg_grpc_client::{
+    sglang_proto as sg, tokenspeed_proto as ts, vllm_proto as vllm, SglangSchedulerClient,
+    TokenSpeedSchedulerClient, VllmEngineClient,
+};
 use ts::generate_response::Response as GenResp;
 
 mod common;
-use common::{free_port, generate};
+use common::{free_port, generate, http_running_settles_to, start_grpc, start_http};
 
 const MODEL: &str = "script-test";
 
@@ -59,25 +61,6 @@ fn script_file(dir: &Path, name: &str, answers: &[Value]) -> anyhow::Result<Path
 }
 
 // ── gRPC ────────────────────────────────────────────────────────────────────
-
-/// Serve `cfg` as a gRPC worker on a free port: the gateway's client and the
-/// worker's name.
-async fn start_grpc(cfg: Config) -> anyhow::Result<(TokenSpeedSchedulerClient, String)> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?;
-    let port = listener.local_addr().context("listener address")?.port();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the server serves until the test process exits"
-    )]
-    let _server = tokio::spawn(grpc::serve_with_listener(Arc::new(cfg), listener));
-    let client = TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
-        .await
-        .map_err(anyhow::Error::from_boxed)
-        .context("connect to the mock worker")?;
-    Ok((client, format!("grpc:{port}")))
-}
 
 fn grpc_request(id: &str, input_ids: &[u32], stream: bool, logprobs: bool) -> ts::GenerateRequest {
     ts::GenerateRequest {
@@ -503,29 +486,46 @@ async fn the_admin_api_enqueues_answers_in_order_reads_the_counts_and_clears() {
     }
 }
 
-// ── HTTP ────────────────────────────────────────────────────────────────────
+#[tokio::test]
+async fn the_admin_api_takes_a_script_body_of_two_mebibytes_and_refuses_one_byte_more() {
+    // The HTTP framework's default body bound: the crate sets none of its own.
+    const BOUND: usize = 2 * 1024 * 1024;
+    let (_client, worker) = start_grpc(config(None)).await.expect("the worker starts");
+    let admin_port = common::start_admin(config(None))
+        .await
+        .expect("the admin API starts");
+    let http = common::http_client();
+    let url = |worker: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{worker}");
+    // One answer, padded with the whitespace JSON allows to the size asked.
+    let body_of = |len: usize| {
+        let mut body = serde_json::to_vec(&json!({"output_ids": [1]})).expect("json");
+        body.resize(len, b' ');
+        body
+    };
+    let post = |worker: &str, body: Vec<u8>| {
+        http.post(url(worker))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    let at_the_bound = post(&worker, body_of(BOUND)).await.expect("post");
+    assert_eq!(at_the_bound.status(), 200, "a body of 2 MiB is read");
+    let state: Value = at_the_bound.json().await.expect("state json");
+    assert_eq!(state["queued"].as_u64(), Some(1), "{state}");
 
-/// Serve `cfg` as an HTTP worker on a free port: its base URL and name.
-async fn start_http(cfg: Config) -> anyhow::Result<(String, String)> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?;
-    let port = listener.local_addr().context("listener address")?.port();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the server serves until the test process exits"
-    )]
-    let _server = tokio::spawn(http::serve_with_listener(Arc::new(cfg), listener));
-    let base = format!("http://127.0.0.1:{port}");
-    // The worker registers itself before it serves: once `/health` answers,
-    // the script store and the admin API know it.
-    common::http_client()
-        .get(format!("{base}/health"))
-        .send()
-        .await
-        .context("the worker serves")?;
-    Ok((base, format!("http:{port}")))
+    let above = post(&worker, body_of(BOUND + 1)).await.expect("post");
+    assert_eq!(above.status(), 413, "one byte above the bound");
+    assert_eq!(
+        script::status(&worker).expect("a started worker")["queued"],
+        1,
+        "the refused post queued nothing"
+    );
+    // The body is read before the name is looked up.
+    let unknown = post("grpc:1", body_of(BOUND + 1)).await.expect("post");
+    assert_eq!(unknown.status(), 413, "an oversized post to no worker");
 }
+
+// ── HTTP ────────────────────────────────────────────────────────────────────
 
 /// The `data:` payloads of an SSE body, in order.
 fn sse_data(body: &str) -> anyhow::Result<Vec<String>> {
@@ -1332,32 +1332,6 @@ async fn a_worker_reports_its_own_requests_in_flight_not_the_process_total() {
     );
     assert_eq!(idle.num_total_reqs, 0, "{idle:?}");
     assert_eq!(frames.len(), 6, "{frames:?}");
-}
-
-/// The HTTP load once its running count reads `running` (within two seconds).
-async fn http_running_settles_to(
-    http: &reqwest::Client,
-    base: &str,
-    running: u64,
-) -> anyhow::Result<Value> {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let body: Value = http
-                .get(format!("{base}/v1/loads"))
-                .send()
-                .await
-                .context("loads")?
-                .json()
-                .await
-                .context("a JSON body")?;
-            if body["loads"][0]["num_running_reqs"].as_u64() == Some(running) {
-                return anyhow::Ok(body["loads"][0].clone());
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .with_context(|| format!("the running count never read {running}"))?
 }
 
 #[tokio::test]
@@ -2210,4 +2184,323 @@ async fn grpc_reads_the_rendered_prompt_beside_the_ids_and_fails_a_prompt_it_can
     let state = script::status(&worker).expect("a started worker");
     assert_eq!(state["marked"], 1, "the filed answer stays: {state}");
     assert_eq!(state["hits"], 1, "{state}");
+}
+
+// ── A worker that stalls ────────────────────────────────────────────────────
+
+/// `stall_ms` holds a gRPC call before it is answered: the head of the call
+/// waits with its first frame, a call whose answer states a status fails
+/// behind the hold, and a caller that waits less than the stall gets nothing.
+#[tokio::test]
+async fn grpc_holds_a_stalled_answer_and_its_status_before_the_call_answers() {
+    let stall = Duration::from_millis(300);
+    let (client, worker) = start_grpc(config(None)).await.expect("the worker starts");
+    let stalled = answers(&[
+        json!({"output_ids": [1, 2], "stall_ms": 300}),
+        json!({"output_text": "", "stall_ms": 300,
+               "status": {"code": 14, "message": "held and failed"}}),
+        json!({"output_ids": [3], "stall_ms": 300}),
+    ])
+    .expect("the stalled answers");
+    script::enqueue(&worker, stalled).expect("a started worker");
+
+    let started = Instant::now();
+    let mut stream = client
+        .generate(grpc_request("held", &[9101], true, false))
+        .await
+        .expect("the call answers behind the hold");
+    let head = started.elapsed();
+    assert!(head >= stall, "the head of the call came after {head:?}");
+    let mut ids = Vec::new();
+    while let Some(frame) = stream.next().await {
+        if let Some(GenResp::Chunk(chunk)) = frame.expect("a response frame").response {
+            ids.extend(chunk.token_ids);
+        }
+    }
+    stream.mark_completed();
+    assert_eq!(ids, vec![1, 2]);
+
+    let started = Instant::now();
+    let refused = client
+        .generate(grpc_request("held-and-failed", &[9102], true, false))
+        .await
+        .err()
+        .expect("a failed request, not a stream");
+    let waited = started.elapsed();
+    assert!(refused.message().contains("held and failed"), "{refused:?}");
+    assert!(waited >= stall, "the status came after {waited:?}");
+
+    let left = tokio::time::timeout(
+        Duration::from_millis(100),
+        client.generate(grpc_request("left", &[9103], true, false)),
+    )
+    .await;
+    assert!(left.is_err(), "a call held 300 ms answered inside 100 ms");
+}
+
+/// A gRPC worker of `wire` with three stalled answers enqueued (one that
+/// answers, one that fails, one its caller does not wait for): its address.
+async fn stalled_worker(wire: SchedulerWire) -> anyhow::Result<String> {
+    let cfg = Config {
+        grpc_wire: wire,
+        ..config(None)
+    };
+    let (_, worker) = start_grpc(cfg).await?;
+    let stalled = answers(&[
+        json!({"output_ids": [1, 2], "stall_ms": 300}),
+        json!({"output_text": "", "stall_ms": 300,
+               "status": {"code": 14, "message": "held and failed"}}),
+        json!({"output_ids": [3], "stall_ms": 300}),
+    ])?;
+    script::enqueue(&worker, stalled).context("a started worker")?;
+    Ok(format!(
+        "http://127.0.0.1:{}",
+        worker.trim_start_matches("grpc:")
+    ))
+}
+
+/// The vLLM wire takes the hold as the TokenSpeed wire does: the head of the
+/// call waits with its first frame, the status of a held call that fails
+/// comes behind the hold, and a caller that waits less gets nothing.
+#[tokio::test]
+async fn the_vllm_wire_holds_a_stalled_answer_and_its_status() {
+    let stall = Duration::from_millis(300);
+    let address = stalled_worker(SchedulerWire::Vllm)
+        .await
+        .expect("the stalled worker");
+    let client = VllmEngineClient::connect(&address)
+        .await
+        .expect("connect to the worker");
+    let request = |id: &str, prompt: u32| vllm::GenerateRequest {
+        request_id: id.to_string(),
+        input: Some(vllm::generate_request::Input::Tokenized(
+            vllm::TokenizedInput {
+                input_ids: vec![prompt],
+                original_text: String::new(),
+            },
+        )),
+        stream: true,
+        ..Default::default()
+    };
+
+    let started = Instant::now();
+    let mut stream = client
+        .generate(request("held", 9111))
+        .await
+        .expect("the call answers behind the hold");
+    let head = started.elapsed();
+    assert!(head >= stall, "the head of the call came after {head:?}");
+    let mut ids = Vec::new();
+    while let Some(frame) = stream.next().await {
+        if let Some(vllm::generate_response::Response::Chunk(chunk)) =
+            frame.expect("a response frame").response
+        {
+            ids.extend(chunk.token_ids);
+        }
+    }
+    stream.mark_completed();
+    assert_eq!(ids, vec![1, 2]);
+
+    let started = Instant::now();
+    let refused = client
+        .generate(request("held-and-failed", 9112))
+        .await
+        .err()
+        .expect("a failed request, not a stream");
+    let waited = started.elapsed();
+    assert!(refused.message().contains("held and failed"), "{refused:?}");
+    assert!(waited >= stall, "the status came after {waited:?}");
+
+    let left = tokio::time::timeout(
+        Duration::from_millis(100),
+        client.generate(request("left", 9113)),
+    )
+    .await;
+    assert!(left.is_err(), "a call held 300 ms answered inside 100 ms");
+}
+
+/// The SGLang wire takes the hold the same way: the head of the call, the
+/// status of a held call that fails, and a caller that waits less.
+#[tokio::test]
+async fn the_sglang_wire_holds_a_stalled_answer_and_its_status() {
+    let stall = Duration::from_millis(300);
+    let address = stalled_worker(SchedulerWire::Sglang)
+        .await
+        .expect("the stalled worker");
+    let client = SglangSchedulerClient::connect(&address)
+        .await
+        .expect("connect to the worker");
+    let request = |id: &str, prompt: u32| sg::GenerateRequest {
+        request_id: id.to_string(),
+        tokenized: Some(sg::TokenizedInput {
+            input_ids: vec![prompt],
+            original_text: String::new(),
+        }),
+        sampling_params: Some(sg::SamplingParams::default()),
+        stream: true,
+        ..Default::default()
+    };
+
+    let started = Instant::now();
+    let mut stream = client
+        .generate(request("held", 9121))
+        .await
+        .expect("the call answers behind the hold");
+    let head = started.elapsed();
+    assert!(head >= stall, "the head of the call came after {head:?}");
+    let mut ids = Vec::new();
+    while let Some(frame) = stream.next().await {
+        if let Some(sg::generate_response::Response::Chunk(chunk)) =
+            frame.expect("a response frame").response
+        {
+            ids.extend(chunk.token_ids);
+        }
+    }
+    stream.mark_completed();
+    assert_eq!(ids, vec![1, 2]);
+
+    let started = Instant::now();
+    let refused = client
+        .generate(request("held-and-failed", 9122))
+        .await
+        .err()
+        .expect("a failed request, not a stream");
+    let waited = started.elapsed();
+    assert!(refused.message().contains("held and failed"), "{refused:?}");
+    assert!(waited >= stall, "the status came after {waited:?}");
+
+    let left = tokio::time::timeout(
+        Duration::from_millis(100),
+        client.generate(request("left", 9123)),
+    )
+    .await;
+    assert!(left.is_err(), "a call held 300 ms answered inside 100 ms");
+}
+
+/// A worker that goes silent between two frames: `chunks` of two cuts and a
+/// `delay_ms`. The pause runs from the worker's send of the first frame, so
+/// the gap a client sees may fall short of it by that frame's way.
+#[tokio::test]
+async fn grpc_goes_silent_between_two_scripted_frames() {
+    let (client, worker) = start_grpc(config(None)).await.expect("the worker starts");
+    let silent =
+        answers(&[json!({"output_ids": [1, 2, 3, 4, 5], "chunks": [2, 3], "delay_ms": 300})])
+            .expect("the answer");
+    script::enqueue(&worker, silent).expect("a started worker");
+    let mut stream = client
+        .generate(grpc_request("silent", &[9105], true, false))
+        .await
+        .expect("generate");
+    let ids = |frame: ts::GenerateResponse| match frame.response {
+        Some(GenResp::Chunk(chunk)) => chunk.token_ids,
+        _ => Vec::new(),
+    };
+    let first = stream
+        .next()
+        .await
+        .expect("a first frame")
+        .expect("a response frame");
+    let at_first = Instant::now();
+    let second = stream
+        .next()
+        .await
+        .expect("a second frame")
+        .expect("a response frame");
+    let silence = at_first.elapsed();
+    assert_eq!(ids(*first), vec![1, 2]);
+    assert_eq!(ids(*second), vec![3, 4, 5]);
+    assert!(
+        silence >= Duration::from_millis(200),
+        "the second frame came {silence:?} behind the first"
+    );
+    while stream.next().await.is_some() {}
+    stream.mark_completed();
+}
+
+/// `stall_ms` holds an HTTP response: its head comes behind the hold, for a
+/// stream, for one body and on the Messages route.
+#[tokio::test]
+async fn http_holds_a_stalled_answer_before_the_response() {
+    let stall = Duration::from_millis(300);
+    let (base, worker) = start_http(config(None)).await.expect("the worker starts");
+    let line = json!({"output_ids": [20, 21], "output_text": ["Hello", " world"], "stall_ms": 300});
+    let stalled = answers(&[line.clone(), line.clone(), line]).expect("the stalled answers");
+    script::enqueue(&worker, stalled).expect("a started worker");
+    let http = common::http_client();
+    let turn = json!([{"role": "user", "content": "hold on"}]);
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": MODEL, "messages": turn, "stream": true}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": MODEL, "messages": turn, "stream": false}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": MODEL, "max_tokens": 4, "messages": turn}),
+        ),
+    ] {
+        let started = Instant::now();
+        let response = http
+            .post(format!("{base}{route}"))
+            .json(&body)
+            .send()
+            .await
+            .expect("the response");
+        let head = started.elapsed();
+        assert_eq!(response.status(), 200, "{route}");
+        assert!(head >= stall, "the head of {route} came after {head:?}");
+        let text = response.text().await.expect("the body");
+        assert!(text.contains("Hello"), "{route}: {text}");
+    }
+}
+
+/// `stall_ms` holds a ZMQ rank's first batch.
+#[tokio::test]
+async fn zmq_holds_a_stalled_answer_before_its_first_batch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (handshake, input, output) = (
+        endpoint("hs.sock"),
+        endpoint("in.sock"),
+        endpoint("out.sock"),
+    );
+    // A rank of this test's own: the store is process-wide.
+    let rank = 10;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serve loops until the test drops its handles"
+    )]
+    let _engine = tokio::spawn(zmq::serve(Arc::new(config(None)), handshake.clone(), rank));
+    let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
+        .await
+        .expect("frontend handshake");
+    let client = EngineCoreClient::new(transport);
+    let stalled =
+        answers(&[json!({"output_ids": [20, 21], "stall_ms": 300})]).expect("the stalled answer");
+    script::enqueue(&format!("zmq:{rank}"), stalled).expect("a started rank");
+
+    let started = Instant::now();
+    let mut stream = client
+        .submit(EngineCoreRequest {
+            request_id: "stalled".to_string(),
+            prompt_token_ids: Some(vec![9111, 9112]),
+            sampling_params: Some(EngineCoreSamplingParams::default()),
+            ..Default::default()
+        })
+        .await
+        .expect("submit");
+    let first = stream
+        .next()
+        .await
+        .expect("a first batch")
+        .expect("output ok");
+    let waited = started.elapsed();
+    assert_eq!(first.new_token_ids, vec![20]);
+    assert!(
+        waited >= Duration::from_millis(300),
+        "the first batch came after {waited:?}"
+    );
 }

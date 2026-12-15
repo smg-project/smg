@@ -1,24 +1,6 @@
-//! A pair's two pools, the table that says which of their classes pair,
-//! and the partners a class is paired with first.
-//!
-//! A pair's decision is handed its two pools in one value ([`PairPools`]):
-//! the prefills and the decodes, beside each pool its affinity column
-//! and its signal cells, the pair table, the first partners, and whether
-//! the pools are a part of the lists the request's caller lent. The pair
-//! table ([`PairTable`]) names for each prefill class the decode classes
-//! it pairs with, and the first partners ([`FirstPartners`]) name the part
-//! of them it is paired with first. A host builds both over its own
-//! slices. It can ask once whether its table is one the engine honours
-//! whole ([`PairTable::validate`]) and whether its first partners stand
-//! within that table ([`FirstPartners::within`]): [`PairTableError`] and
-//! [`FirstPartnersError`] name the clause that fails.
-//!
-//! This module is a child of the framework's because it reads private
-//! items of that module as they stand: [`ClassBits`] and its methods
-//! `reset`, `insert`, `has` and `classes`, [`column_fits`],
-//! [`debug_assert_indexed`] and [`debug_assert_cells`].
+//! Inputs to [`Engine::decide_pair`]. This child module shares the framework's private
+//! [`ClassBits`] and pool checks.
 
-// `Engine` is named only by doc links of this module.
 #[cfg(doc)]
 use super::Engine;
 use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
@@ -31,110 +13,62 @@ use crate::{
     Draw,
 };
 
-/// The two pools of a pair decision: the open prefills and the decodes, each
-/// row carrying its pair class; the pair table, which says which classes
-/// pair; and beside each pool its affinity column, by the candidate's index,
-/// empty for a side nothing reads it on, and its signal cells, none for a
-/// side whose stages read no signal.
+/// Open prefills and decodes, each row carrying its [`Candidate::pair_class`].
+/// Each side supplies [`RequestFacts::affinity`] by candidate index and its own
+/// [`RequestFacts::signal_cells`]. Leave unused columns empty and unused cells absent.
+/// Hosts can call [`PairTable::validate`] and [`FirstPartners::within`] once at construction.
+/// Debug builds also check both during pairing.
+///
+/// Pools default to whole, even after host selection, route selection or encode admission.
+/// Direct pair decisions treat the workers meeting a hard demand as whole for saturation checks.
 #[derive(Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct PairPools<'a> {
     pub prefills: &'a [Candidate],
     pub decodes: &'a [Candidate],
-    /// The prefills' affinity facts: what the prefill side's stages find in
-    /// [`RequestFacts::affinity`].
     pub prefill_affinity: &'a [AffinityFacts],
-    /// The decodes' affinity facts, the same for the decode side's stages.
     pub decode_affinity: &'a [AffinityFacts],
-    /// The prefills' signal cells: what the prefill side's stages find in
-    /// [`RequestFacts::signal_cells`].
     pub prefill_signal_cells: Option<&'a SignalCells>,
-    /// The decodes' signal cells, the same for the decode side's stages.
     pub decode_signal_cells: Option<&'a SignalCells>,
-    /// The decode classes each prefill class pairs with. Left at its
-    /// default, classes pair by their number.
     pub table: PairTable<'a>,
-    /// The partners each prefill class is paired with first. Left at its
-    /// default, no partner goes first.
     pub first: FirstPartners<'a>,
-    /// Whether the pools are a part of the lists the request's caller
-    /// lent. Two things make a part. A hard demand its door judged left
-    /// each side the workers that meet it. Or the encode pass is laid for
-    /// the request, which states an item or holds its decode to the ones
-    /// that take images: the pass hands the pair the workers its
-    /// encoders and its images leave. Three writers say so, each from
-    /// the test it already makes: the pair's door and the encode door
-    /// where the request states a demand, and the encode pass where it
-    /// is laid.
-    ///
-    /// Nothing else makes a part. The places a host states for a side are
-    /// its own word of its list. The workers a route's rule takes are the
-    /// call's places for its later decisions. Under both the pools are
-    /// whole.
-    ///
-    /// Behind a part a pair's decision does not ask its one question of a
-    /// shed ([`Engine::decide_pair`]). Private to the crate: a host of its
-    /// own builds the pools from their default, which says whole.
+    /// Only the encode path marks pools as partial when applying a request's hard demand.
+    /// [`Engine::decide_pair`] then skips the whole-list saturation check on a shed.
     pub(crate) part: bool,
 }
 
-/// Which pair classes pair: for each prefill class, the decode classes it
-/// pairs with. A worker stands once in its pool and carries one class
-/// ([`Candidate::pair_class`]): prefills that pair with the same decodes
-/// share one, and so do decodes that pair with the same prefills. The table
-/// names classes, never rows or positions, so one table serves every pool
-/// narrowed from the same workers.
+/// Maps each prefill class to its partner decode classes. Each worker appears once
+/// in its pool with one class. Workers on a side with identical partners and first
+/// partners share a class. Narrowing either pool preserves the table because it
+/// names classes instead of row positions.
 ///
-/// The default is no table: a prefill class then pairs with the decode
-/// class of its own number, as under a host that gives a decode the class
-/// of the prefills it partners.
-///
-/// A host builds a table ([`PairTable::new`]) and can ask once whether it
-/// is one the engine honours whole ([`PairTable::validate`]). How a decision
-/// reads it is the engine's own.
+/// The default has no table and pairs equal nonzero class numbers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PairTable<'a> {
-    /// Where each prefill class's list ends in `classes`.
     ends: &'a [u32],
-    /// The lists, one after another.
     classes: &'a [u32],
 }
 
 impl<'a> PairTable<'a> {
-    /// A table over the host's two slices. `classes` holds the lists one
-    /// after another, prefill class 1's first, and `ends[k - 1]` is where
-    /// prefill class `k`'s list ends in it. A list names decode classes in
-    /// ascending order.
+    /// Borrow the host's slices without validation. Concatenate the ascending decode
+    /// class lists in `classes`, starting with prefill class 1. Store the exclusive end
+    /// of prefill class `k`'s list in `ends[k - 1]`.
     ///
-    /// A host numbers its decode classes densely from 1, each named by some
-    /// list, so a list's classes are the numbers from 1 to the count of the
-    /// lists' entries. What a list names outside them is no class of the
-    /// table, and no decode pairs through it: class 0, which is outside any
-    /// pairing, and a number above the count. A decision keeps one bit a
-    /// class number up to that count, never more.
-    ///
-    /// Nothing is checked here, so a decision of a release build pays for no
-    /// check: a table that fails [`PairTable::validate`] costs it the pairs the
-    /// table misnames and a set of at most the table's own size, never the
-    /// process.
+    /// Number decode classes densely from 1 and include each in at least one list.
+    /// Class 0 never pairs. In ascending lists, decode numbers above `classes.len()`
+    /// are ignored. Release decisions skip [`Self::validate`]. Invalid tables can lose
+    /// pairs but cannot force a bit width above the entry count plus one.
     pub const fn new(ends: &'a [u32], classes: &'a [u32]) -> Self {
         Self { ends, classes }
     }
 
-    /// No table was handed: classes pair by their number.
     pub(crate) const fn is_empty(&self) -> bool {
         self.ends.is_empty()
     }
 
-    /// The decode classes prefill class `class` pairs with, ascending: its
-    /// list under a table, its own number under none. Every read of a pair
-    /// decision asks here, but for the width's walk: it reads each list's
-    /// last entry by the same cut ([`Self::cut`]), and asks here list by
-    /// list once a last entry stands above the count. Class 0 pairs with
-    /// nothing, as does a class the table holds no list for, and a list is
-    /// read up to the count of the lists' entries: a number above it is no
-    /// class of the table. The class is lent, so that under no table the
-    /// list is the number itself.
+    /// Class 0 has no partners. With a table, a missing list is empty and an ascending
+    /// list ends at the first number above the total entry count, excluding that number.
+    /// Without a table, borrowing `class` lets a nonzero class serve as its own list.
     pub(crate) fn of<'c>(&self, class: &'c u32) -> &'c [u32]
     where
         'a: 'c,
@@ -154,8 +88,7 @@ impl<'a> PairTable<'a> {
         }
     }
 
-    /// The list of the prefill class at `at`, as the host handed it; empty
-    /// for a class the table holds no list for.
+    /// The untrimmed list at zero-based index `at`, empty if missing.
     fn list(&self, at: usize) -> &'a [u32] {
         let Some(&end) = self.ends.get(at) else {
             return &[];
@@ -164,31 +97,19 @@ impl<'a> PairTable<'a> {
         self.cut(start as usize, end as usize)
     }
 
-    /// The entries from `start` up to `end`: the one cut of a list out of
-    /// the lists' entries, empty where the two ends do not hold.
-    /// [`Self::list`] cuts by a class's own two ends, and the width's walk
-    /// by the end it passed last.
+    /// Lookup and width must use the same slice, empty for invalid bounds.
     fn cut(&self, start: usize, end: usize) -> &'a [u32] {
         self.classes.get(start..end).unwrap_or(&[])
     }
 
-    /// The table's prefill classes.
     fn prefill_classes(&self) -> std::ops::RangeInclusive<u32> {
         1..=self.ends.len() as u32
     }
 
-    /// The width of a set of bits over the table's decode classes: one past
-    /// the largest class a list names, which is at most the count of the
-    /// lists' entries ([`PairTable::of`]). A table costs a decision a set
-    /// of its own size, whatever numbers it names. Lists ascend, so a
-    /// list's last entry is its largest; the width is capped at the count
-    /// all the same, so the bound stands for a list out of order too.
-    ///
-    /// One walk of the lists' ends reads each list's last entry by the cut
-    /// a list's own read makes ([`Self::cut`]). The walk stays out of line
-    /// and calls nothing on its way, so the routine that asks is compiled
-    /// as it was without a table's walk in it. The first last entry above
-    /// the count ends the walk: [`Self::width_by_lists`] answers.
+    /// For ascending lists, the bit width is one past the largest retained decode
+    /// class, or 1 for none. The last entries give the maximum unless one exceeds
+    /// the entry count. Then [`Self::width_by_lists`] uses [`Self::of`] to trim each list.
+    /// Even unordered lists cannot push the width past the entry count plus one.
     #[inline(never)]
     pub(super) fn width(&self) -> usize {
         let count = self.classes.len();
@@ -206,10 +127,6 @@ impl<'a> PairTable<'a> {
         Self::capped(largest, count)
     }
 
-    /// The width of a table with a list's last entry above the count of
-    /// the entries: each list's own read says where it ends
-    /// ([`PairTable::of`]), list by list. Cold and out of line: a table a
-    /// host numbers from one up never comes here.
     #[cold]
     #[inline(never)]
     pub(super) fn width_by_lists(&self) -> usize {
@@ -221,36 +138,22 @@ impl<'a> PairTable<'a> {
         Self::capped(largest, self.classes.len())
     }
 
-    /// One past `largest`, and at most one past `count`: the width's cap,
-    /// apart from the lists so that a case asks it. A list's read ends at
-    /// the count ([`PairTable::of`]), so no table hands the width a larger
-    /// number while the library's search answers as it does today.
+    /// Keep the cap independent of how `partition_point` handles unordered lists.
     pub(super) fn capped(largest: u32, count: usize) -> usize {
         (largest as usize).min(count) + 1
     }
 
-    /// Whether this is a table the engine honours whole, and the first
-    /// clause it fails when it is not: the ends ascend and the last stands
-    /// where the lists end, and each list names its classes in ascending
-    /// order, none of them class 0 and none above the count of the lists'
-    /// entries. The default, no table, is valid.
-    ///
-    /// One question, two askers: a host asks it once where it builds a
-    /// table, in every build, and a debug build asks it where a decision
-    /// takes one.
+    /// Reports the first failed check. The default is valid.
+    /// Ends must be nondecreasing and cover exactly `classes`. Each list must be
+    /// strictly increasing with all numbers in `1..=classes.len()`.
     pub fn validate(&self) -> Result<(), PairTableError> {
         self.laid_out(true)
     }
 
-    /// The clauses of [`Self::validate`], the last of them only where
-    /// `counted`: lists that name some of a table's classes hold numbers
-    /// above their own count ([`FirstPartners::within`]).
     fn laid_out(&self, counted: bool) -> Result<(), PairTableError> {
         if !self.ends.windows(2).all(|pair| pair[0] <= pair[1]) {
             return Err(PairTableError::EndsDescend);
         }
-        // Every entry stands in a list, so the count a read holds a list
-        // to is the lists' own.
         let entries = self.classes.len();
         let end = self.ends.last().map_or(0, |&end| end as usize);
         if end > entries {
@@ -273,12 +176,10 @@ impl<'a> PairTable<'a> {
         Ok(())
     }
 
-    /// The prefill classes with a partner, ascending, into `classes`. `open`
-    /// is the class of each decode the decode profile's hard filters keep.
-    /// Under a table the question is asked once a prefill class, each
-    /// stopping at the first open class it lists, and of no class when no
-    /// decode is open. Under none the open classes are the answer: a class
-    /// pairs with its own number.
+    /// Writes prefill classes with an open partner to `classes` in ascending order.
+    /// Supply nonzero classes of decodes that pass the hard filters. With a table,
+    /// this marks open classes in `1..width` for [`FirstPartners::open`] and may stop
+    /// consuming `open` early. Without a table, the open classes are the result.
     pub(super) fn partnered(
         &self,
         open: impl Iterator<Item = u32>,
@@ -292,12 +193,9 @@ impl<'a> PairTable<'a> {
             classes.dedup();
             return;
         }
-        // A number above the table's width is no class of the table.
         let width = self.width();
         marks.reset(width);
-        // The decodes are read until every number from one to the width
-        // less one has an open decode: no decode behind that one opens a
-        // class, and `open` is not asked for it.
+        // Once every number in `1..width` is open, later decodes cannot open another class.
         let mut closed = width.saturating_sub(1);
         let mut any = false;
         for class in open {
@@ -319,9 +217,8 @@ impl<'a> PairTable<'a> {
         }
     }
 
-    /// Turns the prefill classes in `classes` into the decode classes they
-    /// pair with, both ascending. Under no table nothing moves: a class
-    /// pairs with its own number.
+    /// Replaces ascending prefill classes with their partner decode classes in ascending
+    /// order. Without a table the input stays unchanged.
     pub(super) fn listed(&self, classes: &mut Vec<u32>, marks: &mut ClassBits) {
         if self.is_empty() {
             return;
@@ -355,38 +252,27 @@ pub enum PairTableError {
     NumberAboveCount,
 }
 
-/// The partners each prefill class is paired with first: for each prefill
-/// class, a part of the decode classes its list in the pair table names
-/// ([`PairTable`]). While one of them is open, the pair is made among the
-/// prefills that have one open and their first partners, and a request
-/// waits where such a prefill is held back by its admission limit alone.
-/// Every other pair is made only while no prefill has a first partner
-/// open ([`Engine::decide_pair`]). The default is none: every partner
-/// stands alike.
-///
-/// The lists name classes of the pair table and not all of them, so they
-/// are no table of their own. A host asks once, where it builds the two,
-/// whether they stand within its table ([`FirstPartners::within`]).
+/// A subset of each prefill class's partners in [`PairTable`]. By default none go first.
+/// With a table, [`Engine::decide_pair`] first tries prefills with an open first partner
+/// and only their first partners. A prefill picker's decline stands. If the prefill
+/// stages reject all such prefills, the request waits if the admission limit alone
+/// blocks any of them. Otherwise that rejection allows the decision to consider
+/// all open partners, as when no first partner is open.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FirstPartners<'a> {
-    /// The lists in a table's storage, read as the host handed them.
     lists: PairTable<'a>,
 }
 
 impl<'a> FirstPartners<'a> {
-    /// The first partners over the host's two slices, laid out as a pair
-    /// table's are ([`PairTable::new`]): `classes` holds the lists one
-    /// after another, prefill class 1's first, and `ends[k - 1]` is where
-    /// prefill class `k`'s list ends in it. A list names decode classes in
-    /// ascending order. Nothing is checked here.
+    /// Borrows the slices in [`PairTable::new`] layout without checking them.
+    /// Use [`Self::within`] because the class numbers belong to the full table.
     pub const fn new(ends: &'a [u32], classes: &'a [u32]) -> Self {
         Self {
             lists: PairTable::new(ends, classes),
         }
     }
 
-    /// The first partners of prefill class `class`, as the host handed
-    /// them: none for class 0 and for a class the lists do not reach.
+    /// Returns the original list, empty for class 0 or a missing list.
     pub(crate) fn of(&self, class: u32) -> &'a [u32] {
         match class.checked_sub(1) {
             Some(at) => self.lists.list(at as usize),
@@ -394,11 +280,10 @@ impl<'a> FirstPartners<'a> {
         }
     }
 
-    /// The prefill classes with an open first partner, ascending, into
-    /// `classes`, and whether there is one. `marks` holds the open decode
-    /// classes as `table`'s own pass left them ([`PairTable::partnered`]).
-    /// Under no table that pass marks nothing, and no first partner is
-    /// read.
+    /// With a table, use the marks left by [`PairTable::partnered`] to list prefill
+    /// classes with an open first partner in ascending order and report whether any exist.
+    /// Without a table, that pass sets no marks and this returns `false` without reading
+    /// first partners or changing `classes`.
     pub(super) fn open(
         &self,
         table: &PairTable<'_>,
@@ -414,17 +299,11 @@ impl<'a> FirstPartners<'a> {
         !classes.is_empty()
     }
 
-    /// Whether these are first partners of `table`, and the first clause
-    /// they fail when they are not. The lists are laid out as a table's
-    /// are, by the table's own clauses but for its count
-    /// ([`PairTable::validate`]): the ends ascend and the last stands where
-    /// the lists end, and each list names its classes in ascending order,
-    /// none of them class 0. Then each class a list names is a partner of
-    /// its prefill class in `table`. The default, none, stands within
-    /// every table.
-    ///
-    /// A host asks it once where it builds the two, and a debug build asks
-    /// it where a decision takes them.
+    /// Reports the first failed check. Apply [`PairTable::validate`]'s layout rules
+    /// except for the upper bound on class numbers. A subset can name classes above
+    /// its own entry count. Each first partner must pair with its prefill class under
+    /// `table`, including the default rule for equal numbers. The default
+    /// [`FirstPartners`] passes for every table.
     pub fn within(&self, table: &PairTable<'_>) -> Result<(), FirstPartnersError> {
         self.lists
             .laid_out(false)
@@ -453,9 +332,8 @@ pub enum FirstPartnersError {
 }
 
 impl<'a> PairPools<'a> {
-    /// The two pools with nothing beside them: no affinity column, no
-    /// signal cells and no pair table, so classes pair by their number.
-    /// A caller assigns what it holds beside its pools over it:
+    /// Starts with empty affinity columns, no signal cells and the defaults for
+    /// [`PairTable`] and [`FirstPartners`]. Assign optional inputs as in
     /// `let mut pools = PairPools::of(prefills, decodes); pools.table = table;`.
     #[must_use]
     pub fn of(prefills: &'a [Candidate], decodes: &'a [Candidate]) -> Self {
@@ -466,9 +344,6 @@ impl<'a> PairPools<'a> {
         }
     }
 
-    /// The decode classes a prefill of `class` is paired among: its first
-    /// partners where the pair is made among those (`firsts`), else every
-    /// class its list in the table names.
     pub(super) fn partners<'c>(&self, class: &'c u32, firsts: bool) -> &'c [u32]
     where
         'a: 'c,
@@ -480,19 +355,13 @@ impl<'a> PairPools<'a> {
         }
     }
 
-    /// One side of the pair as its stages read it: the side's pool, and the
-    /// request's facts with the side's phase, its draw sequence and its own
-    /// pool's affinity column and signal cells, and with no rows named:
-    /// those index neither pool. `None` when that column was not filled
-    /// for that pool ([`column_fits`]). The one place a pair's column and
-    /// cells meet their pool, so no call site hands one side's with the
-    /// other side's candidates.
+    /// Keep each pool with its own phase, draws, affinity column and signal cells.
+    /// Pool positions would index the wrong cells on the request, and its named rows
+    /// index neither pool. Returns `None` for a nonempty column of the wrong length.
     ///
-    /// A side reads its own places on a lent ring in the one list
-    /// ([`RequestFacts::ring_positions`]): the decode side's own where the
-    /// request states them apart
-    /// ([`RequestFacts::decode_ring_positions`]), which neither side's
-    /// facts carry on. So a stage is never shown the other side's list.
+    /// Stages see only their side's ring positions in [`RequestFacts::ring_positions`].
+    /// Decode uses [`RequestFacts::decode_ring_positions`] when supplied. Neither side
+    /// forwards the separate list.
     pub(super) fn side(
         self,
         side: PairSide,
@@ -507,12 +376,8 @@ impl<'a> PairPools<'a> {
                 facts.seed,
                 facts.ring_positions,
             ),
-            // The decode side draws its own sequence, derived from the
-            // request's seed: one seed on both sides made the decode picker
-            // replay the prefill picker's draws, so the decode chosen
-            // followed the prefill chosen (random over four prefills of four
-            // decodes each reached four of the sixteen). The decision still
-            // replays from the trace's seed.
+            // Sharing a seed can replay prefill draws and correlate the picks.
+            // Deriving the decode seed keeps both sequences replayable from the trace seed.
             PairSide::Decode => (
                 self.decodes,
                 self.decode_affinity,
@@ -530,10 +395,7 @@ impl<'a> PairPools<'a> {
                 seed,
                 affinity,
                 named: None,
-                // The side's own cells: the request's would be read by
-                // another pool's positions.
                 signal_cells,
-                // The side's own places, in the one list a stage reads.
                 ring_positions,
                 decode_ring_positions: None,
                 ..*facts

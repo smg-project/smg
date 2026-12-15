@@ -2,17 +2,18 @@ use std::{io, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, Bytes},
-    extract::Request,
+    extract::{FromRequest, Request},
     http::{header, HeaderMap, StatusCode},
     response::Response,
 };
+use openai_protocol::validated::{ValidatedJson, ValueBody};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use super::{
-    super::request_start::RequestStarted, apply_modify, frame_body, is_streaming, rebuild_response,
-    run_request_hook, run_response_hook, RequestHook,
+    super::request_start::RequestStarted, apply_modify, frame_body, frame_decoded, is_streaming,
+    rebuild_response, run_request_hook, run_response_hook, RequestHook,
 };
 use crate::wasm::{
     module::{MiddlewareAttachPoint, WasmModule, WasmModuleAttachPoint, WasmModuleMeta},
@@ -21,19 +22,14 @@ use crate::wasm::{
     WasmRuntimeConfig,
 };
 
-/// A request extension the hook must carry across its reconstruction.
 #[derive(Clone, Debug, PartialEq)]
 struct Marker(&'static str);
 
-/// A manager with one module at both middleware hooks whose component is
-/// valid but exports nothing, so running it yields no action: the hooks
-/// walk their whole path (list, take apart, read, run, put back
-/// together) with no module changing the message.
 fn manager_with_an_inert_module() -> WasmModuleManager {
     manager_with_an_inert_module_under(WasmRuntimeConfig::default())
 }
 
-/// [`manager_with_an_inert_module`] under `config` (a small body cap, say).
+/// With no exports, this valid component lets both hooks rebuild messages without taking action.
 fn manager_with_an_inert_module_under(config: WasmRuntimeConfig) -> WasmModuleManager {
     use wasm_encoder::{Component, Module, ModuleSection, TypeSection};
     let mut module = Module::new();
@@ -71,8 +67,6 @@ async fn body_of(body: Body) -> Vec<u8> {
         .to_vec()
 }
 
-/// The request hook puts a request back together with its extensions,
-/// method, uri, headers and body when no module changes it.
 #[tokio::test]
 async fn the_request_hook_keeps_the_requests_extensions_and_parts() {
     let manager = manager_with_an_inert_module();
@@ -84,7 +78,8 @@ async fn the_request_hook_keeps_the_requests_extensions_and_parts() {
         .expect("a request");
     request.extensions_mut().insert(Marker("kept"));
 
-    let RequestHook::Run(request) = run_request_hook(&manager, request, "req-1").await else {
+    let RequestHook::Run(request) = run_request_hook(&manager, request, "req-1", usize::MAX).await
+    else {
         panic!("the request runs");
     };
     assert_eq!(manager.get_metrics().0, 1, "the module ran once");
@@ -98,8 +93,6 @@ async fn the_request_hook_keeps_the_requests_extensions_and_parts() {
     assert_eq!(body_of(request.into_body()).await, b"{\"k\":1}");
 }
 
-/// A manager without a module at the request hook passes the request on
-/// as it is.
 #[tokio::test]
 async fn the_request_hook_passes_a_request_through_an_empty_hook() {
     let manager = WasmModuleManager::with_default_config();
@@ -107,19 +100,16 @@ async fn the_request_hook_passes_a_request_through_an_empty_hook() {
         .uri("/v1/models")
         .body(Body::from("body"))
         .expect("a request");
-    let RequestHook::Run(request) = run_request_hook(&manager, request, "req-2").await else {
+    let RequestHook::Run(request) = run_request_hook(&manager, request, "req-2", usize::MAX).await
+    else {
         panic!("the request runs");
     };
     assert_eq!(request.uri(), "/v1/models");
     assert_eq!(body_of(request.into_body()).await, b"body");
 }
 
-/// The request hook reads its body through the measure of the body
-/// layer: with a module loaded, a body that comes in two parts with a
-/// pause before each leaves the two pauses in the request's stamp at the
-/// hook's read, and the route's read of the body the hook hands on adds
-/// nothing to it. A hook without a module reads no body and writes
-/// nothing.
+/// With a module, the hook measures upload wait once. Reading the buffered body adds none.
+/// An empty hook skips the read and records no upload wait.
 #[tokio::test(start_paused = true)]
 async fn the_request_hook_measures_the_upload_wait_at_its_own_read() {
     const PAUSE: Duration = Duration::from_secs(2);
@@ -142,11 +132,12 @@ async fn the_request_hook_measures_the_upload_wait_at_its_own_read() {
     let hooked = manager_with_an_inert_module();
     let left = RequestStarted::now()
         .scope(async {
-            let RequestHook::Run(request) = run_request_hook(&hooked, post(), "req-1").await else {
+            let RequestHook::Run(request) =
+                run_request_hook(&hooked, post(), "req-1", usize::MAX).await
+            else {
                 panic!("the request runs");
             };
-            // What runs behind the hook (authentication, the wait for an
-            // admission permit), then the route's reader.
+            // Simulate authentication or a permit wait between the hook and the route.
             tokio::time::advance(PAUSE).await;
             body_of(request.into_body()).await;
             RequestStarted::carried()
@@ -163,7 +154,9 @@ async fn the_request_hook_measures_the_upload_wait_at_its_own_read() {
     let unhooked = WasmModuleManager::with_default_config();
     let left = RequestStarted::now()
         .scope(async {
-            let RequestHook::Run(_) = run_request_hook(&unhooked, post(), "req-2").await else {
+            let RequestHook::Run(_) =
+                run_request_hook(&unhooked, post(), "req-2", usize::MAX).await
+            else {
                 panic!("the request runs");
             };
             RequestStarted::carried()
@@ -174,9 +167,6 @@ async fn the_request_hook_measures_the_upload_wait_at_its_own_read() {
     assert_eq!(left, WAIT, "a hook without a module read no body");
 }
 
-/// A streaming response passes the response hook untouched, and no
-/// module runs: an event stream, newline-delimited JSON, or a chunked
-/// transfer.
 #[tokio::test]
 async fn the_response_hook_leaves_a_streaming_response_alone() {
     let manager = manager_with_an_inert_module();
@@ -211,8 +201,7 @@ async fn the_response_hook_leaves_a_streaming_response_alone() {
     }
 }
 
-/// A body of `len` bytes with no length ahead of it, as a relayed stream
-/// carries.
+/// Like a relayed stream, this body gives no advance size for its `len` bytes.
 fn unsized_body(len: usize) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
     tx.try_send(Ok(Bytes::from(vec![b'x'; len])))
@@ -221,10 +210,8 @@ fn unsized_body(len: usize) -> Body {
     Body::from_stream(ReceiverStream::new(rx))
 }
 
-/// An event stream passes the response hook untouched however its media
-/// type is spelled. A relayed stream carries no length and no transfer
-/// encoding: one the hook does not know by its type is read into memory,
-/// and over the cap it is answered with the hook's own error.
+/// Relayed event streams lack length and transfer encoding. Missing a media type match would
+/// make the hook buffer this stream and return its own error above the cap.
 #[tokio::test]
 async fn the_response_hook_leaves_an_event_stream_alone_however_its_type_is_spelled() {
     let manager = manager_with_an_inert_module_under(small_cap());
@@ -241,8 +228,6 @@ async fn the_response_hook_leaves_an_event_stream_alone_however_its_type_is_spel
     }
 }
 
-/// A plain response is read and put back together with its status,
-/// headers and body when no module changes it.
 #[tokio::test]
 async fn the_response_hook_rebuilds_a_plain_response_unchanged() {
     let manager = manager_with_an_inert_module();
@@ -262,7 +247,6 @@ async fn the_response_hook_rebuilds_a_plain_response_unchanged() {
     assert_eq!(body_of(response.into_body()).await, b"{\"ok\":true}");
 }
 
-/// The streaming check reads the content type and the transfer encoding.
 #[test]
 fn a_response_streams_by_its_content_type_or_transfer_encoding() {
     let with = |name: header::HeaderName, value: &str| {
@@ -287,8 +271,6 @@ fn a_response_streams_by_its_content_type_or_transfer_encoding() {
     assert!(!is_streaming(&Response::new(Body::empty())));
 }
 
-/// The status, the `X-SMG-Error-Code` header and the JSON body of
-/// `response`.
 async fn envelope_of(response: Response) -> (StatusCode, String, serde_json::Value) {
     let status = response.status();
     let code = response
@@ -310,9 +292,6 @@ fn unreadable_body() -> Body {
     Body::from_stream(ReceiverStream::new(rx))
 }
 
-/// A request body that cannot be read answers in the gateway's error
-/// envelope, not a bare text under `error`: a 400 with the code
-/// `wasm_request_body_unreadable` and the envelope's `type`.
 #[tokio::test]
 async fn the_request_hook_answers_an_unreadable_body_with_the_error_envelope() {
     let manager = manager_with_an_inert_module();
@@ -321,7 +300,9 @@ async fn the_request_hook_answers_an_unreadable_body_with_the_error_envelope() {
         .uri("/v1/chat/completions")
         .body(unreadable_body())
         .expect("a request");
-    let RequestHook::Answer(response) = run_request_hook(&manager, request, "req-1").await else {
+    let RequestHook::Answer(response) =
+        run_request_hook(&manager, request, "req-1", usize::MAX).await
+    else {
         panic!("an unreadable body is answered, not forwarded");
     };
     let (status, code, body) = envelope_of(response).await;
@@ -337,9 +318,6 @@ async fn the_request_hook_answers_an_unreadable_body_with_the_error_envelope() {
     );
 }
 
-/// A response body that cannot be read answers in the gateway's error
-/// envelope: a 500 with the code `wasm_response_body_unreadable` and the
-/// envelope's `type`.
 #[tokio::test]
 async fn the_response_hook_answers_an_unreadable_body_with_the_error_envelope() {
     let manager = manager_with_an_inert_module();
@@ -364,8 +342,7 @@ fn small_cap() -> WasmRuntimeConfig {
     }
 }
 
-/// A request body over a limit (the edge limit or the WASM cap) is the
-/// gateway's 413 `request_body_too_large`, not a read failure.
+/// Either the edge limit or the WASM cap can trigger `request_body_too_large`.
 #[tokio::test]
 async fn the_request_hook_answers_a_body_over_the_cap_with_the_gateways_413() {
     let manager = manager_with_an_inert_module_under(small_cap());
@@ -374,7 +351,9 @@ async fn the_request_hook_answers_a_body_over_the_cap_with_the_gateways_413() {
         .uri("/v1/chat/completions")
         .body(Body::from(vec![b'x'; 4096]))
         .expect("a request");
-    let RequestHook::Answer(response) = run_request_hook(&manager, request, "req-2").await else {
+    let RequestHook::Answer(response) =
+        run_request_hook(&manager, request, "req-2", usize::MAX).await
+    else {
         panic!("a body over the cap is answered, not forwarded");
     };
     let (status, code, body) = envelope_of(response).await;
@@ -383,10 +362,8 @@ async fn the_request_hook_answers_a_body_over_the_cap_with_the_gateways_413() {
     assert_eq!(body["error"]["code"], "request_body_too_large");
 }
 
-/// A body the hook forwards is framed as it is now: the length is the
-/// body's, not the one the upstream declared for the body a module
-/// replaced; a transfer encoding no longer applies to a body held whole;
-/// the content encoding is not the framing's to touch.
+/// Framing removes transfer encoding but leaves content encoding to `apply_modify`.
+/// Use the actual length for nonempty bodies and replacements, preserving HEAD lengths otherwise.
 #[test]
 fn a_forwarded_body_is_framed_as_it_is_now() {
     let mut headers = HeaderMap::new();
@@ -439,9 +416,7 @@ fn modify(body: Option<&[u8]>, set: &[(&str, &str)]) -> ModifyAction {
     }
 }
 
-/// A module's replacement carries its own encoding: the one declared for
-/// the body it replaces goes, a declaration the module makes alongside
-/// its replacement stays, and a body left in place keeps its encoding.
+/// On replacement, clear the old encoding before header edits so the module can set its own.
 #[test]
 fn a_modules_replacement_carries_its_own_encoding() {
     let mut headers = HeaderMap::new();
@@ -479,8 +454,6 @@ fn a_modules_replacement_carries_its_own_encoding() {
     assert_eq!(body, b"left in place");
 }
 
-/// A rejection is rebuilt from the response's parts too: the status is
-/// the module's, the body is framed, and the extensions stay.
 #[test]
 fn a_rejection_keeps_the_responses_extensions() {
     let mut response = Response::builder()
@@ -500,9 +473,7 @@ fn a_rejection_keeps_the_responses_extensions() {
     );
 }
 
-/// The response the hook rebuilds declares the body it carries, whatever
-/// the upstream declared for the body before the modules ran, and keeps
-/// the extensions the layers inside handed the edge.
+/// Rebuilding must preserve extensions from inner layers, including the admission permit.
 #[tokio::test]
 async fn the_response_hook_frames_the_body_it_forwards_and_keeps_the_extensions() {
     let manager = manager_with_an_inert_module();
@@ -527,8 +498,6 @@ async fn the_response_hook_frames_the_body_it_forwards_and_keeps_the_extensions(
     assert_eq!(body_of(response.into_body()).await, payload);
 }
 
-/// The request the hook forwards declares the body it carries, not the
-/// length the client declared for the body before the modules ran.
 #[tokio::test]
 async fn the_request_hook_frames_the_body_it_forwards() {
     let manager = manager_with_an_inert_module();
@@ -539,7 +508,8 @@ async fn the_request_hook_frames_the_body_it_forwards() {
         .header(header::CONTENT_LENGTH, "3")
         .body(Body::from(payload.clone()))
         .expect("a request");
-    let RequestHook::Run(request) = run_request_hook(&manager, request, "req").await else {
+    let RequestHook::Run(request) = run_request_hook(&manager, request, "req", usize::MAX).await
+    else {
         panic!("the hook forwards the request");
     };
     assert_eq!(
@@ -549,8 +519,6 @@ async fn the_request_hook_frames_the_body_it_forwards() {
     assert_eq!(body_of(request.into_body()).await, payload);
 }
 
-/// A response that declares a length over the cap passes through the hook
-/// untouched, as a streaming response does.
 #[tokio::test]
 async fn the_response_hook_passes_a_declared_body_over_the_cap_through() {
     let manager = manager_with_an_inert_module_under(small_cap());
@@ -566,9 +534,7 @@ async fn the_response_hook_passes_a_declared_body_over_the_cap_through() {
     assert_eq!(body_of(response.into_body()).await, payload);
 }
 
-/// A response whose body is already in memory, over the cap, passes
-/// through as a declared one does though it declares no length: a typed
-/// JSON response carries none before it is written out.
+/// A typed JSON response can already exceed the cap in memory before it has a `Content-Length`.
 #[tokio::test]
 async fn the_response_hook_passes_an_in_memory_body_over_the_cap_through() {
     let manager = manager_with_an_inert_module_under(small_cap());
@@ -584,9 +550,7 @@ async fn the_response_hook_passes_an_in_memory_body_over_the_cap_through() {
     assert_eq!(body_of(response.into_body()).await, payload);
 }
 
-/// A response over the cap whose size is not known before the read (a
-/// stream) cannot be relayed once read: its refusal carries its own code,
-/// not the unreadable one.
+/// Once the hook reads past the cap on a stream of unknown size, it cannot relay the body.
 #[tokio::test]
 async fn the_response_hook_names_a_streamed_body_over_the_cap() {
     let manager = manager_with_an_inert_module_under(small_cap());
@@ -606,4 +570,246 @@ async fn the_response_hook_names_a_streamed_body_over_the_cap() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(code, "wasm_response_body_too_large");
     assert_eq!(body["error"]["code"], "wasm_response_body_too_large");
+}
+
+const CHAT: &[u8] = br#"{"model":"mock-model","messages":[{"role":"user","content":"hi"}]}"#;
+
+/// [`CHAT`] as a gzip stream (`gzip -9n`).
+const CHAT_GZIP: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0xca, 0xcd, 0x4f, 0x49,
+    0xcd, 0x51, 0xb2, 0x52, 0xca, 0xcd, 0x4f, 0xce, 0xd6, 0x85, 0x70, 0x74, 0x94, 0x72, 0x53, 0x8b,
+    0x8b, 0x13, 0xd3, 0x53, 0x8b, 0x95, 0xac, 0xa2, 0xab, 0x95, 0x8a, 0xf2, 0x73, 0x52, 0x95, 0xac,
+    0x94, 0x4a, 0x8b, 0x53, 0x8b, 0x94, 0x74, 0x94, 0x92, 0xf3, 0xf3, 0x4a, 0x52, 0xf3, 0x4a, 0x94,
+    0xac, 0x94, 0x32, 0x32, 0x95, 0x6a, 0x63, 0x6b, 0x01, 0x89, 0xf0, 0x71, 0x20, 0x42, 0x00, 0x00,
+    0x00,
+];
+
+fn encoded(coding: &str, body: Vec<u8>) -> Request {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_ENCODING, coding)
+        .header(header::CONTENT_LENGTH, body.len())
+        .body(Body::from(body))
+        .expect("a request")
+}
+
+/// When `under_gzip_alone` matches, decode before running modules. A request forwarded without
+/// replacement carries those same bytes. The hook leaves other codings intact.
+#[tokio::test]
+async fn the_request_hook_decodes_a_gzip_body_ahead_of_the_modules() {
+    let manager = manager_with_an_inert_module();
+    let request = encoded("gzip", CHAT_GZIP.to_vec());
+    let RequestHook::Run(request) = run_request_hook(&manager, request, "req", usize::MAX).await
+    else {
+        panic!("the hook forwards the request");
+    };
+    assert!(!request.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(
+        request.headers()[header::CONTENT_LENGTH],
+        CHAT.len().to_string()
+    );
+    assert_eq!(body_of(request.into_body()).await, CHAT);
+
+    let request = encoded("br", CHAT_GZIP.to_vec());
+    let RequestHook::Run(request) = run_request_hook(&manager, request, "req", usize::MAX).await
+    else {
+        panic!("the hook forwards the request");
+    };
+    assert_eq!(request.headers()[header::CONTENT_ENCODING], "br");
+    assert_eq!(body_of(request.into_body()).await, CHAT_GZIP);
+}
+
+/// One chat message of 1.5 MiB of `a` compressed with `gzip -9n`.
+/// The 1,616 wire bytes decode to 1,572,928 bytes.
+fn chat_of_one_long_run_gzip() -> Vec<u8> {
+    const HEAD: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xed, 0xc7, 0xb1, 0x0d, 0xc2,
+        0x30, 0x00, 0x04, 0xc0, 0x5d, 0xbe, 0x0e, 0x0b, 0x78, 0x15, 0x44, 0x11, 0x05, 0x8b, 0x82,
+        0x38, 0x96, 0xe2, 0x50, 0x45, 0xd9, 0x9d, 0x82, 0x19, 0xe8, 0xee, 0xba, 0x3b, 0xd3, 0xfa,
+        0xb3, 0xae, 0x29, 0x69, 0x7d, 0x79, 0xdf, 0x7e, 0x99, 0xd2, 0xea, 0x18, 0xf3, 0xab, 0x8e,
+        0x94, 0xfb, 0x99, 0xbd, 0xaf, 0x35, 0x25, 0x9f, 0x51, 0xf7, 0x4c, 0x59, 0xfa, 0x76, 0xd4,
+        0xed, 0x48, 0xc9, 0x0c,
+    ];
+    const TAIL: &[u8] = &[
+        0xf0, 0x67, 0xb9, 0x1e, 0xd7, 0x17, 0xd8, 0xf3, 0x1e, 0x91, 0x40, 0x00, 0x18, 0x00,
+    ];
+    let mut wire = HEAD.to_vec();
+    wire.resize(HEAD.len() + 1523, 0);
+    wire.extend_from_slice(TAIL);
+    wire
+}
+
+/// Reject gzip decoding failures before running modules, matching the JSON extractor's
+/// status, code and message.
+#[tokio::test]
+async fn a_broken_gzip_body_reads_the_same_answer_with_a_module_as_without() {
+    let manager = manager_with_an_inert_module();
+    // An empty gzip member (`gzip -9n` of nothing).
+    let empty: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0x02, 0x03, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let cut = CHAT_GZIP[..CHAT_GZIP.len() - 9].to_vec();
+    let mut members = CHAT_GZIP.to_vec();
+    members.extend(empty.repeat(64));
+    const BROKEN: &str = "not a valid gzip stream";
+    for (what, says, body) in [
+        ("no gzip stream", BROKEN, CHAT.to_vec()),
+        ("a stream cut short", BROKEN, cut),
+        ("past the bound on members", BROKEN, members),
+        (
+            "past the bound on the ratio",
+            "it decodes to more than 200 times its size",
+            chat_of_one_long_run_gzip(),
+        ),
+    ] {
+        let request = encoded("gzip", body.clone());
+        let unhooked = match ValidatedJson::<ValueBody>::from_request(request, &()).await {
+            Ok(_) => panic!("{what}: the extractor reads the body"),
+            Err(response) => envelope_of(response).await,
+        };
+        let request = encoded("gzip", body);
+        let RequestHook::Answer(response) =
+            run_request_hook(&manager, request, "req", usize::MAX).await
+        else {
+            panic!("{what}: the hook forwards the request");
+        };
+        let hooked = envelope_of(response).await;
+        assert_eq!(hooked.0, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(hooked.0, unhooked.0, "{what}");
+        for field in ["code", "message"] {
+            assert_eq!(
+                hooked.2["error"][field], unhooked.2["error"][field],
+                "{what}"
+            );
+        }
+        let message = hooked.2["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(says), "{what}: {message}");
+    }
+}
+
+/// A chat request whose one message repeats one sentence 200 times, as a
+/// gzip stream (`gzip -9n`): 151 bytes on the wire that decode to 8,863.
+const LONG_CHAT_GZIP: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xed, 0xca, 0xcb, 0x0d, 0xc2, 0x30,
+    0x10, 0x84, 0xe1, 0x56, 0x56, 0x3e, 0x43, 0x03, 0x69, 0x05, 0x71, 0x08, 0xce, 0x12, 0x20, 0xb6,
+    0x17, 0x6c, 0x87, 0x57, 0x94, 0xde, 0x31, 0xa2, 0x0c, 0xfe, 0xd3, 0x68, 0x66, 0xbe, 0xc5, 0x45,
+    0x1b, 0x34, 0xb8, 0xae, 0xa5, 0x9f, 0xb6, 0xbf, 0xb2, 0x71, 0x51, 0x4b, 0xe9, 0x47, 0x2d, 0xae,
+    0xdb, 0x2d, 0x2e, 0x5b, 0xd0, 0x06, 0xe6, 0xa2, 0xb9, 0x5d, 0xde, 0x52, 0xd5, 0x54, 0xdb, 0x50,
+    0x4f, 0x2a, 0xb7, 0xf9, 0xec, 0x27, 0x39, 0x64, 0x7b, 0x24, 0x39, 0xda, 0x53, 0x2e, 0x73, 0xbc,
+    0x16, 0xb1, 0xbb, 0x66, 0xf9, 0xde, 0xa1, 0x7f, 0xbf, 0x64, 0xb0, 0x51, 0xb0, 0x58, 0x2c, 0x16,
+    0x8b, 0xc5, 0x62, 0xb1, 0x58, 0x2c, 0x16, 0x8b, 0xc5, 0x62, 0xb1, 0x58, 0x2c, 0x16, 0x8b, 0xc5,
+    0x62, 0xb1, 0x58, 0x2c, 0x16, 0x8b, 0xc5, 0x62, 0xb1, 0x7f, 0x67, 0xdd, 0xba, 0x5f, 0x3f, 0x50,
+    0x53, 0x19, 0x46, 0x9f, 0x22, 0x00, 0x00,
+];
+
+/// Apply the edge's payload limit where the JSON extractor reads it.
+async fn under_the_payload_limit(limit: usize, request: Request) -> Request {
+    let edge = tower::ServiceBuilder::new()
+        .layer(axum::extract::DefaultBodyLimit::max(limit))
+        .service_fn(|request: Request| async move { Ok::<_, std::convert::Infallible>(request) });
+    tower::ServiceExt::oneshot(edge, request)
+        .await
+        .expect("the edge hands the request on")
+}
+
+/// The wire bytes fit the edge limit, which is below the WASM cap. If decoded gzip exceeds
+/// that limit, the hook must match the JSON extractor's 413 before running any module.
+#[tokio::test]
+async fn a_gzip_body_that_decodes_past_the_payload_limit_is_the_413_ahead_of_the_modules() {
+    const LIMIT: usize = 4096;
+    let manager = manager_with_an_inert_module();
+    let request = encoded("gzip", LONG_CHAT_GZIP.to_vec());
+    let RequestHook::Run(request) = run_request_hook(&manager, request, "req", usize::MAX).await
+    else {
+        panic!("the hook forwards a body within every limit");
+    };
+    assert_eq!(manager.get_metrics().0, 1, "the module ran once");
+    let decoded = body_of(request.into_body()).await.len();
+    assert!(LONG_CHAT_GZIP.len() <= LIMIT && LIMIT < decoded);
+    assert!(decoded <= manager.get_max_body_size());
+
+    let request = under_the_payload_limit(LIMIT, encoded("gzip", LONG_CHAT_GZIP.to_vec())).await;
+    let unhooked = match ValidatedJson::<ValueBody>::from_request(request, &()).await {
+        Ok(_) => panic!("the extractor reads a body past its limit"),
+        Err(response) => envelope_of(response).await,
+    };
+    let request = encoded("gzip", LONG_CHAT_GZIP.to_vec());
+    let RequestHook::Answer(response) = run_request_hook(&manager, request, "req", LIMIT).await
+    else {
+        panic!("the modules are shown a body past the payload limit");
+    };
+    assert_eq!(manager.get_metrics().0, 1, "no module ran before the 413");
+    let hooked = envelope_of(response).await;
+    assert_eq!(hooked.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(hooked.2["error"]["code"], "request_body_too_large");
+    assert_eq!(hooked.0, unhooked.0);
+    for field in ["code", "message"] {
+        assert_eq!(hooked.2["error"][field], unhooked.2["error"][field]);
+    }
+}
+
+/// Zero wire bytes under `gzip` count as an empty body. Routes that skip the body can proceed,
+/// while JSON extraction returns the same 400 as for an empty plain body.
+#[tokio::test]
+async fn a_request_that_names_gzip_and_holds_no_byte_goes_through_the_hook() {
+    let manager = manager_with_an_inert_module();
+    let no_frame = Body::from_stream(tokio_stream::empty::<Result<Vec<u8>, io::Error>>());
+    for (what, body) in [
+        ("a body at its end", Body::empty()),
+        ("a body of no frame", no_frame),
+    ] {
+        let request = Request::builder()
+            .method("GET")
+            .uri("/v1/responses/resp_1")
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(body)
+            .expect("a request");
+        let RequestHook::Run(request) =
+            run_request_hook(&manager, request, "req", usize::MAX).await
+        else {
+            panic!("{what}: the hook answers the request");
+        };
+        assert!(
+            !request.headers().contains_key(header::CONTENT_LENGTH),
+            "{what}"
+        );
+        assert!(body_of(request.into_body()).await.is_empty(), "{what}");
+    }
+
+    let request = encoded("gzip", Vec::new());
+    let unhooked = match ValidatedJson::<ValueBody>::from_request(request, &()).await {
+        Ok(_) => panic!("the extractor reads an empty body"),
+        Err(response) => envelope_of(response).await,
+    };
+    let request = encoded("gzip", Vec::new());
+    let RequestHook::Run(request) = run_request_hook(&manager, request, "req", usize::MAX).await
+    else {
+        panic!("the hook answers a JSON request of zero bytes");
+    };
+    let hooked = match ValidatedJson::<ValueBody>::from_request(request, &()).await {
+        Ok(_) => panic!("the extractor reads an empty body behind the hook"),
+        Err(response) => envelope_of(response).await,
+    };
+    assert_eq!(hooked.0, StatusCode::BAD_REQUEST);
+    assert_eq!(hooked.0, unhooked.0);
+    for field in ["code", "message"] {
+        assert_eq!(hooked.2["error"][field], unhooked.2["error"][field]);
+    }
+}
+
+/// Frame decoded gzip before the first module, even when the wire body was chunked.
+#[test]
+fn a_decoded_body_is_framed_before_the_modules_are_shown_it() {
+    let mut chunked = HeaderMap::new();
+    chunked.insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+    frame_decoded(&mut chunked, 9);
+    assert_eq!(chunked[header::CONTENT_LENGTH], "9");
+    assert!(!chunked.contains_key(header::TRANSFER_ENCODING));
+
+    let mut empty = HeaderMap::new();
+    empty.insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+    frame_decoded(&mut empty, 0);
+    assert!(empty.is_empty());
 }

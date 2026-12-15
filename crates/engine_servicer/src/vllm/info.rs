@@ -4,6 +4,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use engine_zmq_adapter::ZmqDialect;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::vllm_proto as vllm;
 use tonic::Status;
@@ -113,15 +114,16 @@ pub(super) async fn server_info(state: &State) -> vllm::GetServerInfoResponse {
     let mut info = server_facts(state);
     // Advertised only while the backend answers and the engine takes
     // multimodal input (a `--language-model-only` engine must not draw media
-    // references), as the Python servicer advertises it. The per-item hints
-    // ride the same gate; only smg's pipeline applies them, and the Python
-    // servicer, whose processors do not, never advertises them.
+    // references), as the Python servicer advertises it. Per-item hints and
+    // per-item detail ride the same gate; only smg's pipeline applies them,
+    // and the Python servicer, whose processors do not, never advertises them.
     if let Some(gate) = state.media.as_ref() {
         if state.model.supports_vision && gate.processor.probe().await {
             info.mm_processor = gate.processor.name().to_string();
             info.mm_media_ref_schemes = gate.processor.schemes();
             info.mm_processor_source = gate.processor.source().to_string();
             info.mm_item_hints = gate.processor.applies_item_hints();
+            info.mm_item_detail = gate.processor.applies_item_detail();
         }
     }
     info
@@ -177,7 +179,10 @@ fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
         constrained_decoding_start: model.constrained_decoding_start.clone(),
         structural_tag_vocabulary: model.structural_tag_vocabulary.clone(),
         // The cache partition fields the adapter's translation reads.
-        cache_partition_fields: "cache_salt".to_string(),
+        cache_partition_fields: ZmqDialect::Vllm
+            .cache_partition_fields()
+            .unwrap_or_default()
+            .to_string(),
         ..Default::default()
     }
 }

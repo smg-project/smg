@@ -88,6 +88,14 @@ pub mod metrics_labels {
     /// The prompt tokens the engine served from its cache: a share of
     /// `input`, counted again under its own type.
     pub const TOKEN_CACHED: &str = "cached";
+    /// Prompt tokens written to the prompt cache: a share of `input`,
+    /// counted again under its own type (e.g. Anthropic Messages).
+    pub const TOKEN_CACHE_WRITE: &str = "cache_write";
+
+    // Per-tenant HTTP token usage outcomes
+    pub const USAGE_OUTCOME_REPORTED: &str = "reported";
+    pub const USAGE_OUTCOME_UNREPORTED: &str = "unreported";
+    pub const USAGE_OUTCOME_INTERRUPTED: &str = "interrupted";
 
     // PD KV connector modes (smg_pd_kv_connector_mode_total)
     pub const KV_CONNECTOR_MOONCAKE: &str = "mooncake";
@@ -233,12 +241,14 @@ pub fn error_reason_from_status(status: StatusCode) -> &'static str {
 
 /// The `reason` label of a request the router could not place: the pool's
 /// refusal is a 404 for a model no worker serves and a 503 for a model whose
-/// workers are all unavailable.
+/// workers are all unavailable. A 501 is a policy spec's verdict that it
+/// binds no plan of the request's kind for the model: a configuration
+/// verdict and no pool state, counted as the typed routes count it.
 pub fn error_reason_for_refused_selection(status: StatusCode) -> &'static str {
-    if status == StatusCode::NOT_FOUND {
-        metrics_labels::REASON_MODEL_NOT_FOUND
-    } else {
-        metrics_labels::REASON_NO_AVAILABLE_WORKERS
+    match status {
+        StatusCode::NOT_FOUND => metrics_labels::REASON_MODEL_NOT_FOUND,
+        StatusCode::NOT_IMPLEMENTED => metrics_labels::REASON_NO_CAPABLE_WORKER,
+        _ => metrics_labels::REASON_NO_AVAILABLE_WORKERS,
     }
 }
 

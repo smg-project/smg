@@ -1,49 +1,28 @@
-//! The KV index beside the worker objects (design 5.1, the KV index row):
-//! one event-fed index a model, each an instance of the `kv-index` crate's
-//! chain index. The worker host writes no index code of its own.
+//! The KV index beside the worker objects: one event-fed index a model, each
+//! an instance of the `kv-index` crate's chain index.
 //!
-//! One invariant: **an index is written only through a lane, and a lane
-//! lives exactly as long as its row.** A lane is one member row's writer:
-//! the admission cursor of its rank, the reverse map the chain index asks
-//! each writer to keep, and the row's worker id in its model's index. The
-//! holder of the worker objects makes the lane where it states a row and
-//! takes it out where the row leaves, under its own lock: the ids are
-//! handed out in the order the holder states its rows, and a batch for a
-//! row the holder has not stated writes nothing. A batch runs through the
-//! cursor first; what the cursor admits is applied by the index's own
-//! entries, in the batch's order.
+//! Only lanes write blocks. Each holds one row's rank cursor, reverse map
+//! and index id. The holder creates lanes and assigns ids in the order it
+//! states rows ([`KvTables::member`]). A departing row loses its lane
+//! ([`KvTables::forget`]). A batch with no matching lane writes nothing.
+//! The cursor runs first. An admitted batch's body chooses which blocks
+//! to write to the chain, in batch order.
 //!
-//! A lane is a rank's and a snapshot is an engine's. The collector, which
-//! alone sees the engine's stream whole, says a snapshot's start to every
-//! row of the engine before its first block, the rows the snapshot holds
-//! nothing for included: a resync, which empties the lane and starts its
-//! cursor over. A chunk only adds. A snapshot its stream did not finish
-//! starts the cursor over and keeps what its chunks showed.
+//! Before the first snapshot chunk the collector requests a resync for
+//! every row the stream writes, even those absent from the snapshot.
+//! This empties the lanes and resets their cursors. Chunks only add blocks.
+//! An abandoned snapshot resets the cursors but keeps the blocks shown.
 //!
-//! What a lane indexes is what the body of an admitted batch writes: which
-//! blocks reach an index (their tier, their cache group, the namespace
-//! their content is hashed under) is the collector's decision. A row is
-//! indexed under its first model name, and only when its signals ask for
-//! events.
-//!
-//! An index id is free for the next row once its row leaves. A row holds
-//! its id from its lane's making, ahead of its first event: a worker that
-//! asks for cache events may never publish one, and the index then holds no
-//! block under its id.
-//!
-//! Locks, in one order: the holder's, then the table's, then a lane's. The
-//! table's is taken under the holder's lock where a row is stated or
-//! leaves, and outside it by a batch, each for as long as it takes to find
-//! or to change an entry; then the lane's own, so two rows apply at once.
-//! Through its admission the adapter's batch holds its own state of the
-//! row around both, a lock nothing here asks for. Nothing here calls the
-//! holder, and what runs in a lane's turn reads neither the holder nor the
-//! adapter's list of rows: a holder that waits for a lane's turn waits for
-//! one batch and no more. No product path holds the table's lock while it
-//! asks for a lane's: a leaving row's blocks go out under its lane's lock
-//! alone, and no batch of another row waits behind them. The cases' reader
-//! of overlaps takes each lane's lock under the table's, an order no path
-//! inverts.
+//! Lock order is holder, table, lane. With the holder locked, stating or
+//! removing a row takes the table lock just to find or change an entry.
+//! Batch admission takes it only for lane lookup, outside the holder's lock.
+//! The adapter holds its row state lock through lookup and admission.
+//! Nothing here takes that lock or calls the holder. A lane's turn reads
+//! neither the holder nor the adapter's row list, so the holder waits at
+//! most one batch for a lane. Separate lane locks let rows apply at once.
+//! Production drops the table lock before locking a lane, so block removal
+//! cannot stall other rows at the table. The tests' `overlaps` takes lane
+//! locks under the table lock. No path reverses that order.
 
 use std::{
     collections::HashMap,
@@ -66,9 +45,8 @@ use crate::{engine::view::WorkerId, store::workers::WorkerRow};
 #[path = "../../tests/unit/worker_host/kv_tables/tests.rs"]
 mod tests;
 
-/// Workers one model's index holds at once: the chain index's own ceiling.
-/// A row stated past it holds no lane until one of its own later
-/// statements finds a place.
+/// Workers one model's index holds at once (the chain index's ceiling); a row
+/// stated past it holds no lane until a later statement of it finds a place.
 pub const INDEX_WORKERS: usize = 1_024;
 
 /// One worker's blocks in an index, as a lane's cursor empties them.
@@ -104,10 +82,8 @@ impl Blocks for Held {
     }
 }
 
-/// The count a lane's makings and emptyings are drawn from. It is one for
-/// the process and only rises, so no two of them read alike: a lane made
-/// again under a row's id reads another value than the lane before it,
-/// whatever each one counted. A reader tests inequality alone.
+/// The count lane makings and emptyings draw from: one for the process and only
+/// rising, so no two read alike, across a row id's lanes too. Readers test inequality only.
 static EMPTYINGS: AtomicU64 = AtomicU64::new(0);
 
 /// The next value of [`EMPTYINGS`].
@@ -116,21 +92,13 @@ fn emptying() -> u64 {
 }
 
 /// A row's lane, lent to the body of one admitted batch
-/// ([`KvTables::admit_through`]): the chain's calls under the row's id in
-/// its model's index, the row's view in the model's group views, and the
-/// row's reverse map.
+/// ([`KvTables::admit_through`], which states the body's rules): the chain's
+/// calls under the row's id, the row's group view and its reverse map.
 ///
-/// The map is the lane's between batches, since the tables empty a rank
-/// by it. A body whose apply rules hold the map as their own state takes
-/// it for the batch and puts it back before it returns. That call stays
-/// inside the crate: the tables empty a rank by the map with no caller's
-/// help, and that rule is no host's contract. The writes stay inside the
-/// crate with it, since each writes through that map: a write through any
-/// other would leave blocks that no emptying finds.
-///
-/// The body runs under the lane's lock. It calls nothing of the tables for
-/// its own row. A body that unwinds leaves its rank half written, so the
-/// lane starts over before the unwind goes on.
+/// The map is the lane's between batches, since the tables empty a rank by it:
+/// a body that takes it puts it back before it returns. The map and the chain's
+/// writes stay inside the crate, since each write goes through that map: a write
+/// through any other would leave blocks that no emptying finds.
 pub struct LaneWriter<'a> {
     held: &'a mut Held,
 }
@@ -257,10 +225,8 @@ fn admitted<B: Blocks>(
 /// One row's writer.
 struct Lane {
     cursor: RankCursor,
-    /// A batch ran through the cursor since the lane was made or its worker
-    /// was reported gone: what a subscriber's read of the cursor answers by
-    /// ([`KvTables::cursor`]). The row's id in its index does not wait for
-    /// it.
+    /// A batch reached the cursor since creation or [`Lane::start_over`].
+    /// Resync keeps the flag. [`KvTables::cursor`] needs it. Index ids don't.
     heard: bool,
     /// `None` once the row left: a batch that found the lane before the
     /// removal writes nothing.
@@ -284,10 +250,8 @@ impl Lane {
 struct Entry {
     rank: u16,
     model: Box<str>,
-    /// The index the lane writes and the row's id in it, as the lane holds
-    /// them ([`Held`]): set once at the lane's making and never changed, so
-    /// a reader of the id asks the table alone and waits for no batch. The
-    /// entry leaves the table before the lane lets them go.
+    /// The lane's index and id ([`Held`]), set at its making and never changed, so a
+    /// reader of the id waits for no batch. The entry leaves before the lane lets them go.
     #[cfg(feature = "controller")]
     index: Arc<Index>,
     #[cfg(feature = "controller")]
@@ -325,12 +289,10 @@ impl Index {
 /// worker host's reader ([`super::kv_read`]): the chain the lanes write and
 /// its group views, with no copy of a block.
 ///
-/// A row's id here is its lane's place: held from the lane's making, ahead
-/// of its first event, and free for the next row once its row leaves. The
-/// chain counts each freed id it hands to the next row, and the lending
-/// answers that count ([`Self::ids_reused`]). A reader that maps ids to
-/// rows once a table reads the count ahead of the ids and again behind a
-/// lookup: once it moved, an id of the table may be another row's.
+/// A row's id here is held from its lane's making, ahead of its first event,
+/// and free for the next row once its row leaves. A reader that maps ids to
+/// rows reads [`Self::ids_reused`] ahead of the ids and again after a lookup:
+/// once it moved, an id the reader mapped may be another row's.
 #[cfg(feature = "controller")]
 pub(super) struct LentIndex {
     tables: Arc<KvTables>,
@@ -420,16 +382,11 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
 /// The worker host's KV tables: the lanes, the indexes they write and the
 /// block sizes of record.
 ///
-/// A host builds one ([`KvTables::default`]) and hands it to the holder of
-/// its worker objects
-/// ([`Objects::with_kv_tables`](super::Objects::with_kv_tables)). The holder
-/// alone makes and retires lanes, and the host's cache-event adapter alone
-/// writes blocks, cursors and block sizes through them: nothing outside the
-/// crate writes. The public face is four readers: a rank's cursor, a row's
-/// indexed blocks, the resyncs counted under a reason and a model's block
-/// size of record. Each answers a plain value behind one short hold of a
-/// lock of the tables' own (the table's, then one lane's where it reads a
-/// lane), so no caller holds a lock of the tables.
+/// A host builds one and hands it to the holder of its worker objects
+/// ([`Objects::with_kv_tables`](super::Objects::with_kv_tables)), which alone
+/// makes and retires lanes; the host's cache-event adapter alone writes blocks,
+/// cursors and block sizes through them. The public readers answer plain values
+/// and hold no lock of the tables past the read, so no caller holds one.
 #[derive(Default)]
 pub struct KvTables {
     table: Mutex<Table>,
@@ -639,13 +596,27 @@ impl KvTables {
 
     /// The block size of record for `model`, in tokens: the size a request
     /// of the model is hashed by. A registration names it, provisionally
-    /// and only upward. A stored block confirms it: from then it is the
-    /// engines' own size, the widest block the model's indexed stores
-    /// named, which the next stored block puts back where a registration
-    /// raised it. It is dropped with the model's last events subscription.
-    /// `None` where none was named.
+    /// and only upward, while its worker host has learned no size for the
+    /// model from a stored block. A stored block confirms it: the host that
+    /// took the block puts the size to the engines' own, the widest block
+    /// the model's indexed stores named to it. From then that host passes
+    /// registrations over.
+    ///
+    /// The host drops the size when the model's last events subscription
+    /// leaves. A collector's stop tells no such leaving. `None` where none
+    /// was named.
     pub fn block_size(&self, model: &str) -> Option<u32> {
         self.table.lock().block_sizes.get(model).copied()
+    }
+
+    /// Every model's block size of record, read under the table's lock
+    /// once: what a controller's sweep holds its standing document's block
+    /// size against.
+    #[cfg(feature = "controller")]
+    pub(crate) fn block_sizes(&self) -> Vec<(String, u32)> {
+        let table = self.table.lock();
+        let sizes = table.block_sizes.iter();
+        sizes.map(|(model, size)| (model.clone(), *size)).collect()
     }
 
     /// Name a model's block size: provisional until a stored block confirms
@@ -683,4 +654,125 @@ impl KvTables {
             .as_ref()
             .map_or(0, |held| held.index.chain.worker_block_count(held.worker))
     }
+
+    /// The indexes of the models `named` summed for an operator's
+    /// snapshot, and every index where it names none.
+    ///
+    /// Two steps, and never a lane's lock under the table's. The first is
+    /// one hold of the table's lock for plain words alone
+    /// ([`Self::lanes_of`]). Then a lane at a time ([`Self::summed`]): the
+    /// table's lock for the one lookup, and that lane's lock alone for
+    /// three words. A lane that left between the two steps is counted
+    /// nowhere, and so is one made again under its row's id for a model
+    /// that is not named. The five counts are not one instant's.
+    #[cfg(feature = "controller")]
+    pub(crate) fn summary(&self, named: &[String]) -> KvSummary {
+        let (ids, indexes) = self.lanes_of(named);
+        self.summed(&ids, named, indexes)
+    }
+
+    /// The first step of [`Self::summary`]: the ids of the lanes that write an
+    /// index of a model `named` (of every lane where it names none) and the count
+    /// of those indexes, in one hold of the table's lock that allocates nothing.
+    /// A lane is matched by its index, not its name; the hold also grows with
+    /// `named`, which the caller bounds (a snapshot names 128 models at most).
+    #[cfg(feature = "controller")]
+    fn lanes_of(&self, named: &[String]) -> (Vec<WorkerId>, u32) {
+        let count = |indexes: usize| u32::try_from(indexes).unwrap_or(u32::MAX);
+        let mut ids = Vec::new();
+        let mut told = rustc_hash::FxHashSet::default();
+        told.reserve(named.len());
+        loop {
+            let table = self.table.lock();
+            let lanes = table.lanes.len();
+            if lanes > ids.capacity() {
+                // The room is made outside the hold, and the table read anew.
+                drop(table);
+                ids.reserve(lanes);
+                continue;
+            }
+            if named.is_empty() {
+                ids.extend(table.lanes.keys().copied());
+                return (ids, count(table.indexes.len()));
+            }
+            let indexes = named.iter().filter_map(|model| table.indexes.get(&**model));
+            told.extend(indexes.map(|model| Arc::as_ptr(&model.index)));
+            let lanes = table.lanes.iter();
+            let writes = lanes.filter(|(_, entry)| told.contains(&Arc::as_ptr(&entry.index)));
+            ids.extend(writes.map(|(id, _)| *id));
+            return (ids, count(told.len()));
+        }
+    }
+
+    /// The lane of `id` where its row is indexed under a model of `named`.
+    /// With `named` empty any model does. It is one hold of the table's
+    /// lock, as [`Self::lane`] takes it, and one name hashed under it.
+    #[cfg(feature = "controller")]
+    fn lane_under(
+        &self,
+        id: WorkerId,
+        named: &rustc_hash::FxHashSet<&str>,
+    ) -> Option<Arc<Mutex<Lane>>> {
+        let table = self.table.lock();
+        let entry = table.lanes.get(&id)?;
+        let told = named.is_empty() || named.contains(&*entry.model);
+        told.then(|| Arc::clone(&entry.lane))
+    }
+
+    /// Read one lane at a time under its own lock ([`Self::summary`]).
+    /// When models are named, [`Self::lane_under`] rechecks each match
+    /// because a restated row can change models without changing id.
+    #[cfg(feature = "controller")]
+    fn summed(&self, ids: &[WorkerId], named: &[String], indexes: u32) -> KvSummary {
+        let mut summary = KvSummary {
+            indexes,
+            ..KvSummary::default()
+        };
+        // The names once, ahead of every lock. With none named the set is
+        // empty and allocates nothing.
+        let named: rustc_hash::FxHashSet<&str> = named.iter().map(String::as_str).collect();
+        for id in ids {
+            let Some(lane) = self.lane_under(*id, &named) else {
+                continue;
+            };
+            let lane = lane.lock();
+            let Some(held) = &lane.held else {
+                continue;
+            };
+            let blocks = held.index.chain.worker_block_count(held.worker);
+            summary.blocks = summary
+                .blocks
+                .saturating_add(u64::try_from(blocks).unwrap_or(u64::MAX));
+            summary.lanes += 1;
+            if lane.heard {
+                let cursor = lane.cursor.view();
+                if cursor.replay_pending || cursor.degraded {
+                    summary.resyncing += 1;
+                } else {
+                    summary.live += 1;
+                }
+            }
+        }
+        summary
+    }
+}
+
+/// The indexes as an operator's snapshot sums them ([`KvTables::summary`]):
+/// five plain counts.
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct KvSummary {
+    /// The blocks the lanes told hold. A block two rows hold counts twice.
+    pub(crate) blocks: u64,
+    /// The lanes told: the worker rows that publish cache events. A rank of
+    /// a data-parallel engine is a row.
+    pub(crate) lanes: u32,
+    /// Heard lanes with no pending replay and no degradation. Resync clears
+    /// both flags, so a heard lane counts as live again.
+    pub(crate) live: u32,
+    /// Heard lanes awaiting replay or degraded by a gap or a partial
+    /// snapshot (`unknown_before`).
+    pub(crate) resyncing: u32,
+    /// The indexes told: one a model that a lane writes.
+    pub(crate) indexes: u32,
 }

@@ -18,6 +18,7 @@
 
 use std::{
     collections::{hash_map::Entry, HashMap, HashSet},
+    hash::Hash,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, PoisonError},
@@ -358,15 +359,10 @@ impl Drop for HostPin {
 
 /// The addresses `host` resolves to, through the system resolver, each once.
 async fn resolve(host: &str) -> Result<Vec<IpAddr>, MediaConnectorError> {
-    let mut addresses: Vec<IpAddr> = Vec::new();
-    for address in tokio::net::lookup_host((host, 0))
+    let answer = tokio::net::lookup_host((host, 0))
         .await
-        .map_err(|source| unresolvable(host, source))?
-    {
-        if !addresses.contains(&address.ip()) {
-            addresses.push(address.ip());
-        }
-    }
+        .map_err(|source| unresolvable(host, source))?;
+    let addresses = each_once(answer.map(|address| address.ip()));
     if addresses.is_empty() {
         return Err(unresolvable(
             host,
@@ -374,6 +370,31 @@ async fn resolve(host: &str) -> Result<Vec<IpAddr>, MediaConnectorError> {
         ));
     }
     Ok(addresses)
+}
+
+/// How many kept items [`each_once`] scans for the next one before a set
+/// tells it: the answer of a name is seldom longer.
+const SCAN_LIMIT: usize = 32;
+
+/// The distinct items of `items`, each once, in the order first seen. Up to
+/// [`SCAN_LIMIT`] kept items the next one is told by a scan of them; past
+/// that a set tells it, so the work stays linear in the items however many
+/// addresses a name server answers.
+fn each_once<T: Copy + Eq + Hash>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut kept: Vec<T> = Vec::new();
+    let mut seen: Option<HashSet<T>> = None;
+    for item in items {
+        let is_new = if kept.len() < SCAN_LIMIT {
+            !kept.contains(&item)
+        } else {
+            seen.get_or_insert_with(|| kept.iter().copied().collect())
+                .insert(item)
+        };
+        if is_new {
+            kept.push(item);
+        }
+    }
+    kept
 }
 
 fn unresolvable(host: &str, source: io::Error) -> MediaConnectorError {
@@ -385,7 +406,7 @@ fn unresolvable(host: &str, source: io::Error) -> MediaConnectorError {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{cell::Cell, hash::Hasher, str::FromStr};
 
     use super::*;
 
@@ -763,6 +784,88 @@ mod tests {
         assert!(
             matches!(&error, MediaConnectorError::UnresolvableHost { host: named, .. } if named == &host),
             "{error}"
+        );
+    }
+
+    /// The addresses of an answer are kept each once, in the order the
+    /// resolver gave them first, whether a scan or the set tells a repeat.
+    #[test]
+    fn each_address_of_an_answer_is_kept_once_in_the_order_first_seen() {
+        let mixed = [
+            "2001:db8::1",
+            "192.0.2.1",
+            "2001:db8::1",
+            "192.0.2.7",
+            "192.0.2.1",
+        ]
+        .map(ip);
+        assert_eq!(
+            each_once(mixed),
+            ["2001:db8::1", "192.0.2.1", "192.0.2.7"].map(ip)
+        );
+
+        let many: Vec<IpAddr> = (0..=u8::MAX)
+            .map(|last| IpAddr::from([192, 0, 2, last]))
+            .collect();
+        assert!(many.len() > SCAN_LIMIT);
+        assert_eq!(each_once(many.iter().chain(&many).copied()), many);
+    }
+
+    thread_local! {
+        /// How often the [`Counted`] keys of this thread were compared.
+        static COMPARES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A key that counts each compare with another.
+    #[derive(Clone, Copy)]
+    struct Counted(u32);
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            COMPARES.set(COMPARES.get() + 1);
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Counted {}
+
+    impl Hash for Counted {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.0.hash(state);
+        }
+    }
+
+    /// What `keys` come back as, and the compares that took.
+    fn counted(keys: impl IntoIterator<Item = u32>) -> (Vec<u32>, u64) {
+        COMPARES.set(0);
+        let kept = each_once(keys.into_iter().map(Counted));
+        let compares = COMPARES.get();
+        (kept.into_iter().map(|key| key.0).collect(), compares)
+    }
+
+    /// A short answer is told by a scan of the kept keys: a new key is held
+    /// against every kept one, a repeat against the kept ones up to its own.
+    #[test]
+    fn a_short_answer_is_told_by_a_scan_of_the_kept_keys() {
+        let (kept, compares) = counted([7, 9, 7, 4, 9]);
+        assert_eq!(kept, [7, 9, 4]);
+        // None for the first 7, one for 9, one to find 7 again, two for 4,
+        // two to find 9 again.
+        assert_eq!(compares, 6);
+    }
+
+    /// A long answer is told in a linear count of compares: 4,096 distinct
+    /// keys and the same keys once more take a few each, where a scan of the
+    /// kept keys alone would take 16,777,216.
+    #[test]
+    fn a_long_answer_is_told_in_a_linear_count_of_compares() {
+        const KEYS: u32 = 4096;
+        let (kept, compares) = counted((0..KEYS).chain(0..KEYS));
+        assert_eq!(kept, (0..KEYS).collect::<Vec<_>>());
+        let handed_in = 2 * u64::from(KEYS);
+        assert!(
+            compares <= 4 * handed_in,
+            "{compares} compares for {handed_in} keys"
         );
     }
 }

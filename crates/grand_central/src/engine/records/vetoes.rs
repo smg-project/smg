@@ -1,46 +1,19 @@
-//! A gateway's standing vetoes, written into the records of a decision
-//! that shows them to a plugin.
-//!
-//! A host that decides for many gateways hands one list's records to each
-//! of them. It states the asking gateway's standing vetoes beside the
-//! records: the places they hold back ([`Constraints::stalled`]) and those
-//! of them no rule lifts ([`Constraints::held`]). The crate's own stages
-//! read a record's bit and the mask beside it.
-//!
-//! A plugin is shown each record as the record's own fields, and no mask.
-//! The engine declines a profile that shows its rows to a plugin over rows
-//! that carry a mask beside them, under the stage name `written-rows`. So
-//! for such a profile the vetoes are written into the records
-//! ([`written`]), in the form of a row written for its decision: the
-//! stalled bit on each masked record, and the breaker bit beside it where
-//! the veto holds ([`Health`](crate::engine::view::Health)). The decision
-//! is then put to constraints that state no mask.
-//!
-//! The records are those the decision wrote for itself, in its thread's
-//! own buffer ([`PoolRecords::write`](super::PoolRecords::write)): no
-//! other decision reads them.
+//! Hosts can share a list across gateways by passing each gateway's standing vetoes as masks.
+//! Built-in stages read row bits and masks. Plugins see the fields of each row without the
+//! mask, so the engine declines profiles that show plugins masked rows under `written-rows`.
 
 use crate::engine::{
     framework::Engine,
     view::{Candidate, Constraints, Phase},
 };
 
-/// The constraints a decision of `phase` for `model` is put to over
-/// `rows`, every record of its list written for it, where its host states
-/// a standing veto beside them. Where the decision's profile shows its
-/// rows to a plugin ([`Engine::reads_for`]), the vetoes are written into
-/// `rows` and the constraints state no mask. That word carries a pair's
-/// side for a decode or an encode decision of a model that also pairs: a
-/// decode alone under a binding ahead of the pair's has its vetoes written
-/// where the pair's decode side shows its rows. Under any other profile
-/// `rows` stand as written and the constraints are `cx`'s own.
+/// Call only for standing vetoes, with all rows written for this decision in its thread's
+/// buffer. No other decision may read them. The plugin visibility flag from [`Engine::reads_for`]
+/// includes the pair side for decode or encode decisions on models that also pair.
 ///
-/// A record a hold stands on carries both bits, as the record of a worker
-/// whose breaker refuses execution does. A place past the list's end
-/// names no record.
-///
-/// Cold and out of line: a decision under no veto asks one test of its
-/// constraints and never comes here.
+/// If the flag is false, leave rows and constraints unchanged. Otherwise fold the masks
+/// into the rows and clear both masks from the returned constraints. A held veto cannot
+/// be lifted, so it sets both stalled and breaker bits. Ignore out-of-range places.
 #[cold]
 #[inline(never)]
 pub(crate) fn written<'a>(

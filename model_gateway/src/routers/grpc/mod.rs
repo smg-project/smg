@@ -6,22 +6,19 @@ use openai_protocol::chat::ChatCompletionRequest;
 use crate::routers::error;
 
 pub mod backend_client; // Polymorphism over gRPC vs ZMQ transports
-pub mod client; // Used by core/
+pub mod client;
 pub(crate) mod common;
 pub(crate) mod context;
-pub(crate) mod harmony;
 pub(crate) mod mode;
 pub(crate) mod multimodal;
 pub(crate) mod pipeline;
 pub(crate) mod proto_wrapper;
-/// The dispatch tickets' benchmark seam: what `benches/dispatch_tickets.rs` drives,
-/// compiled for the crate's test targets only.
+/// Benchmark entry point for `dispatch_tickets`.
 #[cfg(any(test, feature = "test-util"))]
 pub use proto_wrapper::dispatch_ticket_life;
 pub(crate) mod regular;
-pub(crate) mod router; // Used by routers/factory
+pub(crate) mod router;
 pub(crate) mod sequential_pd;
-pub(crate) mod sglang_epd;
 pub(crate) mod spec;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/test_engine.rs"]
@@ -31,27 +28,30 @@ pub(crate) mod test_engine;
 pub(crate) mod testing;
 #[cfg(any(test, feature = "test-util"))]
 pub mod tokenizer_cache;
-pub mod utils; // Used by routers/http and bindings/golang
-/// The stream state machines' benchmark seams: what `benches/stream_state_machines.rs`,
-/// `benches/forced_call_stream.rs` and `benches/symphony_messages_stream.rs` drive, compiled
-/// for the crate's test targets only.
+pub mod utils;
+/// Benchmark entry points for `stream_state_machines`, `forced_call_stream` and
+/// `symphony_messages_stream`.
 #[cfg(any(test, feature = "test-util"))]
 pub use regular::streaming::bench::{EngineScript, ForcedChat, StreamBench};
 pub(crate) mod wire;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/worker_identity_tests/mod.rs"]
 mod worker_identity_tests;
-/// The worker selection stage's benchmark seam: what
-/// `benches/policy_selection.rs` drives for the stage's own placements,
-/// compiled for the crate's test targets only.
+/// `policy_selection` benchmarks the stage's own placements here.
 #[cfg(any(test, feature = "test-util"))]
 pub use common::stages::SelectionBench;
 pub mod zmq_client; // ZMQ backend adapter behind the vLLM client surface
 
-// Re-export for convenience
-pub use harmony::detector::is_harmony_card;
 pub use multimodal::worker as worker_media;
 pub use proto_wrapper::{MultimodalData, TensorBytes};
+
+/// Python and serving use Symphony's Harmony rule for checkpoint `config.json` and worker cards.
+/// It matches architecture `GptOssForCausalLM`, Hugging Face model type `gpt_oss`, or
+/// `gpt-oss` anywhere in the ID (ASCII case insensitive).
+pub fn is_harmony_card(architectures: &[String], hf_model_type: Option<&str>, id: &str) -> bool {
+    symphony::formats::table_for_card(architectures, hf_model_type, id)
+        == Some(symphony::formats::Table::GptOss)
+}
 
 fn validate_text_only_output(request: &ChatCompletionRequest) -> Result<(), Box<Response>> {
     match text_only_output_refusal(request) {
@@ -60,9 +60,8 @@ fn validate_text_only_output(request: &ChatCompletionRequest) -> Result<(), Box<
     }
 }
 
-/// The refusal (error code and message) of a chat request that asks for
-/// output other than text, which the gRPC backend does not produce. `pub` so
-/// that the Python binding's chat rendering refuses what serving refuses.
+/// Return the code and message for non-text output, which the gRPC backend cannot produce.
+/// Python chat rendering uses this check to reject the same requests as serving.
 pub fn text_only_output_refusal(request: &ChatCompletionRequest) -> Option<(&'static str, String)> {
     if request.return_audio == Some(true) {
         return Some((
@@ -85,26 +84,19 @@ pub fn text_only_output_refusal(request: &ChatCompletionRequest) -> Option<(&'st
     ))
 }
 
-/// Processed chat messages ready for gRPC generation.
-///
-/// The multimodal intermediate lives on `ProcessingState`, not here.
+/// Reasoning decisions follow the rendered `ChatTemplateOutput` flags. A renderer with its
+/// own encoder writes the generation header even when the request asks to omit it.
+/// The multimodal intermediate lives on `ProcessingState`.
 #[derive(Debug)]
 pub struct ProcessedMessages {
     pub text: String,
     /// Rendered prompt tokens the provider does not bill.
     pub unbilled_prompt_tokens: u32,
-    /// The prompt continues the trailing assistant message instead of
-    /// following a generation prompt (see
-    /// `ChatTemplateOutput::continued_final_message`): what the reasoning
-    /// decisions follow, since a template that cannot continue the message
-    /// appends its text after the generation prompt.
+    /// True if the prompt continues the final assistant message. A template that cannot
+    /// continue it appends its text after the generation prompt instead.
     pub continued_final_message: bool,
-    /// The prompt is rendered for generation, with the renderer's generation
-    /// header after the last turn (`ChatTemplateOutput::generation_prompt`):
-    /// false when the request asked for none and the renderer honoured it,
-    /// and when the final message was continued. What the reasoning
-    /// decisions follow, since a renderer with an encoder of its own writes
-    /// the header whatever the request asked, as the engines' own encoders do.
+    /// The renderer added a generation header after the last turn. False for a continued
+    /// message or when the renderer honored a request to omit the header.
     pub generation_prompt: bool,
 }
 

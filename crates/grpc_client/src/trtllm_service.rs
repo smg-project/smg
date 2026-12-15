@@ -2,7 +2,7 @@ use std::{collections::HashMap, future::Future, pin::Pin};
 
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
+    messages::CreateMessageRequest,
 };
 use tonic::Request;
 use tracing::{debug, warn};
@@ -167,7 +167,7 @@ impl TrtllmServiceClient {
             max_tokens,
             streaming: body.stream,
             stop,
-            stop_token_ids: vec![],
+            stop_token_ids: body.stop_token_ids.clone().unwrap_or_default(),
             ignore_eos: body.ignore_eos,
             guided_decoding,
             multimodal_input,
@@ -240,57 +240,6 @@ impl TrtllmServiceClient {
             guided_decoding,
             multimodal_input: None,
             include_stop_token_in_output: plain.no_stop_trim,
-            ..Default::default()
-        };
-
-        Ok(grpc_request)
-    }
-
-    /// Build a GenerateRequest from ResponsesRequest (OpenAI Responses API)
-    #[expect(
-        clippy::unused_self,
-        reason = "method receiver kept for consistent public API"
-    )]
-    pub fn build_generate_request_from_responses(
-        &self,
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        let sampling_config = Self::build_sampling_config_from_responses(body);
-        let output_config = proto::OutputConfig {
-            logprobs: body.top_logprobs.map(|v| v as i32),
-            prompt_logprobs: None,
-            return_context_logits: false,
-            return_generation_logits: false,
-            exclude_input_from_output: true,
-            return_encoder_output: false,
-            return_perf_metrics: false,
-        };
-
-        let guided_decoding = Self::build_guided_decoding_from_responses(constraint)?;
-
-        let max_tokens = body.max_output_tokens.unwrap_or(2048);
-
-        let grpc_request = proto::GenerateRequest {
-            request_id,
-            tokenized: Some(proto::TokenizedInput {
-                original_text: processed_text,
-                input_token_ids: token_ids,
-                query_token_ids: vec![],
-            }),
-            sampling_config: Some(sampling_config),
-            output_config: Some(output_config),
-            max_tokens,
-            streaming: body.stream.unwrap_or(false),
-            stop: stop_strings(body.stop.as_ref()),
-            stop_token_ids: vec![],
-            ignore_eos: false,
-            guided_decoding,
-            multimodal_input: None,
-            include_stop_token_in_output: false,
             ..Default::default()
         };
 
@@ -399,32 +348,6 @@ impl TrtllmServiceClient {
         }
 
         Ok(guided)
-    }
-
-    /// Build SamplingConfig from ResponsesRequest
-    fn build_sampling_config_from_responses(request: &ResponsesRequest) -> proto::SamplingConfig {
-        proto::SamplingConfig {
-            beam_width: 1,
-            num_return_sequences: 1,
-            top_k: (request.top_k >= 0).then_some(request.top_k),
-            top_p: Some(request.top_p.unwrap_or(1.0)),
-            top_p_min: None,
-            top_p_reset_ids: None,
-            top_p_decay: None,
-            seed: None,
-            temperature: Some(request.temperature.unwrap_or(1.0)),
-            min_tokens: None,
-            beam_search_diversity_rate: None,
-            repetition_penalty: Some(request.repetition_penalty),
-            presence_penalty: request.presence_penalty,
-            frequency_penalty: request.frequency_penalty,
-            prompt_ignore_length: None,
-            length_penalty: None,
-            early_stopping: None,
-            no_repeat_ngram_size: None,
-            min_p: (request.min_p != 0.0).then_some(request.min_p),
-            beam_width_array: vec![],
-        }
     }
 
     /// Build GuidedDecodingParams from ResponsesRequest constraint
@@ -898,6 +821,31 @@ mod tests {
         assert_eq!(request.stop_token_ids, vec![1, 2]);
     }
 
+    /// A chat request's `stop_token_ids` reach the engine request, as a completion
+    /// request's do; a chat request without them sends none.
+    #[test]
+    fn chat_stop_token_ids_reach_the_request() {
+        let stop_token_ids_of = |stop_token_ids: Option<Vec<u32>>| {
+            let body: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "stop_token_ids": stop_token_ids
+            }))
+            .expect("a chat request");
+            TrtllmServiceClient::build_generate_request_from_chat_parts(
+                "r".into(),
+                &body,
+                "hi".into(),
+                vec![3],
+                None,
+                OutputConstraint::default(),
+            )
+            .expect("built")
+            .stop_token_ids
+        };
+        assert_eq!(stop_token_ids_of(Some(vec![1, 2])), vec![1, 2]);
+        assert_eq!(stop_token_ids_of(None), Vec::<u32>::new());
+    }
+
     /// A chat request's `min_tokens` reaches the sampling config, as a
     /// completion request's does; a request without one leaves it unset.
     #[test]
@@ -1086,79 +1034,6 @@ mod tests {
         assert_eq!(config.temperature, None);
         assert_eq!(config.top_p, None);
         assert_eq!(config.top_k, None);
-    }
-
-    #[test]
-    fn test_responses_sampling_config_is_passed_through() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        let request = ResponsesRequest {
-            top_k: 40,
-            min_p: 0.05,
-            repetition_penalty: 1.2,
-            frequency_penalty: Some(0.3),
-            presence_penalty: Some(-0.4),
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_output_tokens: Some(128),
-            ..Default::default()
-        };
-
-        let cfg = TrtllmServiceClient::build_sampling_config_from_responses(&request);
-
-        assert_eq!(cfg.top_k, Some(40));
-        assert_eq!(cfg.min_p, Some(0.05));
-        assert_eq!(cfg.repetition_penalty, Some(1.2));
-        assert_eq!(cfg.frequency_penalty, Some(0.3));
-        assert_eq!(cfg.presence_penalty, Some(-0.4));
-
-        // Default top_k (-1) maps to None, letting TRT-LLM use its own default.
-        let disabled = ResponsesRequest {
-            top_k: -1,
-            ..Default::default()
-        };
-        let disabled_cfg = TrtllmServiceClient::build_sampling_config_from_responses(&disabled);
-        assert_eq!(disabled_cfg.top_k, None);
-        // Default min_p (0.0) maps to None for the same reason.
-        assert_eq!(disabled_cfg.min_p, None);
-    }
-
-    #[tokio::test]
-    async fn a_responses_request_s_stop_sequences_reach_the_engine_request() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        // A client over a lazy channel nothing listens on (made under the
-        // runtime a channel needs): the builders dial nothing.
-        let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
-            .expect("a channel to nowhere");
-        let client = TrtllmServiceClient {
-            client: proto::trtllm_service_client::TrtllmServiceClient::new(channel.clone()),
-            trace_injector: std::sync::Arc::new(crate::NoopTraceInjector),
-            channel,
-        };
-        let build = |request: &ResponsesRequest| {
-            client
-                .build_generate_request_from_responses(
-                    "r".to_string(),
-                    request,
-                    String::new(),
-                    vec![1],
-                    None,
-                )
-                .expect("build request")
-        };
-
-        // The string form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(openai_protocol::common::StringOrArray::String(
-                "STOP".to_string(),
-            )),
-            ..Default::default()
-        };
-        assert_eq!(build(&request).stop, vec!["STOP"]);
-
-        // A request without `stop` leaves the list empty.
-        assert!(build(&ResponsesRequest::default()).stop.is_empty());
     }
 
     #[tokio::test]

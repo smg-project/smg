@@ -15,7 +15,7 @@ use serde::{
 };
 
 use super::{
-    keyed_once, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
+    keyed_once, PolicySpec, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
     SIGNAL_NAME_PATTERN, TYPED_PICKERS,
 };
 use crate::stages::{
@@ -92,14 +92,26 @@ pub enum AffinitySource {
     Index,
     /// The record of the prefixes sent alone.
     Predictor,
-    /// Each worker by what it has: its cache events where it publishes
-    /// them, and the prefixes sent to it where it does not. That is for a
+    /// Each worker by what is held of it: its cache events where the
+    /// model's index holds a block for it, and the prefixes sent to it
+    /// where the index holds none. That is for a
     /// request no placement map names: under a hash index a single request
-    /// whose host lends its map is named by that map alone. Of the others,
-    /// a request hashed by its text reads the prefixes sent to every
+    /// whose host lends its map can be named by that map alone. Of the
+    /// others, a request hashed by its text can read the prefixes sent to every
     /// worker, since cache events are token blocks, and a single request
-    /// of token ids under a model whose index holds a block is read from
-    /// the index alone.
+    /// of token ids under a model whose index holds a block can be read from
+    /// the index alone. A request whose host names its holders itself is
+    /// read by that naming alone, and by no map.
+    /// Under an index of the kind `tree`, the in-process engine reads its
+    /// own record of sent prefixes for a single request only where the
+    /// request's profile is handed a whole column. Where it names any
+    /// other single request its rows, it names sent prefixes only from a
+    /// tree its host lends, by the entry the host names for the request:
+    /// with no tree lent, or no entry named, it names none. A side of a
+    /// pair is read worker by worker, as the first sentence says, unless
+    /// it is decided inside a token tree its host lends for the side's
+    /// phase: that tree then names the side's holders, and the record of
+    /// sent prefixes is neither read nor written for the side.
     #[default]
     Merged,
 }
@@ -120,7 +132,13 @@ pub struct SpillParams {
     /// The gate's floor from the held prefix, in tokens (default 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_margin_tokens: Option<u32>,
-    /// Credit a hit with its uncached remainder only (default false).
+    /// Count a send to a worker that holds the request's head at the
+    /// prompt it has left to prefill (default false). The profile's tally
+    /// of sends counts the send's tokens less the tokens its decision says
+    /// the worker holds, never under the mean prefill of the profile's
+    /// `least-load` and never over the whole prompt. A decode's send, a
+    /// send that states no size and a send whose decision states no
+    /// holding count whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncached_credit: Option<bool>,
 }
@@ -140,21 +158,41 @@ pub struct PrefixAffinityParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub threshold: Option<f32>,
-    /// The decay of the overlap by the candidate's waiting backlog; at or
-    /// above zero (default 0, off).
+    /// The decay of a holder's match by its waiting backlog; at or above
+    /// zero (default 0, off). The match is divided by `1 + decay * x`:
+    /// `x` is the holder's waiting uncached tokens above the least among
+    /// the holders that report, in blocks, over the request's blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0))]
     pub decay: Option<f32>,
+    /// The temperature of the draw among the workers that hold a part of
+    /// the request's prefix; at or above zero (default 0, off). A holder
+    /// weighs `exp((held - deepest) / (spread * temperature))` by the
+    /// blocks it holds: the spread is the deepest match less the
+    /// shallowest. The holder drawn names the match that leads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub temperature: Option<f32>,
     /// Where placements come from (default `merged`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AffinitySource>,
-    /// How long an optimistic dispatch booking lives before the engine
-    /// reports it, in milliseconds (default 0, off).
+    /// How long a request the profile sent names its worker as a holder
+    /// of the request's prefix before the engine reports the blocks, in
+    /// milliseconds (default 0, off). Read under `source: merged` and a
+    /// tree index, for a model whose index of cache events holds a block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounting_ttl_ms: Option<u64>,
     /// The spill gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill: Option<SpillParams>,
+    /// Score runner-up prefix holders proportionally between `0.5` and `1.0`
+    /// (`0.5 + 0.5 * matched / best`) instead of collapsing all non-deepest
+    /// holders to `0.5` (default `false`). Under a `decay`, scores by decayed
+    /// standing over the leading standing (`0.5 + 0.5 * stands / lead`), so a
+    /// deepest holder with more backlog also scores in `(0.5, 1.0)`. Cannot be
+    /// enabled with `temperature` above zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proportional: Option<bool>,
 }
 
 impl Default for PrefixAffinityParams {
@@ -163,9 +201,24 @@ impl Default for PrefixAffinityParams {
             weight: 1.0,
             threshold: None,
             decay: None,
+            temperature: None,
             source: None,
             accounting_ttl_ms: None,
             spill: None,
+            proportional: None,
+        }
+    }
+}
+
+impl PrefixAffinityParams {
+    /// The accounting time the stage reads, in milliseconds: the one it
+    /// writes, where its source reads sent prefixes beside cache events
+    /// (`merged`). Zero under any other source: a stage that reads one of
+    /// the two alone has no use of a time.
+    pub(crate) fn accounting_time(&self) -> u64 {
+        match self.source.unwrap_or_default() {
+            AffinitySource::Merged => self.accounting_ttl_ms.unwrap_or(0),
+            AffinitySource::Index | AffinitySource::Predictor => 0,
         }
     }
 }
@@ -206,8 +259,12 @@ impl Default for KvPressureParams {
 }
 
 /// The warm-up slice: the share of misses offered to workers whose index is
-/// still thin. A single request warms nobody while the model's index of
-/// cache events holds no block.
+/// still thin. The in-process engine names a single request no warming
+/// worker while the model's index of cache events holds no block, nor
+/// under an index of the kind `tree` where `prefix-affinity` reads sent
+/// prefixes alone and no stage reads the index's holders. A profile that
+/// is handed a whole column is ruled by its column in both cases, and a
+/// host that names a request's rows itself is read as it names them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -341,7 +398,11 @@ pub struct ConsistentHashParams {
     /// the request's caller lends its ring no block is read: the request
     /// is keyed at the token, at each boundary it reaches or else at the
     /// depth, a shorter request whole, and a text at four characters a
-    /// token. A routing key the request's own id handed (a `rid` source)
+    /// token. The check of a host whose catalog says it lends its ring
+    /// holds the depth and each of the view's boundaries under such a ring
+    /// to no block where that ring places the profile: every ring of the
+    /// profile is cut at this one depth, and no binding names the profile as
+    /// a shadow. A routing key the request's own id handed (a `rid` source)
     /// leads no prompt under this form: it names the session alone, and
     /// the request is keyed by its prefix as one with no routing key. A
     /// gateway's frame states to a controller where the key came from.
@@ -354,6 +415,27 @@ pub struct ConsistentHashParams {
     /// The bounded-load rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounded_load: Option<BoundedLoadParams>,
+    /// While a `single` binding steers (`shed_when_all_vetoed: false`) among regular
+    /// workers, let a session key bypass `not-overloaded` for the whole ring walk.
+    /// The owner is the first worker the key maps to. It can take the request even
+    /// after reaching a load threshold. If it is down, an overloaded successor can
+    /// win ahead of a free worker. Session keys come from a configured header,
+    /// request ID (`rid`) or issued session ID. Client keys do not qualify.
+    /// Only a lone ring without `prefix_tokens` or `bounded_load` under bare
+    /// `best` accepts `true`. In `smg.policy/v1` that ring defaults to `true`.
+    /// All others default to `false`, which keeps the overload filter in effect.
+    // An audit must preserve an explicit false so older readers reject the document.
+    #[serde(
+        default,
+        deserialize_with = "bool_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub session_key_keeps_overloaded_owner: Option<bool>,
+}
+
+fn bool_if_present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
 }
 
 impl Default for ConsistentHashParams {
@@ -362,6 +444,64 @@ impl Default for ConsistentHashParams {
             weight: 1.0,
             prefix_tokens: None,
             bounded_load: None,
+            session_key_keeps_overloaded_owner: None,
+        }
+    }
+}
+
+impl ConsistentHashParams {
+    /// An omitted v1 setting must give the same pick on either side of a failover.
+    pub(super) fn keeps_overloaded_owner(
+        &self,
+        scorers: usize,
+        pick: &PickSpec,
+    ) -> Result<bool, &'static str> {
+        let reason = if self.prefix_tokens.is_some() {
+            "valid with prefix_tokens"
+        } else if self.bounded_load.is_some() {
+            "valid with bounded_load"
+        } else if scorers != 1 {
+            "valid alongside another scorer"
+        } else if pick.name() != "best" {
+            "valid under a picker other than best"
+        } else if !matches!(pick, PickSpec::Name(_)) {
+            "valid with parameters on best"
+        } else {
+            return Ok(self.session_key_keeps_overloaded_owner.unwrap_or(true));
+        };
+        match self.session_key_keeps_overloaded_owner {
+            Some(true) => Err(reason),
+            Some(false) | None => Ok(false),
+        }
+    }
+}
+
+impl PolicySpec {
+    /// Compare settings in the saved ring's spelling so the supplied policy keeps its digest.
+    pub(in crate::document) fn match_saved_ring_defaults(&mut self, given: &Self) {
+        for (name, profile) in &mut self.profiles {
+            let Some(saved) = given.profiles.get(name) else {
+                continue;
+            };
+            let ([printed], [written]) = (&mut profile.score[..], &saved.score[..]) else {
+                continue;
+            };
+            let mut ring = match written {
+                ScoreSpec::Name(name) if name == "consistent-hash" => {
+                    ConsistentHashParams::default()
+                }
+                ScoreSpec::Params(ScoreStage::ConsistentHash(params)) => params.clone(),
+                _ => continue,
+            };
+            if ring.session_key_keeps_overloaded_owner.is_some()
+                || ring.keeps_overloaded_owner(1, &saved.pick) != Ok(true)
+            {
+                continue;
+            }
+            ring.session_key_keeps_overloaded_owner = Some(true);
+            if *printed == ScoreSpec::Params(ScoreStage::ConsistentHash(ring)) {
+                printed.clone_from(written);
+            }
         }
     }
 }
@@ -577,8 +717,12 @@ pub struct BestParams {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct BestWithTemperatureParams {
-    /// The softmax temperature over the combined scores; at or above zero,
-    /// 0 picks the best.
+    /// The temperature of the draw by score. A row weighs
+    /// `exp((score - best) / (spread * temperature))`: the spread is the
+    /// best combined score less the lowest. At or above zero; 0 picks as
+    /// the `best` picker does. The draw covers every row: a
+    /// `prefix-affinity` scorer's own `temperature` draws among the
+    /// workers that hold the request's prefix.
     #[schemars(range(min = 0.0))]
     pub temperature: f32,
 }
@@ -691,12 +835,13 @@ impl From<FilterStage> for FilterSpec {
 }
 
 /// A built-in filter with its parameters, keyed by the filter's name:
-/// `{ has-room: { used, capacity } }`. One key per entry.
+/// `{ has-room: { used, capacity_per_worker } }`. One key per entry.
 #[derive(Clone, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum FilterStage {
     HasRoom(HasRoomParams),
+    HasCapacity(HasCapacityParams),
 }
 
 impl FilterStage {
@@ -704,19 +849,54 @@ impl FilterStage {
     pub fn name(&self) -> &'static str {
         match self {
             Self::HasRoom(_) => HasRoomRule::NAME,
+            Self::HasCapacity(_) => HAS_CAPACITY,
+        }
+    }
+
+    /// Whether the stage is `has-capacity` and says that a pool its limits
+    /// close on every worker is refused: `None` where it says nothing.
+    pub(crate) fn refuses_when_all_overloaded(&self) -> Option<bool> {
+        match self {
+            Self::HasCapacity(p) => p.refuse_when_all_overloaded,
+            Self::HasRoom(_) => None,
         }
     }
 }
 
+/// The name of the filter that keeps a worker under its role limits.
+const HAS_CAPACITY: &str = "has-capacity";
+
+/// `has-capacity` with what its profile does where the filter refuses
+/// every worker it may take on overload. Written bare, it leaves that to
+/// the binding's other profiles and its overload block.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct HasCapacityParams {
+    /// Return HTTP 503 when the load limits of their role close every
+    /// worker the profile may take. Left out, the binding's other profiles
+    /// and its overload block decide. False, the profile's own scorers and
+    /// picker choose among them, and no other profile of the binding may
+    /// say true.
+    #[serde(
+        default,
+        deserialize_with = "bool_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub refuse_when_all_overloaded: Option<bool>,
+}
+
 /// `has-room` by a rule: a worker has room where what it holds is at most
-/// its capacity less the headroom, `used <= (1 - headroom) * capacity`.
+/// its capacity less the headroom,
+/// `used <= (1 - headroom) * capacity_per_worker`.
 /// The filter stays soft: where no worker has room, every worker stands.
 /// Written bare, `has-room` reads the bit its host sets. A null under the
 /// name, the slip of a bare name written with a colon, is refused with
 /// both forms named, whichever reader takes the document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[serde(expecting = "a rule with `used` and `capacity`, or the bare name `has-room`")]
+#[serde(expecting = "a rule with `used` and `capacity_per_worker`, or the bare name `has-room`")]
 #[non_exhaustive]
 pub struct HasRoomParams {
     /// What a worker holds: field names and their coefficients, summed. At
@@ -746,14 +926,23 @@ pub struct HasRoomParams {
         }
     ))]
     pub used: BTreeMap<String, f64>,
-    /// What a worker can hold, in the units of `used`: a number, or a
-    /// signal the document declares. A worker whose capacity reads zero or
-    /// less has no room.
-    pub capacity: Capacity,
+    /// What one worker can hold, in the units of `used`: a number above
+    /// zero, or a signal the document declares, written `signal.<name>`. A
+    /// worker whose capacity reads zero or less has no room. A rule that
+    /// leaves the word out is refused. An admission's load limit writes
+    /// the same two forms in its `limit`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Capacity")]
+    pub capacity_per_worker: Option<Capacity>,
     /// The share of the capacity kept free: from 0 to under 1.
     #[serde(default)]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub headroom: f64,
+    /// The word left the rule: it is written `capacity_per_worker`. A rule
+    /// that still writes it is refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) capacity: Option<super::Written>,
 }
 
 /// The schema's pattern of a signal's name as a sum writes it: the
@@ -777,13 +966,16 @@ fn room_fields() -> Vec<&'static str> {
 }
 
 /// What a worker can hold: a number above zero in the units of `used`, or
-/// the name of a signal that holds one, written `signal.<name>`. No field
-/// of this build holds a capacity, so any other name is read and refused.
+/// the name of a value that holds one. A declared signal is such a value,
+/// written `signal.<name>`. So is the worker's own running window,
+/// `load.max_running`, as the `limit` of an admission's load limit and
+/// nowhere else. Any other name is read and refused.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Capacity {
     Fixed(f64),
-    /// A name as the document writes it: a declared signal's.
+    /// A name as the document writes it: a declared signal's, or
+    /// `load.max_running` under an admission's load limit.
     Field(String),
 }
 
@@ -804,7 +996,10 @@ impl<'de> Deserialize<'de> for Capacity {
             type Value = Capacity;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a number, or a declared signal written signal.<name>")
+                f.write_str(
+                    "a number, a declared signal written signal.<name>, or load.max_running \
+                     under a load limit",
+                )
             }
 
             fn visit_f64<E: de::Error>(self, capacity: f64) -> Result<Capacity, E> {
@@ -929,6 +1124,7 @@ impl Serialize for FilterSpec {
                 let mut map = serializer.serialize_map(Some(1))?;
                 match stage {
                     FilterStage::HasRoom(p) => map.serialize_entry(stage.name(), p)?,
+                    FilterStage::HasCapacity(p) => map.serialize_entry(stage.name(), p)?,
                 }
                 map.end()
             }
@@ -1078,6 +1274,33 @@ impl<'de> Deserialize<'de> for Written {
     }
 }
 
+/// The parts of a rule written as a list, in their order: `used`,
+/// `capacity_per_worker`, `headroom`.
+const LISTED_PARTS: usize = 3;
+
+/// A list read up to its first `left` entries. What stands behind them is
+/// left to the reader that hands the list over: it refuses a longer list
+/// in its own words.
+struct Listed<A> {
+    list: A,
+    left: usize,
+}
+
+impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Listed<A> {
+    type Error = A::Error;
+
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, A::Error> {
+        let Some(left) = self.left.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.left = left;
+        self.list.next_element_seed(seed)
+    }
+}
+
 /// What a document wrote under `has-room`: the rule. A null there is the
 /// slip of a bare name written with a colon, and it is refused here with
 /// both forms named, ahead of the rule's own read: a reader that takes a
@@ -1094,7 +1317,9 @@ impl<'de> Deserialize<'de> for RoomRule {
             type Value = RoomRule;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a rule with `used` and `capacity`, or the bare name `has-room`")
+                f.write_str(
+                    "a rule with `used` and `capacity_per_worker`, or the bare name `has-room`",
+                )
             }
 
             // A null, in the words of a reader that hands the rule one.
@@ -1110,9 +1335,15 @@ impl<'de> Deserialize<'de> for RoomRule {
                     .map(RoomRule)
             }
 
-            // The rule's own read takes its parts as a list too.
+            // The rule's own read takes its parts as a list too, and no
+            // entry behind them: the record's last field is the word that
+            // left the rule, and a list never wrote it.
             fn visit_seq<A: SeqAccess<'de>>(self, rule: A) -> Result<RoomRule, A::Error> {
-                HasRoomParams::deserialize(de::value::SeqAccessDeserializer::new(rule))
+                let parts = Listed {
+                    list: rule,
+                    left: LISTED_PARTS,
+                };
+                HasRoomParams::deserialize(de::value::SeqAccessDeserializer::new(parts))
                     .map(RoomRule)
             }
         }
@@ -1150,6 +1381,8 @@ impl<'de> Deserialize<'de> for FilterSpec {
                 let entry = if name == HasRoomRule::NAME {
                     let RoomRule(rule) = map.next_value()?;
                     FilterSpec::Params(FilterStage::HasRoom(rule))
+                } else if name == HAS_CAPACITY {
+                    FilterSpec::Params(FilterStage::HasCapacity(map.next_value()?))
                 } else {
                     let Written(written) = map.next_value()?;
                     FilterSpec::Added { name, written }
@@ -1184,7 +1417,7 @@ impl JsonSchema for FilterSpec {
                     "type": "object",
                     "minProperties": 1,
                     "maxProperties": 1,
-                    "propertyNames": { "not": { "const": HasRoomRule::NAME } },
+                    "propertyNames": { "not": { "enum": [HasRoomRule::NAME, HAS_CAPACITY] } },
                     "additionalProperties": { "type": "object" }
                 }
             ]

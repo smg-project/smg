@@ -1,5 +1,5 @@
 //! The bounded view: the per-decision, handle-free picture of one request and
-//! its candidates (design 4.1). Built once per decision by the host into a
+//! its candidates (design 5.3, 5.4). Built once per decision by the host into a
 //! reused buffer; every row is `Copy`, and nothing here reaches back into the
 //! host. The names are the wire's: a candidate on the wire is this row with
 //! its affinity facts and without its position and sample instant, a request
@@ -63,21 +63,23 @@ impl From<smg_worker::worker::WorkerType> for Role {
 }
 
 impl crate::engine::Demands {
-    /// What a worker of `role`'s pool is held to: the request's demands,
-    /// less its completion's bound and the way its constraint was decided
-    /// for a prefill worker. A prefill runs the input: the decode beside it
-    /// holds the budget and generates the tokens a constraint holds. The
-    /// door reads a request's demands through this where it judges rows:
-    /// the role is the door's to know.
+    /// The demands on this role. A prefill runs the input, leaving the
+    /// completion budget and constraint to the decode, and alone is held to
+    /// the prefill's vision.
     #[must_use]
     pub const fn held_by(self, role: Role) -> Self {
         match role {
             Role::Prefill => Self {
                 output_window: 0,
                 decoding: 0,
+                vision: self.vision || self.prefill_vision,
+                prefill_vision: false,
                 ..self
             },
-            Role::Single | Role::Decode | Role::Encode => self,
+            Role::Single | Role::Decode | Role::Encode => Self {
+                prefill_vision: false,
+                ..self
+            },
         }
     }
 }
@@ -200,9 +202,14 @@ pub enum SignalSource {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OverloadRegime {
+    /// The overload veto refuses no usable worker of the pool. Also what a
+    /// host that reads no regime hands.
     #[default]
     None,
+    /// The overload veto refuses some of the pool's usable workers.
     Partial,
+    /// The overload veto refuses every usable worker of the pool, or the
+    /// pool holds none.
     Saturated,
 }
 
@@ -517,8 +524,9 @@ impl Session {
         std::str::from_utf8(buffer).unwrap_or_default()
     }
 
-    /// A session from the scoped value a lease carries on the wire.
-    #[cfg(any(test, feature = "client"))]
+    /// A session from the scoped value the wire carries: a lease's, and a
+    /// key a snapshot's request asks.
+    #[cfg(any(test, feature = "follower", feature = "controller"))]
     pub(crate) const fn from_raw(value: u64) -> Self {
         Self(value)
     }
@@ -573,7 +581,10 @@ pub struct AffinityRows<'a> {
     /// The pool's warming rows, ascending, by the warm-up stage's rule as
     /// the host applied it: the thin whatever the fleet's age, else the
     /// young unless every row is young. The in-process engine names none
-    /// while the model's index of cache events holds no block.
+    /// while the model's index of cache events holds no block, and none
+    /// under a tree index for a profile that reads its holders in a tree
+    /// alone: a scorer of it reads sent prefixes, and no stage of it reads
+    /// a request's holders from the cache events.
     pub warming: &'a [u32],
     /// The warming rows are the thin.
     pub thin: bool,
@@ -591,6 +602,31 @@ pub struct AffinityRows<'a> {
     /// as the classic policy divides a tree's match, and holds every row
     /// named a holder alike.
     pub tree: Option<TreeMatch>,
+    /// What the host says of the cap on the holders it names ([`Cap`]):
+    /// nothing for a naming that stands as made, which every naming of a
+    /// host outside this crate is. The in-process engine alone says more.
+    pub(crate) cap: Cap,
+}
+
+/// What a host says of the cap on the holders it names
+/// ([`AffinityRows::cap`]): the sample it capped them at. Holders that the
+/// pass refuses may hide a holder it would take behind a naming that fills
+/// the cap, so a host that can name past them asks to be asked again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Cap {
+    /// Nothing: the naming stands as made, and its decision is asked once.
+    #[default]
+    Unsaid,
+    /// The naming fills the cap, and the pass's test was asked of none of
+    /// its holders: a decision whose filters keep none of them is not made
+    /// ([`AffinityRows::asks_again`]).
+    Filled,
+    /// The naming follows an answer to ask again: the host read past the
+    /// cap where the pass's test said so. It stands as made, and its
+    /// decision takes up the draw that the answer left
+    /// ([`AffinityRows::asked_again`]).
+    #[cfg(feature = "in-process")]
+    ReadPast,
 }
 
 /// The match of a tree a host lends, where it named a decision's rows
@@ -598,10 +634,16 @@ pub struct AffinityRows<'a> {
 /// workers its match found, and the request's size. Both are counted in the
 /// tree's own unit, a host's marker in neither. A reader tells the unit by
 /// the request ([`RequestFacts::hash_kind`]): tokens for a request hashed
-/// by its token ids, which its host's token tree matched, and characters
+/// by its token ids, which its host's token tree matched, and UTF-8 bytes
 /// for a request hashed by its text, which its string tree matched. No
 /// count is rounded to a block: a match that ends inside a block is larger
 /// than its whole blocks say.
+///
+/// A host that holds no text names a request hashed by its text in its
+/// token tree, by the hashes of its windows, as a controller does. That
+/// match states UTF-8 bytes as well. Under such a host both counts are of
+/// the hashed head its entry names: whole windows, and no more of the
+/// request than its host hashed.
 ///
 /// A placement map a host lends names its rows by the same record: the
 /// head of the request whose live holders are named, and the request's
@@ -613,7 +655,7 @@ pub struct AffinityRows<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TreeMatch {
-    /// The request's leading tokens, or characters, the tree holds.
+    /// The request's leading tokens, or UTF-8 bytes, the tree holds.
     pub matched: u32,
     /// The request's size, in the same unit.
     pub of: u32,
@@ -720,6 +762,46 @@ impl<'a> AffinityRows<'a> {
             .is_some_and(|holder| holder.row == index)
     }
 
+    /// Whether the host asks to be asked again: its naming fills the cap
+    /// ([`Cap::Filled`]). A draw that keeps none of the holders named
+    /// then makes no decision. It answers a pick of no target that names
+    /// its profile
+    /// (`Decision::again_under`): the
+    /// profile's filters refused each holder. Every other road answers a
+    /// pick of no target before it reads a row
+    /// (`Decision::again`). The host names past
+    /// the holders refused and asks once more (`Self::asked_again`).
+    ///
+    /// A decision whose host is not ready for that answer is handed no
+    /// word of the cap: the host holds such a naming to the pass's test
+    /// first.
+    #[inline]
+    pub(crate) fn asks_again(&self) -> bool {
+        self.cap == Cap::Filled
+    }
+
+    /// Whether the naming follows an answer to ask again
+    /// ([`Cap::ReadPast`]). It stands as made, as one that says nothing of
+    /// its cap does. Its decision takes up the draw that the answer left
+    /// with the thread's buffers, and no other decision does: the ask
+    /// stands right behind that answer, on the same thread.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn asked_again(&self) -> bool {
+        self.cap == Cap::ReadPast
+    }
+
+    /// Whether the host says a word of the cap, either one. Such a request
+    /// is decided by the records' decision that may answer to ask again
+    /// ([`decide_or_again`](super::records::decide_or_again)), and every
+    /// other by the plain one. The host's lookup knows which naming it
+    /// hands and asks no test of the word: a debug build asserts it here.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn says_cap(&self) -> bool {
+        self.cap != Cap::Unsaid
+    }
+
     /// Whether the engine drew the rows a stage is handed: it set their
     /// mean ([`AffinityRows::mean_in_flight`]). They stand in the draw's
     /// order, so a pass reads each row by a search and keeps no cursor; a
@@ -802,7 +884,7 @@ pub struct Candidate {
     ///
     /// The in-process front reads it off the worker object at every
     /// decision, but for a pair's or an encode request's rows filled with
-    /// no read of the object, under a document no stage of which reads this
+    /// no read of the object, under a binding nothing of which reads this
     /// count. It is the object's own counter, which a host raises where it
     /// makes the worker's load guard and lowers where the guard is
     /// dropped. A guard can be made ahead of its send. The decode of a
@@ -816,7 +898,8 @@ pub struct Candidate {
     /// The sample instant of `load` on the host's clock, in microseconds since
     /// the host's origin: dispatches made at or before it are the engine's by
     /// now and leave a load scorer's credit, or those made a profile's
-    /// `sent_report_delay_ms` before it where the profile sets one.
+    /// `sent_report_delay_ms` before it where the profile sets one. A
+    /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
     /// The session key of the request is pinned to this worker. A host
@@ -1142,8 +1225,14 @@ pub struct RequestFacts<'a> {
     /// The cache namespace folded into a seed (salt, adapter, extra key).
     pub namespace_seed: u64,
     pub tenant: Identity<'a>,
-    /// Priority as a signed band; `0` without a scheduler; negative is
-    /// sheddable.
+    /// Priority as a signed band; `0` where the request's host states
+    /// none; negative is sheddable.
+    ///
+    /// Under a document that states a priority or reads one, a request
+    /// that its host makes states its band whole here: the engine reads no
+    /// header and no tenant's own priority for it, and cuts the band to its
+    /// tenant's cap. A request that the engine makes of a placing call
+    /// bears the band that the request asks, cut the same way.
     pub priority: i32,
     pub streaming: bool,
     pub max_output_tokens: u32,
@@ -1195,7 +1284,10 @@ pub struct RequestFacts<'a> {
     /// on an event-fed request, the configured one on a tree-fed request;
     /// `0` reads the view's. Under the text kind it is the window's size in
     /// bytes, and a text request always states it: the wire refuses one
-    /// that carries hashes and states none. Last on the wire (the
+    /// that carries hashes and states none. A request the engine's own
+    /// placing call makes under a document no stage of which declares the
+    /// request's hashes or reads what the workers hold of it states `0`, of
+    /// either kind: no block of it is counted. Last on the wire (the
     /// numbering follows the record's order).
     pub block_size: u32,
     /// The length of the request's text in characters, where the request
@@ -1284,18 +1376,37 @@ pub struct RequestFacts<'a> {
     /// The wire's request facts carry it to a controller, and a plugin's
     /// frame keeps `0` under every exposure.
     pub client_key: u64,
+    /// The request's own id handed [`Self::session_key`]: a `rid` source
+    /// of the spec's `view.routing_key` block, and no header. The prefix
+    /// form of a ring places no request by such a key. It names the
+    /// session alone: a sessions rule pins it, and the ring places the
+    /// request by its prompt, as one that carries no routing key. The
+    /// plain ring places by it as by any session key. The one call sets it
+    /// where it derives the key
+    /// ([`DerivedKey::source`](crate::document::DerivedKey)). An encode
+    /// item's facts state it as false: the key they carry is the item's
+    /// own. A gateway's frame states it to a controller, and a plugin's
+    /// frame states false. A frame of a host older than the field reads
+    /// false: under that host the prefix form places by any session key.
+    pub session_key_from_rid: bool,
     /// The hash ring the request's caller keeps of the model's workers,
     /// lent to this decision ([`LentRing`]): the ring stage places the
     /// request where this ring's walk reaches, and its own ring learns
     /// nothing of the decision. The rows of such a decision carry the ids
-    /// of their workers' addresses ([`WorkerId::from_address`]): a program
-    /// that states ids of its own lends none ([`FixedFacts::id`]). A caller
+    /// the ring's walk names its workers by ([`LentRing::walk_ids`]): the
+    /// ids of their addresses ([`WorkerId::from_address`]), or the ids a
+    /// program states of its own ([`FixedFacts::id`]) where its ring
+    /// answers with those. A caller
     /// that keeps rings lends one with every such request, an empty one
     /// for a model whose ring it has not built: a key its walk hands to no
     /// kept worker goes to the kept worker at the key's position modulo
     /// their count, and under the prefix form to the worker the stages
-    /// behind the ring take. `None` from a caller that keeps no ring, as a
-    /// controller: the stage places by its own. Both sides of a pair take
+    /// behind the ring take. `None` from a caller that keeps no ring: the
+    /// stage places by its own. A controller lends its own lay of its
+    /// gateways' ring, by the wire contract's recipe, to a request whose
+    /// frame states a place ([`Self::ring_positions`]), under a profile
+    /// that places a routing value by its own text or a request by its
+    /// heads. Both sides of a pair take
     /// the one ring, each over its own list: a side takes a worker of the
     /// ring only where its list keeps that worker, and a key no kept
     /// worker of the side takes goes by the same rule over that side's
@@ -1305,7 +1416,7 @@ pub struct RequestFacts<'a> {
     /// items ([`EncodeItems::ring`](crate::engine::EncodeItems::ring)),
     /// where the encode profile reads that ring and its lender places
     /// what it is asked. Every other item is placed by its own key on the
-    /// stage's ring. In-process only.
+    /// stage's ring. No frame carries a ring.
     pub ring: Option<&'a dyn LentRing>,
     /// Where the request stands on the lent ring, as its caller states it:
     /// the position of the value it is placed by ([`LentRing::position`]).
@@ -1323,7 +1434,14 @@ pub struct RequestFacts<'a> {
     /// the prefix form what the lender answers for each head
     /// ([`LentRing::head_position`]). Where a pair's decode side is stated
     /// places of its own ([`Self::decode_ring_positions`]) this is the
-    /// prefill side's list. In-process only: no frame carries it.
+    /// prefill side's list.
+    ///
+    /// A frame carries the list to a controller
+    /// (`RequestFacts.ring_positions` of the wire contract), where the
+    /// asking host's document places the request by one list: a routing
+    /// value's own entry, or the heads' entries, the first 64 of a longer
+    /// list. A pair's two lists cross in no frame: a controller's stages
+    /// place such a pair by their own rings. A plugin's frame carries none.
     pub ring_positions: &'a [u64],
     /// Where the request stands on the lent ring for a pair's decode side,
     /// where the pair's two sides read that ring by two words: one places
@@ -1340,19 +1458,23 @@ pub struct RequestFacts<'a> {
     /// [`Self::ring_positions`] and `None` here. In-process only: no
     /// frame carries it.
     pub decode_ring_positions: Option<&'a [u64]>,
-    /// The request's own id handed [`Self::session_key`]: a `rid` source
-    /// of the binding's `routing_key` block, and no header. The prefix
-    /// form of a ring places no request by such a key. It names the
-    /// session alone: a sessions rule pins it, and the ring places the
-    /// request by its prompt, as one that carries no routing key. The
-    /// plain ring places by it as by any session key. The one call sets it
-    /// where it derives the key
-    /// ([`DerivedKey::source`](crate::document::DerivedKey)). An encode
-    /// item's facts state it as false: the key they carry is the item's
-    /// own. A gateway's frame states it to a controller, and a plugin's
-    /// frame states false. A frame of a host older than the field reads
-    /// false: under that host the prefix form places by any session key.
-    pub session_key_from_rid: bool,
+    /// The leading blocks of the prompt that a worker of the request's
+    /// list holds by the model's index of cache events, the deepest such
+    /// prefix and as deep as the request's block hashes read, each block
+    /// [`Self::block_size`] tokens. What the request's estimated uncached
+    /// tokens take off its size ([`Self::uncached_tokens`]). The engine's
+    /// own placing call states it, once a call, under a document a binding
+    /// of which matches by that estimate (`match.uncached_tokens`). A
+    /// pair's list is its prefill list, of its two lists and of an encode
+    /// request's three, and a pair's decode decided again states the count
+    /// of the pair's first call. A controller states it of a single
+    /// request's frame under such a document, by its own index: it takes
+    /// the count where it decides the frame. `0` under every other
+    /// document, for a request that neither made, for a request over no
+    /// list, and where the index names no worker of the list for the
+    /// prompt. A count of blocks, since it fills the two bytes the facts
+    /// had spare: a count of tokens would grow them. No frame carries it.
+    pub(crate) held_blocks: u16,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.
@@ -1395,6 +1517,22 @@ pub const fn key_of_session(session: u64, model: u64, phase: Phase) -> u64 {
     h ^ scope.wrapping_mul(SESSION_MIX)
 }
 
+/// The session of the key whose fingerprint is `key` within a model and a
+/// phase: the formula of [`RequestFacts::session`], which calls it. `model`
+/// is the fingerprint of the model's name. A caller in the crate that keeps
+/// that fingerprint and makes no request states a key's session by it, and
+/// hashes no name. `key` is a present key's: no key has no session, and
+/// the caller answers that itself.
+#[inline]
+pub(crate) const fn session_of_key(key: u64, model: u64, phase: Phase) -> Session {
+    let scope = model ^ session_phase(phase).wrapping_mul(SESSION_MIX);
+    let mut h = key ^ scope.wrapping_mul(SESSION_MIX);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    Session(if h == 0 { 1 } else { h })
+}
+
 impl<'a> RequestFacts<'a> {
     /// The request's size in tokens for a reader that prices a request of
     /// text by its length (`tokens_or_text`): the count of its token ids
@@ -1406,6 +1544,21 @@ impl<'a> RequestFacts<'a> {
     #[must_use]
     pub const fn prompt_size(&self) -> u32 {
         tokens_or_text(self.prompt_tokens, self.prompt_bytes)
+    }
+
+    /// The request's estimated uncached tokens: its size
+    /// ([`Self::prompt_size`]) less the deepest prefix of it that a
+    /// worker of the request's list holds by the model's index of cache
+    /// events ([`Self::held_blocks`], each block [`Self::block_size`]
+    /// tokens, as the placing call that states them counted). An
+    /// estimate, taken ahead of the answer and once a call. The whole
+    /// prompt where no estimate was taken and where the index names no
+    /// worker of the list for the prompt. A binding's match is its one
+    /// reader (`match.uncached_tokens`).
+    #[inline]
+    pub(crate) fn uncached_tokens(&self) -> u32 {
+        let held = u32::from(self.held_blocks).saturating_mul(self.block_size);
+        self.prompt_size().saturating_sub(held)
     }
 
     /// The rows the host named, where they answer: beside an empty column.
@@ -1495,12 +1648,7 @@ impl<'a> RequestFacts<'a> {
             );
             self.model_fingerprint.0
         };
-        let scope = model ^ session_phase(self.phase).wrapping_mul(SESSION_MIX);
-        let mut h = self.session_key.hash ^ scope.wrapping_mul(SESSION_MIX);
-        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^= h >> 31;
-        Session(if h == 0 { 1 } else { h })
+        session_of_key(self.session_key.hash, model, self.phase)
     }
 }
 
@@ -1527,10 +1675,17 @@ pub struct Constraints<'a> {
     /// not: its host says so here.
     pub overload_lifted: bool,
     /// This pair's decode is sent after its prefill has run. Default: false.
-    /// A door in process reads it. A link does not carry it yet: it sends
-    /// the field as false, the controller issues both sides at the first
-    /// ask, and a decode call over the link answers that the side was not
-    /// chosen.
+    /// A door in process reads it. Over a link a frame carries it over a
+    /// session of protocol 2 or later, the placing call's
+    /// (`InProcess::place_asked`) and a handle's own ask
+    /// (`DecisionGuard::asked`): the controller issues the prefill alone.
+    /// Over a session welcomed on a version the hello did not offer the
+    /// frame states none, and the controller issues both sides at the
+    /// first ask. The decode is asked again over the link by a call that
+    /// waits: the placing call's two halves (`Placement::decode_asked`,
+    /// then `decode_placed`), or a handle's own call
+    /// (`DecisionGuard::asked_decode`). The engine's own call on a linked
+    /// handle answers that the side was not chosen.
     pub decode_later: bool,
     /// The host counts this request on the decode its pair's first
     /// decision named while it asks that decode again: one of that
@@ -1539,7 +1694,15 @@ pub struct Constraints<'a> {
     /// with one request less in flight: the record of that id in the list
     /// handed at the call. Where a stage reads the count of the key's
     /// requests on a worker, that record carries one of the key's requests
-    /// less too: the host's guard counts the request under its key. Its
+    /// less too: the host's guard counts the request under its key. That
+    /// key is the one the pair's first decision read. An answer that holds
+    /// the host's guard across the call says that guard's own key in its
+    /// place, which is the route's own where the first decision named
+    /// none (`Placed::decode_again`). A call that holds the first
+    /// decision, a guard's or a placement's, and reads another key
+    /// takes the request off no count of the key it reads. A call handed
+    /// a bare target reads the word as stated: its host says it where its
+    /// guard counts the request under the key of this call. Its
     /// count of session keys is read as the worker states it. A first
     /// decision does not read it, and no frame carries it: a controller's
     /// requests are counted by the leases it holds on file.
@@ -1620,12 +1783,24 @@ pub struct Constraints<'a> {
     /// no row the pair's decision is shed under `target-worker`, and asks
     /// the partners of no other prefill.
     ///
+    /// Under a binding that lists labels the engine's own door holds the
+    /// side to the decodes that carry them, and the number goes on
+    /// counting the places its host lent, whatever their labels. A number
+    /// that reaches a decode the labels leave out is shed under
+    /// `target-worker` too.
+    ///
+    /// An encode request's decision counts the number so too, among the
+    /// decodes its encode pass admits. Under a binding that lists labels
+    /// its door holds the side to the decodes that carry them as well, and
+    /// the number goes on counting the lent decodes that the pass admits,
+    /// whatever their labels.
+    ///
     /// It is the count the gateway's own pair selection makes only where
     /// the host states, as the decode side's places, the decodes that
     /// selection counts: the ones the request can be sent to. So a number
     /// stands beside places: a pair's decision that states one beside none
-    /// is declined under `target-worker`, and so is an encode request's
-    /// that states one at all. And the host states a number only where a
+    /// is declined under `target-worker`, and so is an encode request's.
+    /// And the host states a number only where a
     /// prefill the request can be sent to pairs with one of those decodes:
     /// where none does, that selection reads no header and answers as for
     /// a pair that names no worker.
@@ -1637,9 +1812,35 @@ pub struct Constraints<'a> {
     /// lent decodes alone: a host that states a number as above meets it
     /// only where the fleet changes between its read and the decision's.
     /// `None`: the request names no decode so. No frame carries the field:
-    /// a controller states it for a pair's frame whose decode side alone
-    /// reads the number the frame names its worker by.
+    /// a controller states it for a pair's frame, and for an encode
+    /// request's, whose decode side alone reads the number the frame names
+    /// its worker by.
     pub target_worker: Option<u32>,
+    /// Whether a decode's number counts ([`Self::target_worker`]) more
+    /// places than the side may take: the places the decision's scratch
+    /// keeps for the count (`Scratch::count_among`),
+    /// ascending, each once, with every place of [`Self::places`] among
+    /// them. The number then counts the rows at those places that the
+    /// side's classes keep, and reaches a row only at a place the side may
+    /// take: at any other the pair's decision is shed under
+    /// `target-worker`. Nothing else reads them. The side's set, the
+    /// classes with an open partner and the pair's default for a pool its
+    /// vetoes refuse read the side's own places. `false`: the number
+    /// counts those.
+    ///
+    /// Private to the crate. Its writers are the doors of a pair and of
+    /// an encode request whose binding lists labels: the labels cut the
+    /// side's places, and the number goes on counting the places the
+    /// pair's host lent that meet the request's demand, as it counts them
+    /// under any binding. The door writes the places to the scratch it
+    /// hands the decision, and says so here. An encode request's pass
+    /// then holds them to the decodes it admits.
+    ///
+    /// The places stand in the scratch and not here. As a list of this
+    /// record they made it two words longer, and every pair's decision
+    /// paid the copy of each side's record. The word fits where the
+    /// record's last field ended.
+    pub(crate) counted: bool,
 }
 
 impl Constraints<'_> {

@@ -102,7 +102,9 @@ pub struct TrtllmModelInfo {
 /// resolve to. `none` enforces nothing (the engine refuses a guided request
 /// at admission, which the shim reports as a 400 abort); `xgrammar` compiles
 /// all four kinds; `llguidance` compiles JSON schemas, regular expressions
-/// and EBNF grammars and fails a structural tag at compile. A launcher that
+/// and EBNF grammars and fails a structural tag at compile; a bare JSON
+/// object goes on as the engine's own JSON guide, and this wire carries no
+/// choice. A launcher that
 /// could not tell leaves nothing judged ahead of the engine. The adapter
 /// refuses a constraint outside this before the engine, as on every wire.
 pub(super) fn structured_outputs_support(model: &TrtllmModelInfo) -> StructuredOutputsSupport {
@@ -114,8 +116,10 @@ pub(super) fn structured_outputs_support(model: &TrtllmModelInfo) -> StructuredO
             Pinned(StructuredOutputBackend::Guidance),
             ConstraintKinds {
                 json_schema: true,
+                json_object: true,
                 regex: true,
                 ebnf: true,
+                choice: false,
                 structural_tag: false,
             },
         ),

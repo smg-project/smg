@@ -13,7 +13,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
     time::Duration,
 };
@@ -53,6 +53,7 @@ use crate::{
     engine::{Engine, GenEvent, LoadSnapshot, NewRequest},
     kv_zmq,
     script::{self, Answer, MatchedStop},
+    stated_load,
 };
 
 // zeromq queues sends and exposes no flush/linger operation. Keep both sockets
@@ -385,6 +386,76 @@ impl HandOver {
     }
 }
 
+/// The requests a canned rank has open, by id, each with the instant its add
+/// landed or lands, once that is known: the landed ones are what the rank
+/// counts as running as an output goes out. The loop takes a request in as
+/// it reads the add, so that every later abort finds it. The add reaches
+/// the loop behind the hand-over delay ([`HandOver`]), at once where none
+/// is set, and the request counts from then. A forwarder says when its
+/// hand-over has landed, so an abort that cancels the hand-over leaves a
+/// request that never counts. An answer the rank gives as it reads the add
+/// (a prefill rank's, a refused script's) has no hand-over: its add lands
+/// by the clock, the delay behind the read, and the answer counts its
+/// request where it goes out behind that. The request is open until the
+/// output that names it finished has gone out, wherever its outputs are
+/// meanwhile: a forwarder ends as it hands the last of them to the writer,
+/// which on a rank that sends in steps can be many steps ahead of the wire.
+/// An abort's acknowledgement of a request that ended earlier names a
+/// request that is not open, and opens nothing. A rank on its engine keeps
+/// no ids: its count is its engine's.
+#[derive(Clone)]
+struct OpenRequests(Option<Arc<Mutex<Landings>>>);
+
+/// When the add of each open request landed or lands, by request id: `None`
+/// until that is known.
+type Landings = HashMap<String, Option<Instant>>;
+
+impl OpenRequests {
+    fn of(canned: bool) -> Self {
+        Self(canned.then(Arc::default))
+    }
+
+    fn ids(&self) -> Option<MutexGuard<'_, Landings>> {
+        let ids = self.0.as_ref()?;
+        Some(ids.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The loop read the add of `request_id`, which lands at `lands` where
+    /// that is known as the add is read.
+    fn take_in(&self, request_id: &str, lands: Option<Instant>) {
+        if let Some(mut ids) = self.ids() {
+            ids.entry(request_id.to_string()).or_default();
+        }
+        if let Some(at) = lands {
+            self.land(request_id, at);
+        }
+    }
+
+    /// The add of `request_id` lands at `at`. A request that an output
+    /// ended meanwhile (an abort ahead of the landing) is not opened again.
+    fn land(&self, request_id: &str, at: Instant) {
+        if let Some(lands) = self.ids().as_mut().and_then(|ids| ids.get_mut(request_id)) {
+            *lands = Some(lands.map_or(at, |known| known.min(at)));
+        }
+    }
+
+    fn count(&self) -> usize {
+        let now = Instant::now();
+        let landed = |lands: &&Option<Instant>| lands.is_some_and(|at| at <= now);
+        self.ids()
+            .map_or(0, |ids| ids.values().filter(landed).count())
+    }
+
+    /// The output that names these requests finished is going out.
+    fn end<'a>(&self, finished: impl IntoIterator<Item = &'a String>) {
+        if let Some(mut ids) = self.ids() {
+            for request_id in finished {
+                ids.remove(request_id);
+            }
+        }
+    }
+}
+
 /// Whether a wave start is for this rank. A frontend may name the one rank it
 /// excludes, the rank that started the wave on its own add; every other rank
 /// wakes. The gateway's connector wakes every rank and names none, so the rule
@@ -435,6 +506,9 @@ pub async fn serve_until(
     // The rank's name in the process (`zmq:<index>`): what the admin API and
     // the script store address it by.
     let name = format!("zmq:{engine_index}");
+    // Ahead of the script's name, which lists the rank in the fleet, and
+    // held until the rank ends.
+    let _stated = stated_load::register(&name, 1);
     script::register(&name);
     let mut ready = default_ready_response();
     ready.data_parallel_rank = engine_index;
@@ -575,6 +649,23 @@ pub async fn serve_until(
     let counts = output_counts(&name);
     // The rank's unfinished requests: its vote at the group's sync.
     let unfinished = Arc::new(AtomicUsize::new(0));
+    // A canned rank's open requests: what it counts as running.
+    let open = OpenRequests::of(engine.is_none());
+    // The writer lays the load a test stated for the rank over every request
+    // output as it goes out ([`state_out`]). A step's outputs can be queued
+    // well ahead of it, and what a test states meanwhile shows on it.
+    let going_out = {
+        let (name, engine, open) = (name.clone(), engine.clone(), open.clone());
+        move |message: &mut EngineCoreOutputs| state_out(message, &name, engine.as_ref(), &open)
+    };
+    let next_step = {
+        let going_out = going_out.clone();
+        move |queue: &mut StepQueue| {
+            let mut step = queue.next_step()?;
+            going_out(&mut step);
+            Some(step)
+        }
+    };
     let add_delay = Duration::from_millis(cfg.zmq_add_delay_ms);
     let mut lockstep = group_size.map(|size| {
         let group = lockstep_group(&handshake_address, size);
@@ -679,7 +770,7 @@ pub async fn serve_until(
                         }
                         // The step: its outputs, or a dummy step with none;
                         // the next sync one period on.
-                        if let Some(message) = queue.next_step() {
+                        if let Some(message) = next_step(queue) {
                             if !push(&mut output, &counts, &message).await {
                                 return;
                             }
@@ -687,7 +778,7 @@ pub async fn serve_until(
                         next_step_at = Some(Instant::now() + *period);
                         continue;
                     }
-                    match queue.next_step() {
+                    match next_step(queue) {
                         Some(message) => {
                             if !push(&mut output, &counts, &message).await {
                                 return;
@@ -724,7 +815,8 @@ pub async fn serve_until(
                             next_step_at = Some(Instant::now() + *period);
                         }
                     }
-                    (Some(message), _) => {
+                    (Some(mut message), _) => {
+                        going_out(&mut message);
                         if !push(&mut output, &counts, &message).await {
                             return;
                         }
@@ -746,7 +838,8 @@ pub async fn serve_until(
                             next_step_at = Some(Instant::now() + *period);
                         }
                     }
-                    (Some((_, terminal)), None) => {
+                    (Some((_, mut terminal)), None) => {
+                        going_out(&mut terminal);
                         if !push(&mut output, &counts, &terminal).await {
                             return;
                         }
@@ -811,11 +904,17 @@ pub async fn serve_until(
             Ok(EngineInbound::Add(request)) => {
                 inflight.retain(|_, forwarder| !forwarder.is_finished());
                 let request_id = request.request_id.clone();
+                // When the add was read: the one instant an add with no
+                // forwarder to say so lands by ([`OpenRequests`]).
+                let read_at = Instant::now();
                 // A prefill rank's answer: the prompt side's completion alone,
                 // as on the gRPC wires. The decode side of the pair has the
                 // prompt and generates the output, so nothing is scripted
                 // here and nothing counts as a miss.
                 if cfg.role == Some(Role::Prefill) {
+                    // The answer goes out as the add is read, and counts its
+                    // request where it goes out behind the hand-over delay.
+                    open.take_in(&request_id, Some(read_at + add_delay));
                     let _ = out_tx.send(terminal_batch(
                         engine_index,
                         request_id,
@@ -836,13 +935,25 @@ pub async fn serve_until(
                 // When the add reaches the rank's loop: now, or after the
                 // hand-over delay ([`HandOver`]).
                 let hand_over = HandOver::new(add_delay, &unfinished);
+                // Open from here on, and counted once the add has landed: as
+                // it was read, or when the forwarder says its hand-over has.
+                let lands = matches!(hand_over, HandOver::Now(_)).then_some(read_at);
+                open.take_in(&request_id, lands);
+                let land = {
+                    let (open, request_id) = (open.clone(), request_id.clone());
+                    move || open.land(&request_id, Instant::now())
+                };
                 // A scripted answer, ahead of either engine mode: the rank's
                 // queue or the prompt's key decides ([`crate::script`]).
                 let scripted = match script::take_ids(&cfg, &name, &prompt) {
                     Ok(scripted) => scripted,
                     Err(_) => {
                         // The reason is in the log; the request ends as one
-                        // an engine failed, which the gateway reports.
+                        // an engine failed, which the gateway reports. No
+                        // forwarder lands it: the clock does, as a prefill
+                        // rank's, the delay behind the add's read however
+                        // long the script's take ran.
+                        open.land(&request_id, read_at + add_delay);
                         let _ = out_tx.send(terminal_batch(
                             engine_index,
                             request_id,
@@ -881,6 +992,7 @@ pub async fn serve_until(
                     );
                     let forwarder = forwarders.spawn(async move {
                         let _unfinished = hand_over.landed().await;
+                        land();
                         scripted.await;
                     });
                     inflight.insert(request_id, forwarder);
@@ -930,6 +1042,7 @@ pub async fn serve_until(
                     }
                     late @ HandOver::After(..) => forwarders.spawn(async move {
                         let _unfinished = late.landed().await;
+                        land();
                         start();
                         forward.await;
                     }),
@@ -1088,6 +1201,10 @@ async fn scripted_request(
         num_cached_tokens: answer.cached_tokens,
         ..Default::default()
     };
+    if !answer.stall.is_zero() {
+        tokio::time::sleep(answer.stall).await;
+    }
+    let mut top = script::TopTable::new(top_logprobs.map_or(0, |n| n.max(1)));
     for (n, frame) in frames.into_iter().enumerate() {
         if n > 0 && !answer.delay.is_zero() {
             tokio::time::sleep(answer.delay).await;
@@ -1100,7 +1217,7 @@ async fn scripted_request(
             .filter(|_| !frame.ids.is_empty() && frame.logprobs.len() == frame.ids.len())
             .map(|n| Logprobs {
                 positions: answer
-                    .top_logprobs(&frame.ids, &frame.logprobs, n.max(1))
+                    .top_logprobs_in(&mut top, &frame.ids, &frame.logprobs)
                     .into_iter()
                     .map(|position| PositionLogprobs {
                         entries: wire_columns(&position, n),
@@ -1387,6 +1504,49 @@ fn to_scheduler_stats(snapshot: &LoadSnapshot) -> SchedulerStats {
     }
 }
 
+/// A request output as the writer sends it: it states the load a test
+/// stated for the rank ([`stated_stats`]), and the requests it names
+/// finished are open no longer. The count is taken first: a request counts
+/// through its last output.
+fn state_out(
+    message: &mut EngineCoreOutputs,
+    name: &str,
+    engine: Option<&Engine>,
+    open: &OpenRequests,
+) {
+    let EngineCoreOutputs::RequestBatch(batch) = message else {
+        return;
+    };
+    if let Some(stated) = stated_stats(name, engine, open) {
+        batch.scheduler_stats = Some(stated);
+    }
+    if let Some(finished) = &batch.finished_requests {
+        open.end(finished);
+    }
+}
+
+/// The stats a rank's request outputs carry once a test stated a load for
+/// it: the stated fields over the rank's own counts, also after a clear. A
+/// gateway keeps a rank's last stats until the next ones come, so what it
+/// holds follows a replacement and a clear as it follows the statement.
+/// Until a first statement an output carries what its forwarder gave it:
+/// the engine's load, and nothing on a canned rank. A canned rank counts
+/// its open requests as running ([`OpenRequests`]) and states nothing else
+/// of its own. Nothing is stated under the load-mute hook.
+fn stated_stats(
+    name: &str,
+    engine: Option<&Engine>,
+    open: &OpenRequests,
+) -> Option<SchedulerStats> {
+    let stated = stated_load::current(name);
+    if !stated.stated_once() || engine.is_some_and(Engine::load_muted) {
+        return None;
+    }
+    let mut snapshot = engine.map_or_else(|| LoadSnapshot::canned(open.count()), Engine::load);
+    stated.overlay(0, &mut snapshot, Vec::new);
+    Some(to_scheduler_stats(&snapshot))
+}
+
 fn map_finish(reason: &str) -> EngineCoreFinishReason {
     match reason {
         "length" => EngineCoreFinishReason::Length,
@@ -1399,7 +1559,16 @@ fn map_finish(reason: &str) -> EngineCoreFinishReason {
 #[cfg(test)]
 mod tests {
     use engine_zmq_client::{
-        connect_handshake, protocol::vllm::request::EngineCoreRequest, EngineCoreClient,
+        connect_handshake,
+        protocol::{
+            vllm::{
+                request::{EngineCoreRequest, EngineCoreRequestType},
+                VllmProtocol,
+            },
+            EngineProtocol,
+        },
+        transport::{run_output_loop, send_message},
+        EngineCoreClient,
     };
     use futures::StreamExt;
     use tokio::io::AsyncReadExt;
@@ -1544,6 +1713,98 @@ mod tests {
         assert!(queue.next_step().is_none());
     }
 
+    /// The writer states the load on a request output as it goes out. A
+    /// canned rank counts a request from the moment its add reaches the
+    /// loop through its last output: with the outputs all queued and its
+    /// forwarder ended, and with its outputs still on their way to the
+    /// queue while another request steps. A request in its hand-over delay
+    /// does not count yet. An abort's acknowledgement is the last output of
+    /// a request in flight, and that of a request that ended earlier does
+    /// not count it again. A load stated between two steps shows on the
+    /// later one. A rank nobody stated a load for sends what its queue
+    /// holds.
+    #[test]
+    fn a_step_states_its_open_requests_and_the_load_as_it_goes_out() {
+        let name = "zmq:a-step-states";
+        let _serving = stated_load::register(name, 1);
+        let open = OpenRequests::of(true);
+        // The running count and the usage a step states, if it states any.
+        let step = |queue: &mut StepQueue| {
+            let mut out = queue.next_step().expect("a step");
+            state_out(&mut out, name, None, &open);
+            let stats = out.as_request_batch().expect("a batch").scheduler_stats;
+            stats.map(|stats| (stats.num_running_reqs, stats.kv_cache_usage))
+        };
+        let state = |usage: f64| {
+            let usage = serde_json::json!({"token_usage": usage});
+            stated_load::replace(name, Some(usage)).expect("a statement");
+        };
+        let stop = Some(EngineCoreFinishReason::Stop);
+        let abort = Some(EngineCoreFinishReason::Abort);
+        // An add that lands as it is read, and an answer given as the add is
+        // read, an hour ahead of the landing.
+        let now = Some(Instant::now());
+        let later = now.map(|now| now + Duration::from_secs(3600));
+        let mut queue = StepQueue::default();
+        open.take_in("early", now);
+        queue.push(batch("early", vec![9], stop, None));
+        assert_eq!(step(&mut queue), None, "nothing was stated");
+        assert_eq!(open.count(), 0, "its last output went out");
+
+        // An answer of three outputs, all queued, its forwarder ended.
+        state(0.25);
+        open.take_in("a", now);
+        queue.push(batch("a", vec![1], None, None));
+        queue.push(batch("a", vec![2], None, None));
+        queue.push(batch("a", vec![3], stop, None));
+        assert_eq!(step(&mut queue), Some((1, 0.25)));
+        state(0.5);
+        // A second request in its hand-over delay does not count yet.
+        open.take_in("b", None);
+        assert_eq!(step(&mut queue), Some((1, 0.5)), "`b` has not landed");
+        // Landed, its answer whole and its forwarder ended, but the writer
+        // has not read its outputs yet.
+        open.land("b", Instant::now());
+        assert_eq!(step(&mut queue), Some((2, 0.5)), "the last step of `a`");
+        queue.push(batch("b", vec![4], stop, None));
+        // A late abort of `a`: its acknowledgement steps beside `b`.
+        queue.abort("a");
+        queue.push(batch("a", Vec::new(), abort, None));
+        assert_eq!(step(&mut queue), Some((1, 0.5)), "`b` alone is open");
+        assert_eq!(open.count(), 0);
+        // An abort in flight: the request is open until its acknowledgement
+        // has gone out, in the place of the outputs it had waiting.
+        open.take_in("c", now);
+        queue.push(batch("c", vec![5], None, None));
+        queue.push(batch("c", vec![6], None, None));
+        assert_eq!(step(&mut queue), Some((1, 0.5)));
+        queue.abort("c");
+        queue.push(batch("c", Vec::new(), abort, None));
+        assert_eq!(step(&mut queue), Some((1, 0.5)), "its acknowledgement");
+        // An abort that cancels the hand-over: the request never lands,
+        // however late its acknowledgement goes out, and a landing that
+        // raced the abort opens nothing behind it.
+        open.take_in("d", None);
+        queue.push(batch("d", Vec::new(), abort, None));
+        assert_eq!(step(&mut queue), Some((0, 0.5)));
+        open.land("d", Instant::now());
+        assert_eq!(open.count(), 0);
+        // An answer the rank gives as it reads the add, as a prefill rank
+        // gives every one: ahead of the landing it counts nothing.
+        open.take_in("q", later);
+        queue.push(batch("q", Vec::new(), stop, None));
+        assert_eq!(step(&mut queue), Some((0, 0.5)));
+        assert!(queue.is_empty(), "nothing waits");
+        // Behind the landing, such an answer counts its request.
+        open.take_in("p", now);
+        queue.push(batch("p", Vec::new(), stop, None));
+        assert_eq!(step(&mut queue), Some((1, 0.5)));
+        // A rank on its engine keeps no ids: its count is its engine's.
+        let none = OpenRequests::of(false);
+        none.take_in("e", now);
+        assert_eq!(none.count(), 0);
+    }
+
     /// The frontend's abort drops the outputs still waiting for its request,
     /// which stand for steps that have not happened, so the terminal that
     /// follows goes out on the next step alone; the other requests' outputs
@@ -1685,8 +1946,10 @@ mod tests {
 
     /// A rank of a role declares it in its handshake, with its request types
     /// and, for a prefill, the bootstrap port it binds (numbered after the
-    /// gRPC workers), and a prefill rank answers the prompt side alone: the
-    /// decode side of the pair has the prompt and generates.
+    /// gRPC workers), and a prefill rank answers the prompt side alone, ahead
+    /// of the script: the decode side of the pair has the prompt and
+    /// generates, so an answer queued for the rank stays queued and a prompt
+    /// counts as no hit and no miss.
     #[tokio::test]
     async fn a_prefill_rank_declares_its_role_binds_its_bootstrap_port_and_answers_the_prompt_side_alone(
     ) {
@@ -1703,17 +1966,21 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
+        // An index no other test's rank takes (the script store is
+        // process-wide and keyed by the rank's name), small enough that the
+        // base port below fits under any unprivileged port.
+        let index: u16 = 219;
         let mut cfg = test_config();
         cfg.role = Some(Role::Prefill);
         // Two gRPC workers (none spawned here) hold the first two ports: the
-        // rank's port is numbered after them.
+        // rank's port is numbered after them, by its index.
         cfg.grpc_count = 2;
-        cfg.bootstrap_base_port = Some(bootstrap_port - 2);
+        cfg.bootstrap_base_port = Some(bootstrap_port - 2 - index);
         #[expect(
             clippy::disallowed_methods,
             reason = "serve loops until the test drops its handles"
         )]
-        let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), 0));
+        let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
 
         let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
             .await
@@ -1735,6 +2002,14 @@ mod tests {
         let mut byte = [0u8; 1];
         assert_eq!(probe.read(&mut byte).await.expect("the acceptor closes"), 0);
 
+        // An answer queued for the rank: a prefill rank answers ahead of the
+        // script, as a prefill worker of the gRPC and HTTP wires does.
+        let name = format!("zmq:{index}");
+        let scripted = Answer::parse(&serde_json::json!({"output_ids": [7, 8, 9]}))
+            .expect("a scripted answer");
+        let queued = script::enqueue(&name, vec![scripted]).expect("the rank is known");
+        assert_eq!(queued["queued"].as_u64(), Some(1), "{queued}");
+
         let mut stream = client
             .submit(EngineCoreRequest {
                 request_id: "p1".to_string(),
@@ -1743,12 +2018,145 @@ mod tests {
             })
             .await
             .expect("submit");
-        let first = stream.next().await.expect("an output").expect("output ok");
-        assert!(first.finished(), "the prompt side's completion: {first:?}");
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("an answer in ten seconds")
+            .expect("an output")
+            .expect("output ok");
+        assert_eq!(
+            first.finish_reason,
+            Some(EngineCoreFinishReason::Stop),
+            "the prompt side's completion: {first:?}"
+        );
         assert!(
             first.new_token_ids.is_empty(),
             "no output tokens: {first:?}"
         );
+        let state = script::status(&name).expect("the rank is known");
+        assert_eq!(
+            (
+                state["queued"].as_u64(),
+                state["hits"].as_u64(),
+                state["misses"].as_u64()
+            ),
+            (Some(1), Some(0), Some(0)),
+            "the answer stays queued and counts as no hit: {state}"
+        );
+
+        // With the queue emptied and the store still active, a lookup on the
+        // prefill path would count a miss.
+        script::clear(&name).expect("the rank is known");
+        let mut second = client
+            .submit(EngineCoreRequest {
+                request_id: "p2".to_string(),
+                prompt_token_ids: Some(vec![4, 5, 6]),
+                ..Default::default()
+            })
+            .await
+            .expect("submit");
+        let again = tokio::time::timeout(Duration::from_secs(10), second.next())
+            .await
+            .expect("an answer in ten seconds")
+            .expect("an output")
+            .expect("output ok");
+        assert_eq!(
+            again.finish_reason,
+            Some(EngineCoreFinishReason::Stop),
+            "the prompt side's completion: {again:?}"
+        );
+        let state = script::status(&name).expect("the rank is known");
+        assert_eq!(
+            (
+                state["queued"].as_u64(),
+                state["hits"].as_u64(),
+                state["misses"].as_u64()
+            ),
+            (Some(0), Some(0), Some(0)),
+            "an empty queue counts no miss on a prefill rank: {state}"
+        );
+    }
+
+    /// A canned prefill rank answers an add as it reads it, also under
+    /// `--zmq-add-delay-ms`. Its one output counts the request where it goes
+    /// out behind the hand-over delay: with no delay, and with one shorter
+    /// than the step period the answer waits for. Under a longer delay the
+    /// answer is ahead of the landing and counts nothing. The output is read
+    /// off the rank's wire: the gateway's client zeroes a rank's counts as
+    /// that output ends the rank's only open request.
+    #[tokio::test]
+    async fn a_prefill_ranks_answer_counts_its_request_once_the_add_has_landed() {
+        let rows = [(220_u16, 0, 10, 1), (221, 60_000, 10, 0), (222, 1, 100, 1)];
+        for (index, add_delay_ms, step_ms, running) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (handshake, input, output) = (
+                endpoint("hs.sock"),
+                endpoint("in.sock"),
+                endpoint("out.sock"),
+            );
+            // No bootstrap port is named: the rank binds none, and this case
+            // reads the rank's own wire alone.
+            let mut cfg = test_config();
+            cfg.realistic = false;
+            cfg.role = Some(Role::Prefill);
+            cfg.zmq_step_ms = step_ms;
+            cfg.zmq_add_delay_ms = add_delay_ms;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "serve loops until the test drops its handles"
+            )]
+            let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
+            let mut transport =
+                connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
+                    .await
+                    .expect("frontend handshake");
+            let usage = serde_json::json!({"token_usage": 0.5});
+            stated_load::replace(&format!("zmq:{index}"), Some(usage))
+                .expect("a statement")
+                .expect("the rank is known");
+
+            // The frontend's two sockets, bare: one add in, the rank's
+            // batches out as it sent them.
+            let engine_id = transport.engines[0].engine_id.clone();
+            let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+            let request = EngineCoreRequest {
+                request_id: "p".to_string(),
+                prompt_token_ids: Some(vec![1, 2, 3]),
+                ..Default::default()
+            };
+            let (payload, aux) = VllmProtocol::encode_add(&request, &layout).expect("an add");
+            send_message(
+                &mut transport.input_send,
+                &engine_id,
+                EngineCoreRequestType::Add.to_frame(),
+                payload.into(),
+                aux,
+            )
+            .await
+            .expect("the add is sent");
+            let (tx, mut batches) = mpsc::channel(4);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the loop ends with the socket, when the test drops the rank"
+            )]
+            let _outputs = tokio::spawn(run_output_loop::<VllmProtocol>(
+                transport.output_socket,
+                tx,
+                layout,
+            ));
+            let batch = tokio::time::timeout(Duration::from_secs(10), batches.recv())
+                .await
+                .expect("an answer in ten seconds")
+                .expect("the output loop runs")
+                .expect("a batch");
+            assert_eq!(batch.finished_request_ids.len(), 1, "the one answer");
+            let load = batch.load.expect("the answer states the rank's load");
+            assert_eq!(
+                (load.num_running, load.kv_cache_usage),
+                (running, 0.5),
+                "an add delay of {add_delay_ms} ms, a step of {step_ms} ms"
+            );
+        }
     }
 
     /// The rank `--worker-kv-tokens` names, by its engine index, runs its
@@ -1895,7 +2303,7 @@ mod tests {
     }
 
     /// Two mock ranks dial one socket set — the grouped-worker topology the
-    /// gateway registers for `--zmq-engine-count`. Each rank must complete its
+    /// gateway registers for `--engine-count`. Each rank must complete its
     /// own rank-pinned request off the shared output socket, tagging its
     /// outputs with its own engine index.
     #[tokio::test]

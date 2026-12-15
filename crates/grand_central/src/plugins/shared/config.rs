@@ -1,10 +1,6 @@
-//! The parts of a plugin's row that are not about its kind: what of the
-//! request it may read, which lifecycle events it hears, what a stage does
-//! when it cannot answer, when the breaker bypasses it, and the frame budget
-//! of one call.
+//! Settings shared by all plugin kinds. Each row uses the lifecycle's own `EventSet`
+//! to select which events the plugin receives.
 
-// A row lists the kinds of lifecycle event its plugin hears in the
-// lifecycle's own set.
 pub(crate) use crate::tracking::lease::EventSet;
 
 /// How a tenant or a session key reaches the plugin: withheld, as its
@@ -18,20 +14,16 @@ pub enum Reveal {
     Plain,
 }
 
-/// The allow-listed headers a plugin sees, as bits over the spec's header
-/// positions (at most 256 names). Empty by default: a plugin names what it
-/// reads.
+/// A plugin selects headers by bit position in the spec's allow-list (up to 256 names).
+/// The default set is empty.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeaderSet([u64; 4]);
 
 impl HeaderSet {
-    /// No header.
     pub const NONE: Self = Self([0; 4]);
 
-    /// Every position the view can carry.
     pub const ALL: Self = Self([u64::MAX; 4]);
 
-    /// The set of these positions.
     pub fn of(positions: impl IntoIterator<Item = u8>) -> Self {
         let mut set = Self::NONE;
         for p in positions {
@@ -45,12 +37,8 @@ impl HeaderSet {
     }
 }
 
-/// The exposure of one plugin: what of the request's identities and headers
-/// it may read. The default shows the tenant and the session key as their
-/// fingerprints and no header.
-///
-/// The record gains fields: code outside this crate starts from the default
-/// and assigns what the plugin may read, and a pattern of it ends with `..`.
+/// By default a plugin sees tenant and session key fingerprints and no headers.
+/// Outside this crate, set fields on the default and end patterns with `..` to allow new fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Exposure {
@@ -59,36 +47,18 @@ pub struct Exposure {
     pub headers: HeaderSet,
 }
 
-/// What a stage does when its plugin cannot answer (a trap, an exhausted
-/// budget, a decline without a fallback stage, an open breaker).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Failure {
-    /// The stage steps aside: a filter keeps every row, a scorer writes a
-    /// flat score, a picker ranks by the combined scores.
-    #[default]
-    Open,
-    /// The decision sheds, naming the stage: a filter empties the pool, a
-    /// picker declines. A scorer has no shed path and writes a flat score
-    /// under either policy.
-    Closed,
-}
+/// Failure policy when a plugin cannot answer and the stage has no fallback.
+/// The host's plugin row and the spec's `plugins.<name>.failure` use the same type.
+pub use crate::document::spec::PluginFailure as Failure;
 
-/// When the plugin is bypassed to its fallbacks for a cool-down: this many
-/// failures (traps, invalid answers, the budget hits the plugin ran out of
-/// under its own bounds; one a decision, however many of its opens fail)
-/// within the window, or a moving p50 of its decisions past half of the
-/// frames the plugin was given in a decision, at most the decision's budget,
-/// or a p99 (the second-slowest sample of the ring, each the plugin's own
-/// charge in a decision over those frames) past them. A plugin is judged by
-/// its own frames under a request that states no budget too, so a budget of
-/// at least twice a plugin's usual time keeps one that answers in time under
-/// the mark.
-///
-/// The record gains fields: code outside this crate starts from the default
-/// (five failures in one window of ten seconds, a cool-down of thirty
-/// seconds) and assigns what it states otherwise, and a pattern of it ends
-/// with `..`.
+/// The breaker opens at the failure threshold (default 5 in 10 s). Traps, invalid answers
+/// and budget exhaustion under the plugin's own bounds count at most once per decision.
+/// A moving p50 above 50% or p99 (second slowest) above 100% can also open the breaker.
+/// Each sample divides the plugin's charge for one decision by the sum of its full frames
+/// capped at the initial budget. A denominator at least twice the charge keeps the sample
+/// at or below 50%. Even without a stated budget, timely answers can trip the p50 rule.
+/// During cool-down (default 30 s), stages fall back without calling the plugin.
+/// Outside this crate, set fields on the default and end patterns with `..` to allow new fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BreakerSpec {
@@ -107,9 +77,8 @@ impl Default for BreakerSpec {
     }
 }
 
-/// A plugin's frame budget per stage call (`0` takes the default frame,
-/// [`Self::DEFAULT_MICROS`]) and the fuel per microsecond it is metered at:
-/// the one place the frame is clamped to the request's and turned into fuel.
+/// Clamp each stage call's frame to the supplied request budget and convert it to fuel only here.
+/// Zero `micros` selects [`Self::DEFAULT_MICROS`], bounding calls even without a request budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameBudget {
@@ -118,19 +87,10 @@ pub struct FrameBudget {
 }
 
 impl FrameBudget {
-    /// The frame of a plugin that states no budget of its own, in
-    /// microseconds: 100 ms, the frame of a plugin's connect and of a
-    /// guest's `init`. A request in process may state no budget, and a
-    /// stage is then shown the widest one: a call that leaves the engine is
-    /// bounded all the same.
-    ///
-    /// A guest's `observe` call keeps a frame of its own for an unset
-    /// budget: no request stands behind it.
+    /// 100 ms in microseconds, matching the default connect frame and guest `init`.
+    /// With no request behind it, guest `observe` has its own default frame.
     pub const DEFAULT_MICROS: u32 = 100_000;
 
-    /// The frame of one call under `request_budget_micros` left: the
-    /// plugin's own, or the default where it states none, clamped to the
-    /// request's.
     pub fn frame_micros(self, request_budget_micros: u32) -> u32 {
         let own = match self.micros {
             0 => Self::DEFAULT_MICROS,
@@ -139,8 +99,7 @@ impl FrameBudget {
         own.min(request_budget_micros)
     }
 
-    /// The fuel of one call's frame under `request_budget_micros` left; `0`
-    /// means no call.
+    /// Fuel for the clamped frame. Zero means no call.
     pub fn fuel_for(self, request_budget_micros: u32) -> u64 {
         self.fuel_of(self.frame_micros(request_budget_micros))
     }

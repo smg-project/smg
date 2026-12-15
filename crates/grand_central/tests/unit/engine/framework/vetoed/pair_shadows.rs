@@ -2,6 +2,142 @@
 //! shadow, and what each reads of the live decision.
 
 use super::*;
+use crate::{engine::explain::shadow::SHADOW_FLOOR, policies::round_robin::RoundRobin};
+
+#[test]
+fn the_pair_default_lifts_overload_only_for_partners_that_need_it() {
+    let slot = |mut row: Candidate| {
+        row.has_capacity = true;
+        classed(row, 1)
+    };
+    let prefill = slot(over(0, 1));
+    let busy = slot(over(0, 0));
+    let open = slot(free(1, 5));
+    let full = classed(free(1, 5), 1);
+    let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
+    for (veto, decodes, live, shadow) in [
+        (true, [busy, open], [1, 1], vec![1, 1]),
+        (
+            true,
+            [slot(free(0, 5)), slot(over(1, 0))],
+            [0, 0],
+            vec![0, 0],
+        ),
+        (true, [busy, full], [1, 1], vec![0, 0]),
+        (true, [classed(free(0, 0), 1), full], [0, 1], vec![]),
+        (true, [busy, classed(open, 2)], [0, 0], vec![0, 0]),
+        (true, [busy, slot(over(1, 5))], [0, 1], vec![0, 1]),
+        (false, [busy, open], [0, 1], vec![1, 1]),
+    ] {
+        let mut spec = capacity_spec(
+            "plan: pd-pair, profile: { prefill: steer, decode: other }, shadow: { decode: bare }",
+        );
+        if !veto {
+            spec.profiles.get_mut("other").expect("decode").filter = vec!["healthy".into()];
+        }
+        let engine = spec.validate().expect("a pair with a decode shadow");
+        let pools = PairPools {
+            prefills: &[prefill],
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let scratch = &mut Scratch::new();
+        let (mut chosen, mut audited) = ([0; 2], Vec::new());
+        for taken in &mut chosen {
+            let pair = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
+            assert_eq!(pair.trace().lifted, LiftedVeto::Overload);
+            let pick = pair.pick().expect("an overloaded prefill");
+            let side = PairSide::Decode;
+            let audit = engine.shadow_side(
+                0,
+                side,
+                &req,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                pick,
+                scratch,
+                &|_| None,
+            );
+            *taken = pair_of(&pair).1;
+            let audit = audit.expect("a decode shadow");
+            if let Some(pick) = audit.pick() {
+                audited.push(pick.targets.first().expect("a partner").position);
+            } else {
+                assert_eq!(
+                    sided(&audit),
+                    ((ShedReason::NoEndpoints, "partners"), Some(side))
+                );
+                assert_eq!(audit.trace().lifted, LiftedVeto::None);
+            }
+        }
+        chosen.sort_unstable();
+        audited.sort_unstable();
+        assert_eq!(
+            (chosen, audited),
+            (live, shadow),
+            "veto={veto}, {decodes:?}"
+        );
+    }
+}
+
+#[test]
+fn both_shadows_and_a_later_decode_use_the_promoted_pairs_refusal() {
+    let spec = capacity_spec(
+        "plan: pd-pair, profile: { prefill: other, decode: other }, \
+         shadow: { prefill: bare, decode: refuse }",
+    );
+    let engine = spec.validate().expect("only the shadow pair refuses");
+    let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
+    for busy in [[false, true], [true, false], [true, true], [false, false]] {
+        let [prefill, decode] = busy.map(|overloaded| {
+            let mut row = classed(free(0, 1), 1);
+            row.has_capacity = true;
+            row.health.overloaded = overloaded;
+            row
+        });
+        let pools = PairPools {
+            prefills: &[prefill],
+            decodes: &[decode],
+            ..PairPools::default()
+        };
+        let scratch = &mut Scratch::new();
+        let live = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
+        let pick = live.pick().expect("the live pair steers");
+        let check = |shadow: Option<Decision>, overloaded| {
+            let decision = shadow.expect("the shadow runs");
+            assert_eq!(decision.pick().is_none(), overloaded, "{busy:?}");
+            if overloaded {
+                assert_eq!(
+                    shed_of(&decision),
+                    (ShedReason::Saturated, "not-overloaded")
+                );
+            }
+        };
+        for (side, overloaded) in PairSide::BOTH.into_iter().zip(busy) {
+            let shadow = engine.shadow_side(
+                0,
+                side,
+                &req,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                pick,
+                scratch,
+                &|_| None,
+            );
+            check(shadow, overloaded);
+        }
+        let held = prefill.id;
+        let again = engine.decide_decode(&req, &pool, pools, held, None, &cx, scratch);
+        assert!(again.pick().is_some());
+        let later =
+            engine.shadow_decode_later(0, &req, &pool, pools, held, None, &cx, scratch, &|_| None);
+        check(later, busy[1]);
+    }
+}
 
 /// The shadow of a decode asked again reads the partners its call read
 /// by the word that call left in the scratch, never by its pick. Where
@@ -262,6 +398,11 @@ fn a_twin_follows_the_pairs_default_on_both_sides() {
     let (pair, tier, twins) = said(&engine, [free(0, 0), free(1, 0)], busy);
     assert_eq!((pair.1, tier), (1, LiftedVeto::Overload));
     assert_eq!(twins, [Some(pair.0), Some(1)]);
+    let mixed = [over(0, 0), free(1, 5)];
+    for (prefills, decodes) in [(busy, mixed), (mixed, busy)] {
+        let pair = said(&engine, prefills, decodes);
+        assert_eq!(pair, ((1, 1), LiftedVeto::Overload, [Some(1), Some(1)]));
+    }
     // A binding that sheds: every prefill is doubted. On each side the
     // worker over its thresholds holds the fewest requests, and neither
     // the default nor a twin takes it.
@@ -326,9 +467,9 @@ fn a_decodes_shadow_takes_its_ruled_run_behind_a_prefills_that_asked_the_default
         decodes[busier].in_flight = 4;
         let ((prefill, decode), twins) = said(decodes);
         assert_eq!(prefill, 0);
-        // The prefill's shadow took the default's prefill, and the
-        // decode's shadow the live decode.
-        assert_eq!(twins, [1, decode]);
+        // The prefill's shadow took the default's prefill, which its own
+        // stages place on the holder, and the decode's shadow the live decode.
+        assert_eq!(twins, [0, decode]);
     }
 }
 
@@ -390,16 +531,17 @@ fn a_prefills_shadow_shed_among_first_partners_goes_the_live_decisions_way() {
     let own = shadow_beside([room(free(0, 0), 2), room(over(1, 0), 1)], open);
     assert_eq!((order(&own)[0], own.trace().lifted), (0, LiftedVeto::None));
     // Every prefill is over: that run sheds too, and the shadow takes
-    // the default's prefill, the one of the least pair.
+    // the default's prefill, the one its profile picks.
     let default = shadow_beside([room(over(0, 1), 2), room(over(1, 5), 1)], open);
     let taken = (order(&default)[0], default.trace().lifted);
     assert_eq!(taken, (0, LiftedVeto::Overload));
-    // That prefill is at its limit: the shadow's answer is the limit's
-    // shed of the default, which names the prefill side and no lifted
-    // veto. The run's own refusal was the overload veto's.
+    // That prefill is at its limit: the default keeps the profile's slot
+    // check and takes the prefill that has a slot.
     let full = shadow_beside([classed(over(0, 1), 2), room(over(1, 5), 1)], open);
-    assert_eq!(sided(&full), (limit, Some(PairSide::Prefill)));
-    assert_eq!(full.trace().lifted, LiftedVeto::None);
+    assert_eq!(
+        (order(&full)[0], full.trace().lifted),
+        (1, LiftedVeto::Overload)
+    );
     // Every decode is over, so the default would pair past the overload
     // veto. The prefill of the other open class stands but for its
     // limit: the default answers nothing, and the run's own refusal
@@ -412,13 +554,17 @@ fn a_prefills_shadow_shed_among_first_partners_goes_the_live_decisions_way() {
 
 /// A picker that takes no row: its profile's run is a decline.
 #[derive(Debug)]
-struct Declines;
+pub(super) struct Declines;
 
 impl Lifecycle for Declines {}
 
 impl Picker for Declines {
     fn name(&self) -> &'static str {
         "declines"
+    }
+
+    fn takes_turns(&self) -> bool {
+        true
     }
 
     fn pick(
@@ -433,11 +579,7 @@ impl Picker for Declines {
     }
 }
 
-/// A prefill shadow's picker that declines keeps its decline among
-/// first partners, as a live prefill's does. The shadow asks no limit,
-/// no second run and no default. Taken for a refusal, the decline
-/// would turn into the limit's shed: the prefill shown stands but for
-/// its limit.
+/// The live rotation never decides for a shadow that takes turns of its own.
 #[test]
 fn a_prefill_shadows_decline_passes_through_among_first_partners() {
     let profile_of = |name: &str, picker: Box<dyn Picker>| Profile {
@@ -448,13 +590,15 @@ fn a_prefill_shadows_decline_passes_through_among_first_partners() {
     };
     let engine = Engine::new(
         vec![
-            profile_of("prefill", Box::new(Best)),
+            profile_of("prefill", Box::<RoundRobin>::default()),
             profile_of("decode", Box::new(Best)),
-            profile_of("prefill-twin", Box::new(Declines)),
+            Profile {
+                filters: vetoes(),
+                ..profile_of("prefill-twin", Box::new(Declines))
+            },
         ],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -466,28 +610,36 @@ fn a_prefill_shadows_decline_passes_through_among_first_partners() {
         Needs::default(),
     );
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
-    // Place 1 of each side holds the two workers that pair first.
-    let prefills = [classed(free(0, 0), 2), classed(free(1, 0), 1)];
+    let cx = Constraints {
+        places: Some(&[0, 1]),
+        ..cx
+    };
     let decodes = [classed(free(0, 0), 2), classed(free(1, 0), 1)];
-    let (pools, scratch) = (first_pools(&prefills, &decodes), &mut Scratch::new());
-    let live = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
-    assert_eq!(pair_of(&live), (1, 1));
-    let pick = live.pick().expect("a pair");
-    let side = PairSide::Prefill;
-    let shadow = engine.shadow_side(
-        0,
-        side,
-        &req,
-        &pool,
-        pools,
-        &cx,
-        &cx,
-        pick,
-        scratch,
-        &|_| None,
-    );
-    let declined = shadow.expect("the prefill's shadow");
-    assert_eq!(shed_of(&declined), (ShedReason::PolicyDeclined, "declines"));
+    let scratch = &mut Scratch::new();
+    for worker in [free, over] {
+        let prefills = [classed(worker(0, 0), 2), classed(worker(1, 0), 1)];
+        let pools = first_pools(&prefills, &decodes);
+        #[cfg(feature = "in-process")]
+        scratch.turnless([true, false]);
+        let live = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
+        assert_eq!(pair_of(&live), (1, 1));
+        let pick = live.pick().expect("a pair");
+        let side = PairSide::Prefill;
+        let shadow = engine.shadow_side(
+            0,
+            side,
+            &req,
+            &pool,
+            pools,
+            &cx,
+            &cx,
+            pick,
+            scratch,
+            &|_| None,
+        );
+        let declined = shadow.expect("the prefill's shadow");
+        assert_eq!(shed_of(&declined), (ShedReason::PolicyDeclined, "declines"));
+    }
 }
 
 /// A prefill's shadow asks the pair's default only under a live decode
@@ -724,4 +876,527 @@ fn a_decodes_shadow_with_no_partner_beside_the_default_sheds_under_partners() {
     let partners = (ShedReason::NoEndpoints, "partners");
     assert_eq!(sided(&shadow), (partners, Some(PairSide::Decode)));
     assert_eq!(shadow.trace().lifted, LiftedVeto::None);
+}
+
+/// What each open of a case's scope was handed: its stage's name, the
+/// request's budget and how many rows.
+type Opens = Arc<Mutex<Vec<(&'static str, u32, usize)>>>;
+
+/// What a case reads of the scopes its sides' shadows hold.
+#[derive(Default)]
+struct Scopes {
+    opens: Opens,
+    closed: Arc<AtomicUsize>,
+}
+
+impl Scopes {
+    /// A filter of a host's own build that opens a scope over its side's
+    /// rows, as a plugin's stage does, and states `frame`. It keeps every
+    /// row, keeps what each open was handed and counts its closes.
+    fn shown(&self, name: &'static str, frame: u32) -> Box<dyn Filter> {
+        Box::new(Shown {
+            name,
+            frame,
+            opens: Arc::clone(&self.opens),
+            closed: Arc::clone(&self.closed),
+        })
+    }
+
+    /// What the scopes were handed since the last read, each open closed
+    /// by then.
+    fn handed(&self) -> Vec<(&'static str, u32, usize)> {
+        let opens = std::mem::take(&mut *self.opens.lock().expect("no case panics under it"));
+        let closed = self.closed.swap(0, Ordering::Relaxed);
+        assert_eq!(closed, opens.len(), "each open is closed");
+        opens
+    }
+}
+
+/// The stage of [`Scopes::shown`].
+#[derive(Debug)]
+struct Shown {
+    name: &'static str,
+    frame: u32,
+    opens: Opens,
+    closed: Arc<AtomicUsize>,
+}
+
+impl DecisionScope for Shown {
+    fn open(&self, facts: &RequestFacts<'_>, rows: &[Candidate], _: &PoolFacts<'_>) {
+        let mut opens = self.opens.lock().expect("no case panics under it");
+        opens.push((self.name, facts.budget_micros, rows.len()));
+    }
+
+    fn close(&self) {
+        self.closed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn frame_micros(&self) -> u32 {
+        self.frame
+    }
+}
+
+impl Filter for Shown {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        Some(self)
+    }
+}
+
+/// A pair's engine built by hand. Its live prefill side reads the health
+/// stage alone, and its live decode side reads `decode`. Each side's
+/// shadow reads the health stage, the overload veto and then its stages of
+/// `twins`: the prefill's shadow's, then the decode's.
+fn pair_engine_showing(decode: Vec<Box<dyn Filter>>, twins: [Vec<Box<dyn Filter>>; 2]) -> Engine {
+    let side = |name: &str, filters: Vec<Box<dyn Filter>>| Profile {
+        name: name.into(),
+        filters,
+        scorers: vec![],
+        picker: Box::new(Best),
+    };
+    let twin = |name: &str, last: Vec<Box<dyn Filter>>| {
+        let mut filters = vetoes();
+        filters.extend(last);
+        side(name, filters)
+    };
+    let healthy: Vec<Box<dyn Filter>> = vec![Box::new(Healthy)];
+    let [prefill_twin, decode_twin] = twins;
+    Engine::new(
+        vec![
+            side("prefill", healthy),
+            side("decode", decode),
+            twin("decode-twin", decode_twin),
+            twin("prefill-twin", prefill_twin),
+        ],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::PdPair,
+            profile: 0,
+            decode_profile: Some(1),
+            shadow: Some(3),
+            decode_shadow: Some(2),
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    )
+}
+
+/// The floor of every shadow, in the microseconds a request states.
+fn floor() -> u32 {
+    u32::try_from(SHADOW_FLOOR.as_micros()).expect("a floor in microseconds")
+}
+
+/// A side's shadow profile that shows its rows to a plugin runs under a
+/// scope of its own: one over its side's whole list, opened once a run and
+/// closed behind it, under what the request has left less the floor. Each
+/// side is held to its own frames. A budget that holds the prefill's frame
+/// alone asks the prefill's shadow, and the decode's says none ahead of
+/// its run, beside the pair and where the decode is asked again: no scope
+/// opens for it. A twin names its live side's row. Such a side is asked
+/// by its own word: the run of a side that holds no scope says none for
+/// it, so its profile is never run shut.
+#[test]
+fn a_sides_shadow_that_shows_its_rows_runs_under_its_own_scope_where_its_frames_are_left() {
+    let scopes = Scopes::default();
+    let twins = [
+        vec![scopes.shown("shown-prefill", 2_000)],
+        vec![scopes.shown("shown-decode", 3_000)],
+    ];
+    let engine = pair_engine_showing(vetoes(), twins);
+    let prefills = [free(0, 0), free(1, 0), free(2, 0)].map(|worker| classed(worker, 1));
+    let decodes = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    // Whether each shadow names its live side's row for a request that
+    // states `budget_micros`: the prefill's and the decode's beside the
+    // pair, then the decode's where the decode is asked again. None for a
+    // shadow that says none.
+    let agreed = |budget_micros: u32| {
+        let req = RequestFacts {
+            budget_micros,
+            ..facts(1)
+        };
+        let scratch = &mut Scratch::new();
+        let live = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
+        let (pick, pair) = (live.pick().expect("a pair"), pair_of(&live));
+        let sides = PairSide::BOTH.map(|side| {
+            // The run of a side that holds no scope says none for such a
+            // side: its profile is never run shut.
+            let shut = engine.shadow_side(
+                0,
+                side,
+                &req,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                pick,
+                scratch,
+                &|_| None,
+            );
+            assert!(shut.is_none(), "{side:?}: run shut");
+            let shadow = engine.shadow_side_as::<true>(
+                0,
+                side,
+                &req,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                pick,
+                scratch,
+                &|_| None,
+            );
+            shadow.map(|shadow| order(&shadow)[0] == [pair.0, pair.1][side.index()])
+        });
+        let held = prefills[pair.0 as usize].id;
+        let again = engine.decide_decode(&req, &pool, pools, held, None, &cx, scratch);
+        let shut =
+            engine.shadow_decode_later(0, &req, &pool, pools, held, None, &cx, scratch, &|_| None);
+        assert!(shut.is_none(), "the decode asked again: run shut");
+        let later = engine.shadow_decode_later_as::<true>(
+            0,
+            &req,
+            &pool,
+            pools,
+            held,
+            None,
+            &cx,
+            scratch,
+            &|_| None,
+        );
+        let later = later.map(|shadow| order(&shadow)[0] == pair_of(&again).1);
+        (sides, later)
+    };
+    let floor = floor();
+    let all = ([Some(true); 2], Some(true));
+    assert_eq!(agreed(floor + 3_000), all);
+    let each = [
+        ("shown-prefill", 3_000, 3),
+        ("shown-decode", 3_000, 2),
+        ("shown-decode", 3_000, 2),
+    ];
+    assert_eq!(scopes.handed(), each);
+    // A budget that holds the prefill's frame alone.
+    for held in [floor + 2_999, floor + 2_000] {
+        assert_eq!(agreed(held), ([Some(true), None], None), "{held}");
+        assert_eq!(scopes.handed(), [("shown-prefill", held - floor, 3)]);
+    }
+    for short in [floor + 1_999, floor, floor - 1, 0] {
+        assert_eq!(agreed(short), ([None; 2], None), "{short}");
+        assert!(scopes.handed().is_empty(), "{short}: no scope opens");
+    }
+    // The widest budget, which a host that states none shows.
+    assert_eq!(agreed(u32::MAX), all);
+    let widest = scopes.handed();
+    let less_the_floor = |open: &(&str, u32, usize)| open.1 == u32::MAX - floor;
+    assert!(widest.iter().all(less_the_floor), "{widest:?}");
+}
+
+/// A side's shadow that shows its rows says none over a mask beside its
+/// side's rows, as the live pair declines a side that shows its rows over
+/// one, and no scope opens: the rows were not written for the plugin. The
+/// other side's shadow is asked all the same. The binding's word says so
+/// to its host a side at a time, by the side's phase, and the host writes
+/// that side's rows. The needs carry no mark of it.
+#[test]
+fn a_sides_shadow_that_shows_its_rows_says_none_over_a_mask_beside_its_rows() {
+    let scopes = Scopes::default();
+    let showing = |sides: [bool; 2]| {
+        let twin = |shown: bool, name| {
+            let stage = shown.then(|| scopes.shown(name, 1_000));
+            stage.into_iter().collect::<Vec<_>>()
+        };
+        let twins = [
+            twin(sides[0], "shown-prefill"),
+            twin(sides[1], "shown-decode"),
+        ];
+        pair_engine_showing(vetoes(), twins)
+    };
+    let engine = showing([true, true]);
+    let prefills = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
+    let decodes = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    let pool = PoolFacts::default();
+    let req = RequestFacts {
+        budget_micros: u32::MAX,
+        ..facts(1)
+    };
+    let plain = Constraints::default();
+    let masked = Constraints {
+        stalled: &[1],
+        ..plain
+    };
+    // Which shadows speak under each side's constraints: the prefill's and
+    // the decode's beside the pair, then the decode's where the decode is
+    // asked again. With them, how many scopes opened.
+    let speak = |cx: &Constraints<'_>, decode_cx: &Constraints<'_>| {
+        let scratch = &mut Scratch::new();
+        let live = engine.decide_pair(&req, &pool, pools, cx, decode_cx, scratch);
+        let (pick, pair) = (live.pick().expect("a pair"), pair_of(&live));
+        let sides = PairSide::BOTH.map(|side| {
+            let shadow = engine.shadow_side_as::<true>(
+                0,
+                side,
+                &req,
+                &pool,
+                pools,
+                cx,
+                decode_cx,
+                pick,
+                scratch,
+                &|_| None,
+            );
+            shadow.is_some()
+        });
+        let held = prefills[pair.0 as usize].id;
+        let _ = engine.decide_decode(&req, &pool, pools, held, None, decode_cx, scratch);
+        let later = engine.shadow_decode_later_as::<true>(
+            0,
+            &req,
+            &pool,
+            pools,
+            held,
+            None,
+            decode_cx,
+            scratch,
+            &|_| None,
+        );
+        (sides, later.is_some(), scopes.handed().len())
+    };
+    assert_eq!(speak(&plain, &plain), ([true, true], true, 3));
+    assert_eq!(speak(&masked, &plain), ([false, true], true, 2));
+    assert_eq!(speak(&plain, &masked), ([true, false], false, 1));
+    assert_eq!(speak(&masked, &masked), ([false, false], false, 0));
+
+    for sides in [[false, false], [true, false], [false, true], [true, true]] {
+        let engine = showing(sides);
+        for (phase, shown) in [Phase::Prefill, Phase::Decode].into_iter().zip(sides) {
+            let (needs, rows_shown, _) = engine.reads_for("m", phase);
+            assert_eq!(rows_shown, shown, "{sides:?}: {phase:?}");
+            assert_eq!(needs, engine.needs_for("m", phase));
+        }
+    }
+}
+
+/// A side's scope is a guard: opened behind every none that stands ahead
+/// of the side's run, and closed on every path out of it. A prefill's
+/// shadow that may not ask the pair's default says none behind its own
+/// run: its scope was opened by then, and is closed. A shadow whose stage
+/// panics has its scope closed while the panic unwinds.
+#[test]
+fn a_sides_scope_closes_on_every_path_out_of_its_run() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    /// Keeps every row, and does not say that it reads a row alone.
+    #[derive(Debug)]
+    struct Whole;
+
+    impl Filter for Whole {
+        fn name(&self) -> &'static str {
+            "whole"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+    }
+
+    /// Panics where it is asked about a row.
+    #[derive(Debug)]
+    struct Unwinds;
+
+    impl Filter for Unwinds {
+        fn name(&self) -> &'static str {
+            "unwinds"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            panic!("this stage unwinds where it is asked");
+        }
+    }
+
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let req = RequestFacts {
+        budget_micros: u32::MAX,
+        ..facts(1)
+    };
+    let decodes = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
+    // What the prefill's shadow says beside the pair over `prefills`, under
+    // a catch.
+    let prefill_said = |engine: &Engine, prefills: &[Candidate]| {
+        let pools = PairPools {
+            prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let scratch = &mut Scratch::new();
+        let live = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
+        let pick = live.pick().expect("a pair");
+        let side = PairSide::Prefill;
+        catch_unwind(AssertUnwindSafe(|| {
+            engine.shadow_side_as::<true>(
+                0,
+                side,
+                &req,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                pick,
+                scratch,
+                &|_| None,
+            )
+        }))
+    };
+    let opened = [("shown-prefill", u32::MAX - floor(), 2)];
+
+    // Every prefill is over its thresholds. The live prefill profile reads
+    // the health stage alone and takes one. Its shadow reads the vetoes and
+    // sheds, and would ask the pair's default. The live decode profile
+    // holds a filter that does not say it reads a row alone: the side says
+    // none.
+    let scopes = Scopes::default();
+    let mut decode = vetoes();
+    decode.push(Box::new(Whole));
+    let twins = [vec![scopes.shown("shown-prefill", 1_000)], vec![]];
+    let engine = pair_engine_showing(decode, twins);
+    let busy = [over(0, 1), over(1, 5)].map(|worker| classed(worker, 1));
+    let said = prefill_said(&engine, &busy);
+    assert!(matches!(said, Ok(None)), "none behind its run");
+    assert_eq!(
+        scopes.handed(),
+        opened,
+        "its scope was opened, and is closed"
+    );
+
+    // A stage of the shadow's that panics behind the scope's open.
+    let scopes = Scopes::default();
+    let last: Box<dyn Filter> = Box::new(Unwinds);
+    let twins = [vec![scopes.shown("shown-prefill", 1_000), last], vec![]];
+    let engine = pair_engine_showing(vetoes(), twins);
+    let idle = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
+    assert!(prefill_said(&engine, &idle).is_err(), "the stage unwound");
+    assert_eq!(scopes.handed(), opened, "closed while the panic unwinds");
+}
+
+/// A side's shadow marks its thread for its run and no longer. Its scope
+/// opens and closes under the mark, on the path that says none behind the
+/// run too. A live pair decided behind a side's shadow opens and closes
+/// its own scope under no mark, as with no shadow before it: a plugin kind
+/// that makes an instance again at a close makes it there as it does with
+/// no shadow.
+#[cfg(feature = "wasm")]
+#[test]
+fn a_sides_shadow_marks_its_thread_for_its_run_and_a_live_pair_behind_it_closes_unmarked() {
+    use crate::engine::framework::ShadowRun;
+
+    /// Keeps whether its thread stood marked at each open and each close.
+    #[derive(Debug, Default)]
+    struct Marked(Mutex<Vec<bool>>);
+
+    impl Marked {
+        fn note(&self) {
+            let mut marks = self.0.lock().expect("no case panics under it");
+            marks.push(ShadowRun::on_this_thread());
+        }
+
+        /// The marks kept since the last read.
+        fn read(&self) -> Vec<bool> {
+            std::mem::take(&mut *self.0.lock().expect("no case panics under it"))
+        }
+    }
+
+    impl DecisionScope for Marked {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {
+            self.note();
+        }
+
+        fn close(&self) {
+            self.note();
+        }
+    }
+
+    /// Keeps every row and holds a scope that reads the mark.
+    #[derive(Debug)]
+    struct Reads(Arc<Marked>);
+
+    impl Filter for Reads {
+        fn name(&self) -> &'static str {
+            "reads-the-mark"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(&*self.0)
+        }
+    }
+
+    let [live, prefill_side, decode_side] = [(); 3].map(|()| Arc::new(Marked::default()));
+    let reads = |marked: &Arc<Marked>| -> Vec<Box<dyn Filter>> {
+        vec![Box::new(Reads(Arc::clone(marked)))]
+    };
+    let mut decode = vetoes();
+    decode.extend(reads(&live));
+    let engine = pair_engine_showing(decode, [reads(&prefill_side), reads(&decode_side)]);
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let req = RequestFacts {
+        budget_micros: u32::MAX,
+        ..facts(1)
+    };
+    let decodes = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
+    // Over free prefills both shadows pick. Over prefills past their
+    // thresholds the prefill's shadow sheds and would ask the pair's
+    // default: the live decode profile holds a scope, and the side says
+    // none behind its run.
+    let idle = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
+    let busy = [over(0, 1), over(1, 5)].map(|worker| classed(worker, 1));
+    let scratch = &mut Scratch::new();
+    for (prefills, speaks) in [(&idle[..], true), (&busy[..], false)] {
+        let pools = PairPools {
+            prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let first = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
+        assert_eq!(live.read(), [false, false], "a live pair's scope");
+        let pick = first.pick().expect("a pair");
+        let said = PairSide::BOTH.map(|side| {
+            let shadow = engine.shadow_side_as::<true>(
+                0,
+                side,
+                &req,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                pick,
+                scratch,
+                &|_| None,
+            );
+            shadow.is_some()
+        });
+        assert_eq!(said, [speaks, true]);
+        assert_eq!(prefill_side.read(), [true, true], "the prefill's shadow");
+        assert_eq!(decode_side.read(), [true, true], "the decode's shadow");
+        assert!(!ShadowRun::on_this_thread(), "no mark behind the sides");
+        let behind = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
+        assert!(behind.pick().is_some());
+        assert_eq!(live.read(), [false, false], "a live pair behind them");
+    }
 }

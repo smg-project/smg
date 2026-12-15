@@ -38,6 +38,12 @@ use crate::{
     vllm_cache_salt::engine_cache_salt,
 };
 
+/// The cause code a vLLM engine (0.33 on) names on the `Error` finish of a
+/// request its own validation refused: a constraint whose grammar did not
+/// compile, a constraint whose backend is not the one the engine runs, or any
+/// other refusal of that validation.
+const VALIDATION_ERROR_CODE: &str = "validation_error";
+
 /// Ranked candidates to emit per position for a requested logprob count:
 /// unset/`0` means the sampled (or prompt) token's own logprob only, and `-1`
 /// means every candidate the engine returned.
@@ -49,12 +55,19 @@ pub(crate) fn ranked_candidate_count(requested: Option<i32>) -> usize {
     }
 }
 
-/// Shape one position's wire entries (sampled first, then the engine's ranked
-/// candidates) into `top_logprobs`: the sampled entry leads, then ranked
-/// candidates fill up to `top_k` entries. The engine leaves the sampled token
-/// in its ranked columns, so the ranked entry repeating it is skipped —
-/// otherwise the list would carry it twice and drop the last candidate.
-pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
+/// EngineCore includes the sample before its ranked candidates. Output carries
+/// that score in a separate column, so the first entry never counts as a rank.
+fn shape_output_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
+    let (token_ids, values) = entries
+        .iter()
+        .skip(1)
+        .take(top_k)
+        .map(|entry| (entry.token_id, entry.logprob))
+        .unzip();
+    vllm::TopLogProbs { token_ids, values }
+}
+
+fn shape_prompt_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
     let mut top = vllm::TopLogProbs::default();
     let Some((sampled, ranked)) = entries.split_first() else {
         return top;
@@ -64,13 +77,11 @@ pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm
     }
     top.values.push(sampled.logprob);
     top.token_ids.push(sampled.token_id);
-    for entry in ranked {
-        if top.token_ids.len() >= top_k {
-            break;
-        }
-        if entry.token_id == sampled.token_id {
-            continue;
-        }
+    for entry in ranked
+        .iter()
+        .filter(|entry| entry.token_id != sampled.token_id)
+        .take(top_k - 1)
+    {
         top.values.push(entry.logprob);
         top.token_ids.push(entry.token_id);
     }
@@ -250,7 +261,7 @@ impl MappedGenerateStream for VllmGenerateStream {
                 // The entries arrive sampled-first then rank-ordered; shape the
                 // requested count so one ranked list lands per sampled token.
                 if top_k > 0 {
-                    tick_top_logprobs.push(shape_top_logprobs(&position.entries, top_k));
+                    tick_top_logprobs.push(shape_output_top_logprobs(&position.entries, top_k));
                 }
             }
         }
@@ -296,29 +307,37 @@ impl MappedGenerateStream for VllmGenerateStream {
                 });
                 state.prompt_token_ids.push(selected.token_id);
                 if self.prompt_top_logprobs > 0 {
-                    state.prompt_top_logprobs.push(shape_top_logprobs(
-                        &position.entries,
-                        self.prompt_top_logprobs,
-                    ));
+                    let top =
+                        shape_prompt_top_logprobs(&position.entries, self.prompt_top_logprobs);
+                    state.prompt_top_logprobs.push(top);
                 }
             }
         }
 
         // An engine-side request failure (e.g. grammar compilation) must
         // surface as an error, not as a normal completion with empty output —
-        // that would produce a 200 with no content. The status names no cause:
-        // the same `Error` ends a request whose grammar rejected
-        // a token, a decode side whose KV load failed, an encoder-cache miss
+        // that would produce a 200 with no content. A bare `Error` names no
+        // cause: the same finish ends a request whose grammar rejected a
+        // token, a decode side whose KV load failed, an encoder-cache miss
         // and a pre-processing fault, and an `Abort` the frontend did not ask
-        // for is a pause or a shutdown aborting every request; so a
-        // constrained request's `Error` stays the engine's own report (the
-        // router retries, charges and probes it as such) and its `Abort` keeps
-        // its shape. The constraint-failure status is raised only by a wire
-        // whose engine attributes the failure (see the SGLang stream).
-        // A vLLM release from 0.33 on names its cause in a column of the
-        // output, which the reader logs. The gateway tells the engine's own
-        // report by the words of this status, so they stay.
+        // for is a pause or a shutdown aborting every request; so such an
+        // `Error` stays the engine's own report (the router retries, charges
+        // and probes it as such, and tells it by the words of this status, so
+        // they stay) and an `Abort` keeps its shape. A vLLM release from 0.33
+        // on names the cause: `validation_error` is the engine's own
+        // validation refusing the request (a grammar that does not compile, a
+        // backend that is not the one it runs, or another check of that
+        // validation), which every worker would refuse alike, so it ends as
+        // the caller's error with the engine's words. Any other cause keeps
+        // the engine's own report.
         if matches!(output.finish_reason, Some(EngineCoreFinishReason::Error)) {
+            if let Some(cause) = output
+                .error
+                .as_deref()
+                .filter(|cause| cause.code() == VALIDATION_ERROR_CODE)
+            {
+                return Err(tonic::Status::invalid_argument(cause.message()));
+            }
             return Err(tonic::Status::internal(
                 "engine finished the request with an error (see engine logs)",
             ));
@@ -471,7 +490,9 @@ impl Stream for VllmGenerateStream {
 /// - Usage: every sub reports the full `prompt_tokens` on its `Complete` (the
 ///   subs share one prompt), matching the gRPC engines' n>1 contract — the
 ///   pipeline de-duplicates (max per prompt), so nothing is counted n times.
-pub(crate) fn fan_out_requests(req: vllm::GenerateRequest) -> Vec<vllm::GenerateRequest> {
+pub(crate) fn fan_out_requests(
+    req: vllm::GenerateRequest,
+) -> impl ExactSizeIterator<Item = vllm::GenerateRequest> {
     let n = req.sampling_params.as_ref().map_or(1, |sp| sp.n.max(1));
     fan_out_n(req, n, |sub, i| {
         sub.request_id = format!("{}-{i}", sub.request_id);

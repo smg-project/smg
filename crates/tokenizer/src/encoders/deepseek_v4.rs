@@ -136,7 +136,7 @@ const REASONING_EFFORT_BEYOND_MAXIMUM: &str = "Reasoning Effort: Beyond maximum 
 
 /// Mirrors V4's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name (`tool_calls`, not `function_calls` like V3.2) and bare tags.
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[&Value]) -> String {
     render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
 }
 
@@ -432,7 +432,7 @@ pub(crate) fn render_messages(
     // thinking, a user turn otherwise.
     let messages = marks::without_marks(messages);
     // Preprocess: merge tool messages and sort tool results.
-    let merged = merge_tool_messages(&messages, IncomingBlocks::Rebuilt);
+    let merged = merge_tool_messages(messages.into_owned(), IncomingBlocks::Rebuilt);
     let mut full_messages = sort_tool_results_by_call_order(merged);
     let mut prompt = if params.add_default_bos_token {
         BOS.to_string()
@@ -449,7 +449,7 @@ pub(crate) fn render_messages(
     }
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
         let last_user_idx = find_last_user_index(&full_messages);
-        full_messages = drop_thinking_messages(&full_messages, last_user_idx, KEPT_ROLES);
+        full_messages = drop_thinking_messages(full_messages, last_user_idx, KEPT_ROLES);
     }
     for idx in 0..full_messages.len() {
         prompt.push_str(&render_message(

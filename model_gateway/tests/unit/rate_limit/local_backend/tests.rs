@@ -687,10 +687,7 @@ async fn evicted_bucket_comes_back_at_full_capacity() {
 /// floor on the host's scheduling, not on the backend.
 #[test]
 fn a_reserve_racing_the_sweep_never_debits_a_removed_bucket() {
-    use std::{
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-        time::Instant,
-    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::FutureExt;
 
@@ -705,11 +702,10 @@ fn a_reserve_racing_the_sweep_never_debits_a_removed_bucket() {
     let stop = AtomicBool::new(false);
     let parked = AtomicUsize::new(0);
     let rounds = AtomicUsize::new(0);
-    // The rounds are a fixed amount of work; this bounds a starved run.
-    let deadline = Instant::now() + Duration::from_secs(10);
 
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let mut threads = Vec::with_capacity(RESERVE_THREADS + 1);
+        threads.push(scope.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 backend.sweep_idle_buckets(Duration::ZERO);
                 if parked.load(Ordering::Acquire) == RESERVE_THREADS {
@@ -729,9 +725,9 @@ fn a_reserve_racing_the_sweep_never_debits_a_removed_bucket() {
                 // than after the sweep's whole slice.
                 std::thread::yield_now();
             }
-        });
+        }));
         for _ in 0..RESERVE_THREADS {
-            scope.spawn(|| {
+            threads.push(scope.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     let round = rounds.load(Ordering::Acquire);
                     for _ in 0..RESERVES_PER_ROUND {
@@ -758,18 +754,18 @@ fn a_reserve_racing_the_sweep_never_debits_a_removed_bucket() {
                         std::thread::yield_now();
                     }
                 }
-            });
+            }));
         }
-        while rounds.load(Ordering::Relaxed) < ROUNDS && Instant::now() < deadline {
+        // The rounds are a fixed amount of work with no wall bound, so a
+        // starved host takes longer and proves the same. A thread ends
+        // ahead of the stop only by a failed assert: the run stops there
+        // and the scope hands the panic on.
+        let failed = || threads.iter().any(|thread| thread.is_finished());
+        while rounds.load(Ordering::Relaxed) < ROUNDS && !failed() {
             std::thread::yield_now();
         }
         stop.store(true, Ordering::Relaxed);
     });
-
-    assert!(
-        rounds.load(Ordering::Relaxed) >= ROUNDS,
-        "the reserve threads and the sweep did not get through {ROUNDS} rounds in 10 s"
-    );
 }
 
 /// Force a reserve after the sweep collects an idle candidate, before

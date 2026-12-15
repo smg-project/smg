@@ -270,61 +270,126 @@ pub fn parse_perf_csv(text: &str) -> BTreeMap<String, f64> {
     out
 }
 
-/// jemalloc's exit statistics (the JSON the gateway prints at a clean shutdown with
-/// `stats_print:true,stats_print_opts:Jaxe`): allocation requests over the process's
+/// The line jemalloc's text statistics begin with.
+const JEMALLOC_BEGIN: &str = "___ Begin jemalloc statistics ___";
+
+/// The line they end with: a print without it was cut short.
+const JEMALLOC_END: &str = "--- End jemalloc statistics ---";
+
+/// One printed row of a size-class table of jemalloc's text statistics.
+struct ClassRow {
+    size: u64,
+    nmalloc: u64,
+    nrequests: u64,
+}
+
+/// jemalloc's exit statistics (the text the gateway prints at a clean shutdown with
+/// `stats_print:true,stats_print_opts:axe`): allocation requests over the process's
 /// life (tcache hits included) and the bytes requested, summed as size class x
-/// requests over the merged arena's bins and large extents. An object with `error`
-/// when the log holds none.
+/// requests over the merged arena's `bins:` and `large:` tables. The text form, because
+/// the JSON form carries no request count for a large size class. An object with
+/// `error` when the log holds none, a print without its end line (a gateway killed
+/// while it printed) or a table whose rows do not sum to its summary row (a table that
+/// ended at a line this reader cannot parse): each would read low.
 pub fn parse_jemalloc(log: &str) -> Value {
-    let Some(i) = log.find("\"jemalloc\"") else {
+    let Some((_, stats)) = log.rsplit_once(JEMALLOC_BEGIN) else {
         return json!({"error": "no jemalloc statistics in the gateway log"});
     };
-    let Some(j0) = log[..i].rfind('{') else {
-        return json!({"error": "no jemalloc statistics in the gateway log"});
+    let Some((stats, _)) = stats.split_once(JEMALLOC_END) else {
+        return json!({"error": "jemalloc statistics unreadable: the print has no end line"});
     };
-    let mut stream = serde_json::Deserializer::from_str(&log[j0..]).into_iter::<Value>();
-    let obj = match stream.next() {
-        Some(Ok(obj)) => obj,
-        Some(Err(err)) => return json!({"error": format!("jemalloc statistics unreadable: {err}")}),
-        None => return json!({"error": "jemalloc statistics unreadable: empty"}),
+    let (Some(small), Some(large)) = (class_rows(stats, "bins:"), class_rows(stats, "large:"))
+    else {
+        return json!({"error": "jemalloc statistics unreadable: no table of size classes"});
     };
-    let st = &obj["jemalloc"];
-    let merged = &st["stats.arenas"]["merged"];
-    let (small, large) = (&merged["small"], &merged["large"]);
-    let count = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let empty = Vec::new();
-    let bins_cfg = st["arenas"]["bin"].as_array().unwrap_or(&empty);
-    let lext_cfg = st["arenas"]["lextent"].as_array().unwrap_or(&empty);
-    let mut bytes_requested: u64 = 0;
-    for (k, b) in merged["bins"]
-        .as_array()
-        .unwrap_or(&empty)
-        .iter()
-        .enumerate()
-    {
-        if let Some(size) = bins_cfg.get(k).map(|c| count(c, "size")).filter(|s| *s > 0) {
-            bytes_requested += size * count(b, "nrequests");
-        }
-    }
-    for (k, b) in merged["lextents"]
-        .as_array()
-        .unwrap_or(&empty)
-        .iter()
-        .enumerate()
-    {
-        if let Some(size) = lext_cfg.get(k).map(|c| count(c, "size")).filter(|s| *s > 0) {
-            bytes_requested += size * count(b, "nrequests");
-        }
+    let requests = |rows: &[ClassRow]| rows.iter().map(|r| r.nrequests).sum::<u64>();
+    let calls = |rows: &[ClassRow]| rows.iter().map(|r| r.nmalloc).sum::<u64>();
+    let bytes = |rows: &[ClassRow]| rows.iter().map(|r| r.size * r.nrequests).sum::<u64>();
+    let whole = |name: &str, rows: &[ClassRow]| {
+        class_totals(stats, name) == Some((calls(rows), requests(rows)))
+    };
+    if !whole("small:", &small) || !whole("large:", &large) {
+        return json!({
+            "error": "jemalloc statistics unreadable: a table does not sum to its summary row"
+        });
     }
     json!({
-        "nrequests": count(small, "nrequests") + count(large, "nrequests"),
-        "small_nrequests": count(small, "nrequests"),
-        "large_nrequests": count(large, "nrequests"),
-        "nmalloc": count(small, "nmalloc") + count(large, "nmalloc"),
-        "bytes_requested": bytes_requested,
-        "allocated": st["stats"].get("allocated").cloned().unwrap_or(Value::Null),
-        "resident": st["stats"].get("resident").cloned().unwrap_or(Value::Null),
+        "nrequests": requests(&small) + requests(&large),
+        "small_nrequests": requests(&small),
+        "large_nrequests": requests(&large),
+        "nmalloc": calls(&small) + calls(&large),
+        "bytes_requested": bytes(&small) + bytes(&large),
+        "allocated": summary(stats, "Allocated: "),
+        "resident": summary(stats, "resident: "),
     })
+}
+
+/// The rows of the table of the text statistics whose header row begins with `name`
+/// (`bins:` or `large:`): the size class, the allocations and the requests of every
+/// printed class, the columns found by the header's names. jemalloc prints `---` for a
+/// run of classes nothing was asked of; the table ends at the first other line. The
+/// first such table is the merged arena's (the per-arena ones are not asked for).
+/// None without the table.
+fn class_rows(stats: &str, name: &str) -> Option<Vec<ClassRow>> {
+    let mut lines = stats.lines();
+    let header: Vec<&str> = lines
+        .by_ref()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|cells| cells.first() == Some(&name) && cells.contains(&"size"))?;
+    let column = |key: &str| header.iter().skip(1).position(|cell| *cell == key);
+    let (size, nmalloc, nrequests) = (column("size")?, column("nmalloc")?, column("nrequests")?);
+    let mut rows = Vec::new();
+    for line in lines {
+        let cells: Vec<&str> = line.split_whitespace().collect();
+        if cells == ["---"] {
+            continue;
+        }
+        let number = |k: usize| cells.get(k).and_then(|cell| cell.parse::<u64>().ok());
+        let (Some(size), Some(nmalloc), Some(nrequests)) =
+            (number(size), number(nmalloc), number(nrequests))
+        else {
+            break;
+        };
+        rows.push(ClassRow {
+            size,
+            nmalloc,
+            nrequests,
+        });
+    }
+    Some(rows)
+}
+
+/// The allocations and the requests of the merged arena's summary row `name` (`small:`
+/// or `large:`, under the header row `allocated nmalloc (#/sec) ndalloc (#/sec)
+/// nrequests ..` above the tables), the columns found by the header's names. jemalloc
+/// sums both over the size classes of the row's table, so the rows of a table read
+/// whole sum to them. None without the row.
+fn class_totals(stats: &str, name: &str) -> Option<(u64, u64)> {
+    let mut lines = stats
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>());
+    let header = lines
+        .by_ref()
+        .find(|cells| cells.first() == Some(&"allocated"))?;
+    let row = lines.find(|cells| cells.first() == Some(&name))?;
+    // the row's first cell is its name: a column stands one cell behind its header cell
+    let number = |key: &str| {
+        let column = header.iter().position(|cell| *cell == key)?;
+        row.get(column + 1)?.parse::<u64>().ok()
+    };
+    Some((number("nmalloc")?, number("nrequests")?))
+}
+
+/// The byte count behind `key` on the summary line of the text statistics
+/// (`Allocated: .., active: .., metadata: .., resident: .., ..`); null when absent.
+fn summary(stats: &str, key: &str) -> Value {
+    stats
+        .lines()
+        .find(|line| line.starts_with("Allocated: "))
+        .and_then(|line| line.split(key).nth(1))
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .map_or(Value::Null, Value::from)
 }
 
 #[cfg(test)]

@@ -2,9 +2,11 @@
 //! their binding. They hold the session verdict each side's lease keeps, the
 //! claims a decision makes for a key, and where each claim leaves. They also
 //! hold two counts the leases on file keep on each side's worker: the keys
-//! it carries, and a key's requests under a rule's cap.
+//! it carries, and a key's requests under a rule's cap. One case holds that
+//! a controller takes a rule that issues a session id.
 
 use super::*;
+use crate::{document::spec::SpecError, service::controller::Controller};
 
 /// A served pair under a sessions rule keeps a session verdict a side on
 /// file. The first request of a key claims a worker on each side. The
@@ -25,7 +27,7 @@ fn a_served_pairs_decode_dispatch_elsewhere_withdraws_the_decode_sides_own_claim
     for name in ["d0", "d1"] {
         side_member(&store, &objects, name, Role::Decode, None);
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let leased = |n: u8| {
         let frame = keyed(at_prefill(n, WireModes::NONE, None), 7);
@@ -69,7 +71,7 @@ fn a_served_decode_calls_side_keeps_the_calls_own_session_verdict() {
     for name in ["d0", "d1"] {
         side_member(&store, &objects, name, Role::Decode, None);
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let mut frame = keyed(at_prefill(1, WireModes::NONE, None), 7);
     frame.decode_later = true;
@@ -77,7 +79,7 @@ fn a_served_decode_calls_side_keeps_the_calls_own_session_verdict() {
     assert_eq!(decode, None, "the decode side stands chosen");
     let first = pairs_of(&decision)[0].1;
     let on_file = || {
-        let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+        let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
         let side = sides.decode.expect("a pair's lease");
         (side.state, side.session_verdict)
     };
@@ -92,7 +94,7 @@ fn a_served_decode_calls_side_keeps_the_calls_own_session_verdict() {
     let (side, issue) = issued.expect("a pick's issue");
     assert_eq!(side.session_verdict, SessionVerdict::Pinned);
     assert_eq!(on_file(), (LeaseState::ISSUED, SessionVerdict::Pinned));
-    assert!(store.unissue_decode(GATEWAY, prefill.id, issue));
+    assert!(store.unissue_decode(GATEWAY, prefill.id, issue, ReleaseReason::Abandoned));
     assert_eq!(on_file(), claimed);
 }
 
@@ -102,7 +104,7 @@ fn a_served_decode_calls_side_keeps_the_calls_own_session_verdict() {
 /// stage heard that side's issue: the release that ends the prefill takes
 /// the decode's claim back with it, and the key's next pair is placed as a
 /// key no request carried. A release that names such a decode alone takes
-/// its claim back at that word. A release for another reason takes no
+/// its claim back at that word. A release for a client that left takes no
 /// claim back.
 #[test]
 fn a_served_refused_pair_keeps_no_claim_on_a_decode_that_stood_chosen() {
@@ -115,13 +117,13 @@ fn a_served_refused_pair_keeps_no_claim_on_a_decode_that_stood_chosen() {
     for name in ["d0", "d1"] {
         side_member(&store, &objects, name, Role::Decode, None);
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let later = |n: u8, key: u64| {
         let mut frame = keyed(at_prefill(n, WireModes::NONE, None), key);
         frame.decode_later = true;
         let (decision, prefill, _) = leased_pair(&store, &objects, frame, now);
-        let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+        let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
         let decode = sides.decode.expect("a pair's lease");
         (pairs_of(&decision), prefill, decode)
     };
@@ -146,7 +148,7 @@ fn a_served_refused_pair_keeps_no_claim_on_a_decode_that_stood_chosen() {
     release(&prefill, whole, refused);
     assert_eq!(pins(keys), [none; 2], "neither claim stays");
     // The key's next pair claims anew, over both decodes, and a release
-    // for another reason takes no claim back.
+    // for a client that left takes no claim back.
     let (next, again, decode) = later(2, 7);
     assert_eq!(next.len(), 2, "{next:?}");
     assert!(matches!(decode.session_verdict, SessionVerdict::Claimed(_)));
@@ -161,6 +163,61 @@ fn a_served_refused_pair_keeps_no_claim_on_a_decode_that_stood_chosen() {
     assert_eq!(pins(keys), [alone(p), none], "the decode's claim goes");
     release(&prefill, whole, refused);
     assert_eq!(pins(keys), [none; 2]);
+}
+
+/// A served pair released as a late decision keeps no claim on either
+/// side, as one whose commit refused every target: its decision claimed a
+/// worker for each side's key, and no host used that decision. A decode
+/// asked for later stood chosen, and its claim goes with its prefill's. A
+/// pair released as abandoned keeps both claims.
+#[test]
+fn a_served_pair_released_as_a_late_decision_keeps_no_claim_on_either_side() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(ruled_pair_plan())
+        .expect("above the unbound start");
+    let p = side_member(&store, &objects, "p0", Role::Prefill, None);
+    for name in ["d0", "d1"] {
+        side_member(&store, &objects, name, Role::Decode, None);
+    }
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let hand = open(&store, GATEWAY);
+    let alone = |id| Some([id, WorkerId(0)]);
+    let none = Some([WorkerId(0); 2]);
+    // Each pair by its frame's number and its key: whether its decode is
+    // asked for later, the reason of its release, whether its claims stay.
+    let late = proto::released::Reason::LateDecision;
+    let pairs = [
+        (1, 7, false, late, false),
+        (2, 8, true, late, false),
+        (3, 9, false, proto::released::Reason::Abandoned, true),
+    ];
+    for (n, key, later, reason, stay) in pairs {
+        let mut frame = keyed(at_prefill(n, WireModes::NONE, None), key);
+        frame.decode_later = later;
+        let (decision, prefill, _) = leased_pair(&store, &objects, frame, now);
+        let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
+        let decode = sides.decode.expect("a pair's lease");
+        let filed = if later {
+            LeaseState::Chosen
+        } else {
+            LeaseState::ISSUED
+        };
+        assert_eq!(decode.state, filed, "pair {n}: its decode side");
+        let pins = || [prefill.session, decode.session].map(|session| pins_of(&store, session));
+        let claimed = [alone(p), alone(pairs_of(&decision)[0].1)];
+        assert_eq!(pins(), claimed, "pair {n}: a claim a side");
+        let word = proto::Released {
+            what: Some(proto::released::What::LeaseId(prefill.id.0)),
+            reason: reason.into(),
+            side: proto::Side::Unspecified.into(),
+        };
+        lifecycle::released(&store, &hand, &word).expect("the frame reads");
+        let left = if stay { claimed } else { [none; 2] };
+        assert_eq!(pins(), left, "pair {n}: {reason:?}");
+    }
 }
 
 /// A served pair whose commit refused every target keeps no claim on a
@@ -184,7 +241,7 @@ fn a_served_refused_pair_keeps_no_claim_behind_a_decode_call() {
     for name in ["d0", "d1"] {
         side_member(&store, &objects, name, Role::Decode, None);
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let hand = open(&store, GATEWAY);
     let alone = |id| Some([id, WorkerId(0)]);
@@ -203,7 +260,7 @@ fn a_served_refused_pair_keeps_no_claim_behind_a_decode_call() {
         frame.decode_later = true;
         let (decision, prefill, _) = leased_pair(&store, &objects, frame, now);
         let first = pairs_of(&decision)[0].1;
-        let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+        let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
         let decode = sides.decode.expect("a pair's lease");
         let pins = || [prefill.session, decode.session].map(|session| pins_of(&store, session));
         let own = sent(&prefill, proto::Side::Prefill, 0);
@@ -250,6 +307,20 @@ fn a_served_refused_pair_keeps_no_claim_behind_a_decode_call() {
 /// pair's dispatch.
 #[test]
 fn a_served_pairs_late_refusal_leaves_a_newer_pairs_claims() {
+    told_late_under(proto::released::Reason::CommitFailed);
+}
+
+/// A release that says a late decision, told late, takes back no claim of
+/// a newer decision either: the table knows a claim by its worker and by
+/// the instant its lease was issued under.
+#[test]
+fn a_served_pairs_late_decision_told_late_leaves_a_newer_pairs_claims() {
+    told_late_under(proto::released::Reason::LateDecision);
+}
+
+/// The pair of the two cases above: its release under `reason` comes
+/// behind a newer pair's claims on the same two workers.
+fn told_late_under(reason: proto::released::Reason) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     // A key idles out inside the life of a pair's lease.
@@ -257,7 +328,7 @@ fn a_served_pairs_late_refusal_leaves_a_newer_pairs_claims() {
     store.apply(idle).expect("above the unbound start");
     let p = side_member(&store, &objects, "p0", Role::Prefill, None);
     let d = side_member(&store, &objects, "d0", Role::Decode, None);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let hand = open(&store, GATEWAY);
     let alone = |id| Some([id, WorkerId(0)]);
@@ -267,7 +338,7 @@ fn a_served_pairs_late_refusal_leaves_a_newer_pairs_claims() {
     let mut frame = keyed(at_prefill(1, WireModes::NONE, None), 7);
     frame.decode_later = true;
     let (_, first, _) = leased_pair(&store, &objects, frame, now);
-    let sides = LeasesStore::sides(&*store, GATEWAY, first.id).expect("on file");
+    let sides = MemoryStore::sides(&store, GATEWAY, first.id).expect("on file");
     let chosen = sides.decode.expect("a pair's lease");
     assert_eq!((first.session_verdict, chosen.session_verdict), claimed);
     let pins = || [first.session, chosen.session].map(|session| pins_of(&store, session));
@@ -282,14 +353,14 @@ fn a_served_pairs_late_refusal_leaves_a_newer_pairs_claims() {
     let decode = decode.expect("issued with its prefill");
     assert_eq!((prefill.session_verdict, decode.session_verdict), claimed);
     // The first pair's decode call follows the newer claim as a pin, and
-    // its commit then refuses every target.
+    // the pair is then released whole under `reason`.
     let call = keyed(at_call(3, first.id, WireModes::NONE, None), 7);
     let (_, issued) = leased_call(&store, &objects, call, later);
     let (side, _) = issued.expect("a pick's issue");
     assert_eq!(side.session_verdict, SessionVerdict::Pinned);
     let word = proto::Released {
         what: Some(proto::released::What::LeaseId(first.id.0)),
-        reason: proto::released::Reason::CommitFailed.into(),
+        reason: reason.into(),
         side: proto::Side::Unspecified.into(),
     };
     lifecycle::released(&store, &hand, &word).expect("the frame reads");
@@ -324,7 +395,7 @@ fn a_served_decode_calls_claim_leaves_at_its_own_release() {
     for name in ["d0", "d1"] {
         side_member(&store, &objects, name, Role::Decode, None);
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let hand = open(&store, GATEWAY);
     let mut frame = keyed(at_prefill(1, WireModes::NONE, None), 7);
@@ -333,7 +404,7 @@ fn a_served_decode_calls_claim_leaves_at_its_own_release() {
     let chosen = pairs_of(&decision);
     assert!(chosen.len() > 1 && chosen[0].1 != chosen[1].1, "{chosen:?}");
     let (first, second) = (chosen[0].1, chosen[1].1);
-    let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+    let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
     let decode = sides.decode.expect("a pair's lease");
     let pins = || pins_of(&store, decode.session);
     assert_eq!(pins(), Some([first, WorkerId(0)]), "the first claim");
@@ -383,7 +454,7 @@ fn a_served_pairs_keyed_lease_counts_its_key_on_each_sides_worker() {
     let [p0, p1] =
         ["p0", "p1"].map(|name| side_member(&store, &objects, name, Role::Prefill, None));
     let [d0, d1] = ["d0", "d1"].map(|name| side_member(&store, &objects, name, Role::Decode, None));
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     // What the workers' objects count, and what the pairs that stand make:
     // the two prefills, then the two decodes.
@@ -406,7 +477,7 @@ fn a_served_pairs_keyed_lease_counts_its_key_on_each_sides_worker() {
     };
     let released = |lease: LeaseId| {
         let gone = ReleaseReason::ClientGone;
-        assert!(LeasesStore::released(&*store, GATEWAY, lease, None, gone));
+        assert!(MemoryStore::released(&store, GATEWAY, lease, None, gone));
     };
     let (_, keyless) = leased(1, None);
     assert_eq!(keys(), [0; 4], "a pair with no key counts for none");
@@ -448,7 +519,7 @@ fn a_served_pair_hands_each_sides_key_on_at_its_rules_cap() {
             side_member(&store, &objects, name, role, None);
         }
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let leased = |n: u8| {
         let frame = keyed(at_prefill(n, WireModes::NONE, None), 7);
@@ -511,7 +582,7 @@ fn a_served_decode_call_hands_its_sides_key_on_at_its_rules_cap() {
         .expect("above the unbound start");
     let p = side_member(&store, &objects, "p0", Role::Prefill, None);
     let decodes = ["d0", "d1"].map(|name| side_member(&store, &objects, name, Role::Decode, None));
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let hand = open(&store, GATEWAY);
     let leased = |n: u8, later: bool| {
@@ -571,7 +642,7 @@ fn a_served_pairs_later_decode_counts_its_key_from_its_calls_issue() {
         let p = side_member(&store, &objects, "p0", Role::Prefill, None);
         let decodes =
             ["d0", "d1"].map(|name| side_member(&store, &objects, name, Role::Decode, None));
-        LeasesStore::set_term(&*store, 1);
+        MemoryStore::set_term(&store, 1);
         let now = Instant::now();
         let keys = || keys_on(&objects, ["p0", "d0", "d1"]);
         let frame = at_prefill(1, WireModes::NONE, None);
@@ -597,7 +668,7 @@ fn a_served_pairs_later_decode_counts_its_key_from_its_calls_issue() {
         let mut counted = [held, 0, 0];
         counted[1 + other] = 1;
         assert_eq!(keys(), counted, "the call's issue, on the decode it picked");
-        assert!(store.unissue_decode(GATEWAY, prefill.id, issue));
+        assert!(store.unissue_decode(GATEWAY, prefill.id, issue, ReleaseReason::Abandoned));
         assert_eq!(keys(), [held, 0, 0], "the issue taken back");
     }
 }
@@ -630,18 +701,19 @@ fn ruled_pair_plan_with(set: impl FnOnce(&mut SessionsSpec)) -> AppliedSpec {
         "prefills": { "filter": ["healthy"], "pick": "random" },
         "decodes": { "filter": ["healthy"], "pick": "random" }
       },
+      "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
       "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "prefills", "decode": "decodes" },
-          "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
+        { "plan": "pd-pair",
+          "profile": { "prefill": "prefills", "decode": "decodes" },
+          "sessions": "sticky" },
         { "profile": "prefills" }
       ]
     }"#;
     let mut document: PolicySpec =
         serde_json::from_str(document).expect("a document of this build");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     set(rule.expect("the pair's rule"));
-    staged(&document, &StageRegistry::builtin().without_lifecycle())
+    staged(&document, &StageRegistry::builtin())
 }
 
 /// A decode call the rule places on another decode than its pair's first
@@ -671,7 +743,7 @@ fn a_served_decode_call_on_another_decode_takes_the_keys_pin_with_it() {
     for name in ["d0", "d1"] {
         side_member(&store, &objects, name, Role::Decode, None);
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let hand = open(&store, GATEWAY);
     let alone = |id| Some([id, WorkerId(0)]);
@@ -711,7 +783,7 @@ fn a_served_decode_call_on_another_decode_takes_the_keys_pin_with_it() {
         frame.decode_later = true;
         let (decision, prefill, _) = leased_pair(&store, &objects, frame, now);
         let first = pairs_of(&decision)[0].1;
-        let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+        let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
         let chosen = sides.decode.expect("a pair's lease").session;
         // The pins of the prefill side's key, then of the decode side's as
         // the pair's first frame states it.
@@ -776,11 +848,13 @@ fn a_served_decode_call_on_another_decode_takes_the_keys_pin_with_it() {
     }
 }
 
-/// A decode call that is taken back leaves the key's pins as the call
-/// wrote them until the next word of its pair. The dispatch of the decode
-/// the pair's first decision claimed, told under the pair's own lease,
-/// leaves the key on that decode alone. A call whose commit failed leaves
-/// the key there at once. A second call behind one taken back follows a
+/// A decode call that is taken back as abandoned leaves the key's pins as
+/// the call wrote them until the next word of its pair. The dispatch of
+/// the decode the pair's first decision claimed, told under the pair's own
+/// lease, leaves the key on that decode alone. A call whose commit failed,
+/// and one taken back as a late decision, leaves the key there at once: a
+/// release under either reason takes the call's claim back. A second call
+/// behind one taken back as abandoned follows a
 /// pin of the key and claims nothing: sent on the first call's decode, the
 /// pair's decode leaves the key on that decode alone; sent on the first
 /// decision's decode, it leaves both pins.
@@ -795,7 +869,7 @@ fn a_served_decode_call_taken_back_takes_the_keys_pin_with_it_to_its_first_decod
     for name in ["d0", "d1"] {
         side_member(&store, &objects, name, Role::Decode, None);
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let hand = open(&store, GATEWAY);
     let alone = |id| Some([id, WorkerId(0)]);
@@ -820,7 +894,7 @@ fn a_served_decode_call_taken_back_takes_the_keys_pin_with_it_to_its_first_decod
         frame.decode_later = true;
         let (decision, prefill, _) = leased_pair(&store, &objects, frame, now);
         let first = pairs_of(&decision)[0].1;
-        let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+        let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
         let chosen = sides.decode.expect("a pair's lease").session;
         let own = sent(&prefill, proto::Side::Prefill, 0);
         lifecycle::dispatched(&store, &hand, &own, now).expect("the frame reads");
@@ -833,16 +907,21 @@ fn a_served_decode_call_taken_back_takes_the_keys_pin_with_it_to_its_first_decod
             store.take_back_decode(GATEWAY, prefill.id, reason),
             "{name}: the call's issue is taken back"
         );
-        // A failed commit takes the call's claim back with the issue.
-        let behind = if matches!(reason, ReleaseReason::CommitFailed) {
+        // A failed commit and a late decision take the call's claim back
+        // with the issue.
+        let taken = matches!(
+            reason,
+            ReleaseReason::CommitFailed | ReleaseReason::LateDecision
+        );
+        let behind = if taken {
             alone(first)
         } else {
             Some([first, other])
         };
         assert_eq!(pins_of(&store, chosen), behind, "{name}: taken back");
-        // A second call follows a pin of the key and claims nothing: the
-        // first call's decode while the first decode is not ready, the
-        // first decode once it is.
+        // A second call, behind a call taken back as abandoned, follows a
+        // pin of the key and claims nothing: the first call's decode while
+        // the first decode is not ready, the first decode once it is.
         let second = second.map(|ready| {
             if ready {
                 stand(&objects, &store, first, WorkerStatus::Ready);
@@ -892,7 +971,7 @@ fn a_served_decode_call_leaves_the_claim_of_a_later_request_of_its_key() {
         side_member(&store, &objects, "p0", Role::Prefill, None);
         let d0 = side_member(&store, &objects, "d0", Role::Decode, None);
         let d1 = side_member(&store, &objects, "d1", Role::Decode, None);
-        LeasesStore::set_term(&*store, 1);
+        MemoryStore::set_term(&store, 1);
         let now = Instant::now();
         let later = now + Duration::from_secs(3);
         let hand = open(&store, GATEWAY);
@@ -903,7 +982,7 @@ fn a_served_decode_call_leaves_the_claim_of_a_later_request_of_its_key() {
             let mut frame = keyed(at_prefill(n, WireModes::NONE, None), 7);
             frame.decode_later = true;
             let (_, prefill, _) = leased_pair(&store, &objects, frame, at);
-            let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+            let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
             (prefill, sides.decode.expect("a pair's lease").session)
         };
         // The first pair claims the one decode that is ready.
@@ -970,7 +1049,7 @@ fn a_served_decode_calls_dispatch_keeps_the_decode_a_later_request_followed() {
         side_member(&store, &objects, "p0", Role::Prefill, None);
         let d0 = side_member(&store, &objects, "d0", Role::Decode, None);
         let d1 = side_member(&store, &objects, "d1", Role::Decode, None);
-        LeasesStore::set_term(&*store, 1);
+        MemoryStore::set_term(&store, 1);
         let now = Instant::now();
         let later = now + Duration::from_secs(3);
         let hand = open(&store, GATEWAY);
@@ -981,7 +1060,7 @@ fn a_served_decode_calls_dispatch_keeps_the_decode_a_later_request_followed() {
             let mut frame = keyed(at_prefill(n, WireModes::NONE, None), 7);
             frame.decode_later = true;
             let (_, prefill, _) = leased_pair(&store, &objects, frame, at);
-            let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+            let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
             (prefill, sides.decode.expect("a pair's lease"))
         };
         // The first pair claims the one decode that is ready.
@@ -1029,4 +1108,39 @@ fn a_served_decode_calls_dispatch_keeps_the_decode_a_later_request_followed() {
             assert_eq!(pins_of(&store, key), alone(d1), "sent nowhere");
         }
     }
+}
+
+/// A controller issues no session id, and says the word by its clients'
+/// word: a decision takes the key its client's frame states, and a client
+/// that issues ids states the issued id there. So it takes a rule that
+/// says `issue_session_id` over whatever catalog it is handed. A host that
+/// does not say the word refuses the same spec by the field's path, in
+/// the words of a host that issues none: so it refuses its controller's
+/// push of it.
+#[test]
+fn a_controller_takes_a_rule_that_issues_a_session_id_over_any_catalog() {
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "view": { "headers": ["x-session-id"] },
+          "profiles": { "live": { "pick": "random" } },
+          "sessions": { "sticky": { "sticky_header": "x-session-id", "issue_session_id": true } },
+          "bindings": [
+            { "match": { "model": "*" }, "profile": "live",
+              "sessions": "sticky" }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    let says = StageRegistry::builtin().issuing_session_ids();
+    for handed in [StageRegistry::builtin(), says] {
+        let served = Controller::served_catalog(handed);
+        assert!(spec.validate_in(&served, &[]).is_ok());
+    }
+    let refused = match spec.validate_in(&StageRegistry::builtin(), &[]) {
+        Err(SpecError::NotInBuild { path, what }) => (path, what),
+        other => panic!("not refused as lacking: {:?}", other.err()),
+    };
+    let at = "sessions.sticky.issue_session_id".to_owned();
+    assert_eq!(refused, (at, "issuing a session id"));
 }

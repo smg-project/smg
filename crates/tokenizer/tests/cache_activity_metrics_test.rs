@@ -52,7 +52,14 @@ fn activity_counts_lookups_reuse_and_capacity_evictions_across_instances() {
     assert_eq!(cache_activity_stats()[0].evictions, 1);
 
     {
-        let l1 = L1Cache::new(20);
+        // An entry is charged its ids and a fixed overhead: a cache with room
+        // tells what one charges, and the cache under test holds one, not two.
+        let roomy = L1Cache::new(1 << 20);
+        roomy
+            .insert_at_boundaries("é|tail", &Bytes, &["|"], false)
+            .unwrap();
+        assert_eq!(roomy.len(), 1);
+        let l1 = L1Cache::new(2 * roomy.stats().memory_bytes - 1);
         assert!(l1.longest_prefix_match("plain", &["|"], false).is_none());
         assert!(l1.longest_prefix_match("é|tail", &["|"], false).is_none());
         l1.insert_at_boundaries("é|tail", &Bytes, &["|"], false)

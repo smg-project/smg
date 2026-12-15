@@ -607,9 +607,12 @@ pub fn strip_protocol(url: &str) -> String {
 }
 
 /// Ensure URL has a gRPC scheme — handles bare `host:port` and HTTP(S) inputs.
+/// An `https://` address becomes `grpcs://`, never a plaintext dial.
 pub fn grpc_base_url(url: &str) -> String {
     if strip_scheme(url, "grpc://").is_some() || strip_scheme(url, "grpcs://").is_some() {
         url.trim_end_matches('/').to_string()
+    } else if let Some(address) = strip_scheme(url, "https://") {
+        format!("grpcs://{}", address.trim_end_matches('/'))
     } else {
         format!("grpc://{}", strip_protocol(url).trim_end_matches('/'))
     }
@@ -619,7 +622,7 @@ pub fn grpc_base_url(url: &str) -> String {
 /// dial URI. A gRPC channel is dialled by an HTTP-scheme URI, while a
 /// registration names a gRPC worker by the `grpc://` scheme: a leading
 /// `http://` becomes `grpc://`. Any other address is given back as written;
-/// unlike [`grpc_base_url`], a secure scheme, a bare `host:port`, an
+/// unlike [`grpc_base_url`], an `https://` scheme, a bare `host:port`, an
 /// upper-case scheme and a closing slash all stay.
 pub fn grpc_registration_url(url: &str) -> String {
     url.strip_prefix("http://")
@@ -1159,13 +1162,16 @@ mod tests {
     }
 
     /// The gRPC base keeps a gRPC scheme as the address has it, the secure
-    /// one too, names any other address `grpc://`, and ends without a slash.
+    /// one too, names an `https://` address `grpcs://` and any other
+    /// `grpc://`, and ends without a slash.
     #[test]
     fn the_grpc_base_keeps_a_secure_scheme_and_ends_without_a_slash() {
         for (url, base) in [
             ("grpc://p:1", "grpc://p:1"),
             ("grpcs://p:1", "grpcs://p:1"),
             ("grpcs://p:1/", "grpcs://p:1"),
+            ("https://p:1/", "grpcs://p:1"),
+            ("HTTPS://p:1", "grpcs://p:1"),
             ("http://p:1/", "grpc://p:1"),
             ("p:1", "grpc://p:1"),
         ] {

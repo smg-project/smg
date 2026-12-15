@@ -27,11 +27,6 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "ci_rust_tests.sh"
 WORKFLOW = REPO / ".github" / "workflows" / "pr-test-rust.yml"
 
-# The deliberate splits of one package over several shards.
-SPLIT_PACKAGES = {
-    "smg": lambda shard: shard.startswith("gateway-"),
-    "smg-radix-tree": lambda shard: shard in ("kv", "radix-fuzz"),
-}
 INFRA_FILES = (
     "Cargo.toml",
     "Cargo.lock",
@@ -173,11 +168,8 @@ class ShardTableTests(unittest.TestCase):
         )
         for name in members:
             shards = owners[name]
-            if name in SPLIT_PACKAGES:
-                self.assertTrue(
-                    all(SPLIT_PACKAGES[name](s) for s in shards) and len(shards) > 1,
-                    f"{name}: {sorted(shards)}",
-                )
+            if name == "smg":
+                self.assertEqual(shards, {"gateway-unit", "gateway-integration"})
             else:
                 self.assertEqual(len(shards), 1, f"{name} is tested by {sorted(shards)}")
 
@@ -219,7 +211,6 @@ class ShardTableTests(unittest.TestCase):
 
     def test_shard_filters_exclude_unrelated_crates(self):
         filters = path_filters()
-        self.assertFalse(filter_matches(filters["rust-gateway"], "crates/radix_tree/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-tokenizer"], "model_gateway/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-multimodal"], "crates/tokenizer/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-gateway"], "docs/README.md"))
@@ -235,6 +226,36 @@ class ShardTableTests(unittest.TestCase):
         self.assertTrue(filter_matches(filters["rust-kv"], path), path)
         # Only that file: the rest of the gateway changes no test of the shard.
         self.assertFalse(filter_matches(filters["rust-kv"], "model_gateway/src/lib.rs"))
+
+    def test_the_engine_filter_covers_the_schema_the_harness_coverage_test_reads(self):
+        # The harness's coverage test holds its known gaps file to Grand
+        # Central's spec schema, read from this file by path: a change there
+        # can change its result, so it runs the engine shard.
+        path = "crates/grand_central/policyspec.schema.json"
+        source = REPO / "crates" / "gateway_e2e" / "src" / "coverage.rs"
+        self.assertIn('"/../grand_central/policyspec.schema.json"', source.read_text())
+        filters = path_filters()
+        self.assertTrue(filter_matches(filters["rust-engine"], path), path)
+        # Only that file: the rest of Grand Central changes no test of the shard.
+        source = "crates/grand_central/src/lib.rs"
+        self.assertFalse(filter_matches(filters["rust-engine"], source))
+
+    def test_the_kv_filter_covers_the_gate_files_the_grand_central_crates_page_test_reads(self):
+        # Grand Central's page test holds its benchmarks page's table of
+        # gates to the gate files, read from this folder by path: a change
+        # there can change its result, so it runs the kv shard.
+        folder = ".github/bench-gates"
+        case = REPO / "crates" / "grand_central" / "tests" / "readme_cases" / "benchmarks.rs"
+        self.assertIn(f'"../../{folder}"', case.read_text())
+        filters = path_filters()
+        gates = sorted((REPO / folder).glob("*.toml"))
+        self.assertTrue(gates, folder)
+        for gate in gates:
+            path = f"{folder}/{gate.name}"
+            self.assertTrue(filter_matches(filters["rust-kv"], path), path)
+        # Only that folder: a benchmark workflow's change runs no test of the shard.
+        workflow = ".github/workflows/benchmark-policy-store.yml"
+        self.assertFalse(filter_matches(filters["rust-kv"], workflow))
 
     def test_the_gateway_filter_covers_the_sources_its_integration_tests_read(self):
         # The metrics catalogue test walks these roots for recorder and family
@@ -483,6 +504,43 @@ class ShardTableTests(unittest.TestCase):
         self.assertIn("inside this checkout", refused.stderr)
         self.assertFalse(inside.exists())
 
+    def test_the_example_controllers_script_refuses_any_taken_folder_before_it_writes(self):
+        own = REPO / "examples" / "grand-central" / "own-repository.sh"
+        # (arguments after <directory>, the folders already there, how each is there)
+        cases = (
+            ((), ("own",), "dir"),
+            ((), ("own",), "dangling link"),
+            (("--snapshot",), ("own",), "dir"),
+            (("--snapshot",), ("own-source",), "dir"),
+            (("--snapshot",), ("own", "own-source"), "dir"),
+            (("--snapshot",), ("own",), "dangling link"),
+            (("--snapshot",), ("own-source",), "dangling link"),
+        )
+        for args, taken, kind in cases:
+            with (
+                self.subTest(args=args, taken=taken, kind=kind),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                parent = Path(tmp).resolve()
+                written = [parent / "own"] + ([parent / "own-source"] if args else [])
+                for name in taken:
+                    if kind == "dir":
+                        (parent / name).mkdir()
+                    else:
+                        (parent / name).symlink_to(parent / "nowhere")
+                refused = subprocess.run(
+                    ["bash", str(own), str(parent / "own"), *args], capture_output=True, text=True
+                )
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+                self.assertEqual(
+                    refused.stderr.strip(),
+                    f"own-repository.sh: {parent / taken[0]} exists; this run writes "
+                    f"{' '.join(map(str, written))}, so choose a directory where none of them exists",
+                )
+                for folder in written:
+                    if folder.name not in taken:
+                        self.assertFalse(folder.exists(), folder)
+
     def test_every_shard_has_a_filter_and_setup_flags_the_workflow_knows(self):
         filters = path_filters()
         workflow = WORKFLOW.read_text()
@@ -496,6 +554,52 @@ class ShardTableTests(unittest.TestCase):
                 )
             self.assertGreater(row["test_timeout"], 0)
 
+    def test_the_gateway_integration_shards_run_once_more_with_grand_central_on(self):
+        # The gateway's test harness turns Grand Central on for a whole run
+        # where one value of the environment says so. The step sets that
+        # value by the harness's own name and word, read from its source: a
+        # rename there fails here, where the step would otherwise run the
+        # classic policies a second time in silence.
+        harness = (REPO / "model_gateway/test_harness/src/lib.rs").read_text()
+        name = re.search(r'pub const GRAND_CENTRAL_ENV: &str = "(\w+)";', harness)
+        word = re.search(
+            r'std::env::var\(GRAND_CENTRAL_ENV\)\.is_ok_and\(\|value\| value == "(\w+)"\)', harness
+        )
+        self.assertIsNotNone(name, "the harness names its value in GRAND_CENTRAL_ENV")
+        self.assertIsNotNone(word, "the harness holds the value to one word")
+        value = f"{name.group(1)}={word.group(1)}"
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["rust-tests"]["steps"]
+        names = [step.get("name") for step in steps]
+        at = names.index("Run the Rust tests")
+        plain, forced = steps[at], steps[at + 1]
+        # Right behind the plain run, so nothing is built again: the plain
+        # run's command with the value in front, under the plain run's bound.
+        self.assertEqual(forced["name"], "Run the gateway's tests with Grand Central on")
+        run = "bash scripts/ci_rust_tests.sh run ${{ matrix.shard }}"
+        self.assertEqual(plain["run"].count(run), 1)
+        self.assertEqual(forced["run"], plain["run"].replace(run, f"{value} {run}"))
+        self.assertEqual(forced["timeout-minutes"], plain["timeout-minutes"])
+        # A red case fails its shard: the step is a gate, as the plain run is.
+        self.assertNotIn("continue-on-error", forced)
+        # A successful integration build enables the second run even when
+        # a test fails in the first run.
+        self.assertEqual(steps[at - 1]["id"], "build-rust-tests")
+        self.assertEqual(
+            forced["if"],
+            "!cancelled() && matrix.shard == 'gateway-integration'"
+            " && steps.build-rust-tests.outcome == 'success'",
+        )
+        gateway = [row for row in shard_table() if row["shard"].startswith("gateway-")]
+        self.assertEqual([row["shard"] for row in gateway], ["gateway-unit", "gateway-integration"])
+        self.assertEqual(
+            script("packages", "gateway-integration").split(),
+            ["smg", "smg-gateway-tests", "smg-test-harness"],
+        )
+        # The plain run sets SMG_REQUIRE_* according to the tools the shard
+        # installs. A tool-free shard keeps both runs on the same setup,
+        # with SMG_TEST_GRAND_CENTRAL as the sole difference.
+        self.assertEqual(gateway[1]["needs"], "-")
+
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()
         every = json.loads(script("matrix", "[]", "true"))
@@ -507,7 +611,7 @@ class ShardTableTests(unittest.TestCase):
         gateway = json.loads(script("matrix", '["rust-gateway","rust-bindings"]', "false"))
         self.assertEqual(
             [r["shard"] for r in gateway],
-            ["gateway-unit", "gateway-1", "gateway-2", "gateway-3", "bindings"],
+            ["gateway-unit", "gateway-integration", "bindings"],
         )
         multimodal = json.loads(script("matrix", '["rust-multimodal"]', "false"))
         self.assertEqual(
@@ -524,8 +628,8 @@ class ShardTableTests(unittest.TestCase):
 
     def test_commands_only_name_the_packages_of_the_shard(self):
         for row in shard_table():
-            if row["shard"].startswith("gateway-") or row["shard"] in ("kv",):
-                continue  # these expand cargo metadata; the script's `check` mode covers them
+            if row["shard"] == "gateway-integration":
+                continue  # this expands cargo metadata; the script's `check` mode covers it
             commands = script("commands", row["shard"]).splitlines()
             named = {m for c in commands for m in re.findall(r"-p (\S+)", c)}
             self.assertEqual(named, set(script("packages", row["shard"]).split()), row["shard"])
@@ -586,6 +690,189 @@ class RunModeTests(unittest.TestCase):
         done, calls = self.run_tokenizer(failing_calls=set())
         self.assertEqual(len(calls), 2, done.stderr)
         self.assertEqual(done.returncode, 0, done.stderr)
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo for the workspace metadata")
+    def test_grand_central_rerun_skips_doctests(self):
+        real_cargo = shutil.which("cargo")
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            calls = Path(tmp) / "calls"
+            calls.write_text("")
+            stub = stubs / "cargo"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "metadata" ]; then exec "$REAL_CARGO" "$@"; fi\n'
+                'printf "%s\\n" "$*" >> "$CARGO_STUB_CALLS"\n'
+                "exit 0\n"
+            )
+            stub.chmod(0o755)
+            base_env = {
+                **{k: v for k, v in os.environ.items() if k != "SMG_TEST_GRAND_CENTRAL"},
+                "PATH": f"{stubs}:{os.environ['PATH']}",
+                "REAL_CARGO": real_cargo,
+                "CARGO_STUB_CALLS": str(calls),
+            }
+            plain = subprocess.run(
+                ["bash", str(SCRIPT), "run", "gateway-integration"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env=base_env,
+            )
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            plain_calls = calls.read_text().splitlines()
+            self.assertTrue(any(" --doc " in f" {c} " for c in plain_calls), plain_calls)
+
+            calls.write_text("")
+            gc_off = subprocess.run(
+                ["bash", str(SCRIPT), "run", "gateway-integration"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={**base_env, "SMG_TEST_GRAND_CENTRAL": "off"},
+            )
+            self.assertEqual(gc_off.returncode, 0, gc_off.stderr)
+            self.assertEqual(calls.read_text().splitlines(), plain_calls)
+
+            calls.write_text("")
+            gc = subprocess.run(
+                ["bash", str(SCRIPT), "run", "gateway-integration"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={**base_env, "SMG_TEST_GRAND_CENTRAL": "on"},
+            )
+            self.assertEqual(gc.returncode, 0, gc.stderr)
+            gc_calls = calls.read_text().splitlines()
+            self.assertEqual(len(gc_calls), len(plain_calls) - 1, gc_calls)
+            self.assertFalse(any(" --doc " in f" {c} " for c in gc_calls), gc_calls)
+
+
+class SetupRustParallelismTests(unittest.TestCase):
+    """`setup-rust` caps Cargo parallelism using cgroup limits as well as host RAM."""
+
+    def _run_cap_step(
+        self,
+        *,
+        meminfo_kib: int,
+        cpus: int,
+        cg_files: dict[str, str],
+        extra_env: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        action = yaml.safe_load(
+            (REPO / ".github" / "actions" / "setup-rust" / "action.yml").read_text()
+        )
+        step = next(
+            s
+            for s in action["runs"]["steps"]
+            if s.get("name") == "Bound Cargo parallelism on constrained Linux runners"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meminfo = root / "meminfo"
+            meminfo.write_text(f"MemTotal:       {meminfo_kib} kB\n")
+            cg = root / "cgroup"
+            cg.mkdir()
+            for rel, content in cg_files.items():
+                p = cg / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
+            gh_env = root / "github_env"
+            gh_env.write_text("")
+            env = {
+                "PATH": os.environ["PATH"],
+                "GITHUB_ENV": str(gh_env),
+                "SMG_PROC_MEMINFO": str(meminfo),
+                "SMG_CGROUP_ROOT": str(cg),
+                "SMG_CPUS_OVERRIDE": str(cpus),
+                **(extra_env or {}),
+            }
+            done = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", step["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            result = {}
+            for line in gh_env.read_text().splitlines():
+                k, v = line.split("=", 1)
+                result[k] = v
+            return result
+
+    def test_cgroup_v2_memory_cap_bounds_parallelism_even_on_large_host(self):
+        out = self._run_cap_step(
+            meminfo_kib=256 * 1024 * 1024,
+            cpus=223,
+            cg_files={
+                "memory.max": str(16 * 1024**3) + "\n",
+                "cpu.max": "800000 100000\n",
+            },
+        )
+        self.assertEqual(
+            out,
+            {
+                "CARGO_BUILD_JOBS": "4",
+                "RUST_TEST_THREADS": "4",
+                "CARGO_PROFILE_TEST_DEBUG": "0",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "off",
+            },
+            "16 GiB / 8 vCPU cgroup v2 pod on large host must cap parallelism and disable test debuginfo",
+        )
+
+    def test_cgroup_v1_memory_cap_bounds_parallelism_when_v2_absent(self):
+        out = self._run_cap_step(
+            meminfo_kib=128 * 1024 * 1024,
+            cpus=64,
+            cg_files={
+                "memory/memory.limit_in_bytes": str(16 * 1024**3) + "\n",
+                "cpu/cpu.cfs_quota_us": "800000\n",
+                "cpu/cpu.cfs_period_us": "100000\n",
+            },
+        )
+        self.assertEqual(
+            out,
+            {
+                "CARGO_BUILD_JOBS": "4",
+                "RUST_TEST_THREADS": "4",
+                "CARGO_PROFILE_TEST_DEBUG": "0",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "off",
+            },
+            "16 GiB / 8 vCPU cgroup v1 pod must cap parallelism and disable test debuginfo",
+        )
+
+    def test_hosted_4cpu_vm_and_unconstrained_hosts_are_not_throttled(self):
+        hosted = self._run_cap_step(
+            meminfo_kib=16 * 1024 * 1024,
+            cpus=4,
+            cg_files={"memory.max": "max\n", "cpu.max": "max 100000\n"},
+        )
+        self.assertEqual(hosted, {}, "4-CPU hosted runner should keep default parallelism")
+
+        large_pod = self._run_cap_step(
+            meminfo_kib=128 * 1024 * 1024,
+            cpus=32,
+            cg_files={"memory.max": str(64 * 1024**3) + "\n", "cpu.max": "1600000 100000\n"},
+        )
+        self.assertEqual(large_pod, {}, "64 GiB runner should not be throttled")
+
+    def test_caller_cargo_overrides_are_preserved(self):
+        out = self._run_cap_step(
+            meminfo_kib=16 * 1024 * 1024,
+            cpus=8,
+            cg_files={},
+            extra_env={
+                "CARGO_BUILD_JOBS": "2",
+                "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "unpacked",
+            },
+        )
+        self.assertEqual(
+            out,
+            {"RUST_TEST_THREADS": "4"},
+            "pre-set CARGO_BUILD_JOBS and test debuginfo overrides must not be overwritten",
+        )
 
 
 if __name__ == "__main__":

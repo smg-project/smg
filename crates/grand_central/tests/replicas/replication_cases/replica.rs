@@ -1,6 +1,7 @@
-//! A pair of replicas over one lease, both served in the case's own process:
-//! what a standby holds while it follows, what its probes say, and what it
-//! serves once it leads.
+//! Two controllers in one process share a lease through standby sync and promotion.
+
+#[path = "../../common/loopback_alias.rs"]
+mod loopback_alias;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -42,13 +43,10 @@ impl Hands for Replica {
     }
 }
 
-/// One replica of a pair over one lease, as a case reaches it.
 struct Replica {
     replication: SocketAddr,
     admin: SocketAddr,
     store: Arc<MemoryStore>,
-    /// The holder of the replica's worker objects: what a worker the case
-    /// registers is written through.
     workers: Arc<Objects<Members>>,
     readiness: Readiness,
     stop: oneshot::Sender<()>,
@@ -56,12 +54,13 @@ struct Replica {
 }
 
 impl Replica {
-    /// Binds a replica of the lease at `place` on `ip`, its replication
-    /// listener at `port`, and serves it. `0` takes a number of the pairs'
-    /// own ([`pair::ports`]), the next one free on `ip` and, for a pair's
-    /// leader, on its standby's address too ([`pair::free`]): the number a
-    /// standby of this replica then binds on its own address.
+    /// Port zero delegates to `bind_drawn`. To follow, bind the leader's replication
+    /// port on the standby's own address.
     async fn serve(id: &str, ip: IpAddr, port: u16, place: LeasePlace) -> Self {
+        Self::polling(id, ip, port, place, Config::DEFAULT_LOAD_POLL_INTERVAL).await
+    }
+
+    async fn polling(id: &str, ip: IpAddr, port: u16, place: LeasePlace, every: Duration) -> Self {
         let listener = |name: &str, scopes: &[Scope], port| {
             Listener::of(
                 name.to_owned(),
@@ -83,6 +82,7 @@ impl Replica {
             configuration.shutdown_settle = Duration::from_millis(50);
             configuration.shutdown_grace = Duration::from_secs(5);
             configuration.decide_shards = 2;
+            configuration.load_poll_interval = every;
             configuration.election.lease = place.clone();
             configuration.election.settings = settings();
             configuration.election.advertise = None;
@@ -124,7 +124,6 @@ impl Replica {
         }
     }
 
-    /// Resolves once the replica leads, within 30 s.
     async fn leads(&mut self) {
         let led = self.readiness.wait_for(State::Leader);
         assert_eq!(
@@ -133,7 +132,6 @@ impl Replica {
         );
     }
 
-    /// Resolves once the replica's state is `state`, within 30 s.
     async fn reads(&mut self, state: State) {
         let read = self.readiness.wait_for(state);
         assert_eq!(
@@ -152,8 +150,7 @@ impl Replica {
         );
     }
 
-    /// What the replica holds, without its instants: its place, then its
-    /// epoch and its rows.
+    /// Exclude local instants when comparing replicas.
     fn held(&self) -> ((u64, u64), impl PartialEq + std::fmt::Debug) {
         let cut = self.workers.checkpoint(&self.store);
         let rows: Vec<_> = cut
@@ -164,7 +161,6 @@ impl Replica {
         ((cut.at.seq, cut.at.term), (cut.epoch, rows))
     }
 
-    /// Waits, within 20 s, until the replica stands at `place`.
     async fn stands_at(&self, place: (u64, u64)) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while self.held().0 != place {
@@ -178,8 +174,6 @@ impl Replica {
     }
 }
 
-/// How many polls the replica whose admin listener is `admin` has sent, by
-/// its metrics page.
 async fn polls(admin: SocketAddr) -> u64 {
     let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
     assert_eq!(status, 200);
@@ -190,7 +184,6 @@ async fn polls(admin: SocketAddr) -> u64 {
         .expect("the polls' counter")
 }
 
-/// The `Leader` call's answer at `addr`.
 async fn leader_info(addr: SocketAddr) -> proto::LeaderInfo {
     client(addr)
         .await
@@ -200,8 +193,7 @@ async fn leader_info(addr: SocketAddr) -> proto::LeaderInfo {
         .into_inner()
 }
 
-/// The snapshot of a replica that took the lease, within 20 s: between its
-/// take and the take's own write the call is `UNAVAILABLE`.
+/// Snapshot calls can return UNAVAILABLE between acquisition and the term's first write.
 async fn promoted(addr: SocketAddr) -> proto::Snapshot {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -217,24 +209,21 @@ async fn promoted(addr: SocketAddr) -> proto::Snapshot {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
 async fn a_promoted_standby_holds_every_row_of_its_leader() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_promoted_standby_holds_every_row_of_its_leader",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;
     let began = leader.held().0;
     let port = leader.replication.port();
     let mut standby = Replica::serve("replication-1", FOLLOWER, port, shared(&dir)).await;
-    // A ready worker the load monitor polls, at an address nobody answers.
-    // It states what a worker states for a request's hard demands, it
-    // takes images, and it states an end of the encode handoff, a priority
-    // and a drain window: the log's row tells the five, so the standby
-    // holds the row whole. The offer's connector holds a blank: a holder's
-    // write takes any text, the log tells it, and a standby reads it as
-    // told.
+    // The standby must preserve the worker facts, including arbitrary connector text
+    // such as a name with a space. The ready worker's address has no responder.
     let mut stated = DemandFacts::default();
     stated.runtime = 7;
     stated.references = true;
@@ -260,8 +249,7 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
     let polled = written.expect("the store took the registration").id();
     let revision = leader.workers.read_row(polled).expect("the row").revision;
     leader.workers.connect_row(&leader.store, polled, revision);
-    // A row nobody polls, whose offer states a connector past a name's 256
-    // bytes, and one that states no offer.
+    // The unpolled row's connector exceeds the 256-byte name limit. The next has no offer.
     let mut taking = EncodeOffer::default();
     taking.handoff = EncodeHandoff::Push;
     taking.consumer = true;
@@ -272,14 +260,12 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
     };
     lays(&leader, wide);
     writes(&leader, 0);
-    // The leader writes while the standby follows.
     let stop = Arc::new(AtomicBool::new(false));
     let writer = {
         let hands = (Arc::clone(&leader.workers), Arc::clone(&leader.store));
         let stop = Arc::clone(&stop);
         thread::spawn(move || churn(&hands, &stop))
     };
-    // The events the case counts are waited for, never timed.
     written_past(&leader, began.0 + 100).await;
     stop.store(true, Ordering::Relaxed);
     let rounds = writer.join().expect("the writer");
@@ -288,9 +274,7 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
     assert!(events > 100, "{rounds} rounds wrote {events} events");
     standby.stands_at(head).await;
     assert_eq!(standby.held().1, wrote, "{rounds} rounds");
-    // The leader's load monitor polls the ready worker. The standby holds
-    // the same row and polls nobody while it follows: a while later, its
-    // counter still reads none.
+    // Only the leader should record load polls here, even though both hold the ready row.
     let deadline = Instant::now() + Duration::from_secs(20);
     while polls(leader.admin).await == 0 {
         assert!(Instant::now() < deadline, "the leader polls its worker");
@@ -298,7 +282,6 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
     }
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(polls(standby.admin).await, 0, "a follower polls nobody");
-    // The standby says how far behind it is; the leader follows nobody.
     let info = leader_info(standby.replication).await;
     assert!(!info.is_leader && info.synced, "{info:?}");
     let lag = info.sync.map(|sync| sync.replication_lag_ms);
@@ -309,8 +292,6 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
         "{own:?}"
     );
 
-    // The leader stops: the standby takes the lease with what it held and
-    // serves it under a term of its own.
     leader.stop().await;
     standby.leads().await;
     let served = promoted(standby.replication).await;
@@ -323,8 +304,6 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
     let (place, holds) = standby.held();
     assert_eq!(place, (served.replication_seq, served.replication_term));
     assert_eq!(holds, wrote);
-    // It reads its engines itself from its take: its own load monitor
-    // polls the ready worker.
     let deadline = Instant::now() + Duration::from_secs(20);
     while polls(standby.admin).await == 0 {
         assert!(
@@ -333,7 +312,6 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // A leader follows nobody: its answer says no sync state.
     let promoted = leader_info(standby.replication).await;
     assert!(
         promoted.is_leader && !promoted.synced && promoted.sync.is_none(),
@@ -343,23 +321,24 @@ async fn a_promoted_standby_holds_every_row_of_its_leader() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
 async fn a_standby_that_joins_late_is_restored_whole_from_a_snapshot_past_one_message() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_standby_that_joins_late_is_restored_whole_from_a_snapshot_past_one_message",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;
     let began = leader.held().0;
-    // More status changes than the log retains of the watched kinds
-    // (4,096): the place a new standby names is gone from it.
+    // Force recovery by pushing the new standby's starting position out of the
+    // 4,096-entry ring of watched events.
     let id = lays(&leader, facts("http://late:8000", 1, 0));
     for round in 0..4_300 {
         turn(&leader, id, round);
     }
-    // Rows of a few kilobytes each, by their key: more than one message of
-    // the transport holds, so the snapshot is several parts.
+    // Wide keys force the snapshot past one transport message.
     let wide = "k".repeat(2_000);
     for row in 0..1_500 {
         lays(&leader, facts(&format!("http://{wide}-{row}:8000"), 1, 0));
@@ -371,7 +350,6 @@ async fn a_standby_that_joins_late_is_restored_whole_from_a_snapshot_past_one_me
     assert!(head.0 - began.0 > 4_300);
     standby.stands_at(head).await;
     assert_eq!(standby.held().1, wrote);
-    // It follows the log from the snapshot's place.
     lays(&leader, facts("http://after:8000", 1, 0));
     let (head, wrote) = leader.held();
     standby.stands_at(head).await;
@@ -380,15 +358,15 @@ async fn a_standby_that_joins_late_is_restored_whole_from_a_snapshot_past_one_me
     leader.stop().await;
 }
 
-/// A promoted standby holds its leader's history from the first write: a
-/// reader that holds nothing is fed it whole, then the new term's start. A
-/// standby restored from a snapshot tells such a reader to start again.
+/// A standby restored from a snapshot would have to ask this empty reader to resync.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
 async fn a_promoted_standby_feeds_a_reader_that_holds_nothing_from_its_leaders_first_write() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_promoted_standby_feeds_a_reader_that_holds_nothing_from_its_leaders_first_write",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;
@@ -411,8 +389,7 @@ async fn a_promoted_standby_feeds_a_reader_that_holds_nothing_from_its_leaders_f
     }
     let apart = twin.apart(&Twin::of(&served));
     assert!(apart.is_empty(), "{apart:?}");
-    // The first leader's term's start and its writes, then the promoted
-    // replica's own term's start.
+    // The two term starts bracket the first leader's writes.
     let starts: Vec<_> = fed
         .iter()
         .enumerate()
@@ -440,8 +417,7 @@ async fn overall(addr: SocketAddr) -> ServingStatus {
         .status()
 }
 
-/// The sample of `series`, a series of no label, on the replica's metrics
-/// page.
+/// The series must have no labels.
 async fn sample(admin: SocketAddr, series: &str) -> String {
     let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
     assert_eq!(status, 200);
@@ -452,19 +428,73 @@ async fn sample(admin: SocketAddr, series: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
+async fn a_settings_mismatch_shows_in_readiness_without_stopping_replication() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_settings_mismatch_shows_in_readiness_without_stopping_replication",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
+    leader.leads().await;
+    let mut standby = Replica::polling(
+        "replication-2",
+        FOLLOWER,
+        leader.replication.port(),
+        shared(&dir),
+        Duration::from_secs(3),
+    )
+    .await;
+    standby.reads(State::Follower).await;
+    let (status, body) = http_get(leader.admin, "/readiness").await.expect("probe");
+    assert_eq!(status, 200);
+    let ready: serde_json::Value = serde_json::from_str(&body).expect("readiness JSON");
+    assert_eq!(ready["role"], "leader");
+    assert_eq!(ready["settings_mismatches"], 1);
+    let series = "smg_grand_central_settings_mismatches";
+    assert_eq!(sample(leader.admin, series).await, "1");
+    assert_eq!(sample(standby.admin, series).await, "0");
+    for (digest, count) in [(Vec::new(), "1"), (vec![1; 32], "2")] {
+        let mut hello = place(0, 0);
+        hello.settings_digest = digest;
+        let mut extra = replicate(leader.replication, hello)
+            .await
+            .expect("a second standby");
+        assert_eq!(sample(leader.admin, series).await, count);
+        drop(extra.frames);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while extra
+                .batches
+                .message()
+                .await
+                .expect("a clean end")
+                .is_some()
+            {}
+        })
+        .await
+        .expect("the leader ends the stream");
+        assert_eq!(sample(leader.admin, series).await, "1");
+    }
+    standby.stop().await;
+    leader.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;
     let port = leader.replication.port();
 
-    // A standby that cannot reach its leader: it dials the leader's
-    // address at its own replication port, where no replication listener
-    // answers. It serves, and no probe of it passes.
+    // The standby uses its own port at the leader's address. No replication listener
+    // answers there in this case, though the standby still serves its own listeners.
     let mut apart = Replica::serve("replication-1", FOLLOWER, 0, shared(&dir)).await;
     assert_ne!(apart.replication.port(), port);
     apart.reads(State::Syncing).await;
@@ -484,10 +514,11 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
     );
     apart.stop().await;
 
-    // One that follows its leader passes them once its first frame is
-    // applied, and says so on its metrics page.
+    // A frame that brings the standby to the leader's head lets it pass its probes.
     let mut standby = Replica::serve("replication-1", FOLLOWER, port, shared(&dir)).await;
     standby.reads(State::Follower).await;
+    let series = "smg_grand_central_settings_mismatches";
+    assert_eq!(sample(leader.admin, series).await, "0");
     let (status, body) = http_get(standby.admin, "/readiness")
         .await
         .expect("the probe");
@@ -513,39 +544,34 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
     leader.stop().await;
 }
 
-/// A row its leader wrote reaches the published world of a standby that
-/// still follows. The standby's applier leaves the followed row's build
-/// owed, and no write of the standby's own comes behind it: its own serve
-/// pays the publication, as a leader's serve pays its own. The row is on
-/// file with its build owed from the applier's one hold of the table, so a
-/// read that finds the row and no build owed found the build paid.
+/// While following, the standby must publish the join without another write on either replica.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "the follower binds 127.0.0.2: off Linux that takes a loopback alias"
-)]
 async fn a_followed_row_reaches_the_published_world_of_a_standby() {
+    if !loopback_alias::answers_or_skip(
+        FOLLOWER,
+        "a_followed_row_reaches_the_published_world_of_a_standby",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut leader = Replica::serve("replication-0", LEADER, 0, shared(&dir)).await;
     leader.leads().await;
     let port = leader.replication.port();
     let mut standby = Replica::serve("replication-1", FOLLOWER, port, shared(&dir)).await;
     standby.reads(State::Follower).await;
+    let before = standby.store.publications();
     let published = |replica: &Replica| {
-        // The row the holder reads under the key, where the holder's cut
-        // holds it under that key: the rows the holder and the store both
-        // hold.
+        // The worker lookup and the store checkpoint must agree on both id and key.
         let row = replica.workers.read_row_under("http://a:8000");
         let cut = replica.workers.checkpoint(&replica.store).rows;
-        let on_file = row.is_some_and(|row| {
+        let held = row.is_some_and(|row| {
             cut.iter()
                 .any(|told| told.id == row.id && told.facts.key == "http://a:8000")
         });
-        on_file && replica.store.publish_due().is_none()
+        held && replica.store.publications() > before
     };
     assert!(!published(&standby), "no row is written yet");
 
-    // One row on the leader, and no write behind it on either replica.
     lays(&leader, facts("http://a:8000", 1, 0));
     let deadline = Instant::now() + Duration::from_secs(10);
     while !published(&standby) {
@@ -555,7 +581,6 @@ async fn a_followed_row_reaches_the_published_world_of_a_standby() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // It published as a follower: the lead did not turn.
     standby.reads(State::Follower).await;
     standby.stop().await;
     leader.stop().await;

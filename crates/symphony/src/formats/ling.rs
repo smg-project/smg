@@ -29,6 +29,7 @@ pub fn ling() -> Format {
         .transition("call", "call_open", "call")
         .calls(CallSyntax::Keyed(keyed::Tags::LING))
         .opens_turn("<role>ASSISTANT</role>")
+        .with_layout(super::calls_layout("\n"))
 }
 
 #[cfg(test)]

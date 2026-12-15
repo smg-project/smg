@@ -34,7 +34,7 @@ import json
 import logging
 import multiprocessing
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -387,7 +387,7 @@ class TrtllmLauncher(RustLauncher):
         # is a configuration error, not an engine that never dials in.
         self.shim_module = locate_shim()
 
-    def kv_events_default(self, args: Any) -> str | None:
+    def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
         # No KV-event publisher on this wire yet: nothing to turn on.
         return None
 

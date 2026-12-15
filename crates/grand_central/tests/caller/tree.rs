@@ -1,21 +1,12 @@
-//! The program's token tree.
+//! At startup the program lends a store of token trees for single requests, one tree per
+//! model on demand. A tokenized request supplies both token IDs and a tree entry.
+//! When the spec reads sent prefixes, the engine decides inside the match and records the
+//! prompt for the chosen worker in the same descent. Without a sent-prefix reader, the
+//! engine asks for no tree and the store stays empty.
 //!
-//! The program keeps a token tree of the prompts it sent, one a model, and
-//! lends it to the engine at its start ([`Program::start`]). A request states
-//! its prompt's token ids and its entry in that tree ([`Asked::tokens`]).
-//!
-//! Under a document that reads the prefixes sent to each worker, the engine
-//! decides a single request inside the tree's match. The same descent writes
-//! the request for the worker it goes to. The tree stays the program's: it
-//! takes a worker that left out of it and holds it to a size.
-//!
-//! Each case serves the turns of conversations and reads where each went and
-//! what the tree holds. A gateway's own policy keeps such trees and reads them
-//! the same way: `CacheAwarePolicy`
-//! (`model_gateway/src/policies/cache_aware.rs`).
-//!
-//! [`Asked::tokens`]: crate::program::Asked::tokens
-//! [`Program::start`]: crate::program::Program::start
+//! The program owns removal and size limits. The gateway's `CacheAwarePolicy` removes a
+//! departing worker from every tree and runs eviction on a timer.
+//! The gateway's `select_worker_with_tokens` uses a tree match above `cache_threshold`.
 
 use kv_index::TenantId;
 use smg_grand_central::document::PolicySettings;
@@ -26,24 +17,19 @@ use crate::{
     served, under, under_pairs, url, worker, workers, MODEL,
 };
 
-/// The tokens of one page of the program's tree: the block of the document
-/// the settings mean.
+/// Tokens per page must match the block size from the gateway settings.
 const PAGE: u32 = 16;
 
-/// The policy a gateway's `policy: cache_aware` names, at the settings its
-/// name alone gives it.
+/// Use the gateway defaults for the policy name alone.
 fn cache_aware() -> PolicySettings {
     PolicySettings::of_label("cache_aware").expect("a policy of that name")
 }
 
-/// A conversation's first prompt: `pages` pages of token ids that begin at
-/// `from`, so two conversations that begin apart share no page.
+/// Space starting IDs far enough apart that conversations share no pages.
 fn begun(from: u32, pages: u32) -> Vec<u32> {
     (from..from + pages * PAGE).collect()
 }
 
-/// One turn served: `said`, the conversation so far, is the request's
-/// prompt. The address the request was sent to.
 fn turn(program: &Program, said: &[u32]) -> String {
     let answer = program.serve(&Asked {
         tokens: Some(said),
@@ -53,9 +39,7 @@ fn turn(program: &Program, said: &[u32]) -> String {
     answer.sent.into_iter().next().expect("one send")
 }
 
-/// The workers the program's tree holds `said` whole for, by their
-/// addresses in order. None where the tree holds a part of it alone, and
-/// where the engine asked for no tree.
+/// Only full matches count. A missing tree and a partial match both yield no holders.
 fn holders(program: &Program, said: &[u32]) -> Vec<String> {
     let Some(tree) = program.tree(MODEL) else {
         return Vec::new();
@@ -70,17 +54,7 @@ fn holders(program: &Program, said: &[u32]) -> Vec<String> {
     holders
 }
 
-/// A conversation goes back to the worker its first turn was sent to, however
-/// long it grows: the tree matches the whole prompt. Eight workers stand, and
-/// a conversation of a thousand pages grows a page a turn.
-///
-/// A program that lends no tree is named a prompt's holders from the engine's
-/// own record of hashed prefixes. That record holds the first 256 blocks of a
-/// prompt: too small a share of this one to send it back.
-///
-/// A gateway's own policy sends a request to a worker its tree's match found,
-/// where the match is over its threshold: the test of `cache_threshold` in
-/// `select_worker_with_tokens` (`model_gateway/src/policies/cache_aware.rs`).
+/// Without the lent tree, a tree index with no cache-event block would name no holder.
 #[test]
 fn a_conversation_goes_back_to_the_worker_it_was_sent_to() {
     let fleet = workers(8);
@@ -93,14 +67,6 @@ fn a_conversation_goes_back_to_the_worker_it_was_sent_to() {
     }
 }
 
-/// The tree holds a prompt for the worker its request was sent to, and for no
-/// other. Two workers serve four conversations. Behind each one's first turn
-/// the tree holds its prompt whole for the worker the client's request went
-/// to.
-///
-/// A gateway's own policy writes a request into its tree for the worker it
-/// selected alone, inside the match: `match_and_insert_with_hash` in
-/// `select_worker_with_tokens` (`model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn the_tree_holds_a_prompt_for_the_worker_it_was_sent_to() {
     let fleet = workers(2);
@@ -113,17 +79,8 @@ fn the_tree_holds_a_prompt_for_the_worker_it_was_sent_to() {
     }
 }
 
-/// A worker that left holds nothing in the tree, and one that joins at its
-/// address starts with nothing. The engine reads no worker that left, but the
-/// tree is the program's to keep. Without the purge it would hold the worker's
-/// prompts for good, and hand them to the worker that joins there.
-///
-/// The worker leaves under its address written without the scheme, which the
-/// registry finds it by. The purge goes by the address the worker states, the
-/// one the engine wrote its prompts under.
-///
-/// A gateway's own policy takes a removed worker out of every tree:
-/// `remove_worker_by_url` (`model_gateway/src/policies/cache_aware.rs`).
+/// The registry accepts a bare address. Purge by the full URL used to record prompts.
+/// Size limits alone would leave them for a replacement at that address.
 #[test]
 fn a_worker_that_left_holds_nothing_in_the_tree() {
     let fleet = workers(2);
@@ -142,12 +99,6 @@ fn a_worker_that_left_holds_nothing_in_the_tree() {
     assert_eq!(holders(&program, &said), Vec::<String>::new());
 }
 
-/// The program's pass holds its tree to a size. Eight conversations of 64
-/// pages fill the tree with 8,192 tokens, and the pass at half of them leaves
-/// at most that many.
-///
-/// A gateway's own policy runs such a pass over its trees on a timer:
-/// `evict_trees` (`model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn the_programs_pass_holds_its_tree_to_a_size() {
     let fleet = workers(2);
@@ -163,9 +114,6 @@ fn the_programs_pass_holds_its_tree_to_a_size() {
     assert!(left > 0 && left <= held / 2, "{left} of {held}");
 }
 
-/// Under a document that reads no sent prefix the engine asks for no tree,
-/// so none is made: the program's store stays empty, whatever its requests
-/// state.
 #[test]
 fn a_document_that_reads_no_sent_prefix_asks_for_no_tree() {
     let fleet = workers(2);
@@ -174,13 +122,7 @@ fn a_document_that_reads_no_sent_prefix_asks_for_no_tree() {
     assert!(program.tree(MODEL).is_none());
 }
 
-/// A pair's request is decided inside no tree. The engine decides a single
-/// request there and no other, and the program lends its tree to a single
-/// request alone. Two prefills and two decodes stand under the same policy,
-/// and a request states its prompt.
-///
-/// A gateway lends its trees to a single request alone:
-/// `EngineCaches::token_tree` (`model_gateway/src/policies/lent_trees.rs`).
+/// The gateway lends a separate tree for each side's phase. The example lends neither.
 #[test]
 fn a_pairs_request_is_lent_no_tree() {
     let fleet = fleet(2, 2);

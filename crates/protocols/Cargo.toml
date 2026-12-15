@@ -1,6 +1,6 @@
 [package]
 name = "openai-protocol"
-version = "1.18.0"
+version = "2.0.0"
 edition = "2021"
 description = "OpenAI-compatible API protocol definitions and types"
 license = "Apache-2.0"
@@ -15,12 +15,14 @@ categories = ["api-bindings", "data-structures"]
 
 [features]
 default = []
-axum = ["dep:axum", "axum/multipart", "smg-worker/axum"]
+axum = ["dep:axum", "dep:flate2", "dep:http-body", "axum/multipart", "smg-worker/axum", "tokio/rt", "tokio/sync"]
 
 [dependencies]
 axum = { workspace = true, optional = true }
 bytes.workspace = true
 chrono.workspace = true
+flate2 = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
 indexmap = { version = "2", features = ["serde"] }
 rand.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }

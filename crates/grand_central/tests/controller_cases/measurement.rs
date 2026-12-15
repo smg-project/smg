@@ -45,9 +45,6 @@ async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
             let change = holder.upsert(&store, stated, Registrant::Control);
             change.expect("the store took the registration");
         }
-        // The fleet arrived inside one window: its one build, asked here so
-        // the figure holds the world a decision reads.
-        store.publish_now();
         // A copy of the rows is resident at the sampling: the holder's cut.
         let cut = holder.checkpoint(&store);
         assert_eq!(cut.rows.len(), 1_000);

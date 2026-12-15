@@ -1405,6 +1405,56 @@ async fn an_event_in_many_frames_is_scanned_once() {
     assert!(stored.is_some(), "the turn is stored");
 }
 
+thread_local! {
+    /// The bytes `fold` moved on this thread to drop the events it read,
+    /// read by the test that feeds many events in one frame.
+    pub(super) static MOVED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A frame of many events is moved once: the record reads the events of a
+/// frame in place and drops them together, instead of moving all that
+/// follows an event once per event. No byte is moved twice, in one frame
+/// and in frames that end inside an event alike, and the stored answer
+/// holds every delta once.
+#[tokio::test]
+async fn a_frame_of_many_events_is_moved_once() {
+    let mut events = text_events("msg_moved", "x");
+    let delta = events[2].clone();
+    events.splice(2..3, vec![delta; 500]);
+    let bytes = sse(&events);
+    let in_frames: Vec<usize> = (1..bytes.len() / 1000).map(|k| k * 1000).collect();
+    for cuts in [Vec::new(), in_frames] {
+        let threads = MessageThreads::new();
+        let (_, turn) = accepted(threads.resolve(create("hi", true), None).await);
+        MOVED_BYTES.with(|cell| cell.set(0));
+        let answered = threads
+            .stored(turn.expect("a turn"), streamed(&bytes, &cuts))
+            .await;
+        let read = to_bytes(answered.into_body(), usize::MAX)
+            .await
+            .expect("the stream");
+        let moved = MOVED_BYTES.with(Cell::get);
+        assert_eq!(read.as_ref(), bytes.as_slice());
+        assert!(
+            moved <= bytes.len(),
+            "{moved} bytes moved for {} bytes in {} frames",
+            bytes.len(),
+            cuts.len() + 1
+        );
+        let (_, turns) = threads
+            .turns("msg_moved", None)
+            .await
+            .ok()
+            .expect("the thread");
+        assert_eq!(
+            turns[0].raw_response["content"][0]["text"],
+            "x".repeat(500),
+            "every delta is folded once, in {} frames",
+            cuts.len() + 1
+        );
+    }
+}
+
 /// A frame boundary inside an event's delimiter still ends the event, at
 /// every split of the two-byte and of the four-byte delimiter: the
 /// resumed scan starts a delimiter's overlap back, before the first

@@ -122,6 +122,10 @@ impl<S: ReadsLoad> Lifecycle for WithLoadReportAgeLimit<S> {
     fn hears(&self) -> EventSet {
         self.stage.hears()
     }
+
+    fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+        self.stage.lasting_part()
+    }
 }
 
 impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
@@ -158,8 +162,16 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.row_wise()
     }
 
+    fn weighs_every_holder(&self) -> bool {
+        self.stage.weighs_every_holder()
+    }
+
     fn front_wise(&self) -> bool {
         self.stage.front_wise()
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.stage.orders_by_its_rows()
     }
 
     fn owns(&self) -> bool {
@@ -186,6 +198,11 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
 
     fn needs(&self) -> Needs {
         self.stage.needs()
+    }
+
+    // The limit reads the decision's instant, and no fact of the request.
+    fn reads_request(&self) -> bool {
+        self.stage.reads_request()
     }
 
     fn balances_load_against_affinity(&self) -> bool {
@@ -269,6 +286,19 @@ impl Scorer for LeastRequests {
         false
     }
 
+    /// The rows a picker drew are costed among themselves: each row's
+    /// count is read off that row alone, and the scores are normalized
+    /// over the rows handed.
+    fn row_wise(&self) -> bool {
+        true
+    }
+
+    // It costs the rows it is handed by their counts in flight: no fact of
+    // the request ([`RequestFacts::in_flight`] reads a row).
+    fn reads_request(&self) -> bool {
+        false
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,
@@ -342,6 +372,13 @@ impl Scorer for FewestSessions {
     // Scores by the sessions a row holds: a late count moves the pick.
     fn refuses_by_reports(&self) -> bool {
         false
+    }
+
+    /// The rows a picker drew are scored among themselves: each row's
+    /// count of session keys is read off that row alone, and the scores
+    /// are normalized over the rows handed.
+    fn row_wise(&self) -> bool {
+        true
     }
 
     fn score(
@@ -483,7 +520,7 @@ impl ResidentWork {
     /// the tally, or the mark of a row costed after the reporting peers'
     /// baseline is known. A report releases the dispatches it reflects
     /// whatever the score reads of them: a rank whose report counts no
-    /// resident tokens would hold its credit at the bound. The row's
+    /// resident tokens would hold its credit for good. The row's
     /// requests in flight are asked for where the row is costed, and of no
     /// row that is marked. Inlined into the row loop of the score: as a
     /// call it read 19 instructions a row more.
@@ -501,8 +538,8 @@ impl ResidentWork {
         };
         let credit = tally.get(&(row.id, row.dp_rank));
         let HeldCredit { tokens, requests } = credit.map_or(HeldCredit::NONE, |since| {
-            // A row that holds no dispatch at or before its sample reads
-            // the word alone: the release is a call.
+            // A row whose release has no work loads its oldest instant
+            // and the word: the release is a call.
             if since.reaches(row.load_sampled_at_micros) {
                 return Self::release(since, row);
             }
@@ -603,6 +640,13 @@ impl Scorer for ResidentWork {
         true
     }
 
+    /// Yes: a row with no report, or whose report counts no resident
+    /// tokens, costs the best row that counts them, and its own requests
+    /// in flight on top.
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,
@@ -649,6 +693,11 @@ impl ReadsLoad for ResidentWork {
 
 /// The sum of a row's named fields times their coefficients. Rows within
 /// the cost margin of the least cost share the top score.
+///
+/// It stands on the engine's list of the scorers that only score
+/// (`ONLY_SCORES`): its score writes nothing that is read later, it hears
+/// no lease, refuses no row by a report, states no scope and owns no
+/// request.
 #[derive(Debug)]
 pub struct LeastCost {
     terms: Coefficients,
@@ -842,6 +891,14 @@ impl Scorer for LeastCost {
         true
     }
 
+    /// Yes where the stage prices a row left open over the least kept sum,
+    /// or ties the rows within a margin of the least cost: either sets a
+    /// row against the least cost of the rows handed. With no margin and
+    /// no such price each row's sum is its own, spread between the ends.
+    fn orders_by_its_rows(&self) -> bool {
+        self.request_cost.is_some() || self.margin.absolute > 0.0 || self.margin.relative > 0.0
+    }
+
     fn needs(&self) -> Needs {
         Needs {
             loads: self.loads,
@@ -904,6 +961,10 @@ impl Scorer for LeastCostWithDispatches {
 
     fn row_wise(&self) -> bool {
         self.cost.row_wise()
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.cost.orders_by_its_rows()
     }
 
     // A report ends the sends before it, so the sends need the reports
@@ -1003,6 +1064,10 @@ impl Scorer for LeastCostSignals {
 
     fn row_wise(&self) -> bool {
         self.cost.row_wise()
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.cost.orders_by_its_rows()
     }
 
     // A report ends the sends before it, so the sends need the reports
@@ -1131,17 +1196,27 @@ fn with_costs(work: impl FnOnce(&mut Vec<RowCost>) -> TieBand) -> TieBand {
     band
 }
 
-/// Writes scores from finite costs with a finite span, lower cost better.
-/// Costs within `margin` of the least cost score `1.0`. The returned band
-/// is zero, since the tie is already in the scores. Calls `cost` once for
-/// each position of `out`, in order.
+/// Writes scores from finite costs with a finite span, lower cost better
+/// (a cost that is not finite would rank wrongly, and fails a debug
+/// assertion). Costs within `margin` of the least cost score `1.0`. The
+/// returned band is zero, since the tie is already in the scores. Calls
+/// `cost` once for each position of `out`, in order.
+///
+/// The crate calls none of it: it is for a scorer a host registers
+/// ([`StageRegistry::scorer`](crate::stages::StageRegistry::scorer)) and
+/// prices itself, so that its rows tie and rank as the built-in
+/// `least-cost` stage's do.
 pub fn score_costs(
     out: &mut [f32],
     margin: CostMargin,
     mut cost: impl FnMut(usize) -> f64,
 ) -> TieBand {
     with_costs(|costs| {
-        costs.extend((0..out.len()).map(|i| RowCost::Sum(cost(i))));
+        costs.extend((0..out.len()).map(|i| {
+            let cost = cost(i);
+            debug_assert!(cost.is_finite(), "a cost to score is finite: {cost} at {i}");
+            RowCost::Sum(cost)
+        }));
         let mut bounds = CostBounds::EMPTY;
         for &cost in costs.iter() {
             bounds.include(cost.value());

@@ -4,7 +4,11 @@
 //! recorded line in the process's store changes what a miss reads on every
 //! gRPC worker of the process.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use anyhow::Context as _;
 use futures::StreamExt as _;
@@ -71,6 +75,48 @@ fn request(
         stream,
         return_logprob: logprobs,
         ..Default::default()
+    }
+}
+
+/// What the workers of a test log while a guard of [`Logged::capture`]
+/// stands: the test's runtime drives them on its own thread, whose
+/// subscriber the guard is.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl Logged {
+    /// Capture this thread's events until the guard drops.
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    /// The captured lines that contain `needle`, oldest first.
+    fn lines_containing(&self, needle: &str) -> Vec<String> {
+        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| line.contains(needle))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl io::Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -329,7 +375,7 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
 
     // The replay: the record file alone, no engine behind it.
     let (replay, _) = start(config(ReplayConfig {
-        script: Some(record),
+        script: Some(record.clone()),
         ..ReplayConfig::default()
     }))
     .await
@@ -518,6 +564,8 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
     );
 
     // A request the recording does not hold fails with the key it missed.
+    let log = Logged::default();
+    let logging = log.capture();
     let missed = match replay
         .generate(request("new", &[9, 9], false, false, 1))
         .await
@@ -525,10 +573,21 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         Err(error) => error,
         Ok(_) => panic!("a request that was not recorded has no answer"),
     };
+    drop(logging);
     assert_eq!(missed.code(), tonic::Code::Internal, "{missed}");
     assert!(
         missed.message().contains("not in the record file"),
         "{missed}"
+    );
+    // With no line of the prompt to read an ask beside, the worker's error
+    // log line ends at the status's words.
+    let lines = log.lines_containing(missed.message());
+    let [line] = lines.as_slice() else {
+        panic!("one log line of the miss: {lines:?}");
+    };
+    assert!(
+        line.ends_with(missed.message()),
+        "a prompt the file does not hold logs no ask: {line}"
     );
     // A recorded prompt asked another way fails too, and the status says
     // that the file holds the prompt: the caller compares what it asks with
@@ -539,16 +598,96 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         no_stop_trim: true,
         ..Default::default()
     });
+    let log = Logged::default();
+    let logging = log.capture();
     let missed = match replay.generate(otherwise).await {
         Err(error) => error,
         Ok(_) => panic!("a prompt recorded under another ask has no answer"),
     };
+    drop(logging);
     assert_eq!(missed.code(), tonic::Code::Internal, "{missed}");
     assert!(
         missed
             .message()
             .contains("this prompt is recorded, asked otherwise"),
         "{missed}"
+    );
+    // The worker's error log says the status's words and, behind them, what
+    // the request asked, as a record file states it: beside `recorded.asked`
+    // of the prompt's line asked whole it holds one name more, the one this
+    // request set.
+    let lines = log.lines_containing(missed.message());
+    let [line] = lines.as_slice() else {
+        panic!("one log line of the miss: {lines:?}");
+    };
+    assert!(line.contains(" ERROR "), "an error event: {line}");
+    let Some((_, asked)) = line.split_once("recorded.asked); this request asked ") else {
+        panic!("the log line says what the request asked: {line}");
+    };
+    let mut asked: serde_json::Value = serde_json::from_str(asked).expect("the ask's text");
+    // The status names the key that ask folds to, and says no ask.
+    let keyed = script::Answer::parse(
+        &json!({"input_ids": [1, 2, 3], "output_ids": [1], "recorded": {"asked": asked}}),
+    )
+    .expect("a recorded line");
+    assert_eq!(
+        missed.message(),
+        format!(
+            "mock-worker: no recorded answer under the key {}: this prompt is recorded, asked \
+             otherwise (the lines of the record file with these input_ids say how under \
+             recorded.asked)",
+            keyed.key.expect("the line's key")
+        )
+    );
+    let set = asked.as_object_mut().and_then(|a| a.remove("no_stop_trim"));
+    assert_eq!(set, Some(json!(true)), "{asked}");
+    let file = std::fs::read_to_string(&record).expect("the record file");
+    let whole = file
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a recorded line"))
+        .find(|line| {
+            line["input_ids"] == json!([1, 2, 3])
+                && line["recorded"]["asked"]["stream"] == json!(false)
+        })
+        .expect("the prompt's line asked whole");
+    assert_eq!(asked, whole["recorded"]["asked"]);
+
+    // The line holds the ask up to a bound: behind a longer one it says how
+    // many bytes it leaves out.
+    let mut long = request("long", &[1, 2, 3], false, false, 1);
+    long.sampling_params = Some(ts::SamplingParams {
+        n: 1,
+        stop: vec!["s".repeat(4096)],
+        ..Default::default()
+    });
+    let log = Logged::default();
+    let logging = log.capture();
+    let missed = match replay.generate(long).await {
+        Err(error) => error,
+        Ok(_) => panic!("a prompt recorded under another ask has no answer"),
+    };
+    drop(logging);
+    let lines = log.lines_containing(missed.message());
+    let [line] = lines.as_slice() else {
+        panic!("one log line of the long miss: {} lines", lines.len());
+    };
+    let cut = line
+        .split_once("recorded.asked); this request asked ")
+        .and_then(|(_, asked)| asked.rsplit_once(" (and "))
+        .and_then(|(shown, more)| {
+            let more = more.strip_suffix(" bytes more)")?.parse::<usize>().ok()?;
+            Some((shown.len(), more))
+        });
+    let Some((shown, more)) = cut else {
+        panic!(
+            "the log line cuts a long ask and counts the rest: {} bytes",
+            line.len()
+        );
+    };
+    assert_eq!(shown, 2048, "the bound of the line");
+    assert!(
+        more >= 2048,
+        "{more} bytes left out of a stop string of 4,096"
     );
 }
 
@@ -604,5 +743,64 @@ async fn a_chunk_of_no_tokens_ahead_of_the_output_replays_as_the_engine_sent_it(
 ) -> anyhow::Result<()> {
     let read = completion_alone("opened", &[11, 13], json!([0])).await?;
     assert_eq!(read, [(true, vec![]), (false, vec![7, 8, 9])]);
+    Ok(())
+}
+
+/// A call of two choices that the engine failed behind the completion of the
+/// first, where that completion states the reason `error` itself, with ids
+/// or with none: the replay sends that completion ahead of the status, to a
+/// call that streams and to one that does not, and none for the choice the
+/// engine left open.
+#[tokio::test]
+async fn a_completion_that_states_error_replays_ahead_of_the_status() -> anyhow::Result<()> {
+    use ts::generate_response::Response as Piece;
+    let failed = json!({"code": 14, "message": "the engine went away"});
+    let open = json!({"output_text": "", "finish_reason": "error", "status": failed});
+    for (ids, completed) in [
+        (
+            vec![40, 41],
+            json!({"output_ids": [40, 41], "finish_reason": "error"}),
+        ),
+        (vec![], json!({"output_text": "", "finish_reason": "error"})),
+    ] {
+        let dir = tempfile::tempdir().context("temp dir")?;
+        let (_, engine) = start(config(ReplayConfig::default()))
+            .await
+            .context("the engine starts")?;
+        let told = round(
+            dir.path().join("stated.jsonl"),
+            engine,
+            vec![completed.clone(), open.clone(), completed, open.clone()],
+            &[
+                request("stated-whole", &[12, 14], false, false, 2),
+                request("stated-streamed", &[12, 14], true, false, 2),
+            ],
+            4,
+            &[0, 1],
+        )
+        .await?;
+        for (frames, ended) in &told {
+            let completions: Vec<(u32, &str, &[u32])> = frames
+                .iter()
+                .filter_map(|frame| match &frame.response {
+                    Some(Piece::Complete(complete)) => Some((
+                        complete.index,
+                        complete.finish_reason.as_str(),
+                        complete.output_ids.as_slice(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                completions,
+                [(0, "error", ids.as_slice())],
+                "the first choice alone"
+            );
+            assert_eq!(
+                ended,
+                &Some((tonic::Code::Unavailable, "the engine went away".to_string()))
+            );
+        }
+    }
     Ok(())
 }

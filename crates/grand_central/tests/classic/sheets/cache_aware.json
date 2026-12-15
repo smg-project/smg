@@ -1,5 +1,5 @@
 {
-  "recorded_from": "bfe189b332349c44cf7e3b6e1102a9b5a2699d9d",
+  "recorded_from": "0b32fe727eb9b43098f64b29c3a001b03de9ac15",
   "policy": "cache_aware",
   "rows": [
     {
@@ -1017,8 +1017,8 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3009,
-            2991,
+            2964,
+            3036,
             0
           ]
         }
@@ -2000,11 +2000,2845 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            3013,
-            2987,
+            2993,
+            3007,
             0
           ]
         }
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-0.05-equal-holders-go-by-load",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 0.05
+      },
+      "workers": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-0.3-equal-holders-go-by-load",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 0.3
+      },
+      "workers": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-0.05-equal-holders-go-by-load-beside-an-idle-worker",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 0.05
+      },
+      "workers": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 6,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-0.3-equal-holders-go-by-load-beside-an-idle-worker",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 0.3
+      },
+      "workers": [
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 6,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-0.05-a-lone-holder-keeps-the-request",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 0.05
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-0.3-a-lone-holder-keeps-the-request",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 0.3
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-0.05-the-deeper-holder-keeps-the-request",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 0.05
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                32
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-0.3-holders-of-two-depths-are-drawn-by-depth",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 0.3
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                32
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "counts": {
+          "draws": 6000,
+          "counts": [
+            5791,
+            209,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-1-holders-of-three-depths-are-drawn-by-depth",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                48
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 2,
+            "prompt": [
+              [
+                1000,
+                32
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "counts": {
+          "draws": 6000,
+          "counts": [
+            3023,
+            1831,
+            1146,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "name": "events-at-a-temperature-of-1-two-holders-of-a-depth-weigh-twice-and-go-by-load",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                32
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 2,
+            "prompt": [
+              [
+                1000,
+                32
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "counts": {
+          "draws": 6000,
+          "counts": [
+            3402,
+            0,
+            2598,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "name": "events-under-a-decay-of-0.5-a-backlog-gives-the-request-to-a-shallower-holder",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "overlap_decay": 0.5
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 64,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                48
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-a-decay-of-0.1-the-deeper-holder-keeps-the-request",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "overlap_decay": 0.1
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 64,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                48
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-under-a-decay-one-backlog-on-every-holder-decays-nobody",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "overlap_decay": 0.5
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 4096,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 4096,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                48
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-under-a-decay-a-holder-with-no-report-is-not-decayed",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "overlap_decay": 0.5
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 640,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                48
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 2,
+            "prompt": [
+              [
+                1000,
+                16
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-a-decay-two-depths-that-stand-alike-go-by-load",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "overlap_decay": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 64,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 1,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                32
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-a-decay-two-depths-that-stand-alike-go-by-load-the-other-way",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "overlap_decay": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 64,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                32
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-under-a-decay-and-a-temperature-holders-are-drawn-by-their-decayed-depths",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_temperature": 1.0,
+        "overlap_decay": 0.5
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 256,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 100
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                48
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "counts": {
+          "draws": 6000,
+          "counts": [
+            1659,
+            4341,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "name": "tokens-under-a-decay-the-holder-at-the-least-takes-the-request",
+      "matcher": "tokens",
+      "config": {
+        "cache_threshold": 0.3,
+        "balance_abs_threshold": 64,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "overlap_decay": 0.5
+      },
+      "workers": [
+        {
+          "in_flight": 1,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": [
+              1
+            ]
+          }
+        },
+        {
+          "loads": [
+            0,
+            3,
+            2
+          ]
+        },
+        {
+          "reports": [
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 256,
+              "throughput": 0,
+              "kv_usage_permille": 100
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 100
+            },
+            null
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-inside-an-accounting-time-an-equal-prompt-follows-the-first",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_accounting_ttl_ms": 60000
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                9000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "loads": [
+            0,
+            5,
+            9,
+            9
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-with-no-accounting-time-an-equal-prompt-is-a-miss",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                9000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "loads": [
+            0,
+            5,
+            9,
+            9
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-behind-an-accounting-time-an-equal-prompt-is-a-miss",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_accounting_ttl_ms": 20
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                9000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "loads": [
+            0,
+            5,
+            9,
+            9
+          ]
+        },
+        {
+          "wait": 60
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-inside-an-accounting-time-a-prompt-follows-the-blocks-it-shares",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_accounting_ttl_ms": 60000
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                9000,
+                64
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "loads": [
+            0,
+            5,
+            9,
+            9
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                48
+              ],
+              [
+                5000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-inside-an-accounting-time-a-booking-past-the-index-leads",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "selection_accounting_ttl_ms": 60000
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 2,
+            "prompt": [
+              [
+                1000,
+                32
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": [
+              2
+            ]
+          }
+        },
+        {
+          "loads": [
+            0,
+            5,
+            1,
+            9
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-with-no-accounting-time-the-index-holder-takes-the-request",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 2,
+            "prompt": [
+              [
+                1000,
+                32
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": [
+              2
+            ]
+          }
+        },
+        {
+          "loads": [
+            0,
+            5,
+            1,
+            9
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "name": "events-inside-an-accounting-time-a-booking-takes-no-decay",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "overlap_decay": 0.5,
+        "selection_accounting_ttl_ms": 60000
+      },
+      "workers": [
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 2,
+          "state": "free",
+          "report": null
+        },
+        {
+          "in_flight": 3,
+          "state": "free",
+          "report": null
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 2,
+            "prompt": [
+              [
+                1000,
+                48
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": [
+              2
+            ]
+          }
+        },
+        {
+          "loads": [
+            0,
+            5,
+            1,
+            9
+          ]
+        },
+        {
+          "reports": [
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 100
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 6400,
+              "throughput": 0,
+              "kv_usage_permille": 100
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 100
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 100
+            }
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                64
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-the-uncached-credit-a-holder-of-the-whole-prompt-is-booked-the-mean-prefill",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "balance_uncached_credit": true
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                2048
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-with-no-uncached-credit-a-holder-of-the-whole-prompt-is-booked-the-prompt",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                2048
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-the-uncached-credit-a-holder-of-half-the-prompt-is-booked-the-other-half",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "balance_uncached_credit": true
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                3072
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          0
+        ]
+      }
+    },
+    {
+      "name": "events-with-no-uncached-credit-a-holder-of-half-the-prompt-is-booked-the-prompt",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                3072
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-the-uncached-credit-a-booking-is-never-under-the-mean-prefill",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.1,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "balance_uncached_credit": true
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ]
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                9000,
+                512
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt",
+      "matcher": "events",
+      "config": {
+        "cache_threshold": 0.5,
+        "balance_abs_threshold": 2,
+        "balance_rel_threshold": 1.5,
+        "block_size": 16,
+        "balance_token_usage_threshold": 1.0,
+        "overload_token_usage_threshold": 1.0,
+        "balance_uncached_credit": true
+      },
+      "workers": [
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        },
+        {
+          "in_flight": 0,
+          "state": "free",
+          "report": {
+            "running": 0,
+            "queued": 0,
+            "resident_tokens": null,
+            "waiting_tokens": 0,
+            "throughput": 0,
+            "kv_usage_permille": 0
+          }
+        }
+      ],
+      "steps": [
+        {
+          "stored": {
+            "worker": 0,
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ]
+          }
+        },
+        {
+          "stored": {
+            "worker": 1,
+            "prompt": [
+              [
+                1000,
+                2048
+              ]
+            ]
+          }
+        },
+        {
+          "loads": [
+            9,
+            0,
+            0
+          ]
+        },
+        {
+          "reports": [
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 0,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            },
+            {
+              "running": 0,
+              "queued": 0,
+              "resident_tokens": null,
+              "waiting_tokens": 3072,
+              "throughput": 0,
+              "kv_usage_permille": 0
+            }
+          ]
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                1000,
+                4096
+              ]
+            ],
+            "tried": []
+          }
+        },
+        {
+          "pick": {
+            "prompt": [
+              [
+                7000,
+                16
+              ]
+            ],
+            "tried": []
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          2
+        ]
       }
     },
     {

@@ -1,13 +1,5 @@
-//! Controller replicas as real processes: this package's binary started on
-//! ephemeral loopback ports over one lease (a file, or a `Lease` object
-//! behind a client configuration of the test's own), each one's bound ports
-//! read from its own log, and the generated client asking a replica who
-//! leads.
-//! Every answer goes through one [`Record`], which holds the election's
-//! promise over the whole run: once a replica has answered as the leader
-//! under a term, no call sent after that answer returned is answered as the
-//! leader under a lower one. What the replicas case and the failover cells
-//! share, included by path.
+//! The replica and failover tests run real controllers and read bound ports from their logs.
+//! Keep one [`Record`] across the run so [`Record::check`] covers changes of leader.
 
 use std::{
     ffi::OsStr,
@@ -37,8 +29,7 @@ use tonic::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_smg-grand-central");
 
-/// `google.rpc.Status`, as a client of any gRPC stack decodes a status's
-/// details.
+/// Wire layout of `google.rpc.Status` for decoding refusal details.
 #[derive(Clone, PartialEq, prost::Message)]
 struct RpcStatus {
     #[prost(int32, tag = "1")]
@@ -49,9 +40,8 @@ struct RpcStatus {
     details: Vec<prost_types::Any>,
 }
 
-/// The `NotLeader` in a refusal's details, read the way every gRPC client
-/// reads them: a `google.rpc.Status` that says the refusal's code and
-/// message again and holds the one message under its type's URL.
+/// A `NotLeader` refusal must repeat its code and message in `google.rpc.Status` and carry
+/// exactly one detail under the `NotLeader` type URL.
 pub fn not_leader(refused: &Status) -> NotLeader {
     let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
     assert_eq!(
@@ -70,19 +60,15 @@ pub fn not_leader(refused: &Status) -> NotLeader {
 /// How long a start may take before its listeners are in its log.
 const START: Duration = Duration::from_secs(30);
 
-/// How long one `Leader` call may take: a killed replica refuses at once,
-/// a stopped one answers until its listeners close.
+/// A killed replica refuses at once. A stopping one can answer until its listeners close.
 const CALL: Duration = Duration::from_millis(500);
 
 /// Room for a loaded host on top of a lease's own timing.
 pub const ROOM: Duration = Duration::from_secs(30);
 
-/// Between two samples.
 const PACE: Duration = Duration::from_millis(5);
 
-/// What a replica is never left to find in the test's environment: a
-/// cluster's configuration and a proxy. A replica reaches the test's own
-/// addresses alone.
+/// Keep replicas on test addresses by removing ambient cluster and proxy settings.
 const AMBIENT: [&str; 9] = [
     "KUBECONFIG",
     "KUBERNETES_SERVICE_HOST",
@@ -95,28 +81,30 @@ const AMBIENT: [&str; 9] = [
     "all_proxy",
 ];
 
-/// Where the replicas' lease lives.
 #[derive(Clone, Copy, Debug)]
 pub enum Lease<'a> {
-    /// A lease file.
     File(&'a Path),
-    /// A `Lease` object of this name, reached through the client
-    /// configuration at `kubeconfig`, which names its API server and its
-    /// namespace. The replica is given that file and no other.
+    /// Pass only this `kubeconfig` for the `Lease` object's API server and namespace.
     Object {
-        /// The object's name.
         name: &'a str,
-        /// The client configuration.
         kubeconfig: &'a Path,
     },
-    /// The lease in the replica's own process, as a controller alone runs
-    /// by default: no place is passed.
+    /// A standalone controller defaults to a process-local lease with no lease flags.
     Own,
 }
 
-/// A measurement's timings: `default`, or the three of
-/// `SMG_REPLICAS_TIMINGS_MS` (`duration,renew period,renew deadline`, in
-/// milliseconds), printed first so a table names what it measured.
+/// Lease writes sync the file and directory. A sync past the renew deadline can cost the
+/// leader its fence at both the default deadline and a fifth of it. Prefer `/dev/shm` to
+/// keep disk latency out of election tests. With the temp directory fallback, sync time
+/// counts toward the deadline. Dropping the result removes the directory.
+pub fn lease_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .expect("a temp dir")
+}
+
+/// Print the timings used for the measurement. `SMG_REPLICAS_TIMINGS_MS` overrides `default`
+/// with duration, renew period and renew deadline in milliseconds, in that order.
 pub fn timings(default: ElectionSettings, out: &mut impl Write) -> ElectionSettings {
     let settings = match std::env::var("SMG_REPLICAS_TIMINGS_MS") {
         Err(_) => default,
@@ -145,8 +133,7 @@ pub fn timings(default: ElectionSettings, out: &mut impl Write) -> ElectionSetti
     settings
 }
 
-/// The time of day of an RFC 3339 stamp in UTC (`...T08:45:24.089815Z`),
-/// in microseconds.
+/// UTC microseconds since midnight from an RFC 3339 timestamp ending in `Z`.
 fn micros_of_day(stamp: &str) -> Option<u64> {
     let time = stamp.split_once('T')?.1.trim_end_matches('Z');
     let mut parts = time.splitn(3, ':');
@@ -155,55 +142,37 @@ fn micros_of_day(stamp: &str) -> Option<u64> {
     let seconds = parts.next()?;
     let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
     let seconds: u64 = seconds.parse().ok()?;
-    // The fraction's first six digits, padded: microseconds.
     let micros: u64 = format!("{fraction:0<6}").get(..6)?.parse().ok()?;
     Some(((hours * 60 + minutes) * 60 + seconds) * 1_000_000 + micros)
 }
 
-/// One controller process.
 pub struct Replica {
-    /// Its controller id.
     pub id: String,
-    /// The address it advertises, when it was started under one.
     advertised: Option<String>,
     child: Child,
     lines: Arc<Mutex<Vec<String>>>,
-    /// The thread that reads the process's log into `lines`, until joined.
     reader: Option<thread::JoinHandle<()>>,
-    /// Where its gateway scope listens.
     pub gateway: SocketAddr,
-    /// Where its control scope listens.
     pub control: SocketAddr,
-    /// Where its replication scope listens.
     pub replication: SocketAddr,
-    /// Where its admin endpoints listen.
     pub admin: SocketAddr,
     client: Option<GrandCentralClient<Channel>>,
-    /// The directory of the spec source it was given where its flags named
-    /// none, kept as long as the process.
+    /// Keep the generated spec source alive for the lifetime of the process.
     _spec: Option<tempfile::TempDir>,
-    /// It was given a spec file beside a lease another replica can take:
-    /// its start's document lands a moment behind the start of its first
-    /// lead, and [`Record::agreed`] waits for it.
+    /// [`Record::agreed`] waits for this helper's shared-lease spec file to take effect.
     filed: bool,
 }
 
-/// Where a replica listens unless its start names a place: the loopback
-/// address, every port the system's pick.
 const LOOPBACK: (IpAddr, u16) = (IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
-/// A document of one plain profile: what a replica runs where its flags
-/// name no spec source and a store is refused.
 const PLAIN_SPEC: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
 
 impl Replica {
-    /// Starts the binary as `id` over `lease`, every listener on an
-    /// ephemeral loopback port, and returns once its log names the four
-    /// bound addresses. The holder identity is the gateway listener's own
-    /// address: no advertised address is passed. Its listeners stay open
-    /// `settle_secs` after a stop's signal; its grace period is five seconds,
-    /// or twice a settle window that needs more: the binary asks that much.
+    /// Wait for all four ephemeral loopback addresses in the log. The gateway address identifies
+    /// the holder alongside `id` when no address is advertised. On stop, listeners stay open for
+    /// `settle_secs`. Grace is five seconds or twice the settle window, whichever is longer,
+    /// to meet the binary's minimum.
     pub fn start(
         id: &str,
         lease: Lease<'_>,
@@ -213,10 +182,8 @@ impl Replica {
         Self::start_as(id, None, lease, settings, settle_secs, &[], LOOPBACK)
     }
 
-    /// Starts the binary as [`Replica::start`] does, under an advertised
-    /// `host:port` of its own: the holder identity is `id` at that address
-    /// whatever the listeners bind, so a second process started the same way
-    /// is the first one's restart to the election.
+    /// Like [`Replica::start`], but `id` and the advertised `host:port` identify the holder.
+    /// Reusing both counts as a restart even if the bound addresses change.
     pub fn start_at(
         id: &str,
         advertise: &str,
@@ -246,11 +213,9 @@ impl Replica {
         Self::start_as(id, None, lease, settings, settle_secs, flags, LOOPBACK)
     }
 
-    /// [`Replica::start_with`] with every listener at the address `ip` and
-    /// the replication listener at `port` there (`0` takes one), its
-    /// listeners closed at once on a stop's signal. A standby dials its
-    /// leader's host at its own replication port: the replicas of a pair
-    /// listen on one replication port, each at an address of its own.
+    /// Like [`Replica::start_with`] with no settle delay. Bind all listeners on `place.0`
+    /// and replication on `place.1` (zero selects a port). A standby dials the leader's host
+    /// at its own replication port, so use distinct IPs and the same replication port.
     pub fn start_on(
         id: &str,
         place: (IpAddr, u16),
@@ -292,10 +257,8 @@ impl Replica {
         if let Some(address) = advertise {
             command.args(["--advertise-address", address]);
         }
-        // A start names its spec's source. A replica whose flags name none
-        // takes one that changes nothing it runs where it can: a store on an
-        // empty directory, alone. Beside a lease another replica can take a
-        // store is refused, so there it takes a file of one plain profile.
+        // A spec source is required. Default to an empty store when alone. A shared lease
+        // rules out a store, so supply a file with one plain profile there.
         let named = flags.iter().any(|flag| {
             ["--spec-file", "--spec-store"]
                 .map(OsStr::new)
@@ -331,8 +294,7 @@ impl Replica {
             .args(["--shutdown-settle-secs", &settle_secs.to_string()])
             .args(["--shutdown-grace-period-secs", &grace_secs.to_string()])
             .args(["--runtime-worker-threads", "2"])
-            // A `Session` needs a principal and a replica here has no
-            // certificate: its gateway listener takes the name as told.
+            // Sessions need a principal even though these replicas have no certificates.
             .args(["--identity-as-told", "gateway"])
             .args(["--log-level", "info", "--log-json"])
             .args(flags)
@@ -398,8 +360,6 @@ impl Replica {
         }
     }
 
-    /// The gateway, control, replication and admin addresses the log names
-    /// so far.
     fn bound(&self) -> [Option<SocketAddr>; 4] {
         let mut bound = [None; 4];
         for line in self.lines.lock().iter() {
@@ -420,7 +380,6 @@ impl Replica {
         bound
     }
 
-    /// The identity this replica holds the lease under.
     pub fn identity(&self) -> String {
         match &self.advertised {
             Some(address) => format!("{}@{address}", self.id),
@@ -428,24 +387,32 @@ impl Replica {
         }
     }
 
-    /// The log so far, one line a line.
     pub fn log(&self) -> String {
         self.lines.lock().join("\n")
     }
 
-    /// The terms of this replica's takes, in order, from its "leading"
-    /// lines.
+    /// Terms in log order. Only a step ending inside the fence logs a take. A stall past
+    /// the renew deadline prevents that step from logging one.
     pub fn takes(&self) -> Vec<u64> {
+        self.terms_of("leading")
+    }
+
+    /// Lost terms in log order. After a stall past the lease duration, the next step
+    /// can find the lease under another name.
+    pub fn losses(&self) -> Vec<u64> {
+        self.terms_of("the lease moved; the fence is closed")
+    }
+
+    fn terms_of(&self, message: &str) -> Vec<u64> {
         self.lines
             .lock()
             .iter()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|entry| entry["fields"]["message"] == "leading")
+            .filter(|entry| entry["fields"]["message"] == message)
             .filter_map(|entry| entry["fields"]["term"].as_u64())
             .collect()
     }
 
-    /// Whether the log holds a line whose message is `message`.
     pub fn logged(&self, message: &str) -> bool {
         self.lines
             .lock()
@@ -454,9 +421,7 @@ impl Replica {
             .any(|entry| entry["fields"]["message"] == message)
     }
 
-    /// Whether this replica lost the lease after its last take, by its own
-    /// log. A leader stalled past the lease's duration finds the lease
-    /// moved, and has none to release at its stop.
+    /// A logged loss after the last take leaves no lease to release on stop.
     pub fn lost_its_lease(&self) -> bool {
         let lines = self.lines.lock();
         let last = |message: &str| {
@@ -468,9 +433,7 @@ impl Replica {
         last("the lease moved; the fence is closed") > last("leading")
     }
 
-    /// The time of day, in microseconds, of the first log line whose
-    /// message is `message`, by the replica's own clock: two of them give
-    /// the time between two of its lines.
+    /// First matching line's UTC time of day in microseconds, by this replica's clock.
     pub fn logged_at_micros(&self, message: &str) -> Option<u64> {
         self.lines
             .lock()
@@ -480,11 +443,8 @@ impl Replica {
             .and_then(|entry| entry["timestamp"].as_str().and_then(micros_of_day))
     }
 
-    /// Waits, within the kit's room, until `met` reads true of this
-    /// replica's log. A live replica's line reaches the log through a pipe
-    /// and a reader thread, a moment after the replica acted on it: a case
-    /// reads such a line behind this wait. A stopped replica's log is whole
-    /// once [`Replica::exited`] has returned.
+    /// Wait up to [`ROOM`] for `met` on a live replica. The pipe and reader thread can lag
+    /// the action. After [`Replica::exited`] succeeds the log is complete.
     pub async fn logs(&self, met: impl Fn(&Self) -> bool) -> bool {
         let started = Instant::now();
         while !met(self) {
@@ -496,8 +456,7 @@ impl Replica {
         true
     }
 
-    /// One `Leader` call on the gateway listener; `None` when the replica
-    /// did not answer within the call's bound (killed, or gone).
+    /// Connection and `Leader` call each have a timeout. Failure of either yields `None`.
     pub async fn leader(&mut self) -> Option<LeaderInfo> {
         if self.client.is_none() {
             let endpoint = Channel::from_shared(format!("http://{}", self.gateway))
@@ -521,9 +480,8 @@ impl Replica {
         }
     }
 
-    /// One `Hello` as `gateway` on a `Session` of its own over the gateway
-    /// listener: the term of the `Welcome` that answers it, or the name of
-    /// what answered in its place.
+    /// Open a fresh gateway session with term floor zero. Return the `Welcome` term or
+    /// describe the failure or other response.
     pub async fn hello(&self, gateway: &str) -> Result<u64, String> {
         self.hello_under(gateway, 0).await
     }
@@ -547,17 +505,17 @@ impl Replica {
                 .map_err(|_| "no answer".to_owned())?
                 .map_err(|status| format!("{:?}", status.code()))?
                 .into_inner();
-        let hello = Hello {
-            gateway_id: gateway.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = gateway.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = term_floor;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .map_err(|_| "the stream closed".to_owned())?;
@@ -593,11 +551,8 @@ impl Replica {
         }
     }
 
-    /// The exit status, waited for under the kit's own bound, with the log
-    /// read to its end: every line the process wrote on its way out is in
-    /// the log from here. A replica that has not exited inside [`ROOM`] is
-    /// killed and named, and so is a log that does not end: a process that
-    /// hangs at its exit fails its case instead of holding the job.
+    /// Process exit and log drain share one [`ROOM`] deadline. On timeout, try to kill a
+    /// still-running child and report which wait expired. Success includes the final log lines.
     pub fn exited(&mut self) -> Result<ExitStatus, String> {
         let waited = Instant::now();
         let status = loop {
@@ -609,7 +564,6 @@ impl Replica {
                 break status;
             }
             if waited.elapsed() >= ROOM {
-                // Best effort: the case fails by the name below either way.
                 let _ = self.child.kill();
                 let _ = self.child.wait();
                 return Err(format!("{} did not exit in {ROOM:?}", self.id));
@@ -633,8 +587,7 @@ impl Replica {
         Ok(status)
     }
 
-    /// The CPU time the process has run, every thread, in nanoseconds
-    /// (`/proc/<pid>/task/*/schedstat`); `0` where `/proc` has no answer.
+    /// Sum readable per-thread CPU times in nanoseconds from `/proc`, or zero if none.
     pub fn cpu_nanos(&self) -> u64 {
         let tasks = format!("/proc/{}/task", self.child.id());
         let Ok(entries) = std::fs::read_dir(tasks) else {
@@ -651,8 +604,7 @@ impl Replica {
             .sum()
     }
 
-    /// The process's resident size in KiB, from `/proc/<pid>/status`; `0`
-    /// where `/proc` has no answer.
+    /// Resident size in KiB, or zero if `/proc` has no answer.
     pub fn rss_kib(&self) -> u64 {
         std::fs::read_to_string(format!("/proc/{}/status", self.child.id()))
             .ok()
@@ -669,7 +621,6 @@ impl Replica {
 
 impl Drop for Replica {
     fn drop(&mut self) {
-        // A replica a test left running is not left behind it.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -679,16 +630,11 @@ fn unbound() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-/// One `Leader` answer with the instants its call was sent and returned.
 #[derive(Clone, Debug)]
 pub struct Answer {
-    /// The controller id of the replica that answered.
     pub replica: String,
-    /// When the call was sent.
     pub sent: Instant,
-    /// When its answer returned.
     pub returned: Instant,
-    /// The answer.
     pub info: LeaderInfo,
 }
 
@@ -699,10 +645,7 @@ pub struct Record {
 }
 
 impl Record {
-    /// Asks `Leader` of each replica in turn and records the answers; a
-    /// replica that did not answer has no entry. Each call is its own
-    /// instant: [`Record::check`] reads the sent and returned instants, not
-    /// the sample.
+    /// Skip unanswered calls. [`Record::check`] needs each call's own send and return times.
     pub async fn sample(&mut self, replicas: &mut [Replica]) -> Vec<Answer> {
         let mut answers = Vec::with_capacity(replicas.len());
         for replica in replicas.iter_mut() {
@@ -720,11 +663,9 @@ impl Record {
         answers
     }
 
-    /// Samples until one replica answers as the leader and every replica
-    /// names it under its term: the leader's place in `replicas` and the
-    /// term. A leader this helper gave a file is agreed once its log says
-    /// a document was applied: its start's lands a moment behind the start
-    /// of its lead, and until then it has no decision for a request.
+    /// Return the leader's index and term once all replicas agree on one leader, address and term.
+    /// A leader given a file by this helper can start leading before it applies the spec. Wait
+    /// for its application log line because it cannot decide requests until then.
     pub async fn agreed(&mut self, replicas: &mut [Replica]) -> Result<(usize, u64), String> {
         let started = Instant::now();
         loop {
@@ -753,8 +694,6 @@ impl Record {
         }
     }
 
-    /// Samples until a replica answers as the leader under a term above
-    /// `term`: that answer.
     pub async fn promoted(
         &mut self,
         replicas: &mut [Replica],
@@ -777,17 +716,14 @@ impl Record {
         }
     }
 
-    /// How many answers the record holds.
     pub fn len(&self) -> usize {
         self.answers.len()
     }
 
-    /// The election's promise over every answer recorded, or the first
-    /// pair of answers that breaks it:
-    /// - once a replica has answered as the leader under a term, no call
-    ///   sent after that answer returned is answered as the leader under a
-    ///   lower term (two such answers are two open fences);
-    /// - one replica's answers never fall in term.
+    /// Report the first violation among recorded replies. Two replicas must never answer as
+    /// leader in the same term. A call sent after a leader's reply must not claim leadership
+    /// in a lower term, which would imply two open fences. Each replica's terms must also
+    /// never decrease, including in follower replies.
     pub fn check(&self) -> Result<(), String> {
         let leaders: Vec<&Answer> = self
             .answers

@@ -13,8 +13,9 @@
 //! varints a byte at a time), about nine instructions per id per walk. Here
 //! the request id, the prompt text and the ids are taken out of the owned
 //! request. One walk of the ids tells whether any is wider than three bytes
-//! (none is in a vocabulary under 2^21): if none is, each id is one
-//! four-byte write, else the list gets one length walk and one tight pass.
+//! (none is in a vocabulary under 2^21): if none is, the ids go two to an
+//! eight-byte write (one to a four-byte write in a list under eight ids),
+//! else the list gets one length walk and one tight pass.
 //! Either way the bytes go into a per-thread
 //! scratch. The writer puts the request id and the prompt's text and ids in
 //! prost's field order into a buffer reserved to the frame's length (one
@@ -98,14 +99,24 @@ where
     }
 }
 
+/// The longest frame [`FrameDecoder`] reads in place. A split costs the same
+/// at any length, so it weighs most on the shortest frames: a streamed
+/// token's is about 85 bytes. From a slice, prost copies every `bytes` field
+/// out, a `Bytes` one too, which it would take from the split as shared: up
+/// to this length such a copy stays small, and a longer frame keeps the
+/// split.
+const IN_PLACE_UP_TO: usize = 1024;
+
 /// prost's decoding, read from the frame's own bytes. tonic hands a decoder
 /// a view of its receive buffer bounded to the frame, and prost reads a
 /// message through it a field at a time: every varint, string and packed id
 /// pays the view's bound check and the buffer's cursor move. The frame is
-/// one contiguous run of that buffer, so it is split off first (no copy:
-/// the split a `bytes` field of the message takes anyway) and prost reads
-/// the split, where a read moves one pointer. The message, and the status
-/// of a frame prost refuses, are the stock decoder's.
+/// one contiguous run of that buffer, so prost reads it where a read moves
+/// one pointer. A frame of up to 1 KiB is read in place, as a slice of the
+/// buffer, which is moved past it after; a longer one is split off first
+/// and prost reads the split (no copy: the split a `bytes` field of the
+/// message takes anyway). The message, and the status of a frame prost
+/// refuses, are the stock decoder's.
 #[derive(Debug, Clone, Default)]
 pub struct FrameDecoder<U> {
     _pd: PhantomData<U>,
@@ -116,8 +127,16 @@ impl<U: Message + Default> Decoder for FrameDecoder<U> {
     type Error = Status;
 
     fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
-        let frame = buf.copy_to_bytes(buf.remaining());
-        U::decode(frame)
+        let len = buf.remaining();
+        let chunk = buf.chunk();
+        let decoded = if len <= IN_PLACE_UP_TO && chunk.len() == len {
+            let decoded = U::decode(chunk);
+            buf.advance(len);
+            decoded
+        } else {
+            U::decode(buf.copy_to_bytes(len))
+        };
+        decoded
             .map(Some)
             .map_err(|error| Status::internal(error.to_string()))
     }
@@ -181,11 +200,12 @@ impl ReserveBuf for BytesMut {
 }
 
 thread_local! {
-    /// The one-pass writer's scratch: the ids' varint bytes, kept per thread
-    /// with the room of the largest prompt it packed (three bytes an id and
-    /// one, where none was wider than three), up to [`SCRATCH_CAP`]. Nothing
-    /// else of a request enters it: the writer copies the prompt text from the
-    /// request into the frame, and prost writes every other field there.
+    /// The scratch of the one-pass writer and of [`with_packed`]: the ids'
+    /// varint bytes, kept per thread with the room of the largest prompt it
+    /// packed (three bytes an id and one, where none was wider than three), up
+    /// to [`SCRATCH_CAP`]. Nothing else of a request enters it: the writer
+    /// copies the prompt text from the request into the frame, and prost
+    /// writes every other field there.
     static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -202,6 +222,22 @@ pub(crate) fn scratch_capacity() -> usize {
     PACKED.with(|packed| packed.borrow().capacity())
 }
 
+/// Pack `ids` as prost writes a packed `uint32` list, into this thread's
+/// scratch, and lend the bytes to `read`: the request digest of the media
+/// identity hashes a prompt's ids from here, not from a buffer of its own.
+/// The scratch keeps its room for the next caller, up to [`SCRATCH_CAP`].
+pub(crate) fn with_packed<T>(ids: &[u32], read: impl FnOnce(&[u8]) -> T) -> T {
+    PACKED.with(|packed| {
+        let mut packed = packed.borrow_mut();
+        pack_ids(ids, &mut packed);
+        let out = read(&packed);
+        if packed.capacity() > SCRATCH_CAP {
+            *packed = Vec::new();
+        }
+        out
+    })
+}
+
 /// prost's encoded length of a string field: nothing when empty.
 fn string_field_len(tag: u32, value: &str) -> usize {
     if value.is_empty() {
@@ -211,30 +247,24 @@ fn string_field_len(tag: u32, value: &str) -> usize {
     }
 }
 
+/// A list of this many ids or more is packed two ids a write: under it the
+/// pairs cost more to set up than they save.
+const PAIRED_FROM: usize = 8;
+
 /// The ids' packed bytes. No id of a vocabulary under 2^21 is wider than
-/// three bytes: each is then one four-byte write with no branch on its
-/// width, into three bytes an id and one to spare, cut to what was written.
-/// A list with a wider id takes one walk for the length and one pass for the
-/// bytes.
+/// three bytes: such a list is written with no branch on a width, into
+/// three bytes an id and one to spare, cut to what was written, two ids to
+/// one eight-byte write from [`PAIRED_FROM`] ids on. A list with a wider id
+/// takes one walk for the length and one pass for the bytes.
 fn pack_ids(ids: &[u32], packed: &mut Vec<u8>) {
-    if ids.iter().fold(0, |all, &id| all | id) < 1 << 21 {
-        let room = ids.len() * 3 + 1;
-        packed.clear();
-        packed.resize(room, 0);
-        let mut out = packed.as_mut_slice();
-        for &id in ids {
-            let width = 1 + usize::from(id >= 1 << 7) + usize::from(id >= 1 << 14);
-            // Seven bits a byte: the bits past the first seven move up by
-            // one, then those past the first fifteen.
-            let spread = id + (id & !0x7f);
-            let spread = spread + (spread & !0x7fff);
-            // The continuation bits by width.
-            let word = spread | [0, 0, 0x80, 0x8080][width];
-            out[..4].copy_from_slice(&word.to_le_bytes());
-            out = &mut std::mem::take(&mut out)[width..];
-        }
-        let spare = out.len();
-        packed.truncate(room - spare);
+    // The length is tested ahead of the ids' walk: each side is then a body
+    // of its own, and a short list pays nothing for the pairs.
+    let narrow = if ids.len() < PAIRED_FROM {
+        pack_narrow::<false>(ids, packed)
+    } else {
+        pack_narrow::<true>(ids, packed)
+    };
+    if narrow {
         return;
     }
     let len: usize = ids
@@ -255,6 +285,51 @@ fn pack_ids(ids: &[u32], packed: &mut Vec<u8>) {
         at += 1;
     }
     debug_assert_eq!(at, len);
+}
+
+/// [`pack_ids`] for a list with no id wider than three bytes, two ids a
+/// write where `PAIRED`; `false`, with `packed` as it stood, for a list with
+/// a wider id.
+#[inline]
+fn pack_narrow<const PAIRED: bool>(ids: &[u32], packed: &mut Vec<u8>) -> bool {
+    if ids.iter().fold(0, |all, &id| all | id) >= 1 << 21 {
+        return false;
+    }
+    let room = ids.len() * 3 + 1;
+    packed.clear();
+    packed.resize(room, 0);
+    let mut out = packed.as_mut_slice();
+    // Seven bits a byte: the bits past the first seven move up by one, then
+    // those past the first fifteen; the continuation bits by width.
+    let word_of = |id: u32| {
+        let width = 1 + usize::from(id >= 1 << 7) + usize::from(id >= 1 << 14);
+        let spread = id + (id & !0x7f);
+        let spread = spread + (spread & !0x7fff);
+        (spread | [0, 0, 0x80, 0x8080][width], width)
+    };
+    let mut singles = ids;
+    if PAIRED {
+        // Two ids a step in one eight-byte write. The last pair of an even
+        // count takes the four-byte writes: its eight bytes would end one
+        // past the room.
+        let (pairs, last) = ids.split_at(ids.len().saturating_sub(1) & !1);
+        for &[first, second] in pairs.as_chunks::<2>().0 {
+            let (first, first_width) = word_of(first);
+            let (second, second_width) = word_of(second);
+            let word = u64::from(first) | u64::from(second) << (8 * first_width);
+            out[..8].copy_from_slice(&word.to_le_bytes());
+            out = &mut std::mem::take(&mut out)[first_width + second_width..];
+        }
+        singles = last;
+    }
+    for &id in singles {
+        let (word, width) = word_of(id);
+        out[..4].copy_from_slice(&word.to_le_bytes());
+        out = &mut std::mem::take(&mut out)[width..];
+    }
+    let spare = out.len();
+    packed.truncate(room - spare);
+    true
 }
 
 /// A request's head, taken out of it for the one-pass write: its request
@@ -796,6 +871,43 @@ mod tests {
         assert_eq!(ended.map(|(code, _)| code), Some(Code::OutOfRange));
     }
 
+    /// A frame up to [`IN_PLACE_UP_TO`] bytes is read in place, and a longer
+    /// one from its split: a `bytes` field of the short frame is the
+    /// message's own, copied from the slice, while one of the long frame
+    /// shares tonic's receive buffer, as the stock decoder leaves it. No
+    /// response field is typed `Bytes` today; the tensor's payload stands
+    /// for one.
+    #[test]
+    fn a_short_frame_is_read_in_place_and_a_long_one_split_off() {
+        for (len, shared) in [(IN_PLACE_UP_TO, false), (IN_PLACE_UP_TO + 1, true)] {
+            // The payload's key and its two-byte length, then the payload.
+            let tensor = TensorData {
+                payload: Some(Payload::Inline(Bytes::from(vec![7; len - 3]))),
+                ..Default::default()
+            };
+            assert_eq!(tensor.encoded_len(), len);
+            let data = http_body::Frame::data(Bytes::from(prost_frame(&tensor)));
+            let body = http_body_util::StreamBody::new(stream::iter([Ok::<_, Status>(data)]));
+            let mut responses = pin!(tonic::Streaming::new_response(
+                FrameDecoder::<TensorData>::default(),
+                body,
+                StatusCode::OK,
+                None,
+                None,
+            ));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let Poll::Ready(Some(Ok(decoded))) = responses.as_mut().poll_next(&mut cx) else {
+                panic!("a whole frame decodes");
+            };
+            assert_eq!(decoded, tensor);
+            let Some(Payload::Inline(payload)) = &decoded.payload else {
+                panic!("the payload is inline");
+            };
+            // The stream, and with it tonic's buffer, is still alive here.
+            assert_eq!(!payload.is_unique(), shared, "a frame of {len} bytes");
+        }
+    }
+
     /// The header's compressed flag is tonic's to read, the same in front of
     /// either decoder: set with no encoding agreed, or set to a value that
     /// does not exist, it ends the stream with one status; with gzip agreed
@@ -1225,7 +1337,7 @@ mod tests {
         });
     }
 
-    /// Every id that takes the four-byte write, on one wire.
+    /// Every id under 2^21, two ids a write, on one wire.
     #[test]
     fn every_id_under_two_to_the_21_frames_as_prosts_bytes() {
         frames_as_prost_does(tokenspeed_proto::GenerateRequest {
@@ -1236,6 +1348,28 @@ mod tests {
             }),
             ..Default::default()
         });
+    }
+
+    /// A list of [`PAIRED_FROM`] ids or more goes two ids a write: every pair
+    /// of widths, the widest id of each, at the counts on both sides of that
+    /// length, even and odd, the last ids on the scratch's spare byte.
+    #[test]
+    fn ids_of_every_pair_of_widths_frame_as_prosts_bytes() {
+        let widest = [127u32, 16_383, 2_097_151];
+        for first in widest {
+            for second in widest {
+                for count in 1..PAIRED_FROM + 6 {
+                    frames_as_prost_does(tokenspeed_proto::GenerateRequest {
+                        request_id: "r".to_string(),
+                        tokenized: Some(tokenspeed_proto::TokenizedInput {
+                            input_ids: [first, second].into_iter().cycle().take(count).collect(),
+                            original_text: "two words".to_string(),
+                        }),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
     }
 
     /// The ids' varints across every byte width, and an empty id list, frame
@@ -1255,10 +1389,10 @@ mod tests {
             2_097_152,
             u32::MAX,
         ];
-        // Without its two wide ids the list takes the four-byte writes.
+        // Without its two wide ids the list takes the paired writes.
         let narrow = widths[..8].to_vec();
-        // The widest id that takes them, alone: its write ends on the
-        // scratch's spare byte. The next id up, alone, takes the walks.
+        // The widest id of three bytes, alone: its four-byte write ends on
+        // the scratch's spare byte. The next id up, alone, takes the walks.
         let widest_narrow = vec![2_097_151];
         let narrowest_wide = vec![2_097_152];
         for ids in [widest_narrow, widths, narrow, narrowest_wide, Vec::new()] {

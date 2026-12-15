@@ -10,27 +10,23 @@ use std::{borrow::Cow, fs, path::Path};
 
 use clap::Parser;
 use smg_grand_central::document::{PolicySpec, RoutingSettingsError, SpecError, PRESETS};
+use smg_worker::identity::basic::ConnectionMode;
 
 use super::{
-    super::{url_port::CommandLine, Cli, CliArgs, Commands},
+    super::{url_port::CommandLine, Cli, CliArgs},
     PolicySpecPrint,
 };
-use crate::config::{RouterConfig, RoutingMode};
+use crate::config::{validation::ConfigValidator, RouterConfig, RoutingMode};
 
 /// The urls of a side that the binary reads ahead of clap, each with its
 /// bootstrap port.
 type Urls = Vec<(String, Option<u16>)>;
 
-/// A command line parsed by the binary's own steps: the url and port
-/// occurrences split off, then clap. The prefill and the encode urls come
-/// beside the arguments.
+/// Parse a gateway launch after splitting out the prefill and encode URLs.
 fn parsed(argv: &[String]) -> Result<(CliArgs, Urls, Urls), String> {
     let line = CommandLine::split(argv);
     let cli = Cli::try_parse_from(line.clap_args).map_err(|err| err.to_string())?;
-    let args = match cli.command {
-        Some(Commands::Launch { args }) => args,
-        None => cli.router_args,
-    };
+    let args = cli.launch_args().map_err(|err| err.to_string())?;
     Ok((args, line.prefill_urls, line.encode_urls))
 }
 
@@ -119,11 +115,11 @@ fn every_routing_default_means_the_plain_document_but_the_policy() {
 }
 
 #[test]
-fn the_banner_names_the_document_where_one_decides() {
+fn the_banner_names_the_spec_where_one_decides() {
     for (flags, line) in [
         (
             &["--policy-spec", "routing.yaml"][..],
-            "Policy: document routing.yaml",
+            "Policy: spec routing.yaml",
         ),
         (&[][..], "Policy: cache_aware"),
     ] {
@@ -134,6 +130,141 @@ fn the_banner_names_the_document_where_one_decides() {
         let (args, ..) = parsed(&argv).expect("the binary takes the line");
         assert_eq!(args.policy_line(), line, "{flags:?}");
     }
+}
+
+/// `--grand-central-address` reaches the router configuration as it was
+/// typed, and a line without it puts the gateway under no controller. The
+/// binary refuses the address beside the switch off and beside a worker
+/// URL, each under the address's own field.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_controllers_address_reaches_the_router_configuration() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let config = router_config(&line(&under)).expect("the binary takes the line");
+    assert_eq!(
+        config.grand_central_address.as_deref(),
+        Some("controller:30100")
+    );
+    assert!(config.enable_igw);
+    let wait = ["--grand-central-answer-wait-ms", "50"];
+    let launch = [&["launch"][..], &under, &wait].concat();
+    let config = router_config(&line(&launch)).expect("a gateway under a controller");
+    assert_eq!(config.grand_central_answer_wait_ms, 50);
+    let config = router_config(&line(&under[..2])).expect("the binary takes the line");
+    assert_eq!(config.grand_central_address, None);
+    assert!(!config.enable_igw);
+
+    let off = router_config(&line(&under[2..])).expect_err("the switch is off");
+    assert!(
+        off.contains("grand_central_address") && off.contains("--grand-central on"),
+        "{off}"
+    );
+    let listed = [&under[..], &["--worker-urls", "http://worker:8000"]].concat();
+    let listed = router_config(&line(&listed)).expect_err("a worker URL beside the address");
+    assert!(
+        listed.contains("grand_central_address") && listed.contains("--worker-urls"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn the_controller_answer_wait_reaches_both_configurations() {
+    let flag = "--grand-central-answer-wait-ms";
+    for (line, expected) in [
+        (vec!["smg"], 5),
+        (vec!["smg", flag, "1"], 1),
+        (vec!["smg", "launch", flag, "50"], 50),
+    ] {
+        let argv: Vec<_> = line.into_iter().map(str::to_owned).collect();
+        let (args, prefill, encode) = parsed(&argv).expect("a valid wait");
+        let routing = args.routing_config(vec![], vec![]).expect("routing");
+        let server = args.configure(prefill, encode).expect("a valid start");
+        assert_eq!(routing.grand_central_answer_wait_ms, expected);
+        assert_eq!(server.router_config.grand_central_answer_wait_ms, expected);
+    }
+}
+
+#[test]
+fn the_controller_answer_wait_refusal_names_the_range() {
+    let flag = "--grand-central-answer-wait-ms";
+    for value in ["-1", "0", "51", "1.5", "1_0", "18446744073709551615"] {
+        let argv = ["smg", flag, value].map(str::to_owned);
+        let refusal = router_config(&argv).expect_err("the wait is out of range");
+        assert!(refusal.contains(flag), "{refusal}");
+        assert!(refusal.contains("1 to 50"), "{refusal}");
+    }
+}
+
+/// `--grand-central-ca-cert-path` reaches the router configuration as it
+/// was typed, and a line without it names no root: the dial to the
+/// controller stays plain. The binary reads no file here: the gateway's
+/// start does. It refuses the root on a line that names no controller,
+/// under the root's own field.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_root_of_the_controllers_dial_reaches_the_router_configuration() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+        "--grand-central-ca-cert-path",
+        "/etc/smg/controller/ca.crt",
+    ];
+    let config = router_config(&line(&under)).expect("the binary takes the line");
+    assert_eq!(
+        config.grand_central_ca_cert_path.as_deref(),
+        Some("/etc/smg/controller/ca.crt")
+    );
+    let config = router_config(&line(&under[..4])).expect("the binary takes the line");
+    assert_eq!(config.grand_central_ca_cert_path, None);
+
+    let alone = [&under[..2], &under[4..]].concat();
+    let alone = router_config(&line(&alone)).expect_err("a root and no controller");
+    assert!(
+        alone.contains("grand_central_ca_cert_path") && alone.contains("--grand-central-address"),
+        "{alone}"
+    );
+}
+
+/// A line that states the address and none of the settings the address's
+/// warning watches is warned of nothing: the command line's own default of
+/// each watched setting is the configuration's. The warning compares with
+/// the configuration's defaults, so a flag whose default moved away from
+/// them would be named at every start under an address, though nobody
+/// typed it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_line_that_states_the_address_alone_is_warned_of_no_setting() {
+    let argv = [
+        "smg",
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let config = router_config(&argv.map(str::to_owned)).expect("the binary takes the line");
+    assert_eq!(
+        ConfigValidator::grand_central_address_scope_warning(&config),
+        None
+    );
 }
 
 /// Holds the routing part of a command line to the document its whole
@@ -255,11 +386,10 @@ const OTHERS: &[(&str, Verdict)] = &[
 
 /// The items whose document names a stage this build of the controller does
 /// not run yet, with the controller's word for it: the list of its own
-/// corpus test.
-const NOT_IN_BUILD: &[(&str, &str)] = &[(
-    "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity decay",
-)];
+/// corpus test. The list is empty: every item's document validates. A served
+/// controller still refuses the one that writes the uncached credit, by its
+/// own pass.
+const NOT_IN_BUILD: &[(&str, &str)] = &[];
 
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
     let Some(argv) = argv(item) else {
@@ -363,7 +493,7 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
             // The command line has one eviction interval, 120 seconds, and
             // it is the manual policy's sweep. The preset stands for the
             // configuration's own default of 60.
-            let rule = preset.bindings[0].sessions.as_mut();
+            let rule = preset.sessions.get_mut("manual");
             rule.expect("the manual preset's session rule").sweep_s = 120;
         }
         assert_eq!(document(&line, &[]), Ok(Ok(preset)), "{name}");
@@ -374,9 +504,6 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
 enum Fate {
     /// Its value lands in the document, and the controller runs it.
     Lands,
-    /// Its value lands in the document, and this build's controller does
-    /// not run that part yet: the controller's word for the part.
-    Deferred(&'static str),
     /// It is refused, this setting named.
     Refused(&'static str),
     /// The document is the same with it and without, and why.
@@ -402,15 +529,6 @@ const fn lands(
         context,
         values,
         fate: Fate::Lands,
-    }
-}
-
-const fn deferred(flag: &'static str, values: &'static [&'static str], word: &'static str) -> Row {
-    Row {
-        flag,
-        context: &[],
-        values,
-        fate: Fate::Deferred(word),
     }
 }
 
@@ -497,11 +615,7 @@ const ROUTING_FLAGS: &[Row] = &[
     lands("balance-abs-threshold", &[], &["32"]),
     lands("balance-rel-threshold", &[], &["1.1"]),
     lands("balance-prefix-margin-tokens", &[], &["1024"]),
-    deferred(
-        "balance-uncached-credit",
-        &[],
-        "the prefix-affinity uncached credit",
-    ),
+    lands("balance-uncached-credit", &[], &[]),
     lands("bucket-adjust-interval-secs", BUCKET, &["10"]),
     lands("balance-token-usage-threshold", &[], &["0.3"]),
     lands("overload-token-usage-threshold", &[], &["0.9"]),
@@ -515,23 +629,15 @@ const ROUTING_FLAGS: &[Row] = &[
     kept("worker-overload-waiting-requests", &[], &["32"], THRESHOLDS),
     kept("worker-overload-token-usage", &[], &["0.9"], THRESHOLDS),
     lands("worker-overload-shed", &[], &[]),
-    deferred("overlap-decay", &["0.5"], "the prefix-affinity decay"),
-    deferred(
-        "selection-temperature",
-        &["0.05"],
-        "the best-with-temperature picker",
-    ),
+    lands("overlap-decay", &[], &["0.5"]),
+    lands("selection-temperature", &[], &["0.05"]),
     kept(
         "selection-policy",
         &[],
         &["cache-aware-default"],
         "the one selection policy is the default, and the preset decides as it does",
     ),
-    deferred(
-        "selection-accounting-ttl-ms",
-        &["200"],
-        "the prefix-affinity accounting",
-    ),
+    lands("selection-accounting-ttl-ms", &[], &["200"]),
     lands("eviction-interval", &[], &["60"]),
     lands("max-tree-size", &[], &["1024"]),
     lands("block-size", &[], &["256"]),
@@ -578,6 +684,28 @@ const ROUTING_FLAGS: &[Row] = &[
         &[],
         &["on"],
         "it chooses who runs the policy document and leaves the flags' meaning alone",
+    ),
+    lands(
+        "grand-central-address",
+        &["--grand-central", "on"],
+        &["controller:30100"],
+    ),
+    kept(
+        "grand-central-answer-wait-ms",
+        &[],
+        &["50"],
+        "the gateway sets the wait for an answer independently of the policy",
+    ),
+    kept(
+        "grand-central-ca-cert-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+        ],
+        &["/etc/smg/controller/ca.crt"],
+        "it names the root that proves the controller's certificate and moves none of the document",
     ),
     kept(
         "print-policy-spec",
@@ -641,13 +769,6 @@ impl Row {
                 .validate()
                 .map(drop)
                 .map_err(|word| format!("the controller refuses its document: {word}")),
-            Fate::Deferred(word) => match landed(&with, &without)?.validate() {
-                Err(SpecError::NotInBuild { what, .. }) if what == word => Ok(()),
-                Ok(_) => Err(format!(
-                    "the controller runs its document, and it is listed as deferred: {word}"
-                )),
-                Err(other) => Err(format!("the controller refuses its document: {other}")),
-            },
             Fate::Refused(setting) => match &with {
                 Err(RoutingSettingsError::UnsupportedSetting { setting: named, .. })
                     if *named == setting =>
@@ -677,12 +798,13 @@ fn every_routing_flag_lands_is_refused_by_name_or_is_kept_with_its_reason() {
         })
         .filter_map(|arg| arg.get_long())
         .collect();
-    // The input file supplies a document at start-up. Its own cases check
-    // the loaded document and the conflict with printing.
+    // The input file supplies a document at start-up, and the switch that
+    // checks it needs that file. Their own cases check the loaded document,
+    // the conflict with printing and the check's answers.
     let mut listed: Vec<&str> = ROUTING_FLAGS
         .iter()
         .map(|row| row.flag)
-        .chain(["policy-spec"])
+        .chain(["policy-spec", "check-policy-spec"])
         .collect();
     flags.sort_unstable();
     listed.sort_unstable();
@@ -722,6 +844,19 @@ fn read_back(answer: &PolicySpecPrint) -> PolicySpec {
 }
 
 #[test]
+fn the_print_propagates_a_failure_to_flush_the_document() {
+    use std::io::{BufWriter, ErrorKind};
+
+    let answer = PolicySpecPrint::Document("profiles: {}\n".to_owned());
+    let mut storage = [];
+    let buffered = BufWriter::with_capacity(64, storage.as_mut_slice());
+    let error = answer
+        .write_document(buffered)
+        .expect_err("the document fits the buffer but cannot be flushed");
+    assert_eq!(error.kind(), ErrorKind::WriteZero);
+}
+
+#[test]
 fn the_print_option_answers_with_the_document_a_command_line_means() {
     let answer = printed(&[
         "smg",
@@ -734,6 +869,23 @@ fn the_print_option_answers_with_the_document_a_command_line_means() {
     assert_eq!(answer.refusal(), None);
     assert_eq!(
         read_back(&answer),
+        PolicySpec::preset("cache_aware").expect("a preset")
+    );
+
+    // The uncached credit beside a hash index: its document prints, and
+    // this gateway's check takes it.
+    let credited = printed(&[
+        "smg",
+        "--cache-index",
+        "hash",
+        "--cache-boundaries",
+        "512,2048",
+        "--balance-uncached-credit",
+        "--print-policy-spec",
+    ]);
+    assert_eq!(credited.refusal(), None, "{credited:?}");
+    assert_ne!(
+        read_back(&credited),
         PolicySpec::preset("cache_aware").expect("a preset")
     );
 }
@@ -749,23 +901,22 @@ fn is_one_sentence_headed(sentence: &str, head: &str) -> bool {
 fn the_print_option_says_a_refusal_in_one_sentence() {
     // A setting no document says: no document, and one sentence with the
     // setting by its name at the head. The words behind the head are the
-    // Grand Central crate's, and no case of the gateway holds them. The sticky
-    // override's rule has no document in a gateway of many routers yet.
-    let sticky = printed(&[
+    // Grand Central crate's, and no case of the gateway holds them. The
+    // document has no rank policy, so the minimum-tokens scheduler has none.
+    let ranked = printed(&[
         "smg",
-        "--enable-igw",
-        "--routing-key-override",
+        "--dp-minimum-tokens-scheduler",
         "--print-policy-spec",
     ]);
-    assert_eq!(sticky.document(), None);
+    assert_eq!(ranked.document(), None);
     assert!(
-        sticky
+        ranked
             .refusal()
             .is_some_and(|sentence| is_one_sentence_headed(
                 sentence,
-                "routing_key_override.enabled = true: "
+                "dp_minimum_tokens_scheduler = true: "
             )),
-        "{sticky:?}"
+        "{ranked:?}"
     );
 
     // A line the binary itself refuses: the configuration's own sentence.
@@ -779,23 +930,6 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
             .refusal()
             .is_some_and(|sentence| sentence.contains("Decode policy should not be allowed")),
         "{bucket:?}"
-    );
-
-    // A document this build's controller does not run yet: it prints, with
-    // the controller's word for the part.
-    let decayed = printed(&["smg", "--overlap-decay", "0.5", "--print-policy-spec"]);
-    assert_ne!(
-        read_back(&decayed),
-        PolicySpec::preset("cache_aware").expect("a preset")
-    );
-    assert!(
-        decayed
-            .refusal()
-            .is_some_and(|sentence| is_one_sentence_headed(
-                sentence,
-                "profiles.cache_aware.score[1].prefix-affinity: "
-            )),
-        "{decayed:?}"
     );
 }
 
@@ -862,6 +996,7 @@ fn a_start_takes_a_mixed_pairs_document_over_each_connection_mode() {
         let document = config.policy_document().expect("the start's document");
         assert_eq!(document.bindings.len(), bindings, "{prefill}");
         let rule = document.bindings[0].sessions.as_ref();
+        let rule = rule.and_then(|name| document.sessions.get(name));
         let sides = rule.and_then(|rule| rule.sides.clone());
         assert_eq!(sides, Some(vec!["decode".to_string()]), "{prefill}");
         let hosted = config.hosted_policy(
@@ -913,17 +1048,139 @@ fn the_print_refuses_its_part_of_a_line_as_a_start_refuses_it() {
     }
 }
 
+/// A document's caps are read from three options: the priority scheduler's
+/// default class, its file, and the trust of the tenant header. The routing
+/// part carries the three, so the print answers with the caps that a start's
+/// document takes.
+#[test]
+fn the_print_holds_the_caps_that_a_starts_document_takes() {
+    let file = tempfile::NamedTempFile::new().expect("a scheduler file");
+    let text = "tenant_policies:\n  \"auth:acme\":\n    max_class: system\n  \"header:team\":\n    max_class: bulk\n";
+    fs::write(file.path(), text).expect("the file's text");
+    let path = file.path().display().to_string();
+    let line = [
+        "smg",
+        "--priority-scheduler-default-max-class",
+        "interactive",
+        "--priority-scheduler-config",
+        path.as_str(),
+        "--trust-tenant-header",
+    ];
+    let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
+    let start = router_config(&argv).expect("the start's configuration");
+    let start = start.policy_document();
+    assert_eq!(one_routing_part(&argv, &start), Ok(()));
+
+    let mut asked = line.to_vec();
+    asked.push("--print-policy-spec");
+    let answer = printed(&asked);
+    assert_eq!(answer.refusal(), None, "{answer:?}");
+    let document = read_back(&answer);
+    assert_eq!(Ok(&document), start.as_ref());
+    let caps: Vec<_> = document
+        .tenants
+        .iter()
+        .map(|(tenant, entry)| (tenant.as_str(), entry.max_priority))
+        .collect();
+    let said = [
+        ("*", Some(100)),
+        ("auth:acme", Some(200)),
+        ("header:team", Some(-100)),
+    ];
+    assert_eq!(caps, said);
+}
+
+/// The reader of `--policy-spec` takes a file of 131,072 bytes at the
+/// most. A print that is larger could not be read back, so it is refused
+/// in one line that says its size and that bound. The scheduler's file
+/// here names 4,000 tenants, each an entry under `tenants`.
+#[test]
+fn the_print_refuses_a_spec_larger_than_the_reader_takes() {
+    use std::fmt::Write as _;
+    let file = tempfile::NamedTempFile::new().expect("a scheduler file");
+    let mut text = String::from("tenant_policies:\n");
+    for at in 0..4_000 {
+        let entry = write!(
+            text,
+            "  \"auth:tenant-{at:05}\":\n    max_class: interactive\n"
+        );
+        entry.expect("a string takes it");
+    }
+    fs::write(file.path(), text).expect("the file's text");
+    let path = file.path().display().to_string();
+    let line = [
+        "smg",
+        "--priority-scheduler-config",
+        path.as_str(),
+        "--print-policy-spec",
+    ];
+    let PolicySpecPrint::Refused(refusal) = printed(&line) else {
+        panic!("a print over the reader's bound");
+    };
+    assert!(refusal.contains("131072 bytes at the most"), "{refusal}");
+    assert!(
+        refusal.contains("4000 entries under `tenants`"),
+        "{refusal}"
+    );
+}
+
+/// A document without the caps is not the one that a line means. Where the
+/// scheduler's file or its default class cannot be read, the print answers
+/// with no document and names the setting, as a start under the scheduler
+/// refuses the line. A start without the scheduler takes the line: it warns
+/// and builds its document with no cap.
+#[test]
+fn the_print_refuses_a_line_whose_scheduler_settings_cannot_be_read() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let gone = dir.path().join("priority-scheduler.yaml");
+    let gone = gone.display().to_string();
+    let lines: [(&[&str], &str); 2] = [
+        (
+            &["--priority-scheduler-config", gone.as_str()],
+            "priority_scheduler_config",
+        ),
+        (
+            &["--priority-scheduler-default-max-class", "highest"],
+            "priority_scheduler_default_max_class",
+        ),
+    ];
+    for (options, setting) in lines {
+        let mut line = vec!["smg"];
+        line.extend_from_slice(options);
+        let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
+        let start = router_config(&argv).expect("a start without the scheduler");
+        let capless = start.policy_document().expect("the start's document");
+        assert!(capless.tenants.is_empty(), "{setting}");
+
+        let mut scheduled = argv.clone();
+        scheduled.push("--priority-scheduler-enabled".to_string());
+        let refused = router_config(&scheduled).expect_err("a start under the scheduler");
+        assert!(refused.contains(setting), "{refused}");
+
+        line.push("--print-policy-spec");
+        let answer = printed(&line);
+        assert_eq!(answer.document(), None, "{setting}");
+        let head = format!("{setting} `");
+        let named = |sentence: &str| is_one_sentence_headed(sentence, &head);
+        assert!(answer.refusal().is_some_and(named), "{answer:?}");
+    }
+}
+
 /// The connection mode is no flag: a start reads it off the worker
 /// addresses, and a pair's document follows it. Over HTTP the document
 /// binds a single request behind the pair, and over gRPC and over ZMQ it
-/// plans the pair alone. The routing part reads the mode off the same
-/// addresses, so the print answers with the document a start hosts.
+/// plans the pair alone. Where the two sides' addresses differ, the first
+/// that names gRPC or ZMQ decides the mode. The routing part reads the mode
+/// off the same addresses, so the print answers with the document a start
+/// hosts with the engine on.
 #[test]
 fn the_print_reads_the_connection_mode_off_the_addresses_as_a_start_does() {
-    for (prefill, decode, bindings) in [
-        ("http://prefill-a:8000", "http://decode-a:8000", 2),
-        ("grpc://prefill-a:8000", "grpc://decode-a:8000", 1),
-        ("ipc:///tmp/smg-zmq/p0", "ipc:///tmp/smg-zmq/d0", 1),
+    use ConnectionMode::{Grpc, Http, Zmq};
+    for (prefill, decode, mode, bindings) in [
+        ("http://prefill-a:8000", "http://decode-a:8000", Http, 2),
+        ("grpc://prefill-a:8000", "grpc://decode-a:8000", Grpc, 1),
+        ("ipc:///tmp/smg-zmq/p0", "ipc:///tmp/smg-zmq/d0", Zmq, 1),
+        ("http://prefill-a:8000", "grpc://decode-a:8000", Grpc, 1),
     ] {
         let line = [
             "smg",
@@ -934,18 +1191,22 @@ fn the_print_reads_the_connection_mode_off_the_addresses_as_a_start_does() {
             decode,
         ];
         let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
-        let start = router_config(&argv)
-            .expect("a start takes the line")
-            .policy_document();
-        assert_eq!(one_routing_part(&argv, &start), Ok(()), "{prefill}");
+        let config = router_config(&argv).expect("a start takes the line");
+        assert_eq!(config.connection_mode, mode, "{prefill} {decode}");
+        let start = config.policy_document();
+        assert_eq!(
+            one_routing_part(&argv, &start),
+            Ok(()),
+            "{prefill} {decode}"
+        );
 
         let mut asked = line.to_vec();
         asked.push("--print-policy-spec");
         let answer = printed(&asked);
-        assert_eq!(answer.refusal(), None, "{prefill}");
+        assert_eq!(answer.refusal(), None, "{prefill} {decode}");
         let document = read_back(&answer);
-        assert_eq!(document.bindings.len(), bindings, "{prefill}");
-        assert_eq!(Ok(document), start, "{prefill}");
+        assert_eq!(document.bindings.len(), bindings, "{prefill} {decode}");
+        assert_eq!(Ok(document), start, "{prefill} {decode}");
     }
 }
 
@@ -979,4 +1240,196 @@ fn sglang_epd_routing_part_pins_grpc_and_sglang_runtime_even_with_http_urls() {
         assert_eq!(cfg.connection_mode, ConnectionMode::Grpc);
         assert_eq!(cfg.startup_worker_runtime_type, Some(RuntimeType::Sglang));
     }
+}
+
+#[cfg(feature = "gateway-api")]
+#[test]
+fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
+    use crate::gateway_api::{DEFAULT_GATEWAY_CLASS_NAME, DEFAULT_GATEWAY_CONTROLLER_NAME};
+
+    let argv = |args: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    // Default invocation leaves Gateway API disabled with zero requirements.
+    let default_cfg = router_config(&argv(&[])).expect("default RouterConfig validates");
+    assert!(!default_cfg.gateway_api.enabled);
+    assert_eq!(
+        default_cfg.gateway_api.gateway_class_name,
+        DEFAULT_GATEWAY_CLASS_NAME
+    );
+    assert_eq!(
+        default_cfg.gateway_api.controller_name,
+        DEFAULT_GATEWAY_CONTROLLER_NAME
+    );
+    assert!(!default_cfg.gateway_api.watch_secrets);
+    assert!(!default_cfg.gateway_api.watch_backend_tls);
+
+    // Full opt-in invocation via `launch` subcommand flows through CommandLine::split + clap + ConfigValidator.
+    let enabled_cfg = router_config(&argv(&[
+        "launch",
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference.gw",
+        "--gateway-class-name",
+        "custom-smg",
+        "--gateway-controller-name",
+        "example.com/smg-controller",
+        "--gateway-watch-secrets",
+        "--gateway-watch-backend-tls",
+        "--gateway-lease-name",
+        "custom-lease",
+        "--gateway-address",
+        "10.20.30.40",
+        "--gateway-address",
+        "Hostname:gw.example.com",
+        "--gateway-endpoint-picker",
+        "ml-serving/smg-router:30000",
+        "--admin-port",
+        "9001",
+        "--health-check-port",
+        "8081",
+    ]))
+    .expect("valid gateway-api RouterConfig passes ConfigValidator");
+
+    assert!(enabled_cfg.gateway_api.enabled);
+    assert_eq!(
+        enabled_cfg.gateway_api.gateway_name.as_deref(),
+        Some("ml-serving/inference.gw")
+    );
+    assert_eq!(enabled_cfg.gateway_api.gateway_class_name, "custom-smg");
+    assert_eq!(
+        enabled_cfg.gateway_api.controller_name,
+        "example.com/smg-controller"
+    );
+    assert!(enabled_cfg.gateway_api.watch_secrets);
+    assert!(enabled_cfg.gateway_api.watch_backend_tls);
+    assert_eq!(
+        enabled_cfg
+            .gateway_api
+            .effective_lease_name()
+            .unwrap()
+            .as_deref(),
+        Some("custom-lease")
+    );
+    assert_eq!(
+        enabled_cfg.gateway_api.gateway_addresses,
+        vec![
+            "10.20.30.40".to_string(),
+            "Hostname:gw.example.com".to_string(),
+        ]
+    );
+    assert_eq!(
+        enabled_cfg.gateway_api.endpoint_picker.as_deref(),
+        Some("ml-serving/smg-router:30000")
+    );
+
+    // Invalid `--gateway-endpoint-picker` fails `ConfigValidator` through the real CLI path.
+    let bad_epp_err = router_config(&argv(&[
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference.gw",
+        "--gateway-endpoint-picker",
+        "http://smg-router:30000",
+        "--admin-port",
+        "9001",
+    ]))
+    .unwrap_err();
+    assert!(
+        bad_epp_err.to_string().contains("endpoint_picker"),
+        "{bad_epp_err}"
+    );
+
+    // Invalid `--gateway-address` fails `ConfigValidator` through the real CLI path.
+    let bad_addr_err = router_config(&argv(&[
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference.gw",
+        "--gateway-address",
+        "http://gw.example.com",
+        "--admin-port",
+        "9001",
+    ]))
+    .unwrap_err();
+    assert!(
+        bad_addr_err.to_string().contains("gateway_addresses"),
+        "{bad_addr_err}"
+    );
+
+    // Missing `--admin-port` fails `ConfigValidator` through the real CLI path.
+    let err = router_config(&argv(&[
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference-gw",
+    ]))
+    .expect_err("ConfigValidator rejects unisolated gateway-api mode");
+    assert!(err.contains("--admin-port"), "{err}");
+
+    // Missing `--gateway-name` fails `ConfigValidator` through the real CLI path.
+    let err = router_config(&argv(&["--gateway-api", "--admin-port", "9001"]))
+        .expect_err("ConfigValidator rejects missing --gateway-name");
+    assert!(err.contains("--gateway-name"), "{err}");
+}
+
+#[test]
+fn tls_client_ca_paths_rejects_empty_flag_and_accepts_repeated_paths() {
+    let argv = |args: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    // Bare `--tls-client-ca-paths` with no value must fail CLI parsing rather
+    // than silently disabling inbound mTLS.
+    assert!(
+        parsed(&argv(&["--tls-client-ca-paths"])).is_err(),
+        "empty --tls-client-ca-paths must be rejected"
+    );
+    assert!(
+        parsed(&argv(&[
+            "--tls-cert-path",
+            "server.crt",
+            "--tls-key-path",
+            "server.key",
+            "--tls-client-ca-paths",
+        ]))
+        .is_err(),
+        "empty --tls-client-ca-paths alongside server TLS flags must be rejected"
+    );
+    assert!(
+        parsed(&argv(&["--tls-client-ca-paths", "--port", "8080"])).is_err(),
+        "empty --tls-client-ca-paths before another flag must be rejected"
+    );
+
+    // Absent flag keeps ordinary HTTPS valid with an empty path list.
+    let (absent, _, _) = parsed(&argv(&[
+        "--tls-cert-path",
+        "server.crt",
+        "--tls-key-path",
+        "server.key",
+    ]))
+    .expect("HTTPS without --tls-client-ca-paths parses");
+    assert!(absent.integrations.tls_client_ca_paths.is_empty());
+
+    // Multi-value and repeated flags both compose in order.
+    let (repeated, _, _) = parsed(&argv(&[
+        "--tls-client-ca-paths",
+        "/ca/a.pem",
+        "/ca/b.pem",
+        "--tls-client-ca-paths",
+        "/ca/c.pem",
+    ]))
+    .expect("non-empty repeated --tls-client-ca-paths parses");
+    assert_eq!(
+        repeated.integrations.tls_client_ca_paths,
+        vec![
+            "/ca/a.pem".to_string(),
+            "/ca/b.pem".to_string(),
+            "/ca/c.pem".to_string(),
+        ]
+    );
 }

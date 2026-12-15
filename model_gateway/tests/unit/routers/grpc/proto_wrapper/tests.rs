@@ -57,10 +57,17 @@ fn a_hinted_reference_is_refused_on_the_sglang_wire_and_kept_on_vllms() {
         smg_grpc_client::MediaItemHints {
             max_long_side_pixel: Some(504),
             fps: None,
+            detail: None,
         },
         smg_grpc_client::MediaItemHints {
             max_long_side_pixel: None,
             fps: Some(2.0),
+            detail: None,
+        },
+        smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: None,
+            fps: None,
+            detail: Some("low".to_string()),
         },
     ] {
         let mut hinted = plain.clone();
@@ -576,5 +583,73 @@ fn tokenspeed_generate_messages_expose_the_engine_weight_version() {
         sglang.weight_version(),
         None,
         "no other proto carries the field"
+    );
+}
+
+/// Only a control item of the SGLang wire exports a prepared layout: an item
+/// of every other wire answers none, and so do an SGLang item that carries
+/// output beside its layout bytes and one that carries no layout bytes.
+#[test]
+fn only_an_sglang_control_item_exports_a_prepared_layout() {
+    for item in [
+        ProtoGenerateResponse::Vllm(Box::default()),
+        ProtoGenerateResponse::Trtllm(Box::default()),
+        ProtoGenerateResponse::Mlx(Box::default()),
+        ProtoGenerateResponse::TokenSpeed(Box::default()),
+    ] {
+        assert_eq!(item.into_prepared_layout(), None);
+    }
+
+    let control = sglang::GenerateResponse {
+        prepared_input: vec![7, 8, 9],
+        ..Default::default()
+    };
+    let with_output = sglang::GenerateResponse {
+        response: Some(sglang::generate_response::Response::Chunk(
+            sglang::GenerateStreamChunk::default(),
+        )),
+        ..control.clone()
+    };
+    assert_eq!(
+        ProtoGenerateResponse::Sglang(Box::new(control)).into_prepared_layout(),
+        Some(vec![7, 8, 9])
+    );
+    assert_eq!(
+        ProtoGenerateResponse::Sglang(Box::new(with_output)).into_prepared_layout(),
+        None
+    );
+    assert_eq!(
+        ProtoGenerateResponse::Sglang(Box::default()).into_prepared_layout(),
+        None
+    );
+}
+
+#[test]
+fn a_prefill_media_identity_leaves_its_frame_without_a_copy() {
+    let identity = vllm::MediaIdentity {
+        prompt_token_ids: vec![7, 100, 100, 9],
+        ..Default::default()
+    };
+    let ids = identity.prompt_token_ids.as_ptr();
+    let mut complete = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
+        media_identity: Some(identity),
+        ..Default::default()
+    }));
+    let taken = complete
+        .take_media_identity()
+        .expect("the frame's identity");
+    assert_eq!(
+        taken.prompt_token_ids.as_ptr(),
+        ids,
+        "the ids are moved out"
+    );
+    assert!(
+        complete.take_media_identity().is_none(),
+        "the frame keeps no copy"
+    );
+    assert!(
+        ProtoGenerateComplete::TokenSpeed(tokenspeed::GenerateComplete::default())
+            .take_media_identity()
+            .is_none()
     );
 }

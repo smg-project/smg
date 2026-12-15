@@ -5,9 +5,24 @@
 //! objects, for a request whose host states what the workers hold of its
 //! prompt. One asks which documents are given the load snapshot. Two ask
 //! [`decide_alone`] for a prefill and for a decode frame that stands alone.
+//! One holds that a controller refuses a second profile that reads who
+//! holds a prompt by rows of its own. One holds that it says no word of a
+//! lent ring, and one that it refuses a canary that reads a ring by a place
+//! of its own.
+
+use smg_worker::kv_events::port::BatchOutcome;
 
 use super::*;
-use crate::engine::in_process::LendsLists;
+use crate::{
+    document::spec::SpecError,
+    engine::{
+        decision::{Overlap, OverlapSource},
+        in_process::LendsLists,
+    },
+    service::controller::{workers::worker_objects::WorkerObjects, Controller},
+    store::Signals,
+    worker_host::tests::stored_chain,
+};
 
 /// A decision whose stages refuse by no report reads no place, though its
 /// decider lent one: a frame left under another file's watch stays there
@@ -20,7 +35,7 @@ fn a_served_decision_whose_stages_refuse_by_no_report_applies_nothing_at_the_oth
         .apply(preset("random", 1))
         .expect("above the unbound start");
     let member = member(&store, &objects, 0);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let mut watch = a_frame_under_the_second_files_watch(&store, member);
     // The first file's decision, its place lent, under the preset's stages:
     // each says it refuses by no report.
@@ -48,19 +63,16 @@ fn a_served_decision_whose_stages_refuse_by_no_report_applies_nothing_at_the_oth
 fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its_cap() {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a preset of this build");
     let manual = PolicySpec::preset("manual").expect("a preset of this build");
-    let rule = manual.bindings.first();
-    let rule = rule.and_then(|binding| binding.sessions.clone());
+    let rule = manual.rule(0).cloned();
     let mut rule = rule.expect("the manual preset's rule");
     rule.assignment = Assignment::Delegate;
     rule.inflight_cap = 2;
     document.generation = 1;
     document.view.headers = manual.view.headers.clone();
-    let binding = document.bindings.first_mut().expect("the preset's binding");
-    // The rule names the key's header, so the ring's own sources go: a
-    // binding names them once.
-    binding.routing_key = None;
-    binding.sessions = Some(rule);
-    let store = Arc::new(MemoryStore::with_publish_window(Duration::ZERO));
+    // The rule names the key's header, so the view leaves out the ring's block.
+    document.view.routing_key = None;
+    document.set_rule(0, Some(rule));
+    let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let (singles, _) = fleet(&store, &objects);
     let spec = AppliedSpec::validate(&document).expect("the document validates");
@@ -88,7 +100,7 @@ fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its
     );
     // The cap's two requests of the key on file on its owner: the frame's
     // session is the number its key hashes to.
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     for id in 1..=2 {
         file_of(&store, id, owner, Session::from_raw(17), now);
     }
@@ -127,7 +139,7 @@ fn a_served_lease_filed_after_a_records_first_read_moves_nothing_the_decision_re
         .apply(staged(&document, &catalog))
         .expect("above the unbound start");
     let members: Vec<WorkerId> = (0..3).map(|i| member(&store, &objects, i)).collect();
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     for (target, id) in [members[0], members[2], members[2]].into_iter().zip(1..) {
         file(&store, id, target, now);
@@ -159,7 +171,7 @@ fn a_served_lease_filed_after_a_records_first_read_moves_nothing_the_decision_re
 fn a_served_placement_by_the_fewest_requests_reads_the_leases_on_file() {
     let ruled = |assignment: Assignment, pick: &str| {
         let mut document = PolicySpec::preset("manual").expect("a preset of this build");
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         rule.expect("the preset's rule").assignment = assignment;
         let profile = document.profiles.get_mut("manual");
         profile.expect("the preset's profile").pick = pick.into();
@@ -347,7 +359,7 @@ fn a_decision_whose_world_a_generation_replaced_is_decided_and_filed_under_its_w
     let objects = holder(&store);
     fleet(&store, &objects);
     store.apply(spec(1, "")).expect("above the unbound start");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let request = Checked::new(frame_for(MODEL, 1, 1)).expect("a frame the record holds");
     let taken = taken_at(&request, GATEWAY, (now, now), None);
@@ -357,7 +369,7 @@ fn a_decision_whose_world_a_generation_replaced_is_decided_and_filed_under_its_w
     let (decision, lease) = store.deciding(|world| {
         // A generation starts while the decision holds its world.
         store.apply(next).expect("a later generation");
-        let decided = decide(world, &objects, &taken, &mut frames, &loads, &own);
+        let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         let filed = issue(&store, world, &taken, 1, &decision, booked);
         let lease = filed.expect("the store files it");
@@ -599,62 +611,670 @@ fn a_frame_that_stands_alone_takes_its_own_phases_list_by_that_roles_places_and_
     assert_eq!(named(OTHER, behind), BTreeSet::from(decodes));
 }
 
-/// A frame that stands alone is decided behind an apply of what waits at
-/// the other files where a stage of its OWN phase's binding may refuse by
-/// a report of leases: a frame left under another file's watch is applied
-/// by the decision, where its decider lent its place. Another phase's
-/// binding says nothing for it: where the single requests' picker alone
-/// may so refuse, the frame takes no turn there, and what waits is left
-/// for its own file's look. A prefill frame and a decode frame alike.
+/// A pick that is no member of the store meets the store's word on the
+/// decision's term first, as a member's pick does. Under a term the store
+/// left behind and under one it has not taken, the two picks meet one
+/// refusal. Under the store's own term the pick is refused as no member,
+/// and nothing went on file.
 #[test]
-fn a_frame_that_stands_alone_applies_what_waits_where_its_own_phases_binding_reads_reports() {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .picker("by-reports", || Box::new(ByReports))
-        .expect("a free name");
-    // The picker of the two sides' phases, then of every other request.
-    let cases = [
-        (["by-reports", "random"], LookOutcome::Quiet),
-        (["random", "by-reports"], LookOutcome::Fed),
+fn a_pick_of_no_member_meets_the_stores_word_on_its_term_first() {
+    use crate::store::LeaseRefused;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let worker = member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 2);
+    let now = Instant::now();
+    let request = Checked::new(frame_for(BOOKED, 1, 1)).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let loads = Arc::new(LoadSnapshot::default());
+    // The refusal the worker's pick meets under `term`.
+    let refused = |term: u64| {
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        store.deciding(|world| {
+            let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            assert_eq!(first(&decision), Some(worker), "its one worker");
+            issue(&store, world, &taken, term, &decision, booked).err()
+        })
+    };
+    let behind = Some(LeaseRefused::Unminted { lease: 1, store: 2 });
+    let ahead = Some(LeaseRefused::TermAhead { lease: 3, store: 2 });
+    assert_eq!([refused(1), refused(3)], [behind, ahead], "a member's");
+    // The row leaves around the holder: the object stands, and neither
+    // the standing world nor the store's table lists its worker.
+    let row = objects.read_row(worker).expect("the row");
+    store.remove_handed(row).expect("removed");
+    assert_eq!([refused(1), refused(3)], [behind, ahead], "no member's");
+    assert_eq!(refused(2), Some(LeaseRefused::NoMember));
+    assert_eq!(store.live(GATEWAY), 0, "a lease went on file");
+}
+
+/// A pick made under a world that lists its worker is filed as any
+/// member's is, where the worker's row left behind the decision's read:
+/// that world lists it, and its worker's count is booked. The store's
+/// slower lookup, which lists it no more by then, is not asked.
+#[test]
+fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let worker = member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let request = Checked::new(frame_for(BOOKED, 1, 1)).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let loads = Arc::new(LoadSnapshot::default());
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let filed = store.deciding(|world| {
+        let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        assert_eq!(first(&decision), Some(worker), "its one worker");
+        // The row leaves around the holder while the decision holds its
+        // world: that world lists the worker, and the store's lookup does
+        // no more.
+        let row = objects.read_row(worker).expect("the row");
+        store.remove_handed(row).expect("removed");
+        assert!(world.lists(worker), "the decision's world");
+        assert!(!store.lists(worker), "the store lists it");
+        assert_eq!(load_of(&objects, worker), 0, "a lease books the count");
+        issue(&store, world, &taken, 1, &decision, booked)
+    });
+    let lease = filed.expect("the store files it").expect("a pick's lease");
+    assert_eq!(lease.booked, worker);
+    // The lease books its worker's count.
+    assert_eq!((store.live(GATEWAY), load_of(&objects, worker)), (1, 1));
+    // It ends as any lease ends, here at its gateway's word, and frees
+    // what it booked and no more.
+    let ended = ReleaseReason::ClientGone;
+    assert!(store.released(GATEWAY, lease.id, None, ended));
+    assert_eq!((store.live(GATEWAY), load_of(&objects, worker)), (0, 0));
+}
+
+/// A document of one profile whose `least-load` reads its count of sends
+/// under a mean prefill of 64 tokens, beside a `prefix-affinity` that
+/// writes `spill.uncached_credit` as `credit` says.
+fn crediting(credit: bool) -> AppliedSpec {
+    let document = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {{ "p": {{
+            "score": [
+              {{ "least-load": {{ "mean_prefill_tokens": 64 }} }},
+              {{ "prefix-affinity": {{ "spill": {{ "uncached_credit": {credit} }} }} }}
+            ],
+            "pick": "best"
+          }} }},
+          "bindings": [{{ "profile": "p" }}]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&document).expect("a document of this build");
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// The tokens the count of sends in force holds on `worker`, read under
+/// no report and at the clock's start: no send is ended or aged.
+fn sent_tokens(store: &MemoryStore, worker: WorkerId) -> u64 {
+    let count = store.deciding(|world| Arc::clone(&world.spec().engine().sent_credits[0]));
+    let row = Candidate {
+        id: worker,
+        ..Candidate::default()
+    };
+    count.read(&RequestFacts::default(), &row).tokens
+}
+
+/// A served send to a worker that holds the request's head counts the
+/// prompt left to prefill, under a document that writes the uncached
+/// credit. The controller's index of cache events says that its one
+/// worker stored a chain of 256 blocks. A request states those blocks and
+/// as many again behind them: its pick states half of its blocks held, by
+/// the index, the lease's record keeps the statement, and the dispatch the
+/// file tells is lent it. The send counts the half left. Under the same
+/// document with the word off the record keeps no statement, and the send
+/// counts whole.
+#[test]
+fn a_served_send_to_a_holder_counts_the_prompt_left_to_prefill_under_the_credit() {
+    for credit in [true, false] {
+        // The store is lent its holder's indexes, as a controller's build
+        // lends them.
+        let store = Arc::new(MemoryStore::new());
+        let workers = WorkerObjects::new(Arc::clone(&store));
+        store.lend_cache_indexes(workers.cache_indexes());
+        let (objects, tables) = (workers.holder(), workers.kv_tables());
+        store
+            .apply(crediting(credit))
+            .expect("above the unbound start");
+        let key = "http://events:8000".to_owned();
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        let worker = written_ready(&store, &objects, facts);
+        let head: Vec<u64> = (1..=256).collect();
+        assert_eq!(
+            stored_chain(&tables, worker, 1, &head),
+            BatchOutcome::Applied
+        );
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let hand = open(&store, GATEWAY);
+        // A prompt of 512 blocks of sixteen tokens whose first 256 are
+        // the stored ones: decided, leased and sent on its pick's first
+        // target.
+        let mut frame = frame_for(BOOKED, 1, 1);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.block_hashes = (1..=512).collect();
+        facts.hash_kind = proto::HashKind::Token.into();
+        facts.prompt_tokens = 512 * 16;
+        let request = Checked::new(frame).expect("a frame the record holds");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let (stated, lease) = store.deciding(|world| {
+            let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            let stated = decision.pick().expect("a pick over a ready list").overlap();
+            let filed = issue(&store, world, &taken, 1, &decision, booked);
+            let lease = filed.expect("the store files it");
+            (stated, lease.expect("a pick's lease"))
+        });
+        assert_eq!(lease.booked, worker, "its one worker");
+        let held = (stated.blocks, stated.of, stated.source);
+        let half = (256, 512, OverlapSource::Index);
+        assert_eq!(held, half, "the index names the head's holder");
+        let word = sent(&lease, proto::Side::Single, 0);
+        lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
+        let left = if credit { 4_096 } else { 8_192 };
+        assert_eq!(sent_tokens(&store, worker), left, "the word {credit}");
+    }
+}
+
+/// A served dispatch that takes a target behind its pick's first counts
+/// whole under the credit: a pick states what its first target holds, and
+/// nothing of another. The record of a pick of two workers keeps that the
+/// first holds three quarters of a prompt of 4,096 tokens. A dispatch on
+/// the first counts the quarter left, and one on the second the whole
+/// prompt. The record of the same pick that keeps no statement counts
+/// whole on the first too.
+#[test]
+fn a_served_dispatch_behind_its_picks_first_target_counts_whole_under_the_credit() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(crediting(true))
+        .expect("above the unbound start");
+    let (first, second) = (member(&store, &objects, 0), member(&store, &objects, 1));
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let hand = open(&store, GATEWAY);
+    let mut targets = Targets::new();
+    for id in [first, second] {
+        targets.push(Target {
+            id,
+            ..Target::default()
+        });
+    }
+    let stated = Overlap {
+        blocks: 192,
+        of: 256,
+        source: OverlapSource::Index,
+        ..Overlap::NONE
+    };
+    // The lease `id` filed under `picked`, and its dispatch on the pick's
+    // target at `index`.
+    let sent_at = |id: u64, picked: PickRecord, index: u32| {
+        let filed = store.issue(LeaseRecord {
+            lease: Lease {
+                id: LeaseId(id),
+                tokens: 4_096,
+                ..Lease::default()
+            },
+            gateway: GATEWAY,
+            request: id,
+            target: first,
+            picked,
+            decode: None,
+            untold: false,
+            term: 1,
+            issued_at: now,
+            dispatch_deadline: now + DISPATCH_TTL,
+            state: LeaseState::ISSUED,
+        });
+        assert_eq!(filed, Ok(()));
+        let word = proto::Dispatched {
+            target_index: index,
+            ..a_dispatched(id)
+        };
+        lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
+    };
+    let stating = PickRecord::of(&targets).stating(stated);
+    sent_at(1, stating, 0);
+    assert_eq!(sent_tokens(&store, first), 1_024, "the quarter left");
+    sent_at(2, stating, 1);
+    assert_eq!(sent_tokens(&store, second), 4_096, "behind the first");
+    sent_at(3, PickRecord::of(&targets), 0);
+    let whole = sent_tokens(&store, first);
+    assert_eq!(whole, 1_024 + 4_096, "a record that keeps no statement");
+}
+
+/// A controller says no word of who holds a prompt by a profile's own
+/// rows: no case shows that a frame's decision reads them. So it takes
+/// the word off whatever catalog it is handed. It refuses the later of
+/// two profiles that read rows of their own for one model's requests, by
+/// the field that names it, in the words of a host that keeps one table.
+#[test]
+fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_catalog() {
+    let aware = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let aware = aware.profiles.into_values().next().expect("its profile");
+    let mut apart = aware.clone();
+    apart.filter.truncate(1);
+    let mut spec: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {},
+          "bindings": [
+            { "match": { "model": "m", "prompt_tokens": { "min": 1 } }, "profile": "held" },
+            { "profile": "apart" }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    spec.profiles
+        .extend([("held".to_owned(), aware), ("apart".to_owned(), apart)]);
+    let says = StageRegistry::builtin().reading_holders_by_profile();
+    assert!(spec.validate_in(&says, &[]).is_ok());
+    for handed in [StageRegistry::builtin(), says] {
+        let served = Controller::served_catalog(handed);
+        let refused = match spec.validate_in(&served, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => (path, what),
+            other => panic!("not refused as lacking: {:?}", other.err()),
+        };
+        let at = "bindings[1].profile".to_owned();
+        let lacks = "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)";
+        assert_eq!(refused, (at, lacks));
+    }
+}
+
+/// A controller takes a request's estimated uncached tokens itself, where
+/// it decides a single request's frame: no frame carries an estimate. So
+/// it says the word over whatever catalog it is handed. It takes a match
+/// by the estimate on a binding of the plan `single`, alone and beside an
+/// admission that holds requests. Under a plan of several sides it refuses
+/// the field by the field's own path, in the words of a host that takes no
+/// estimate: no pair's frame and no encode request's is estimated. Beside
+/// `override: allowed` it refuses that word by its own path: a frame's
+/// name was read where no estimate chose its binding.
+#[test]
+fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catalog() {
+    // A document whose first binding matches by the estimate and states
+    // `rest` beside its match, with the admission `batch` where `held`.
+    let shaped = |held: bool, rest: &str| {
+        let admissions = r#""admissions": { "batch": {
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
+              "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }] } } },"#;
+        let admissions = if held { admissions } else { "" };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "profiles": {{ "cold": {{ "pick": "random" }}, "warm": {{ "pick": "random" }} }},
+              {admissions}
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {rest} }},
+                {{ "profile": "warm" }}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let says = || StageRegistry::builtin().estimating_uncached_tokens();
+    let alone = r#""profile": "cold""#;
+    assert!(shaped(false, alone).validate_in(&says(), &[]).is_ok());
+    let taken = [
+        (false, alone),
+        (true, r#""profile": "cold", "admission": "batch""#),
     ];
-    let sides = [
-        (proto::Phase::Prefill, Role::Prefill),
-        (proto::Phase::Decode, Role::Decode),
+    let field = "bindings[0].match.uncached_tokens";
+    let refused = [
+        (
+            r#""profile": "cold", "override": "allowed""#,
+            "bindings[0].override",
+            "a profile that a request names where its estimated uncached tokens choose its binding",
+        ),
+        (
+            r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }"#,
+            field,
+            "the uncached-tokens matcher",
+        ),
+        (
+            r#""plan": "epd",
+               "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#,
+            field,
+            "the uncached-tokens matcher",
+        ),
     ];
-    for (picks, waited) in cases {
-        for (phase, role) in sides {
-            let [sided, rest] = picks;
-            let document = format!(
-                r#"{{
-                  "apiVersion": "smg.policy/v1",
-                  "generation": 1,
-                  "profiles": {{
-                    "sides": {{ "filter": [], "pick": "{sided}" }},
-                    "rest": {{ "filter": [], "pick": "{rest}" }}
-                  }},
-                  "bindings": [
-                    {{ "match": {{ "phase": ["prefill", "decode"] }}, "profile": "sides" }},
-                    {{ "profile": "rest" }}
-                  ]
-                }}"#
+    for handed in [StageRegistry::builtin(), says()] {
+        let served = Controller::served_catalog(handed);
+        for (held, rest) in taken {
+            let checked = shaped(held, rest).validate_in(&served, &[]);
+            assert!(checked.is_ok(), "{rest}: {:?}", checked.err());
+        }
+        for (rest, at, lacks) in refused {
+            let told = match shaped(false, rest).validate_in(&served, &[]) {
+                Err(SpecError::NotInBuild { path, what }) => (path, what),
+                other => panic!("{rest}: not refused as lacking: {:?}", other.err()),
+            };
+            assert_eq!(told, (at.to_owned(), lacks), "{rest}");
+        }
+    }
+}
+
+/// A frame is made where no estimate is taken: its key and its places on
+/// its gateway's ring were read off the binding that its whole prompt
+/// finds. So a controller holds each two bindings that the estimate tells
+/// apart to one key and to one reading of a hash ring. Two that differ are
+/// refused by the later binding's field, with the place of the earlier
+/// one. Two bindings that a fact of the frame tells apart keep a key each,
+/// in the same document: the frame states that fact at both ends.
+#[test]
+fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_states() {
+    // A document whose two profiles read the ring as `rings` say, and whose
+    // first two bindings take one model's requests: the first by the
+    // estimate with `first` beside it, the second with `second`. Its two
+    // last bindings take another model's, the first of them by the
+    // prompt's size. The view lists the headers of their sessions rules.
+    let shaped = |rings: [&str; 2], first: &str, second: &str| {
+        let profile =
+            |score: &str| format!(r#"{{ "filter": ["healthy"], {score} "pick": "best" }}"#);
+        let [cold, warm] = rings.map(profile);
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "view": {{ "headers": ["x-long", "x-short", "x-session", "x-user"] }},
+              "profiles": {{ "cold": {cold}, "warm": {warm} }},
+              "sessions": {{
+                "long": {{ "sticky_header": "x-long" }},
+                "short": {{ "sticky_header": "x-short" }},
+                "session": {{ "sticky_header": "x-session" }},
+                "user": {{ "sticky_header": "x-user" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {first} }},
+                {{ "match": {{ "model": "m" }}, {second} }},
+                {{ "match": {{ "model": "n", "prompt_tokens": {{ "min": 4096 }} }},
+                  "profile": "cold", "sessions": "long" }},
+                {{ "match": {{ "model": "n" }}, "profile": "cold", "sessions": "short" }}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let checked = |rings, first: &str, second: &str| {
+        let checked = shaped(rings, first, second).validate_in(&served, &[]);
+        checked.map(|_| ()).map_err(|refusal| match refusal {
+            SpecError::NotAlikeInBuild { path, what, other } => (path, what, other),
+            other => panic!("not refused as unlike: {other:?}"),
+        })
+    };
+    let plain = ["", ""];
+    let (cold, warm) = (r#""profile": "cold""#, r#""profile": "warm""#);
+    assert_eq!(checked(plain, cold, warm), Ok(()));
+
+    // The estimate cannot choose between different sessions headers.
+    let key = "a key chosen by a request's estimated uncached tokens";
+    let keyed = |rule: &str| format!(r#""sessions": "{rule}""#);
+    let with = |profile: &str, rule: &str| format!("{profile}, {rule}");
+    let (one, other) = (keyed("session"), keyed("user"));
+    assert_eq!(checked(plain, &with(cold, &one), &with(warm, &one)), Ok(()));
+    let apart = || Err(("bindings[1].sessions".to_owned(), key, 0));
+    let different = checked(plain, &with(cold, &one), &with(warm, &other));
+    assert_eq!(different, apart());
+    assert_eq!(checked(plain, &with(cold, &one), warm), apart());
+    assert_eq!(checked(plain, cold, &with(warm, &one)), apart());
+
+    // One reading of the ring: the same rule on both, one profile on both,
+    // or no ring on either.
+    let ring = "a reading of a hash ring chosen by a request's estimated uncached tokens";
+    let hashed = |tokens: u32| {
+        format!(r#""score": [{{ "consistent-hash": {{ "prefix_tokens": {tokens} }} }}],"#)
+    };
+    let (near, wide) = (hashed(256), hashed(512));
+    let (near, wide) = (near.as_str(), wide.as_str());
+    let unlike = || Err(("bindings[1].profile".to_owned(), ring, 0));
+    assert_eq!(checked([near, near], cold, warm), Ok(()));
+    assert_eq!(checked([near, wide], cold, warm), unlike());
+    assert_eq!(checked([near, ""], cold, warm), unlike());
+    assert_eq!(checked(["", wide], cold, warm), unlike());
+    assert_eq!(checked([near, ""], cold, cold), Ok(()));
+}
+
+/// A request's whole prompt may find no binding where its frame is made: a
+/// binding states an upper end of the estimate, and no binding takes what
+/// it leaves. That frame states no key and no place on a ring, and the
+/// estimate may still give the request to the binding. The controller
+/// refuses the key or ring that such a frame could omit. A lower end
+/// alone leaves no such request, and neither does a fallback binding.
+/// A target source is refused first, by its path in the view.
+///
+/// A request names its profile on neither of two bindings that share a
+/// request: the later one is refused by the word's path too.
+#[test]
+fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
+    // A document of two profiles, the first of which reads the ring as
+    // `ring` says. Its first binding takes a model's requests by the
+    // estimate's `range`, with `rest` beside its profile. `behind` is the
+    // binding behind it, or nothing. Its view lists the header of a key.
+    // The rule `sticky` is written where `rest` names it: a view that
+    // names the key's sources takes no rule that spells a header itself.
+    let shaped = |ring: &str, range: &str, key: &str, rest: &str, behind: &str| {
+        let rules = if rest.is_empty() {
+            ""
+        } else {
+            r#""sessions": { "sticky": { "sticky_header": "x-session" } },"#
+        };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "view": {{ "headers": ["x-session"]{key} }},
+              "profiles": {{
+                "cold": {{ "filter": ["healthy"], {ring} "pick": "best" }},
+                "warm": {{ "filter": ["healthy"], "pick": "best" }}
+              }},
+              {rules}
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {range} }},
+                  "profile": "cold"{rest} }}
+                {behind}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let checked = |ring, range, key: &str, rest: &str, behind: &str| {
+        let checked = shaped(ring, range, key, rest, behind).validate_in(&served, &[]);
+        checked.map(|_| ()).map_err(|refusal| match refusal {
+            SpecError::NotInBuild { path, what } => (path, what),
+            other => panic!("not refused as lacking: {other:?}"),
+        })
+    };
+    let (most, least) = (r#"{ "max": 2048 }"#, r#"{ "min": 2048 }"#);
+    let keyed = r#", "routing_key": { "sources": [{ "header": "x-session" }] }"#;
+    let sticky = r#", "sessions": "sticky""#;
+    let told = |at: &str, what: &'static str| Err((at.to_owned(), what));
+
+    // An upper end, and nothing behind it: a longer prompt's frame states
+    // no key.
+    let key = "a key chosen by a request's estimated uncached tokens";
+    assert_eq!(
+        checked("", most, keyed, "", ""),
+        told("view.routing_key", key)
+    );
+    assert_eq!(
+        checked("", most, "", sticky, ""),
+        told("bindings[0].sessions", key)
+    );
+    assert_eq!(checked("", most, "", "", ""), Ok(()));
+    // And no place on a ring.
+    let hashed = r#""score": [{ "consistent-hash": { "prefix_tokens": 256 } }],"#;
+    let ring = "a reading of a hash ring chosen by a request's estimated uncached tokens";
+    assert_eq!(
+        checked(hashed, most, "", "", ""),
+        told("bindings[0].profile", ring)
+    );
+    // A lower end alone: the whole prompt finds the binding wherever the
+    // estimate does.
+    assert_eq!(checked("", least, keyed, "", ""), Ok(()));
+    assert_eq!(checked(hashed, least, "", "", ""), Ok(()));
+    // A binding behind it takes every request, under the same key: a
+    // frame states that key at either end.
+    let fallback = r#", { "profile": "warm" }"#;
+    assert_eq!(checked("", most, keyed, "", fallback), Ok(()));
+
+    // A prompt over the upper end may name a worker that its frame could
+    // not name, where the binding's profile reads the number: the hash
+    // ring keyed by no prefix. The error points into the view, with no
+    // binding behind and with one that reads no number. Under a profile
+    // that reads none the key's own refusal stands.
+    let target = "a target source chosen by a request's estimated uncached tokens";
+    let numbered = concat!(
+        r#", "routing_key": { "sources": ["#,
+        r#"{ "header": "x-session" }, { "header": "x-target", "target": true }] }"#
+    );
+    let source = "view.routing_key.sources[1].target";
+    let plain = r#""score": ["consistent-hash"],"#;
+    assert_eq!(checked(plain, most, numbered, "", ""), told(source, target));
+    let behind = checked(plain, most, numbered, "", fallback);
+    assert_eq!(behind, told(source, target));
+    let unread = checked("", most, numbered, "", "");
+    assert_eq!(unread, told("view.routing_key", key));
+    assert_eq!(checked("", most, numbered, "", fallback), Ok(()));
+    assert_eq!(checked("", least, numbered, "", fallback), Ok(()));
+
+    // No request names its profile on the later of two that share one.
+    let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;
+    let name =
+        "a profile that a request names where its estimated uncached tokens choose its binding";
+    assert_eq!(
+        checked("", least, "", "", named),
+        told("bindings[1].override", name)
+    );
+}
+
+/// A controller lends its ring to a request whose frame states its place,
+/// and a frame may state none. So it says no word that it lends its ring
+/// to every request, and takes that word off whatever catalog it is
+/// handed. It holds a prefix depth to the view's blocks, by the depth's
+/// path and in the stock check's sentence.
+#[test]
+fn a_controller_says_no_word_of_a_lent_ring_over_any_catalog() {
+    let depth: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "view": { "block_size": 512 },
+          "profiles": {
+            "p": { "score": [{ "consistent-hash": { "prefix_tokens": 256 } }], "pick": "best" }
+          }
+        }"#,
+    )
+    .expect("a policy document");
+    let lender = StageRegistry::builtin().lending_rings();
+    assert_eq!(depth.validate_in(&lender, &[]).err(), None);
+    for handed in [StageRegistry::builtin(), lender] {
+        let served = Controller::served_catalog(handed);
+        let held = depth.validate_in(&served, &[]).err();
+        let sentence = "profiles.p.score[0].consistent-hash.prefix_tokens = 256 is not at least one block of view.block_size";
+        assert_eq!(held.map(|held| held.to_string()), Some(sentence.to_owned()));
+    }
+}
+
+/// A controller's frame states one list of ring places, by the word of the
+/// binding's own profile, and the controller lends its ring to a request
+/// whose frame states one. A request that a canary takes would be decided
+/// over that list, where a host's own process places it by the canary
+/// profile's own word. So a controller refuses a canary whose profile
+/// reads a ring by a place of its own, by the canary's path and over
+/// whatever catalog it is handed: behind an own profile that reads no
+/// ring, behind one that reads the ring by the other form, either way,
+/// and behind one of the prefix form that cuts a request at another
+/// depth. A catalog that lends no ring takes each. Beside each the
+/// controller takes a canary that reads no more of a ring than its
+/// binding's own profile is stated.
+#[test]
+fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_any_catalog() {
+    let refused_in = |catalog: &StageRegistry, live: &str, canary: &str, depth: Option<u32>| {
+        let mut document = PolicySpec::preset(live).expect("a built-in preset");
+        let other = PolicySpec::preset(canary).expect("a built-in preset");
+        document.view = other.view.clone();
+        document.index = other.index.clone();
+        let (_, mut profile) = other.profiles.into_iter().next().expect("its profile");
+        if let Some(depth) = depth {
+            let stage = serde_json::json!({ "consistent-hash": { "prefix_tokens": depth } });
+            profile.score[0] = serde_json::from_value(stage).expect("a ring stage");
+        }
+        let share = serde_json::json!({ "profile": "zz-next", "percent": 5 });
+        document.profiles.insert("zz-next".to_owned(), profile);
+        document.bindings[0].canary = serde_json::from_value(share).ok();
+        document.generation = 1;
+        match document.validate_in(catalog, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+            Ok(_) => None,
+            Err(other) => panic!("refused as {other:?}"),
+        }
+    };
+    let apart = Some((
+        "bindings[0].canary.profile".to_owned(),
+        "a canary profile that reads a hash ring by a place of its own",
+    ));
+    // Each shape, and beside it a canary of the same binding that is taken.
+    let shapes = [
+        (("least_load", "consistent_hashing", None), "power_of_two"),
+        (("least_load", "prefix_hash", None), "power_of_two"),
+        (
+            ("consistent_hashing", "prefix_hash", None),
+            "consistent_hashing",
+        ),
+        (("prefix_hash", "consistent_hashing", None), "prefix_hash"),
+        (("prefix_hash", "prefix_hash", Some(16)), "prefix_hash"),
+    ];
+    let stock = StageRegistry::builtin();
+    for ((live, canary, depth), _) in shapes {
+        assert_eq!(
+            refused_in(&stock, live, canary, depth),
+            None,
+            "{canary} behind {live}"
+        );
+    }
+    let lender = StageRegistry::builtin().lending_rings();
+    let by_calls = StageRegistry::builtin()
+        .lending_rings()
+        .asking_by_placing_calls();
+    for handed in [stock, lender, by_calls] {
+        let served = Controller::served_catalog(handed);
+        for ((live, canary, depth), beside) in shapes {
+            let shape = format!("{canary} behind {live}, {depth:?}");
+            assert_eq!(refused_in(&served, live, canary, depth), apart, "{shape}");
+            assert_eq!(
+                refused_in(&served, live, beside, None),
+                None,
+                "beside {shape}"
             );
-            let document: PolicySpec =
-                serde_json::from_str(&document).expect("a document of this build");
-            let store = Arc::new(MemoryStore::new().with_decision_slots(2));
-            let objects = holder(&store);
-            store
-                .apply(staged(&document, &catalog))
-                .expect("above the unbound start");
-            let member = side_member(&store, &objects, "w0", role, None);
-            LeasesStore::set_term(&*store, 1);
-            let mut watch = a_frame_under_the_second_files_watch(&store, member);
-            // The first file's decision, its place lent.
-            let _acting = DecisionSlot::new(0).enter();
-            let place = store.at_work();
-            let asking = (GATEWAY, Instant::now());
-            let decision = served_alone(&store, &objects, alone_at(1, phase), asking, Some(&place));
-            assert_eq!(first(&decision), Some(member), "{phase:?}: {decision:?}");
-            assert_eq!(watch.look(), waited, "{phase:?} under {picks:?}");
         }
     }
 }

@@ -32,7 +32,7 @@ fn a_registration_is_keyed_and_a_new_incarnation_replaces_it_under_a_new_id() {
     assert_eq!(old, id);
     assert_eq!(new, identity("http://w:8000", 2));
     assert_ne!(old, new);
-    assert!(workers.get(old).is_none(), "the old id left");
+    assert!(workers.row(old).is_none(), "the old id left");
     assert_eq!(workers.by_key("http://w:8000").map(|row| row.id), Some(new));
     assert_eq!(
         replaced.as_lifecycle(),
@@ -46,7 +46,7 @@ fn a_replacement_carries_a_matching_registrations_status_and_a_changed_one_start
     let id = ready(&store, "http://w:8000");
     let same = store.upsert(facts("http://w:8000", 2)).id();
     assert_eq!(
-        store.get(same).expect("the row").status,
+        store.row(same).expect("the row").status,
         WorkerStatus::Ready
     );
     // What a registration states for a hard demand is none of the three
@@ -58,14 +58,14 @@ fn a_replacement_carries_a_matching_registrations_status_and_a_changed_one_start
     };
     let stated = store.upsert(other_runtime).id();
     assert_eq!(
-        store.get(stated).expect("the row").status,
+        store.row(stated).expect("the row").status,
         WorkerStatus::Ready
     );
     let mut other_role = facts("http://w:8000", 4);
     other_role.role = Role::Prefill;
     let changed = store.upsert(other_role).id();
     assert_eq!(
-        store.get(changed).expect("the row").status,
+        store.row(changed).expect("the row").status,
         WorkerStatus::Pending
     );
     assert_ne!(id, changed);
@@ -76,7 +76,7 @@ fn a_write_under_a_moved_revision_is_refused_and_never_reaches_a_successor() {
     let store = MemoryStore::new();
     let workers = &store;
     let id = workers.upsert(facts("http://w:8000", 1)).id();
-    let stale = workers.get(id).expect("the row").revision;
+    let stale = workers.row(id).expect("the row").revision;
     assert!(workers
         .patch(id, WorkerPatch::default(), stale)
         .is_some_and(|change| change == MembershipChange::Relabelled { id }));
@@ -85,22 +85,23 @@ fn a_write_under_a_moved_revision_is_refused_and_never_reaches_a_successor() {
         "the patch moved the revision"
     );
     assert!(workers.set_status(id, WorkerStatus::Ready, stale).is_none());
-    assert!(workers.get(id).is_some(), "the row stands");
-    let current = workers.get(id).expect("the row").revision;
+    assert!(workers.row(id).is_some(), "the row stands");
+    let current = workers.row(id).expect("the row").revision;
     let status = workers.set_status(id, WorkerStatus::Ready, current);
     assert_eq!(
         status,
         Some(MembershipChange::StatusChanged {
             id,
             from: WorkerStatus::Pending,
-            to: WorkerStatus::Ready
+            to: WorkerStatus::Ready,
+            overloaded: false
         })
     );
     assert!(
         status.and_then(|change| change.as_lifecycle()).is_none(),
         "a status change is a health signal, not a membership event"
     );
-    let current = workers.get(id).expect("the row").revision;
+    let current = workers.row(id).expect("the row").revision;
     assert!(
         workers
             .set_status(id, WorkerStatus::Ready, current)
@@ -111,7 +112,7 @@ fn a_write_under_a_moved_revision_is_refused_and_never_reaches_a_successor() {
         workers.remove(id, current),
         Some(MembershipChange::Removed { id })
     );
-    assert!(workers.get(id).is_none());
+    assert!(workers.row(id).is_none());
 }
 
 #[test]
@@ -142,7 +143,7 @@ fn a_told_status_says_what_happened_and_the_status_that_stands() {
 
     let store = MemoryStore::new();
     let id = store.upsert(facts("http://w:8000", 1)).id();
-    let revision = || store.get(id).expect("the row").revision;
+    let revision = || store.row(id).expect("the row").revision;
     // The store has no journal: its holder hands it no models.
     let told = |status, revision, leads: bool| {
         store.status_told(id, status, revision, LeadWord::of(&|| leads), None)
@@ -170,7 +171,7 @@ fn a_told_status_says_what_happened_and_the_status_that_stands() {
         .patch(id, WorkerPatch::default(), left)
         .expect("the patch");
     assert_eq!(told(WorkerStatus::NotReady, left, true), Stale);
-    let stands = store.get(id).expect("the row").status;
+    let stands = store.row(id).expect("the row").status;
     assert_eq!((stands, store.epoch()), (WorkerStatus::Ready, epoch + 2));
     // A status told for a worker whose row is gone says no row.
     let last = revision();
@@ -198,7 +199,7 @@ fn a_status_under_a_term_is_journaled_under_it_or_moves_nothing() {
     let store = MemoryStore::journaled(journal);
     store.set_term(3);
     let id = store.upsert(facts("http://w:8000", 1)).id();
-    let revision = store.get(id).expect("the row").revision;
+    let revision = store.row(id).expect("the row").revision;
     let under = |status: WorkerStatus, term: u64| {
         let word = LeadWord {
             leads: &|| true,
@@ -207,7 +208,7 @@ fn a_status_under_a_term_is_journaled_under_it_or_moves_nothing() {
         // This writer hands no models: the event names the table's row's.
         store.status_told(id, status, revision, word, None)
     };
-    let stands = || store.get(id).expect("the row").status;
+    let stands = || store.row(id).expect("the row").status;
     // Under the term the log leads.
     let before = log.head();
     let ready = Moved {
@@ -284,7 +285,7 @@ fn a_gateway_veto_masks_the_worker_for_that_gateway_until_its_end_or_its_clear()
     let store = MemoryStore::new();
     // A registered worker: the health writers refuse an id without a row.
     let id = ready(&store, "http://v:8000");
-    let health: &dyn HealthSink = &store;
+    let health: &MemoryStore = &store;
     let (g1, g2) = (GatewayId(1), GatewayId(2));
     let now = Instant::now();
     health.gateway_veto(g1, id, Some(now + Duration::from_secs(60)));
@@ -302,13 +303,13 @@ fn a_gateway_veto_masks_the_worker_for_that_gateway_until_its_end_or_its_clear()
 fn a_removed_worker_leaves_the_health_tables_and_takes_no_late_write() {
     let store = MemoryStore::new();
     let id = ready(&store, "http://d:8000");
-    let health: &dyn HealthSink = &store;
+    let health: &MemoryStore = &store;
     let (g1, g2) = (GatewayId(1), GatewayId(2));
     let now = Instant::now();
     health.gateway_veto(g1, id, Some(now + Duration::from_secs(60)));
     health.gateway_veto(g2, id, Some(now + Duration::from_secs(1)));
     assert_eq!(store.health_entries(), 2);
-    let revision = store.get(id).expect("the row").revision;
+    let revision = store.row(id).expect("the row").revision;
     store.remove(id, revision).expect("removed");
     assert!(
         !health.vetoed(g1, id, now),
@@ -329,7 +330,7 @@ fn a_removed_worker_leaves_the_health_tables_and_takes_no_late_write() {
 fn a_replaced_incarnation_leaves_the_health_tables_with_its_row() {
     let store = MemoryStore::new();
     let old = ready(&store, "http://w:8000");
-    let health: &dyn HealthSink = &store;
+    let health: &MemoryStore = &store;
     let g = GatewayId(1);
     let now = Instant::now();
     health.gateway_veto(g, old, Some(now + Duration::from_secs(60)));
@@ -352,19 +353,19 @@ fn a_new_row_takes_its_maker_and_a_standing_row_keeps_it() {
     let id = store
         .upsert_by(facts("http://w:8000", 1), found.clone())
         .id();
-    assert_eq!(store.get(id).expect("the row").maker, found);
+    assert_eq!(store.row(id).expect("the row").maker, found);
     // A refresh and a new incarnation keep the maker, whoever calls: the
     // store tests no caller.
     let mut relabelled = facts("http://w:8000", 1);
     relabelled.zone = Some("b".to_string());
     assert_eq!(store.upsert(relabelled).id(), id);
-    assert_eq!(store.get(id).expect("the row").maker, found);
+    assert_eq!(store.row(id).expect("the row").maker, found);
     let next = store.upsert(facts("http://w:8000", 2)).id();
     assert_ne!(next, id);
-    assert_eq!(store.get(next).expect("the row").maker, found);
+    assert_eq!(store.row(next).expect("the row").maker, found);
     // A row the plain write makes is a control call's.
     let by_hand = store.upsert(facts("http://x:8000", 1)).id();
-    let held = store.get(by_hand).expect("the row");
+    let held = store.row(by_hand).expect("the row");
     assert_eq!(held.maker, Registrant::Control);
 }
 
@@ -423,136 +424,6 @@ fn the_identity_rule_reads_a_key_through_its_fingerprint() {
         "the wrapper and the rule agree"
     );
     assert_ne!(identity_of(0, 0), WorkerId(0), "an id is never 0");
-}
-
-/// Applies to `store` the generation `number`, whose lists hold `zones`
-/// and the engine families `engines`.
-fn apply_lists(store: &MemoryStore, number: u64, zones: &[&str], engines: &[&str]) {
-    use crate::document::{AppliedSpec, PolicySpec};
-
-    let owned =
-        |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.to_owned()).collect() };
-    let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
-    document.generation = number;
-    document.view.zones = owned(zones);
-    document.view.engines = owned(engines);
-    let lists = AppliedSpec::validate(&document).expect("the document validates");
-    store
-        .apply(lists)
-        .expect("a generation above the standing one");
-}
-
-/// A store built with no reading of a runtime's name counts the members
-/// outside a list of engine families by the name as each row states it.
-/// Two spellings the worker crate knows of one runtime are two families
-/// to such a store: the row in the other spelling stands outside the
-/// list. A host that reads a name its own way builds its store with that
-/// reading: a controller's cases stand with its membership door's.
-#[test]
-fn a_store_built_with_no_reading_holds_a_runtime_name_as_its_row_states_it() {
-    use openai_protocol::worker::RuntimeType;
-
-    let name = RuntimeType::Generic.as_str();
-    let spelled = name.to_uppercase();
-    let store = MemoryStore::new();
-    apply_lists(&store, 1, &[], &[name]);
-    for (key, runtime) in [("http://a:8000", name), ("http://b:8000", spelled.as_str())] {
-        store.upsert(WorkerFacts {
-            engine_kind: runtime.to_owned(),
-            ..facts(key, 1)
-        });
-    }
-    // The members are read under the lists at the build a join owes.
-    store.publish_now();
-    assert_eq!(store.outside_lists().engines, 1);
-}
-
-/// A store built with its host's reading asks it once each time a member
-/// is read under lists that name an engine family, whatever the member's
-/// row states, and asks the list for what the reading answers. The case
-/// reads members at an apply of other lists and at a build that holds a
-/// new row. Under lists of zones alone the store asks for no name.
-#[cfg(feature = "controller")]
-#[test]
-fn a_reading_is_asked_once_a_member_read_under_lists_that_name_a_family() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static ASKED: AtomicUsize = AtomicUsize::new(0);
-    // A reading that counts its calls, and gives a row with no name a
-    // family of its own.
-    fn counted(name: &str) -> &str {
-        ASKED.fetch_add(1, Ordering::Relaxed);
-        if name.is_empty() {
-            "nameless"
-        } else {
-            name
-        }
-    }
-    let member = |key: &str| WorkerFacts {
-        engine_kind: "family-a".to_owned(),
-        zone: Some("west".to_owned()),
-        ..facts(key, 1)
-    };
-    let store = MemoryStore::new().with_runtime_names(counted);
-    apply_lists(&store, 1, &["east"], &[]);
-    store.upsert(member("http://a:8000"));
-    store.upsert(member("http://b:8000"));
-    store.publish_now();
-    let outside = store.outside_lists();
-    assert_eq!((outside.engines, outside.zones), (0, 2));
-    assert_eq!(ASKED.load(Ordering::Relaxed), 0, "lists of zones alone");
-    // The next generation lists a family: its apply reads each standing
-    // member once.
-    apply_lists(&store, 2, &["east"], &["family-b"]);
-    assert_eq!(ASKED.load(Ordering::Relaxed), 2, "an apply of other lists");
-    assert_eq!(store.outside_lists().engines, 2);
-    // A build reads the member written since the last, and carries the
-    // other two.
-    store.upsert(member("http://c:8000"));
-    store.publish_now();
-    assert_eq!(ASKED.load(Ordering::Relaxed), 3, "a build");
-    assert_eq!(store.outside_lists().engines, 3);
-    // An empty name is the reading's to read too, and the list is asked
-    // for what the reading answers. This reading answers a family that
-    // the list does not hold, so the member stands outside it.
-    store.upsert(WorkerFacts {
-        engine_kind: String::new(),
-        ..member("http://d:8000")
-    });
-    store.publish_now();
-    assert_eq!(ASKED.load(Ordering::Relaxed), 4, "an empty name");
-    assert_eq!(store.outside_lists().engines, 4);
-    // A generation that lists the answered family reads the four again,
-    // and that member stands inside.
-    apply_lists(&store, 3, &["east"], &["family-b", "nameless"]);
-    assert_eq!(ASKED.load(Ordering::Relaxed), 8, "an apply of the answer");
-    assert_eq!(store.outside_lists().engines, 3);
-}
-
-/// A reading handed to a store that holds members is asked at their next
-/// read. What a member read before the call stands until then: here until
-/// a generation of other lists is applied.
-#[cfg(feature = "controller")]
-#[test]
-fn a_reading_handed_to_a_store_that_holds_members_is_asked_at_their_next_read() {
-    // A reading that takes every name for one family.
-    fn listed(_: &str) -> &str {
-        "family-a"
-    }
-    let store = MemoryStore::new();
-    apply_lists(&store, 1, &[], &["family-a"]);
-    store.upsert(WorkerFacts {
-        engine_kind: "family-b".to_owned(),
-        ..facts("http://a:8000", 1)
-    });
-    store.publish_now();
-    assert_eq!(store.outside_lists().engines, 1);
-    // The member's last read stands behind the call.
-    let store = store.with_runtime_names(listed);
-    assert_eq!(store.outside_lists().engines, 1);
-    // An apply of other lists reads the member again, by the reading.
-    apply_lists(&store, 2, &[], &["family-a", "family-c"]);
-    assert_eq!(store.outside_lists().engines, 0);
 }
 
 /// What an apply holds the store's two locks for, measured. Three instants
@@ -633,6 +504,7 @@ fn an_applys_time_under_the_stores_locks_measured() {
             _: WorkerId,
             _: WorkerStatus,
             _: WorkerStatus,
+            _: bool,
             _: Arc<[String]>,
         ) -> bool {
             true
@@ -651,6 +523,11 @@ fn an_applys_time_under_the_stores_locks_measured() {
         }
 
         fn followed(&self) -> Option<u64> {
+            None
+        }
+
+        fn led(&self) -> Option<u64> {
+            // It keeps no log, so it tracks no take.
             None
         }
 
@@ -686,10 +563,10 @@ fn an_applys_time_under_the_stores_locks_measured() {
         text.push_str(r#"},"bindings":["#);
         for at in 1..profiles {
             text.push_str(&format!(
-                r#"{{"match":{{"model":"m{at}"}},"profiles":{{"single":"p{at}"}}}},"#
+                r#"{{"match":{{"model":"m{at}"}},"profile":"p{at}"}},"#
             ));
         }
-        text.push_str(r#"{"match":{"model":"*"},"profiles":{"single":"p0"}}]}"#);
+        text.push_str(r#"{"match":{"model":"*"},"profile":"p0"}]}"#);
         let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("a generation")
     };

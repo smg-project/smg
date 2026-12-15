@@ -107,7 +107,7 @@ impl Filter for NotOverloaded {
     }
 }
 
-/// The prefill capacity window has a slot (a host-supplied bit).
+/// The worker has room under its role limits and a slot in the host window.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct HasCapacity;
@@ -126,8 +126,8 @@ impl Filter for HasCapacity {
         true
     }
 
-    fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        c.has_capacity
+    fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, cx: &Constraints<'_>) -> bool {
+        c.has_capacity && NotOverloaded.keep(facts, c, cx)
     }
 }
 
@@ -737,7 +737,8 @@ impl Filter for NotTried {
 /// into one at its build ([`RowTests::of`]), and a decision that draws first
 /// asks it about each row drawn: one call a row, where the filters' own
 /// `keep`s are a call a filter. A whole pass asks it about every row of
-/// the single plan's pool, in one loop where the filters are a loop each.
+/// the single plan's pool, in one loop where the filters are a loop each,
+/// and a pair's side about every row of its classes.
 ///
 /// The set is the word a row is tested by. Each filter that reads a row's
 /// own bits names the bytes of the row's word ([`row_word`]) it refuses a
@@ -774,7 +775,7 @@ impl RowTests {
             } else if filter.is::<NotOverloaded>() {
                 Self::NOT_OVERLOADED
             } else if filter.is::<HasCapacity>() {
-                Self::HAS_CAPACITY
+                Self::HAS_CAPACITY | Self::NOT_OVERLOADED
             } else if filter.is::<HasRoom>() {
                 Self::HAS_ROOM
             } else if filter.is::<NotTried>() {
@@ -825,6 +826,14 @@ impl RowTests {
     /// one of `held`.
     pub(crate) const fn health_or(self, held: Self) -> bool {
         self.0 & !(Self::HEALTHY | Self::NOT_OVERLOADED | held.0) == 0
+    }
+
+    /// Whether the set holds the test of the workers a retry tried. A
+    /// profile that does not list that filter keeps those workers, so a
+    /// pass that leaves them itself does not stand for its decision.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn tests_tried(self) -> bool {
+        self.0 & Self::NOT_TRIED != 0
     }
 
     /// The test of a row's health bits the set leaves out, by its filter's

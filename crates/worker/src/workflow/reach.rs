@@ -1,18 +1,26 @@
 //! How a registration reaches a worker before it knows what the worker is:
 //! the addresses its probes ask, the HTTP probe and the gRPC reach.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use reqwest::Client;
+use reqwest::{
+    header::{HeaderMap, CONTENT_TYPE},
+    Client, StatusCode,
+};
 
-use super::runtimes::{listed, GRPC_RUNTIMES};
+use super::{
+    host::POOL_TLS_SUPERSEDED,
+    runtimes::{listed, GRPC_RUNTIMES},
+};
 use crate::{
-    connection::engine::{EngineConnector, HealthAnswer},
+    connection::engine::{EngineConnection, EngineConnector, HealthAnswer},
     identity::{
         basic::RuntimeType,
-        endpoint::{strip_protocol, strip_scheme, Endpoint},
+        endpoint::{grpc_base_url, strip_protocol, strip_scheme, Endpoint},
+        metadata::http_route_url,
     },
+    worker::EngineDial,
 };
 
 /// The scheme `url` starts with, lowercased: a word of scheme characters
@@ -30,10 +38,15 @@ fn url_scheme(url: &str) -> Option<String> {
 
 /// Ensure URL has an HTTP(S) scheme — handles bare `host:port` and gRPC inputs.
 pub fn http_base_url(url: &str) -> String {
-    if strip_scheme(url, "http://").is_some() || strip_scheme(url, "https://").is_some() {
-        url.trim_end_matches('/').to_string()
+    let url = if url.contains(['?', '#']) {
+        url
     } else {
-        format!("http://{}", strip_protocol(url).trim_end_matches('/'))
+        url.trim_end_matches('/')
+    };
+    if strip_scheme(url, "http://").is_some() || strip_scheme(url, "https://").is_some() {
+        url.to_string()
+    } else {
+        format!("http://{}", strip_protocol(url))
     }
 }
 
@@ -42,11 +55,7 @@ pub fn http_base_url(url: &str) -> String {
 /// other scheme and mask credentials in the error.
 pub fn http_health_url(url: &str) -> Result<String, String> {
     match url_scheme(url).as_deref() {
-        Some("http") | Some("https") => Ok(format!("{}/health", url.trim_end_matches('/'))),
-        // The refusals name the address masked: on the detection step's
-        // auto-detect arm (a URL whose scheme names no mode) a scheme neither
-        // probe accepts ends in the step's failure message, which a log line
-        // carries.
+        Some("http") | Some("https") => Ok(http_route_url(url, "/health")),
         Some("grpc") | Some("grpcs") => Err(format!(
             "HTTP health check does not accept gRPC URL scheme: {}",
             Endpoint::redacted_str(url)
@@ -55,7 +64,7 @@ pub fn http_health_url(url: &str) -> Result<String, String> {
             "HTTP health check does not accept URL scheme '{scheme}': {}",
             Endpoint::redacted_str(url)
         )),
-        None => Ok(format!("http://{}/health", url.trim_end_matches('/'))),
+        None => Ok(http_route_url(&format!("http://{url}"), "/health")),
     }
 }
 
@@ -77,23 +86,132 @@ pub fn grpc_reachable_url(url: &str) -> Result<String, String> {
     }
 }
 
-/// Try HTTP health check (2xx response required).
+/// The content type every gRPC answer starts with, whatever codec it names
+/// behind it (`application/grpc+proto`, say).
+const GRPC_CONTENT_TYPE: &[u8] = b"application/grpc";
+
+/// The header a gRPC server states its own status in.
+const GRPC_STATUS: &str = "grpc-status";
+
+/// What the HTTP probe says of a 2xx answer that is a gRPC server's.
+const GRPC_ANSWER: &str = "Health check failed: the answer is a gRPC server's, by its headers";
+
+/// Whether an answer under `headers` is a gRPC server's: its content type
+/// is a gRPC one, in any case, or it states a gRPC status. A gRPC server
+/// answers a path it does not serve with the HTTP status 200 and states its
+/// refusal in those headers, so the HTTP status alone reads its port as an
+/// HTTP worker's.
+fn answers_grpc(headers: &HeaderMap) -> bool {
+    let grpc_content = headers.get(CONTENT_TYPE).is_some_and(|content| {
+        let head = content.as_bytes().get(..GRPC_CONTENT_TYPE.len());
+        head.is_some_and(|head| head.eq_ignore_ascii_case(GRPC_CONTENT_TYPE))
+    });
+    grpc_content || headers.contains_key(GRPC_STATUS)
+}
+
+/// Try HTTP health check (2xx response required). A 2xx answer that is a
+/// gRPC server's by its headers, its content type or its own status, is
+/// refused: the port is no HTTP worker's. It sends no API key: a
+/// registration that holds the worker's key sends it on its own probes.
 pub async fn try_http_reachable(
     url: &str,
     timeout_secs: u64,
     client: &Client,
 ) -> Result<(), String> {
-    let health_url = http_health_url(url)?;
+    http_reachable_with(url, timeout_secs, client, None).await
+}
 
-    client
-        .get(&health_url)
-        .timeout(Duration::from_secs(timeout_secs))
+/// [`try_http_reachable`] with the worker's API key, where its registration
+/// states one. The key is sent as a bearer token, as on every later request
+/// to the worker, so an engine whose health route asks for the key answers
+/// the check. The error names the status and no part of the request.
+pub async fn http_reachable_with(
+    url: &str,
+    timeout_secs: u64,
+    client: &Client,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    reachable_at(parsed_health_url(url)?, timeout_secs, client, api_key).await
+}
+
+/// The health probe of [`http_reachable_with`], sent to `health_url` as it stands.
+async fn reachable_at(
+    health_url: url::Url,
+    timeout_secs: u64,
+    client: &Client,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let timeout = Duration::from_secs(timeout_secs);
+    let mut request = client.get(health_url).timeout(timeout);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+
+    let answer = request
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("Health check failed: {}", e.without_url()))?;
+    // The client follows no redirect: a redirect answer is no health answer.
+    if !answer.status().is_success() {
+        return Err(format!(
+            "Health check failed: HTTP status {}",
+            answer.status()
+        ));
+    }
+    if answers_grpc(answer.headers()) {
+        return Err(GRPC_ANSWER.to_string());
+    }
 
     Ok(())
+}
+
+fn parsed_health_url(url: &str) -> Result<url::Url, String> {
+    url::Url::parse(&http_health_url(url)?).map_err(|_| {
+        format!(
+            "Health check failed: invalid URL {}",
+            Endpoint::redacted_str(url)
+        )
+    })
+}
+
+/// The keyless GET must succeed or ask for credentials. A gRPC listener may
+/// reject it with 415 and no gRPC headers.
+async fn answers_http(health: &url::Url, timeout_secs: u64, client: &Client) -> Result<(), String> {
+    let mut health = health.clone();
+    // Setting them fails only on an address that cannot hold a userinfo, which has none.
+    let _ = health.set_username("");
+    let _ = health.set_password(None);
+    health.set_query(None);
+    let answer = client
+        .get(health)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+        .map_err(|e| format!("Health check failed: {}", e.without_url()))?;
+    if answers_grpc(answer.headers()) {
+        return Err(GRPC_ANSWER.to_string());
+    }
+    let status = answer.status();
+    if !status.is_success() && !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Err(format!("Health check failed: HTTP status {status}"));
+    }
+    Ok(())
+}
+
+/// The keyed probe of an address that names no transport: a keyless request first learns that
+/// an HTTP server, not a gRPC one, answers the health route, so a registration learns the
+/// transport before it sends a credential; then the request with `api_key` goes to that same
+/// route, both built from one parsed URL.
+pub(super) async fn http_reachable_where_answered(
+    url: &str,
+    timeout_secs: u64,
+    client: &Client,
+    api_key: &str,
+) -> Result<(), String> {
+    let health = parsed_health_url(url)?;
+    answers_http(&health, timeout_secs, client).await?;
+    reachable_at(health, timeout_secs, client, Some(api_key)).await
 }
 
 /// One gRPC health RPC to the engine at `grpc_url`, spoken to as `runtime`
@@ -107,35 +225,67 @@ pub async fn grpc_health_answer(
     timeout_secs: u64,
     runtime: RuntimeType,
 ) -> Result<HealthAnswer, String> {
-    let connect_future = connector.connect_grpc(grpc_url, runtime);
-    let connection = tokio::time::timeout(Duration::from_secs(timeout_secs), connect_future)
-        .await
-        .map_err(|_| "gRPC connection timeout".to_string())?
-        .map_err(|e| format!("gRPC connection failed: {e}"))?;
-
-    let health_future = connection.health_answer();
-    tokio::time::timeout(Duration::from_secs(timeout_secs), health_future)
-        .await
-        .map_err(|_| "gRPC health check timeout".to_string())?
-        .map_err(|e| format!("gRPC health check failed: {e}"))
+    let dial = EngineDial::default();
+    grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, &dial).await
 }
 
-/// Perform a single gRPC health check with a specific runtime: the
-/// engine answered on that runtime's service and reports itself healthy.
-///
-/// The answer counts, not only the RPC: an engine that reports itself not
-/// healthy (a servicer that bound its port while its engine still loads the
-/// model answers so, as does one that is draining) is not reachable yet, as
-/// an HTTP engine whose health route answers an error status is not. The
-/// startup detection keeps polling until the engine can serve, instead of
-/// admitting a worker whose every request would fail until then.
-async fn do_grpc_health_check(
+// A revoked policy ends registration even if the probe failed, timed out or allows a fallback.
+pub(super) async fn grpc_probe<T>(
+    dial: &EngineDial,
+    probe: impl Future<Output = T>,
+) -> Result<T, String> {
+    let current = || {
+        dial.policy_guard().map_or(Ok(()), |policy| {
+            policy
+                .check()
+                .map_err(|e| format!("{e} ({POOL_TLS_SUPERSEDED})"))
+        })
+    };
+    current()?;
+    let result = probe.await;
+    current()?;
+    Ok(result)
+}
+
+/// Check the original address before normalization and the live policy on both sides of a host's dial.
+pub async fn connect_grpc_for_probe(
+    connector: &dyn EngineConnector,
+    url: &str,
+    runtime: RuntimeType,
+    dial: &EngineDial,
+) -> Result<Arc<dyn EngineConnection>, String> {
+    dial.check_grpc(url)?;
+    grpc_probe(
+        dial,
+        connector.connect_grpc_with(&grpc_base_url(url), runtime, dial),
+    )
+    .await?
+}
+
+pub(super) async fn grpc_health_answer_guarded(
     connector: &dyn EngineConnector,
     grpc_url: &str,
     timeout_secs: u64,
     runtime: RuntimeType,
-) -> Result<(), String> {
-    let response = grpc_health_answer(connector, grpc_url, timeout_secs, runtime).await?;
+    dial: &EngineDial,
+) -> Result<HealthAnswer, String> {
+    let timeout = Duration::from_secs(timeout_secs);
+    let connect = connect_grpc_for_probe(connector, grpc_url, runtime, dial);
+    let connection = grpc_probe(dial, tokio::time::timeout(timeout, connect))
+        .await?
+        .map_err(|_| "gRPC connection timeout".to_string())?
+        .map_err(|e| format!("gRPC connection failed: {e}"))?;
+    grpc_probe(
+        dial,
+        tokio::time::timeout(timeout, connection.health_answer()),
+    )
+    .await?
+    .map_err(|_| "gRPC health check timeout".to_string())?
+    .map_err(|e| format!("gRPC health check failed: {e}"))
+}
+
+/// A loading or draining engine identifies its transport before it can serve.
+pub(super) fn require_healthy(response: &HealthAnswer) -> Result<(), String> {
     if !response.healthy {
         return Err(not_healthy_error(&response.message));
     }
@@ -178,18 +328,18 @@ async fn grpc_transport_reachable(
     Ok(())
 }
 
-async fn first_success_or_all_errors<F>(
+async fn first_success_or_all_errors<F, T>(
     mut checks: FuturesUnordered<F>,
     runtimes: &[RuntimeType],
-) -> Result<(), String>
+) -> Result<T, String>
 where
-    F: Future<Output = (usize, Result<(), String>)>,
+    F: Future<Output = (usize, Result<T, String>)>,
 {
     let mut errors = vec![None; runtimes.len()];
 
     while let Some((index, result)) = checks.next().await {
         match result {
-            Ok(()) => return Ok(()),
+            Ok(answer) => return Ok(answer),
             Err(error) => {
                 if let Some(slot) = errors.get_mut(index) {
                     *slot = Some(error);
@@ -214,11 +364,7 @@ where
     ))
 }
 
-/// Check if gRPC is reachable by trying all known runtimes in parallel,
-/// through `connector`.
-///
-/// Which runtime answers is the runtime detection's question. This one is:
-/// does this endpoint speak gRPC at all?
+/// Check whether any known gRPC runtime reports the engine healthy.
 ///
 /// The per-runtime fan-out is gated behind a single transport probe so an
 /// unreachable endpoint costs one connect rather than one a runtime.
@@ -229,6 +375,32 @@ pub async fn try_grpc_reachable(
     url: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
+    try_grpc_reachable_with(connector, url, timeout_secs, &EngineDial::default()).await
+}
+
+/// [`try_grpc_reachable`] with a key on each health call when configured.
+/// The transport probe sends no RPC or key.
+pub async fn try_grpc_reachable_with(
+    connector: &dyn EngineConnector,
+    url: &str,
+    timeout_secs: u64,
+    dial: &EngineDial,
+) -> Result<(), String> {
+    probe_grpc(connector, url, timeout_secs, dial, |answer| {
+        require_healthy(&answer)
+    })
+    .await
+}
+
+/// Return the first reply `accept` takes. Transport detection accepts any health reply.
+pub(super) async fn probe_grpc<T>(
+    connector: &dyn EngineConnector,
+    url: &str,
+    timeout_secs: u64,
+    dial: &EngineDial,
+    accept: fn(HealthAnswer) -> Result<T, String>,
+) -> Result<T, String> {
+    dial.check_grpc(url)?;
     let grpc_url = grpc_reachable_url(url)?;
     let timeout = Duration::from_secs(timeout_secs);
 
@@ -239,18 +411,18 @@ pub async fn try_grpc_reachable(
         for (index, runtime) in GRPC_RUNTIMES.iter().copied().enumerate() {
             let grpc_url = &grpc_url;
             checks.push(async move {
-                (
-                    index,
-                    do_grpc_health_check(connector, grpc_url, timeout_secs, runtime).await,
-                )
+                let answer =
+                    grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, dial)
+                        .await;
+                (index, answer.and_then(accept))
             });
         }
 
         first_success_or_all_errors(checks, &GRPC_RUNTIMES).await
     });
 
-    tokio::time::timeout(timeout, reachability)
-        .await
+    grpc_probe(dial, tokio::time::timeout(timeout, reachability))
+        .await?
         .map_err(|_| "gRPC reachability timeout".to_string())?
 }
 

@@ -168,7 +168,6 @@ fn a_destructor_the_host_held_past_its_bound_is_not_ended() {
         stats.stalls >= 1,
         "the thread was armed: the second hold is read, and the host's: {stats:?}"
     );
-    // The next decision, not held, runs on the same instance.
     let (stats, counts, had_the_bound) = decide_and_read(3, "no hold");
     if had_the_bound && counts == ENDED {
         stopped("no hold", "ended at a tick");
@@ -252,9 +251,24 @@ fn a_stage_the_host_held_past_its_frame_fails_nothing_and_opens_nothing() {
 /// two decisions run under the helper's budget, which no hold spends: the
 /// score's bound is still the plugin's frame, so the case's hold makes it
 /// late.
+///
+/// The first trap is short of the breaker's threshold, so its decision's
+/// close rebuilds the slot: an `init`, on the wall clock. One the host ended
+/// at the init frame's deadline leaves the slot cold, where the second
+/// decision would begin an instantiation of its own. Such a try says so and
+/// is made again ahead of that decision ([`the_close_rebuilt`]). Each
+/// decision's hold is asked ahead of it, so such a try leaves none standing.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall() {
+    tried(a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall_in_a_try);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall_in_a_try(
+    made: u32,
+) -> bool {
+    const CASE: &str = "a held score that then traps";
     let runtime = runtime();
     let mut held = spec("held-trap", guest::record_guest(), mode::LOG_IN_SCORE);
     held.breaker = BreakerSpec::default();
@@ -270,10 +284,10 @@ fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall() {
     three.generation = 1;
     let nap = std::time::Duration::from_micros(u64::from(FRAME_MICROS) * 3);
     let slack = std::time::Duration::from_micros(u64::from(FRAME_MICROS) / 4);
-    hold("held-trap", nap, 2);
     // No hold but the case's own two fell in its decisions.
     let mut quiet = true;
     for (seed, traps) in [(1, 1), (2, 2)] {
+        hold("held-trap", nap, 1);
         let (wall, cpu) = (std::time::Instant::now(), bound_clock());
         let decision = engine.decide(
             &facts(seed),
@@ -292,8 +306,13 @@ fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall() {
         assert_eq!(
             (stats.traps, stats.fuel_exhausted, stats.instantiations),
             (traps, 0, 2),
-            "decision {seed}: the held score's trap is the plugin's and its instance went: {stats:?}"
+            "decision {seed}: the held score's trap is the plugin's and its instance went (try {made}): {stats:?}"
         );
+        // The first decision's close rebuilds the slot; the second opens the
+        // breaker, and its close makes none.
+        if seed == 1 && !the_close_rebuilt(CASE, &plugin, off_the_cpu, made) {
+            return false;
+        }
     }
     let stats = plugin.stats();
     assert_eq!(
@@ -316,6 +335,7 @@ fn a_score_the_host_held_that_then_traps_is_the_plugins_failure_and_no_stall() {
             "a decision's thread was off the CPU past the case's own hold",
         );
     }
+    true
 }
 
 /// One decision of a plugin at the slow calibration whose score the host
@@ -769,8 +789,7 @@ fn a_hold_short_of_late_on_an_armed_thread_is_no_slow_sample() {
 /// read alone: past half the budget by the time the score took, nowhere
 /// near it by its fuel. It is counted with the unread calls and arms the
 /// thread, and the sixty-three after it are read as the armed window's are:
-/// the ring holds one slow sample and opens nothing. Before that rule all
-/// sixty-four read slow and the window opened at its first read. A guest
+/// the ring holds one slow sample and opens nothing. A guest
 /// slow by itself is slow by those readings and opens all the same (the
 /// case of the guest slow in what fuel does not price). That the breaker
 /// stays shut is asserted under the armed case's witness. A window whose
@@ -873,8 +892,7 @@ fn an_arming_at_a_close_lasts_the_rings_length_and_no_longer() {
 /// score is a sample slow by time nothing read alone: it is counted with
 /// the unread calls and arms the thread, and the thirty-two after it are
 /// read, so the held scorer's window holds one slow sample and reads no
-/// slow median. Before that rule thirty-three of the sixty-four read slow
-/// and its own window opened it. A held decision leaves the spinner three
+/// slow median. A held decision leaves the spinner three
 /// tenths of the budget, a sample under half, so the spinner's first window
 /// reads no slow median either and its second opens it: the case decides
 /// until that opening. That the held scorer stays shut, and that the unread
@@ -1131,11 +1149,15 @@ fn least_ticker_wait_since(
 
 /// The most a thread can have had outside the kernel of `had`, its CPU
 /// time over a span in which `/proc` counted `outside` ticks outside the
-/// kernel and `inside` ticks inside it. The two counts are whole ticks: the
-/// time outside is under one tick more than its count, and the time inside
-/// over one tick less. So it is `had` in the proportion of one tick more
-/// outside to the two counts' sum, which needs no tick's length, and all of
-/// `had` where no tick was counted inside the kernel.
+/// kernel and `inside` ticks inside it. The two counts are whole ticks,
+/// where the host counts each time by itself: the time outside is then
+/// under one tick more than its count, and the time inside over one tick
+/// less. So it is `had` in the proportion of one tick more outside to the
+/// two counts' sum, which needs no tick's length, and all of `had` where no
+/// tick was counted inside the kernel. A host that splits a thread's whole
+/// time by the side each of its timer ticks found the thread on gives an
+/// estimate of the two, and this is then no bound: over a few ticks it can
+/// read under what the thread had outside the kernel.
 fn outside_the_kernel_at_most(
     had: std::time::Duration,
     (outside, inside): (u32, u32),

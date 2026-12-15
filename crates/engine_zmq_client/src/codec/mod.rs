@@ -156,7 +156,63 @@ pub fn add_request_capacity(prompt_tokens: usize) -> usize {
         .saturating_add(ADD_REQUEST_ROOM)
 }
 
+/// The longest payload the value fallback of a decode error renders. A longer
+/// one is named by its length alone and is not decoded a second time.
+const VALUE_FALLBACK_MAX_BYTES: usize = 512;
+
+/// The longest error text of a refused message. A longer text is cut at a
+/// character boundary and names its full length, so the words of the decoder
+/// stay small too, whatever the message holds.
+const DECODE_ERROR_MAX_BYTES: usize = 4096;
+
+/// The error text of a refused message: the words of the decoder, then the
+/// value fallback, cut to [`DECODE_ERROR_MAX_BYTES`].
+fn decode_error_message(error: impl fmt::Display, bytes: &[u8]) -> String {
+    let mut message = BoundedText::default();
+    // A write into a `BoundedText` never fails.
+    let _ = fmt::Write::write_fmt(
+        &mut message,
+        format_args!("{error}; value fallback: {}", decode_value_preview(bytes)),
+    );
+    message.finish()
+}
+
+/// Text kept up to [`DECODE_ERROR_MAX_BYTES`], cut at a character boundary;
+/// it counts every byte written so the cut text names its full length.
+#[derive(Default)]
+struct BoundedText {
+    text: String,
+    written: usize,
+}
+
+impl BoundedText {
+    fn finish(self) -> String {
+        if self.written > self.text.len() {
+            format!("{} <cut, {} bytes in all>", self.text, self.written)
+        } else {
+            self.text
+        }
+    }
+}
+
+impl fmt::Write for BoundedText {
+    fn write_str(&mut self, part: &str) -> fmt::Result {
+        if self.written == self.text.len() {
+            let mut end = part.len().min(DECODE_ERROR_MAX_BYTES - self.text.len());
+            while !part.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.text.push_str(&part[..end]);
+        }
+        self.written = self.written.saturating_add(part.len());
+        Ok(())
+    }
+}
+
 fn decode_value_preview(bytes: &[u8]) -> String {
+    if bytes.len() > VALUE_FALLBACK_MAX_BYTES {
+        return format!("<{} bytes, not rendered>", bytes.len());
+    }
     match decode_value(bytes) {
         Ok(value) => format!("{value}"),
         Err(error) => format!("<value decode failed: {error}>"),
@@ -175,7 +231,7 @@ where
     seed.deserialize(&mut deserializer)
         .map_err(|error| Error::Decode {
             target_type: type_name::<S::Value>(),
-            message: format!("{error}; value fallback: {}", decode_value_preview(bytes)),
+            message: decode_error_message(error, bytes),
         })
 }
 
@@ -187,7 +243,7 @@ where
 {
     rmp_serde::from_slice(bytes).map_err(|error| Error::Decode {
         target_type: type_name::<T>(),
-        message: format!("{error}; value fallback: {}", decode_value_preview(bytes)),
+        message: decode_error_message(error, bytes),
     })
 }
 
@@ -223,6 +279,50 @@ mod tests {
             rendered.contains("READY"),
             "missing value fallback: {rendered}"
         );
+    }
+
+    #[test]
+    fn the_value_fallback_names_a_long_payload_by_its_length() {
+        let mut payload = vec![0xdd];
+        payload.extend_from_slice(&(1u32 << 20).to_be_bytes());
+        payload.resize(payload.len() + (1 << 20), 0xc0);
+        let rendered = decode_msgpack::<u64>(&payload).unwrap_err().to_string();
+        assert!(
+            rendered.len() < 1024,
+            "the error text holds {} characters",
+            rendered.len()
+        );
+        assert!(
+            rendered.contains(&format!("<{} bytes, not rendered>", payload.len())),
+            "missing payload length: {rendered}"
+        );
+    }
+
+    #[test]
+    fn the_whole_decode_error_text_is_cut_and_names_its_length() {
+        let refused = "a".repeat(1 << 20);
+        let payload = rmp_serde::to_vec(&refused).unwrap();
+        let texts = [
+            decode_msgpack::<Vec<u64>>(&payload)
+                .unwrap_err()
+                .to_string(),
+            decode_msgpack_seed(&payload, PhantomData::<Vec<u64>>)
+                .unwrap_err()
+                .to_string(),
+        ];
+        for rendered in texts {
+            assert!(
+                rendered.len() < 8 * 1024,
+                "the error text holds {} characters",
+                rendered.len()
+            );
+            let named: usize = rendered
+                .rsplit_once("<cut, ")
+                .and_then(|(_, tail)| tail.strip_suffix(" bytes in all>"))
+                .and_then(|length| length.parse().ok())
+                .unwrap_or_else(|| panic!("missing full length: {rendered}"));
+            assert!(named > refused.len(), "the full length reads {named}");
+        }
     }
 
     #[test]

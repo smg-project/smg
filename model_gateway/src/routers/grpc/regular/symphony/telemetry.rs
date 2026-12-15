@@ -73,12 +73,6 @@
 //!
 //! And, before any output, what did not reach a table at all:
 //!
-//! - `fallback`: a request Symphony was configured for (the gateway's flag, or the request's
-//!   header) that the legacy parsers read instead of a table, by the reason the seam names
-//!   ([`Fallback`]): no table for the model, a reasoning name alone, a legacy tool-call name,
-//!   or `passthrough`; counted once per request where the assignment is decided (`assign`),
-//!   under the table `none`. The response's `x-smg-parser` header says `legacy` for the same
-//!   request; the counter says how often, and why, across a deployment.
 //!
 //! And, after an output was read, what the response could not carry:
 //!
@@ -105,8 +99,7 @@
 //! access to it; the undeclared name on the `unknown_tool` line is the one exception, an
 //! identifier where a declared name was expected. Suppressed calls are counted and write no line,
 //! and so are the calls a request forbade (`tool_choice: none`), which the reader drops whole.
-//! A request the legacy parsers read under Symphony records one counter increment, through a key
-//! built once per reason and table, and nothing where a table reads. A refused message records
+//! A refused message records
 //! one, through the table's key built once.
 
 use std::{
@@ -125,8 +118,6 @@ use smg_external_router::metrics::handles::keep_handles;
 use symphony::{formats::Table, DropReason, Event, FinishReason, MalformedReason};
 use tracing::{debug, warn, Span};
 
-use super::names::Fallback;
-
 /// Outputs read to their end, by `table` and `outcome` (`clean`, `malformed`, `failed`,
 /// `empty`, `unknown_tool`, `panicked`).
 pub(crate) const OUTPUTS: &str = "smg_symphony_outputs_total";
@@ -143,9 +134,6 @@ pub(crate) const CALLS_SUPPRESSED: &str = "smg_symphony_calls_suppressed_total";
 /// `required`. The list may be the gateway's own: the final turn of a Responses tool loop allows
 /// the request's own tools alone, so a server tool's call written on it counts here too.
 pub(crate) const CALLS_FORBIDDEN: &str = "smg_symphony_calls_forbidden_total";
-/// Requests Symphony was configured for that the legacy parsers read, by `reason`, under the
-/// table `none` ([`record_fallback`]).
-pub(crate) const FALLBACK: &str = "smg_symphony_fallback_total";
 /// Whole Messages responses refused after the output was read (counted under its own outcome),
 /// by `table` and `reason` ([`record_refused`]): `tool_use_input`, a `tool_use` block that cannot
 /// carry the arguments the model wrote.
@@ -160,14 +148,14 @@ pub(crate) const TEMPLATE: &str = "response_template";
 /// The `table` label of a format that is neither a registry table's nor the template's: a format
 /// built by hand.
 const OTHER_TABLE: &str = "other";
-/// The `table` label of a request no table reads ([`FALLBACK`]).
+/// The trace label for a parsing panic that had no assigned table.
 const NO_TABLE: &str = "none";
 
 /// The `reason` labels, in the order of [`Tally::reasons`]: every reason the crate names
 /// (`MalformedReason`, in its order, each under the crate's own spelling of it), so a dashboard
 /// tells a stray tag from a call written in the wrong syntax without the sampled line, and
 /// `other` for a reason this build does not know (the crate's enum is non-exhaustive).
-const REASONS: [&str; 31] = [
+const REASONS: [&str; 33] = [
     "unterminated_region",
     "invalid_arguments",
     "unknown_tool",
@@ -198,6 +186,8 @@ const REASONS: [&str; 31] = [
     "marker_out_of_place",
     "open_at_the_stop",
     "open_at_the_marker",
+    "open_at_a_siblings_tag",
+    "stray_closing_tag",
     "other",
 ];
 /// The place of `other` in [`REASONS`]: a reason the match below does not know.
@@ -210,14 +200,6 @@ const OUTCOMES: [&str; 6] = [
     "empty",
     "unknown_tool",
     "panicked",
-];
-/// The `reason` labels of [`FALLBACK`], in the order of [`fallback_index`]: the four decisions
-/// that leave a model to the legacy parsers.
-const FALLBACK_REASONS: [&str; 4] = [
-    "no_table",
-    "reasoning_name_only",
-    "legacy_tool_name",
-    "passthrough",
 ];
 /// The `reason` label of [`REFUSED`]: the one refusal the Messages fold names.
 const REFUSED_TOOL_USE_INPUT: &str = "tool_use_input";
@@ -281,6 +263,8 @@ fn reason_index(why: MalformedReason) -> usize {
         MalformedReason::MarkerOutOfPlace => 27,
         MalformedReason::OpenAtTheStop => 28,
         MalformedReason::OpenAtTheMarker => 29,
+        MalformedReason::OpenAtASiblingsTag => 30,
+        MalformedReason::StrayClosingTag => 31,
         _ => OTHER_REASON,
     }
 }
@@ -304,24 +288,16 @@ pub(crate) fn reason_label(why: MalformedReason) -> &'static str {
     REASONS[reason_index(why)]
 }
 
-/// The engine's finish as the line spells it, the public API's words.
+/// The engine's finish as the line spells it, the public API's words: a stop sequence, which
+/// the reader takes as another finish spelled `stop` (`reader::engine_finish`), is `stop`.
 fn finish_label(reason: &FinishReason) -> &'static str {
     match reason {
         FinishReason::Stop => "stop",
+        FinishReason::Other(other) if other == "stop" => "stop",
         FinishReason::Length => "length",
         FinishReason::ToolCalls => "tool_calls",
         FinishReason::Abort => "abort",
         FinishReason::Other(_) => "other",
-    }
-}
-
-/// The place of a fallback's `reason` label in [`FALLBACK_REASONS`].
-fn fallback_index(why: Fallback) -> usize {
-    match why {
-        Fallback::NoTable => 0,
-        Fallback::ReasoningNameOnly => 1,
-        Fallback::LegacyToolName => 2,
-        Fallback::Passthrough => 3,
     }
 }
 
@@ -982,12 +958,6 @@ pub(crate) fn record_panicked(table: &'static str) {
     increment(&series(table).outputs[PANICKED], 1);
 }
 
-/// Records a request Symphony was configured for that the legacy parsers read, for `why`, under
-/// the table `none`: no table reads it. One increment through a key built once, no allocation.
-pub(crate) fn record_fallback(why: Fallback) {
-    increment(&series(NO_TABLE).fallback[fallback_index(why)], 1);
-}
-
 /// Publishes the series of the table labelled `table` at zero, so a dashboard or an alert finds
 /// `failed`, `malformed` and the rest before the first such output instead of no series at all:
 /// the outcomes, the malformed reasons, the suppressed calls, the forbidden calls, the refusal,
@@ -1009,15 +979,6 @@ pub(crate) fn init_table_series(table: &'static str) {
     let _ = metrics::with_recorder(|recorder| {
         recorder.register_histogram(&series.malformed_bytes, &METADATA)
     });
-}
-
-/// Publishes at zero the series of the requests no table reads ([`FALLBACK`] under `none`): the
-/// four decisions that leave a model to the legacy parsers are known before any worker registers.
-/// Called once the recorder is installed, under `--parser symphony`.
-pub(crate) fn init_startup_series() {
-    for key in &series(NO_TABLE).fallback {
-        publish(key);
-    }
 }
 
 /// The counter under `key`, at zero if it did not exist: `absolute(0)` never lowers a counter.
@@ -1076,9 +1037,6 @@ struct Series {
     malformed_bytes: Key,
     calls_suppressed: Key,
     calls_forbidden: Key,
-    /// [`FALLBACK`] by reason, in the order of [`FALLBACK_REASONS`]: the series of `none`, the
-    /// one table label the reasons count under.
-    fallback: [Key; FALLBACK_REASONS.len()],
     /// [`REFUSED`] under its one reason.
     refused: Key,
     /// The buckets of the lines on malformed outputs, one per reason of the output's first run,
@@ -1113,7 +1071,6 @@ impl Series {
             malformed_bytes: key(MALFORMED_BYTES, &[]),
             calls_suppressed: key(CALLS_SUPPRESSED, &[]),
             calls_forbidden: key(CALLS_FORBIDDEN, &[]),
-            fallback: FALLBACK_REASONS.map(|reason| key(FALLBACK, &[("reason", reason)])),
             refused: key(REFUSED, &[("reason", REFUSED_TOOL_USE_INPUT)]),
             malformed_lines: std::array::from_fn(|_| Sampler::new()),
             empty_lines: Sampler::new(),
@@ -1122,9 +1079,35 @@ impl Series {
     }
 }
 
-/// Every table's series: the registry's tables in their order, then the template's format,
-/// then the rest ([`OTHER_TABLE`]), then the series of a request no table reads ([`NO_TABLE`]).
-static SERIES: OnceLock<Vec<Series>> = OnceLock::new();
+/// Series for the registry's tables in order, followed by the template and other formats.
+static SERIES: SeriesSlots = SeriesSlots::new();
+
+/// One series per label [`build_series`] names.
+const SERIES_COUNT: usize = Table::ALL.len() + 2;
+
+/// A gateway builds each series when first needed by a format it serves.
+struct SeriesSlots([OnceLock<Box<Series>>; SERIES_COUNT]);
+
+impl SeriesSlots {
+    const fn new() -> Self {
+        Self([const { OnceLock::new() }; SERIES_COUNT])
+    }
+
+    /// The series at `index`, where [`series_index`] places its label, built on the first read.
+    fn get(&self, index: usize) -> &Series {
+        self.0[index].get_or_init(|| Box::new(build_series(index)))
+    }
+}
+
+/// Build the series for the label at the index assigned by [`series_index`].
+fn build_series(index: usize) -> Series {
+    let label = match Table::ALL.get(index) {
+        Some(table) => table.name(),
+        None if index == Table::ALL.len() => TEMPLATE,
+        None => OTHER_TABLE,
+    };
+    Series::new(label)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1136,26 +1119,12 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// The label of every series, in the order of [`SERIES`]: the registry's tables, then the
-/// template's format, the rest ([`OTHER_TABLE`]) and the request no table reads ([`NO_TABLE`]).
-fn series_labels() -> impl Iterator<Item = &'static str> {
-    Table::ALL
-        .iter()
-        .map(|table| table.name())
-        .chain([TEMPLATE, OTHER_TABLE, NO_TABLE])
-}
-
-/// Where the series of the table labelled `table` stands in [`SERIES`]: a name that is no
-/// table's, the template's or the no-table label stands with the rest.
+/// Find the slot for a format label. Unregistered formats share [`OTHER_TABLE`].
 fn series_index(table: &'static str) -> usize {
     Table::ALL
         .iter()
         .position(|candidate| candidate.name() == table)
-        .unwrap_or_else(|| match table {
-            TEMPLATE => Table::ALL.len(),
-            NO_TABLE => Table::ALL.len() + 2,
-            _ => Table::ALL.len() + 1,
-        })
+        .unwrap_or_else(|| Table::ALL.len() + usize::from(table != TEMPLATE))
 }
 
 /// The series of the table labelled `table`: the thread's own while a test holds them
@@ -1165,16 +1134,13 @@ fn series(table: &'static str) -> &'static Series {
     #[cfg(test)]
     if let Some(own) = OWN_SERIES.with_borrow_mut(|own| {
         own.as_mut().map(|own| {
-            *own.entry(index).or_insert_with(|| {
-                let label = series_labels().nth(index).expect("a label per series");
-                Box::leak(Box::new(Series::new(label)))
-            })
+            *own.entry(index)
+                .or_insert_with(|| Box::leak(Box::new(build_series(index))))
         })
     }) {
         return own;
     }
-    let all = SERIES.get_or_init(|| series_labels().map(Series::new).collect());
-    &all[index]
+    SERIES.get(index)
 }
 
 /// For tests: the series this thread reads are its own until the guard drops, so the lines a

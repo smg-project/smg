@@ -31,8 +31,17 @@ pub(crate) struct MediaPlan {
     /// The rate the request states for sampling its video clips: the default
     /// of this plan's clips in the gateway's own pipeline, ahead of the
     /// model's. It is no part's own rate, so it decides nothing about where
-    /// the media is processed.
+    /// the media is processed. Any finite rate above zero is held; the two
+    /// readers say which placement takes one outside a part's range.
     request_video_fps: Option<f64>,
+    /// The count of frames the request states for sampling its video clips:
+    /// in the gateway's own pipeline it lowers the frame budget in force for
+    /// this plan's clips (the engine start's, else the family's own) under
+    /// [`llm_multimodal::FrameSampling::UpTo`], and changes nothing where it
+    /// is at or above that budget or under another placement. Like the rate
+    /// it is no part's own word; sixteen bits hold it, so the plan is no
+    /// larger with it.
+    request_video_frames: Option<NonZeroU16>,
     /// The long-side caps the request states for its image and video parts
     /// that name none (the image cap, then the clip cap), for the gateway's
     /// own pipeline. They are no part's own cap, so they decide nothing about
@@ -57,6 +66,7 @@ impl Default for MediaPlan {
             modalities: Vec::new(),
             counts: HashMap::new(),
             request_video_fps: None,
+            request_video_frames: None,
             request_long_sides: (None, None),
             language_model_reads_grids: true,
         }
@@ -93,15 +103,16 @@ impl MediaPlan {
         plan
     }
 
-    /// Carry what the request states for the gateway's own pipeline: `rate`,
-    /// the rate for sampling its video clips, read only for a plan that holds
-    /// a video part, and `caps`, the long-side caps for its image and video
-    /// parts that name none (the image cap, then the clip cap), read only for
-    /// a plan that holds an image or a video part. One pass over the plan's
-    /// modalities answers both; a cap that sixteen bits do not hold is none.
+    /// Carry what the request states for the gateway's own pipeline: `clips`,
+    /// the rate and then the count of frames for sampling its video clips,
+    /// read only for a plan that holds a video part, and `caps`, the
+    /// long-side caps for its image and video parts that name none (the image
+    /// cap, then the clip cap), read only for a plan that holds an image or a
+    /// video part. One pass over the plan's modalities answers both; a cap
+    /// that sixteen bits do not hold is none.
     pub(crate) fn with_request_words(
         mut self,
-        rate: impl FnOnce() -> Option<f64>,
+        clips: impl FnOnce() -> (Option<f64>, Option<NonZeroU16>),
         caps: impl FnOnce() -> (Option<u32>, Option<u32>),
     ) -> Self {
         let (mut image, mut video) = (false, false);
@@ -113,7 +124,7 @@ impl MediaPlan {
             }
         }
         if video {
-            self.request_video_fps = rate();
+            (self.request_video_fps, self.request_video_frames) = clips();
         }
         if image || video {
             let held = |cap: Option<u32>| NonZeroU16::new(u16::try_from(cap?).ok()?);
@@ -124,9 +135,26 @@ impl MediaPlan {
     }
 
     /// The rate the request states for sampling its video clips, if it
-    /// states one in range and the plan holds a clip.
+    /// states one in range and the plan holds a clip: the rate a clip can
+    /// carry as its own.
     pub(crate) fn request_video_fps(&self) -> Option<f64> {
         self.request_video_fps
+            .filter(|fps| llm_multimodal::sample_fps_in_range(*fps))
+    }
+
+    /// The rate the request states for its video clips whatever its size, if
+    /// it is finite and above zero and the plan holds a clip: what the
+    /// engine's default video loader reads, which holds a rate to no range
+    /// ([`llm_multimodal::FrameSampling::UpTo`]).
+    pub(crate) fn stated_video_fps(&self) -> Option<f64> {
+        self.request_video_fps
+    }
+
+    /// The count of frames the request states for sampling its video clips,
+    /// if it states one in range and the plan holds a clip.
+    pub(crate) fn request_video_frames(&self) -> Option<usize> {
+        self.request_video_frames
+            .map(|count| usize::from(count.get()))
     }
 
     /// The plan's items of `modality` per source (`url`, `data_url`,
@@ -192,11 +220,15 @@ impl MediaPlan {
 
     /// The plan's parts for the gateway's own pipeline. Where the model
     /// family sizes a part by a long-side cap (`sized_by_cap`), a part that
-    /// holds a cap and names none takes the cap the request states for its
-    /// modality: an image given by a URL or as base64 text the image cap, a
-    /// video given by a URL the clip cap. A part's own cap wins. Every other
-    /// part holds no cap and passes as it is: text, an image or a video
-    /// given as bytes, image embeddings and audio.
+    /// names neither `max_long_side_pixel` nor a non-default `detail` (`low` /
+    /// `high`) takes the cap the request states for its modality: an image
+    /// given by a URL or as base64 text takes the image cap, and a video given
+    /// by a URL takes the clip cap. Explicit `"auto"` / `"default"` is treated
+    /// as unset so clients that always send `"detail": "auto"` still inherit
+    /// request-level `mm_processor_kwargs`. Precedence is
+    /// `part.max_long_side_pixel > part.detail (low/high) > request_long_sides > default`.
+    /// Every other part holds no cap and passes as it is: text, an image or a
+    /// video given as bytes, image embeddings and audio.
     pub(crate) fn into_parts(mut self, sized_by_cap: bool) -> Vec<MediaContentPart> {
         let wide = |cap: Option<NonZeroU16>| cap.map(|cap| u32::from(cap.get()));
         let (image, video) = (
@@ -207,17 +239,32 @@ impl MediaPlan {
             for part in &mut self.parts {
                 match part {
                     MediaContentPart::ImageUrl {
+                        detail,
                         max_long_side_pixel,
                         ..
                     }
                     | MediaContentPart::ImageBase64 {
+                        detail,
                         max_long_side_pixel,
                         ..
-                    } => *max_long_side_pixel = max_long_side_pixel.or(image),
+                    } if !matches!(
+                        detail,
+                        Some(llm_multimodal::ImageDetail::Low | llm_multimodal::ImageDetail::High)
+                    ) =>
+                    {
+                        *max_long_side_pixel = max_long_side_pixel.or(image);
+                    }
                     MediaContentPart::VideoUrl {
+                        detail,
                         max_long_side_pixel,
                         ..
-                    } => *max_long_side_pixel = max_long_side_pixel.or(video),
+                    } if !matches!(
+                        detail,
+                        Some(llm_multimodal::ImageDetail::Low | llm_multimodal::ImageDetail::High)
+                    ) =>
+                    {
+                        *max_long_side_pixel = max_long_side_pixel.or(video);
+                    }
                     _ => {}
                 }
             }
@@ -227,6 +274,25 @@ impl MediaPlan {
 
     pub(crate) fn parts(&self) -> &[MediaContentPart] {
         &self.parts
+    }
+
+    /// Clear per-item `detail` overrides on every image and video part.
+    ///
+    /// Used when forwarding to a model whose spec ignores `detail` or to a
+    /// worker-only / audio-carrying model whose fleet cannot apply
+    /// `MediaRef.detail` and the router cannot preprocess the request either,
+    /// so the wire omits `detail` instead of triggering a worker refusal.
+    pub(crate) fn clear_detail(&mut self) {
+        for part in &mut self.parts {
+            match part {
+                MediaContentPart::ImageUrl { detail, .. }
+                | MediaContentPart::ImageBase64 { detail, .. }
+                | MediaContentPart::VideoUrl { detail, .. } => {
+                    *detail = None;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Record the spec's answer (see [`PlaceholderTokens::language_model_reads_grids`]).
@@ -290,6 +356,11 @@ pub(crate) struct PlaceholderTokens {
     /// (`ModelProcessorSpec::language_model_reads_grids`); `true` for a
     /// model without a spec.
     language_model_reads_grids: bool,
+    /// The spec's answer to whether the model's multimodal pipeline resizes
+    /// source media and applies per-item `detail` tiers
+    /// (`ModelProcessorSpec::resizes_source_images`); `false` for a model
+    /// without a spec or a family whose pipeline ignores `detail`.
+    resizes_source_images: bool,
 }
 
 /// Every field empty except `language_model_reads_grids`, which is `true`
@@ -302,6 +373,7 @@ impl Default for PlaceholderTokens {
             rendered_markers: Vec::new(),
             worker_only: false,
             language_model_reads_grids: true,
+            resizes_source_images: false,
         }
     }
 }
@@ -345,6 +417,19 @@ impl PlaceholderTokens {
     /// generated token. `true` when no spec answered.
     pub(crate) fn language_model_reads_grids(&self) -> bool {
         self.language_model_reads_grids
+    }
+
+    /// Record whether the model's spec resizes source media and applies
+    /// per-item `detail` tiers (`ModelProcessorSpec::resizes_source_images`).
+    pub(crate) fn set_resizes_source_images(&mut self, resizes: bool) {
+        self.resizes_source_images = resizes;
+    }
+
+    /// Whether the model's spec resizes source media and applies per-item
+    /// `detail` tiers (`false` when no spec answered or the family ignores
+    /// `detail`).
+    pub(crate) fn resizes_source_images(&self) -> bool {
+        self.resizes_source_images
     }
 
     /// Whether a vLLM worker can expand the rendered anchor for `modality`
@@ -565,6 +650,7 @@ async fn prepare_placeholder_tokens_with_env(
         })?;
     let mut placeholders = PlaceholderTokens::default();
     placeholders.set_language_model_reads_grids(spec.language_model_reads_grids());
+    placeholders.set_resizes_source_images(spec.resizes_source_images());
     for &modality in plan.modalities() {
         let token = spec
             .placeholder_token_for(&metadata, modality)

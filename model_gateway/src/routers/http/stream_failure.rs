@@ -14,7 +14,7 @@
 //! router-error families count it under one `error_type`, and one WARN names
 //! the worker, the route and the cause.
 
-use std::{error::Error as _, sync::Arc};
+use std::{error::Error as _, fmt::Write as _, sync::Arc};
 
 use axum::{http::StatusCode, response::Response};
 use bytes::Bytes;
@@ -102,15 +102,19 @@ pub(crate) fn cause(error: &reqwest::Error) -> String {
     let mut text = error.to_string();
     if let Some(url) = error.url() {
         // reqwest's Display ends with the URL, after the kind's words.
-        let suffix = format!(" for url ({url})");
-        if text.ends_with(&suffix) {
-            text.truncate(text.len() - suffix.len());
+        let kept = text
+            .strip_suffix(')')
+            .and_then(|rest| rest.strip_suffix(url.as_str()))
+            .and_then(|rest| rest.strip_suffix(" for url ("))
+            .map(str::len);
+        if let Some(len) = kept {
+            text.truncate(len);
         }
     }
     let mut source = error.source();
     while let Some(inner) = source {
-        text.push_str(": ");
-        text.push_str(&inner.to_string());
+        // Each error of the chain is written into the text itself.
+        let _ = write!(text, ": {inner}");
         source = inner.source();
     }
     text
@@ -173,6 +177,11 @@ impl RelaySource {
     /// The worker the response is read from.
     pub(crate) fn worker(&self) -> &dyn Worker {
         self.worker.as_ref()
+    }
+
+    /// The route the response answers: its API shapes the answer's usage.
+    pub(crate) fn route(&self) -> &'static str {
+        self.route
     }
 
     /// Log and count `cut`, the upstream body error that ended the response

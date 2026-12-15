@@ -25,7 +25,8 @@ fn prefill_reads_the_index() -> AppliedSpec {
             "decode": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
           },
           "bindings": [
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
+            { "match": { "model": "pd/*" }, "plan": "pd-pair",
+              "profile": { "prefill": "prefill", "decode": "decode" } },
             { "match": { "model": "*" }, "profile": "default" }
           ]
         }"#;
@@ -68,7 +69,7 @@ pub(crate) fn check_event_signal(open: impl Fn() -> (Arc<MemoryStore>, Box<dyn R
             found.clone()
         })
         .expect("registered");
-        let row = store.by_key(URL).expect("the found row");
+        let row = door.read_under(URL).expect("the found row");
         assert_eq!(
             row.facts.signals.events, asked,
             "{model} {role:?} {wire_modes:?}"
@@ -83,7 +84,7 @@ pub(crate) fn check_event_signal(open: impl Fn() -> (Arc<MemoryStore>, Box<dyn R
             .expect("the second generation");
         door.found_one(&Registrant::Control, URL, &|_| found.clone())
             .expect("laid again");
-        let row = store.by_key(URL).expect("the row laid again");
+        let row = door.read_under(URL).expect("the row laid again");
         assert_eq!(
             row.facts.signals.events,
             wire_modes == WireModes::GRPC,
@@ -104,7 +105,7 @@ pub(crate) fn check_expectations(open: Open) {
     let unstated = |_: Option<&WorkerFacts>| -> WorkerFacts { panic!("no fact is stated") };
 
     let added = door.found_one_over(&control, Precondition::Absent, URL, &|_| stated());
-    let row = store.by_key(URL).expect("the added row");
+    let row = door.read_under(URL).expect("the added row");
     assert_eq!(added, Ok(MembershipWriteOutcome::Registered(row.id)));
     let epoch = store.epoch();
     for maker in [&control, &pool] {
@@ -142,7 +143,7 @@ pub(crate) fn check_expectations(open: Open) {
     );
 
     // Other models are the URL's next life, as under an upsert.
-    let moved = store.by_key(URL).expect("the relabelled row");
+    let moved = door.read_under(URL).expect("the relabelled row");
     let other = |_: Option<&WorkerFacts>| WorkerFacts {
         models: vec!["other".to_owned()],
         ..stated()
@@ -153,7 +154,7 @@ pub(crate) fn check_expectations(open: Open) {
         URL,
         &other,
     );
-    let next = store.by_key(URL).expect("the next life");
+    let next = door.read_under(URL).expect("the next life");
     assert_eq!(
         wrote,
         Ok(MembershipWriteOutcome::Another {
@@ -178,7 +179,7 @@ pub(crate) fn check_expectations(open: Open) {
         Err(MembershipWriteRefused::NotRegistrant(_))
     ));
     assert_eq!(
-        store.by_key(URL).map(|row| (row.id, row.status)),
+        door.read_under(URL).map(|row| (row.id, row.status)),
         Some((next.id, WorkerStatus::Draining))
     );
 
@@ -191,7 +192,7 @@ pub(crate) fn check_expectations(open: Open) {
         door.found_one_over(&control, Precondition::AtRevision(seen), URL, &unstated),
         Err(MembershipWriteRefused::Absent)
     );
-    assert_eq!(store.by_key(URL), None);
+    assert_eq!(door.read_under(URL), None);
 
     // The second of two ranks stands with another label: the add
     // writes neither. Both ranks are registered at the door and the
@@ -203,7 +204,7 @@ pub(crate) fn check_expectations(open: Open) {
         ..two[1].clone()
     };
     find_rows(&*door, &control, &[two[0].clone(), gold]).expect("two ranks");
-    let first = store.by_key(&two[0].key).expect("rank zero");
+    let first = door.read_under(&two[0].key).expect("rank zero");
     door.gone(Remover::Registrant(&control), &two[0].key, standing(&first))
         .expect("rank zero removed");
     let epoch = store.epoch();
@@ -227,7 +228,7 @@ pub(crate) fn check_expectations(open: Open) {
     ));
     let epoch = store.epoch();
     assert_eq!(add(&[stated()]), Err(MembershipWriteRefused::Stands));
-    let rank = store.by_key(&two[0].key).expect("rank zero");
+    let rank = door.read_under(&two[0].key).expect("rank zero");
     assert!(matches!(
         find_rows_over(
             &*door,

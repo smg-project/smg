@@ -31,7 +31,7 @@ async fn a_fixed_chat_request_builds_the_pinned_plan_and_stamp() {
     let mut ctx =
         RequestContext::for_chat(Arc::clone(&chat), None, MODEL.to_string(), components());
     ctx.state.clients = Some(ClientSelection::Single { client });
-    let (plan, stamp, reasoning_in_prefill) = build_chat_backed_plan(
+    let (plan, stamp) = build_chat_backed_plan(
         &mut ctx,
         &chat,
         ProviderProfile::for_model(MODEL),
@@ -43,6 +43,7 @@ async fn a_fixed_chat_request_builds_the_pinned_plan_and_stamp() {
         FormatSetAside::default(),
         None,
         false,
+        Vec::new(),
         "chatcmpl-",
         PlanSettings {
             inject_pd_metadata: false,
@@ -53,7 +54,6 @@ async fn a_fixed_chat_request_builds_the_pinned_plan_and_stamp() {
     .map_err(|refusal| refusal.status())
     .expect("built");
     engine.abort();
-    assert!(!reasoning_in_prefill);
     assert_fixed_request_plan(&plan, &stamp, "chatcmpl-");
 }
 
@@ -112,6 +112,56 @@ async fn the_spec_carries_the_image_tokens_the_intermediate_holds() {
     }
 }
 
+/// The word of the table that reads the response reaches the spec through
+/// the assignment: with no tool declared, the spec holds a tool list under
+/// a kept table that reads a call without tools and none under a table
+/// that does not.
+#[tokio::test]
+async fn the_spec_scans_for_calls_by_the_word_of_the_kept_table() {
+    let reads = Arc::new(::symphony::formats::gpt_oss());
+    let plain = ::symphony::formats::Table::named("qwen3")
+        .expect("a table of the registry")
+        .shared();
+    for (table, scans) in [(reads, true), (plain, false)] {
+        let (client, engine) = mock_backend_client(MODEL).await;
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": MODEL, "max_tokens": 7,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("a chat request"),
+        );
+        let mut ctx =
+            RequestContext::for_chat(Arc::clone(&chat), None, MODEL.to_string(), components());
+        ctx.state.clients = Some(ClientSelection::Single { client });
+        ctx.state.reading = Some(symphony::Reading(table, false));
+        ctx.state.preparation = Some(PreparationOutput::Chat {
+            token_ids: vec![1, 2, 3],
+            processed_messages: ProcessedMessages {
+                text: "<prompt>".to_string(),
+                unbilled_prompt_tokens: 0,
+                continued_final_message: false,
+                generation_prompt: true,
+            },
+            tool_constraints: Ok(symphony::Prepared::None),
+        });
+        let stage = ChatRequestBuildingStage::new(PlanSettings {
+            inject_pd_metadata: false,
+            plan_kind: ExecutionPlanKind::Single,
+        });
+        let built = stage
+            .build_plan(&mut ctx)
+            .await
+            .map_err(|refusal| refusal.status())
+            .expect("built");
+        engine.abort();
+        let ResponseSpec::Chat(spec) = built.spec else {
+            panic!("a chat spec");
+        };
+        assert_eq!(spec.tools.is_some(), scans);
+    }
+}
+
 /// The set-aside reaches the builder through the shared sequence: the
 /// mock engine's wire reads a JSON `response_format` as the constraint
 /// when no tag is handed, and the same request builds a plan with no
@@ -143,7 +193,7 @@ async fn a_response_format_set_aside_is_not_read_on_the_way_to_the_engine() {
         ctx.state.clients = Some(ClientSelection::Single {
             client: client.clone(),
         });
-        let (plan, _, _) = build_chat_backed_plan(
+        let (plan, _) = build_chat_backed_plan(
             &mut ctx,
             &chat,
             ProviderProfile::for_model(MODEL),
@@ -155,6 +205,7 @@ async fn a_response_format_set_aside_is_not_read_on_the_way_to_the_engine() {
             set_aside,
             None,
             false,
+            Vec::new(),
             "chatcmpl-",
             PlanSettings {
                 inject_pd_metadata: false,
@@ -194,26 +245,14 @@ fn the_set_aside_follows_what_the_constraint_answers() {
         response_format,
         grammar,
     };
+    assert_eq!(set_aside_for(true, Some(&tag), false), aside(true, false));
+    assert_eq!(set_aside_for(true, Some(&tag), true), aside(true, true));
+    assert_eq!(set_aside_for(false, None, true), aside(true, true));
+
+    assert_eq!(set_aside_for(false, Some(&tag), false), aside(false, false));
     assert_eq!(
-        set_aside_for(true, true, Some(&tag), false),
-        aside(true, false)
-    );
-    assert_eq!(
-        set_aside_for(true, true, Some(&tag), true),
-        aside(true, true)
-    );
-    assert_eq!(set_aside_for(false, false, None, true), aside(true, true));
-    assert_eq!(
-        set_aside_for(false, true, Some(&tag), false),
+        set_aside_for(true, Some(&schema), false),
         aside(false, false)
     );
-    assert_eq!(
-        set_aside_for(true, false, Some(&tag), false),
-        aside(false, false)
-    );
-    assert_eq!(
-        set_aside_for(true, true, Some(&schema), false),
-        aside(false, false)
-    );
-    assert_eq!(set_aside_for(true, true, None, false), aside(false, false));
+    assert_eq!(set_aside_for(true, None, false), aside(false, false));
 }

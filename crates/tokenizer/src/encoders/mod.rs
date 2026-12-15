@@ -171,6 +171,9 @@ impl TemplateAnswers<'_> {
     }
 
     pub(crate) fn thinking_key_name(&self) -> Option<ThinkingKeyName> {
+        if let Some(renderer) = self.template.python_chat_renderer() {
+            return renderer.thinking_key();
+        }
         self.profile.map_or_else(
             || self.template.thinking_key_name(),
             |profile| profile.thinking_key_name,
@@ -217,6 +220,13 @@ impl TemplateAnswers<'_> {
         &self,
         media_handling: MediaHandling,
     ) -> RendererCapabilities {
+        if let Some(renderer) = self.template.python_chat_renderer() {
+            return RendererCapabilities {
+                media_handling: MediaHandling::TextOnly,
+                native_assistant_continuation: renderer.declares("continue_final_message"),
+                ..RendererCapabilities::default()
+            };
+        }
         self.profile.map_or_else(
             || RendererCapabilities {
                 media_handling,
@@ -244,6 +254,9 @@ impl TemplateAnswers<'_> {
     /// from them), so every name is read under a profile; the Jinja template
     /// answers for itself otherwise.
     pub(crate) fn template_reads(&self, name: &str) -> bool {
+        if let Some(renderer) = self.template.python_chat_renderer() {
+            return renderer.declares(name);
+        }
         self.profile.is_some() || self.template.reads(name)
     }
 }

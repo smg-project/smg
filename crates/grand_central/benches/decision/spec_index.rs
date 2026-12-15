@@ -1,22 +1,11 @@
-//! One validation of a policy spec by its `index:` keys: the overlap check
-//! reads each key once, so a row grows with the keys and not by their
-//! square. Ids: `engine/spec/validate_index/<keys>` at a thousand,
-//! four thousand and nine thousand keys. The last is a document under the
-//! size a spec document may have, 128 KiB (`MAX_DOCUMENT_BYTES`, the bound of
-//! every document a source hands the controller), at the 13 to 14 bytes a
-//! key this one writes.
+//! The index overlap check reads each key once. Validation should scale linearly with
+//! the number of keys here. At 13–14 bytes per key, even 9,000 fit the 128 KiB limit.
 //!
-//! A bench target of its own: no pull-request gate reads it, and a row
-//! added to the gated `decision` binary would move that binary
-//! (`.github/bench-gates/grand-central-engine.toml`).
+//! With `in-process`, time validation and apply after growing a supplied spec by one
+//! profile per generation or adding one labelled model per generation as a gateway does.
+//! The labelled case builds each profile's stages and compares them with the current ones.
 //!
-//! Under the feature `in-process`, one apply on a running engine whose
-//! document grew to its size by one profile a generation, as a supplied
-//! spec may. Ids:
-//! `engine/spec/apply_grown/<profiles>` at ten, a hundred and a thousand
-//! profiles. A row is the check of the document and its apply: the engine
-//! keeps every profile, each made under a generation of its own, and holds
-//! nothing for an earlier generation.
+//! No pull request gate runs this target. Adding rows to `decision` can affect its timings.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a document that fails to parse is a bug the unit tests catch"
@@ -27,13 +16,11 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use smg_grand_central::document::PolicySpec;
 
-/// The size a spec document may have, in bytes: the controller's
-/// `MAX_DOCUMENT_BYTES`, private to the crate, so written again here. A case
-/// of the controller's generations pins the number by the refusal's words.
+/// Must match the controller's `MAX_DOCUMENT_BYTES`, available with the `operator` feature.
+/// The document manager test checks the byte limit in the refusal message.
 const FILE_BOUND: usize = 128 << 10;
 
-/// A document of `entries` index keys, a `prefix*` and a `*suffix` by turns
-/// of two literal lengths, so no two overlap; with the bytes it writes.
+/// Use different literal lengths for prefixes and suffixes to avoid an overlap rejection.
 fn indexed(entries: usize) -> (PolicySpec, usize) {
     let keys: Vec<String> = (0..entries)
         .map(|n| {
@@ -70,11 +57,9 @@ fn spec_validate_index(c: &mut Criterion) {
     group.finish();
 }
 
-/// The `round_robin` preset's document under `generation`, with `profiles`
-/// profiles in all: the preset's own and a copy of it for each further one,
-/// bound to a model of its own.
 #[cfg(feature = "in-process")]
 fn grown(profiles: usize, generation: u64) -> PolicySpec {
+    use smg_grand_central::document::ProfileNames;
     let mut document = PolicySpec::preset("round_robin").expect("a preset's name");
     document.generation = generation;
     let own = document.profiles["round_robin"].clone();
@@ -84,45 +69,66 @@ fn grown(profiles: usize, generation: u64) -> PolicySpec {
         document.profiles.insert(name.clone(), own.clone());
         let mut bound = binding.clone();
         bound.matcher.model.clone_from(&name);
-        bound.profile = Some(name);
+        bound.profile = Some(ProfileNames::One(name));
         document.bindings.insert(0, bound);
     }
     document
 }
 
-/// One apply on an engine whose document grew to its size by one profile
-/// a generation. The apply keeps every profile, each made under a
-/// generation of its own.
+/// The default main policy is `random`. Each labelled model gets its own round-robin profile.
 #[cfg(feature = "in-process")]
-fn spec_apply_grown(c: &mut Criterion) {
+fn labelled(models: usize, generation: u64) -> PolicySpec {
+    use smg_grand_central::document::RoutingSettings;
+    let labels = (0..models)
+        .map(|n| (format!("model-{n:04}"), "round_robin".to_owned()))
+        .collect();
+    let settings = RoutingSettings::default();
+    let document = settings.policy_document_with_labels(&labels);
+    let mut document = document.expect("the labelled document builds");
+    document.generation = generation;
+    document
+}
+
+/// Build inside the row so excluded rows skip setup. The initial profiles share a
+/// generation. Each addition has its own. Timed applies retain every profile without
+/// keeping earlier spec generations.
+#[cfg(feature = "in-process")]
+fn apply_row(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    id: &str,
+    size: usize,
+    sized: fn(usize, u64) -> PolicySpec,
+) {
     use smg_grand_central::{document::AppliedSpec, engine::InProcess};
-    let mut group = c.benchmark_group("engine/spec");
-    group.sample_size(20);
-    for profiles in [10, 100, 1_000] {
-        let first = AppliedSpec::validate(&grown(1, 1)).expect("the document validates");
+    group.bench_with_input(BenchmarkId::new(id, size), &size, |b, &size| {
+        let first = AppliedSpec::validate(&sized(1, 1)).expect("the document validates");
         let engine = InProcess::new(first);
         let mut generation = 1;
-        for count in 2..=profiles {
+        for count in 2..=size {
             generation += 1;
-            let next = AppliedSpec::validate(&grown(count, generation));
+            let next = AppliedSpec::validate(&sized(count, generation));
             engine
                 .apply(next.expect("the document validates"))
                 .expect("a later generation");
         }
-        let mut document = grown(profiles, generation);
-        group.bench_with_input(
-            BenchmarkId::new("apply_grown", profiles),
-            &profiles,
-            |b, _| {
-                b.iter(|| {
-                    document.generation += 1;
-                    let next = AppliedSpec::validate(black_box(&document));
-                    engine
-                        .apply(next.expect("the document validates"))
-                        .expect("a later generation");
-                });
-            },
-        );
+        let mut document = sized(size, generation);
+        b.iter(|| {
+            document.generation += 1;
+            let next = AppliedSpec::validate(black_box(&document));
+            engine
+                .apply(next.expect("the document validates"))
+                .expect("a later generation");
+        });
+    });
+}
+
+#[cfg(feature = "in-process")]
+fn spec_apply_grown(c: &mut Criterion) {
+    let mut group = c.benchmark_group("engine/spec");
+    group.sample_size(20);
+    for size in [10, 100, 1_000] {
+        apply_row(&mut group, "apply_grown", size, grown);
+        apply_row(&mut group, "apply_labelled", size, labelled);
     }
     group.finish();
 }

@@ -1,8 +1,5 @@
-//! A `PolicyPlugin` served in the test's process: one server per test over a
-//! Unix socket in a directory of its own (or TCP under mutual TLS), on a
-//! runtime of its own so the test's thread stays the deciding thread. A test
-//! sets how the plugin answers ([`Script`]) between decisions and reads what
-//! it was sent ([`Seen`]).
+//! Each in-process `PolicyPlugin` has its own runtime so the test thread can make decisions.
+//! Change the [`Script`] between decisions and inspect received messages in [`Seen`].
 
 use std::{
     net::SocketAddr,
@@ -33,49 +30,43 @@ pub const SCORE: u32 = proto::Stage::Score as u32;
 pub const PICK: u32 = proto::Stage::Pick as u32;
 pub const ALL: u32 = FILTER | SCORE | PICK;
 
-/// What the plugin does with a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Behaviour {
-    /// The filter keeps the healthy rows, a score falls with the row's
-    /// in-flight count, the pick is the surviving row with the fewest in
-    /// flight; asked for the pick alone, the surviving row (a combined score
-    /// at or above zero) with the lowest combined score, which no native
-    /// picker would choose.
+    /// Filter for health, score lower as in-flight counts rise and pick the least busy survivor.
+    /// For pick alone, take the lowest nonnegative combined score to differ from the native picker.
     #[default]
     Honest,
-    /// The filter keeps row 0 alone and the pick is row 0: the most loaded
-    /// row of the tests' pools, which no built-in stage would leave.
+    /// Keep and pick only row 0, the busiest here. With all stages native, the least busy row wins.
     KeepFirst,
-    /// A score that rises with the row's in-flight count: the most loaded
-    /// row scores highest, the opposite of the built-in scorer.
+    /// More in-flight requests score higher, reversing the built-in scorer's preference.
     ScoreMostLoaded,
     /// Honest scores with a tie band in thousandths.
     ScoreBand(u16),
     /// Declines these stages for this reason and answers the rest.
     Decline { stages: u32, reason: i32 },
-    /// Answers with no field at all.
+    /// Send a reply with no stage answers.
     Unanswered,
-    /// Never answers.
+    /// Leave the stream open without replying to the frame.
     Silent,
-    /// A surviving position past the candidates.
+    /// Name the first position past the pool and omit the pick.
     SurvivorOutOfRange,
-    /// A surviving position named twice.
+    /// Repeat position 0 and omit the pick.
     SurvivorTwice,
     /// One score too few.
     ScoreCount,
-    /// A score that is not a number.
+    /// Replace only the first score with NaN, if present.
     ScoreNan,
-    /// A band that is not a number.
+    /// Pair honest scores with a NaN tie band.
     BandNan,
-    /// A band above one.
+    /// A finite tie band above the maximum of 1.
     BandAboveOne,
-    /// A band below zero.
+    /// A finite tie band below the minimum of 0.
     BandBelowZero,
-    /// A band with a named decline of the scorer.
+    /// Send a tie band even though the scorer declined as not applicable.
     BandWithScoreDecline,
-    /// A band without scores.
+    /// Send a tie band without scores or a decline.
     BandWithoutScores,
-    /// A pick outside the plugin's own survivors.
+    /// Keep row 0 alone but pick row 1.
     PickOutsideOwnSurvivors,
     /// Asked for the pick alone: a row the frame marked as dropped.
     PickDroppedRow,
@@ -83,12 +74,11 @@ pub enum Behaviour {
     PickFirst,
     /// Declines the filter and fills its field too.
     DeclinedAndAnswered,
-    /// Ends the response stream instead of answering.
+    /// End the response stream in place of a decision. See `Script::end_status`.
     EndStream,
 }
 
-/// A gate a hello's ack waits at until a case opens it: an order two
-/// streams settle in is the case's own, at any load.
+/// Hold hello acks so the test controls which stream settles first, even under load.
 #[derive(Clone, Debug)]
 pub struct Gate(Arc<Semaphore>);
 
@@ -105,36 +95,30 @@ impl Gate {
     }
 
     async fn opened(&self) {
-        // No permit is ever given: the wait ends when the gate is closed.
+        // Opening the gate closes the semaphore, waking waiters without granting permits.
         let _ = self.0.acquire().await;
     }
 }
 
-/// How the plugin answers; a test changes it between decisions.
 #[derive(Clone, Debug)]
 pub struct Script {
     pub behaviour: Behaviour,
-    /// Waits this long before an answer.
+    /// Delay before a decision reply or `EndStream`.
     pub delay: Duration,
-    /// Waits this long before the hello's ack.
+    /// Delay before the hello ack, followed by any wait on `hello_gate`.
     pub hello_delay: Duration,
-    /// When set: the hello's ack waits until the gate is opened.
     pub hello_gate: Option<Gate>,
-    /// The ack: `ok`, its error, the version it names and the stages it
-    /// claims.
     pub ack_ok: bool,
     pub ack_error: String,
     pub ack_protocol: u32,
     pub implements: u32,
     /// Counter increments every answer carries.
     pub counters: Vec<(u32, u64)>,
-    /// Keeps nothing it is sent: a bench's frames and events are millions.
+    /// Skip frames and events in `Seen` but keep hellos. Benchmarks can send millions of frames.
     pub forget: bool,
-    /// With `EndStream`: the status's words a `Decide` stream ends with,
-    /// when not empty; a clean end otherwise.
+    /// With `EndStream`, send this error on `Decide` if nonempty, else end cleanly.
     pub end_status: String,
-    /// When not empty: the `Observe` call is answered at its next message
-    /// with an Ack that carries these words.
+    /// If nonempty, return these words in the `Observe` Ack on the next message.
     pub observe_ack: String,
 }
 
@@ -157,16 +141,15 @@ impl Default for Script {
     }
 }
 
-/// What the plugin was sent.
 #[derive(Debug, Default)]
 pub struct Seen {
     pub hellos: Vec<proto::PluginHello>,
     pub frames: Vec<proto::PluginDecide>,
     pub observe_hellos: Vec<proto::PluginHello>,
     pub events: Vec<proto::LifecycleEvent>,
-    /// `Decide` streams whose request side ended.
+    /// `Decide` tasks that exit the loop, excluding the early return for `EndStream`.
     pub ended_streams: u32,
-    /// `Observe` calls answered with their Ack.
+    /// `Observe` calls acknowledged at end of input, excluding early error Acks.
     pub acked_observes: u32,
 }
 
@@ -188,7 +171,6 @@ fn healthy(c: &proto::Candidate) -> bool {
     c.health & (proto::HealthFlag::Healthy as u32) != 0
 }
 
-/// The honest answer to `frame`: each asked stage's own field.
 fn honest(frame: &proto::PluginDecide) -> proto::PluginDecision {
     let asked = frame.stages;
     let pick_only = !frame.scores_in.is_empty();
@@ -216,28 +198,29 @@ fn honest(frame: &proto::PluginDecide) -> proto::PluginDecision {
             .copied()
             .min_by_key(|i| frame.candidates[*i as usize].in_flight)
     };
-    proto::PluginDecision {
-        decision_id: frame.decision_id,
-        survivors: (asked & FILTER != 0).then_some(proto::Survivors {
-            positions: survivors,
-        }),
-        scores: if asked & SCORE != 0 {
-            frame
-                .candidates
-                .iter()
-                .map(|c| 1.0 / (1.0 + c.in_flight as f32))
-                .collect()
-        } else {
-            Vec::new()
-        },
-        pick: if asked & PICK != 0 { pick } else { None },
-        decline: None,
-        counters: Vec::new(),
-        tie_band: None,
-    }
+    let mut plugin_decision = proto::PluginDecision::default();
+    plugin_decision.decision_id = frame.decision_id;
+    plugin_decision.survivors = (asked & FILTER != 0).then_some({
+        let mut built = proto::Survivors::default();
+        built.positions = survivors;
+        built
+    });
+    plugin_decision.scores = if asked & SCORE != 0 {
+        frame
+            .candidates
+            .iter()
+            .map(|c| 1.0 / (1.0 + c.in_flight as f32))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    plugin_decision.pick = if asked & PICK != 0 { pick } else { None };
+    plugin_decision.decline = None;
+    plugin_decision.counters = Vec::new();
+    plugin_decision.tie_band = None;
+    plugin_decision
 }
 
-/// The scripted answer to `frame`; `None` for no answer at all.
 fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginDecision> {
     let count = frame.candidates.len() as u32;
     let mut out = honest(frame);
@@ -245,7 +228,11 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
         Behaviour::Honest => {}
         Behaviour::KeepFirst => {
             if out.survivors.is_some() {
-                out.survivors = Some(proto::Survivors { positions: vec![0] });
+                out.survivors = Some({
+                    let mut survivors = proto::Survivors::default();
+                    survivors.positions = vec![0];
+                    survivors
+                });
             }
             if out.pick.is_some() {
                 out.pick = Some(0);
@@ -274,10 +261,12 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
             if stages & PICK != 0 {
                 out.pick = None;
             }
-            out.decline = Some(proto::Decline {
-                stage: stages,
-                reason,
-                detail: "scripted".to_owned(),
+            out.decline = Some({
+                let mut decline = proto::Decline::default();
+                decline.stage = stages;
+                decline.reason = reason;
+                "scripted".clone_into(&mut decline.detail);
+                decline
             });
         }
         Behaviour::Unanswered => {
@@ -287,14 +276,18 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
         }
         Behaviour::Silent | Behaviour::EndStream => return None,
         Behaviour::SurvivorOutOfRange => {
-            out.survivors = Some(proto::Survivors {
-                positions: vec![count],
+            out.survivors = Some({
+                let mut survivors = proto::Survivors::default();
+                survivors.positions = vec![count];
+                survivors
             });
             out.pick = None;
         }
         Behaviour::SurvivorTwice => {
-            out.survivors = Some(proto::Survivors {
-                positions: vec![0, 0],
+            out.survivors = Some({
+                let mut survivors = proto::Survivors::default();
+                survivors.positions = vec![0, 0];
+                survivors
             });
             out.pick = None;
         }
@@ -312,10 +305,12 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
         Behaviour::BandWithScoreDecline => {
             out.scores.clear();
             out.tie_band = Some(0.0625);
-            out.decline = Some(proto::Decline {
-                stage: SCORE,
-                reason: Reason::NotApplicable as i32,
-                detail: String::new(),
+            out.decline = Some({
+                let mut decline = proto::Decline::default();
+                decline.stage = SCORE;
+                decline.reason = Reason::NotApplicable as i32;
+                decline.detail = String::new();
+                decline
             });
         }
         Behaviour::BandWithoutScores => {
@@ -323,7 +318,11 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
             out.tie_band = Some(0.8125);
         }
         Behaviour::PickOutsideOwnSurvivors => {
-            out.survivors = Some(proto::Survivors { positions: vec![0] });
+            out.survivors = Some({
+                let mut survivors = proto::Survivors::default();
+                survivors.positions = vec![0];
+                survivors
+            });
             out.pick = Some(1);
         }
         Behaviour::PickDroppedRow => {
@@ -337,24 +336,29 @@ fn answer(frame: &proto::PluginDecide, script: &Script) -> Option<proto::PluginD
             out.pick = Some(0);
         }
         Behaviour::DeclinedAndAnswered => {
-            out.decline = Some(proto::Decline {
-                stage: FILTER,
-                reason: Reason::NotApplicable as i32,
-                detail: String::new(),
+            out.decline = Some({
+                let mut decline = proto::Decline::default();
+                decline.stage = FILTER;
+                decline.reason = Reason::NotApplicable as i32;
+                decline.detail = String::new();
+                decline
             });
         }
     }
     out.counters = script
         .counters
         .iter()
-        .map(|(id, by)| proto::CounterDelta { id: *id, by: *by })
+        .map(|(id, by)| {
+            let mut counter_delta = proto::CounterDelta::default();
+            counter_delta.id = *id;
+            counter_delta.by = *by;
+            counter_delta
+        })
         .collect();
     Some(out)
 }
 
-/// Waits `delay` when the script sets one. The timer counts in whole
-/// milliseconds and rounds up, so a sleep of zero would hold every answer
-/// for up to one.
+/// The timer rounds up to whole milliseconds, so even a zero sleep could cost 1 ms.
 async fn pause(delay: Duration) {
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
@@ -382,14 +386,15 @@ impl PolicyPlugin for Shared {
                         if let Some(gate) = &script.hello_gate {
                             gate.opened().await;
                         }
-                        let ack = proto::PluginHelloAck {
-                            protocol: script.ack_protocol,
-                            ok: script.ack_ok,
-                            error: script.ack_error.clone(),
-                            stages: script.implements,
-                        };
-                        let response = proto::PluginResponse {
-                            response: Some(proto::plugin_response::Response::Hello(ack)),
+                        let mut ack = proto::PluginHelloAck::default();
+                        ack.protocol = script.ack_protocol;
+                        ack.ok = script.ack_ok;
+                        ack.error = script.ack_error.clone();
+                        ack.stages = script.implements;
+                        let response = {
+                            let mut built = proto::PluginResponse::default();
+                            built.response = Some(proto::plugin_response::Response::Hello(ack));
+                            built
                         };
                         if tx.send(Ok(response)).await.is_err() {
                             break;
@@ -401,9 +406,7 @@ impl PolicyPlugin for Shared {
                             lock(&shared.seen).frames.push(frame);
                         }
                         if script.behaviour == Behaviour::EndStream {
-                            // The response stream ends with its sender, after
-                            // the delay an answer would wait: cleanly, or
-                            // with the status the script names.
+                            // Dropping the sender ends the response stream.
                             pause(script.delay).await;
                             if !script.end_status.is_empty() {
                                 let status = Status::internal(script.end_status);
@@ -415,14 +418,17 @@ impl PolicyPlugin for Shared {
                             continue;
                         };
                         pause(script.delay).await;
-                        let response = proto::PluginResponse {
-                            response: Some(proto::plugin_response::Response::Decision(decision)),
+                        let response = {
+                            let mut built = proto::PluginResponse::default();
+                            built.response =
+                                Some(proto::plugin_response::Response::Decision(decision));
+                            built
                         };
                         if tx.send(Ok(response)).await.is_err() {
                             break;
                         }
                     }
-                    None => {}
+                    _ => {}
                 }
             }
             lock(&shared.seen).ended_streams += 1;
@@ -447,28 +453,31 @@ impl PolicyPlugin for Shared {
                 {
                     lock(&self.seen).events.push(event);
                 }
-                Some(proto::observe_request::Request::Event(_)) | None => {}
+                _ => {}
             }
             let words = lock(&self.script).observe_ack.clone();
             if !words.is_empty() {
-                return Ok(Response::new(proto::Ack {
-                    frames,
-                    accepted: frames,
-                    error: words,
+                return Ok(Response::new({
+                    let mut ack = proto::Ack::default();
+                    ack.frames = frames;
+                    ack.accepted = frames;
+                    ack.error = words;
+                    ack
                 }));
             }
         }
         lock(&self.seen).acked_observes += 1;
-        Ok(Response::new(proto::Ack {
-            frames,
-            accepted: frames,
-            error: String::new(),
+        Ok(Response::new({
+            let mut ack = proto::Ack::default();
+            ack.frames = frames;
+            ack.accepted = frames;
+            ack.error = String::new();
+            ack
         }))
     }
 }
 
-/// The server's side of mutual TLS: its identity and the authority that
-/// signs its clients, PEM.
+/// Server identity and the CA that signs client certificates, all in PEM.
 pub struct ServerTls {
     pub cert_pem: String,
     pub key_pem: String,
@@ -562,12 +571,10 @@ impl TestPlugin {
         self.script(|s| s.behaviour = behaviour);
     }
 
-    /// What the plugin was sent so far.
     pub fn seen(&self) -> MutexGuard<'_, Seen> {
         lock(&self.shared.seen)
     }
 
-    /// The frames the plugin was sent so far.
     pub fn frames(&self) -> usize {
         self.seen().frames.len()
     }
@@ -589,7 +596,7 @@ impl Drop for TestPlugin {
     }
 }
 
-/// Waits (at most five seconds) until `ready` holds; whether it did.
+/// Requested sleeps total at most five seconds. Elapsed time may be longer.
 pub fn eventually(mut ready: impl FnMut() -> bool) -> bool {
     for _ in 0..5_000 {
         if ready() {

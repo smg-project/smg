@@ -1,11 +1,6 @@
-//! The bed the replays of the two load sheets share: one worker among a
-//! host's worker objects, the engine its objects dial and the host's load
-//! monitor over them. The holder is built with the calls a controller
-//! builds its own with, and the worker is written into the store the holder
-//! follows. A replay scripts the engine's answer to a load poll, polls the
-//! worker's group once through the worker crate's own monitor, and has the
-//! monitor's own loop drop the worker's loads when its object leaves the
-//! ready set.
+//! Shared replay for the two load sheets. A scripted engine backs one worker in the
+//! controller's object setup. Exercise the worker crate's monitor for both group polls
+//! and eviction when a worker leaves the ready set.
 
 use std::{
     collections::HashMap,
@@ -36,19 +31,16 @@ use smg_worker::{
 
 const MODEL: &str = "m";
 
-/// The worker's engine: the address of a worker of one rank, and what the
-/// objects of a worker's ranks dial.
+/// The worker's base address, shared by all rank objects for dialing.
 pub const ENGINE: &str = "grpc://w0:9000";
 
 /// The time between two steps of a row, as the recorders set it.
 pub const STEP: Duration = Duration::from_secs(1);
 
-/// The poll interval a step's poll states: shorter than a step, so a rank
-/// that pushed a step ago is asked again, as the recorder asks it.
+/// Shorter than a step so the replay can poll a rank that pushed one step ago.
 const INTERVAL: Duration = Duration::from_millis(1);
 
-/// The monitor's own poll interval: a day, so every poll of a row is a
-/// step's.
+/// Keep periodic polls outside the scripted steps.
 const IDLE: Duration = Duration::from_secs(86_400);
 
 /// Lets the monitor's tasks run until each waits again.
@@ -68,21 +60,16 @@ pub fn paused<T>(replay: impl Future<Output = Result<T, String>>) -> Result<T, S
     runtime.block_on(replay)
 }
 
-/// How a row's worker stands among the host's objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Laid {
-    /// One object under the engine's own address, which states the width
-    /// and no rank: the engine whole.
+    /// One object at the base address reporting width but no rank.
     Whole,
-    /// One object for each rank, as a registration of several ranks lays
-    /// them.
+    /// One object per rank, as in a multi-rank registration.
     Ranks,
     /// One object, for the one rank of its engine the worker stands for.
     Rank(u16),
 }
 
-/// The engine a row's objects dial: it answers a load poll with the answer
-/// the step scripted, or with a failure where the step scripted none.
 #[derive(Debug, Default)]
 struct Engine {
     answer: Mutex<Option<WorkerLoadResponse>>,
@@ -149,7 +136,6 @@ impl EngineConnection for Engine {
     }
 }
 
-/// A connector whose every gRPC connect is answered by the one engine.
 #[derive(Debug)]
 struct Dials(Arc<Engine>);
 
@@ -172,21 +158,17 @@ impl EngineConnector for Dials {
     }
 }
 
-/// One worker among a host's objects, its engine and the host's load
-/// monitor over them.
 pub struct Bed {
     objects: Arc<Objects<Members>>,
     engine: Arc<Engine>,
     monitor: Arc<WorkerMonitor<Members>>,
-    /// The worker's objects: one, or one a rank in rank order.
     workers: Vec<Arc<dyn Worker>>,
     laid: Laid,
 }
 
 impl Bed {
-    /// A worker of `ranks` laid as `laid`, under a holder that states
-    /// `defaults` for every worker, with `own` on each of the worker's
-    /// rows. The monitor is built stopped ([`Self::start`]).
+    /// The monitor is stopped until `Self::start`. Each row's own thresholds must reach
+    /// its object under any controller defaults, including none.
     pub fn new(
         ranks: u16,
         laid: Laid,
@@ -195,17 +177,13 @@ impl Bed {
     ) -> Result<Self, String> {
         let engine = Arc::new(Engine::default());
         let dials: Arc<dyn EngineConnector> = Arc::new(Dials(Arc::clone(&engine)));
-        // The holder as a controller builds its own, with the row's
-        // thresholds where a controller states its program's defaults: a
-        // row's own values reach its object under any defaults, none too.
         let objects = Arc::new(
             Objects::new(Arc::new(WorkerRegistry::new()))
                 .with_connector(dials)
                 .with_host_local_unchecked()
                 .with_overload_thresholds(defaults),
         );
-        let store = MemoryStore::with_publish_window(Duration::ZERO);
-        // Each row's key and the rank it states.
+        let store = MemoryStore::new();
         let keys: Vec<(String, u16)> = match laid {
             Laid::Ranks if ranks > 1 => (0..ranks)
                 .map(|rank| (rank_url(ENGINE, usize::from(rank)), rank))
@@ -230,7 +208,6 @@ impl Bed {
             let stored = objects.read_row(id).ok_or("no row behind its write")?;
             objects.connect_row(&store, id, stored.revision);
         }
-        store.publish_now();
         let mut workers = Vec::with_capacity(keys.len());
         for (key, _) in &keys {
             let object = objects.registry().get_by_url(key);
@@ -246,16 +223,13 @@ impl Bed {
         })
     }
 
-    /// Starts the monitor's own loop, which hears a worker leave the ready
-    /// set. A group's loop polls once as it starts, ahead of the row's
-    /// first step: the engine scripts no answer yet, so that poll brings no
-    /// report to a monitor that holds none.
+    /// Start before the first step. The initial group poll has no scripted answer and
+    /// leaves the empty monitor without a report.
     pub async fn start(&self) {
         self.monitor.start_event_loop();
         settle().await;
     }
 
-    /// The host's load monitor over the worker's objects.
     pub fn monitor(&self) -> &Arc<WorkerMonitor<Members>> {
         &self.monitor
     }
@@ -265,9 +239,7 @@ impl Bed {
         &self.workers
     }
 
-    /// One poll of the worker's group at `now`, through the monitor's own
-    /// poll: the engine answers `answer`, or fails the call where the step
-    /// scripts none.
+    /// Poll the group once at `now`. Script `None` to fail the call.
     pub async fn poll(&self, answer: Option<WorkerLoadResponse>, now: Instant) {
         *self.engine.answer.lock() = answer;
         let group = WorkerGroupKey {
@@ -278,10 +250,8 @@ impl Bed {
         poll_group_once_for_test(&self.monitor, &group, INTERVAL, now).await;
     }
 
-    /// The worker leaves the ready set: each of its objects is moved to not
-    /// ready, and the monitor's loop drops the worker's loads at that word.
-    /// The recorders' worker is polled again behind the drop, so its
-    /// objects are ready again.
+    /// Let the monitor observe the loss of readiness and drop the loads before restoring
+    /// readiness for the recorder's next poll.
     pub async fn evict(&self) -> Result<(), String> {
         self.status(ObjectStatus::NotReady)?;
         settle().await;
@@ -290,8 +260,7 @@ impl Bed {
         Ok(())
     }
 
-    /// Moves each object of the worker to `status`, as a health driver's
-    /// verdict moves it: the registry writes the status and tells it.
+    /// Use the registry so the monitor receives the same notification as for a health change.
     fn status(&self, status: ObjectStatus) -> Result<(), String> {
         let registry = self.objects.registry();
         for worker in &self.workers {
@@ -305,9 +274,8 @@ impl Bed {
         Ok(())
     }
 
-    /// The object a rank's pushed record lands on: the rank's own where the
-    /// worker stands as several objects, and `None` for a rank it has none
-    /// for.
+    /// A pushed record goes to the sole object for any rank. With multiple objects,
+    /// look up the rank's own object and return `None` if absent.
     pub fn pusher(&self, rank: u16) -> Option<&Arc<dyn Worker>> {
         match self.laid {
             Laid::Ranks if self.workers.len() > 1 => self.workers.get(usize::from(rank)),
@@ -315,8 +283,7 @@ impl Bed {
         }
     }
 
-    /// Whether each object of the worker reads as overloaded, in the
-    /// objects' order.
+    /// Verdicts follow object order.
     pub fn verdicts(&self) -> Vec<bool> {
         self.workers
             .iter()

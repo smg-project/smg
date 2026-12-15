@@ -415,7 +415,7 @@ fn rows_a_trees_match_named_are_scored_by_the_matchs_share() {
 }
 
 /// A tree's match is priced at its whole blocks of the tree's unit, a
-/// text's chars at four a token: the one count of a tree's match that
+/// text's UTF-8 bytes at four a token: the one count of a tree's match that
 /// is rounded, as the classic policy prices it
 /// (`select_matched_candidate` and `tree_request` in
 /// `model_gateway/src/policies/cache_aware.rs`). So a loaded holder of
@@ -781,4 +781,227 @@ fn behind_a_draw_the_prefix_stage_scores_as_the_whole_pass_does() {
     }
     // The rounds reach every score.
     assert!(reached.iter().all(|&rounds| rounds > 300), "{reached:?}");
+}
+
+#[test]
+fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
+    let stage = PrefixAffinity::new(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::default(),
+    );
+    assert_eq!(stage.spread(), ScoreSpread::Any);
+    assert!(stage.weighs_every_holder());
+
+    // Under the spill gate: deepest=10 -> 1.0, runner-up=8 -> 0.9, runner-up=5 -> 0.75, cold=0 -> 0.5.
+    let pool = [
+        candidate(0, 0, 10),
+        candidate(1, 0, 8),
+        candidate(2, 0, 5),
+        candidate(3, 0, 0),
+    ];
+    let scored = scores(&stage, &facts(16), &pool);
+    assert_eq!(scored, vec![1.0, 0.9, 0.75, 0.5]);
+
+    // When the deepest holder spills over the gate, the runner-up beats the cold worker
+    // instead of tying at 0.5.
+    let spill_pool = [candidate(0, 20, 10), candidate(1, 2, 8), candidate(2, 2, 0)];
+    let spill_scored = scores(&stage, &facts(16), &spill_pool);
+    assert_eq!(spill_scored, vec![0.0, 0.9, 0.5]);
+
+    // `rank_drawn` behind a draw matches the full-pool pass identically.
+    let spill_candidates: Vec<Candidate> = spill_pool.iter().map(|(c, _)| *c).collect();
+    let holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 10,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 1,
+            overlap_blocks: 8,
+            predicted_blocks: 0,
+        },
+    ];
+    let order = [0u32, 1, 2];
+    let drawn = AffinityRows {
+        holders: &holders,
+        mean_in_flight: Some(mean_in_flight(
+            &RequestFacts::default(),
+            &spill_candidates,
+            &order,
+        )),
+        ..AffinityRows::default()
+    };
+    let drawn_req = RequestFacts {
+        named: Some(drawn),
+        ..facts(16)
+    };
+    let mut drawn_out = vec![0.0; 3];
+    let (_, front) = stage.score_front(
+        &drawn_req,
+        &spill_candidates,
+        &order,
+        &order,
+        &mut drawn_out,
+    );
+    assert_eq!(front, ScoreFront::Unsaid);
+    assert_eq!(drawn_out, spill_scored);
+
+    // Runner-up respects its own prefix-priced spill margin when priced:
+    // Loads [32, 18, 0, 0, 0] have mean=10, rel=15, abs=17 (unpriced).
+    // At in_flight=18 the runner-up exceeds both unpriced bounds (scores 0.0),
+    // but with 8 blocks * 16 tokens / 8 = 16 margin (capped at abs=17), the bound rises to 10 + 16 = 26 (scores 0.9).
+    let unpriced_pool = [
+        candidate(0, 32, 10),
+        candidate(1, 18, 8),
+        candidate(2, 0, 0),
+        candidate(3, 0, 0),
+        candidate(4, 0, 0),
+    ];
+    let unpriced_stage = PrefixAffinity::new(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            ..PrefixAffinityParams::default()
+        },
+        Gates {
+            rel: 1.5,
+            abs: 17,
+            prefix_margin_tokens: 0,
+            ..Gates::default()
+        },
+    );
+    let unpriced_scored = scores(&unpriced_stage, &facts(16), &unpriced_pool);
+    assert_eq!(
+        unpriced_scored[1], 0.0,
+        "runner-up over unpriced gate must spill: {unpriced_scored:?}"
+    );
+    let priced_stage = PrefixAffinity::new(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            ..PrefixAffinityParams::default()
+        },
+        Gates {
+            rel: 1.5,
+            abs: 17,
+            prefix_margin_tokens: 8,
+            ..Gates::default()
+        },
+    );
+    let priced_scored = scores(&priced_stage, &facts(16), &unpriced_pool);
+    assert_eq!(
+        priced_scored[1], 0.9,
+        "runner-up under its own prefix-priced margin must score 0.9: {priced_scored:?}"
+    );
+    assert_eq!(priced_scored[2], 0.5);
+}
+
+#[test]
+fn proportional_rejects_positive_temperature_in_spec_and_keeps_full_step_if_drawn() {
+    use crate::document::spec::PolicySpec;
+
+    let yaml = |extra: &str| {
+        format!(
+            "
+apiVersion: smg.policy/v1
+profiles:
+  p:
+    score:
+      - prefix-affinity:
+          proportional: true
+{extra}
+    pick: best
+bindings:
+  - profile: p
+"
+        )
+    };
+    let rejected: PolicySpec =
+        serde_yaml::from_str(&yaml("          temperature: 2.0")).expect("valid yaml");
+    let err = rejected
+        .validate()
+        .expect_err("proportional: true with temperature > 0 must be rejected");
+    assert!(
+        err.to_string().contains("proportional"),
+        "expected proportional validation error, got: {err}"
+    );
+
+    let zero_temp: PolicySpec =
+        serde_yaml::from_str(&yaml("          temperature: 0.0")).expect("valid yaml");
+    zero_temp
+        .validate()
+        .expect("proportional: true with temperature: 0.0 should validate");
+
+    let decay_yaml = "
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  p:
+    score:
+      - prefix-affinity:
+          proportional: true
+          decay: 1.0
+    pick: best
+bindings:
+  - profile: p
+";
+    let decay_spec: PolicySpec = serde_yaml::from_str(decay_yaml).expect("valid yaml");
+    decay_spec
+        .validate()
+        .expect("proportional: true with decay > 0 and no temperature should validate");
+
+    // Defensive check when constructed directly bypassing spec validation:
+    // at realistic block depths [256, 128, 64, 0], if a tempered draw selects 128,
+    // the unselected deeper 256-block holder drops to 0.5 (full 0.5 step below 1.0),
+    // while the shallower 64-block holder scores 0.5 + 0.5 * 64/128 = 0.75.
+    let tempered = PrefixAffinity::<true>::tempered(
+        &PrefixAffinityParams {
+            proportional: Some(true),
+            temperature: Some(2.0),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::default(),
+    );
+    let pool = [
+        candidate(0, 0, 256),
+        candidate(1, 0, 128),
+        candidate(2, 0, 64),
+        candidate(3, 0, 0),
+    ];
+    let hashes = [1u64; 256];
+    let mut saw_128_draw = false;
+    for seed in 0..256u64 {
+        let req = RequestFacts {
+            seed,
+            block_hashes: &hashes,
+            block_size: 16,
+            prompt_tokens: 256 * 16,
+            ..RequestFacts::default()
+        };
+        let scored = scores(&tempered, &req, &pool);
+        let ones = scored.iter().filter(|&&s| s == 1.0).count();
+        assert_eq!(
+            ones, 1,
+            "seed {seed}: exactly one depth must hold 1.0, got {scored:?}"
+        );
+        if scored[1] == 1.0 {
+            saw_128_draw = true;
+            assert_eq!(
+                scored[0], 0.5,
+                "unselected deeper holder must drop to 0.5 for full step: {scored:?}"
+            );
+            assert!(
+                (scored[2] - 0.75).abs() < 1e-6,
+                "shallower holder keeps published matched/best scale: {scored:?}"
+            );
+            assert_eq!(scored[3], 0.5);
+        }
+    }
+    assert!(
+        saw_128_draw,
+        "expected at least one draw on 128-block depth"
+    );
 }

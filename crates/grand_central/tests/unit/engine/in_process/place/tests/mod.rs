@@ -1,16 +1,39 @@
 mod admission;
+mod ahead;
+#[cfg(feature = "follower")]
+mod asked;
+mod bare;
+mod binding_labels;
+mod by_answer;
+mod drawn;
 mod encode;
+mod first_ask;
+mod followed_pin;
+mod issued;
+mod kept_names;
+mod key_first;
+mod key_read;
 mod lent_ring;
+mod lent_ring_canary;
 mod lent_ring_shadows;
+mod no_hash_cell;
+mod noted_read;
+mod overriding;
 mod pair;
 mod prompt_entry;
+mod refusal;
 mod request;
+mod request_match;
+mod ring_owner;
+mod ruled_figures;
+mod ruled_ring;
 mod target;
+mod unleased;
 
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
-    ptr,
+    fmt, ptr,
     sync::{
         atomic::{self, AtomicU32},
         OnceLock,
@@ -28,7 +51,10 @@ use smg_worker::{
 };
 use tokio::time::sleep;
 
-use super::*;
+use super::{
+    single::{ask, charged_ahead, owing},
+    *,
+};
 use crate::{
     document::spec::{
         Assignment, BoundedLoadParams, ConsistentHashParams, DecodePick, FilterSpec, KeySourceSpec,
@@ -36,12 +62,24 @@ use crate::{
         ShadowSpec, MANUAL_SESSION_HEADER,
     },
     engine::{
-        decision::{Queue, Shed, Target, Targets, Trace},
+        decision::{
+            Queue, Shed, Target, Targets, Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT,
+            BINDING, PROFILE_OVERRIDE, TARGET_WORKER,
+        },
         decision_engine::{Decided, DecisionEngine},
-        framework::{Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
-        in_process::{lists::PublishedList, single::tests::ruled_ahead},
+        demands::Demands,
+        framework::{EncodeItems, Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
+        in_process::{
+            lists::PublishedList,
+            made::Places,
+            request::{HeaderRead, Prompt, PromptEntry, RuleCell, WorkerRule},
+            single::tests::{keyed_cache_aware, ruled_ahead},
+            unplaced::Declined,
+            LendsLists,
+        },
+        prompt_hashes::HashSeeds,
         records::worker_id,
-        view::{fingerprint, Candidate, FixedFacts, HashKind},
+        view::{fingerprint, Candidate, FixedFacts, HashKind, MediaCounts, WireModes},
         CacheIndex, CacheIndexes, EncodeLists, PairAdmission, PairLists, PartnerClasses,
     },
     policies::{
@@ -227,6 +265,104 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
         .collect()
 }
 
+/// What a run of requests took of a pair's two lists of three workers
+/// each, the prefills' list first: the requests with no rule, and the ones
+/// that state a route's rule.
+#[derive(Debug, Default)]
+struct Shares {
+    plain: [[u32; 3]; 2],
+    ruled: [[u32; 3]; 2],
+}
+
+impl Shares {
+    /// `rounds` rounds of `plain` requests with no rule and then one that
+    /// states its rule. Each is placed by `place`, which is told whether
+    /// the request states its rule and answers its two places.
+    fn of(rounds: usize, plain: usize, mut place: impl FnMut(bool) -> [usize; 2]) -> Self {
+        let mut shares = Self::default();
+        for _ in 0..rounds {
+            for turn in 0..=plain {
+                let ruled = turn == plain;
+                let at = place(ruled);
+                let kind = if ruled {
+                    &mut shares.ruled
+                } else {
+                    &mut shares.plain
+                };
+                kind[0][at[0]] += 1;
+                kind[1][at[1]] += 1;
+            }
+        }
+        shares
+    }
+}
+
+/// Holds that requests whose rule refuses the worker at `refused` of one
+/// of a pair's two lists of three (`list`: the prefills' is `0`) take
+/// their turn on each list among the workers the rule takes there. Six in
+/// a row go to that list's two others turn about and to the other list's
+/// three in its order. 600 more go 300 and 300 on the first list and 200,
+/// 200 and 200 on the second. `placed` places one such request and
+/// answers its two places.
+fn holds_the_turn_among_the_rules_workers(
+    case: &str,
+    list: usize,
+    refused: usize,
+    mut placed: impl FnMut() -> [usize; 2],
+) {
+    let six: Vec<[usize; 2]> = (0..6).map(|_| placed()).collect();
+    let narrowed: Vec<usize> = six.iter().map(|at| at[list]).collect();
+    let (one, other) = (narrowed[0], narrowed[1]);
+    assert!(
+        one != refused && other != refused && one != other,
+        "{case}: {six:?}"
+    );
+    let about = [one, other, one, other, one, other];
+    assert_eq!(narrowed, about, "{case}");
+    let whole: Vec<usize> = six.iter().map(|at| at[1 - list]).collect();
+    let in_turn: Vec<usize> = (0..6).map(|turn| (whole[0] + turn) % 3).collect();
+    assert_eq!(whole, in_turn, "{case}: the other list");
+    let mut shares = [[0; 3]; 2];
+    for _ in 0..600 {
+        let at = placed();
+        shares[0][at[0]] += 1;
+        shares[1][at[1]] += 1;
+    }
+    let mut even = [[200; 3]; 2];
+    even[list] = [300; 3];
+    even[list][refused] = 0;
+    assert_eq!(shares, even, "{case}");
+}
+
+/// Holds that a request whose rule refuses the worker at `refused` of one
+/// of a pair's two lists of three (`list`) takes no turn of that list,
+/// and on the other list the turn a request with no rule takes. 600 times
+/// two requests with no rule and one ruled request: on the refused
+/// worker's list the first go 400, 400 and 400 and the ruled ones 300 and
+/// 300. On the other list the two kinds turn one rotation between them:
+/// the ruled ones take one worker 600 times, and the first the two others
+/// 600 times each. `placed` places one request, with its rule or with
+/// none, and answers its two places.
+fn holds_no_turn_of_the_narrowed_list(
+    case: &str,
+    list: usize,
+    refused: usize,
+    placed: impl FnMut(bool) -> [usize; 2],
+) {
+    let shares = Shares::of(600, 2, placed);
+    let no_rule = "the requests with no rule";
+    assert_eq!(shares.plain[list], [400; 3], "{case}: {no_rule}");
+    let mut even = [300; 3];
+    even[refused] = 0;
+    assert_eq!(shares.ruled[list], even, "{case}: the ruled ones");
+    let whole = 1 - list;
+    let third = shares.ruled[whole].iter().position(|&taken| taken == 600);
+    let third = third.expect("the ruled ones take one worker of the other list");
+    let mut two = [600; 3];
+    two[third] = 0;
+    assert_eq!(shares.plain[whole], two, "{case}: the other list");
+}
+
 /// Opens `worker`'s circuit breaker: the worker stays healthy and cannot be
 /// sent to.
 fn trip(worker: &Arc<dyn Worker>) {
@@ -239,7 +375,22 @@ fn trip(worker: &Arc<dyn Worker>) {
     assert!(worker.routing_state().healthy && !ready(worker.as_ref()));
 }
 
-/// A document whose binding reads a routing value from a header, then from
+/// What `asked` answers, and what the last pass it ran on this thread
+/// kept: the places of the workers that passed, in their list's order, or
+/// `None` where it ran no pass. It reads the thread's own list of a pass
+/// ([`PASSED`](crate::engine::in_process::PASSED)). A pass empties that
+/// list first, so a place no list holds, written there ahead of the call,
+/// still stands behind a call that ran none.
+fn passed_by<T>(asked: impl FnOnce() -> T) -> (Option<Vec<u32>>, T) {
+    use crate::engine::in_process::PASSED;
+    const NO_PLACE: u32 = u32::MAX;
+    PASSED.set(vec![NO_PLACE]);
+    let answer = asked();
+    let kept = PASSED.take();
+    ((kept != [NO_PLACE]).then_some(kept), answer)
+}
+
+/// A document whose view reads a routing value from a header, then from
 /// the request's own id, and a client's value from a second header.
 fn keyed() -> InProcess {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
@@ -252,7 +403,7 @@ fn keyed() -> InProcess {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![
             header("x-conversation", false),
             rid,
@@ -265,8 +416,10 @@ fn keyed() -> InProcess {
 
 /// A whole decision's pick is handed on. A shed hands on its reason, the
 /// stage that left nobody, its retry hint and the side of a pair it names,
-/// and a queue ticket is answered as queued. The side costs the answer no
-/// byte: it stands in one the shed's answer had spare.
+/// and a queue ticket is answered as queued: a controller's answer is read
+/// so, whatever number its queue names. The side costs the answer no byte:
+/// it stands in one the shed's answer had spare. A queue of a decision the
+/// engine made itself hands its ticket on, with the wait left to it.
 #[test]
 fn a_decision_that_placed_nothing_says_why() {
     assert!(picked(&Decision::Pick(Pick::default())).is_ok());
@@ -276,6 +429,7 @@ fn a_decision_that_placed_nothing_says_why() {
             emptied_by: "has-capacity",
             retry_after_secs: 7,
             wait_allowed: false,
+            amount: None,
             side,
             trace: Trace::default(),
         };
@@ -290,13 +444,22 @@ fn a_decision_that_placed_nothing_says_why() {
     assert_eq!(size_of::<Unplaced>(), 24);
     let queue = Queue {
         ticket: 1,
-        max_wait_micros: 0,
+        max_wait_micros: 9,
         trace: Trace::default(),
     };
     assert_eq!(
         picked(&Decision::Queue(queue)).err(),
         Some(Unplaced::Queued)
     );
+    let held = Ticket {
+        id: 1,
+        max_wait_micros: 9,
+    };
+    assert_eq!(
+        picked_own(&Decision::Queue(queue)).err(),
+        Some(Unplaced::Held(held))
+    );
+    assert!(picked_own(&Decision::Pick(Pick::default())).is_ok());
 }
 
 /// A plain request is placed on the worker at the place the engine picked,
@@ -390,32 +553,6 @@ fn a_placement_names_the_profile_that_picked_by_its_label() {
     assert_eq!(placed(draws).profile, "power_of_two");
 }
 
-/// Placing a request asks the process's table of names for nothing: the
-/// label a placement holds is read from the engine's own list, which the
-/// engine made at its start. A place's placement, and a whole decision's.
-/// The control: a call of `intern` on this thread raises the count by one.
-#[test]
-fn placing_a_request_asks_the_table_of_names_for_nothing() {
-    use crate::names::{intern, tests::ASKED};
-
-    let asked = || ASKED.with(Cell::get);
-    let before = asked();
-    assert_eq!(intern("round_robin"), "round_robin");
-    assert_eq!(asked(), before + 1, "a call is counted");
-    for name in ["round_robin", "power_of_two"] {
-        let engine = hosted(preset(name));
-        let list = pool(4);
-        let members = PublishedList::new(Arc::clone(&list));
-        let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
-        let before = asked();
-        for _ in 0..8 {
-            let placement = engine.place(&request).expect("a placement");
-            assert_eq!(placement.profile, name);
-        }
-        assert_eq!(asked(), before, "{name}");
-    }
-}
-
 /// A placement states what its pick states of the worker the request goes
 /// to ([`Placement::overlap`]): a host observes its cache series from it.
 /// A prompt's first request reads a miss of its blocks. Its next request
@@ -423,7 +560,10 @@ fn placing_a_request_asks_the_table_of_names_for_nothing() {
 /// placement says the same. A pick states its first target's worker alone:
 /// a single request its route's rule sends to the target behind goes to
 /// another worker and is stated nothing, though one decision placed it.
-/// Neither is a place one pick decides. A pair's statement stands with a
+/// A rule that refuses a worker from the first leaves it out of the
+/// decision, under stages that order by their rows: the request goes to
+/// that decision's first target, and the pick states what that worker
+/// holds. Neither is a place one pick decides. A pair's statement stands with a
 /// pair's cases (`a_pairs_placement_states_what_its_prefill_holds`).
 ///
 /// The classic policy observes the share of the worker it chose
@@ -433,7 +573,7 @@ fn placing_a_request_asks_the_table_of_names_for_nothing() {
 fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
     use crate::engine::decision::{Overlap, OverlapSource};
 
-    let engine = hosted(preset("cache_aware"));
+    let engine = hosted(InProcess::new(keyed_cache_aware(1)));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..256).collect();
@@ -463,23 +603,38 @@ fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
     assert_eq!((again.id(), again.overlap), (first.id(), held));
     assert_eq!(again.kept().overlap, held, "a kept placement states it too");
 
-    // The rule refuses the prompt's worker: the request goes to the target
-    // behind it, of which the pick states nothing.
+    // The rule refuses the prompt's worker at its pick alone. The profile's
+    // stages order by their rows, so the rule is asked of the list's four
+    // workers ahead of the decision, and it takes each of them there. The
+    // request goes to the target behind the first, of which the pick
+    // states nothing.
     let holder = first.id();
     let asked = Cell::new(0);
+    let turns = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        asked.get() <= 4 || worker_id(worker) != holder
+    };
+    request.admits = Some(&turns);
+    let moved = engine.place(&request).expect("a placement");
+    assert_ne!(moved.id(), holder);
+    assert_eq!(asked.get(), 6, "the list, the first target, the next");
+    assert_eq!(moved.overlap, Overlap::NONE);
+    let behind = moved.id();
+    drop(moved);
+
+    // A rule that refuses the prompt's worker from the first: the decision
+    // is made among the workers it takes. Its first target is the worker
+    // the call above sent to, which the record holds the prompt whole for,
+    // and the pick states so.
+    asked.set(0);
     let admits = |worker: &dyn Worker| {
         asked.set(asked.get() + 1);
         worker_id(worker) != holder
     };
     request.admits = Some(&admits);
-    let moved = engine.place(&request).expect("a placement");
-    assert_ne!(moved.id(), holder);
-    assert_eq!(
-        asked.get(),
-        2,
-        "one decision: its first target, then the next"
-    );
-    assert_eq!(moved.overlap, Overlap::NONE);
+    let among = engine.place(&request).expect("a placement");
+    assert_eq!(asked.get(), 5, "the list, then the pick");
+    assert_eq!((among.id(), among.overlap), (behind, held));
 
     // A place one pick decides reads no row.
     request.admits = None;
@@ -491,10 +646,11 @@ fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
 /// A decision kept behind a placement, which hands out no trace, reads no
 /// best row for it where no stage of the document takes its issue and the
 /// document keeps no sample: the debug text of the placement names none,
-/// under a profile that draws first and beside a shadow profile too. A
+/// under a profile that scores and under one that draws first. A
 /// caller that is handed a decision reads them, right behind such a
 /// placement too, and so do a stage that takes the issue and the record of
-/// a document that keeps a sample.
+/// a document that keeps a sample. A placement that holds no lease keeps
+/// no decision, and its debug text names no trace.
 #[test]
 fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
     // The smallest pool a profile that draws first draws over.
@@ -505,8 +661,11 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
     };
     // The debug text of a placement prints the decision its lease keeps.
-    // Each preset here takes a word of a lease: `least_load` and
-    // `power_of_two` the dispatch alone, `bucket` the issue too.
+    // `bucket` takes the issue of a lease. Under `least_load` and
+    // `power_of_two` a count of sends alone takes a lease's word: a single
+    // request the call decides holds no lease there, decided with none
+    // made or made by the call, and its placement keeps no decision. A
+    // request decided beside a shadow profile keeps its lease under both.
     let kept =
         |engine: &'static InProcess| format!("{:?}", engine.place(&request).expect("a placement"));
     // The best rows of a decision its caller is handed.
@@ -519,23 +678,43 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
         handed.0.decision.pick().expect("a pick").trace.top_len
     };
     let scores = hosted(preset("least_load"));
-    assert!(kept(scores).contains("top_len: 0"), "nobody reads them");
+    assert!(!kept(scores).contains("top_len"), "no decision is kept");
     assert_eq!(handed(scores), 3, "a caller reads them");
     let draws = hosted(preset("power_of_two"));
-    assert!(kept(draws).contains("top_len: 0"), "nor behind a draw");
-    // Beside a shadow profile the front of the two decisions states that
-    // nobody reads them, for that placement alone.
-    let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
-    let twin = document.profiles.values().next().cloned();
-    document
-        .profiles
-        .insert("twin".into(), twin.expect("the preset's profile"));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    assert!(!kept(draws).contains("top_len"), "no decision is kept");
+    let again = PlaceRequest {
+        attempt: 1,
+        explain_id: Some("host-1"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let again = format!("{:?}", draws.place(&again).expect("a placement"));
+    assert!(!again.contains("top_len"), "nor of a request the call made");
+    // Beside a shadow profile the pick keeps its lease, and the front of
+    // the two decisions states that nobody reads them, for that placement
+    // alone: under a profile that scores, and under one that draws first.
+    let shadowed = |name: &str| {
+        let mut document = PolicySpec::preset(name).expect("a built-in preset");
+        let twin = document.profiles.values().next().cloned();
+        document
+            .profiles
+            .insert("twin".into(), twin.expect("the preset's profile"));
+        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+        document.generation = 1;
+        hosted(engine_of(&document))
+    };
+    let scored = shadowed("least_load");
+    assert!(kept(scored).contains("top_len: 0"), "nobody reads them");
+    assert_eq!(handed(scored), 3, "a caller reads them behind it");
+    let drawn = shadowed("power_of_two");
+    assert!(kept(drawn).contains("top_len: 0"), "nor behind a draw");
+    // `bucket` takes the issue. Its preset's place is one pick's, which
+    // reads no row, so `least-load` orders the rows beside it here.
+    let mut document = PolicySpec::preset("bucket").expect("a built-in preset");
+    let profile = document.profiles.get_mut("bucket");
+    let profile = profile.expect("the preset's profile");
+    profile.score.push("least-load".into());
     document.generation = 1;
-    let shadowed = hosted(engine_of(&document));
-    assert!(kept(shadowed).contains("top_len: 0"), "nor beside a shadow");
-    assert_eq!(handed(shadowed), 3, "a caller reads them behind it");
-    let books = hosted(preset("bucket"));
+    let books = hosted(engine_of(&document));
     assert!(kept(books).contains("top_len: 3"), "a stage is handed them");
     // A document that keeps a sample keeps a placement's decision as it
     // stands: the record names them.
@@ -698,6 +877,58 @@ fn a_request_with_no_worker_is_answered_why() {
     assert_eq!(faulty.faults(), 1);
 }
 
+/// The engine's three names are read in one method
+/// ([`Unplaced::declined`]). A decline under `binding` that names no side
+/// is a spec that binds no plan: the engine declines so ahead of either
+/// side. A decline under `profile-override` is a name the binding cannot
+/// take, whichever side it names. Any other decline names what the engine
+/// declined the request under, and so does a shed under the worker a
+/// request names, whatever its reason. A decline under `binding` for a
+/// side is read as any other decline: the engine's own names no side, and
+/// no policy spec that names a stage of that name validates. A shed for
+/// another reason under any other name is no decline, and neither is an
+/// answer that is no shed. The two typed reads share no shed: one that the
+/// engine's typed word reads ([`Unplaced::refusal`]) is no decline, and a
+/// closed step's bears a decline's reason.
+#[test]
+fn a_decline_is_read_by_its_name_in_one_method() {
+    let shed = |reason, emptied_by, side| Unplaced::Shed {
+        reason,
+        emptied_by,
+        retry_after_secs: 1,
+        side,
+    };
+    let read_for = |reason, emptied_by, side| shed(reason, emptied_by, side).declined();
+    let read = |reason, emptied_by| read_for(reason, emptied_by, None);
+    let by = |name| Some(Declined::By(name));
+    let prefills = Some(PairSide::Prefill);
+    let unbound = read(ShedReason::PolicyDeclined, BINDING);
+    assert_eq!(unbound, Some(Declined::Unbound));
+    let sided = read_for(ShedReason::PolicyDeclined, BINDING, prefills);
+    assert_eq!(sided, by("binding"));
+    let profile = Some(Declined::Profile);
+    assert_eq!(read(ShedReason::PolicyDeclined, PROFILE_OVERRIDE), profile);
+    let decodes = Some(PairSide::Decode);
+    let sided = read_for(ShedReason::PolicyDeclined, PROFILE_OVERRIDE, decodes);
+    assert_eq!(sided, profile);
+    assert_eq!(read(ShedReason::NoEndpoints, PROFILE_OVERRIDE), None);
+    assert_eq!(read(ShedReason::PolicyDeclined, "a-picker"), by("a-picker"));
+    let named = by("target-worker");
+    assert_eq!(read(ShedReason::PolicyDeclined, TARGET_WORKER), named);
+    assert_eq!(read(ShedReason::NoEndpoints, TARGET_WORKER), named);
+    assert_eq!(read(ShedReason::NoEndpoints, BINDING), None);
+    assert_eq!(read(ShedReason::Saturated, "overload"), None);
+    for typed in [ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT] {
+        let typed_shed = shed(ShedReason::PolicyDeclined, typed, None);
+        assert!(typed_shed.refusal().is_some(), "{typed}");
+        assert_eq!(typed_shed.declined(), None, "{typed}");
+    }
+    assert_eq!(Unplaced::NoWorkers.declined(), None);
+    assert_eq!(Unplaced::Queued.declined(), None);
+    assert_eq!(Unplaced::PrefillsFull.declined(), None);
+    assert_eq!(Unplaced::Refused(DecisionRefused::Faulted).declined(), None);
+}
+
 /// A placement names the request's routing value where its document
 /// derived one that leaves in the clear: the request's own id here. One
 /// value is placed on one worker: the document's ring stage places it,
@@ -763,7 +994,7 @@ impl LentRing for Headless {
     }
 }
 
-/// The `prefix_hash` preset over a view of `boundaries`, whose binding
+/// The `prefix_hash` preset over a view of `boundaries`, whose view
 /// reads a routing value from the header `x-smg-routing-key` and then from
 /// the request's own id, the turn and retry suffixes off: the sources a
 /// gateway's sticky override names. The view lists the header, so its
@@ -781,12 +1012,11 @@ fn prefixed_by_id(boundaries: &[u32], rule: Option<SessionsSpec>) -> InProcess {
         rid: true,
         ..KeySourceSpec::default()
     };
-    let binding = &mut document.bindings[0];
-    binding.routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![header, rid],
         strip_lineage: true,
     });
-    binding.sessions = rule;
+    document.set_rule(0, rule);
     engine_of(&document)
 }
 
@@ -852,16 +1082,13 @@ impl LentRing for Scripted {
 fn a_dispatch_across_a_new_document_settles_its_decisions_claim() {
     let stated = |pair, generation| {
         let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-        let mut rule = document.bindings[0]
-            .sessions
-            .take()
-            .expect("the stock rule");
+        let mut rule = document.rule(0).cloned().expect("the stock rule");
         rule.assignment = Assignment::MinLoad;
         if pair {
             document = PolicySpec::pair_presets("manual", "manual").expect("the pair presets");
         }
         document.generation = generation;
-        document.bindings[0].sessions = Some(rule);
+        document.set_rule(0, Some(rule));
         AppliedSpec::validate(&document).expect("the document validates")
     };
     let members = PublishedList::new(pool(4));
@@ -898,6 +1125,7 @@ fn a_dispatch_across_a_new_document_settles_its_decisions_claim() {
         };
         let ruled = PlaceRequest {
             admits: Some(&admits),
+            made: Default::default(),
             ..keyed
         };
         let mut placement = engine.place(&ruled).expect("a placement");

@@ -3,22 +3,29 @@
 
 use super::*;
 
-/// Each member with its load, each range, and the window's total.
+/// Each member with its load in the listing's order, each range by its
+/// member's place in that order, and the window's total.
 type Listing = (Vec<(WorkerId, u64)>, Vec<(u32, u32, u32)>, u64);
 
 /// The listing of `model`'s partition.
 fn listing_of(scorer: &Bucket, model: &str) -> Listing {
     let partition = of(scorer, model);
     let held = partition.lock();
-    let members = held
-        .members
+    let order = in_order(&held);
+    let members = order
         .iter()
-        .map(|member| (member.id, member.load))
+        .map(|&member| (held.members[member].id, held.members[member].load))
         .collect();
     let ranges = held
         .ranges
         .iter()
-        .map(|range| (range.member, range.lower, range.upper))
+        .map(|range| {
+            let place = order
+                .iter()
+                .position(|&member| member == range.member as usize)
+                .expect("a range names a member");
+            (place as u32, range.lower, range.upper)
+        })
         .collect();
     (members, ranges, held.total)
 }
@@ -97,12 +104,13 @@ fn a_removed_worker_s_range_goes_to_the_range_below_and_the_first_s_to_the_one_a
 }
 
 /// A worker a registration took off a model is unlisted under that
-/// model alone and keeps its place, its range and its load under the
-/// models the word does not name, where its next booking alone lands.
-/// The words of a row's facts unlist nobody, and a model whose last
-/// worker left this way takes its partition with it. The word fences
-/// nobody: a model that never listed the two lists them from its first
-/// view.
+/// model alone: no booking lands on it there, and the partition keeps
+/// its place, its range and its load for it. Under the models the word
+/// does not name it is listed on, and its next booking lands there
+/// alone. The words of a row's facts unlist nobody, and a model whose
+/// last worker left this way keeps its partition, with both places. The
+/// word fences nobody: a model that never listed the two lists them from
+/// its first view.
 #[test]
 fn a_worker_a_registration_took_off_a_model_is_unlisted_under_that_model_alone() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -123,27 +131,34 @@ fn a_worker_a_registration_took_off_a_model_is_unlisted_under_that_model_alone()
     ] {
         scorer.on_membership(&word);
     }
-    assert_eq!((listing("a"), listing("b")), (a, b.clone()));
-    // Off model a, and off a model no decision listed.
+    assert_eq!((listing("a"), listing("b")), (a.clone(), b.clone()));
+    assert_eq!(listed_under(&scorer, moved), 2);
+    // Off model a, and off a model no decision listed: its place under
+    // a is kept, and the index names it under b alone.
     scorer.on_membership(&Membership::Left {
         id: moved,
         models: &["a".into(), "c".into()],
     });
-    assert_eq!(listing("a").0, [(pool_a[0].id, 0)]);
+    assert_eq!(listing("a"), a, "its place, its range and its load");
+    assert_eq!(kept_of(&scorer, "a"), [moved]);
+    assert_eq!(listed_under(&scorer, moved), 1);
     assert_eq!(listing("b"), b, "a model the word does not name moved");
+    assert!(kept_of(&scorer, "b").is_empty());
     // Its next booking lands under the model it serves, and there alone.
     book(&scorer, &pool_b, 1, 5, SECOND);
-    assert_eq!(listing("a").2, 30, "booked under the model it left");
+    assert_eq!(listing("a"), a, "booked under the model it left");
     assert_eq!(listing("b").0[1], (moved, 35));
-    // The model's last worker leaves the same way, and the partition
-    // with it.
+    // The model's last worker leaves the same way: the partition stays
+    // with both places, and the index names it under no worker.
     let held = of(&scorer, "a");
     scorer.on_membership(&Membership::Left {
         id: pool_a[0].id,
         models: &["a".into()],
     });
-    assert!(scorer.partitions.load().get("a").is_none());
-    assert!(held.lock().left, "a decision that holds it takes the next");
+    assert!(Arc::ptr_eq(&of(&scorer, "a"), &held));
+    assert!(!held.lock().has_left());
+    assert_eq!(kept_of(&scorer, "a"), [pool_a[0].id, moved]);
+    assert_eq!(listed_under(&scorer, pool_a[0].id), 1);
     assert_eq!(listing("b").0.len(), 4);
     // Both workers left a model a moment ago, and another lists them.
     led_by(
@@ -157,7 +172,8 @@ fn a_worker_a_registration_took_off_a_model_is_unlisted_under_that_model_alone()
 
 /// A new incarnation that comes back with a model less is unlisted
 /// under that model, by the word said for it behind its replacement's,
-/// and takes its predecessor's place, range and load under the rest. A
+/// and takes its predecessor's place, range and load under the rest.
+/// The place under the model it left is kept under the new handle. A
 /// decision of that model over an older view, between the two words
 /// and behind them, lists the old handle nowhere.
 #[test]
@@ -183,16 +199,26 @@ fn a_new_incarnation_off_a_model_takes_its_predecessor_s_place_under_the_rest() 
         models: &["a".into()],
     });
     older(3 * SECOND);
-    assert_eq!(listing_of(&scorer, "a").0, [(pool_a[0].id, 0)]);
+    assert_eq!(
+        listing_of(&scorer, "a").0,
+        [(pool_a[0].id, 0), (new, 30)],
+        "the place stands under the new handle"
+    );
+    assert_eq!(kept_of(&scorer, "a"), [new]);
+    assert_eq!(
+        (listed_under(&scorer, old), listed_under(&scorer, new)),
+        (0, 1)
+    );
     let after = listing_of(&scorer, "b");
     assert_eq!(after.0[1], (new, 30), "its predecessor's place and load");
     assert_eq!((after.0.len(), after.1, after.2), (4, b.1, b.2));
 }
 
 /// A new incarnation under another role left every model of its
-/// predecessor's list. The word names them all, so the replacement has
-/// no place to carry: the new handle is listed nowhere until a view of
-/// its own pool names it, and no place passes from one role to another.
+/// predecessor's list. The word names them all, so no place passes from
+/// one role to another: the index names neither handle, and a booking of
+/// the new handle lands nowhere. Each partition keeps the place under
+/// the new handle, for a view of its own pool that names it.
 #[test]
 fn a_new_incarnation_under_another_role_takes_no_place_of_its_predecessor() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -209,11 +235,24 @@ fn a_new_incarnation_under_another_role_takes_no_place_of_its_predecessor() {
         id: new,
         models: &["a".into(), "b".into()],
     });
-    let (a, b) = (listing_of(&scorer, "a").0, listing_of(&scorer, "b").0);
-    assert_eq!((a.len(), b.len()), (1, 3));
-    for (id, _) in a.iter().chain(&b) {
-        assert!(*id != old && *id != new, "neither handle is listed");
-    }
+    assert_eq!(
+        (listed_under(&scorer, old), listed_under(&scorer, new)),
+        (0, 0)
+    );
+    assert_eq!(kept_of(&scorer, "a"), [new]);
+    assert_eq!(kept_of(&scorer, "b"), [new]);
+    // A booking under its new role names the new handle, and no
+    // partition takes it.
+    let (a, b) = (listing_of(&scorer, "a"), listing_of(&scorer, "b"));
+    let renamed = [
+        pool_a[0],
+        Candidate {
+            id: new,
+            ..pool_a[1]
+        },
+    ];
+    book(&scorer, &renamed, 1, 7, SECOND);
+    assert_eq!((listing_of(&scorer, "a"), listing_of(&scorer, "b")), (a, b));
 }
 
 #[test]

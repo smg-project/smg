@@ -27,7 +27,11 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
-        transforms::{pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes, TransformError},
+        scratch,
+        transforms::{
+            buffer_over_decoder_limit, pad_to_size_pil_rgb, resize_bicubic_pil_rgb, rgb_bytes,
+            TransformError, TENSOR_PIXEL_BYTES,
+        },
     },
 };
 
@@ -348,11 +352,31 @@ impl DeepseekV41Processor {
         }
     }
 
+    /// [`Self::plan_image_grid`] held to the allocation limit of the image
+    /// decoder: a plan whose float tensor, the largest buffer of the image (its
+    /// tiles cover the resized image), is above it is refused here, before
+    /// any buffer is built, so the token count and the preprocessing agree on
+    /// every image.
+    fn checked_plan(&self, width: u32, height: u32) -> Result<GridPlan, TransformError> {
+        let plan = self.plan_image_grid(width, height);
+        if let Some((bytes, limit)) = buffer_over_decoder_limit(
+            plan.best_width as u64,
+            plan.best_height as u64,
+            TENSOR_PIXEL_BYTES,
+        ) {
+            return Err(TransformError::ShapeError(format!(
+                "a {width}x{height} image plans a {}x{} tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image",
+                plan.best_width, plan.best_height
+            )));
+        }
+        Ok(plan)
+    }
+
     /// The resize plan of every image of the batch, in order.
-    fn plans(&self, images: &[&DynamicImage]) -> Vec<GridPlan> {
+    fn plans(&self, images: &[&DynamicImage]) -> Result<Vec<GridPlan>, TransformError> {
         images
             .iter()
-            .map(|image| self.plan_image_grid(image.width(), image.height()))
+            .map(|image| self.checked_plan(image.width(), image.height()))
             .collect()
     }
 
@@ -368,7 +392,7 @@ impl DeepseekV41Processor {
         if images.is_empty() {
             return Err(TransformError::EmptyBatch);
         }
-        let plans = self.plans(images);
+        let plans = self.plans(images)?;
         let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
         let p = self.patch_size;
         let patch_bytes = output_len(&[3, p, p, writer.element_size()])?;
@@ -423,8 +447,10 @@ fn value_table() -> [f32; 256] {
 /// less 127.5, over 127.5, the same for the three channels. In `f32` it
 /// rounds once where the reference rounds twice, so half of its `float32`
 /// values are not the reference's; narrowed to `bfloat16` or `float16`,
-/// every byte's value is the reference's value narrowed, which is why the
-/// one-pass wire is written in those two dtypes only.
+/// every byte's value is the reference's value narrowed. So the one-pass
+/// wire is written with this normalization in those two dtypes, and with
+/// [`value_table`] itself in `float32`; it names this normalization in all
+/// three.
 fn wire_norm(patch_size: usize) -> PixelNorm {
     PixelNorm {
         scale: 1.0,
@@ -505,15 +531,14 @@ impl VisionPreProcessor for DeepseekV41Processor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
 
-        let plans = self.plans(images);
+        let plans = self.plans(images)?;
         let total_patches: usize = plans.iter().map(|plan| plan.n_vit_h * plan.n_vit_w).sum();
         let p = self.patch_size;
         // Every image's patches land in the one buffer the engine reads, in
-        // order; no per-image copy.
-        let mut encoder_input = Vec::new();
-        encoder_input
-            .try_reserve_exact(output_len(&[total_patches, 3, p, p])?)
-            .map_err(refused)?;
+        // order; no per-image copy. The buffer comes from the thread's float
+        // pool, where the tensor a sent request wrote out went back.
+        let mut encoder_input =
+            scratch::try_take_f32_cap(output_len(&[total_patches, 3, p, p])?).map_err(refused)?;
         let table = value_table();
         for (image, plan) in images.iter().zip(&plans) {
             let transformed = self.transform(image, plan)?;
@@ -527,25 +552,31 @@ impl VisionPreProcessor for DeepseekV41Processor {
         Ok(with_spans(images, &plans, encoder_input.into()))
     }
 
-    /// The batch written once in `dtype` through the crate's writer, for
-    /// `bfloat16` and `float16`: every byte's value there is the float
-    /// path's value narrowed. `None` for `float32`, where the values of the
-    /// normalization a wire carries are not the reference's (the two-pass
-    /// path serves them), and for `uint8` (the processor emits floats).
+    /// The batch written once in `dtype` through the crate's writer. For
+    /// `bfloat16` and `float16` the writer is that of the normalization the
+    /// wire carries: every byte's value there is the float path's value
+    /// narrowed. In `float32` the values of that normalization are not the
+    /// reference's, so the writer is that of `value_table` itself: every
+    /// element is the four bytes of the float path's value, and neither the
+    /// float tensor nor its copy into bytes is made. `None` for `uint8` (the
+    /// processor emits floats).
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        if !matches!(dtype, EncoderDtype::BFloat16 | EncoderDtype::Float16) {
-            return None;
-        }
-        let writer = WireWriter::new(&wire_norm(self.patch_size), dtype)?;
+        let writer = match dtype {
+            EncoderDtype::BFloat16 | EncoderDtype::Float16 => {
+                WireWriter::new(&wire_norm(self.patch_size), dtype)?
+            }
+            EncoderDtype::Float32 => WireWriter::of_table(&[value_table(); 3], dtype)?,
+            EncoderDtype::Uint8 => return None,
+        };
         Some(self.preprocess_into_wire(images, dtype, &writer))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        Ok(self.plan_image_grid(width, height).num_image_tokens())
+        Ok(self.checked_plan(width, height)?.num_image_tokens())
     }
 
     fn model_name(&self) -> &'static str {
@@ -556,7 +587,10 @@ impl VisionPreProcessor for DeepseekV41Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits};
+    use crate::{
+        encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits},
+        vision::transforms::RGB_PIXEL_BYTES,
+    };
 
     fn plan(width: u32, height: u32) -> GridPlan {
         DeepseekV41Processor::new().plan_image_grid(width, height)
@@ -670,6 +704,54 @@ mod tests {
         );
     }
 
+    /// `patch_size` and `downsample_ratio`, the `vision_config` names, set
+    /// the grid: each key moves the plan of a 640x480 image away from the
+    /// checkpoint's 14 and 3 by itself, and a zero is floored at one.
+    #[test]
+    fn the_grid_follows_the_patch_size_and_downsample_ratio_keys() {
+        let from = |value: serde_json::Value| {
+            let config: PreProcessorConfig = serde_json::from_value(value).unwrap();
+            DeepseekV41Processor::from_preprocessor_config(&config)
+        };
+        // (LLM grid, pixel box), each as (height, width).
+        let grid = |p: GridPlan| ((p.n_llm_h, p.n_llm_w), (p.best_height, p.best_width));
+
+        assert_eq!(grid(plan(640, 480)), ((12, 16), (490, 644)));
+        // The patch sets the pixel box and the grid.
+        let patch = from(serde_json::json!({"patch_size": 16}));
+        assert_eq!(
+            grid(patch.plan_image_grid(640, 480)),
+            ((10, 14), (480, 640))
+        );
+        // The ratio sets the grid alone.
+        let ratio = from(serde_json::json!({"downsample_ratio": 2}));
+        assert_eq!(
+            grid(ratio.plan_image_grid(640, 480)),
+            ((18, 23), (490, 644))
+        );
+
+        // A zero would divide by zero (patch) or saturate the grid
+        // (downsample): each key is floored at one.
+        let zero = from(serde_json::json!({"patch_size": 0, "downsample_ratio": 0}));
+        assert_eq!((zero.patch_size, zero.downsample_ratio), (1, 1));
+    }
+
+    /// `min_pixels` of the config sets the floor below which a small image
+    /// is scaled up; a config without it keeps the default.
+    #[test]
+    fn the_floor_follows_the_min_pixels_key() {
+        let from = |value: serde_json::Value| {
+            let config: PreProcessorConfig = serde_json::from_value(value).unwrap();
+            DeepseekV41Processor::from_preprocessor_config(&config)
+        };
+
+        assert_eq!(
+            from(serde_json::json!({"min_pixels": 1024})).min_pixels,
+            1024
+        );
+        assert_eq!(from(serde_json::json!({})).min_pixels, DEFAULT_MIN_PIXELS);
+    }
+
     #[test]
     fn respects_max_image_tokens() {
         let config: PreProcessorConfig =
@@ -772,8 +854,10 @@ mod tests {
     /// The one-pass wire against the two-pass bytes (`preprocess`, then the
     /// write in the wire's dtype): single images and a batch of different
     /// sizes, resized and padded (640x480, 1920x1080, 96x48) and at the
-    /// plan's own size (546x546), in both dtypes the wire is written in.
-    /// The outputs beside the patches are the two-pass path's.
+    /// plan's own size (546x546), in the three dtypes the wire is written
+    /// in: the two narrow ones and `float32`, whose wire holds the four
+    /// bytes of every value of the float tensor. The outputs beside the
+    /// patches are the two-pass path's.
     #[test]
     fn the_wire_equals_the_two_pass_bytes() {
         let processor = DeepseekV41Processor::new();
@@ -785,7 +869,11 @@ mod tests {
         ];
         let own_size = processor.plan_image_grid(546, 546);
         assert_eq!((own_size.best_width, own_size.best_height), (546, 546));
-        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
             for refs in [
                 vec![&images[0]],
                 vec![&images[3]],
@@ -843,12 +931,14 @@ mod tests {
         }
     }
 
-    /// Why the wire is written in two dtypes only. Narrowed to `bfloat16` or
-    /// `float16`, the writer's value of every byte is the float path's value
-    /// narrowed. In `float32` the normalization a wire carries rounds once
-    /// where the reference rounds twice, and half of the bytes differ: that
-    /// dtype is left to the two-pass path, as `uint8` is (the processor
-    /// emits floats). The empty batch answers as `preprocess` does.
+    /// Why the `float32` wire is written with the float path's own table.
+    /// Narrowed to `bfloat16` or `float16`, the writer's value of every byte
+    /// is the float path's value narrowed. In `float32` the normalization a
+    /// wire carries rounds once where the reference rounds twice, and half
+    /// of the bytes differ: the writer of that dtype is the one of the float
+    /// path's table, which writes the four bytes of its every value. `uint8`
+    /// is not offered (the processor emits floats). The empty batch answers
+    /// as `preprocess` does.
     #[test]
     fn the_wire_is_written_only_where_its_values_are_the_float_paths() {
         let processor = DeepseekV41Processor::new();
@@ -880,24 +970,32 @@ mod tests {
             "float32 values that are not the reference's"
         );
 
-        let image = gradient(64, 48, 1);
-        for dtype in [EncoderDtype::Float32, EncoderDtype::Uint8] {
-            assert!(
-                processor.preprocess_wire(&[&image], dtype).is_none(),
-                "{dtype}"
-            );
+        let own = WireWriter::of_table(&[reference; 3], EncoderDtype::Float32).unwrap();
+        let expected: Vec<u8> = reference
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        for channel in 0..3 {
+            let mut written = [0u8; 1024];
+            own.write_channel(&mut written, &pixels, channel);
+            assert!(written[..] == expected[..], "float32, channel {channel}");
         }
+
+        let image = gradient(64, 48, 1);
+        assert!(processor
+            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .is_none());
         assert!(matches!(
             processor.preprocess_wire(&[], EncoderDtype::BFloat16),
             Some(Err(TransformError::EmptyBatch))
         ));
     }
 
-    /// A patch too large for any allocation, and a batch of them too large
-    /// for `usize` to count: the request reads an error in both forms of the
-    /// output.
+    /// A patch too large for the image decoder's allocation limit plans even a
+    /// one-pixel image past it: the plan refuses the image in both forms of
+    /// the output, alone and in a batch, before any patch output is reserved.
     #[test]
-    fn a_patch_output_that_cannot_be_reserved_is_an_error() {
+    fn a_patch_that_plans_past_the_image_decoders_allocation_limit_is_refused_by_the_plan() {
         let processor = DeepseekV41Processor {
             patch_size: 1 << 30,
             ..DeepseekV41Processor::new()
@@ -915,12 +1013,65 @@ mod tests {
             processor.preprocess(&[&image]),
         ] {
             assert!(
-                matches!(&result, Err(TransformError::ReserveRefused(message))
-                    if message
-                        .strip_prefix("cannot reserve DeepSeek-V4.1 patch output: ")
-                        .is_some_and(|cause| !cause.is_empty())),
+                matches!(&result, Err(TransformError::ShapeError(message))
+                    if message.contains("the image decoder admits")),
                 "{result:?}"
             );
         }
+    }
+
+    /// A patch output whose size `usize` cannot count is refused with the
+    /// reservation's own error.
+    #[test]
+    fn a_patch_output_that_usize_cannot_count_is_refused() {
+        let result = output_len(&[usize::MAX, 2]);
+        assert!(
+            matches!(&result, Err(TransformError::ReserveRefused(message))
+                if message == "cannot reserve DeepSeek-V4.1 patch output: its size overflows usize"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_plan_past_the_image_decoders_allocation_limit_is_refused_before_any_buffer() {
+        // A pixel floor and a token cap this large plan an ordinary image
+        // whose resized image fits the limit the image decoder admits for one
+        // decoded image while its float tensor passes it: the tensor is the
+        // buffer held. The plan alone is read, no buffer is built.
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        let processor = DeepseekV41Processor::from_preprocessor_config(&config);
+        let plan = processor.plan_image_grid(640, 480);
+        let pixels = (plan.best_width * plan.best_height) as u64;
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(pixels * RGB_PIXEL_BYTES <= limit);
+        assert!(pixels * TENSOR_PIXEL_BYTES > limit);
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        assert!(DeepseekV41Processor::new()
+            .calculate_num_tokens(640, 480)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_portrait_plan_is_held_to_the_limit_by_its_height() {
+        // The same floor and cap plan a portrait image whose float tensor
+        // passes the limit the image decoder admits for one decoded image
+        // while a square of its width fits it: the plan is read by both of
+        // its sides. The plan alone is read, no buffer is built.
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":67108864,"max_image_tokens":1099511627776}"#,
+        )
+        .unwrap();
+        let processor = DeepseekV41Processor::from_preprocessor_config(&config);
+        let plan = processor.plan_image_grid(300, 900);
+        let (width, height) = (plan.best_width as u64, plan.best_height as u64);
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(height > width);
+        assert!(width * width * TENSOR_PIXEL_BYTES <= limit);
+        assert!(width * height * TENSOR_PIXEL_BYTES > limit);
+        assert!(processor.calculate_num_tokens(300, 900).is_err());
     }
 }

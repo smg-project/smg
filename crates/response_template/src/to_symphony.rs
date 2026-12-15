@@ -40,6 +40,9 @@
 //!   alternative of an open shares one header, and of a close one trailer. The stream's stop
 //!   closes a call, as transformers closes a region at the end of the text whatever its close; a
 //!   stream cut for length leaves the call cut.
+//! - **Envelopes.** A call that is one plain JSON object naming it (`"function": "{content}"`)
+//!   is read with the name at `name` and the arguments at `arguments`, written as the model wrote
+//!   them: a string member is not typed by the tool's schema, as transformers types it.
 //! - **Tagged parameters.** `xml-inline` arguments are parameters found as `finditer` finds the
 //!   tag pattern: the tag, from its first literal through its value, which must be one way through
 //!   the pattern, and the ways the value ends after it, each the text the match takes and then,
@@ -50,8 +53,9 @@
 //!
 //! Everything else is refused by name ([`Refusals`], each with a stable [`Construct`] code), and
 //! the compile goes on after a refused construct, so that one compile lists every construct a
-//! template uses that no table reads. Calls whose arguments are JSON are not lowered yet
-//! ([`Construct::JsonArguments`], [`Construct::JsonEnvelope`]), nor are key-value lines.
+//! template uses that no table reads. Calls named by their open or the template with JSON
+//! arguments are not lowered yet ([`Construct::JsonArguments`]), nor an envelope kept as text
+//! where it is not JSON ([`Construct::JsonEnvelope`]), nor key-value lines.
 //!
 //! A table's structural tags write what the model's chat template renders, which the template's
 //! patterns leave open: [`layout::learn`] learns that layout from the chat template's renderings
@@ -70,7 +74,7 @@ use std::{
 use serde_json::Value;
 use symphony::{
     shape::{
-        self, Arguments, CallShape, Dialect, End, NameSource, ShapeError, Slot, ValueParser,
+        self, Arguments, CallShape, Dialect, End, NameSource, Path, ShapeError, Slot, ValueParser,
         HOLD_CAP,
     },
     CallSyntax, Emits, Format, ValueRead,
@@ -248,7 +252,8 @@ impl Compiler<'_> {
         }
     }
 
-    /// The checks a text field passes: text content, no transform, no repeats.
+    /// The checks a text field passes: text content, no transform, and no repeats unless its
+    /// values join with nothing (`"join": ""`), as a stream joins a field written twice.
     fn text_field(&mut self, field: &ResponseTemplateField) -> bool {
         let scope = scope(field);
         let before = self.refusals.len();
@@ -267,7 +272,7 @@ impl Compiler<'_> {
                 Refused::new(Construct::TextFieldTransform, "a transform of a text field"),
             );
         }
-        if field.repeats {
+        if field.repeats && field.join.as_deref() != Some("") {
             self.refuse(
                 &scope,
                 Refused::new(Construct::RepeatedTextField, "a text field that repeats"),
@@ -570,7 +575,8 @@ impl Compiler<'_> {
             header: pattern(&header),
             name: match named {
                 Named::Literal(name) => NameSource::Literal(name.into()),
-                Named::Group(_) | Named::Envelope => NameSource::Header,
+                Named::Group(_) => NameSource::Header,
+                Named::Envelope => NameSource::Body,
             },
             arguments,
             trailer: pattern(&trailer),
@@ -616,17 +622,23 @@ impl Compiler<'_> {
         }
     }
 
-    /// The call's arguments: tagged parameters are lowered; every other form is refused by name,
-    /// with what else the field's content uses that no table reads.
+    /// The call's arguments: tagged parameters and a JSON object that names the call are lowered;
+    /// every other form is refused by name, with what else the field's content uses that no table
+    /// reads.
     fn call_arguments(
         &mut self,
         scope: &str,
         content: &Content,
         named: Option<&Named>,
     ) -> Option<(Arguments, String, bool)> {
+        let (_, _, allow_non_json) = content.json_args();
         let arguments = match (named, content.parser) {
             (Some(Named::Group(_) | Named::Literal(_)), ContentParser::XmlInline) => {
                 self.params(scope, content)
+            }
+            // A dialect is refused below.
+            (Some(Named::Envelope), ContentParser::Json) if !allow_non_json => {
+                (!content.json_dialect()).then(envelope)
             }
             (Some(named), parser) => {
                 self.refuse(scope, unlowered(parser, named));
@@ -959,10 +971,11 @@ impl Compiler<'_> {
             .iter()
             .map(|(state, slack, scope, own)| (*state, slack, scope, Some(own.as_str())));
         let mut out = Vec::new();
+        let rows = self.table.by_state();
         for (state, slack, scope, own) in after.chain(before) {
-            for &(from, on, _) in &self.table.rows {
+            for &(on, _) in Table::rows_of(&rows, state) {
                 let marker = self.table.terminals[on].as_str();
-                if from != state || own == Some(marker) {
+                if own == Some(marker) {
                     continue;
                 }
                 let Some(first) = marker.chars().next() else {
@@ -1010,12 +1023,24 @@ enum Named {
     Envelope,
 }
 
+/// A call written as one plain JSON object that names it (`"function": "{content}"`): the name
+/// at `name` and the arguments at `arguments`, the members of the API's call, the arguments
+/// written as the model wrote them. With a short description for the summary.
+fn envelope() -> (Arguments, String, bool) {
+    let arguments = Arguments::Envelope {
+        dialect: Dialect::default(),
+        name: Path::new(["name"]),
+        arguments: Path::new(["arguments"]),
+    };
+    (arguments, "envelope".to_owned(), true)
+}
+
 /// Why a call's arguments, written with `parser` and named as `named` says, are not lowered.
 fn unlowered(parser: ContentParser, named: &Named) -> Refused {
     match (parser, named) {
         (ContentParser::Json, Named::Envelope) => Refused::new(
             Construct::JsonEnvelope,
-            "a call as one JSON object holding its name and arguments",
+            "a call as one JSON object, kept as text where it is not JSON",
         ),
         (ContentParser::Json, Named::Group(_) | Named::Literal(_)) => Refused::new(
             Construct::JsonArguments,
@@ -1222,6 +1247,13 @@ struct Table {
     calls: Option<Calls>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The rows the lowering was handed to read, the rows of one state at a time: for a test
+    /// to count.
+    static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Table {
     fn terminal(&mut self, text: &str) -> usize {
         match self.terminals.iter().position(|t| t == text) {
@@ -1231,6 +1263,26 @@ impl Table {
                 self.terminals.len() - 1
             }
         }
+    }
+
+    /// The rows of each state, in their order: the marker and where it moves.
+    fn by_state(&self) -> Vec<Vec<(usize, usize)>> {
+        let mut out = vec![Vec::new(); self.states.len()];
+        for &(from, on, to) in &self.rows {
+            if from >= out.len() {
+                out.resize(from + 1, Vec::new());
+            }
+            out[from].push((on, to));
+        }
+        out
+    }
+
+    /// The rows of `state` among the rows `by_state` gave; none where no row leaves it.
+    fn rows_of(rows: &[Vec<(usize, usize)>], state: usize) -> &[(usize, usize)] {
+        let rows = rows.get(state).map_or(&[][..], Vec::as_slice);
+        #[cfg(test)]
+        ROWS_READ.with(|read| read.set(read.get() + rows.len()));
+        rows
     }
 
     fn next(&self, from: usize, on: usize) -> Option<usize> {
@@ -1258,10 +1310,10 @@ impl Table {
     /// goes on from its end: `<|end|><|start|>assistant`, in a state that `<|end|>` closes, closes
     /// it, and the rest is dropped where the state after it drops its text.
     fn derive(&mut self) {
-        let direct = self.rows.clone();
+        let direct = self.by_state();
         for from in 0..self.states.len() {
             for on in 0..self.terminals.len() {
-                if direct.iter().any(|&(f, o, _)| f == from && o == on) {
+                if Self::rows_of(&direct, from).iter().any(|&(o, _)| o == on) {
                     continue;
                 }
                 if let Some(to) = self.walk(&direct, from, &self.terminals[on]) {
@@ -1275,18 +1327,19 @@ impl Table {
     /// read marker by marker, the longest first; a rest that begins with no marker is text of the
     /// state reached, which is fine only where that state drops its text and no marker that moves
     /// it could begin inside that rest.
-    fn walk(&self, direct: &[(usize, usize, usize)], from: usize, text: &str) -> Option<usize> {
+    fn walk(&self, direct: &[Vec<(usize, usize)>], from: usize, text: &str) -> Option<usize> {
         let (mut state, mut rest, mut steps) = (from, text, 0);
         loop {
             if rest.is_empty() {
                 return (steps > 0).then_some(state);
             }
-            let step = direct
+            let rows = Self::rows_of(direct, state);
+            let step = rows
                 .iter()
-                .filter(|&&(f, on, _)| f == state && rest.starts_with(self.terminals[on].as_str()))
-                .max_by_key(|&&(_, on, _)| self.terminals[on].len());
+                .filter(|&&(on, _)| rest.starts_with(self.terminals[on].as_str()))
+                .max_by_key(|&&(on, _)| self.terminals[on].len());
             match step {
-                Some(&(_, on, to)) => {
+                Some(&(on, to)) => {
                     rest = &rest[self.terminals[on].len()..];
                     state = to;
                     steps += 1;
@@ -1295,9 +1348,9 @@ impl Table {
                     if steps == 0 || !self.states[state].framing {
                         return None;
                     }
-                    let read = direct
+                    let read = rows
                         .iter()
-                        .any(|&(f, on, _)| f == state && runs_into(rest, &self.terminals[on], 0));
+                        .any(|&(on, _)| runs_into(rest, &self.terminals[on], 0));
                     return (!read).then_some(state);
                 }
             }
@@ -1310,15 +1363,14 @@ impl Table {
     /// table would read it as text where the template reads the other.
     fn hidden_markers(&self) -> Vec<Refused> {
         let mut out = Vec::new();
+        let rows = self.by_state();
         for from in 0..self.states.len() {
-            let moving: Vec<&str> = self
-                .rows
+            let moving: Vec<&str> = Self::rows_of(&rows, from)
                 .iter()
-                .filter(|&&(f, _, _)| f == from)
-                .map(|&(_, on, _)| self.terminals[on].as_str())
+                .map(|&(on, _)| self.terminals[on].as_str())
                 .collect();
             for (on, text) in self.terminals.iter().enumerate() {
-                if self.next(from, on).is_some() {
+                if Self::rows_of(&rows, from).iter().any(|&(o, _)| o == on) {
                     continue;
                 }
                 let hides = moving.iter().find(|marker| {

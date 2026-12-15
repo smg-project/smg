@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
-    common::{invalid, GenerationRequest},
+    common::{invalid, validate_batch_len, GenerationRequest},
     validated::Normalizable,
 };
 
@@ -56,20 +56,39 @@ impl DecisionInput {
         match self {
             Self::Text(text) => text.clone(),
             Self::Messages(messages) => {
-                let mut text = String::new();
-                for message in messages {
-                    match &message.content {
-                        DecisionInputContent::Text(content) => append_text(&mut text, content),
-                        DecisionInputContent::Parts(parts) => {
-                            for part in parts {
-                                if let DecisionInputPart::InputText { text: content, .. } = part {
-                                    append_text(&mut text, content);
-                                }
-                            }
+                // Sized before a byte is copied; a text that stands alone is its own copy.
+                let mut len = 0_usize;
+                let mut first = "";
+                for_each_text(messages, |content| {
+                    if !content.is_empty() {
+                        if len == 0 {
+                            first = content;
                         }
+                        len += content.len() + usize::from(len != 0);
+                    }
+                });
+                if len == first.len() {
+                    first.to_owned()
+                } else {
+                    let mut text = String::with_capacity(len);
+                    for_each_text(messages, |content| append_text(&mut text, content));
+                    text
+                }
+            }
+        }
+    }
+}
+
+fn for_each_text<'a>(messages: &'a [DecisionInputMessage], mut visit: impl FnMut(&'a str)) {
+    for message in messages {
+        match &message.content {
+            DecisionInputContent::Text(content) => visit(content),
+            DecisionInputContent::Parts(parts) => {
+                for part in parts {
+                    if let DecisionInputPart::InputText { text: content, .. } = part {
+                        visit(content);
                     }
                 }
-                text
             }
         }
     }
@@ -268,12 +287,15 @@ fn check_length(value: &str, max: usize) -> Result<(), ValidationError> {
 }
 
 fn validate_input(input: &DecisionInput) -> Result<(), ValidationError> {
-    let DecisionInput::Messages(messages) = input else {
-        return Ok(());
+    let messages = match input {
+        DecisionInput::Text(text) => return check_length(text, 10_485_760),
+        DecisionInput::Messages(messages) => messages,
     };
     let mut image_count = 0;
     for message in messages {
-        if let DecisionInputContent::Parts(parts) = &message.content {
+        if let DecisionInputContent::Text(text) = &message.content {
+            check_length(text, 10_485_760)?;
+        } else if let DecisionInputContent::Parts(parts) = &message.content {
             for part in parts {
                 match part {
                     DecisionInputPart::InputText { text, .. } => {
@@ -310,7 +332,10 @@ fn validate_input(input: &DecisionInput) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Each question is scored as a prompt of its own, so the questions of one
+/// request are held to the bound of a batch of prompts.
 fn validate_questions(questions: &[DecisionQuestion]) -> Result<(), ValidationError> {
+    validate_batch_len("questions", questions.len())?;
     for question in questions {
         check_length(question.instructions(), 1_048_576)?;
         if let Some(name) = question.name() {

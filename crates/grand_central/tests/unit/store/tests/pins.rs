@@ -6,14 +6,14 @@ use super::*;
 
 /// Pins `key` to `worker` in the session table of `store`'s standing
 /// engine, as a keyed dispatch does.
-fn pinned(store: &MemoryStore, key: u64, worker: WorkerId) {
+pub(crate) fn pinned(store: &MemoryStore, key: u64, worker: WorkerId) {
     let world = store.snapshot();
     let table = world.spec().engine().sessions();
     table.dispatched(Session::from_raw(key), SessionVerdict::Pinned, worker, 0);
 }
 
 /// The worker `key`'s first pin names in that table.
-fn pin_of(store: &MemoryStore, key: u64) -> Option<WorkerId> {
+pub(crate) fn pin_of(store: &MemoryStore, key: u64) -> Option<WorkerId> {
     let world = store.snapshot();
     let table = world.spec().engine().sessions();
     table.pins(Session::from_raw(key)).map(|pins| pins[0])
@@ -39,7 +39,7 @@ fn a_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     pinned(&store, 12, b);
     pinned(&store, 13, a);
     let of = |key: u64| pin_of(&store, key);
-    let revision = store.get(a).expect("the row").revision;
+    let revision = store.row(a).expect("the row").revision;
     store.remove(a, revision).expect("removed");
     // The removal drops none: the key may be registered again.
     assert_eq!((of(11), of(13)), (Some(a), Some(a)));
@@ -51,7 +51,7 @@ fn a_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     assert_ne!(life, b);
     assert_eq!(of(12), Some(life), "a new life of the same worker");
     // Removed again, then registered in another role: another worker.
-    let revision = store.get(again).expect("the row").revision;
+    let revision = store.row(again).expect("the row").revision;
     store.remove(again, revision).expect("removed");
     store.upsert(WorkerFacts {
         role: Role::Decode,
@@ -102,6 +102,7 @@ impl Journal for AtTheRelease {
         _: WorkerId,
         _: WorkerStatus,
         _: WorkerStatus,
+        _: bool,
         _: Arc<[String]>,
     ) -> bool {
         true
@@ -118,6 +119,11 @@ impl Journal for AtTheRelease {
     }
 
     fn followed(&self) -> Option<u64> {
+        None
+    }
+
+    fn led(&self) -> Option<u64> {
+        // It keeps no log, so it tracks no take.
         None
     }
 
@@ -161,7 +167,7 @@ fn registrations_of_one_key_rename_its_pins_in_their_order() {
     // A key that left: registered again, and that life replaced at once.
     let b = ready(&store, "http://b:8000");
     pinned(&store, 12, b);
-    let revision = store.get(b).expect("the row").revision;
+    let revision = store.row(b).expect("the row").revision;
     store.remove(b, revision).expect("removed");
     let third = third_behind("http://b:8000");
     store.upsert(facts("http://b:8000", 2));
@@ -179,7 +185,7 @@ fn a_returned_keys_old_pins_are_forgotten_behind_the_workers_lock() {
     let store = Rc::new(MemoryStore::journaled(Arc::new(AtTheRelease)));
     let a = ready(&store, "http://a:8000");
     pinned(&store, 11, a);
-    let revision = store.get(a).expect("the row").revision;
+    let revision = store.row(a).expect("the row").revision;
     store.remove(a, revision).expect("removed");
     let at_release = Rc::new(Cell::new(None));
     let (behind, seen) = (Rc::clone(&store), Rc::clone(&at_release));
@@ -201,7 +207,7 @@ fn a_key_registered_again_past_the_absences_time_takes_no_pin() {
     store.apply(ruled).expect("above the unbound start");
     let a = ready(&store, "http://a:8000");
     pinned(&store, 11, a);
-    let revision = store.get(a).expect("the row").revision;
+    let revision = store.row(a).expect("the row").revision;
     store.remove(a, revision).expect("removed");
     assert_eq!(pin_of(&store, 11), Some(a), "inside its time");
     std::thread::sleep(Duration::from_millis(1_100));
@@ -218,7 +224,7 @@ fn the_tick_ends_the_absence_of_a_key_that_stays_away() {
     store.apply(ruled).expect("above the unbound start");
     let a = ready(&store, "http://a:8000");
     pinned(&store, 21, a);
-    let revision = store.get(a).expect("the row").revision;
+    let revision = store.row(a).expect("the row").revision;
     store.remove(a, revision).expect("removed");
     store.end_gone(Instant::now());
     assert_eq!(pin_of(&store, 21), Some(a), "inside its time");
@@ -240,7 +246,7 @@ fn a_followed_key_registered_again_as_the_worker_it_was_takes_its_pins() {
         change.id()
     };
     let leave = |id: WorkerId| {
-        let revision = leader.get(id).expect("the row").revision;
+        let revision = leader.row(id).expect("the row").revision;
         let change = leader.remove(id, revision).expect("removed");
         followed(&leader, &follower, change);
     };
@@ -284,7 +290,7 @@ fn a_followed_key_registered_again_past_the_absences_time_takes_no_pin() {
     let leader = MemoryStore::new();
     let followers = [MemoryStore::new(), MemoryStore::new()];
     let joined = leader.upsert(facts("http://a:8000", 1));
-    let revision = leader.get(joined.id()).expect("the row");
+    let revision = leader.row(joined.id()).expect("the row");
     for follower in &followers {
         follower
             .apply(manual_ruled(1, 1, 1))
@@ -315,7 +321,7 @@ fn a_key_a_follower_saw_leave_takes_its_pins_at_the_followers_own_write() {
     let joined = leader.upsert(facts("http://a:8000", 1));
     followed(&leader, &follower, joined);
     pinned(&follower, 11, joined.id());
-    let revision = leader.get(joined.id()).expect("the row");
+    let revision = leader.row(joined.id()).expect("the row");
     let removed = leader.remove(joined.id(), revision.revision);
     followed(&leader, &follower, removed.expect("removed"));
     let again = follower.upsert(facts("http://a:8000", 2)).id();
@@ -354,7 +360,7 @@ fn a_snapshot_moves_the_pins_of_the_rows_it_drops() {
         let of = |key: u64| pin_of(&follower, key);
         // The follower hears none of these writes.
         let leave = |id: WorkerId| {
-            let revision = leader.get(id).expect("the row").revision;
+            let revision = leader.row(id).expect("the row").revision;
             leader.remove(id, revision).expect("removed");
         };
         leave(a);
@@ -375,6 +381,171 @@ fn a_snapshot_moves_the_pins_of_the_rows_it_drops() {
     }
 }
 
+/// A cut names an id once. One that names it again lays its last row
+/// alone, and a key's pins move by the row that stands under its id, at
+/// a gateway's watch and at a standby's restore. The cut holds a dropped
+/// key again as the worker it was, and then its id again under another
+/// key as another worker: the key's pins leave.
+#[test]
+fn a_cut_that_names_an_id_twice_moves_a_keys_pins_by_its_last_row() {
+    for restore in [false, true] {
+        let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
+        let lay = |cut| {
+            if restore {
+                follower.restore_from(cut)
+            } else {
+                follower.watch_from(cut)
+            }
+        };
+        let first = leader.upsert(facts("http://a:8000", 1)).id();
+        assert!(lay(leader.checkpoint()));
+        pinned(&follower, 11, first);
+        let revision = leader.row(first).expect("the row").revision;
+        leader.remove(first, revision).expect("removed");
+        leader.upsert(facts("http://a:8000", 2));
+        let mut cut = leader.checkpoint();
+        let again = cut.rows.first().expect("the key's next life").clone();
+        let other = WorkerFacts {
+            key: "http://b:8000".to_owned(),
+            role: Role::Decode,
+            ..again.facts.clone()
+        };
+        cut.rows.push(WorkerRow {
+            facts: other,
+            ..again
+        });
+        assert!(lay(cut));
+        assert_eq!(pin_of(&follower, 11), None, "by the id's last row");
+    }
+}
+
+/// The key an earlier row of a twice named id held names no member once
+/// the cut is laid: the index holds a key for the member whose row holds
+/// it. The id's last row stands under its own key, and the earlier key is
+/// free for a registration, at a gateway's watch and at a standby's
+/// restore.
+#[test]
+fn a_cut_that_names_an_id_twice_leaves_its_earlier_key_free() {
+    for restore in [false, true] {
+        let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
+        let lay = |cut| {
+            if restore {
+                follower.restore_from(cut)
+            } else {
+                follower.watch_from(cut)
+            }
+        };
+        leader.upsert(facts("http://a:8000", 1));
+        let mut cut = leader.checkpoint();
+        let first = cut.rows.first().expect("the row").clone();
+        let other = WorkerFacts {
+            key: "http://b:8000".to_owned(),
+            ..first.facts.clone()
+        };
+        cut.rows.push(WorkerRow {
+            facts: other,
+            ..first.clone()
+        });
+        assert!(lay(cut));
+        assert_eq!(follower.by_key("http://a:8000"), None, "the earlier key");
+        let last = follower.by_key("http://b:8000").map(|row| row.id);
+        assert_eq!(last, Some(first.id), "the id's last row");
+        // The earlier key is free: a write under it is a registration,
+        // and the id's last row stands as it stood.
+        let back = follower.upsert(facts("http://a:8000", 2));
+        assert!(
+            matches!(back, MembershipChange::Registered { .. }),
+            "{back:?}"
+        );
+        let last = follower.by_key("http://b:8000").map(|row| row.id);
+        assert_eq!(last, Some(first.id));
+    }
+}
+
+/// A snapshot by a bare door files a member it drops as gone by the row
+/// the store kept, and the key's pins stand on file. Of a member the
+/// handed entry wrote the store kept no row: where the cut drops it,
+/// nothing is filed and its pins leave at once, at a gateway's watch and
+/// at a standby's restore.
+#[test]
+fn a_bare_snapshot_that_drops_a_member_the_handed_entry_wrote_files_nothing() {
+    for restore in [false, true] {
+        let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
+        let kept = follower.upsert(facts("http://a:8000", 1)).id();
+        let row = WorkerRow {
+            id: identity("http://b:8000", 1),
+            facts: facts("http://b:8000", 1),
+            status: WorkerStatus::Pending,
+            overloaded: false,
+            revision: 1,
+            admitted_at: Instant::now(),
+            maker: Default::default(),
+        };
+        let handed = row.id;
+        let epoch = follower.epoch() + 1;
+        let registered = MembershipChange::Registered { id: handed };
+        follower.follow_handed(Position::default(), epoch, registered, Some(row), None);
+        assert_eq!(follower.epoch(), epoch, "the handed registration landed");
+        assert_eq!(follower.row(handed), None, "the store kept no row of it");
+        pinned(&follower, 11, kept);
+        pinned(&follower, 12, handed);
+        // The leader holds neither: its cut drops both.
+        let cut = leader.checkpoint();
+        let laid = if restore {
+            follower.restore_from(cut)
+        } else {
+            follower.watch_from(cut)
+        };
+        assert!(laid);
+        assert_eq!(pin_of(&follower, 11), Some(kept), "filed by the kept row");
+        assert_eq!(pin_of(&follower, 12), None, "nothing is filed");
+    }
+}
+
+/// A snapshot by a bare door that holds a key again under a new id tells
+/// the worker by the row the store kept: where it is the worker it was,
+/// the key's pins follow to the new id. Of a member the handed entry wrote
+/// the store kept no row: where the cut holds its key again under a new
+/// id, the key's pins leave, at a gateway's watch and at a standby's
+/// restore.
+#[test]
+fn a_bare_snapshot_that_holds_a_handed_members_key_again_ends_its_pins() {
+    for restore in [false, true] {
+        let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
+        let kept = follower.upsert(facts("http://a:8000", 1)).id();
+        let row = WorkerRow {
+            id: identity("http://b:8000", 1),
+            facts: facts("http://b:8000", 1),
+            status: WorkerStatus::Pending,
+            overloaded: false,
+            revision: 1,
+            admitted_at: Instant::now(),
+            maker: Default::default(),
+        };
+        let handed = row.id;
+        let epoch = follower.epoch() + 1;
+        let registered = MembershipChange::Registered { id: handed };
+        follower.follow_handed(Position::default(), epoch, registered, Some(row), None);
+        assert_eq!(follower.epoch(), epoch, "the handed registration landed");
+        assert_eq!(follower.row(handed), None, "the store kept no row of it");
+        pinned(&follower, 11, kept);
+        pinned(&follower, 12, handed);
+        // The leader holds both keys in their next lives: the workers they
+        // were, each under a new id.
+        let next = ["http://a:8000", "http://b:8000"].map(|key| leader.upsert(facts(key, 2)).id());
+        assert_ne!(next, [kept, handed]);
+        let cut = leader.checkpoint();
+        let laid = if restore {
+            follower.restore_from(cut)
+        } else {
+            follower.watch_from(cut)
+        };
+        assert!(laid);
+        assert_eq!(pin_of(&follower, 11), Some(next[0]), "by the kept row");
+        assert_eq!(pin_of(&follower, 12), None, "no row tells the worker");
+    }
+}
+
 /// A key on file when a snapshot comes stays there where the cut does not
 /// hold it. Where the cut holds it again as the worker it was, it takes
 /// its pins.
@@ -390,7 +561,7 @@ fn a_snapshot_returns_a_key_that_had_left_to_its_pins() {
     pinned(&follower, 12, b);
     let of = |key: u64| pin_of(&follower, key);
     for id in [a, b] {
-        let revision = leader.get(id).expect("the row").revision;
+        let revision = leader.row(id).expect("the row").revision;
         let change = leader.remove(id, revision).expect("removed");
         followed(&leader, &follower, change);
     }

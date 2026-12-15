@@ -6,7 +6,8 @@
 //! message of a turn in its own `<|message_model|>`. The generation prompt is `<|message_model|>`
 //! alone, whatever the request says: the template has no thinking switch (a system message carries
 //! the `reasoning_effort`), so the output starts where a message's kind is said, and the model
-//! writes the thought or not. Everything the markers do not frame is the message's text. A kind
+//! writes the thought or not. With no prompt to replay, the output may supply the first opener
+//! itself. Everything the markers do not frame is the message's text. A kind
 //! said again inside a message's body is the kind, as the family's own parsers read it (the
 //! blocks are self-describing and may repeat in any order): `<|content_text|>` in the answer
 //! starts the answer's text over and in the thought starts the answer, `<|content_thinking|>` in
@@ -32,7 +33,7 @@ pub const INVOKE_JSON: &str = "<|content_invoke_tool_json|>";
 
 /// The Inkling table.
 pub fn inkling() -> Format {
-    rows(Format::new("inkling"))
+    rows(Format::new("inkling")).accepts_written_opener("message")
 }
 
 /// The family's rows on `format`: Inkling's terminals, states, transitions, call syntax and turn
@@ -72,9 +73,14 @@ pub(crate) fn rows(format: Format) -> Format {
 mod tests {
     use super::*;
     use crate::{
+        adapt::chat,
         engine::Engine,
         event::{Event, Text},
-        testing::{arguments_of, bytes, content, drive, dropped, names, reasoning},
+        formats::inkling2,
+        testing::{
+            arguments_of, bytes, calls, content, drive, dropped, names, reasoning,
+            the_same_at_every_cut,
+        },
         Declared,
     };
 
@@ -125,6 +131,45 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 1, .. })
         ));
+    }
+
+    #[test]
+    fn a_turn_opener_generated_without_a_prompt_is_framing() {
+        let json = r#"{"value":"<|message_model|><|content_thinking|>"}"#;
+        let output = format!("{PROMPT}<|content_text|>{json}<|end_message|>");
+        for format in [inkling(), inkling().without_calls()] {
+            the_same_at_every_cut(
+                |pieces| {
+                    let mut engine =
+                        Engine::new(format.clone(), Declared::default()).reads_json_answer();
+                    let events = drive(&mut engine, "", pieces);
+                    assert_eq!(bytes(&events), output);
+                    assert_eq!(
+                        chat::message(0, &events).message.content.as_deref(),
+                        Some(json)
+                    );
+                    assert_eq!(events[0], dropped(PROMPT));
+                    events
+                },
+                &output,
+            );
+            assert!(format.unprompted(&output).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_second_opener_is_part_of_an_already_open_header() {
+        let header = format!("{PROMPT}<|content_text|>ok<|end_message|>");
+        let doubled = format!("{PROMPT}{header}");
+        let expected = format!("{PROMPT}ok");
+        for (prompt, output) in [(PROMPT, header.as_str()), ("", doubled.as_str())] {
+            let events = run(prompt, &[output]);
+            assert_eq!(bytes(&events), output);
+            assert_eq!(
+                chat::message(0, &events).message.content.as_deref(),
+                Some(expected.as_str())
+            );
+        }
     }
 
     #[test]
@@ -355,6 +400,117 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 0, .. })
         ));
+    }
+
+    #[test]
+    fn a_text_handed_on_without_its_thought_reads_its_answer_and_calls_as_recorded() {
+        // Recorded turns, each read twice with no prompt, as two readers in a row read a whole
+        // text: the first takes the thought and hands on its content, the second reads the
+        // answer and the calls of what it was handed. Inkling's prompt opens the turn; Inkling 2
+        // opens it itself, by the marker its table reads again inside a thought.
+        let call = |name: &str, args: &str| {
+            format!(
+                "<|message_model|>{name}<|content_invoke_tool_json|>{{\"name\":\"{name}\",\"args\":{args}}}<|end_message|>"
+            )
+        };
+        let long = "Paris sits on the Seine. ".repeat(20);
+        let paris = ("get_weather", "{\"city\":\"Paris\"}");
+        let rome = ("get_weather", "{\"city\":\"Rome\"}");
+        let turns = [
+            (
+                "",
+                "Let me check.".to_string(),
+                vec![("get_weather", "{\"city\":\"Paris\",\"unit\":\"celsius\"}")],
+            ),
+            ("", format!("{long}Checking now."), vec![paris]),
+            (
+                "",
+                String::new(),
+                vec![paris, ("get_stock_price", "{\"ticker\":\"AAPL\"}")],
+            ),
+            (
+                "",
+                String::new(),
+                vec![paris, rome, ("get_stock_price", "{\"ticker\":\"MSFT\"}")],
+            ),
+            // A thought first: it alone is taken out, with the marker that opens it.
+            ("The user asks about Paris.", String::new(), vec![paris]),
+        ];
+        let malformed = |events: &[Event]| {
+            let mut events = events.iter();
+            events.any(|event| matches!(event, Event::Malformed { .. }))
+        };
+        let tables = [
+            ("inkling", inkling as fn() -> Format, ""),
+            ("inkling2", inkling2, PROMPT),
+        ];
+        for (table, format, opener) in tables {
+            for (thought, answer, asked) in &turns {
+                let mut rest = format!("<|content_text|>{answer}<|end_message|>");
+                for (name, args) in asked {
+                    rest.push_str(&call(name, args));
+                }
+                let (thinking, closed) = if thought.is_empty() {
+                    (String::new(), "")
+                } else {
+                    let thinking = format!("<|content_thinking|>{thought}");
+                    (thinking, "<|end_message|><|message_model|>")
+                };
+                let output = format!("{opener}{thinking}{closed}{rest}");
+                let written = format!("{opener}{closed}{rest}");
+                let first = format().without_calls_as_written();
+                let prompt = first.unprompted(&output);
+                let events = drive(
+                    &mut Engine::new(first, Declared::default()),
+                    &prompt,
+                    &[output.as_str()],
+                );
+                assert_eq!(reasoning(&events), *thought, "{table}");
+                assert!(!malformed(&events), "{table}: {events:?}");
+                let handed = content(&events);
+                assert_eq!(
+                    handed, written,
+                    "{table}: every byte but the thought is handed on"
+                );
+                let second = format().without_reasoning();
+                let prompt = second.unprompted(&handed);
+                let events = drive(
+                    &mut Engine::new(second, Declared::default()),
+                    &prompt,
+                    &[handed.as_str()],
+                );
+                assert_eq!(content(&events), *answer, "{table}");
+                let read: Vec<(String, String)> = asked
+                    .iter()
+                    .map(|(name, args)| ((*name).to_string(), (*args).to_string()))
+                    .collect();
+                assert_eq!(calls(&events), read, "{table}");
+                assert!(!malformed(&events), "{table}: {events:?}");
+            }
+        }
+        // The opener Inkling 2 reads again inside a thought is framing of the thought and goes
+        // with it: the text handed on holds the message's own opener and its close alone, and
+        // the second reader meets one empty message.
+        let again = "<|message_model|><|content_thinking|>one<|message_model|>two<|end_message|>";
+        let first = inkling2().without_calls_as_written();
+        let prompt = first.unprompted(again);
+        let events = drive(
+            &mut Engine::new(first, Declared::default()),
+            &prompt,
+            &[again],
+        );
+        assert_eq!(reasoning(&events), "onetwo");
+        let handed = content(&events);
+        let second = inkling2().without_reasoning();
+        let prompt = second.unprompted(&handed);
+        let events = drive(
+            &mut Engine::new(second, Declared::default()),
+            &prompt,
+            &[handed.as_str()],
+        );
+        assert!(!malformed(&events), "{events:?}");
+        assert_eq!(handed, "<|message_model|><|end_message|>");
+        assert_eq!(content(&events), "");
     }
 
     #[test]
@@ -857,6 +1013,7 @@ mod json_answer_tests {
     use crate::{
         engine::Engine,
         event::{DropReason, Event, FinishReason, Text},
+        formats::inkling2,
         testing::{bytes, content, drive, malformed, reasoning, said, the_same_at_every_cut, Said},
         Declared,
     };
@@ -1307,6 +1464,75 @@ mod json_answer_tests {
             let said = read_at_every_cut(&format, output);
             assert_eq!(said.reasoning, "");
             assert_eq!(said.content, "plan{\"a\":\"<|content_thinking|>\"}");
+        }
+    }
+
+    #[test]
+    fn a_text_handed_on_keeps_a_spelling_quoted_in_a_calls_arguments() {
+        // Two readers in a row under the option: the first takes the thought and hands on its
+        // content, the second reads the call. A spelling quoted inside the call's arguments is
+        // the arguments' text for both, as for the table: the first reader opens no thought at a
+        // quoted opener and ends no message at a quoted close.
+        let answer = |format: Format, pieces: &[&str]| {
+            let prompt = format.unprompted(&pieces.concat());
+            drive(
+                &mut Engine::new(format, Declared::default()).reads_json_answer(),
+                &prompt,
+                pieces,
+            )
+        };
+        for (format, opener) in [(inkling as fn() -> Format, ""), (inkling2, PROMPT)] {
+            for spelling in SPELLINGS {
+                // The spelling stands in the second call of the turn: each call is read anew.
+                let args = format!("{{\"city\":\"{spelling}Paris\"}}");
+                let output = format!(
+                    "{opener}<|content_text|>{{}}<|end_message|><|message_model|>get_time{INVOKE_JSON}{{\"name\":\"get_time\",\"args\":{{}}}}<|end_message|><|message_model|>get_weather{INVOKE_JSON}{{\"name\":\"get_weather\",\"args\":{args}}}<|end_message|>"
+                );
+                let handed = the_same_at_every_cut(
+                    |pieces| answer(format().without_calls_as_written(), pieces),
+                    &output,
+                );
+                assert_eq!(handed.reasoning, "", "{spelling}");
+                assert_eq!(handed.content, output, "{spelling}");
+                let events = answer(format().without_reasoning(), &[&handed.content]);
+                let read = said(&events);
+                assert_eq!(read.content, "{}", "{spelling}");
+                assert_eq!(
+                    read.calls,
+                    [
+                        ("get_time".to_string(), "{}".to_string()),
+                        ("get_weather".to_string(), args)
+                    ],
+                    "{spelling}"
+                );
+                assert_eq!(malformed(&events), [], "{spelling}: {events:?}");
+            }
+            // The quote state follows the bytes of the value alone, as in the table: a quote in
+            // the name ahead of the marker, in a header that never reaches it or behind the
+            // object moves nothing, and the first reader still takes the next message's thought.
+            let object = "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}";
+            for call in [
+                format!("get\"weather{INVOKE_JSON}{object}"),
+                "say \"hi".to_string(),
+                format!("get_weather{INVOKE_JSON}{object} x\"y"),
+            ] {
+                let output = format!(
+                    "{call}<|end_message|>{PROMPT}<|content_thinking|>Hm.<|content_text|>after"
+                );
+                let table = said(&answer(format(), &[&output]));
+                assert_eq!(table.reasoning, "Hm.", "{call}");
+                let handed = the_same_at_every_cut(
+                    |pieces| answer(format().without_calls_as_written(), pieces),
+                    &output,
+                );
+                assert_eq!(handed.reasoning, table.reasoning, "{call}");
+                let read = said(&answer(format().without_reasoning(), &[&handed.content]));
+                assert_eq!(
+                    (read.content, read.calls),
+                    (table.content, table.calls),
+                    "{call}"
+                );
+            }
         }
     }
 }

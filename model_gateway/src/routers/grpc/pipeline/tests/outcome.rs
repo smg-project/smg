@@ -1,12 +1,7 @@
-//! A single request on this wire tells Grand Central its outcome. The
-//! request's stream tells its own end, a clean one as the worker's 200 and a
-//! failed one by the status the circuit breaker samples for it. The
-//! execution stage tells an attempt that opened no stream: a call that
-//! failed, a deadline that passed before the call answered. A stream dropped
-//! before its end tells nothing.
-//!
-//! Each case runs the completion pipeline against the stub engine, under a
-//! policy document whose one stage notes what it hears of each lease.
+//! For single-worker Grand Central placements, the stream reports 200 on success, a timeout
+//! when the deadline expires or the circuit breaker's status on a sampled failure.
+//! If no stream opens, the execution stage reports the sampled failure or timeout.
+//! Unsampled failures and clients leaving before completion supply no worker status.
 
 use super::*;
 use crate::{
@@ -17,11 +12,9 @@ use crate::{
     },
 };
 
-/// A deadline no case of this file reaches.
 const NO_DEADLINE: Duration = Duration::from_secs(60);
 
-/// The completion pipeline over one stub engine, placed by a Grand Central
-/// whose stage notes what it hears, with the stub's worker.
+/// The stub's completion pipeline with a Grand Central stage that records each lease's events.
 async fn hearing(
     scheduler: GatedScheduler,
     request_timeout: Duration,
@@ -37,8 +30,6 @@ async fn hearing(
     (pipeline, heard, components, worker)
 }
 
-/// The completion pipeline over one stub engine whose requests `policies`
-/// place, with the stub's worker.
 async fn placed_by(
     policies: Arc<PolicyRegistry>,
     scheduler: GatedScheduler,
@@ -47,7 +38,7 @@ async fn placed_by(
     let port = spawn_stub(scheduler).await;
     let registry = Arc::new(WorkerRegistry::new());
     let worker = register_worker(&registry, port, WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         registry.clone(),
         policies,
         None,
@@ -60,7 +51,6 @@ async fn placed_by(
     (pipeline, components(registry).await, worker)
 }
 
-/// One completion through `pipeline`.
 pub(super) async fn complete(
     pipeline: &RequestPipeline,
     components: &Arc<SharedComponents>,
@@ -81,13 +71,11 @@ pub(super) async fn complete(
         .expect("the pipeline answers within the case's cap")
 }
 
-/// What the stage has heard so far.
 fn said(heard: &Heard) -> Vec<String> {
     heard.lock().expect("the stage heard").clone()
 }
 
-/// What the stage heard once it has heard `words` of them: a streamed
-/// answer's end is heard where its body goes, on the reader's task.
+/// The body reader reports the stream's end on its own task, so the count may lag.
 async fn said_after(heard: &Heard, words: usize) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -99,17 +87,13 @@ async fn said_after(heard: &Heard, words: usize) -> Vec<String> {
     }
 }
 
-/// One lease the stage heard to its end with `end`.
 fn lease(end: &str) -> Vec<String> {
     ["issued", "dispatched Single", end]
         .map(str::to_owned)
         .to_vec()
 }
 
-/// An answer read whole is read through the request's stream, which tells
-/// the worker's 200 at its end. The reader's completed mark reaches the
-/// worker's stream through the layer that tells the end: nothing is aborted
-/// on the engine.
+/// For whole responses the completion mark must pass through the reporting layer to the stream.
 #[tokio::test]
 async fn the_engine_hears_an_answer_read_whole_by_its_status() {
     let aborted = Arc::new(Mutex::new(Vec::new()));
@@ -122,7 +106,7 @@ async fn the_engine_hears_an_answer_read_whole_by_its_status() {
     let response = complete(&pipeline, &components, completion_request(false), None).await;
 
     assert_eq!(response.status(), http::StatusCode::OK);
-    assert_eq!(said(&heard), lease("completed Ok 200"));
+    assert_eq!(said(&heard), lease("completed Ok 200 in 2 out 1"));
     // A stream dropped unmarked sends its abort off the reader's task.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let aborted = aborted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -132,9 +116,6 @@ async fn the_engine_hears_an_answer_read_whole_by_its_status() {
     );
 }
 
-/// A streamed answer's end is told where its stream ends: nothing is heard
-/// while the stream stands, and the worker's 200 once it was read to its
-/// end.
 #[tokio::test]
 async fn the_engine_hears_a_streamed_answers_end_where_its_stream_ends() {
     let gate = Arc::new(AtomicBool::new(false));
@@ -156,13 +137,35 @@ async fn the_engine_hears_a_streamed_answers_end_where_its_stream_ends() {
 
     gate.store(true, Ordering::SeqCst);
     client.await.expect("the client read the body to its end");
-    assert_eq!(said_after(&heard, 3).await, lease("completed Ok 200"));
+    assert_eq!(
+        said_after(&heard, 3).await,
+        lease("completed Ok 200 in 2 out 1")
+    );
 }
 
-/// A call the worker fails opens no stream, so the execution stage tells
-/// its status. The engine hears that end before the retry's backoff is
-/// over: neither the selection the context keeps nor a stream holds it
-/// back. The retry is a lease of its own.
+#[tokio::test]
+async fn the_engine_hears_the_cached_part_of_an_answers_prompt() {
+    for stream in [false, true] {
+        let scheduler = GatedScheduler {
+            cached: 1,
+            ..Default::default()
+        };
+        let (pipeline, heard, components, _worker) = hearing(scheduler, NO_DEADLINE).await;
+
+        let response = complete(&pipeline, &components, completion_request(stream), None).await;
+        assert_eq!(response.status(), http::StatusCode::OK, "stream {stream}");
+        let client = read_body(response);
+        client.await.expect("the client read the body to its end");
+
+        assert_eq!(
+            said_after(&heard, 3).await,
+            lease("completed Ok 200 in 2 out 1 cached 1"),
+            "stream {stream}"
+        );
+    }
+}
+
+/// The retained selection must not delay the failed lease's end. The retry gets its own lease.
 #[tokio::test]
 async fn the_engine_hears_a_failed_call_before_its_retrys_backoff() {
     const BACKOFF_MS: u64 = 600;
@@ -205,12 +208,10 @@ async fn the_engine_hears_a_failed_call_before_its_retrys_backoff() {
     let response = request.await.expect("the request ran");
     assert_eq!(response.status(), http::StatusCode::OK);
     assert!(started.elapsed() >= BACKOFF, "the retry waited its backoff");
-    assert_eq!(said(&heard)[3..], lease("completed Ok 200"));
+    assert_eq!(said(&heard)[3..], lease("completed Ok 200 in 2 out 1"));
 }
 
-/// A stream the engine ends with its own report is told as the worker's
-/// 500, to the collector of an answer read whole and to a streamed answer's
-/// reader alike.
+/// The stub's mid-stream internal error counts as 500 even on a streamed HTTP 200 response.
 #[tokio::test]
 async fn the_engine_hears_a_failed_stream_by_the_status_the_breaker_samples() {
     for stream in [false, true] {
@@ -239,9 +240,6 @@ async fn the_engine_hears_a_failed_stream_by_the_status_the_breaker_samples() {
     }
 }
 
-/// The request's deadline is a timeout wherever it passes. Before the call
-/// answered no stream stands, and the execution stage tells it. Behind the
-/// call's answer the stream ends with it, and tells it.
 #[tokio::test]
 async fn the_engine_hears_the_requests_deadline_as_a_timeout() {
     let silence = Duration::from_secs(3600);
@@ -267,9 +265,7 @@ async fn the_engine_hears_the_requests_deadline_as_a_timeout() {
     }
 }
 
-/// A failure the circuit breaker takes no sample of says nothing about the
-/// worker, and nobody tells it: the engine could not continue the request
-/// under its constraint. The end is heard as it was before, with no status.
+/// A constraint failure says nothing about the worker, so the lease ends without a status.
 #[tokio::test]
 async fn the_engine_hears_no_status_of_a_failure_the_breaker_does_not_sample() {
     let scheduler = GatedScheduler {
@@ -284,8 +280,6 @@ async fn the_engine_hears_no_status_of_a_failure_the_breaker_does_not_sample() {
     assert_eq!(said(&heard), lease("completed Cancelled"));
 }
 
-/// A client that leaves drops the stream before its end, and nobody tells
-/// that end: it is heard with no status, as before.
 #[tokio::test]
 async fn the_engine_hears_a_client_that_left_as_cancelled() {
     let scheduler = GatedScheduler {
@@ -303,11 +297,7 @@ async fn the_engine_hears_a_client_that_left_as_cancelled() {
     assert_eq!(said_after(&heard, 3).await, lease("completed Cancelled"));
 }
 
-/// A batch of prompts is one placement, and the stream of each prompt tells
-/// its end through the one end the batch's streams share. The engine hears
-/// one end: the worker's 200 once every stream ended well, or the first
-/// failure one of them meets, behind a prompt that ended well too. A call
-/// that opened no stream is told by the stage.
+/// The batch reports 200 only if all streams succeed. The first failure wins even after a success.
 #[tokio::test]
 async fn the_engine_hears_a_batch_as_its_one_placement() {
     let batch = |stream: bool| -> Arc<CompletionRequest> {
@@ -330,7 +320,7 @@ async fn the_engine_hears_a_batch_as_its_one_placement() {
             .expect("the body is read to its end");
         assert_eq!(
             said_after(&heard, 3).await,
-            lease("completed Ok 200"),
+            lease("completed Ok 200 in 3 out 2"),
             "stream: {stream}"
         );
     }
@@ -342,7 +332,7 @@ async fn the_engine_hears_a_batch_as_its_one_placement() {
     let (pipeline, heard, components, _worker) = hearing(later, NO_DEADLINE).await;
     let response = complete(&pipeline, &components, batch(false), None).await;
     assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(said(&heard), lease("completed ServerError 500"));
+    assert_eq!(said(&heard), lease("completed ServerError 500 in 2 out 1"));
 
     let scheduler = GatedScheduler {
         fail_first: true,
@@ -354,10 +344,7 @@ async fn the_engine_hears_a_batch_as_its_one_placement() {
     assert_eq!(said(&heard), lease("completed ServerError 503"));
 }
 
-/// A failed call's answer bears the end its dispatch owes Grand Central
-/// from the dispatch to the stage's plan, which takes it off and tells it.
-/// The answer that leaves the stage bears none: no later reader of the
-/// answer can tell that end again.
+/// The stage removes `UntoldEnd` from the failed response and reports it once through its plan.
 #[tokio::test]
 async fn the_answer_that_leaves_the_stage_bears_no_end_owed() {
     let scheduler = GatedScheduler {
@@ -373,8 +360,7 @@ async fn the_answer_that_leaves_the_stage_bears_no_end_owed() {
     assert!(!bears_untold_end(&response));
 }
 
-/// A request the classic policies placed owes Grand Central no end: its
-/// failed call marks its answer with none.
+/// Classic placements owe Grand Central no outcome.
 #[tokio::test]
 async fn a_classic_requests_failed_answer_bears_no_end_owed() {
     let scheduler = GatedScheduler {
@@ -390,9 +376,7 @@ async fn a_classic_requests_failed_answer_bears_no_end_owed() {
     assert!(!bears_untold_end(&response));
 }
 
-/// A batch whose later prompt's call fails is told once, by that failure's
-/// status. The call opened no stream, so the stage tells it. The stream of
-/// the prompt whose call answered is dropped unread, and tells nothing.
+/// The earlier stream drops unread, leaving the stage to report the later call's failure.
 #[tokio::test]
 async fn the_engine_hears_a_batch_whose_later_call_failed_once_by_its_status() {
     let scheduler = GatedScheduler {

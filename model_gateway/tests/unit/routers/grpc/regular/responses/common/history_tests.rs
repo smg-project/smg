@@ -6,7 +6,7 @@ use openai_protocol::{chat::ChatMessage, common::ConversationRef};
 use super::{super::conversions, *};
 use crate::routers::grpc::common::responses::{
     history::tests::{function_call_output, function_call_output_input, shape, Stores},
-    load_history, ReplayInto,
+    load_history,
 };
 
 /// The request the rebuild tests load: one completed user message and
@@ -70,7 +70,7 @@ async fn the_tool_loop_rebuilds_on_the_loaded_history() {
         conversation: Some(ConversationRef::Id("conv_1".to_string())),
         ..Default::default()
     };
-    let loaded = load_history(stores.history(), &turn_2, None, ReplayInto::Chat)
+    let loaded = load_history(stores.history(), &turn_2, None)
         .await
         .expect("the conversation loads");
 
@@ -247,7 +247,7 @@ async fn a_chain_cut_at_the_stores_depth_cap_converts_without_the_dropped_calls_
         ..Default::default()
     };
 
-    let loaded = load_history(stores.history(), &turn_102, None, ReplayInto::Chat)
+    let loaded = load_history(stores.history(), &turn_102, None)
         .await
         .expect("the chain loads");
 
@@ -314,7 +314,7 @@ async fn a_clients_own_result_after_a_chain_keeps_its_refusal() {
         ..Default::default()
     };
 
-    let loaded = load_history(stores.history(), &turn_2, None, ReplayInto::Chat)
+    let loaded = load_history(stores.history(), &turn_2, None)
         .await
         .expect("the chain loads");
 
@@ -395,7 +395,7 @@ async fn a_stored_result_whose_call_sits_behind_a_reference_keeps_its_call() {
         ..Default::default()
     };
 
-    let loaded = load_history(stores.history(), &turn_3, None, ReplayInto::Chat)
+    let loaded = load_history(stores.history(), &turn_3, None)
         .await
         .expect("the chain loads");
 

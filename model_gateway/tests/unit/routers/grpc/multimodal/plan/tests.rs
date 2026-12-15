@@ -36,21 +36,25 @@ pub(crate) fn image_urls(count: usize) -> MediaPlan {
 async fn placeholder_preparation_records_whether_the_language_model_reads_the_grids() {
     assert!(MediaPlan::default().language_model_reads_grids());
     assert!(PlaceholderTokens::default().language_model_reads_grids());
+    assert!(!PlaceholderTokens::default().resizes_source_images());
+    assert!(!PlaceholderTokens::worker_only().resizes_source_images());
     let families = [
         (
             "org/minimax-m3",
             &[("]<]image[>[", 200025)],
             serde_json::json!({"model_type": "minimax_m3_vl"}),
             false,
+            true,
         ),
         (
             "org/qwen2-vl",
             &[("<|image_pad|>", 151655)],
             serde_json::json!({"model_type": "qwen2_vl", "image_token_id": 151655}),
             true,
+            false,
         ),
     ];
-    for (model_id, tokens, config, reads) in families {
+    for (model_id, tokens, config, reads, resizes) in families {
         let registry = Arc::new(MultimodalConfigRegistry::new());
         registry.insert(
             "tok".to_string(),
@@ -82,6 +86,7 @@ async fn placeholder_preparation_records_whether_the_language_model_reads_the_gr
             reads,
             "{model_id}"
         );
+        assert_eq!(placeholders.resizes_source_images(), resizes, "{model_id}");
     }
 }
 
@@ -90,6 +95,7 @@ fn media_urls(modality: Modality, count: usize) -> MediaPlan {
     match modality {
         Modality::Video => MediaPlan::new((0..count).map(|i| MediaContentPart::VideoUrl {
             url: format!("https://example.com/{i}.mp4").into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
@@ -810,6 +816,7 @@ async fn a_packed_spec_applies_only_to_a_fleet_that_reads_it() {
         },
         MediaContentPart::VideoUrl {
             url: "https://a/v.mp4".to_string().into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,

@@ -58,6 +58,7 @@ mod worker_load_tests;
 // Re-export PrefixMatchResult from kv_index for production use
 pub use ::kv_index::PrefixMatchResult;
 pub use bucket::BucketPolicy;
+pub(crate) use cache_aware::{with_prefill_image_prefix, PrefillImagePrefix};
 pub use cache_aware::{CacheAwarePolicy, TreeHandle, TreeKind};
 pub use cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN};
 pub use consistent_hashing::ConsistentHashingPolicy;
@@ -71,6 +72,7 @@ pub use passthrough::PassthroughPolicy;
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use random::RandomPolicy;
+pub(crate) use registry::UnderController;
 pub use registry::{PolicyRegistry, Side};
 pub use round_robin::RoundRobinPolicy;
 // The periodic task lives beside the worker runtime. The path it had here is
@@ -91,6 +93,27 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// * `workers` - Available workers to select from
     /// * `info` - Additional information for routing decisions
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize>;
+
+    /// Select a single worker as [`Self::select_worker`] does, and keep the
+    /// policy's load bound where the policy has one.
+    ///
+    /// A caller that spreads the parts of one request over several workers
+    /// asks this pick: a policy that places by a key and bounds the load of
+    /// its workers answers the next worker with room where the owner of the
+    /// key is full. A policy with no such bound answers its plain pick, which
+    /// is the default. A policy that wraps another forwards both picks.
+    ///
+    /// The consistent hashing policy differs in one more answer: for a
+    /// request with no key under a lifted overload veto its bounded pick
+    /// draws among the workers eligible ignoring overload, where its plain
+    /// pick draws among the healthy and eligible alone.
+    fn select_worker_bounded(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        self.select_worker(workers, info)
+    }
 
     /// Update policy state when a request ends.
     ///

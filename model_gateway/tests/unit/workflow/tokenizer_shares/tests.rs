@@ -19,6 +19,31 @@ fn source(dir: &tempfile::TempDir) -> String {
     dir.path().to_str().unwrap().to_owned()
 }
 
+#[tokio::test]
+async fn an_existing_holder_does_not_prevent_retrying_a_failed_python_startup() {
+    let dir = tokenizer_dir();
+    // The worker rejects this configuration before importing Transformers.
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"auto_map":{"AutoTokenizer":["other/repo--tokenizer.CustomTokenizer",null]}}"#,
+    )
+    .unwrap();
+    let source = source(&dir);
+    let shares = TokenizerShares::default();
+    let read = {
+        let source = source.clone();
+        move || FilesRead::of(&source, None)
+    };
+    assert!(read().is_some());
+    let load = || llm_tokenizer::factory::create_registered_tokenizer(&source, None, true);
+    let first = shares.load(read.clone(), load).await.unwrap();
+    assert!(first.python_chat_startup_failed());
+
+    let second = shares.load(read, load).await.unwrap();
+    assert!(second.python_chat_startup_failed());
+    assert!(!Arc::ptr_eq(&first, &second));
+}
+
 #[test]
 fn what_was_read_names_the_directory_whichever_file_of_it_is_the_source() {
     let dir = tokenizer_dir();
@@ -359,7 +384,12 @@ fn a_file_above_the_bound_enters_without_its_bytes() {
 }
 
 /// A link back up the tree is walked until the entries bound: such a
-/// tree is not read.
+/// tree is not read. Eleven entries a level pass the bound 23 links down,
+/// short of the links a path resolves through (40 on Linux, 32 on macOS);
+/// past those an entry is passed by, so a loop beside fewer entries can be
+/// read whole. The link names the directory's canonical path, so a level
+/// costs one link where the path as given passes through another (`/var`
+/// on macOS).
 #[cfg(unix)]
 #[test]
 fn a_link_loop_below_the_directory_is_not_read() {
@@ -369,7 +399,8 @@ fn a_link_loop_below_the_directory_is_not_read() {
     for n in 0..9 {
         fs::write(dir.path().join(format!("file-{n}")), "x").unwrap();
     }
-    symlink(dir.path(), dir.path().join("loop")).unwrap();
+    let target = fs::canonicalize(dir.path()).unwrap();
+    symlink(target, dir.path().join("loop")).unwrap();
 
     assert!(FilesRead::of(&source(&dir), None).is_none());
 }

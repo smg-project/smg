@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Blocks, Minted, BLOCK, BLOCKS, BLOCK_BITS, KEPT};
+use super::{Blocks, Minted, BLOCK, BLOCKS, BLOCK_BITS, KEPT, MARK};
 use crate::tracking::lease::LeaseId;
 
 impl Blocks {
@@ -285,6 +285,54 @@ fn an_ids_file_is_settled_from_a_claimed_block_or_under_a_term_that_led() {
     blocks.rise(11, [id(10, 1)].into_iter());
     assert_eq!(blocks.kept_terms(), [10]);
     assert_eq!(blocks.settled(id(11, 1), 4), None);
+}
+
+/// A restore claims the blocks up to an id another run minted under the
+/// leading term, each for the file its number names: the id's file is
+/// settled, and the files mint past its block. A block a file claimed
+/// keeps that file. Nothing is claimed for an id of another term, under
+/// a term that does not lead, or at the term's mark: the id before the
+/// mark is the last a restore claims to, and the mark's id is minted next.
+/// Past 31 bits no block is claimed, under the term that led last either.
+#[test]
+fn a_restore_claims_the_blocks_up_to_an_id_of_the_leading_term() {
+    let blocks = Blocks::default();
+    blocks.rise(1, std::iter::empty());
+    let mut file = Minted::default();
+    assert_eq!(file.mint(&blocks, 1, 2), Some(1));
+    let listed = id(1, 5 * BLOCK + 17);
+    assert_eq!(blocks.settled(listed, 4), None);
+    assert_eq!(blocks.claim_to(1, listed, 4), Some(1), "block 5 among 4");
+    for (block, named) in [(0, 2), (1, 1), (4, 0), (5, 1)] {
+        let held = id(1, block * BLOCK + 1);
+        assert_eq!(blocks.settled(held, 4), Some(named), "block {block}");
+    }
+    assert_eq!(
+        blocks.settled(id(1, 6 * BLOCK), 4),
+        None,
+        "the block behind"
+    );
+    // The files mint past the id's block, and the first in its own.
+    assert_eq!(Minted::default().mint(&blocks, 1, 3), Some(6 * BLOCK));
+    assert_eq!(file.mint(&blocks, 1, 2), Some(2));
+    // A claimed block keeps its file, and the count stands.
+    assert_eq!(blocks.claim_to(1, id(1, 6 * BLOCK + 9), 4), Some(3));
+    assert_eq!(blocks.claim_to(1, id(1, 3), 4), Some(2));
+    assert_eq!(Minted::default().mint(&blocks, 1, 0), Some(7 * BLOCK));
+    let mark = u32::from(MARK) << BLOCK_BITS;
+    assert_eq!((MARK, mark), (3_072, 3 << 30));
+    for other in [id(2, 9 * BLOCK), id(0, 9 * BLOCK), id(1, mark)] {
+        assert_eq!(blocks.claim_to(1, other, 4), None, "{other:?}");
+    }
+    assert_eq!(blocks.claim_to(3, id(3, 9 * BLOCK), 4), None, "no lead");
+    assert_eq!(blocks.settled(id(1, 9 * BLOCK), 4), None, "nothing moved");
+    assert_eq!(blocks.claim_to(1, id(1, mark - 1), 4), Some(3));
+    assert_eq!(Minted::default().mint(&blocks, 1, 0), Some(mark));
+    let past = Blocks::default();
+    past.rise(1, std::iter::empty());
+    past.rise(1 << 31, std::iter::empty());
+    assert_eq!(past.claim_to(1, listed, 4), None, "past 31 bits");
+    assert_eq!(past.settled(listed, 4), Some(0), "no byte is written");
 }
 
 /// A block's number is past a byte. A block behind the first 256 names

@@ -29,19 +29,21 @@ use tokenizers::{
 use crate::{
     byte_level::max_token_id,
     traits::TokenIdType,
-    word_cache::{token_of, Listing},
+    word_cache::{decode_entries, Listing},
 };
 
-/// What an id contributes to a decode.
+/// What an id contributes to a decode. The kind a decode always reads
+/// stands ahead of the two it can skip: the skip test a window step asks of
+/// every id is then one compare of the kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Token {
-    /// Not in the vocabulary: the decode skips it.
-    Absent,
     /// A token with text.
     Text,
     /// A special added token: text when kept, nothing when
     /// `skip_special_tokens` strips it.
     Special,
+    /// Not in the vocabulary: the decode skips it.
+    Absent,
 }
 
 /// Per-id text, as the first token decoded and as a later one, for a
@@ -160,11 +162,11 @@ impl TokenTextTable {
         listing: Option<&Listing>,
     ) -> Option<Arc<Self>> {
         let rule = Rule::of(tokenizer.get_decoder()?)?;
-        // Each id through the lookups the decode uses: `id_to_token` (an added
-        // token before a model piece that shares its id) and the added
-        // vocabulary's own notion of special, as the other tables do.
+        // Each id as the decode sees it: `id_to_token` (an added token
+        // before a model piece that shares its id) and the added
+        // vocabulary's own notion of special, as the other tables read it
+        // (`decode_entries`).
         let max_id = max_token_id(tokenizer, model_max_id)?;
-        let added = tokenizer.get_added_vocabulary();
         let ids = usize::try_from(max_id).ok()? + 1;
         let mut table = Self {
             later: Vec::with_capacity(ids),
@@ -172,16 +174,12 @@ impl TokenTextTable {
             token: Vec::with_capacity(ids),
             text: String::with_capacity(ids * 6),
         };
-        for id in 0..=max_id {
-            match token_of(tokenizer, listing, id) {
+        for entry in decode_entries(tokenizer, listing, max_id) {
+            match entry {
                 None => table.push(Token::Absent, "", "")?,
-                Some(token) => {
+                Some((token, special)) => {
                     let (first, later) = rule.texts(&token);
-                    let kind = if added.is_special_token(&token) {
-                        Token::Special
-                    } else {
-                        Token::Text
-                    };
+                    let kind = if special { Token::Special } else { Token::Text };
                     table.push(kind, &first, &later)?;
                 }
             }
@@ -240,9 +238,44 @@ impl TokenTextTable {
         }
     }
 
+    /// Whether [`Self::render`] reads nothing for `id`, wherever it stands
+    /// among the ids: a special token the decode strips under
+    /// `skip_special_tokens`, or an id the vocabulary has no token for.
+    pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        let token = usize::try_from(id)
+            .ok()
+            .and_then(|index| self.token.get(index));
+        match token {
+            None | Some(Token::Absent) => true,
+            Some(Token::Special) => skip_special_tokens,
+            Some(Token::Text) => false,
+        }
+    }
+
+    /// Whether the text [`Self::render`] gives ends in a replacement
+    /// character whenever `id` is the last of the ids: a kept token whose
+    /// text ends in one as the first token decoded and as a later one.
+    pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        self.kept(id, skip_special_tokens).is_some_and(|index| {
+            self.text_of(self.later[index]).ends_with('\u{FFFD}')
+                && self.text_of(self.first[index]).ends_with('\u{FFFD}')
+        })
+    }
+
     /// The text of `ids` as the vocabulary's decoder renders it.
     pub(crate) fn render(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
         let mut out = String::with_capacity(ids.len() * 6);
+        self.render_into(ids, skip_special_tokens, &mut out);
+        out
+    }
+
+    /// [`Self::render`] appended to `out`.
+    pub(crate) fn render_into(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        out: &mut String,
+    ) {
         let mut at_start = true;
         for &id in ids {
             let Some(index) = self.kept(id, skip_special_tokens) else {
@@ -256,7 +289,6 @@ impl TokenTextTable {
             out.push_str(self.text_of(span));
             at_start = false;
         }
-        out
     }
 
     /// What a step reads for `id` when the window has a kept token and
@@ -277,7 +309,7 @@ impl TokenTextTable {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tokenizers::{
         decoders::wordpiece::WordPiece as WordPieceDecoder,
         models::{bpe::Vocab, unigram::Unigram, wordpiece::WordPiece},
@@ -298,7 +330,7 @@ mod tests {
     /// punctuation and clitics the cleanup reads, tokens with spaces in them
     /// (the crate's pass), a continuation with no text, a piece ending in
     /// U+FFFD, and three special tokens; the `[CLS] ... [SEP]` template.
-    fn word_piece(cleanup: bool) -> HfTokenizer {
+    pub(crate) fn word_piece(cleanup: bool) -> HfTokenizer {
         let pieces = [
             "[UNK]",
             "[CLS]",
@@ -361,7 +393,7 @@ mod tests {
     /// A small Unigram vocabulary under a `Metaspace` decoder: marked and
     /// unmarked pieces, a lone marker, a piece with a marker inside, a piece
     /// ending in U+FFFD, and two special tokens.
-    fn metaspace(scheme: PrependScheme) -> HfTokenizer {
+    pub(crate) fn metaspace(scheme: PrependScheme) -> HfTokenizer {
         let pieces = [
             "<unk>",
             "<s>",

@@ -77,3 +77,24 @@ pub(crate) fn fault_kinds(rendered: &str) -> [Option<u64>; 3] {
         line.rsplit(' ').next()?.parse().ok()
     })
 }
+
+/// What a scrape shows under the gauge of the classic manual cache: the
+/// size of Grand Central's session table, where the gateway started an
+/// engine. A sample of the gauge is a line that begins with its name and
+/// goes on with a space or with labels. A longer name is another
+/// family's. `None` where the scrape holds no such line. Where it holds
+/// one, it holds one alone, with no label and a whole number: any other
+/// form fails the case.
+pub(crate) fn session_keys(rendered: &str) -> Option<u64> {
+    const GAUGE: &str = "smg_manual_policy_cache_entries";
+    let of_gauge = |line: &&str| {
+        let rest = line.strip_prefix(GAUGE);
+        rest.is_some_and(|rest| rest.starts_with([' ', '{']))
+    };
+    let mut samples = rendered.lines().filter(of_gauge);
+    let sample = samples.next()?;
+    assert_eq!(samples.next(), None, "one sample of the gauge");
+    let (name, value) = sample.split_once(' ').expect("a name and a value");
+    assert_eq!(name, GAUGE, "a sample with no label");
+    Some(value.parse().expect("a whole number"))
+}

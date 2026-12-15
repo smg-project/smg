@@ -28,16 +28,20 @@ use tonic::{
     Code, Request, Status, Streaming,
 };
 
+// The watcher's cases alone read `key_of` from here: a build that holds the
+// controller runs them.
+#[cfg(feature = "controller")]
+pub(crate) use super::link::tests::key_of;
 pub(crate) use super::link::tests::{poll, Peer};
 use super::{
     blocking, controller_frame, decide_answer, fit, gateway_frame, hello, numbered, Answer, Busy,
     Client, ControllerFrame, Decide, DecideAnswer, DecideRequest, Decision, Error, GatewayFrame,
-    GrandCentralClient, Principal, Session, Stub, Welcome, ANSWER_WAIT, MAX_FRAME, MAX_REQUEST_ID,
-    PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION,
+    GrandCentralClient, Link, Principal, Session, Stub, Welcome, ANSWER_WAIT, MAX_FRAME,
+    MAX_REQUEST_ID, PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
 use crate::service::proto::{
     busy, Completed, Credit, Dispatched, EncodePlaced, LeaderInfo, LeaderRequest, NotLeader,
-    Released, RequestFacts, Target,
+    Released, RequestFacts, Target, VetoAssertion,
 };
 
 /// The bound a case gives a wait it wants ended.
@@ -74,7 +78,12 @@ fn an_id_no_metadata_entry_carries_is_refused_before_the_dial() {
 
 #[test]
 fn the_hello_is_the_first_frame_and_states_the_floor_twice() {
-    let frame = hello("gateway-1", 7, 3);
+    let standing = vec![VetoAssertion {
+        worker_id: 9,
+        kind: 1,
+        remaining_micros: 5,
+    }];
+    let frame = hello("gateway-1", 7, 3, standing.clone());
     assert_eq!((frame.seq, frame.term_floor), (1, 7), "{frame:?}");
     let hello = match frame.frame {
         Some(gateway_frame::Frame::Hello(hello)) => Some(hello),
@@ -88,6 +97,11 @@ fn the_hello_is_the_first_frame_and_states_the_floor_twice() {
         (hello.protocol_min, hello.protocol_max),
         (PROTOCOL_FLOOR, PROTOCOL_VERSION)
     );
+    // This hello is the reference client's whole: it says no word of
+    // reading counts, and a link adds that word to its own.
+    assert!(!hello.reads_counts, "{hello:?}");
+    // The list goes whole, and the count is its length.
+    assert_eq!((hello.veto_count, hello.vetoes), (1, standing));
 }
 
 /// A peer that answers each call with gRPC headers and `body`, for as
@@ -418,7 +432,7 @@ async fn a_welcome_under_the_floors_own_term_opens_the_session() {
     let (address, _serving) = answering(|| welcome_under(7)).await;
     let mut stub = stub(address).await;
     let opened = Session::open(&mut stub, "gateway-1", 7, ROOM).await;
-    assert!(matches!(opened, Ok((_, 7))), "{opened:?}");
+    assert!(matches!(opened, Ok((_, _, 7))), "{opened:?}");
 }
 
 #[tokio::test]
@@ -426,7 +440,7 @@ async fn a_welcome_under_a_term_above_the_floor_opens_the_session() {
     let (address, _serving) = answering(|| welcome_under(8)).await;
     let mut stub = stub(address).await;
     let opened = Session::open(&mut stub, "gateway-1", 7, ROOM).await;
-    assert!(matches!(opened, Ok((_, 8))), "{opened:?}");
+    assert!(matches!(opened, Ok((_, _, 8))), "{opened:?}");
 }
 
 #[test]
@@ -503,7 +517,7 @@ async fn a_frame_after_the_welcome_below_the_floor_is_refused() {
     })
     .await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 7;
@@ -524,7 +538,7 @@ async fn a_frame_after_the_welcome_raises_the_floor_and_an_open_session_ends_the
     })
     .await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 7;
@@ -539,7 +553,7 @@ async fn a_frame_after_the_welcome_raises_the_floor_and_an_open_session_ends_the
 async fn a_report_into_a_session_whose_peer_stopped_reading_ends_at_its_bound() {
     let (address, _serving) = answering(|| welcome_under(0)).await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 0;
@@ -663,7 +677,7 @@ async fn an_ended_sessions_status_is_told_again_at_each_ask() {
     let (address, _serving) =
         ending(|| Err(Status::invalid_argument("the frame reads wrong"))).await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 0;
@@ -694,7 +708,7 @@ async fn an_ended_sessions_status_is_told_again_at_each_ask() {
 async fn a_clean_end_is_told_as_an_ok_status_at_each_ask() {
     let (address, _serving) = ending(|| Ok(())).await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 0;
@@ -714,10 +728,27 @@ async fn a_clean_end_is_told_as_an_ok_status_at_each_ask() {
 }
 
 #[tokio::test]
+async fn the_reference_client_sends_no_digest_for_settings_it_does_not_know() {
+    let (address, _serving, mut kept) = keeping().await;
+    let mut stub = stub(address).await;
+    let (_session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+        .await
+        .expect("the welcome opens the session");
+    let first = timeout(ROOM, kept.recv())
+        .await
+        .expect("the peer reads the hello")
+        .expect("the session stands");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame must be a hello");
+    };
+    assert!(hello.settings_digest.is_empty());
+}
+
+#[tokio::test]
 async fn each_report_is_numbered_after_the_last_and_states_the_floor_of_its_minute() {
     let (address, _serving, mut kept) = keeping().await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     for mut floor in [0, 0, 9] {
@@ -746,7 +777,7 @@ async fn each_report_is_numbered_after_the_last_and_states_the_floor_of_its_minu
 async fn a_report_after_a_kept_end_is_refused_while_the_queue_still_takes_frames() {
     let (address, _serving, mut kept) = keeping().await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     // The minute after the end is read and before the connection drops
@@ -797,6 +828,148 @@ async fn a_report_after_a_kept_end_is_refused_while_the_queue_still_takes_frames
         ),
         "no refused report reached the peer: {read:?}"
     );
+}
+
+/// A report reads the frames that the controller sent behind its welcome,
+/// each one that came: the floor rises by their terms, and the stream's
+/// window stays open for the controller. This peer reads none of the
+/// call's frames, and the few reports here fit its window.
+#[tokio::test]
+async fn a_report_reads_the_frames_that_came_behind_the_welcome() {
+    let (address, _serving) = answering(|| {
+        frames(vec![
+            under(7, Some(welcome())),
+            under(8, None),
+            under(9, None),
+        ])
+    })
+    .await;
+    let mut stub = stub(address).await;
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+        .await
+        .expect("the welcome opens the session");
+    let mut floor = 7;
+    // The frames may be on their way still: a report that finds them
+    // reads them.
+    timeout(ROOM, async {
+        while floor < 9 {
+            let report = gateway_frame::Frame::Dispatched(Dispatched::default());
+            session
+                .send(&mut floor, report, ROOM)
+                .await
+                .expect("the report is queued");
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a report reads the frames behind the welcome");
+    assert!(session.ended.is_none(), "the stream stands");
+}
+
+/// A frame under a term below the floor is refused where a report reads
+/// it, as the session's end refuses it: the report tells it, takes no
+/// number and is not queued.
+#[tokio::test]
+async fn a_report_that_reads_a_frame_below_the_floor_is_not_queued() {
+    let (address, _serving) = answering(|| {
+        frames(vec![
+            under(7, Some(welcome())),
+            under(6, Some(not_leader())),
+        ])
+    })
+    .await;
+    let mut stub = stub(address).await;
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+        .await
+        .expect("the welcome opens the session");
+    let mut floor = 7;
+    let (refused, before) = timeout(ROOM, async {
+        loop {
+            let report = gateway_frame::Frame::Dispatched(Dispatched::default());
+            let before = session.seq;
+            if let Err(refused) = session.send(&mut floor, report, ROOM).await {
+                return (refused, before);
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a report reads the frame behind the welcome");
+    assert!(
+        matches!(refused, Error::BelowFloor { term: 6, floor: 7 }),
+        "{refused:?}"
+    );
+    assert_eq!(session.seq, before, "a refused report takes no number");
+}
+
+/// The `Leader` answer of a peer that leads under the term 4.
+fn leads_under_four() -> LeaderInfo {
+    LeaderInfo {
+        term: 4,
+        ..LeaderInfo::default()
+    }
+}
+
+/// A peer that leads under the term 4 and welcomes each session under a
+/// count of four gateways. It refuses each decide stream, as a controller
+/// that holds the gateway's cap of them does, for as long as the case
+/// holds its task.
+async fn refusing_decide() -> (SocketAddr, JoinSet<Result<(), tonic::transport::Error>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a listener");
+    let address = listener.local_addr().expect("its address");
+    let answer = Router::new().fallback(|request: axum::extract::Request| async move {
+        let call = request.uri().path().rsplit('/').next().map(str::to_owned);
+        let grpc = Response::builder().header("content-type", "application/grpc");
+        match call.as_deref() {
+            Some("Leader") => {
+                let codec = tonic_prost::ProstCodec::<LeaderInfo, LeaderRequest>::default();
+                Grpc::new(codec)
+                    .unary(Leads(leads_under_four), request)
+                    .await
+                    .map(Body::new)
+            }
+            Some("Session") => {
+                let first = ControllerFrame {
+                    gateways: Some(4),
+                    ..under(4, Some(welcome()))
+                };
+                grpc.body(frames(vec![first])).expect("a response")
+            }
+            // `RESOURCE_EXHAUSTED`, in an answer of headers alone.
+            _ => grpc
+                .header("grpc-status", "8")
+                .body(Body::empty())
+                .expect("a response"),
+        }
+    });
+    let mut serving = JoinSet::new();
+    serving.spawn(
+        Server::builder()
+            .add_routes(Routes::from(answer))
+            .serve_with_incoming(TcpIncoming::from(listener)),
+    );
+    (address, serving)
+}
+
+/// A controller can welcome a gateway's session and then refuse its decide
+/// stream, as one that holds the gateway's cap of them does. The link's
+/// dial fails with that status and starts no session. The welcome stated
+/// its controller's count all the same, and the link keeps it.
+#[tokio::test]
+async fn a_link_keeps_the_count_of_a_welcome_whose_decide_stream_is_refused() {
+    let (address, _serving) = refusing_decide().await;
+    let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("a URI");
+    let link = Link::idle();
+    let dialed = link.redial(endpoint, "gateway-1").await;
+    assert!(
+        matches!(&dialed, Err(Error::Status(status)) if status.code() == Code::ResourceExhausted),
+        "{dialed:?}"
+    );
+    assert!(!link.stands(), "no session started");
+    assert_eq!(*link.gateways().borrow(), 4, "the welcome's count");
+    assert_eq!(link.term_floor(), 4, "under the welcome's term");
 }
 
 #[test]
@@ -1216,7 +1389,7 @@ async fn an_ask_into_a_stream_whose_peer_stopped_reading_ends_at_its_bound() {
 /// An ask named by `id` bytes that holds `hashes` block hashes, counted
 /// from zero, and is `size` bytes as encoded: its model's name is as
 /// long as the rest.
-fn sized(id: usize, hashes: usize, size: usize) -> DecideRequest {
+pub(crate) fn sized(id: usize, hashes: usize, size: usize) -> DecideRequest {
     let mut request = DecideRequest {
         request_id: vec![7; id],
         facts: Some(RequestFacts {
@@ -1313,7 +1486,7 @@ async fn holding(
 ) -> (Client, JoinSet<Result<(), tonic::transport::Error>>) {
     let (address, serving) = answering(|| welcome_under(0)).await;
     let mut stub = stub(address).await;
-    let (session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (session, welcome, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let client = Client {
@@ -1321,6 +1494,7 @@ async fn holding(
         stub,
         wait,
         session,
+        welcome,
         decide: Some(stream),
         floor: 0,
         cut: 0,
@@ -1432,7 +1606,7 @@ async fn a_new_stream_opens_at_the_welcomes_window_and_its_answer_raises_the_cli
     // peer, at the window its welcome states.
     client.stub = stub;
     client.decide = None;
-    client.session.welcome.decide_window = 3;
+    client.welcome.decide_window = 3;
 
     let answer = client.decide(ask(b"a")).await;
     assert!(matches!(answer, Ok(Answer::Decision(..))), "{answer:?}");

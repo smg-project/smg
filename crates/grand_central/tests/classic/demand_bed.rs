@@ -1,32 +1,17 @@
-//! The bed the hard-demand rows replay on. A row's workers are worker
-//! objects in one list, each with its wire and its state, and the facts
-//! each states for a request's demands stand beside the list
-//! ([`FixedFacts`]). Each request is decided by the engine over worker
-//! lists ([`InProcess`]), whole, under `round_robin`. A request is
-//! decided sixteen times the pool's size, as its recorder placed it, and
-//! `placed` is the set of workers those decisions named.
-//!
-//! A worker states its runtime as a number: the numbers are the replay's
-//! own, as they are a registering host's, one a spelling. The bed gives one
-//! number to each runtime and transport, as a host of this engine does: a
-//! retry stays on its wire by its demand alone, and its list is handed
-//! whole, whatever wires its workers dial.
-//!
-//! A refusal replays by its status and its code. The crate sheds under a
-//! reason and a stage's name, and the gateway keeps its own words for each:
-//! a sheet's module holds that table ([`pool_refusal`] where no demand of
-//! the sheet names the shed). The message and the retry hint are no part of
-//! a decision.
+//! Replay hard demands over the full worker list, even for a retry tied to one wire.
+//! As in the recorder, sample round-robin placements and compare the set of positions,
+//! ignoring frequency. Refusals compare status and code, excluding message and retry hint.
+//! Each sheet maps its own shed stages and delegates other sheds to `pool_refusal`.
 
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use serde::{de::DeserializeOwned, Deserialize};
 use smg_grand_central::{
-    document::{AppliedSpec, BindingSpec, OverloadSpec, PolicySpec},
+    document::{AppliedSpec, BindingSpec, OverloadSpec, PolicySpec, ProfileNames},
     engine::{
-        Constraints, Decides, Decision, DemandFacts, FixedFacts, InProcess, LendsLists, LentList,
-        ListCell, Request, RequestFacts, RequestMaker, ShedReason, WireModes, WorkerId,
-        WorkerLists,
+        Constraints, Decides, Decision, DemandFacts, Demands, FixedFacts, InProcess, LendsLists,
+        LentList, ListCell, PlaceRequest, Request, RequestFacts, RequestMaker, ShedReason,
+        Unplaced, WireModes, WorkerId, WorkerLists,
     },
     store::GatewayId,
 };
@@ -38,7 +23,7 @@ use smg_worker::{
 
 const MODEL: &str = "m";
 
-/// A request is decided this many times the pool's size.
+/// Match the recorder's rounds per worker. Count an empty pool as one for sampling.
 const ROUNDS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -59,7 +44,6 @@ pub struct Wire {
     pub transport: String,
 }
 
-/// A refusal as the replay holds it: the response's status and its code.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct Refusal {
     status: u16,
@@ -78,12 +62,10 @@ impl Refusal {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
-    /// The places, in the row's list, of the workers a request may land on.
     Placed(BTreeSet<usize>),
     Refused(Refusal),
 }
 
-/// The wire a transport's name states.
 pub fn wire_of(transport: &str) -> Result<WireModes, String> {
     match transport {
         "grpc" => Ok(WireModes::GRPC),
@@ -92,8 +74,7 @@ pub fn wire_of(transport: &str) -> Result<WireModes, String> {
     }
 }
 
-/// The numbers of a row's runtimes, as a registering host states them: one
-/// a spelling, none of them zero, which states no runtime.
+/// One local number per runtime spelling. Zero means no runtime.
 #[derive(Default)]
 pub struct Runtimes(Vec<String>);
 
@@ -107,8 +88,7 @@ impl Runtimes {
         u32::try_from(at + 1).unwrap_or(u32::MAX)
     }
 
-    /// What a retry on `wire` states: its transport as the wire it speaks
-    /// and its runtime's number. A first attempt stays on no wire.
+    /// A first attempt has no wire constraint.
     pub fn stays_on(&mut self, wire: Option<&Wire>) -> Result<(WireModes, u32), String> {
         match wire {
             None => Ok((WireModes::NONE, 0)),
@@ -117,10 +97,8 @@ impl Runtimes {
     }
 }
 
-/// The gateway's words for a shed no demand names. A pool over its
-/// thresholds on every worker the request may take is overloaded. A model
-/// no worker serves is no model, and so is a pool whose wire left a retry
-/// nobody. A pool left nobody by any other stage is unavailable.
+/// For sheds outside the sheet's demands, saturation takes precedence. Otherwise the
+/// gateway treats a retry with no worker on its wire like a model with no workers.
 pub fn pool_refusal(reason: ShedReason, emptied_by: &str) -> Refusal {
     match (reason, emptied_by) {
         (ShedReason::Saturated, _) => Refusal::of(503, "worker_overload_protection_shed"),
@@ -129,7 +107,6 @@ pub fn pool_refusal(reason: ShedReason, emptied_by: &str) -> Refusal {
     }
 }
 
-/// One worker of a row as the bed makes it.
 pub struct Pooled {
     pub wire_modes: WireModes,
     pub state: State,
@@ -138,11 +115,25 @@ pub struct Pooled {
     pub facts: DemandFacts,
 }
 
-/// A row's pool: the engine, the row's one list, what its workers state
-/// beside their objects and the cell kept beside the list, as a host of
-/// this engine keeps the three.
+/// `InProcess::place` borrows the engine for the life of the process. A decision-only
+/// bed owns its engine.
+enum Kept {
+    Own(Box<InProcess>),
+    Standing(&'static InProcess),
+}
+
+impl Kept {
+    fn get(&self) -> &InProcess {
+        match self {
+            Self::Own(engine) => engine,
+            Self::Standing(engine) => engine,
+        }
+    }
+}
+
+/// Keep one list cell and one set of fixed facts per worker list, with facts in list order.
 pub struct Bed {
-    engine: InProcess,
+    engine: Kept,
     list: Arc<[Arc<dyn Worker>]>,
     facts: Vec<FixedFacts>,
     cell: ListCell,
@@ -150,7 +141,6 @@ pub struct Bed {
     seed: u64,
 }
 
-/// One request of a bed, over the bed's list as it is lent.
 struct Asked<'a> {
     request: Request<'a>,
     lent: LentList<'a>,
@@ -173,7 +163,7 @@ impl LendsLists for Asked<'_> {
 }
 
 /// The one wire `wires` names, as a worker object dials one.
-fn dialed(wires: WireModes) -> Result<ConnectionMode, String> {
+pub fn dialed(wires: WireModes) -> Result<ConnectionMode, String> {
     match wires {
         WireModes::HTTP => Ok(ConnectionMode::Http),
         WireModes::GRPC => Ok(ConnectionMode::Grpc),
@@ -182,9 +172,8 @@ fn dialed(wires: WireModes) -> Result<ConnectionMode, String> {
     }
 }
 
-/// The number of `runtime` on `wire`, as a host of this engine states it:
-/// one number to each runtime and transport it dials, written as a worker's
-/// fact and as a retry's demand alike. No runtime states none.
+/// Worker facts and retry demands must use the same number for each runtime and transport
+/// pair. An absent runtime stays zero on every transport.
 fn on_wire(runtime: u32, wire: ConnectionMode) -> u32 {
     let transport = match wire {
         ConnectionMode::Http => 0,
@@ -198,8 +187,6 @@ fn on_wire(runtime: u32, wire: ConnectionMode) -> u32 {
     }
 }
 
-/// The worker object of `worker`, at `place` of its row: its wire is the
-/// one its object dials, and its state is its object's own.
 fn object(place: usize, worker: &Pooled) -> Result<Arc<dyn Worker>, String> {
     let built = <BasicWorkerBuilder>::new(format!("http://w{place}:8000"))
         .connection_mode(dialed(worker.wire_modes)?)
@@ -220,15 +207,22 @@ fn object(place: usize, worker: &Pooled) -> Result<Arc<dyn Worker>, String> {
 }
 
 impl Bed {
-    /// The bed of `workers`, shedding a pool over its thresholds on every
-    /// worker where `shed`; or the validator's words when this crate does
-    /// not build the row's form.
+    /// Enable `shed` to refuse a pool when every eligible worker exceeds its thresholds.
     pub fn new(shed: bool, workers: &[Pooled]) -> Result<Self, String> {
+        Self::made(shed, workers, false)
+    }
+
+    /// Use this constructor for `answer_by_rule`.
+    pub fn standing(shed: bool, workers: &[Pooled]) -> Result<Self, String> {
+        Self::made(shed, workers, true)
+    }
+
+    fn made(shed: bool, workers: &[Pooled], standing: bool) -> Result<Self, String> {
         let mut document = PolicySpec::preset("round_robin").map_err(|err| err.to_string())?;
         document.generation = 1;
         let profile = document.profiles.keys().next().cloned();
         let mut binding = BindingSpec::default();
-        binding.profile = Some(profile.ok_or("the preset's profile")?);
+        binding.profile = Some(ProfileNames::One(profile.ok_or("the preset's profile")?));
         binding.overload = Some({
             let mut overload = OverloadSpec::default();
             overload.shed_when_all_vetoed = shed;
@@ -236,14 +230,12 @@ impl Bed {
         });
         document.bindings = vec![binding];
         let applied = AppliedSpec::validate(&document).map_err(|err| err.to_string())?;
-        let engine = InProcess::new(applied);
+        let engine = Box::new(InProcess::new(applied));
         let objects: Result<Vec<_>, String> = (0..)
             .zip(workers)
             .map(|(place, worker)| object(place, worker))
             .collect();
         let list: Arc<[Arc<dyn Worker>]> = objects?.into();
-        // One fact a worker, in the list's order. A worker states its
-        // runtime on the wire its object dials.
         let stated = |(worker, object): (&Pooled, &Arc<dyn Worker>)| {
             let mut facts = FixedFacts::default();
             facts.vision = worker.vision;
@@ -253,7 +245,12 @@ impl Bed {
         };
         let facts = workers.iter().zip(list.iter()).map(stated).collect();
         Ok(Self {
-            engine,
+            // Leak only after all fallible setup so a failed build drops the engine.
+            engine: if standing {
+                Kept::Standing(Box::leak(engine))
+            } else {
+                Kept::Own(engine)
+            },
             list,
             facts,
             cell: ListCell::default(),
@@ -262,18 +259,9 @@ impl Bed {
         })
     }
 
-    /// The answer to one request under `constraints`: the workers its
-    /// decisions named, or the refusal of a request no decision placed, in
-    /// the words `refusal` keeps for a shed's reason and stage.
-    pub fn answer(
-        &mut self,
-        mut constraints: Constraints<'_>,
-        refusal: impl Fn(ShedReason, &str) -> Refusal,
-    ) -> Result<Answer, String> {
-        // A host of this engine holds a retry to its wire by its demand
-        // alone, the number of its runtime on that wire, and states no wire
-        // modes for a list it dials whole. A retry states the two together:
-        // one without the other has no number here.
+    /// A retry must supply both runtime and transport. Their combined demand alone restricts
+    /// the retry to its wire, so the host can lend the entire list without a wire filter.
+    fn stated(mut constraints: Constraints<'_>) -> Result<Constraints<'_>, String> {
         match (
             constraints.demands.runtime,
             constraints.wire_modes.is_empty(),
@@ -287,6 +275,16 @@ impl Bed {
                 constraints.wire_modes = WireModes::NONE;
             }
         }
+        Ok(constraints)
+    }
+
+    /// Return a refusal on an initial shed. A shed after a pick is a replay error.
+    pub fn answer(
+        &mut self,
+        constraints: Constraints<'_>,
+        refusal: impl Fn(ShedReason, &str) -> Refusal,
+    ) -> Result<Answer, String> {
+        let constraints = Self::stated(constraints)?;
         let mut placed = BTreeSet::new();
         for _ in 0..ROUNDS * self.list.len().max(1) {
             self.seed += 1;
@@ -309,15 +307,15 @@ impl Bed {
                 },
             };
             // A maker that says no request plain is answered whole.
-            let decided = self.engine.decide_under(GatewayId::LOCAL, &asked, self.now);
+            let engine = self.engine.get();
+            let decided = engine.decide_under(GatewayId::LOCAL, &asked, self.now);
             let decided = decided.map_err(|refused| format!("no decision: {refused:?}"))?;
             let (decided, _) = decided.whole().ok_or("a place alone")?;
             match decided.decision {
                 Decision::Pick(pick) => {
                     let target = pick.targets.first().ok_or("a pick that names no worker")?;
                     let place = target.position as usize;
-                    // A target names its worker twice: by its place in the
-                    // list and by the id of the object there.
+                    // The target's position and worker id must identify the same object.
                     let object = self.list.get(place).ok_or("a worker of no place")?;
                     if target.id != WorkerId::from_address(object.url()) {
                         return Err(format!("place {place} under another worker's id"));
@@ -338,10 +336,72 @@ impl Bed {
         }
         Ok(Answer::Placed(placed))
     }
+
+    /// Use a standing bed with ready workers under their thresholds, as in the recordings.
+    /// The gateway checks hints before worker state and reports a hint mismatch itself.
+    /// The engine may instead name the worker state in a shed.
+    ///
+    /// Supply one `takes` value per worker in list order. The engine has no fact for this
+    /// host rule. Retries follow `Self::stated`. With round robin, `InProcess::place` checks
+    /// the rule on every worker before deciding. The rule must check both `takes` and the
+    /// demands. Pass the demands separately too. If they exclude everyone, the shed names
+    /// the demand regardless of the rule. Otherwise the engine chooses among workers the
+    /// rule accepts or names the rule in a shed if it accepts none.
+    pub fn answer_by_rule(
+        &self,
+        demands: Demands,
+        wires: WireModes,
+        takes: &[bool],
+        refusal: impl Fn(ShedReason, &str) -> Refusal,
+    ) -> Result<Answer, String> {
+        let Kept::Standing(engine) = self.engine else {
+            return Err("a request by rule on a bed whose engine does not stand".to_string());
+        };
+        if takes.len() != self.list.len() {
+            return Err(format!(
+                "a rule of length {} on a list of length {}",
+                takes.len(),
+                self.list.len()
+            ));
+        }
+        let mut constraints = Constraints::default();
+        constraints.wire_modes = wires;
+        constraints.demands = demands;
+        let demands = Self::stated(constraints)?.demands;
+        let rule = |worker: &dyn Worker| {
+            let place = self.list.iter().position(|own| own.url() == worker.url());
+            place.is_some_and(|place| {
+                let facts = &self.facts[place];
+                takes[place] && demands.met_by(facts.vision, facts.demands)
+            })
+        };
+        let mut placed = BTreeSet::new();
+        for _ in 0..ROUNDS * self.list.len().max(1) {
+            let mut lent = LentList::of(&self.list, &self.cell);
+            lent.facts = Some(&self.facts);
+            let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            request.demands = demands;
+            request.admits = Some(&rule);
+            // Drop each placement unsent so the next sees the recorded state.
+            match engine.place(&request) {
+                Ok(placement) => {
+                    let named = |own: &Arc<dyn Worker>| Arc::ptr_eq(own, &placement.worker);
+                    let place = self.list.iter().position(named);
+                    placed.insert(place.ok_or("a worker of no place")?);
+                }
+                Err(Unplaced::Shed {
+                    reason, emptied_by, ..
+                }) if placed.is_empty() => {
+                    return Ok(Answer::Refused(refusal(reason, emptied_by)));
+                }
+                Err(unplaced) => return Err(format!("no worker: {unplaced:?}")),
+            }
+        }
+        Ok(Answer::Placed(placed))
+    }
 }
 
-/// A row of a hard-demand sheet: its name, the answers it recorded and the
-/// answers this crate gives its requests, in their order.
+/// Replay must return answers in recorded request order.
 pub trait Replayed {
     fn name(&self) -> &str;
     fn recorded(&self) -> &[Answer];
@@ -353,8 +413,6 @@ struct Sheet<R> {
     rows: Vec<R>,
 }
 
-/// The rows of a sheet of `policy` replayed: how many, and what did not
-/// replay.
 pub fn replay_rows<R: Replayed + DeserializeOwned>(
     text: &str,
     source: &str,

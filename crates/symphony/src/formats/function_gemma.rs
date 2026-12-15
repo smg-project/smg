@@ -27,6 +27,7 @@ pub fn function_gemma() -> Format {
         .transition("call", "call_close", "content")
         .calls(CallSyntax::Gemma(Spelling::FUNCTION_GEMMA))
         .opens_turn("<start_of_turn>model")
+        .with_layout(super::calls_layout(""))
 }
 
 #[cfg(test)]

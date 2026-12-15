@@ -1,6 +1,17 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Component, Path, PathBuf},
+};
 
-use hf_hub::api::tokio::{Api, ApiBuilder, ApiError};
+use hf_hub::{
+    api::{
+        tokio::{Api, ApiBuilder, ApiError, ApiRepo},
+        Siblings,
+    },
+    Cache, Repo, RepoType,
+};
+
+use crate::factory::Readings;
 
 /// Environment variable for HuggingFace token
 /// Note: The hf-hub crate's from_env() doesn't read HF_TOKEN directly,
@@ -30,6 +41,17 @@ const IGNORED: [&str; 5] = [
     "USE_POLICY.md",
 ];
 
+/// The most files one snapshot of a tokenizer fetches from the Hub. The
+/// bundle a worker serves is held to the same value.
+const MAX_TOKENIZER_FILES: usize = 50;
+
+/// The most bytes the files of one snapshot of a tokenizer may announce
+/// together. The bundle a worker serves is held to the same value.
+const MAX_TOKENIZER_BYTES: u64 = 500 * 1024 * 1024;
+
+/// The config files a snapshot fetches by name beside the tokenizer files.
+const CONFIG_FILES: [&str; 2] = ["config.json", "generation_config.json"];
+
 /// Checks if a file is a model weight file
 fn is_weight_file(filename: &str) -> bool {
     filename.ends_with(".bin")
@@ -51,7 +73,9 @@ pub fn is_tokenizer_file(filename: &str) -> bool {
     filename.ends_with("tokenizer.json")
         || filename.ends_with("tokenizer_config.json")
         || filename.ends_with("special_tokens_map.json")
+        || filename.ends_with("added_tokens.json")
         || filename.ends_with("vocab.json")
+        || filename.ends_with("vocab.txt")
         || filename.ends_with("merges.txt")
         || filename.ends_with(".model")  // SentencePiece models
         || filename.ends_with(".tiktoken")
@@ -68,13 +92,59 @@ fn is_chat_template_file(filename: &str) -> bool {
 /// Attempt to download tokenizer files from Hugging Face
 /// Returns the directory containing the downloaded tokenizer files
 pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
-    let model_id = model_id.as_ref();
-    let api = build_api()?;
+    Ok(
+        download_tokenizer_snapshot(model_id.as_ref(), Readings::Released)
+            .await?
+            .dir,
+    )
+}
+
+/// The tokenizer files and code come from the same Hub commit. Keep the
+/// repository listing so Python modules can be fetched only when needed.
+pub(crate) struct TokenizerSnapshot {
+    pub(crate) dir: PathBuf,
+    repo: ApiRepo,
+    files: Vec<Siblings>,
+}
+
+impl TokenizerSnapshot {
+    pub(crate) async fn download_python_modules(&self) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        for file in &self.files {
+            if file.rfilename.ends_with(".py") {
+                snapshot_file(&self.repo, Some(&self.dir), &file.rfilename)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to fetch Python tokenizer module '{}'",
+                            file.rfilename
+                        )
+                    })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn download_tokenizer_snapshot(
+    model_id: &Path,
+    readings: Readings,
+) -> anyhow::Result<TokenizerSnapshot> {
+    let cache = Cache::from_env();
+    snapshot_from(build_api()?, cache.path(), model_id, readings).await
+}
+
+/// The snapshot of `model_id` through `api`, reading a pinned snapshot that
+/// stands under the cache root `cache` from there.
+async fn snapshot_from(
+    api: Api,
+    cache: &Path,
+    model_id: &Path,
+    readings: Readings,
+) -> anyhow::Result<TokenizerSnapshot> {
     let model_name = model_id.display().to_string();
-
-    let repo = api.model(model_name.clone());
-
-    let info = match repo.info().await {
+    let info = match api.model(model_name.clone()).info().await {
         Ok(info) => info,
         Err(e) => {
             return Err(anyhow::anyhow!(
@@ -89,8 +159,20 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
         ));
     }
 
+    let pinned = Repo::with_revision(model_name.clone(), RepoType::Model, info.sha);
+    // Other Hub clients may leave the snapshot and refs/main without
+    // writing refs/<commit>, which the Rust client's get() requires.
+    let revision = pinned.revision();
+    let cached_snapshot = (!revision.is_empty()
+        && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then(|| {
+        cache
+            .join(pinned.folder_name())
+            .join("snapshots")
+            .join(revision)
+    });
+    let repo = api.repo(pinned);
     let mut cache_dir = None;
-    let mut tokenizer_files_found = false;
 
     // First, identify all tokenizer files to download
     let tokenizer_files: Vec<_> = info
@@ -103,6 +185,7 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
                 && is_tokenizer_file(&sib.rfilename)
         })
         .collect();
+    let tokenizer_files = without_nested_copies(tokenizer_files);
 
     if tokenizer_files.is_empty() {
         return Err(anyhow::anyhow!(
@@ -110,14 +193,27 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
         ));
     }
 
+    hold_to_bounds(
+        &api,
+        &repo,
+        cached_snapshot.as_deref(),
+        &tokenizer_files,
+        &model_name,
+    )
+    .await?;
+
     // Download all tokenizer files
-    for sib in tokenizer_files {
-        match repo.get(&sib.rfilename).await {
+    for sib in &tokenizer_files {
+        match snapshot_file(&repo, cached_snapshot.as_deref(), &sib.rfilename).await {
             Ok(path) => {
                 if cache_dir.is_none() {
-                    cache_dir = path.parent().map(|p| p.to_path_buf());
+                    // A matched file may be nested (for example
+                    // additional_chat_templates/tool_use.jinja).
+                    cache_dir = path
+                        .ancestors()
+                        .nth(Path::new(&sib.rfilename).components().count())
+                        .map(Path::to_path_buf);
                 }
-                tokenizer_files_found = true;
             }
             Err(e) => {
                 return Err(anyhow::anyhow!(
@@ -130,21 +226,17 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
         }
     }
 
-    if !tokenizer_files_found {
-        return Err(anyhow::anyhow!(
-            "No tokenizer files could be downloaded for model '{model_name}'."
-        ));
-    }
-
     // The config files the loaders read beside the tokenizer (the model type
-    // of the pipeline rule, the EOS ids), best-effort: a repository shipped
-    // as its tokenizer files alone has neither, and the loaders take a missing
-    // file as absent. Any other failure is logged, so a tokenizer loaded as if
-    // the file were absent can be traced to the fetch that failed.
+    // of the pipeline rule, the EOS ids). A repository shipped as its
+    // tokenizer files alone has neither (the Hub answers 404), and the
+    // loaders take a missing file as absent. A size request that failed for
+    // any other cause has already refused the snapshot in `hold_to_bounds`,
+    // so this loop logs only a failure of the fetch itself, and a tokenizer
+    // loaded as if the file were absent can be traced to that fetch.
     // Downloaded separately by name to avoid matching nested files like
     // 1_Pooling/config.json that would break cache_dir resolution.
-    for config_file in ["config.json", "generation_config.json"] {
-        if let Err(error) = repo.get(config_file).await {
+    for config_file in CONFIG_FILES {
+        if let Err(error) = snapshot_file(&repo, cache_dir.as_deref(), config_file).await {
             if !is_absent(&error) {
                 tracing::warn!(
                     model = %model_name,
@@ -156,18 +248,156 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
         }
     }
 
-    match cache_dir {
-        Some(dir) => {
-            // Ensure we return the correct model directory, not a subfolder
-            // Some models have an "original" subfolder for PyTorch weights
-            // We want the main model directory that contains tokenizer files
-            let final_dir = resolve_model_cache_dir(&dir, &model_name);
-            Ok(final_dir)
-        }
-        None => Err(anyhow::anyhow!(
-            "Invalid HF cache path for model '{model_name}'"
-        )),
+    let dir = cache_dir
+        .ok_or_else(|| anyhow::anyhow!("Invalid HF cache path for model '{model_name}'"))?;
+    let dir = tokenizer_dir(
+        dir,
+        tokenizer_files.iter().map(|sib| sib.rfilename.as_str()),
+        readings,
+    );
+    Ok(TokenizerSnapshot {
+        dir,
+        repo,
+        files: info.siblings,
+    })
+}
+
+/// The folder the loaders read: the snapshot `root`. A load with
+/// [`Readings::Released`] whose `root` holds neither `tokenizer.json` nor
+/// `tokenizer_config.json` reads the folder of the first listed file that is
+/// not a chat template instead (the folder above it where that one is
+/// `original`), as the release did for a repository that keeps its tokenizer
+/// files in a subfolder.
+fn tokenizer_dir<'a>(
+    root: PathBuf,
+    listed: impl IntoIterator<Item = &'a str>,
+    readings: Readings,
+) -> PathBuf {
+    if readings == Readings::Current
+        || ["tokenizer.json", "tokenizer_config.json"]
+            .iter()
+            .any(|name| root.join(name).exists())
+    {
+        return root;
     }
+    let folder = listed
+        .into_iter()
+        .find(|name| !is_chat_template_file(name))
+        .and_then(|name| Path::new(name).parent())
+        .map(|folder| match folder.file_name() {
+            Some(name) if name == "original" => folder.parent().unwrap_or(folder),
+            _ => folder,
+        });
+    match folder {
+        Some(folder) if !folder.as_os_str().is_empty() => root.join(folder),
+        _ => root,
+    }
+}
+
+/// `files` without the nested copies of the tokenizer: where the root lists
+/// `tokenizer.json` or `tokenizer_config.json`, every load reads the root
+/// (see [`tokenizer_dir`]), so a file below a subfolder that lists one of
+/// them itself (a checkpoint folder, say) is read by none and not fetched.
+fn without_nested_copies(files: Vec<&Siblings>) -> Vec<&Siblings> {
+    let own: HashSet<&Path> = files
+        .iter()
+        .copied()
+        .map(|sib| Path::new(sib.rfilename.as_str()))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "tokenizer.json" || name == "tokenizer_config.json")
+        })
+        .filter_map(Path::parent)
+        .collect();
+    if !own.contains(Path::new("")) {
+        return files;
+    }
+    files
+        .into_iter()
+        .filter(|sib| {
+            !Path::new(sib.rfilename.as_str())
+                .ancestors()
+                .skip(1)
+                .any(|folder| !folder.as_os_str().is_empty() && own.contains(folder))
+        })
+        .collect()
+}
+
+async fn snapshot_file(
+    repo: &ApiRepo,
+    dir: Option<&Path>,
+    filename: &str,
+) -> Result<PathBuf, ApiError> {
+    if let Some(file) = dir.and_then(|dir| cached_file(dir, filename)) {
+        return Ok(file);
+    }
+    repo.get(filename).await
+}
+
+/// The file `filename` names under the snapshot folder `dir`, where it
+/// stands there and its name holds no step out of the folder.
+fn cached_file(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let relative = Path::new(filename);
+    let inside = relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)));
+    let file = dir.join(relative);
+    (inside && file.is_file()).then_some(file)
+}
+
+/// Holds what a snapshot is about to fetch to [`MAX_TOKENIZER_FILES`] and
+/// [`MAX_TOKENIZER_BYTES`] before a byte of any file is fetched: the count of
+/// the tokenizer files, and the sizes the Hub announces for them and for the
+/// config files beside them. A file that stands in the cached snapshot folder
+/// `cached` counts its size on the disk, and the Hub is asked only for the
+/// files the snapshot fetches. A config file the Hub answers 404 for counts
+/// nothing (the repository does not ship it); any other failure of a size
+/// request fails the snapshot, since the file's fetch would stand outside
+/// the bounds.
+async fn hold_to_bounds(
+    api: &Api,
+    repo: &ApiRepo,
+    cached: Option<&Path>,
+    files: &[&Siblings],
+    model_name: &str,
+) -> anyhow::Result<()> {
+    if files.len() > MAX_TOKENIZER_FILES {
+        return Err(anyhow::anyhow!(
+            "Model '{model_name}' lists more tokenizer files than one snapshot fetches"
+        ));
+    }
+    let listed = files.iter().map(|sib| (sib.rfilename.as_str(), true));
+    let beside = CONFIG_FILES.into_iter().map(|file| (file, false));
+    let mut announced: u64 = 0;
+    for (file, selected) in listed.chain(beside) {
+        let on_disk = cached
+            .and_then(|dir| cached_file(dir, file))
+            .and_then(|path| std::fs::metadata(path).ok());
+        let size = match on_disk {
+            Some(metadata) => Ok(metadata.len()),
+            None => api
+                .metadata(&repo.url(file))
+                .await
+                .map(|metadata| u64::try_from(metadata.size()).unwrap_or(u64::MAX)),
+        };
+        let size = match size {
+            Ok(size) => size,
+            Err(error) if !selected && is_absent(&error) => 0,
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to read the size of '{file}' from model '{model_name}': {}",
+                    describe(&error)
+                ));
+            }
+        };
+        announced = announced.saturating_add(size);
+        if announced > MAX_TOKENIZER_BYTES {
+            return Err(anyhow::anyhow!(
+                "Model '{model_name}' announces more bytes than one snapshot fetches"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `true` when the Hub answered that the file is not in the repository (HTTP
@@ -209,75 +439,22 @@ pub async fn fetch_file(model_id: &str, filename: &str) -> anyhow::Result<PathBu
     Ok(path)
 }
 
-/// Resolve the correct model cache directory
-/// Handles cases where files might be in subfolders (e.g., "original" folder)
-fn resolve_model_cache_dir(path: &Path, model_name: &str) -> PathBuf {
-    // Check if we're in a subfolder like "original"
-    if let Some(parent) = path.parent() {
-        if let Some(folder_name) = path.file_name() {
-            if folder_name == "original" {
-                // We're in the "original" subfolder, go up one level
-                return parent.to_path_buf();
-            }
-        }
-    }
-
-    // Check if the current path contains the model name components
-    // This helps ensure we're at the right directory level
-    let model_parts: Vec<&str> = model_name.split('/').collect();
-    if model_parts.len() >= 2 {
-        let expected_pattern = format!(
-            "models--{}--{}",
-            model_parts[0].replace("-", "--"),
-            model_parts[1].replace("-", "--")
-        );
-
-        if path.to_string_lossy().contains(&expected_pattern) {
-            // We're already at the correct level
-            return path.to_path_buf();
-        }
-
-        let mut current = path.to_path_buf();
-
-        // First check if current path already contains tokenizer files
-        if current.join("tokenizer.json").exists() || current.join("tokenizer_config.json").exists()
-        {
-            return current;
-        }
-
-        // If not, traverse up to find the model root, then look in snapshots
-        while let Some(parent) = current.parent() {
-            if parent.to_string_lossy().contains(&expected_pattern) {
-                let snapshots_dir = parent.join("snapshots");
-                if snapshots_dir.exists() && snapshots_dir.is_dir() {
-                    if let Ok(entries) = std::fs::read_dir(&snapshots_dir) {
-                        for entry in entries.flatten() {
-                            let snapshot_path = entry.path();
-                            if snapshot_path.is_dir()
-                                && (snapshot_path.join("tokenizer.json").exists()
-                                    || snapshot_path.join("tokenizer_config.json").exists())
-                            {
-                                return snapshot_path;
-                            }
-                        }
-                    }
-                }
-                return parent.to_path_buf();
-            }
-            current = parent.to_path_buf();
-        }
-    }
-
-    path.to_path_buf()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::{
+        io,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
 
-    use hf_hub::api::tokio::ApiError;
+    use hf_hub::api::tokio::{ApiBuilder, ApiError};
 
-    use super::{describe, is_absent, is_chat_template_file, is_tokenizer_file, is_weight_file};
+    use super::{
+        describe, is_absent, is_chat_template_file, is_tokenizer_file, is_weight_file,
+        snapshot_from, tokenizer_dir, Readings, MAX_TOKENIZER_BYTES, MAX_TOKENIZER_FILES,
+    };
 
     /// The error `repo.get` returns when the Hub answers `status` to the
     /// file's request (hf-hub runs `error_for_status` on the answer).
@@ -398,5 +575,303 @@ mod tests {
         assert!(is_weight_file("pytorch_model.bin"));
         assert!(!is_weight_file("tokenizer.json"));
         assert!(!is_weight_file("config.json"));
+    }
+
+    /// A snapshot folder holding these files, all empty.
+    fn snapshot(files: &[&str]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("a temporary folder");
+        for file in files {
+            let path = root.path().join(file);
+            std::fs::create_dir_all(path.parent().expect("a file has a folder"))
+                .expect("the folders of the snapshot");
+            std::fs::write(&path, "").expect("a file of the snapshot");
+        }
+        root
+    }
+
+    #[test]
+    fn a_repository_with_its_tokenizer_in_a_subfolder_is_read_from_that_folder() {
+        let listed = [
+            "tokenizer/chat_template.jinja",
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+        ];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root.join("tokenizer")
+        );
+    }
+
+    /// A load with remote code reads the snapshot root of such a repository,
+    /// as before; the folder rule is the reading of a load without it.
+    #[test]
+    fn a_load_with_remote_code_reads_the_snapshot_root_of_a_subfolder_repository() {
+        let listed = [
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+        ];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(tokenizer_dir(root.clone(), listed, Readings::Current), root);
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root.join("tokenizer")
+        );
+    }
+
+    #[test]
+    fn a_nested_template_listed_first_leaves_the_snapshot_root() {
+        let listed = ["additional_chat_templates/tool_use.jinja", "tokenizer.json"];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root
+        );
+    }
+
+    #[test]
+    fn a_nested_template_listed_first_beside_a_root_model_file_leaves_the_root() {
+        let listed = [
+            "additional_chat_templates/tool_use.jinja",
+            "tokenizer.model",
+        ];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root
+        );
+    }
+
+    #[test]
+    fn a_tokenizer_under_original_is_read_from_the_folder_above() {
+        let listed = ["original/tokenizer.model"];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root
+        );
+    }
+
+    /// The requests a stub Hub on the loopback address answered: size
+    /// requests (a range of one byte) and every other file request.
+    struct StubHub {
+        endpoint: String,
+        size_requests: Arc<AtomicUsize>,
+        file_requests: Arc<AtomicUsize>,
+    }
+
+    /// A Hub that lists `files` for any repository, announces `announced`
+    /// bytes for every file and answers 404 to any other file request.
+    fn stub_hub(files: &[String], announced: u64) -> StubHub {
+        stub_hub_failing(files, announced, None)
+    }
+
+    /// [`stub_hub`], answering 503 to the size request of `failing`.
+    fn stub_hub_failing(files: &[String], announced: u64, failing: Option<&str>) -> StubHub {
+        use std::io::Write;
+
+        let failing = failing.map(|file| format!("/{file} http/1.1"));
+
+        const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+        let siblings: Vec<_> = files
+            .iter()
+            .map(|file| serde_json::json!({ "rfilename": file }))
+            .collect();
+        let listing = serde_json::json!({ "sha": COMMIT, "siblings": siblings }).to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let endpoint = format!("http://{}", listener.local_addr().expect("its address"));
+        let size_requests = Arc::new(AtomicUsize::new(0));
+        let file_requests = Arc::new(AtomicUsize::new(0));
+        let (sizes, others) = (Arc::clone(&size_requests), Arc::clone(&file_requests));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let head = read_head(&mut stream).to_ascii_lowercase();
+                let answer = if head.starts_with("get /api/models/") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{listing}",
+                        listing.len()
+                    )
+                } else if head.contains("\r\nrange: bytes=0-0\r\n") {
+                    sizes.fetch_add(1, Ordering::SeqCst);
+                    if failing.as_deref().is_some_and(|path| head.contains(path)) {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\netag: \"stub\"\r\nx-repo-commit: {COMMIT}\r\ncontent-range: bytes 0-0/{announced}\r\ncontent-length: 1\r\nconnection: close\r\n\r\nx"
+                    )
+                } else {
+                    others.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        StubHub {
+            endpoint,
+            size_requests,
+            file_requests,
+        }
+    }
+
+    fn read_head(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    /// The snapshot of a repository of the stub, its cache in a fresh folder.
+    async fn snapshot_of(
+        hub: &StubHub,
+        cache: &tempfile::TempDir,
+    ) -> anyhow::Result<super::TokenizerSnapshot> {
+        let api = ApiBuilder::new()
+            .with_endpoint(hub.endpoint.clone())
+            .with_cache_dir(cache.path().to_path_buf())
+            .with_token(None)
+            .with_progress(false)
+            .build()
+            .expect("an API client for the stub");
+        snapshot_from(
+            api,
+            cache.path(),
+            std::path::Path::new("stub/repo"),
+            Readings::Current,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_of_more_files_than_the_bound_is_refused_before_any_fetch() {
+        let files: Vec<String> = (0..=MAX_TOKENIZER_FILES)
+            .map(|n| format!("part{n}/tokenizer.json"))
+            .collect();
+        let hub = stub_hub(&files, 1);
+        let cache = tempfile::tempdir().expect("a cache folder");
+
+        let error = snapshot_of(&hub, &cache).await.err().expect("refused");
+
+        assert!(
+            error.to_string().contains("more tokenizer files"),
+            "{error}"
+        );
+        let ordering = Ordering::SeqCst;
+        assert_eq!(hub.size_requests.load(ordering), 0);
+        assert_eq!(hub.file_requests.load(ordering), 0);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_announcing_more_bytes_than_the_bound_is_refused_before_any_fetch() {
+        let files = [
+            "tokenizer.json".to_string(),
+            "tokenizer_config.json".to_string(),
+        ];
+        let hub = stub_hub(&files, MAX_TOKENIZER_BYTES / 2 + 1);
+        let cache = tempfile::tempdir().expect("a cache folder");
+
+        let error = snapshot_of(&hub, &cache).await.err().expect("refused");
+
+        assert!(error.to_string().contains("more bytes"), "{error}");
+        let ordering = Ordering::SeqCst;
+        assert_eq!(hub.size_requests.load(ordering), 2);
+        assert_eq!(hub.file_requests.load(ordering), 0);
+    }
+
+    /// A config file whose size request fails for a cause other than its
+    /// absence fails the snapshot before any fetch.
+    #[tokio::test]
+    async fn a_config_file_whose_size_request_fails_refuses_the_snapshot_before_any_fetch() {
+        let files = ["tokenizer.json".to_string()];
+        let hub = stub_hub_failing(&files, 1, Some("config.json"));
+        let cache = tempfile::tempdir().expect("a cache folder");
+
+        let error = snapshot_of(&hub, &cache).await.err().expect("refused");
+
+        assert!(error.to_string().contains("'config.json'"), "{error}");
+        assert_eq!(hub.file_requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_whose_files_stand_in_the_cache_asks_no_size_request() {
+        let files = [
+            "tokenizer.json".to_string(),
+            "tokenizer_config.json".to_string(),
+        ];
+        let hub = stub_hub(&files, MAX_TOKENIZER_BYTES);
+        let cache = tempfile::tempdir().expect("a cache folder");
+        let snapshot = cache
+            .path()
+            .join("models--stub--repo")
+            .join("snapshots")
+            .join("0123456789abcdef0123456789abcdef01234567");
+        std::fs::create_dir_all(&snapshot).expect("the snapshot folder");
+        for file in files.iter().map(String::as_str).chain(super::CONFIG_FILES) {
+            std::fs::write(snapshot.join(file), "{}").expect("a cached file");
+        }
+
+        drop(snapshot_of(&hub, &cache).await);
+
+        let ordering = Ordering::SeqCst;
+        assert_eq!(hub.size_requests.load(ordering), 0);
+        assert_eq!(hub.file_requests.load(ordering), 0);
+    }
+
+    /// A copy of the tokenizer in each checkpoint folder of a repository
+    /// whose root holds the tokenizer is read by no load: the snapshot
+    /// counts and fetches the files of the root alone.
+    #[tokio::test]
+    async fn a_repository_with_tokenizer_copies_in_its_subfolders_loads_from_its_root() {
+        let names = [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "vocab.json",
+            "merges.txt",
+            "added_tokens.json",
+            "chat_template.jinja",
+        ];
+        let copies = (1..=8).flat_map(|n| names.map(|name| format!("checkpoint-{n}/{name}")));
+        let files: Vec<String> = names.map(String::from).into_iter().chain(copies).collect();
+        assert!(files.len() > MAX_TOKENIZER_FILES);
+        let hub = stub_hub(&files, 1);
+        let cache = tempfile::tempdir().expect("a cache folder");
+        let snapshot = cache
+            .path()
+            .join("models--stub--repo")
+            .join("snapshots")
+            .join("0123456789abcdef0123456789abcdef01234567");
+        std::fs::create_dir_all(&snapshot).expect("the snapshot folder");
+        for file in names.into_iter().chain(super::CONFIG_FILES) {
+            std::fs::write(snapshot.join(file), "{}").expect("a cached file");
+        }
+
+        let loaded = snapshot_of(&hub, &cache).await.expect("the root loads");
+
+        assert_eq!(loaded.dir, snapshot);
+        let ordering = Ordering::SeqCst;
+        assert_eq!(hub.size_requests.load(ordering), 0);
+        assert_eq!(hub.file_requests.load(ordering), 0);
     }
 }

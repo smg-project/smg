@@ -170,29 +170,47 @@ refuses a `data:` item above its own per-kind input bound
 `SMG_AUDIO_MAX_INPUT_BYTES`; default 256 MiB each) with a 400
 `media_ref_too_large` before the worker sees it, and the worker refuses one
 above `--mm-max-item-bytes` with a message that names the worker as the flag's
-owner, which the router relays as a 400 `start_generation_failed`. With the
-defaults a 50 MB item clears the router and stops at the worker's 32 MiB, so
-that flag is the one to raise; the router's `--max-payload-size` (default
-512 MiB) must also hold the whole request body.
+owner, which the router relays as a 400 `media_too_large` with the worker's
+message alone. With the defaults a 50 MB item clears the router and stops at
+the worker's 32 MiB, so that flag is the one to raise; the router's
+`--max-payload-size` (default 512 MiB) must also hold the whole request body.
 
 Media URL download budgets can be set with `--mm-fetch-timeout-ms` (images
 and audio, default **10000**) and `--mm-video-fetch-timeout-ms` (video,
-default **30000**). Both take positive integer milliseconds and cover the
-fetch from connection through the last byte, not decoding or inference.
-Set them on the process that downloads the media:
+default **30000**). Both take positive integer milliseconds and cover one
+fetch attempt from connection through the last byte, not decoding or inference.
+Opt-in retries for transient HTTP fetch failures (per-attempt timeouts,
+transient transport/stream errors, and HTTP 408/429/500/502/503/504) can be
+configured with `--mm-fetch-max-retries` (non-negative integer, default **0**
+to disable retries for backwards compatibility), `--mm-fetch-initial-backoff-ms` (positive
+integer milliseconds, default **50**), and `--mm-fetch-max-backoff-ms`
+(positive integer milliseconds `>=` initial backoff, default **5000**), using
+exponential backoff with jitter. Set them on the process that downloads the
+media:
 
 - **Router preprocessing** (shared by vLLM, SGLang and TokenSpeed): the Rust
-  and Python router CLIs accept both flags, with environment fallbacks
-  `SMG_MM_FETCH_TIMEOUT_MS` and `SMG_MM_VIDEO_FETCH_TIMEOUT_MS`.
+  and Python router CLIs accept these flags, with environment fallbacks
+  `SMG_MM_FETCH_TIMEOUT_MS`, `SMG_MM_VIDEO_FETCH_TIMEOUT_MS`,
+  `SMG_MM_FETCH_MAX_RETRIES`, `SMG_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_MM_FETCH_MAX_BACKOFF_MS`.
 - **vLLM Rust worker**, `--servicer-impl rust --mm-processor smg`: the same
-  flags use `SMG_VLLM_MM_FETCH_TIMEOUT_MS` and
-  `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS` as environment fallbacks.
+  flags use `SMG_VLLM_MM_FETCH_TIMEOUT_MS`,
+  `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_VLLM_MM_FETCH_MAX_RETRIES`,
+  `SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS` as environment fallbacks.
+- **SGLang Rust media worker** (`SMG_SGLANG_MM_PROCESSOR=smg`) and **managed
+  EPD encoder**: configured via `SMG_SGLANG_MM_FETCH_TIMEOUT_MS`,
+  `SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_SGLANG_MM_FETCH_MAX_RETRIES`,
+  `SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS`, falling back to the corresponding
+  `SMG_MM_FETCH_*` variables when unset or blank.
 
 An explicit flag takes precedence over its environment variable. Unset
 values retain the defaults above. These settings do not change downloads
 performed by vLLM's own `inprocess` or `redis` processors; configure those
-through the engine's media loader settings. SGLang and TokenSpeed currently
-use the Router's media pipeline, so set the budgets on the Router for them.
+through the engine's media loader settings. Default SGLang workers (without
+`SMG_SGLANG_MM_PROCESSOR=smg` or managed EPD) and TokenSpeed use the Router's
+media pipeline, so set the budgets on the Router for them.
 
 Media the request got wrong as it sent it (a data URL that is malformed or not
 base64, a payload that is not the media it claims to be, a URL that does not
@@ -224,33 +242,46 @@ the worker's `--mm-processor off` accepts the router's prepared tensors.
 SMG downmixes and resamples to 16 kHz, expands each `<|audio|>` placeholder,
 and sends padded `audio_signal` rows with their true CPU `audio_signal_length`
 values. Mel extraction stays in the model's audio tower. This path supports
-`input_audio` and `audio_url` content parts, including multiple clips; it does
-not add an `/v1/audio/transcriptions` endpoint. The Rust worker's `smg` mode
-still has the audio-reference limitation described below.
+`input_audio` and `audio_url` content parts, including multiple clips.
+`/v1/audio/transcriptions` serves the model too (not on a PD or EPD router),
+as a chat request with the uploaded file in an `input_audio` part. The Rust
+worker's `smg` mode still has the audio-reference limitation described below.
 
 On the router side, `--mm-processing` selects `auto` (default: forward when
-every registered worker of the model advertises `mm_processor` and the model's
-spec opts in, or every one of those workers runs the router's own pipeline,
-`mm_processor=smg`, which expands any spec's image or video anchor itself), `router` (always
+every registered worker of the model — or, on an EPD router whose encode
+workers take references (a push handoff with `supports_ec_transfer`, or the
+SGLang prepared-input handoff), every registered encode worker —
+advertises `mm_processor` and the model's spec opts in, or every one of those
+reference-target workers runs the router's own pipeline, `mm_processor=smg`,
+which expands any spec's image or video anchor itself), `router` (always
 preprocess) or `worker` (strict: 400 when a request cannot be forwarded, and
 `503 no_media_ref_capable_worker` for a model none of whose registered workers
 advertises `mm_processor`, answered before any worker is chosen, except a model
-with an encode worker among them: on the encode-prefill-decode pipeline media
-references never travel, a request that would forward them is answered its own
-400 `multimodal_not_supported`, and such a model is not named under
-`models_without_media_processing` either; a family
-without the opt-in forwards when every media-processing worker of the model
-runs `smg`, and its requests are placed on `smg` workers only, so a worker on
-the engine's own processor never receives an anchor it cannot expand; while a
-model whose workers report a vision encoder has no worker advertising
-`mm_processor`, the ready body of `/readiness` names the model under
-`models_without_media_processing`, the pod staying ready for its text requests
-and its other models, and each vision worker without a media processor is
-warned about once at registration); the outcome is counted in
+with an encode worker among them: on an EPD pool whose encode workers take no
+references (a rendezvous handoff, or no `mm_processor`), media references do not
+travel and a request that would forward them is answered its own 400
+`multimodal_not_supported`, and
+such a model is not named under `models_without_media_processing` either; a
+family without the opt-in forwards when every media-processing worker
+references reach — encode workers only on an EPD router, otherwise every
+media-processing worker of the model — runs `smg`, and its requests are placed
+on `smg` workers only, so a worker on the engine's own processor never receives
+an anchor it cannot expand; while a model whose workers report a vision encoder
+has no worker advertising `mm_processor`, the ready body of `/readiness` names
+the model under `models_without_media_processing`, the pod staying ready for
+its text requests and its other models, and each vision worker without a media
+processor is warned about once at registration); the outcome is counted in
 `smg_mm_processing_total{model,mode,reason}` (`pipeline_workers` and
 `auto_pipeline` name the forwarded-by-the-pipeline case, `hints_forwarded` a
-request whose per-item hints rode its references, `hint_fallback` one the
-router preprocessed for them), and the startup line
+request whose per-item hints or detail rode its references on a uniform fleet,
+`detail_steered` a detail-only request on a mixed worker-only or
+audio-carrying fleet steered to its `mm_item_detail` subset, `hint_fallback`
+one the router preprocessed for sizing hints, `detail_fallback` one the router
+preprocessed because a detail-resizing family's image or video set non-default
+`detail` on a fleet lacking uniform `mm_item_detail` / `PreparedInput` detail
+support, and `detail_dropped` a detail-only request on a worker-only or
+audio-carrying model forwarded without `detail` because neither the router nor
+any worker/compatible pair in the fleet can apply it), and the startup line
 `multimodal processing mode` names the value and its source (`flag`, `env` or
 `default`). `SMG_MM_PROCESSING` is the deprecated env fallback: it applies only
 when the flag is absent, logs a deprecation line, and goes away in the next
@@ -686,12 +717,15 @@ meanwhile. Under data parallelism every
 rank is a scheduler of its own: the plan runs the staircase once per rank and
 every prefill shape on every rank at once, each request pinned to its rank
 (`data_parallel_rank`), so the log's step count is per rank. The prefill side
-of a prefill/decode pair plans one request per rank (and the media step when
-the launcher asks for one) and nothing more (its decode steps run on its peer, and
-an engine release that gave no stand-in's slots back ran the side's pool dry
-under a ladder of them): the
-first forward and the transfer path are paid before SERVING, the length
-classes by the first request of each.
+of a prefill/decode pair plans one small request per rank by default (and the
+media step when the launcher asks for one) and neither the decode staircase nor
+the full ladder (its decode steps run on its peer, and an engine release that
+gave no stand-in's slots back ran the side's pool dry under a ladder of them):
+the first forward and the transfer path are paid before SERVING. On SGLang
+releases known to free stand-in KV slots,
+`SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=on` adds one admission-step shape per
+rank so the admission step's own shape (the eager large-chunk path when the
+step is above the prefill graph-capture cap) is paid before SERVING too.
 
 Worker-side media processing uses the same `--mm-processor` /
 `SMG_VLLM_MM_PROCESSOR` setting as the Python servicer, with one more choice:
@@ -759,24 +793,41 @@ servicer; the `smg` pipeline takes image and video references and refuses an
 audio one before any work, naming the modes that take it.
 
 A reference may carry its item's per-item hints (`max_long_side_pixel`, an
-image's or each video frame's long-side cap, and a video's `fps`). The `smg`
-pipeline applies them as the router's own pipeline does and says so in
-`GetServerInfo`: `mm_item_hints` is true, and the worker label of the same
-name reads `"true"`. `inprocess`, `redis` and the Python servicer apply none,
-report `mm_item_hints` false, and refuse a hinted reference with
-`INVALID_ARGUMENT` naming the reason. Every vLLM worker carries the label: it
-reads `"false"` for those processors and for a servicer older than the hints,
-which drops them as unknown fields. Under `--mm-processing worker` the router
-forwards a hinted request's references only to a model whose
-media-processing workers all have the label `"true"`, and places it on those
-workers alone, first attempt and retries. A hinted request whose image sets
-its `detail` stays with the router, as a reference has no field for it, and
-so does one pinned to SGLang (a LoRA adapter, scoring), whose workers apply
-no hints.
-Otherwise it preprocesses the
-request itself (`hint_fallback`), or refuses one it cannot preprocess with
-`multimodal_hint_unsupported_in_worker_mode`. `auto` preprocesses every
-hinted request itself.
+image's or each video frame's long-side cap; a video's `fps`; and an image's or
+video's `detail`, `"low"` or `"high"`). The `smg` pipeline applies them as the
+router's own pipeline does and says so in `GetServerInfo`: `mm_item_hints` and
+`mm_item_detail` are true, and the worker labels of the same names read
+`"true"`. `inprocess`, `redis` and the Python servicer apply none, report both
+false, and refuse a hinted or detailed reference with `INVALID_ARGUMENT`
+naming the reason. Every vLLM worker carries both labels: they read `"false"`
+for those processors and for an older servicer that drops the fields as
+unknown. Under `--mm-processing worker` the router forwards sizing hints only
+to a model whose media-processing workers all report `mm_item_hints="true"`,
+and for detail-resizing families (such as MiniMax-M3) or worker-only models
+forwards non-default `detail` only when workers report `mm_item_detail="true"`
+(or an unhinted SGLang `PreparedInput` encode pool carries it via
+`ImageOption.detail`), placing those requests on capable workers alone (first
+attempt and retries). Known-spec families whose spec does not resize by
+`detail` clear the ignored `detail` and forward regardless. Requests pinned to
+SGLang (a LoRA adapter, scoring) stay with the router when the router can
+serve them. Otherwise the router preprocesses the request itself
+(`hint_fallback` when sizing hints triggered fallback, `detail_fallback` when
+`detail` alone did), or refuses sizing hints it cannot preprocess with
+`multimodal_hint_unsupported_in_worker_mode`. For a detail-only request on a
+worker-only or audio-carrying model that the router cannot preprocess either,
+the gateway preserves `detail` whenever a mixed fleet includes a capable
+worker or compatible PD pair to steer to (`detail_steered`, concentrating
+`detail` traffic onto the upgraded subset during rolling upgrades until the
+fleet is uniform), and otherwise clears `detail` and forwards
+(`detail_dropped`). Under `auto`, requests with sizing hints stay on the
+router (`plan_not_forwardable`), `detail` or not; for an unhinted `detail`
+request on a detail-resizing family, an unopted-in model still records
+`model_not_opted_in` first and a model with no workers records `auto_none`,
+while otherwise it forwards when the fleet uniformly advertises
+`mm_item_detail="true"` (or is an SGLang `PreparedInput` encode pool), records
+`detail_fallback` on a fleet that would otherwise forward it, and `auto_mixed`
+or `auto_epd` on any other (or `detail_steered` / `detail_dropped` when the
+router cannot preprocess the plan).
 
 The in-flight cap, the saturation refusal, the advertised `mm_processor` /
 `mm_media_ref_schemes` / `mm_processor_source` and the PD prefill side's
@@ -799,7 +850,14 @@ A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
-a forced tool call's structural tag; every kind of constraint on an engine with
+a forced tool call's structural tag; bounds that leave no value (a `minimum`
+above its `maximum`, or at it where one of the two is exclusive, an integer
+range with no whole number in it, `minItems` above `maxItems`; read where
+the converter compiles a schema, not inside a `const`, `enum`, `default` or
+`examples` value, a place it never reads or a definition)
+wherever xgrammar is the backend, in either place, as its converter throws on
+them at compile; every kind
+of constraint on an engine with
 no grammar backend; a kind the backend does not compile; a structural tag
 without top-level `structures` and `triggers` where guidance is the backend
 (`guidance` pinned on vLLM, `llguidance` on SGLang), which reads a tag by those
@@ -819,7 +877,8 @@ servicers off their engine's `--grammar-backend` (see their sections); a
 backend the servicer does not know is left to the engine. The refusal is
 `INVALID_ARGUMENT` with the trailer `smg-constraint-refused: worker`, the
 message naming the constraint and why the engine cannot enforce it (for a
-JSON-schema feature xgrammar drops, the keyword and where it stands). Behind
+JSON-schema feature xgrammar drops, the keyword and where it stands; for bounds
+that leave no value, the pair with its values and where it stands). Behind
 the servicers a router answers the client a 400 under the code
 `unsupported_constraint` with the servicer's message alone (not
 `start_generation_failed`, nor on a disaggregated pair the side's
@@ -1195,7 +1254,8 @@ the key is absent until it has). The Rust servicer refuses a constraint that
 backend cannot enforce before the scheduler, as the vLLM servicer does: every
 kind under `none` (the scheduler itself would admit the request and abort it
 with a 400 that its slim wire reports as a bare `abort`, an empty answer to the
-caller), and a JSON-schema feature xgrammar drops under `xgrammar`; with no key
+caller), and a JSON-schema feature xgrammar drops or bounds that leave no value
+under `xgrammar`; with no key
 it judges nothing ahead of the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
@@ -1278,8 +1338,12 @@ livenessProbe:
 ### SGLang
 
 ```bash
-sglang serve --model-path meta-llama/Llama-2-7b-hf --grpc-mode
+python -m smg_grpc_servicer.sglang --model-path meta-llama/Llama-2-7b-hf --port 50051
 ```
+
+On SGLang `< 1.0`, `sglang serve --model-path meta-llama/Llama-2-7b-hf --grpc-mode`
+also launches the servicer. SGLang `1.0+` restricts `--grpc-mode` to
+`--encoder-only`, so use `python -m smg_grpc_servicer.sglang` directly.
 
 With an object storage source (`s3://`, `gs://`, or `az://`), the frontend
 prepares SGLang's metadata cache before reading model configuration. Weights
@@ -1331,7 +1395,8 @@ answer's schema goes to it as that schema), a structural tag without
 top-level `structures` and `triggers` under `llguidance`, which reads a tag by
 those two keys alone (so it serves no tool call the gateway constrains by a
 tag, nor the JSON answers and the caller's own tags the vLLM section above
-names), and a JSON-schema feature xgrammar drops under `xgrammar`; a backend it
+names), and a JSON-schema feature xgrammar drops or bounds that leave no value
+under `xgrammar`; a backend it
 does not know (a plugin of the scheduler's) is left to the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
@@ -1346,7 +1411,7 @@ spells such a worker's structural tags without `optional`, `plus` and `star` (a
 Both SGLang gRPC servicers support inference with adapters loaded at startup:
 
 ```bash
-sglang serve --model-path BASE_MODEL --grpc-mode \
+python -m smg_grpc_servicer.sglang --model-path BASE_MODEL \
     --enable-lora --lora-paths adapter=/weights/adapter
 ```
 
@@ -1437,8 +1502,8 @@ address wants the Rust servicer.
 
 #### Rust request path (`--servicer-impl rust`)
 
-`sglang serve --grpc-mode` (`python -m sglang.launch_server --grpc-mode`)
-hands the process to this package's `serve_grpc`. With `--servicer-impl rust`
+`python -m smg_grpc_servicer.sglang` (and `sglang serve --grpc-mode` on
+SGLang `< 1.0`) hands the process to this package's `serve_grpc`. With `--servicer-impl rust`
 that entry serves the `sglang.grpc.scheduler.SglangScheduler` contract from
 Rust (`smg.servicer.SglangGrpcServer`, which needs the `smg` wheel) instead:
 the scheduler runs headless in a spawned child over the msgpack ZMQ wire
@@ -1453,18 +1518,18 @@ deprecation line). A `SGLANG_PLUGINS` whitelist without
 
 ```bash
 # Rust request path (the default)
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000
 
 # The deprecated Python servicer, same entrypoint (the launcher logs the deprecation)
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000 --servicer-impl python
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000 --servicer-impl python
 
 # The environment form, overridden by the flag when both are given
-SMG_SGLANG_SERVICER_IMPL=python sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000
+SMG_SGLANG_SERVICER_IMPL=python python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000
 ```
 
-`python -m sglang.launch_server --help` lists the flag; `sglang serve --help`
-prints SGLang's help before it loads plugins, so the flag is missing from that
-listing but accepted. The Router cannot tell the two implementations apart: text
+`python -m smg_grpc_servicer.sglang --help` (and `python -m sglang.launch_server --help`)
+list the flag; `sglang serve --help` prints SGLang's help before it loads plugins, so the
+flag is missing from that listing but accepted. The Router cannot tell the two implementations apart: text
 generation with sampled and prompt logprobs, reasoning-token counts, LoRA ids
 and custom logit processors forwarded as the Python servicer forwards them,
 `Embed`, `FlushCache` and profiling (the scheduler's own control requests,
@@ -1557,9 +1622,17 @@ frontend dispatches to the encoders the plan ends its shapes with one image
 through them (the prompt the model's chat template renders around the
 engine's own minimal warm-up image; a template without an image placeholder
 leaves the media step out, a media step the encoders cannot serve yet is a logged step), so
-the scheduler's first media forward is paid before SERVING too; under
-data parallelism the servicer routes a request by load, not by rank, so each
-prefill shape warms one rank and the log says so),
+the scheduler's first media forward is paid before SERVING too — except on managed EPD
+Prefill/Decode workers, which have no frontend encoder dispatch and whose managed fence
+refuses raw `mm_inputs`, so they plan text-only stand-in warm-up; a managed
+encoder (`--encoder-only`) runs one minimal image through Rust preprocessing
+and the encoder forward before SERVING under the same knob; under
+data parallelism the Rust path (including managed EPD) pins each shape to every rank
+(dividing `--max-running-requests` by the attention-DP width), whereas the Python servicer
+routes a request by load, not by rank, so each prefill shape warms one rank and the log says so;
+on a prefill side, `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=on` opts into a second shape at the
+admission step after the default 8-token stand-in request on releases known to free stand-in KV
+slots, defaulting to `off`),
 `SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS` (default 1800) and
 `SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS` (default 14400; the two startup
 bounds as for vLLM above: the launcher reports the scheduler process alive each
@@ -1584,7 +1657,9 @@ and labels are the ones every engine's Rust servicer exposes (see the vLLM
 section above); the scheduler matches string stops itself, so this servicer
 has no `smg_servicer_string_stops_total` series. A port equal to `--port` is
 refused before the scheduler starts, and the flag is refused under the Python
-servicer, which exposes no endpoint of its own.
+servicer, which exposes no endpoint of its own. `python -m smg_grpc_servicer.sglang`
+also refuses `--enable-metrics` under the Python servicer, which has no HTTP sidecar
+on this entrypoint.
 
 Under `--enable-metrics` the scheduler ranks record SGLang's scheduler series
 (running and queued requests, KV cache usage, generation throughput, queue
@@ -1597,7 +1672,7 @@ on this path; the families above are their counterparts. A listener that
 cannot start is logged, and the servicer runs on.
 
 ```bash
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000 --metrics-port 29100
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000 --metrics-port 29100
 ```
 
 #### Headless over ZMQ (no SGLang change)
@@ -1668,8 +1743,8 @@ decodes them unchanged; a struct change upstream otherwise shows up in
 
 An engine whose tensor-parallel ranks span pods is launched on every pod with
 the same flags, `--nnodes N --dist-init-addr <the leader>:<port>` among them,
-and the pod's own `--node-rank <k>`: the gRPC servicer (`sglang serve
---grpc-mode`) or the headless launcher above on the leader pod (`--node-rank
+and the pod's own `--node-rank <k>`: the gRPC servicer (`python -m
+smg_grpc_servicer.sglang`, or `sglang serve --grpc-mode` on SGLang `< 1.0`) or the headless launcher above on the leader pod (`--node-rank
 0`), the scheduler ranks alone on the worker pods. Every rank joins the
 process group through the TCP store at `--dist-init-addr`, which rank 0 on
 the leader pod hosts, and keeps that connection for its lifetime, so the
@@ -1781,7 +1856,7 @@ smg-grpc-servicer[sglang]  ──optional dep──>  sglang     (lazy import)
 smg-grpc-servicer          ──external runtime──>  tensorrt_llm (the shim beside its LLM API, lazy)
 smg-grpc-servicer          ──depends on────>  smg-grpc-proto  (hard dependency)
 vllm                       ──optional──────>  smg-grpc-servicer (via vllm serve --grpc)
-sglang                     ──optional──────>  smg-grpc-servicer (via --grpc-mode)
+sglang                     ──optional──────>  smg-grpc-servicer (via python -m smg_grpc_servicer.sglang or --grpc-mode on SGLang < 1.0)
 ```
 
 Backend dependencies are isolated via extras or runtime installs to avoid conflicts between vLLM, MLX, TokenSpeed, SGLang, and TensorRT-LLM.

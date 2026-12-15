@@ -83,17 +83,20 @@ COPY --from=local_src /src /opt/smg
 # crate (a package that depends on smg-grand-central; its binary carries
 # the package's name and answers `--version`). The features are named with
 # the crate, so the one line builds either: the listeners, the cache-event
-# feed, the WebAssembly plugin host the crate turns on by default, and the
-# Kubernetes Lease elector. The stock binary elects its leader over a Lease
-# when a flag names one; the plugin host is compiled in for a controller of
-# your own that runs it. The stock binary requires the listeners and the
-# feed: without either feature cargo builds no binary and the install fails.
+# feed, worker discovery, the WebAssembly plugin host the crate turns on by
+# default, and the Kubernetes Lease elector. The stock binary elects its
+# leader over a Lease when a flag names one, and looks for its workers when a
+# flag selects a discovery provider; the plugin host is compiled in for a
+# controller of your own that runs it. The stock binary requires the
+# listeners and the feed: without either feature cargo builds no binary and
+# the install fails. The Slurm provider runs the Slurm client commands, and
+# this image holds none of them.
 ARG PACKAGE=smg-grand-central
 # A cross build names its Rust target, and cargo then writes the binary under
 # that name.
 RUN target="$(cat /cross-target 2>/dev/null || true)" \
     && cargo build --release --locked ${target:+--target "${target}"} --package "${PACKAGE}" \
-        --features smg-grand-central/controller,smg-grand-central/kubernetes,smg-grand-central/worker-host \
+        --features smg-grand-central/controller,smg-grand-central/discovery,smg-grand-central/kubernetes,smg-grand-central/worker-host \
     && install -D "target/${target:+${target}/}release/${PACKAGE}" /out/smg-grand-central
 
 ######################### CONTROLLER IMAGE #########################

@@ -16,6 +16,16 @@
 //! object laid for it, so a later generation moves a standing worker's
 //! stream when its row is laid again at the door, and not before.
 //!
+//! One host settles that: a controller's leader, for the rows its
+//! discovery made. Behind each generation that enters, the discovery lays
+//! each such row whose signal moved over itself at the leader's door, and
+//! every replica's follow moves the stream behind that write. It lays a
+//! data-parallel engine's rank 0 row last where the signal turns on and
+//! first where it turns off, so the engine's stream starts over every
+//! rank's lane. A row a control call registered keeps the signal its call
+//! stated. The crate holds no other door: a host that writes rows at a
+//! door of its own keeps the limit unless that door lays its rows again.
+//!
 //! [`asks_events_under`]: super::membership_writer::asks_events_under
 
 use std::{
@@ -96,8 +106,13 @@ impl<G: Generation> KvFeed<G> {
     /// add behind it, and not the stop's word. The removals under way end
     /// before the streams are stopped. An add is told in the loop: one
     /// whose address has a removal under way waits there for the old
-    /// task's end, and holds the events behind it. A removal that panics
-    /// takes the follow down, as a panic in the loop does.
+    /// task's end, and holds the events behind it. A subscription's
+    /// opening for a row that a removal under another address still
+    /// clears waits on its own task for the rest of that removal. The
+    /// collector tells the sink of a removal on the blocking pool, so the
+    /// removal's mark can stand while a runtime's one thread opens: there
+    /// that wait holds this loop and the stop's word too. A removal that
+    /// panics takes the follow down, as a panic in the loop does.
     pub async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut told = HashSet::new();
         let mut removals = JoinSet::new();

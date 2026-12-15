@@ -276,12 +276,23 @@ fn create_item_sql_inserts_under_a_free_id_and_leaves_a_stored_row_as_it_is() {
 
 #[test]
 fn store_response_sql_merges_on_the_id_and_binds_the_values_outside_the_source() {
-    let (sql, binds) = store_response_sql("responses", &["id", "input", "raw_response"]);
+    let (sql, binds) = store_response_sql("responses", &["id", "input", "raw_response"], None);
     assert_eq!(
         sql,
         "MERGE INTO responses t USING (SELECT :v1 AS id FROM dual) s ON (t.id = s.id) \
              WHEN MATCHED THEN UPDATE SET t.input = :v2, t.raw_response = :v3 \
              WHEN NOT MATCHED THEN INSERT (id, input, raw_response) VALUES (:v1, :v2, :v3)"
+    );
+    // A row under the id moves only while its tenant is the tenant of the
+    // write (no tenant equal to no tenant): for an id another tenant holds,
+    // the merge moves no row and the store refuses the write.
+    let (guarded, _) = store_response_sql("responses", &["id", "input", "tenant"], Some("tenant"));
+    assert_eq!(
+        guarded,
+        "MERGE INTO responses t USING (SELECT :v1 AS id FROM dual) s ON (t.id = s.id) \
+             WHEN MATCHED THEN UPDATE SET t.input = :v2, t.tenant = :v3 \
+             WHERE (t.tenant = :v3 OR (t.tenant IS NULL AND :v3 IS NULL)) \
+             WHEN NOT MATCHED THEN INSERT (id, input, tenant) VALUES (:v1, :v2, :v3)"
     );
     assert_eq!(
         binds,
@@ -295,13 +306,121 @@ fn store_response_sql_merges_on_the_id_and_binds_the_values_outside_the_source()
         !source.contains(":v2") && !source.contains(":v3"),
         "{source}"
     );
-    let (sql, binds) = store_response_sql("r", &["id"]);
+    let (sql, binds) = store_response_sql("r", &["id"], None);
     assert_eq!(
         sql,
         "MERGE INTO r t USING (SELECT :v1 AS id FROM dual) s ON (t.id = s.id) \
              WHEN NOT MATCHED THEN INSERT (id) VALUES (:v1)"
     );
     assert_eq!(binds, ["v1"]);
+}
+
+/// A schema with every part the store statement reads: an owner, a renamed
+/// column, a skipped field and two extra columns, one with a default.
+fn shaped_schema() -> SchemaConfig {
+    let mut schema = SchemaConfig {
+        owner: Some("app".to_string()),
+        ..SchemaConfig::default()
+    };
+    let s = &mut schema.responses;
+    s.columns
+        .insert("input".to_string(), "input_json".to_string());
+    s.skip_columns.insert("model".to_string());
+    for (name, default_value) in [
+        ("region", Some(serde_json::json!("eu"))),
+        ("audit_ref", None),
+    ] {
+        s.extra_columns.insert(
+            name.to_string(),
+            crate::schema::ColumnDef {
+                sql_type: "VARCHAR2(64)".to_string(),
+                default_value,
+            },
+        );
+    }
+    schema
+}
+
+/// The statement a storage builds once is the statement of every store: under
+/// each schema its text and its bind names are those a row lays with no hook,
+/// with a hook's value, with a hook's null and with a hook's column the table
+/// does not configure, and each of those rows brings one value a bind.
+#[test]
+fn the_store_statement_built_once_is_the_statement_of_every_row() {
+    let row = ResponseRow::new(StoredResponse {
+        id: ResponseId("resp_1".to_string()),
+        previous_response_id: None,
+        input: serde_json::json!([]),
+        created_at: Utc::now(),
+        safety_identifier: Some("user".to_string()),
+        model: Some("m".to_string()),
+        conversation_id: None,
+        raw_response: serde_json::json!({"id": "resp_1"}),
+        tenant: None,
+    })
+    .expect("the JSON fields serialize");
+    let hooks: [HashMap<String, Value>; 4] = [
+        HashMap::new(),
+        HashMap::from([("region".to_string(), serde_json::json!("us"))]),
+        HashMap::from([("region".to_string(), Value::Null)]),
+        HashMap::from([("unconfigured".to_string(), serde_json::json!("x"))]),
+    ];
+    for schema in [SchemaConfig::default(), shaped_schema()] {
+        let built = response_store_statement(&schema);
+        let s = &schema.responses;
+        let table = s.qualified_table(schema.owner.as_deref());
+        for hook in &hooks {
+            let extras = resolve_extra_column_values(s, hook);
+            let (columns, params) = row.columns_and_binds(s, &extras);
+            let tenant = (!s.is_skipped("tenant")).then(|| s.col("tenant"));
+            let (sql, binds) = store_response_sql(&table, &columns, tenant);
+            assert_eq!(built.sql, sql, "the text under {hook:?}");
+            assert_eq!(built.binds, binds, "the bind names under {hook:?}");
+            assert_eq!(params.len(), built.binds.len(), "the values under {hook:?}");
+        }
+    }
+    let shaped = response_store_statement(&shaped_schema());
+    assert!(
+        shaped.sql.contains("t.input_json = :v3")
+            && shaped.sql.contains("tenant, audit_ref, region) VALUES")
+            && !shaped.sql.contains("model"),
+        "the renamed column, the extra columns in sorted order, no skipped field: {}",
+        shaped.sql
+    );
+}
+
+/// A store formats no statement text: the storage builds its statement once
+/// in `new`, and every read `store_response` makes of it, on the storage or
+/// on a clone, shares that one text. Counted by the texts `merge_on_id_sql`
+/// built on this thread; the store is made without a contact.
+#[test]
+fn a_store_reads_the_statement_the_storage_built_once() {
+    let store = OracleStore::new(&OracleConfig {
+        wallet_path: None,
+        connect_descriptor: "tcps://127.0.0.1:1/s".to_string(),
+        external_auth: false,
+        username: "u".to_string(),
+        password: "s3cr3t".to_string(),
+        pool_min: OracleConfig::default_pool_min(),
+        pool_max: 1,
+        pool_timeout_secs: OracleConfig::default_pool_timeout_secs(),
+        op_timeout_secs: 1,
+        schema: None,
+    })
+    .expect("a store is made without a contact");
+    let before = merge_texts_built();
+    let storage = OracleResponseStorage::new(store);
+    let first = storage.store_statement();
+    let second = storage.clone().store_statement();
+    assert_eq!(
+        merge_texts_built() - before,
+        1,
+        "the constructor builds the text once and a read builds none"
+    );
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "every read shares the one statement"
+    );
 }
 
 #[test]

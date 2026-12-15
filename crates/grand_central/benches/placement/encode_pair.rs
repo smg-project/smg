@@ -1,18 +1,9 @@
-//! The `epd` plan in one decision. Ids:
-//! `engine/encode_pair/<preset>/<items>/<n>` (the pair over `n`
-//! prefills and decodes, then the encode items over `n / 8` encoders of the
-//! chosen prefill's class; with 0 items the request reads no encoder and no
-//! membership) and `engine/encode_pair/pair_alone/<n>`
-//! (the pair alone over the same pools: the gap is the encode side's cost),
-//! `engine/encode_pair/left_out/1/<n>` (rows left out on both
-//! sides, so the pair is picked over copies of the admitted rows), and
-//! `engine/encode_pair/far/1/<n>` (the same with its encode classes
-//! numbered above the rows handed, so the encode side reads its lists).
+//! Compare `epd` with `pair_alone` on the same pools to isolate encode cost. With
+//! zero items and no decode image requirement, the decision skips the encode pass
+//! and reads no encode membership.
 //!
-//! The cells stand in a bench of their own. A bench binary is optimized
-//! whole, so the entries it links shape every cell in it: beside the pair
-//! entries, the per-item cells of the `epd` bench would no longer hold the
-//! profile run inlined in their single decision.
+//! Linking these pair entries into `epd` would prevent whole-binary optimization
+//! from inlining the profile run in its per-item decisions.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -35,13 +26,12 @@ use smg_grand_central::{
         Candidate, Constraints, EncodeItems, EncodePlaced, EncodePool, EncoderFacts, Identity,
         PairPools, PoolFacts, RequestFacts, Role, Scratch, WorkerId,
     },
+    store::EncodeHandoff,
 };
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// One side of the one decision's fleet: `n` ready rows of `role` in pair
-/// class 1, every admission bit set, each with the synthetic load of its
-/// place.
+/// Keep the synthetic load for each position while making every row ready in pair class 1.
 fn side_view(n: usize, role: Role, first: u64) -> Vec<Candidate> {
     let mut out = Vec::with_capacity(n);
     build_view(&fleet(n), &mut out);
@@ -58,12 +48,9 @@ fn side_view(n: usize, role: Role, first: u64) -> Vec<Candidate> {
     out
 }
 
-/// A request of the `epd` plan in one decision: its pair over `n / 4`
-/// prefills and the rest of `n` decodes, each side by its least load, then
-/// its encode items over `n / 8` encoders of one pushing class, each item by
-/// its own content hash. Beside it the pair alone over the same two pools:
-/// what the encode side costs is the gap. The ring's members are learned at
-/// the first decision, before the measurement.
+/// Both sides use least load. Each item's content hash goes to the encode profile
+/// over one push class compatible with the chosen prefill. Under `consistent_hashing`,
+/// the ring learns its members during warm-up on the first decision with items.
 fn encode_pair(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/encode_pair");
     for preset in ["consistent_hashing", "least_load"] {
@@ -77,7 +64,7 @@ fn encode_pair(c: &mut Criterion) {
             let encoders = side_view((n / 8).max(1), Role::Encode, 30_000);
             let mut encoder = EncoderFacts::default();
             encoder.class = 1;
-            encoder.pushes = true;
+            encoder.handoff = EncodeHandoff::Push;
             encoder.references = false;
             let of_encoders = vec![encoder; encoders.len()];
             let prefill_classes = vec![1u32; prefills.len()];
@@ -161,12 +148,10 @@ fn encode_pair(c: &mut Criterion) {
     group.finish();
 }
 
-/// The one decision with rows left out on both sides: the prefills name two
-/// encode classes in turn and the second class has no ready encoder; every
-/// other decode takes no image, and the request asks one of its decode. The
-/// pair is picked over copies of the admitted rows, half of each side. The
-/// cell runs again as `far`, its two classes numbered above the rows handed
-/// as a gateway's view of host-local pairs holds them.
+/// The second encode class has no ready encoder, excluding half the prefills. The
+/// decode image requirement excludes every other decode. The pair uses copies of the
+/// admitted halves. In `far`, encode class numbers exceed the row count as in a
+/// gateway view of host-local pairs, so the encode side reads its lists.
 fn left_out(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/encode_pair");
     let engine = PolicySpec::epd_presets("consistent_hashing", "least_load", "least_load")
@@ -188,7 +173,7 @@ fn left_out(c: &mut Criterion) {
                 .map(|at| {
                     let mut encoder = EncoderFacts::default();
                     encoder.class = first + at % 2;
-                    encoder.pushes = true;
+                    encoder.handoff = EncodeHandoff::Push;
                     encoder.references = false;
                     encoder
                 })

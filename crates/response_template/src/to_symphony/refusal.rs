@@ -77,7 +77,7 @@ pub enum Construct {
     TextFieldContent,
     /// A transform of a text field.
     TextFieldTransform,
-    /// A text field that repeats (with or without `join`).
+    /// A text field that repeats, with no `join` or one that is not empty.
     RepeatedTextField,
     /// A default value for the thought, the content or the calls.
     Default,
@@ -95,9 +95,8 @@ pub enum Construct {
     CallContent,
     /// A call named by its open with its arguments as JSON. Not lowered yet.
     JsonArguments,
-    /// A call that is one JSON object holding its name and arguments. Not lowered yet: the JSON
-    /// reader of such an object writes its members as the model wrote them, where transformers
-    /// types a string member by the tool's schema.
+    /// A call that is one JSON object holding its name and arguments, kept as text where it is not
+    /// JSON (`allow_non_json`).
     JsonEnvelope,
     /// JSON written in a dialect (`unquoted_keys`, `string_delims`).
     JsonDialect,

@@ -219,12 +219,12 @@ pub(crate) fn all() -> Vec<Probe> {
             budget_micros, headers, media, seed, block_size, prompt_chars, prompt_bytes, now_micros,
             session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid,
+            decode_ring_positions, session_key_from_rid, held_blocks,
         } host [
             prompt_chars, prompt_bytes, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid
+            decode_ring_positions, session_key_from_rid, held_blocks
         ],
         &request),
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),
@@ -244,9 +244,12 @@ pub(crate) fn all() -> Vec<Probe> {
             decode_position, decode_id, decode_dp_rank, decode_verdict, decode_placing,
         } host [decode_position, decode_verdict, decode_placing], &pair),
         probe!("target", before [], Target { position, id, dp_rank, pair } host [position], &target),
+        // The cached count is the host's own: a plugin's record of a
+        // completed lease does not carry it yet.
         probe!("completed", before ["lease": "lease"], Outcome {
             side, served, status, class, ttft_micros, tokens_in, tokens_out, duration_micros,
-        } host [], &outcome),
+            tokens_cached,
+        } host [tokens_cached], &outcome),
     ]
 }
 

@@ -188,3 +188,26 @@ fn the_wasm_load_400_declares_the_per_module_shape_and_the_envelope() {
         json!("#/components/schemas/WorkerErrorResponse")
     );
 }
+
+/// The two fleet-load routes answer the loads object, and declare the 409 of
+/// a gateway under a controller in the control plane's envelope. They
+/// declare no `4XX`: the alias's 401 is the admin key's own answer, in a
+/// body of its own.
+#[test]
+fn the_loads_routes_refuse_in_the_worker_envelope() {
+    let doc = document_value();
+    for path in ["/loads", "/get_loads"] {
+        let responses = &doc["paths"][path]["get"]["responses"];
+        assert_eq!(
+            responses["200"]["content"]["application/json"]["schema"]["$ref"],
+            json!("#/components/schemas/WorkerLoadResponse"),
+            "{path}: {responses}"
+        );
+        assert_eq!(
+            responses["409"]["content"]["application/json"]["schema"]["$ref"],
+            json!("#/components/schemas/WorkerErrorResponse"),
+            "{path}: {responses}"
+        );
+        assert!(responses["4XX"].is_null(), "{path}: {responses}");
+    }
+}

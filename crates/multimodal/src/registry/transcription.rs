@@ -12,7 +12,7 @@
 //! preparation stage reads a family's data to shape the request and its
 //! output parser, so no per-model code lives in the router.
 
-use super::qwen3_asr;
+use super::{nemotron_transcribe, qwen3_asr};
 
 /// One transcription-capable model family. Everything a family knows,
 /// expressed protocol-free so the gateway's generic pipeline stage can
@@ -38,6 +38,18 @@ pub trait TranscriptionFamily: Send + Sync {
     /// Post-process raw model output into the transcript text.
     fn parse_transcript(&self, raw: &str) -> String;
 
+    /// The text that goes with the audio in the user turn (the audio part
+    /// first; the family's template places the text ahead of the audio
+    /// anchor), or `None` when the turn holds the audio alone.
+    fn instruction(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The boolean variables the family sets for its chat template.
+    fn template_flags(&self) -> &'static [(&'static str, bool)] {
+        &[]
+    }
+
     /// Whether the family serves streaming transcription.
     fn supports_streaming(&self) -> bool {
         false
@@ -51,7 +63,10 @@ pub trait TranscriptionFamily: Send + Sync {
 
 /// Every supported transcription family; first match wins. New families
 /// append here.
-pub static FAMILIES: &[&dyn TranscriptionFamily] = &[&qwen3_asr::transcription::Qwen3Asr];
+pub static FAMILIES: &[&dyn TranscriptionFamily] = &[
+    &qwen3_asr::transcription::Qwen3Asr,
+    &nemotron_transcribe::transcription::NemotronTranscribe,
+];
 
 /// A caller prompt exceeded the family's prompt byte cap.
 #[derive(Debug, PartialEq, Eq)]

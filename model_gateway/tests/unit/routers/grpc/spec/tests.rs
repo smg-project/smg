@@ -141,6 +141,29 @@ fn chat_spec_scans_minimax_responses_for_tool_calls_without_tools() {
     );
 }
 
+#[test]
+fn chat_spec_scans_for_tool_calls_by_the_word_of_the_table_that_reads() {
+    // No tool is declared and the profile reads calls only with them: the
+    // spec holds a tool list exactly where the table that reads the response
+    // reads a call without tools.
+    let request = chat_request(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "try again"}]
+    }));
+    let provider = ProviderProfile::for_model(&request.model);
+    let body = |table: ::symphony::formats::Table| {
+        let mut assignment = Assignment::plain();
+        assignment.format = table.shared();
+        ChatResponseSpec::for_request(&request, provider, assignment)
+    };
+
+    assert!(body(::symphony::formats::Table::Plain).tools.is_none());
+    assert_eq!(
+        body(::symphony::formats::Table::GptOss).tools.as_deref(),
+        Some(&[][..])
+    );
+}
+
 /// The Messages spec carries the request's budget; the window waits for
 /// request building.
 #[test]
@@ -199,7 +222,7 @@ fn a_length_finish_reads_the_budget_against_the_window() {
 }
 
 #[test]
-fn chat_spec_selects_json_mode_only_for_structured_json() {
+fn json_answers_are_selected_only_for_structured_json() {
     for (format, expected) in [
         (Value::Null, false),
         (json!({"type": "text"}), false),
@@ -214,6 +237,6 @@ fn chat_spec_selects_json_mode_only_for_structured_json() {
         let request = chat_request(json!({
             "model": "test", "messages": [], "response_format": format
         }));
-        assert_eq!(ChatResponseSpec::from(&request).json_mode, expected);
+        assert_eq!(ChatResponseSpec::json_mode_of(&request), expected);
     }
 }

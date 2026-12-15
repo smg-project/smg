@@ -1,7 +1,8 @@
-//! In-flight request bookkeeping for the priority scheduler.
-
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 
@@ -10,52 +11,25 @@ use tokio_util::sync::CancellationToken;
 
 use super::Class;
 
-/// Tracks a single admitted request from admission until its response body
-/// finishes draining (or the scheduler preempts it).
-///
-/// The central race resolver is `first_byte_at`: it encodes three states
-/// in one `AtomicU64`, using a sentinel for "preempted" so that the
-/// admission side and the body-wrapping side can resolve their race with a
-/// single compare-and-swap each.
-///
-/// State encoding for `first_byte_at`:
-///
-/// | Value         | Meaning                                                   |
-/// |---------------|-----------------------------------------------------------|
-/// | `0`           | No first-byte emitted yet and not preempted (initial)     |
-/// | `u64::MAX`    | Scheduler preempted this request before TTFT (sentinel)   |
-/// | anything else | Millis-since-admit of the first response byte (TTFT)      |
-///
-/// `try_mark_first_byte` clamps `now_ms` to `[1, u64::MAX - 1]` so a
-/// TTFT measurement can never collide with either the unset state or
-/// the preempt sentinel.
+/// `first_byte_at` settles the race between preemption and the first data frame with one
+/// CAS per contender. Only the transition from zero (pending) can succeed. `u64::MAX`
+/// means preempted. Other nonzero values are TTFT in milliseconds since admission,
+/// clamped to `1..=u64::MAX - 1` to avoid both sentinels.
 #[derive(Debug)]
 pub struct InflightHandle {
     class: Class,
     request_id: RequestId,
-    /// When this request was admitted. Used as the preemption victim
-    /// tiebreaker (prefer the most-recently-admitted within a class, to
-    /// waste the least upstream work) and as the epoch for TTFT.
+    /// TTFT starts here. Victim selection uses admission order, independent of this instant.
     admitted_at: Instant,
     first_byte_at: AtomicU64,
-    /// Scheduler-owned cancellation token, fired by `try_mark_preempted`'s
-    /// caller when this request is chosen as a preemption victim. Handed
-    /// to the handler via [`super::SchedulerPermit::cancel_token`] (which
-    /// the admission middleware inserts into request extensions) so the
-    /// handler can `select!` against it and unwind. Distinct from the
-    /// client-disconnect token `admit` waits on during queueing.
+    /// Scheduler preemption token, distinct from the client cancellation token `admit` waits on.
     cancel: CancellationToken,
+    counted_ahead: AtomicBool,
 }
 
 impl InflightHandle {
-    /// Sentinel stored in `first_byte_at` once the scheduler has selected
-    /// this request for preemption.
     const PREEMPTED_SENTINEL: u64 = u64::MAX;
 
-    /// Construct a handle for a freshly admitted request. The scheduler
-    /// inserts the resulting `Arc<Self>` into its inflight registry, keyed
-    /// by `request_id`, so per-class iteration (preemption, metrics)
-    /// can find it.
     pub fn new(class: Class, request_id: RequestId) -> Self {
         Self {
             class,
@@ -63,50 +37,39 @@ impl InflightHandle {
             admitted_at: Instant::now(),
             first_byte_at: AtomicU64::new(0),
             cancel: CancellationToken::new(),
+            counted_ahead: AtomicBool::new(true),
         }
     }
 
-    /// Class this admission consumed a slot under.
     pub fn class(&self) -> Class {
         self.class
     }
 
-    /// Request id this handle tracks (registry key).
     pub fn request_id(&self) -> &RequestId {
         &self.request_id
     }
 
-    /// When this request was admitted (preemption tiebreaker + TTFT epoch).
     pub fn admitted_at(&self) -> Instant {
         self.admitted_at
     }
 
-    /// Clone of the scheduler-owned cancel token for this request.
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
 
-    /// Fire the scheduler-owned cancel token. Called only after a
-    /// successful [`Self::try_mark_preempted`], so a handler is never asked to
-    /// unwind a request that has already started streaming output.
+    /// Call only if your [`Self::try_mark_preempted`] returned `true`, so a request that
+    /// already started streaming won't be cancelled.
     pub fn cancel(&self) {
         self.cancel.cancel();
     }
 
-    /// Whether this request is still a valid preemption victim: it has
-    /// neither emitted its first byte nor already been preempted (both
-    /// move `first_byte_at` off `0`). A single `Acquire` load.
+    /// Eligible until either the first byte or preemption wins.
     pub fn is_preemptible(&self) -> bool {
         self.first_byte_at.load(Ordering::Acquire) == 0
     }
 
-    /// Attempt to mark this request as preempted. Returns `true` on the
-    /// first successful CAS; subsequent calls (or any call after TTFT was
-    /// marked) return `false`.
-    ///
-    /// The caller fires the cancellation token only after a `true` return,
-    /// so preemption never races with a response that already started
-    /// streaming bytes to the client.
+    /// Returns `true` only for the winning CAS. Never roll back the mark, since a first byte
+    /// could arrive concurrently. See [`Self::cancel`].
     pub fn try_mark_preempted(&self) -> bool {
         self.first_byte_at
             .compare_exchange(
@@ -118,15 +81,10 @@ impl InflightHandle {
             .is_ok()
     }
 
-    /// Attempt to mark the first response byte at `now_ms` millis-since-
-    /// admit. Returns `true` on the first successful CAS; subsequent calls
-    /// (or any call after preemption was marked) return `false`.
-    ///
-    /// `now_ms` is clamped to `[1, PREEMPTED_SENTINEL - 1]`. The upper
-    /// bound avoids colliding with the preempt sentinel; the lower bound
-    /// avoids colliding with the "unset" state (`0`), which would let a
-    /// subsequent `try_mark_preempted` succeed even though TTFT has
-    /// already happened.
+    /// Pass milliseconds since admission. Returns `true` only if this call wins the race.
+    /// A successful direct mark leaves the request counted until release. Victim search may
+    /// visit it once but cannot select it. Use [`super::SchedulerPermit::try_mark_first_byte`]
+    /// to update the count too.
     pub fn try_mark_first_byte(&self, now_ms: u64) -> bool {
         let value = now_ms.clamp(1, Self::PREEMPTED_SENTINEL - 1);
         self.first_byte_at
@@ -134,12 +92,141 @@ impl InflightHandle {
             .is_ok()
     }
 
-    /// Test-only raw read of the underlying atomic. Production callers
-    /// should compare against the sentinel via the type's API rather than
-    /// reading the raw value.
+    /// Return `true` only to the first caller, which must decrement the count whether it
+    /// marks the first byte through the permit, preempts or releases.
+    pub(super) fn leave_ahead_count(&self) -> bool {
+        self.counted_ahead.swap(false, Ordering::AcqRel)
+    }
+
+    /// Production code should use the handle's methods to interpret the sentinels.
     #[cfg(test)]
     fn first_byte_at_raw(&self, ord: Ordering) -> u64 {
         self.first_byte_at.load(ord)
+    }
+}
+
+/// Ends a chain of places.
+const NO_PLACE: usize = usize::MAX;
+
+/// One doubly linked admission order per class, newest first. A handle keeps its index
+/// until release, even when [`Self::newest_kept`] detaches a run into a separate chain.
+/// Reusing released places bounds the vector length by peak class inflight count.
+#[derive(Debug)]
+pub(super) struct AdmissionOrder {
+    places: Vec<Place>,
+    newest: usize,
+    /// Head of the free chain, linked through `older`.
+    free: usize,
+}
+
+#[derive(Debug)]
+struct Place {
+    /// `None` while the place is free.
+    handle: Option<Arc<InflightHandle>>,
+    older: usize,
+    newer: usize,
+}
+
+impl AdmissionOrder {
+    pub(super) const fn new() -> Self {
+        Self {
+            places: Vec::new(),
+            newest: NO_PLACE,
+            free: NO_PLACE,
+        }
+    }
+
+    /// Register `handle` as the newest of its class and return its place.
+    pub(super) fn push(&mut self, handle: Arc<InflightHandle>) -> usize {
+        let entry = Place {
+            handle: Some(handle),
+            older: self.newest,
+            newer: NO_PLACE,
+        };
+        let place = match self.places.get_mut(self.free) {
+            Some(freed) => {
+                let place = self.free;
+                self.free = freed.older;
+                *freed = entry;
+                place
+            }
+            None => {
+                self.places.push(entry);
+                self.places.len() - 1
+            }
+        };
+        if let Some(previous) = self.places.get_mut(self.newest) {
+            previous.newer = place;
+        }
+        self.newest = place;
+        place
+    }
+
+    /// Release `place` only if it still holds this exact handle.
+    pub(super) fn remove(&mut self, place: usize, handle: &InflightHandle) {
+        let holds = |held: &Arc<InflightHandle>| std::ptr::eq(Arc::as_ptr(held), handle);
+        let held = self.places.get(place).and_then(|live| live.handle.as_ref());
+        if held.is_some_and(holds) {
+            self.unlink(place);
+        }
+    }
+
+    /// Return the newest accepted handle. Reject only permanently ineligible handles because
+    /// the rejected prefix is detached in one cut and never searched again.
+    pub(super) fn newest_kept(
+        &mut self,
+        mut keep: impl FnMut(&InflightHandle) -> bool,
+    ) -> Option<&Arc<InflightHandle>> {
+        let mut kept = self.newest;
+        let mut last_refused = NO_PLACE;
+        while let Some(live) = self.places.get(kept) {
+            if live.handle.as_deref().is_some_and(&mut keep) {
+                break;
+            }
+            last_refused = kept;
+            kept = live.older;
+        }
+        if let Some(refused) = self.places.get_mut(last_refused) {
+            refused.older = NO_PLACE;
+            if let Some(live) = self.places.get_mut(kept) {
+                live.newer = NO_PLACE;
+            }
+            self.newest = kept;
+        }
+        self.newest_handle()
+    }
+
+    fn newest_handle(&self) -> Option<&Arc<InflightHandle>> {
+        self.places.get(self.newest)?.handle.as_ref()
+    }
+
+    fn unlink(&mut self, place: usize) {
+        let Some(freed) = self.places.get_mut(place) else {
+            return;
+        };
+        freed.handle = None;
+        let (older, newer) = (freed.older, freed.newer);
+        freed.older = self.free;
+        self.free = place;
+        match self.places.get_mut(newer) {
+            Some(next) => next.older = older,
+            // A detached chain's head also lacks a newer place and must not move `newest`.
+            None if self.newest == place => self.newest = older,
+            None => {}
+        }
+        if let Some(previous) = self.places.get_mut(older) {
+            previous.newer = newer;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn newest_first(&self) -> impl Iterator<Item = &Arc<InflightHandle>> + '_ {
+        let mut place = self.newest;
+        std::iter::from_fn(move || {
+            let live = self.places.get(place)?;
+            place = live.older;
+            live.handle.as_ref()
+        })
     }
 }
 

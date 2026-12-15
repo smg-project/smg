@@ -1,17 +1,16 @@
-//! The engine under concurrent decisions: one, then eight threads decide over
-//! one built view through one engine, each on its own scratch, and each books
-//! the target it picked as a host's commit does, so the stateful stages (the
-//! least-load credit tally, the round-robin rotation) are written at the pace
-//! they are read. A booking is dated at the decision's clock, after every
-//! row's report sample, so its credit stands until a later report releases it
-//! (the steady state between two reports under load; a credit released by the
-//! next decision would measure the report's moment at full duty). Ids:
-//! `engine_threads/<preset>/<threads>/<n>`. A row's time is one
-//! decision on one thread (the slowest thread's wall time over its decisions),
-//! so the eight-thread row against the one-thread row of the same shape reads
-//! what the stages' locks cost under contention; `passthrough` holds no lock
-//! and is the control. A bench target of its own, so the gated `decision`
-//! bench keeps its single-threaded rows.
+//! Compare one and eight threads sharing an engine and view. Use the slowest thread's
+//! wall time per decision. `passthrough` takes no stage lock and serves as the control.
+//! The separate target keeps the `decision` gate single-threaded.
+//!
+//! Booking each pick keeps writes at the pace of reads. Bookings postdate every sample
+//! to model credits held between reports under load.
+//!
+//! - `round_robin_hits` rotates one exclusion to spread hits across survivor sets
+//!   after the first claim for each set.
+//! - `round_robin_churn` draws three exclusions. Most sets have been forgotten,
+//!   so claims exercise the shared count.
+//! - `least_load_rising` interleaves timestamps across lanes. Past the rank's bound,
+//!   folding takes the oldest across lanes, whereas tied timestamps drain one lane.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -34,17 +33,6 @@ use smg_grand_central::{
     tracking::{Lease, Side},
 };
 
-/// The presets with a stateful stage (the credit tally, the rotation table)
-/// and the stateless control. `round_robin_hits` decides over a survivor set
-/// that differs per decision (one tried exclusion rotating through the pool):
-/// as many sets as rows, each claimed once and hit after that, so the
-/// rotation table's hit path spread over many words. `round_robin_churn`
-/// excludes three rows drawn from a mixed seed, so most decisions see a set
-/// the table has forgotten: the claim path, with its one shared count.
-/// `least_load_rising` dates its bookings at one clock every thread advances,
-/// so a rank row's lanes interleave by instant and a send past the row's
-/// bound reads every lane's front for the oldest (the tied rows drain one
-/// lane): the price of retiring in order.
 const PRESETS: [&str; 6] = [
     "least_load",
     "least_load_rising",
@@ -54,8 +42,7 @@ const PRESETS: [&str; 6] = [
     "passthrough",
 ];
 
-/// A golden-ratio multiplier: a decision's three drawn exclusions are slices
-/// of its seed's one product.
+/// The golden-ratio multiplier mixes the seed for the last two exclusions.
 const DRAW_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 const THREADS: [usize; 2] = [1, 8];
 const SIZES: [usize; 2] = [64, 512];
@@ -63,18 +50,13 @@ const SIZES: [usize; 2] = [64, 512];
 /// The rising rows' clock: every booking of every thread a later instant.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
-/// How a preset's decisions run: the tried exclusions per decision (none,
-/// one rotating through the pool, or three drawn) and whether the bookings
-/// are dated at the rising clock.
 #[derive(Clone, Copy)]
 struct Shape {
     exclusions: usize,
     rising: bool,
 }
 
-/// One thread's `iters` decisions from its own seed range on its own scratch,
-/// each pick booked at once; the wall time they took. The first decision
-/// fills the scratch outside the timed span.
+/// Each thread warms its own scratch outside the timed interval and uses a separate seed range.
 fn decide_and_book(
     engine: &Engine,
     view: &[Candidate],
@@ -85,9 +67,6 @@ fn decide_and_book(
     shape: Shape,
 ) -> Duration {
     let mut scratch = Scratch::new();
-    // Dated after every row's sample, so the credit stands and the next
-    // decision prices it: at one instant, or at the clock every booking of
-    // every thread advances, so the lanes interleave.
     let dated = || {
         let mut lease = Lease::default();
         lease.issued_micros = if shape.rising {

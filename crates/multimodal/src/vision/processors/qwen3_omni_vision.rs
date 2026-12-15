@@ -290,6 +290,21 @@ mod tests {
         );
     }
 
+    /// The image bounds and the merge size follow the config: each of
+    /// `min_pixels`, `max_pixels` and `merge_size` moves away from its default.
+    #[test]
+    fn image_bounds_and_merge_size_follow_the_config() {
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":65536,"max_pixels":1048576,"merge_size":4}"#,
+        )
+        .unwrap();
+        let processor = Qwen3OmniVisionProcessor::from_config_for(&config, Modality::Image);
+
+        assert_eq!(processor.inner.min_pixels(), 65_536);
+        assert_eq!(processor.inner.max_pixels(), 1_048_576);
+        assert_eq!(processor.inner.merge_size(), 4);
+    }
+
     #[test]
     fn empty_config_uses_omni_half_normalization() {
         let image = DynamicImage::ImageRgb8(RgbImage::new(32, 32));
@@ -490,6 +505,50 @@ mod tests {
         );
     }
 
+    /// A frame with a side under the factor of 32 pixels is sized as the
+    /// reference's per-frame function sizes it under the family's bounds a
+    /// frame (width x height): 20x12 at 480x288, 100x20 at 832x192, 1x1 and
+    /// 28x27 at 384x384, 300x13 at 1760x96, 1900x10 at 4992x32, 5400x27 at
+    /// 5408x32; a side ratio past 200 stays refused. Each size is what that
+    /// function (transformers 5.17) returns for the frame as it stands.
+    #[test]
+    fn a_frame_with_a_side_under_the_factor_takes_the_references_size() {
+        let omni = Qwen3OmniVisionProcessor::new();
+        for (width, height, sized) in [
+            (20, 12, (288, 480)),
+            (100, 20, (192, 832)),
+            (1, 1, (384, 384)),
+            (28, 27, (384, 384)),
+            (300, 13, (96, 1760)),
+            (1900, 10, (32, 4992)),
+            (5400, 27, (32, 5408)),
+        ] {
+            assert_eq!(
+                omni.inner.smart_resize_video(2, height, width).unwrap(),
+                sized,
+                "{width} x {height}"
+            );
+        }
+        assert!(matches!(
+            omni.inner.smart_resize_video(2, 2, 401),
+            Err(TransformError::InvalidShape { expected, .. })
+                if expected.contains("aspect ratio")
+        ));
+
+        // The whole road: two frames of 20x12 leave as one temporal patch
+        // of 18 by 30 patches.
+        let frames: Vec<DynamicImage> = (41..43).map(|seed| lcg_rgb_image(20, 12, seed)).collect();
+        let output = omni
+            .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+            .unwrap();
+        assert_eq!(output.encoder_input.shape(), &[540, 1536]);
+        assert!(matches!(
+            output.model_specific.get("video_grid_thw"),
+            Some(ModelSpecificValue::IntTensor { data, shape })
+                if data[..] == [1, 18, 30] && shape[..] == [1, 3]
+        ));
+    }
+
     /// One clip of five seeded 70x100 frames (width x height) through the
     /// processor as it is built without a config: three temporal patches,
     /// the second of two different frames (the third and the fourth) and
@@ -521,5 +580,23 @@ mod tests {
             ],
             "7b326af783d7764c38e712448f0bf1d6ced4cfa7affdc30dd0066c93afa03ad6",
         );
+    }
+
+    #[test]
+    fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
+        // A pixel floor this large plans an ordinary image far past the limit
+        // the image decoder admits for one decoded image; the plan alone is
+        // read, no buffer is built.
+        let config =
+            PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
+                .unwrap();
+        let processor = Qwen3OmniVisionProcessor::from_config_for(&config, Modality::Image);
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        let within = Qwen3OmniVisionProcessor::from_config_for(
+            &PreProcessorConfig::default(),
+            Modality::Image,
+        );
+        assert!(within.calculate_num_tokens(640, 480).is_ok());
     }
 }

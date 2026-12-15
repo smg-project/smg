@@ -1,23 +1,44 @@
+// The leases a link holds for its host, and the pages its hello sends.
+mod leases;
+
 use std::{
     future::Future,
-    pin::Pin,
+    mem,
+    pin::{pin, Pin},
     task::{Context, Poll, Waker},
 };
 
-use tokio::time::{advance, timeout};
+use prost::{length_delimiter_len, Message as _};
+use rustc_hash::FxHashSet;
+use tokio::{
+    task::JoinHandle,
+    time::{advance, timeout},
+};
+use tokio_stream::{wrappers::UnboundedReceiverStream, Stream, StreamExt};
+use tonic::Status;
 
-use super::*;
+use super::{session::SessionPlace, *};
 use crate::{
     document::spec::MAX_HEADERS,
     service::{
-        client::{GrandCentralClient, Principal},
+        client::{numbered, tests::sized, GrandCentralClient, Principal, MAX_FRAME},
         proto::{
-            busy, controller_frame, decide_answer, released, Completed, Credit, EncodeItems,
-            Header, Identity, Lease, NotLeader, Phase as FramePhase, Released, RequestFacts, Side,
-            Target,
+            busy, controller_frame, decide_answer, decision, released, Completed, ControllerFrame,
+            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, Header, HelloPage,
+            Identity, Lease, LeaseAssertion, NotLeader, Phase as FramePhase, Principal as Echoed,
+            Queue, Released, RequestFacts, Side, SpecAck, Target,
         },
+        protocol::frame_ranges::VETOES_MAX,
     },
+    tracking::lease::REMEMBERED_FOR,
 };
+
+mod asked_again;
+mod counts;
+mod documents;
+mod sessions;
+mod tells;
+mod vetoes;
 
 const WAIT: Duration = Duration::from_secs(5);
 const LEADER_TERM: u64 = 3;
@@ -50,9 +71,7 @@ impl Peer {
 
     /// A peer whose welcome chose the protocol version `protocol`.
     pub(crate) fn speaking(window: u32, protocol: u32) -> Self {
-        let link = Link {
-            shared: Shared::new(),
-        };
+        let link = Link::idle();
         let told = Welcome {
             protocol,
             ..welcome(window, Duration::ZERO)
@@ -62,32 +81,68 @@ impl Peer {
 
     /// A peer whose welcome tells a grace period.
     pub(crate) fn patient(window: u32) -> Self {
-        let link = Link {
-            shared: Shared::new(),
-        };
+        let link = Link::idle();
         Self::session(link, Endpoint::from_static(NOWHERE), welcome(window, GRACE))
     }
 
+    /// A patient peer of a build before the count of gateways: neither its
+    /// welcome nor a frame it sends by [`Self::plain`] states a count at
+    /// all.
+    pub(crate) fn older(window: u32) -> Self {
+        let link = Link::idle();
+        let told = welcome(window, GRACE);
+        let offered = told.protocol;
+        Self::stating(link, Endpoint::from_static(NOWHERE), told, offered, None)
+    }
+
+    /// The grace period that a patient peer's welcome tells.
+    pub(crate) fn grace() -> Duration {
+        GRACE
+    }
+
     fn over(window: u32, endpoint: Endpoint) -> Self {
-        let link = Link {
-            shared: Shared::new(),
-        };
+        let link = Link::idle();
         Self::session(link, endpoint, welcome(window, Duration::ZERO))
     }
 
     /// Opens the next session of `link` as a redial does past its
-    /// dial, and holds the controller's ends of it.
+    /// dial, and holds the controller's ends of it. The replica's `Leader`
+    /// answer offers the version its welcome picks.
     fn session(link: Link, endpoint: Endpoint, told: Welcome) -> Self {
+        let offered = told.protocol;
+        Self::offered(link, endpoint, told, offered)
+    }
+
+    /// As [`Self::session`], at a replica whose `Leader` answer offers the
+    /// protocol version `offered` as its newest, whatever its welcome
+    /// picks: behind one address the two can be replicas of two builds.
+    /// The welcome states a count of 0, as a controller that holds none
+    /// yet writes it.
+    pub(crate) fn offered(link: Link, endpoint: Endpoint, told: Welcome, offered: u32) -> Self {
+        Self::stating(link, endpoint, told, offered, Some(0))
+    }
+
+    /// As [`Self::offered`], under a welcome whose envelope states
+    /// `gateways`: a count that can be 0, or no count at all, as a
+    /// controller of a build before the field writes it.
+    fn stating(
+        link: Link,
+        endpoint: Endpoint,
+        told: Welcome,
+        offered: u32,
+        gateways: Option<u32>,
+    ) -> Self {
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let (controller, session) = mpsc::unbounded_channel();
         let (decide, decisions) = mpsc::unbounded_channel();
         let shared = &link.shared;
         let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
-        let number = seat.session;
-        let first = shared.hello(GATEWAY, floor);
+        let number = seat.session();
+        let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
+        shared.welcomed(number, WELCOME_TERM.max(floor), gateways);
         let readers = shared
             .start(
                 number,
@@ -117,6 +172,46 @@ impl Peer {
         mem::replace(self, next)
     }
 
+    /// The link's next session as [`Self::redial`] opens it, under a
+    /// welcome that chose the protocol version `protocol`.
+    pub(crate) fn redial_speaking(&mut self, window: u32, protocol: u32) -> Self {
+        let told = Welcome {
+            protocol,
+            ..welcome(window, GRACE)
+        };
+        let next = Self::session(self.link.clone(), Endpoint::from_static(NOWHERE), told);
+        mem::replace(self, next)
+    }
+
+    /// The link's next session as [`Self::redial`] opens it, under a
+    /// welcome that echoes `subject` as its principal's, or no principal.
+    pub(crate) fn redial_as(&mut self, window: u32, subject: Option<&str>) -> Self {
+        let told = Welcome {
+            principal: subject.map(echoed),
+            ..welcome(window, GRACE)
+        };
+        let next = Self::session(self.link.clone(), Endpoint::from_static(NOWHERE), told);
+        mem::replace(self, next)
+    }
+
+    /// What `link`'s next session sends while `during` runs and its
+    /// welcome has not come, the hello first, beside what `during`
+    /// answers. The session is seated as [`opening`] seats it, and let go
+    /// behind the call: no peer of it is kept.
+    pub(crate) fn ahead_of_a_welcome<T>(
+        link: &Link,
+        during: impl FnOnce() -> T,
+    ) -> (T, Vec<GatewayFrame>) {
+        let (seat, mut frames) = opening(link);
+        let answered = during();
+        let mut sent = Vec::new();
+        while let Poll::Ready(Some(frame)) = poll(pin!(frames.next())) {
+            sent.push(frame);
+        }
+        drop(seat);
+        (answered, sent)
+    }
+
     /// Ends the session by its stream's clean end, and waits for the
     /// link to read it.
     pub(crate) async fn end_session(&mut self) {
@@ -125,11 +220,34 @@ impl Peer {
     }
 
     pub(crate) fn controller(&self, term: u64, frame: Option<controller_frame::Frame>) {
+        self.counting(term, 0, frame);
+    }
+
+    /// [`Self::controller`], where the frame's envelope states `gateways`
+    /// as the controller's count of them. The peer writes the field on
+    /// every frame, a 0 too, as a controller that states its count does.
+    pub(crate) fn counting(
+        &self,
+        term: u64,
+        gateways: u32,
+        frame: Option<controller_frame::Frame>,
+    ) {
+        self.framed(term, Some(gateways), frame);
+    }
+
+    /// [`Self::controller`] as a controller of a build before the count of
+    /// gateways writes the frame: its envelope states no count at all.
+    pub(crate) fn plain(&self, term: u64, frame: Option<controller_frame::Frame>) {
+        self.framed(term, None, frame);
+    }
+
+    fn framed(&self, term: u64, gateways: Option<u32>, frame: Option<controller_frame::Frame>) {
         self.controller
             .as_ref()
             .expect("the controller stream is open")
             .send(Ok(ControllerFrame {
                 term,
+                gateways,
                 frame,
                 ..ControllerFrame::default()
             }))
@@ -196,6 +314,12 @@ pub(crate) fn poll<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
 
+/// The key the link's pages state beside `worker`: the one its keeper told
+/// of that worker's row, and 0 where it told none.
+pub(crate) fn key_of(link: &Link, worker: WorkerId) -> u64 {
+    link.shared.keys.lock().of(worker.0)
+}
+
 async fn closes(link: &Link, end: impl FnOnce()) {
     let mut closed = pin!(link.closed());
     assert!(poll(closed.as_mut()).is_pending());
@@ -204,12 +328,22 @@ async fn closes(link: &Link, end: impl FnOnce()) {
 }
 
 /// A welcome that grants `window` asks and tells `grace` as its grace
-/// period.
+/// period. It echoes its session's principal, as a controller's does: the
+/// name these cases dial as ([`GATEWAY`]).
 fn welcome(window: u32, grace: Duration) -> Welcome {
     Welcome {
         decide_window: window,
         grace_period_ms: u32::try_from(grace.as_millis()).expect("a grace period in range"),
+        principal: Some(echoed(GATEWAY)),
         ..Welcome::default()
+    }
+}
+
+/// The principal a welcome echoes for a session of `subject`.
+fn echoed(subject: &str) -> Echoed {
+    Echoed {
+        subject: subject.to_owned(),
+        ..Echoed::default()
     }
 }
 
@@ -442,6 +576,26 @@ async fn an_ask_out_of_the_calls_ranges_sends_nothing_and_the_link_stands() {
         ),
         "{refused:?}"
     );
+    // So is a ticket of 0, and a ticket on a decode call's frame.
+    let no_number = DecideRequest {
+        ticket: Some(0),
+        ..request(1)
+    };
+    let beside_a_decode = DecideRequest {
+        ticket: Some(7),
+        decode_of: Some(9),
+        ..request(1)
+    };
+    for wrong in [no_number, beside_a_decode] {
+        let refused = peer.link.ask(wrong, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("ticket")))
+            ),
+            "{refused:?}"
+        );
+    }
     assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
     assert!(peer.link.stands() && peer.link.ended().is_none());
     // The window of one is whole: the next ask is sent.
@@ -478,7 +632,7 @@ async fn an_ask_out_of_the_items_ranges_sends_nothing_and_the_link_stands() {
     let wrong = [
         (
             "encode.keys",
-            with_items(FramePhase::Encode, wire::MAX_ITEMS + 1),
+            with_items(FramePhase::Encode, frame_ranges::MAX_ITEMS + 1),
         ),
         ("encode", with_items(FramePhase::Prefill, 1)),
         ("encode", with_items(FramePhase::Unspecified, 0)),
@@ -507,7 +661,7 @@ async fn an_ask_out_of_the_items_ranges_sends_nothing_and_the_link_stands() {
     assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
     assert!(peer.link.stands() && peer.link.ended().is_none());
     // The window of one is whole: a frame at the bound is sent.
-    let whole = with_items(FramePhase::Encode, wire::MAX_ITEMS);
+    let whole = with_items(FramePhase::Encode, frame_ranges::MAX_ITEMS);
     let mut asked = Box::pin(peer.link.ask(whole.clone(), WAIT));
     assert!(poll(asked.as_mut()).is_pending());
     assert_eq!(within(peer.requests.next()).await, Some(whole));
@@ -531,7 +685,9 @@ fn demanding(phase: FramePhase, demands: Demands) -> DecideRequest {
 /// range, on an encode request's frame as on any other. Over a session
 /// on protocol 1, one whose welcome states none, or one on a version the
 /// hello did not offer, it refuses every stated demand by `demands`:
-/// each of the six parts, stated alone.
+/// each of the six parts, stated alone. It refuses a frame that names a
+/// decode call's lease there too, by `decode_of`: such a controller may
+/// predate that word.
 ///
 /// Each refusal sends nothing, spends no credit and leaves the link
 /// standing. Over protocol 2 a demand is sent as it is on a frame of
@@ -539,7 +695,7 @@ fn demanding(phase: FramePhase, demands: Demands) -> DecideRequest {
 /// over any.
 #[tokio::test]
 async fn an_ask_whose_demand_is_out_of_range_or_unread_sends_nothing_and_the_link_stands() {
-    use crate::service::controller::PROTOCOL_VERSION;
+    use crate::service::protocol::PROTOCOL_VERSION;
 
     let runtime = Demands {
         runtime: 7,
@@ -673,6 +829,19 @@ async fn an_ask_whose_demand_is_out_of_range_or_unread_sends_nothing_and_the_lin
                 "protocol {protocol}: {part:?}: {refused:?}"
             );
         }
+        // A frame that names a decode call's lease, and states no demand.
+        let named = DecideRequest {
+            decode_of: Some(7),
+            ..demanding(FramePhase::Prefill, Demands::default())
+        };
+        let refused = peer.link.ask(named, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")))
+            ),
+            "protocol {protocol}: {refused:?}"
+        );
         assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
         assert!(peer.link.stands() && peer.link.ended().is_none());
         // A message with no part demands nothing: it is sent as it is.
@@ -680,6 +849,47 @@ async fn an_ask_whose_demand_is_out_of_range_or_unread_sends_nothing_and_the_lin
         let mut asked = Box::pin(peer.link.ask(none.clone(), WAIT));
         assert!(poll(asked.as_mut()).is_pending());
         assert_eq!(within(peer.requests.next()).await, Some(none));
+    }
+}
+
+/// The range of the profile a frame's request names is the controller's
+/// check's too: the link's door refuses a name over 256 bytes by its
+/// field, sends nothing, spends no credit and stands. A session on
+/// protocol 3 is sent a name as it is, the longest one too. A session on
+/// an older protocol, or one whose welcome states none, is sent the frame
+/// with no name: such a controller reads none, and decides the request by
+/// its binding's own profile.
+#[tokio::test]
+async fn an_ask_states_its_named_profile_to_a_session_that_reads_one() {
+    let naming = |id: u8, name: &[u8]| DecideRequest {
+        named_profile: name.to_vec(),
+        ..request(id)
+    };
+    let mut peer = Peer::speaking(1, 3);
+    let refused = peer.link.ask(naming(1, &[b'n'; 257]), WAIT).await;
+    assert!(
+        matches!(
+            refused,
+            Err(DecisionUnavailable::Unsent(Error::OutOfRange(
+                "named_profile"
+            )))
+        ),
+        "{refused:?}"
+    );
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+    assert!(peer.link.stands() && peer.link.ended().is_none());
+    // The window of one is whole: the longest name is sent.
+    let whole = naming(1, &[b'n'; 256]);
+    let mut asked = Box::pin(peer.link.ask(whole.clone(), WAIT));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(whole));
+
+    for protocol in [0, 1, 2] {
+        let mut peer = Peer::speaking(1, protocol);
+        let mut asked = Box::pin(peer.link.ask(naming(1, b"turns"), WAIT));
+        assert!(poll(asked.as_mut()).is_pending(), "protocol {protocol}");
+        let sent = within(peer.requests.next()).await;
+        assert_eq!(sent, Some(request(1)), "protocol {protocol}: no name");
     }
 }
 
@@ -815,6 +1025,44 @@ async fn the_budget_ends_the_wait_and_the_id_stays_taken_until_its_answer() {
         Poll::Ready(Err(DecisionUnavailable::Late))
     ));
     assert_eq!(within(peer.requests.next()).await, Some(request(2)));
+}
+
+/// A queue that no asker reads is given up by its ticket, as a pick is
+/// given back by its lease: the ticket would keep its place in its
+/// controller's order with no request on it. A queue that names no ticket
+/// says nothing: the release of a later answer is the next word.
+#[tokio::test(start_paused = true)]
+async fn a_queue_no_asker_reads_is_given_up_by_its_ticket() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let budget = Duration::from_secs(1);
+    let queued = |ticket| {
+        let queue = Queue {
+            ticket,
+            max_wait_micros: 1,
+        };
+        decide_answer::Answer::Decision(Decision {
+            outcome: Some(decision::Outcome::Queue(queue)),
+            ..Decision::default()
+        })
+    };
+    let answers = [queued(9), queued(0), decision(7, &[Side::Single])];
+    for (id, answer) in (1..).zip(answers) {
+        let late = within(peer.link.ask(request(id), budget)).await;
+        assert!(matches!(late, Err(DecisionUnavailable::Late)), "{late:?}");
+        assert_eq!(within(peer.requests.next()).await, Some(request(id)));
+        peer.answer(id, 5, answer);
+    }
+    let given_up = gateway_frame::Frame::Released(Released {
+        what: Some(released::What::Ticket(9)),
+        reason: released::Reason::LateDecision.into(),
+        side: Side::Unspecified.into(),
+    });
+    let late = release(7, Side::Single, released::Reason::LateDecision);
+    for said in [given_up, late] {
+        let report = within(peer.reports.next()).await.expect("a release");
+        assert_eq!(report.frame, Some(said));
+    }
 }
 
 /// A budget past the clock's range sets no deadline: the ask waits
@@ -990,7 +1238,7 @@ async fn a_closed_queue_leaves_the_end_to_its_reader() {
         assert!(matches!(
             peer.link.ended().as_deref(),
             Some(Error::Status(status))
-                if status.code() == tonic::Code::Unavailable
+                if status.code() == Code::Unavailable
                     && status.message() == "the stream was reset"
         ));
     }
@@ -1054,10 +1302,10 @@ async fn check_end(session: bool, closed: Option<bool>) {
     let said = match (session, closed, &*ended) {
         (_, Some(clean), Error::Status(status)) => {
             let (code, message) = match (clean, session) {
-                (true, true) => (tonic::Code::Ok, SESSION_ENDED),
-                (true, false) => (tonic::Code::Ok, DECIDE_ENDED),
-                (false, true) => (tonic::Code::Unavailable, "session ended"),
-                (false, false) => (tonic::Code::Unavailable, "decide ended"),
+                (true, true) => (Code::Ok, SESSION_ENDED),
+                (true, false) => (Code::Ok, DECIDE_ENDED),
+                (false, true) => (Code::Unavailable, "session ended"),
+                (false, false) => (Code::Unavailable, "decide ended"),
             };
             status.code() == code && status.message() == message
         }
@@ -1262,208 +1510,20 @@ async fn a_report_that_meets_a_full_queue_waits_for_the_next_session() {
     assert_eq!(link.frames_dropped(), 0);
 }
 
-/// A session whose open fails, or whose dial is dropped, takes no
-/// report with it and holds no wait: the line stands for the session
-/// after.
-#[tokio::test]
-async fn a_session_that_fails_to_open_takes_no_report_from_the_line() {
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let link = peer.link.clone();
-    peer.end_session().await;
-    link.queue_frame(gone(7));
+/// The tell of a request its host placed itself: a completion under an id
+/// of the host's own ([`Link::tell`]).
+fn told(id: u64) -> gateway_frame::Frame {
+    completed(id | (1 << 63))
+}
 
-    // The dial reached a leader, and it is dropped ahead of a welcome.
-    let failed = seated(&link);
-    assert!(!link.stands());
-    assert!(poll(pin!(link.closed())).is_pending());
-    link.queue_frame(gone(3));
-    drop(failed);
-    assert!(poll(pin!(link.closed())).is_ready());
-    link.queue_frame(gone(9));
-
-    drop(peer.redial(1));
-    peer.read_hello().await;
-    for lease in [7, 3, 9] {
-        let said = within(peer.reports.next()).await.expect("a report");
-        assert_eq!(said.frame, Some(gone(lease)));
+/// The next `count` frames the session sends, in their order.
+async fn sent(peer: &mut Peer, count: usize) -> Vec<Option<gateway_frame::Frame>> {
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        let next = within(peer.reports.next()).await.expect("a frame");
+        frames.push(next.frame);
     }
-    assert_eq!(link.frames_dropped(), 0);
-}
-
-/// A session can start with its frame stream gone: the call was reset
-/// behind its welcome. Its queue refuses the waiting reports, and they
-/// keep their place in the line for the session after.
-#[tokio::test]
-async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() {
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let link = peer.link.clone();
-    peer.end_session().await;
-    link.queue_frame(gone(7));
-    link.queue_frame(gone(3));
-
-    // The welcome comes for a session whose report queue has no reader.
-    let seat = seated(&link);
-    let (controller, session) = mpsc::unbounded_channel();
-    let (decide, decisions) = mpsc::unbounded_channel();
-    let readers = link
-        .shared
-        .start(
-            seat.session,
-            welcome(1, GRACE),
-            WELCOME_TERM,
-            UnboundedReceiverStream::new(session),
-            UnboundedReceiverStream::new(decisions),
-        )
-        .expect("the seated session starts");
-    drop(seat);
-    assert!(link.stands());
-    // A report made on that session waits behind them.
-    link.queue_frame(gone(9));
-
-    drop(peer.redial(1));
-    Peer::readers_end(readers).await;
-    drop((controller, decide));
-    peer.read_hello().await;
-    for lease in [7, 3, 9] {
-        let said = within(peer.reports.next()).await.expect("a report");
-        assert_eq!(said.frame, Some(gone(lease)));
-    }
-    assert_eq!(link.frames_dropped(), 0);
-}
-
-/// A redial over a session that stands lets it go, as the controller
-/// does at the next hello: its waiters end, and its streams send no
-/// more.
-#[tokio::test]
-async fn a_session_that_stands_is_let_go_by_the_next_one() {
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let link = peer.link.clone();
-    let mut asked = Box::pin(link.ask(request(1), WAIT));
-    assert!(poll(asked.as_mut()).is_pending());
-    link.queue_frame(gone(7));
-
-    let mut closed = pin!(link.closed());
-    assert!(poll(closed.as_mut()).is_pending());
-    let mut first = peer.redial(1);
-    within(closed).await;
-    assert!(matches!(
-        within(asked).await,
-        Err(DecisionUnavailable::Ended)
-    ));
-    assert!(link.stands() && link.ended().is_none());
-    // The ask and the report sat in the first session's queues: its
-    // streams end ahead of them.
-    assert_eq!(within(first.reports.next()).await, None);
-    assert_eq!(within(first.requests.next()).await, None);
-    Peer::readers_end(first.readers).await;
-    peer.read_hello().await;
-    link.queue_frame(gone(9));
-    let said = within(peer.reports.next()).await.expect("a report");
-    assert_eq!((said.seq, said.frame), (2, Some(gone(9))));
-
-    // Until the next welcome the link says why the session ended, and
-    // its floor does not fall to the dialed leader's.
-    let next = seated(&link);
-    assert!(matches!(link.ended().as_deref(), Some(Error::Redialed)));
-    assert_eq!(link.term_floor(), WELCOME_TERM);
-    drop(next);
-    assert!(!link.stands());
-}
-
-/// An asker and a reader of a session can outlast it. What they do
-/// then reaches nothing of the session after: not an ask under the
-/// same id, not its credit, not its floor, not its end.
-#[tokio::test]
-async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
-    let mut peer = Peer::patient(1);
-    let link = peer.link.clone();
-    let mut stale = Box::pin(link.ask(request(1), WAIT));
-    assert!(poll(stale.as_mut()).is_pending());
-    let first = link.shared.state.lock().session;
-    peer.end_session().await;
-
-    drop(peer.redial(1));
-    let mut asked = Box::pin(link.ask(request(1), WAIT));
-    assert!(poll(asked.as_mut()).is_pending());
-    assert_eq!(within(peer.requests.next()).await, Some(request(1)));
-
-    // The first session's asker leaves, and its readers read on.
-    drop(stale);
-    let late = |answer| DecideAnswer {
-        request_id: vec![1],
-        term: WELCOME_TERM,
-        answer: Some(answer),
-        encode: None,
-    };
-    let shared = &link.shared;
-    shared.read_decide(first, late(decision(7, &[Side::Single])));
-    let credit = decide_answer::Answer::Credit(Credit { window: 8 });
-    shared.read_decide(first, late(credit));
-    let above = ControllerFrame {
-        term: WELCOME_TERM + 1,
-        ..ControllerFrame::default()
-    };
-    shared.read_session(first, above);
-    Shared::end(shared.state.lock(), first, Error::LinkEnded);
-    assert!(link.stands() && link.ended().is_none());
-    assert_eq!(link.term_floor(), WELCOME_TERM);
-    assert!(poll(asked.as_mut()).is_pending());
-    assert!(matches!(
-        poll(Box::pin(link.ask(request(2), WAIT)).as_mut()),
-        Poll::Ready(Err(DecisionUnavailable::NoCredit))
-    ));
-
-    peer.answer(1, WELCOME_TERM, decision(8, &[Side::Single]));
-    let (own, _) = within(asked).await.expect("the ask's own answer");
-    assert_eq!(own.leases[0].id, 8);
-}
-
-/// Two dials at once open their sessions one after the other. A later
-/// dial's hello then leaves after the earlier one's welcome, and the
-/// controller keeps the session the link keeps.
-#[tokio::test(start_paused = true)]
-async fn two_dials_at_once_take_their_turns() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a listener that answers nothing");
-    let address = listener.local_addr().expect("the listener's address");
-    let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("a URI");
-    let peer = Peer::new(1);
-    let link = peer.link.clone();
-    let started = Instant::now();
-    let (first, second) = tokio::join!(
-        link.redial(endpoint.clone(), GATEWAY),
-        link.redial(endpoint, GATEWAY)
-    );
-    // Each dial waits out its own answer bound: side by side they
-    // would end together.
-    assert!(matches!(first, Err(Error::NoAnswer { .. })), "{first:?}");
-    assert!(matches!(second, Err(Error::NoAnswer { .. })), "{second:?}");
-    assert_eq!(started.elapsed(), 2 * ANSWER_WAIT);
-    // A dial that reached no leader let no session go.
-    assert!(link.stands());
-}
-
-fn pushed(generation: u64, document: &str) -> controller_frame::Frame {
-    controller_frame::Frame::Spec(SpecPush {
-        generation,
-        document: document.as_bytes().to_vec(),
-        format: "yaml".to_owned(),
-        ..SpecPush::default()
-    })
-}
-
-/// The holder's answer to the push of `generation`: taken where
-/// `refusal` is empty.
-fn acked(generation: u64, refusal: &str) -> gateway_frame::Frame {
-    gateway_frame::Frame::SpecAck(SpecAck {
-        generation,
-        accepted: refusal.is_empty(),
-        error: refusal.to_owned(),
-    })
+    frames
 }
 
 /// The generation a session's hello states, read off its first frame.
@@ -1476,89 +1536,113 @@ async fn stated(peer: &mut Peer) -> u64 {
     .expect("the first frame is a hello")
 }
 
-/// A controller pushes its document over the session. The holder reads
-/// the last push, and its answer rides the session that stands.
 #[tokio::test]
-async fn a_pushed_document_reaches_the_holder_and_its_answer_rides_the_session() {
+async fn a_link_with_only_an_acknowledged_generation_does_not_guess_the_settings() {
     let mut peer = Peer::new(1);
     peer.read_hello().await;
-    let mut pushes = peer.link.spec_pushes();
-    assert!(poll(pin!(pushes.next())).is_pending());
+    peer.link.spec_ack(7, Ok(()));
+    drop(peer.redial(1));
+    let first = within(peer.reports.next()).await.expect("the next hello");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame must be a hello");
+    };
+    assert_eq!(hello.generation, 7);
+    assert!(hello.settings_digest.is_empty());
+}
 
-    peer.controller(WELCOME_TERM, Some(pushed(7, "first")));
-    let push = within(pushes.next()).await.expect("a push");
+const BREAKER: gateway_veto::Kind = gateway_veto::Kind::Breaker;
+const HALF_MINUTE: Duration = Duration::from_secs(30);
+
+/// Seats a session on `link` whose welcome has not come, as a redial does
+/// past its dial, and answers its seat beside the frames it sends: its
+/// hello first, then its queue.
+fn opening(link: &Link) -> (SessionPlace<'_>, Pin<Box<dyn Stream<Item = GatewayFrame>>>) {
+    opening_under(link, 0)
+}
+
+/// [`opening`] at a replica whose `Leader` answer offers the protocol
+/// version `offered` as its newest.
+fn opening_under(
+    link: &Link,
+    offered: u32,
+) -> (SessionPlace<'_>, Pin<Box<dyn Stream<Item = GatewayFrame>>>) {
+    let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (request, _) = mpsc::unbounded_channel();
+    let endpoint = Endpoint::from_static(NOWHERE);
+    let shared = &link.shared;
+    let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
+    let first = shared.hello(GATEWAY, floor, offered);
+    let frames = Box::pin(shared.session_frames(seat.session(), first, reports));
+    (seat, frames)
+}
+
+/// The vetoes a hello lists, each by its worker, its kind and the
+/// microseconds it has left, in the workers' order. The hello's count is
+/// its list's length.
+fn listed(first: Option<GatewayFrame>) -> Vec<(u64, gateway_veto::Kind, u32)> {
+    let Some(gateway_frame::Frame::Hello(hello)) = first.and_then(|first| first.frame) else {
+        panic!("the session's first frame is no hello");
+    };
     assert_eq!(
-        (push.generation, push.document.as_slice()),
-        (7, &b"first"[..])
+        usize::try_from(hello.veto_count).ok(),
+        Some(hello.vetoes.len())
     );
-    peer.link.spec_ack(7, Ok(()));
-    let said = within(peer.reports.next()).await.expect("the answer");
-    assert_eq!(said.frame, Some(acked(7, "")));
-
-    // Two pushes between two reads: the holder reads the later one.
-    peer.controller(WELCOME_TERM, Some(pushed(8, "second")));
-    peer.controller(WELCOME_TERM + 1, Some(pushed(9, "third")));
-    peer.at_term(WELCOME_TERM + 1).await;
-    let push = within(pushes.next()).await.expect("a push");
-    assert_eq!(push.generation, 9);
-    assert!(poll(pin!(pushes.next())).is_pending());
-    peer.link.spec_ack(9, Err("no such stage".to_owned()));
-    let said = within(peer.reports.next()).await.expect("the answer");
-    assert_eq!(said.frame, Some(acked(9, "no such stage")));
-
-    // A reader that comes late reads the last push first.
-    let mut late = peer.link.spec_pushes();
-    let push = within(late.next()).await.expect("the last push");
-    assert_eq!(push.generation, 9);
+    let mut listed: Vec<_> = hello
+        .vetoes
+        .iter()
+        .map(|veto| (veto.worker_id, veto.kind(), veto.remaining_micros))
+        .collect();
+    listed.sort_unstable();
+    listed
 }
 
-/// Every hello of the link states the generation its holder took last.
-/// A refused push moves nothing.
-#[tokio::test]
-async fn a_hello_states_the_generation_the_holder_took_last() {
-    let mut peer = Peer::patient(1);
-    assert_eq!(stated(&mut peer).await, 0);
-    peer.link.spec_ack(7, Ok(()));
-    peer.link.spec_ack(8, Err("no such stage".to_owned()));
-
-    drop(peer.redial(1));
-    assert_eq!(stated(&mut peer).await, 7);
-}
-
-/// An answer made with no session standing is not sent and does not
-/// wait: the next hello states what the holder runs.
-#[tokio::test]
-async fn an_answer_with_no_session_does_not_wait_for_the_next_one() {
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let link = peer.link.clone();
-    peer.end_session().await;
-    link.spec_ack(7, Ok(()));
-    link.queue_frame(gone(3));
-
-    drop(peer.redial(1));
-    assert_eq!(stated(&mut peer).await, 7);
-    let said = within(peer.reports.next()).await.expect("a report");
-    assert_eq!(said.frame, Some(gone(3)));
-    assert_eq!(link.frames_dropped(), 0);
-}
-
-/// An answer that meets a full queue ends the session, as a report
-/// does. The next hello states the generation.
-#[tokio::test]
-async fn an_answer_that_meets_a_full_queue_ends_the_session() {
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let link = peer.link.clone();
-    for _ in 0..FRAME_QUEUE {
-        link.queue_frame(gone(7));
+/// `request(id)` with the word of an ask sent again.
+fn again(id: u8) -> DecideRequest {
+    DecideRequest {
+        again: true,
+        ..request(id)
     }
-    closes(&link, || link.spec_ack(7, Ok(()))).await;
-    assert!(matches!(
-        link.ended().as_deref(),
-        Some(Error::FrameQueueFull)
-    ));
+}
 
-    drop(peer.redial(1));
-    assert_eq!(stated(&mut peer).await, 7);
+/// A link reads the key of the gateway it is at its controller off the
+/// welcome it keeps: the store's key of the subject that welcome echoes,
+/// as a controller makes it of a call's principal. A link that never
+/// dialed reads none, and a dial that fails moves none, under any name:
+/// the dial here reaches a listener that answers nothing. So a link in
+/// session keeps its session's key through such a dial under another
+/// name. A session welcomed under another subject moves the key. A
+/// welcome that echoes no principal, or one with no subject, reads none.
+#[tokio::test(start_paused = true)]
+async fn a_link_bears_the_key_of_the_subject_its_welcome_echoes() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener that answers nothing");
+    let address = listener.local_addr().expect("the listener's address");
+    let endpoint = Endpoint::from_shared(format!("http://{address}")).expect("a URI");
+    let link = Link::idle();
+    assert_eq!(link.gateway(), None);
+    let dialed = link.redial(endpoint.clone(), "gateway-a").await;
+    assert!(matches!(dialed, Err(Error::NoAnswer { .. })), "{dialed:?}");
+    assert_eq!(link.gateway(), None, "no session started");
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let (own, other) = (gateway_id(GATEWAY), gateway_id("gateway-b"));
+    assert_ne!(own, other);
+    assert_ne!(own, GatewayId::LOCAL);
+    assert_eq!(link.gateway(), Some(own));
+    let dialed = link.redial(endpoint, "gateway-b").await;
+    assert!(matches!(dialed, Err(Error::NoAnswer { .. })), "{dialed:?}");
+    assert!(link.stands(), "a dial that failed lets no session go");
+    assert_eq!(link.gateway(), Some(own), "the standing session's key");
+
+    drop(peer.redial_as(1, Some("gateway-b")));
+    assert_eq!(link.gateway(), Some(other), "the next session's subject");
+    drop(peer.redial_as(1, Some("")));
+    assert_eq!(link.gateway(), None, "a principal with no subject");
+    drop(peer.redial_as(1, Some(GATEWAY)));
+    assert_eq!(link.gateway(), Some(own));
+    drop(peer.redial_as(1, None));
+    assert_eq!(link.gateway(), None, "a welcome that echoes no principal");
 }

@@ -1,15 +1,16 @@
-//! The cases of a prompt's entry in a tree its caller lends, its token tree
-//! or its string tree ([`Prompt::entry`]): each places a request by the one
-//! call, under a host that lends its tree. They hold what the entry was
-//! asked to what the request's decisions read, and what the tree then holds
-//! to the worker the call sent to.
+//! The cases of a prompt's entry in a tree its caller lends, token tree or
+//! string tree ([`Prompt::entry`]). Each places a request by the one call and
+//! holds what the entry was asked to what the decisions read, and what the
+//! tree holds to the worker sent to.
 
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
 };
 
-use kv_index::TokenTree;
+use kv_index::{
+    ChainBlockMap, ChainIndex, ContentHash, StoredBlock, TokenTree, Tree as StringTree,
+};
 
 use super::*;
 use crate::{
@@ -17,7 +18,9 @@ use crate::{
     engine::{
         decision::{Overlap, OverlapSource},
         decision_engine::{TextKey, TokenKey},
-        in_process::single::tests::{default_under_sessions, lending, lending_text, lent, Also},
+        in_process::single::tests::{
+            handed_whole_of, keyed_under_sessions, lending, lending_text, lent, Also,
+        },
     },
 };
 
@@ -32,13 +35,13 @@ const WHOLE: Overlap = Overlap {
 
 /// A caller's entry for its prompt: the prompt's token ids under no cache
 /// partition, and how many times a decision asked for it.
-struct Entry<'a> {
+pub(super) struct Entry<'a> {
     tokens: &'a [u32],
-    asked: Cell<u32>,
+    pub(super) asked: Cell<u32>,
 }
 
 impl<'a> Entry<'a> {
-    const fn of(tokens: &'a [u32]) -> Self {
+    pub(super) const fn of(tokens: &'a [u32]) -> Self {
         Self {
             tokens,
             asked: Cell::new(0),
@@ -49,16 +52,12 @@ impl<'a> Entry<'a> {
 impl PromptEntry for Entry<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         self.asked.set(self.asked.get() + 1);
-        Some(TokenKey {
-            tokens: Cow::Borrowed(self.tokens),
-            marker: 0,
-        })
+        Some(TokenKey::of(Cow::Borrowed(self.tokens), 0))
     }
 }
 
-/// A caller's entry for a prompt it holds as text: the text under no cache
-/// partition, and how many times a decision asked for it. The caller holds
-/// no token ids of the prompt.
+/// A caller's entry for a prompt it holds as text (no token ids): the text
+/// under no cache partition, and how many times a decision asked for it.
 struct Words<'a> {
     text: &'a str,
     asked: Cell<u32>,
@@ -80,7 +79,7 @@ impl PromptEntry for Words<'_> {
 
 /// A single request over `members` that states `entry` for its prompt and
 /// `admits` as its route's rule.
-fn stating<'a>(
+pub(super) fn stating<'a>(
     members: &'a PublishedList,
     entry: &'a Entry<'a>,
     admits: Option<WorkerRule<'a>>,
@@ -96,10 +95,23 @@ fn stating<'a>(
     }
 }
 
+/// A single request over `members` of the text `entry` holds, which states
+/// `entry` for it: its caller holds no token ids of the prompt.
+fn stating_text<'a>(members: &'a PublishedList, entry: &'a Words<'a>) -> PlaceRequest<'a> {
+    PlaceRequest {
+        prompt: Prompt {
+            text: Some(entry.text),
+            entry: Some(entry),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    }
+}
+
 /// The `cache_aware` preset under a host that lends its token tree, with
-/// [`InOrder`] in its pick's place and without its `healthy` filter: a
-/// decision names the list's workers in their order, ready or not. And the
-/// host's tree, and what the picker heard of each lease.
+/// [`InOrder`] in its pick's place and no `healthy` filter: a decision names
+/// the list's workers in order, ready or not. Also the host's tree, and what
+/// the picker heard of each lease.
 fn lent_in_order() -> (&'static InProcess, Arc<TokenTree>, Heard) {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
@@ -127,7 +139,7 @@ fn lent_in_order() -> (&'static InProcess, Arc<TokenTree>, Heard) {
 
 /// The workers `tree` holds `tokens` whole for, by their ids. A page is
 /// sixteen tokens, and every prompt here is whole pages.
-fn holders(tree: &TokenTree, tokens: &[u32]) -> Vec<WorkerId> {
+pub(super) fn holders(tree: &TokenTree, tokens: &[u32]) -> Vec<WorkerId> {
     let found = tree.match_prefix_with_counts(tokens);
     if found.matched_token_count < tokens.len() {
         return Vec::new();
@@ -138,15 +150,11 @@ fn holders(tree: &TokenTree, tokens: &[u32]) -> Vec<WorkerId> {
     ids
 }
 
-/// A conversation placed by the one call goes back to its worker however
-/// long it grows: its caller lends its token tree and states the prompt's
-/// entry there, and each turn's decision is made inside the tree's match.
-/// The entry is asked once a turn. Each call draws a seed of its own, so
-/// no turn is held to its worker by a seed.
-///
-/// The classic policy answers the same: its tree matches the whole prompt,
-/// and the share is over the threshold
-/// (`select_worker_with_tokens`, `model_gateway/src/policies/cache_aware.rs`).
+/// A conversation goes back to its worker however long it grows: each turn is
+/// decided inside the lent token tree's match, the entry is asked once a turn,
+/// and each call's own seed holds no turn to its worker. The classic policy
+/// matches the same (`select_worker_with_tokens`,
+/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_conversation_placed_by_the_one_call_goes_back_to_its_worker() {
     let (engine, _tree) = lent("cache_aware", Also::Nothing);
@@ -168,14 +176,10 @@ fn a_conversation_placed_by_the_one_call_goes_back_to_its_worker() {
     }
 }
 
-/// A conversation of text placed by the one call goes back to its worker
-/// however long it grows: its caller lends its string tree and states the
-/// prompt's entry there, and each turn's decision is made inside the tree's
-/// match. The entry is asked once a turn. Each call draws a seed of its
-/// own, so no turn is held to its worker by a seed.
-///
-/// The classic policy answers the same in its string tree
-/// (`select_worker_with_text` in
+/// A conversation of text goes back to its worker however long it grows: each
+/// turn is decided inside the lent string tree's match, the entry is asked
+/// once a turn, and each call's own seed holds no turn to its worker. The
+/// classic policy matches the same (`select_worker_with_text`,
 /// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_conversation_of_text_placed_by_the_one_call_goes_back_to_its_worker() {
@@ -212,26 +216,22 @@ fn a_conversation_of_text_placed_by_the_one_call_goes_back_to_its_worker() {
     }
 }
 
-/// A request of text follows the worker its string tree holds the text for
-/// by the tree's own share: the chars the tree matched over the text's
-/// chars, with nothing rounded to a window. The worker a text was first
-/// sent to is loaded from then on and every other stays free, so a request
-/// that does not follow it goes to another.
+/// A request of text follows the worker its string tree holds the text for by
+/// the tree's own share: chars matched over the text's chars, nothing rounded
+/// to a window. The first worker is loaded from then on, so a request that
+/// does not follow it goes to another.
 ///
-/// - A text under one window goes back to its worker, and its placement
-///   states the match: forty chars of forty.
-/// - A text whose match ends inside its second window follows where the
-///   share is just over the threshold: a hundred chars of 333.
-/// - It does not where the share is just under: a hundred chars of 334.
-/// - A match of one whole window is not followed at 64 chars of 214: a
-///   share under the threshold, which a size rounded down to four bytes
-///   would put over it.
+/// - Under one window: goes back, and the placement states the match: 40 of
+///   40.
+/// - A match ending inside the second window follows at 100 of 333, not at 100
+///   of 334.
+/// - One whole window is not followed at 64 of 214: under the threshold, which
+///   a size rounded down to four bytes would put over it.
 ///
-/// The classic policy divides the chars its tree matched by the text's and
-/// follows a holder where the share is over `cache_threshold`
-/// (`select_worker_with_text` in
-/// `model_gateway/src/policies/cache_aware.rs`), every tenant of the match
-/// a candidate whatever its blocks (`select_matched_candidate` there).
+/// The classic policy follows a holder where matched over total chars is over
+/// `cache_threshold`, every tenant of the match a candidate whatever its
+/// blocks (`select_worker_with_text`, `select_matched_candidate` in
+/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_text_follows_its_holder_by_the_string_trees_share() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -257,7 +257,6 @@ fn a_text_follows_its_holder_by_the_string_trees_share() {
         let placement = engine.place(&request).expect("a placement");
         (placement.id(), placement.overlap)
     };
-    // The worker a text is first sent to, loaded from then on.
     let first = |text: &str| {
         let (holder, _) = sent(text);
         let at = list
@@ -326,13 +325,11 @@ fn a_call_whose_decision_reads_no_tree_never_asks_the_entry() {
     assert_eq!(asked_of("cache_aware", false), 0);
 }
 
-/// A request that states no entry is decided as before, by the engine's
-/// record of hashed prefixes, though its host lends a tree: the tree is
-/// neither read nor written. The record keeps its prompt for the worker it
-/// was sent to: a rule that refuses the prompt's worker is asked once a
-/// target, and the prompt's next request goes to the worker the rule took.
-/// A request that states one beside it is stored in the tree for the
-/// worker it was sent to.
+/// A request that states no entry is named no holder though its host lends a
+/// tree: the tree is neither read nor written, and under a tree index a
+/// decision named its rows reads no record. The prompt's next request states a
+/// miss of its blocks again. A request that states an entry beside it is
+/// stored in the tree for the worker it was sent to.
 #[test]
 fn a_request_that_states_no_entry_leaves_the_tree_alone() {
     let (engine, tree) = lent("cache_aware", Also::Nothing);
@@ -340,28 +337,18 @@ fn a_request_that_states_no_entry_leaves_the_tree_alone() {
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..256).collect();
-    let mut plain = PlaceRequest {
+    let plain = PlaceRequest {
         prompt: Prompt {
             tokens: Some(&tokens),
             ..Prompt::NONE
         },
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
     };
-    let first = engine.place(&plain).expect("a placement").id();
-    // The rule now refuses the prompt's worker: a longer prompt goes to the
-    // target behind it, and its next request goes there again.
-    let asked = RefCell::new(Vec::new());
-    let admits = |worker: &dyn Worker| {
-        asked.borrow_mut().push(worker_id(worker));
-        worker_id(worker) != first
-    };
-    let longer: Vec<u32> = (0..512).collect();
-    plain.prompt.tokens = Some(&longer);
-    plain.admits = Some(&admits);
-    let moved = engine.place(&plain).expect("a placement").id();
-    assert_eq!(*asked.borrow(), [first, moved]);
-    plain.admits = None;
-    assert_eq!(engine.place(&plain).expect("a placement").id(), moved);
+    for turn in 0..4 {
+        let placed = engine.place(&plain).expect("a placement");
+        let stated = (placed.overlap.blocks, placed.overlap.source);
+        assert_eq!(stated, (0, OverlapSource::None), "turn {turn}");
+    }
     assert!(tree.get_tenant_token_counts().is_empty());
 
     let entry = Entry::of(&tokens);
@@ -370,16 +357,15 @@ fn a_request_that_states_no_entry_leaves_the_tree_alone() {
     assert_eq!(holders(&tree, &tokens), [sent]);
 }
 
-/// The tree stores a prompt for the worker the call sends to. A rule that
-/// refuses the worker a conversation is on has the next turn placed on
-/// another target of the same decision, and the tree names that worker for
-/// the turn's prompt and not the refused one. The turn behind it goes back
-/// to the worker the request was sent to, in one decision.
-///
-/// The classic router sends to no worker the rule refuses, and its policy
-/// stores the worker it selects among the ones the rule left
-/// (`model_gateway/src/routers/common/placement.rs:504-509`, and
-/// `select_worker_with_tokens`, `model_gateway/src/policies/cache_aware.rs`).
+/// The tree stores a prompt for the worker the call sends to. When a rule
+/// refuses the worker a conversation is on, the next turn is placed on another
+/// target of the same decision and the tree names that worker, not the refused
+/// one; the turn after goes back to it in one decision. The classic router
+/// sends to no worker the rule refuses and its policy stores the one it
+/// selects among the rest
+/// (`model_gateway/src/routers/common/placement.rs:504-509`,
+/// `select_worker_with_tokens` in
+/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_prompt_is_stored_for_the_worker_its_rule_admits() {
     let (engine, tree) = lent("cache_aware", Also::Nothing);
@@ -415,13 +401,14 @@ fn a_prompt_is_stored_for_the_worker_its_rule_admits() {
     assert_eq!(holders(&tree, &said), [second]);
 }
 
-/// A request whose route's rule takes no worker is shed under the rule's
-/// name behind one decision, and that decision leaves no holder in the
-/// tree: the call could send to none of its targets.
-///
-/// The classic router asks its policy for nothing over a list its rule
-/// emptied (`model_gateway/src/routers/common/placement.rs:504-509`,
-/// `:577-579`), so its tree stores nothing either.
+/// A request whose route's rule takes no worker is shed under the rule's name,
+/// and no holder is left in the tree. The rule is asked of the list ahead of a
+/// decision, since the profile's stages order by their rows: a rule that takes
+/// no worker there sheds with no decision made; one that takes every worker
+/// there and none at a pick sheds behind one decision, which leaves no holder.
+/// The classic router asks its policy for nothing over a list its rule emptied
+/// (`model_gateway/src/routers/common/placement.rs:504-509`, `:577-579`), so
+/// its tree stores nothing either.
 #[test]
 fn a_call_shed_under_the_rules_name_leaves_no_holder() {
     let (engine, tree) = lent("cache_aware", Also::Nothing);
@@ -429,26 +416,38 @@ fn a_call_shed_under_the_rules_name_leaves_no_holder() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..256).collect();
-    let entry = Entry::of(&tokens);
-    let admits = |_: &dyn Worker| false;
-    let request = stating(&members, &entry, Some(&admits));
-    let shed = Unplaced::Shed {
+    let shed = || Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
         emptied_by: "admits",
         retry_after_secs: 1,
         side: None,
     };
-    assert_eq!(engine.place(&request).err(), Some(shed));
+    let entry = Entry::of(&tokens);
+    let admits = |_: &dyn Worker| false;
+    let request = stating(&members, &entry, Some(&admits));
+    assert_eq!(engine.place(&request).err(), Some(shed()));
+    assert_eq!(entry.asked.get(), 0, "no decision");
+    assert!(tree.get_tenant_token_counts().is_empty());
+
+    // The list's eight answers ahead of the decision pass, and no later one.
+    let calls = Cell::new(0);
+    let turns = |_: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 8
+    };
+    let entry = Entry::of(&tokens);
+    let request = stating(&members, &entry, Some(&turns));
+    assert_eq!(engine.place(&request).err(), Some(shed()));
     assert_eq!(entry.asked.get(), 1, "one decision");
     assert!(tree.get_tenant_token_counts().is_empty());
 }
 
-/// A call that decides again asks the entry once for each of its
-/// decisions, and the tree stores the prompt once, for the worker the call
-/// sends to. The route's rule takes one worker here, the one a retry
-/// tried: the first decision passes it over, the rule refuses that
-/// decision's targets, which stores nothing, and the second decision is
-/// held to the rule's worker ([`hold_to_rule`]).
+/// A call that decides again asks the entry once per decision, and the tree
+/// stores the prompt once, for the worker the call sends to. The rule takes
+/// every worker ahead of the first decision, then one worker alone, the one a
+/// retry tried: the first decision passes it over and the rule refuses that
+/// decision's targets (nothing stored); the second is held to the rule's
+/// worker ([`hold_to_rule`]).
 #[test]
 fn a_call_that_decides_again_asks_the_entry_once_a_decision() {
     let (engine, tree) = lent("cache_aware", Also::Nothing);
@@ -458,7 +457,11 @@ fn a_call_that_decides_again_asks_the_entry_once_a_decision() {
     let tokens: Vec<u32> = (0..256).collect();
     let entry = Entry::of(&tokens);
     let only = worker_id(list[15].as_ref());
-    let admits = |worker: &dyn Worker| worker_id(worker) == only;
+    let calls = Cell::new(0);
+    let admits = |worker: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 16 || worker_id(worker) == only
+    };
     let tried = [only];
     let retry = PlaceRequest {
         attempt: 1,
@@ -471,11 +474,12 @@ fn a_call_that_decides_again_asks_the_entry_once_a_decision() {
     assert_eq!(holders(&tree, &tokens), [only]);
 }
 
-/// A rule that panics inside the tree's lookup passes its panic to the
-/// caller, as a rule's panic does where the walk asks it. The rule here
-/// panics once and admits every worker behind that: the first call still
-/// ends in the panic, with no later target asked, nothing stored in the
-/// tree and nothing left unheard. The request placed again goes through.
+/// A rule that panics inside the tree's lookup passes its panic to the caller,
+/// as a rule's panic does where the walk asks it. The rule takes the list's
+/// four workers ahead of the decision, panics once inside the lookup and
+/// admits every worker after: the first call ends in the panic with no later
+/// target asked, nothing stored and nothing left unheard; placed again, the
+/// request goes through.
 #[test]
 fn a_rule_that_panics_inside_the_lookup_passes_its_panic_to_the_caller() {
     let (engine, tree) = lent("cache_aware", Also::Nothing);
@@ -487,14 +491,14 @@ fn a_rule_that_panics_inside_the_lookup_passes_its_panic_to_the_caller() {
     let calls = Cell::new(0);
     let admits = |_: &dyn Worker| {
         calls.set(calls.get() + 1);
-        assert!(calls.get() > 1, "this rule panics once");
+        assert!(calls.get() != 5, "this rule panics once");
         true
     };
     let request = stating(&members, &entry, Some(&admits));
     let placed = catch_unwind(AssertUnwindSafe(|| engine.place(&request).is_ok()));
     assert!(placed.is_err(), "the rule's panic reaches the caller");
     assert_eq!(entry.asked.get(), 1, "one decision");
-    assert_eq!(calls.get(), 1, "no target is asked behind the panic");
+    assert_eq!(calls.get(), 5, "no target is asked behind the panic");
     assert!(tree.get_tenant_token_counts().is_empty());
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 
@@ -503,34 +507,40 @@ fn a_rule_that_panics_inside_the_lookup_passes_its_panic_to_the_caller() {
 }
 
 /// A request decided inside a lent tree asks its route's rule of a target
-/// once: the answer the lookup was given is the pick's. The first turn asks
-/// it of the worker it is placed on, and of no other. The next turn's first
-/// target is that worker, which the rule now refuses: the rule is asked of
-/// it and of the target behind it, once each, and the tree names the
-/// second alone.
-///
-/// The classic policy asks the rule of each candidate once, ahead of its
-/// policy (`model_gateway/src/routers/common/placement.rs:504-509`).
+/// once: the lookup's answer is the pick's. The rule is asked of the list's
+/// workers ahead of the decision, in list order, since the profile's stages
+/// order by their rows. Turn one asks it of its worker only. Turn two's first
+/// target is that worker, which the rule refuses at its pick alone: it is
+/// asked of that worker and of the target behind it, once each, and the tree
+/// names the second. A rule that refuses a worker from the first leaves it out
+/// of the decision: turn three is asked of the list and of one target. The
+/// classic policy asks the rule of each candidate once, ahead of its policy
+/// (`model_gateway/src/routers/common/placement.rs:504-509`).
 #[test]
 fn a_rule_is_asked_of_a_target_once_a_decision() {
     let (engine, tree) = lent("cache_aware", Also::Nothing);
     let engine = hosted(engine);
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
+    let listed: Vec<WorkerId> = list.iter().map(|one| worker_id(one.as_ref())).collect();
+    let behind_the_list = |picks: &[WorkerId]| [&listed[..], picks].concat();
     let asked = RefCell::new(Vec::new());
-    let refused = Cell::new(None);
+    // The worker the rule refuses, and how many of a call's answers pass
+    // ahead of its refusal.
+    let refused = Cell::new((None, 0));
     let admits = |worker: &dyn Worker| {
         let id = worker_id(worker);
         asked.borrow_mut().push(id);
-        refused.get() != Some(id)
+        let (refused, passed) = refused.get();
+        refused != Some(id) || asked.borrow().len() <= passed
     };
     let first: Vec<u32> = (0..256).collect();
     let entry = Entry::of(&first);
     let request = stating(&members, &entry, Some(&admits));
     let placed = engine.place(&request).expect("a placement").id();
-    assert_eq!(*asked.borrow(), [placed]);
+    assert_eq!(*asked.borrow(), behind_the_list(&[placed]));
 
-    refused.set(Some(placed));
+    refused.set((Some(placed), 8));
     asked.borrow_mut().clear();
     let next: Vec<u32> = (0..512).collect();
     let entry = Entry::of(&next);
@@ -538,19 +548,30 @@ fn a_rule_is_asked_of_a_target_once_a_decision() {
     let moved = engine.place(&request).expect("a placement").id();
     assert_eq!(entry.asked.get(), 1, "one decision");
     assert_ne!(moved, placed);
-    assert_eq!(*asked.borrow(), [placed, moved]);
+    assert_eq!(*asked.borrow(), behind_the_list(&[placed, moved]));
     assert_eq!(holders(&tree, &next), [moved]);
+
+    // The prompt's holder is refused from the first: the decision is among the
+    // other seven and asks the rule of one target.
+    refused.set((Some(moved), 0));
+    asked.borrow_mut().clear();
+    let entry = Entry::of(&next);
+    let request = stating(&members, &entry, Some(&admits));
+    let among = engine.place(&request).expect("a placement").id();
+    assert_eq!(entry.asked.get(), 1, "one decision");
+    assert_ne!(among, moved);
+    assert_eq!(*asked.borrow(), behind_the_list(&[among]));
+    let mut both = [among, moved];
+    both.sort_unstable_by_key(|id| id.0);
+    assert_eq!(holders(&tree, &next), both);
 }
 
-/// A target that cannot be sent to is passed over inside the lookup: the
-/// tree stores the prompt for the target behind it, and the call sends
-/// there. The document here holds no `healthy` filter and names the list's
-/// workers in their order, so the decision's first target is the worker
-/// whose breaker is open.
-///
-/// The classic policy picks among the workers that can be sent to, and
-/// stores the one it selects
-/// (`select_worker_scanned` and `select_worker_with_tokens`,
+/// A target that cannot be sent to is passed over inside the lookup: the tree
+/// stores the prompt for the target behind it, and the call sends there. The
+/// document holds no `healthy` filter, so the first target is the worker whose
+/// breaker is open. The classic policy picks among the workers that can be
+/// sent to and stores the one it selects (`select_worker_scanned`,
+/// `select_worker_with_tokens` in
 /// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_target_that_cannot_be_sent_to_is_passed_over_inside_the_lookup() {
@@ -567,9 +588,10 @@ fn a_target_that_cannot_be_sent_to_is_passed_over_inside_the_lookup() {
     assert_eq!(holders(&tree, &tokens), [placement.id()]);
 }
 
-/// The decision whose lookup the rule panicked in is given up by name
-/// before the panic goes on: the stage that heard its lease issued hears
-/// it released, and no lease is left behind.
+/// The decision whose lookup the rule panicked in is given up by name before
+/// the panic goes on: the stage that heard its lease issued hears it released,
+/// and no lease is left behind. The rule takes the list's four workers ahead
+/// of the decision, and panics from then on.
 #[test]
 fn a_rule_that_panics_inside_the_lookup_leaves_no_lease_behind() {
     let (engine, tree, heard) = lent_in_order();
@@ -577,8 +599,10 @@ fn a_rule_that_panics_inside_the_lookup_leaves_no_lease_behind() {
     let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..256).collect();
     let entry = Entry::of(&tokens);
+    let calls = Cell::new(0);
     let admits = |_: &dyn Worker| {
-        assert!(tokens.is_empty(), "this rule panics");
+        calls.set(calls.get() + 1);
+        assert!(calls.get() <= 4, "this rule panics");
         true
     };
     let request = stating(&members, &entry, Some(&admits));
@@ -591,22 +615,114 @@ fn a_rule_that_panics_inside_the_lookup_leaves_no_lease_behind() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A prompt is hashed where a lookup reads its hashes. A call's request of
-/// token ids that states its entry in a token tree is made with no block
-/// hashed, at its size in blocks: inside a lent tree's match no stage of
-/// the preset reads a hash. The host here lends its tree while the request
-/// is made and none behind that, so the call's ask is named by the record
-/// of sent prefixes: the list is hashed for it there, and the prompt sent
-/// again goes back to the worker that ask picked. A list whose lookup is
-/// first read while the host lends again is decided inside the tree's
-/// match, and no block is hashed for it.
+/// `holder`'s cache events store the prompt `tokens` whole in `index`, by
+/// the hashes `engine` reads a prompt under.
+pub(super) fn stores(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker, tokens: &[u32]) {
+    let number = index.intern_worker(holder.url()).expect("a worker number");
+    let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+    let mut stated = RequestFacts::default();
+    hashes.write_to(&mut stated);
+    let blocks: Vec<StoredBlock> = stated
+        .block_hashes
+        .iter()
+        .map(|&hash| StoredBlock {
+            seq_hash: hash.into(),
+            content_hash: ContentHash(hash),
+        })
+        .collect();
+    let mut map = ChainBlockMap::new();
+    index
+        .apply_stored(number, &blocks, None, &mut map)
+        .expect("the stored blocks");
+}
+
+/// A model's first block can send the next call to the block's holder. The
+/// host lends its token tree and hands its index of cache events whenever
+/// asked. While the index holds no block the engine reads it as none, and a
+/// prompt's turns are placed inside the tree's match, on one worker. Another
+/// worker's events then store the prompt: the next call over the same list
+/// finds the index's word moved and is placed on the index's holder, and no
+/// call behind the block reads the tree. The classic policy asks its index at
+/// a request of token ids (`event_index_for`) and takes the road of cache
+/// events once the index holds a block (`select_worker_scanned`,
+/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
-fn a_prompt_is_hashed_where_a_lookup_reads_its_hashes() {
-    /// A host that lends its token tree until it is told to stop.
-    struct Lends(Arc<TokenTree>, atomic::AtomicBool);
+fn a_models_first_block_sends_the_next_call_to_its_holder() {
+    /// A host that lends its token tree, and hands its index of cache
+    /// events with or without a block.
+    struct Lends(Arc<TokenTree>, Arc<ChainIndex>);
     impl CacheIndexes for Lends {
         fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            Some(Arc::clone(&self.1) as Arc<dyn CacheIndex>)
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
             None
+        }
+
+        fn token_tree(&self, _: &str, _: Phase) -> Option<Arc<TokenTree>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+    let tree = Arc::new(TokenTree::with_config(16, Default::default()));
+    let index = Arc::new(ChainIndex::new());
+    let engine = preset("cache_aware");
+    let host = Lends(tree, Arc::clone(&index));
+    engine.affinity.set_indexes(Arc::new(host));
+    let engine = hosted(engine);
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..1_600).collect();
+    let entry = Entry::of(&tokens);
+    let request = stating(&members, &entry, None);
+    let first = engine.place(&request).expect("a placement").id();
+    for turn in 1..5 {
+        let again = engine.place(&request).expect("a placement");
+        assert_eq!(again.id(), first, "turn {turn}: inside the tree");
+    }
+    assert_eq!(entry.asked.get(), 5, "each turn read the tree");
+    let other = list
+        .iter()
+        .find(|worker| worker_id(worker.as_ref()) != first);
+    let holder = Arc::clone(other.expect("a second worker"));
+    stores(engine, &index, holder.as_ref(), &tokens);
+    for turn in 5..10 {
+        let next = engine.place(&request).expect("a placement");
+        let to = worker_id(holder.as_ref());
+        assert_eq!(next.id(), to, "turn {turn}: the index's holder");
+    }
+    assert_eq!(
+        entry.asked.get(),
+        5,
+        "no call behind the block read the tree"
+    );
+}
+
+/// A request of token ids that states its entry in a token tree is hashed
+/// where a lookup reads its hashes, and nowhere else: it is made with no block
+/// hashed, at its size in blocks, since inside a lent tree's match no stage of
+/// the preset reads a hash. A request with no entry is hashed at its making.
+/// The host lends its tree while the request is made and none after, and keeps
+/// an index of cache events that holds the prompt for one worker: the index's
+/// lookup names the call's ask, the list is hashed for it there, and the
+/// prompt goes to that worker every turn. A list first read while the host
+/// lends again, with no index, is decided inside the tree's match with no
+/// block hashed. Nor is one hashed where the host lends no tree and no index:
+/// under a tree index nobody is asked for a holder.
+#[test]
+fn a_prompt_is_hashed_where_a_lookup_reads_its_hashes() {
+    /// A host that lends its token tree until it is told to stop, and
+    /// hands its index of cache events while it is told to.
+    struct Lends(
+        Arc<TokenTree>,
+        atomic::AtomicBool,
+        Arc<ChainIndex>,
+        atomic::AtomicBool,
+    );
+    impl CacheIndexes for Lends {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            let hands = self.3.load(atomic::Ordering::Relaxed);
+            hands.then(|| Arc::clone(&self.2) as Arc<dyn CacheIndex>)
         }
 
         fn block_size(&self, _: &str) -> Option<u32> {
@@ -618,13 +734,20 @@ fn a_prompt_is_hashed_where_a_lookup_reads_its_hashes() {
         }
     }
     let tree = Arc::new(TokenTree::with_config(16, Default::default()));
-    let host = Arc::new(Lends(tree, atomic::AtomicBool::new(false)));
+    let index = Arc::new(ChainIndex::new());
+    let host = Arc::new(Lends(
+        tree,
+        atomic::AtomicBool::new(false),
+        Arc::clone(&index),
+        atomic::AtomicBool::new(true),
+    ));
     let engine = preset("cache_aware");
     engine
         .affinity
         .set_indexes(Arc::clone(&host) as Arc<dyn CacheIndexes>);
     let engine = hosted(engine);
-    let members = PublishedList::new(pool(8));
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..1_600).collect();
     let entry = Entry::of(&tokens);
     let request = stating(&members, &entry, None);
@@ -635,17 +758,21 @@ fn a_prompt_is_hashed_where_a_lookup_reads_its_hashes() {
         assert!(facts.block_hashes.is_empty(), "no block is hashed there");
         assert_eq!(facts.blocks(1) * facts.block_size, 1_600, "its size stays");
     }
+    let holder = Arc::clone(&list[3]);
+    stores(engine, &index, holder.as_ref(), &tokens);
     host.1.store(true, atomic::Ordering::Relaxed);
     let asked = single(engine.loaded(), &request, Some(members.lent()), &mut call);
     let first = asked.expect("a placement").id();
+    assert_eq!(first, worker_id(holder.as_ref()), "the index's holder");
     let hashed = matches!(call.whole.get(), Some(Some(_)));
-    assert!(hashed, "the record's lookup hashed them");
+    assert!(hashed, "the index's lookup hashed them");
     for turn in 0..16 {
         let again = engine.place(&request).expect("a placement");
         assert_eq!(again.id(), first, "turn {turn}");
     }
     assert_eq!(entry.asked.get(), 0, "no decision read a tree");
     host.1.store(false, atomic::Ordering::Relaxed);
+    host.3.store(false, atomic::Ordering::Relaxed);
     let lent = PublishedList::new(pool(8));
     let request = stating(&lent, &entry, None);
     let mut inside = Call::default();
@@ -653,15 +780,216 @@ fn a_prompt_is_hashed_where_a_lookup_reads_its_hashes() {
     asked.expect("a placement");
     assert!(entry.asked.get() > 0, "that ask read the tree");
     assert!(inside.whole.get().is_none(), "and hashed no block");
+    host.1.store(true, atomic::Ordering::Relaxed);
+    let bare = PublishedList::new(pool(8));
+    let request = stating(&bare, &entry, None);
+    let mut unread = Call::default();
+    let asked = single(engine.loaded(), &request, Some(bare.lent()), &mut unread);
+    asked.expect("a placement");
+    let hashed = matches!(unread.whole.get(), Some(Some(_)));
+    assert!(!hashed, "nobody reads the hashes there");
 }
 
-/// A prompt made with no block hashed is hashed where a column is filled
-/// too. A second warm-up stage that rules by another window leaves the
-/// profile no row to be named: its decision reads the affinity column
-/// whole, and the fill reads the prompt's hashes. The list is hashed for
-/// it there and the record of sent prefixes takes the whole prompt for the
-/// worker picked: sent again, the prompt goes back to that worker, which
-/// holds every block of it.
+/// A profile that reads its holders in a tree alone is hashed for no lookup:
+/// its prefix stage reads sent prefixes alone, so the index is not looked up.
+/// The host hands an index that holds the prompt for a worker and lends no
+/// tree: the request stays made with no block hashed, and its pick states a
+/// miss of its hundred blocks. Its rows are read in
+/// `a_reader_of_a_tree_alone_is_named_no_warming_row`; under the preset, which
+/// reads cache events, the call is hashed for the index's lookup
+/// (`a_prompt_is_hashed_where_a_lookup_reads_its_hashes`).
+#[test]
+fn a_reader_of_a_tree_alone_is_hashed_for_no_lookup() {
+    use crate::document::spec::{AffinitySource, ScoreSpec};
+
+    /// A host that hands its index of cache events and lends no tree.
+    struct Hands(Arc<ChainIndex>);
+    impl CacheIndexes for Hands {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+    }
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let profile = document.profiles.get_mut("cache_aware");
+    for stage in &mut profile.expect("the preset's profile").score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            prefix.source = Some(AffinitySource::Predictor);
+        }
+    }
+    let index = Arc::new(ChainIndex::new());
+    let engine = engine_of(&document);
+    engine
+        .affinity
+        .set_indexes(Arc::new(Hands(Arc::clone(&index))));
+    let engine = hosted(engine);
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..1_600).collect();
+    let entry = Entry::of(&tokens);
+    let request = stating(&members, &entry, None);
+    stores(engine, &index, list[3].as_ref(), &tokens);
+    let mut call = Call::default();
+    {
+        let made = Made::asked(engine.loaded(), &request, &call);
+        let facts = made.make(engine.standing_spec()).facts;
+        assert!(facts.block_hashes.is_empty(), "no block is hashed there");
+    }
+    let asked = single(engine.loaded(), &request, Some(members.lent()), &mut call);
+    let placed = asked.expect("a placement");
+    let hashed = matches!(call.whole.get(), Some(Some(_)));
+    assert!(!hashed, "no lookup reads the hashes");
+    let stated = (placed.overlap.blocks, placed.overlap.of);
+    assert_eq!(stated, (0, 100), "the pick states a miss of its blocks");
+    assert_eq!(placed.overlap.source, OverlapSource::None, "by no source");
+    assert_eq!(entry.asked.get(), 0, "no tree is lent");
+}
+
+/// A text is hashed where a lookup reads its hashes, as token ids are. A
+/// request of text that states its entry in a string tree is made with no
+/// window hashed, at its size in windows and with its lengths, since inside a
+/// lent tree's match no stage of the preset reads a hash. The host hands no
+/// index and lends its tree while the request is made and none after, so under
+/// a tree index nobody names it and no window is hashed. Under a profile
+/// handed its column whole, the fill reads the record of sent prefixes: the
+/// list is hashed there, and the text sent again goes back to the worker that
+/// ask picked. A list first read while the host lends again is decided inside
+/// the tree's match, with no window hashed. The same text with no entry is
+/// hashed at its making. Under a cache partition the list hashed at the lookup
+/// is the partition's.
+#[test]
+fn a_text_is_hashed_where_a_lookup_reads_its_hashes() {
+    /// A host that lends its string tree until it is told to stop.
+    struct Lends(Arc<StringTree>, atomic::AtomicBool);
+    impl CacheIndexes for Lends {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn string_tree(&self, _: &str, _: Phase) -> Option<Arc<StringTree>> {
+            (!self.1.load(atomic::Ordering::Relaxed)).then(|| Arc::clone(&self.0))
+        }
+    }
+    let tree = Arc::new(StringTree::new());
+    let host = Arc::new(Lends(tree, atomic::AtomicBool::new(false)));
+    let engine = preset("cache_aware");
+    engine
+        .affinity
+        .set_indexes(Arc::clone(&host) as Arc<dyn CacheIndexes>);
+    let engine = hosted(engine);
+    // The preset with a second warm-up stage that rules by another window:
+    // its profile is named no row, so its decision is handed its column
+    // whole, and the column's fill reads the record of sent prefixes.
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let column = AppliedSpec::validate(&handed_whole_of(document));
+    let column = hosted(InProcess::new(column.expect("the document validates")));
+    let members = PublishedList::new(pool(8));
+    // A hundred windows of sixty-four bytes, one byte a character.
+    let text = "a system prompt of some length. ".repeat(200);
+    let entry = Words {
+        text: &text,
+        asked: Cell::new(0),
+    };
+    let request = stating_text(&members, &entry);
+    let mut call = Call::default();
+    {
+        let made = Made::asked(engine.loaded(), &request, &call);
+        let facts = made.make(engine.standing_spec()).facts;
+        assert!(facts.block_hashes.is_empty(), "no window is hashed there");
+        assert_eq!(facts.hash_kind, HashKind::Text);
+        assert_eq!(facts.blocks(1) * facts.block_size, 6_400, "its size stays");
+        let lengths = (facts.prompt_bytes, facts.prompt_chars);
+        assert_eq!(lengths, (6_400, 6_400), "and so do its lengths");
+    }
+    host.1.store(true, atomic::Ordering::Relaxed);
+    let asked = single(engine.loaded(), &request, Some(members.lent()), &mut call);
+    let placed = asked.expect("a placement");
+    let hashed = matches!(call.whole.get(), Some(Some(_)));
+    assert!(!hashed, "nobody reads the hashes there");
+    let stated = (placed.overlap.blocks, placed.overlap.of);
+    assert_eq!(stated, (0, 100), "the pick states a miss of its windows");
+    assert_eq!(placed.overlap.source, OverlapSource::None, "by no source");
+    let again = engine.place(&request).expect("a placement");
+    let stated = (again.overlap.blocks, again.overlap.of);
+    assert_eq!(stated, (0, 100), "and so does the same text sent again");
+    assert_eq!(again.overlap.source, OverlapSource::None, "by no source");
+    // Handed its column whole: the fill reads the record, and hashes them.
+    let filled = PublishedList::new(pool(8));
+    let request = stating_text(&filled, &entry);
+    let mut call = Call::default();
+    let asked = single(column.loaded(), &request, Some(filled.lent()), &mut call);
+    let first = asked.expect("a placement").id();
+    let hashed = matches!(call.whole.get(), Some(Some(_)));
+    assert!(hashed, "the column's fill hashed them");
+    // The repeats read the workers' real admission times: the list's eight are
+    // admitted in one step and the repeats follow at once, inside the warm-up
+    // window of sixty seconds. No run that stalls between them was tried.
+    for turn in 0..16 {
+        let again = column.place(&request).expect("a placement");
+        assert_eq!(again.id(), first, "turn {turn}");
+    }
+    assert_eq!(entry.asked.get(), 0, "no decision read a tree");
+    host.1.store(false, atomic::Ordering::Relaxed);
+    let lent = PublishedList::new(pool(8));
+    let request = stating_text(&lent, &entry);
+    let mut inside = Call::default();
+    let asked = single(engine.loaded(), &request, Some(lent.lent()), &mut inside);
+    asked.expect("a placement");
+    assert!(entry.asked.get() > 0, "that ask read the tree");
+    assert!(inside.whole.get().is_none(), "and hashed no window");
+    let plain = PlaceRequest {
+        prompt: Prompt {
+            text: Some(&text),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(lent.lent()))
+    };
+    let unnamed = Call::default();
+    let made = Made::asked(engine.loaded(), &plain, &unnamed);
+    let facts = made.make(engine.standing_spec()).facts;
+    assert_eq!(facts.block_hashes.len(), 100, "a hash a window");
+    // A cache partition under the profile handed its column whole: the fill
+    // hashes the list under the partition's seeds.
+    let seeds = HashSeeds {
+        event: 11,
+        partition: 13,
+    };
+    let apart = PublishedList::new(pool(8));
+    let mut request = stating_text(&apart, &entry);
+    request.prompt.seeds = seeds;
+    let mut call = Call::default();
+    let asked = single(column.loaded(), &request, Some(apart.lent()), &mut call);
+    asked.expect("a placement");
+    let whole = call.whole.get().and_then(Option::as_ref);
+    let whole = whole.expect("the column's fill hashed them");
+    let mut at_lookup = RequestFacts::default();
+    whole.write_to(&mut at_lookup);
+    let spec = column.standing_spec();
+    let listed = |seeds| PromptHashes::under_document(spec, None, None, Some(&text), seeds);
+    let (under, bare) = (listed(seeds), listed(HashSeeds::PLAIN));
+    let (mut with_list, mut under_none) = (RequestFacts::default(), RequestFacts::default());
+    under.write_to(&mut with_list);
+    bare.write_to(&mut under_none);
+    assert_eq!(at_lookup.block_hashes, with_list.block_hashes);
+    assert_eq!(at_lookup.namespace_seed, seeds.partition);
+    assert_ne!(at_lookup.block_hashes, under_none.block_hashes);
+}
+
+/// A prompt made with no block hashed is hashed where a column is filled too.
+/// A second warm-up stage that rules by another window leaves the profile no
+/// row to be named: its decision reads the affinity column whole, the fill
+/// reads the prompt's hashes, and the record of sent prefixes takes the whole
+/// prompt for the worker picked. Sent again, the prompt goes back to that
+/// worker, which holds every block of it.
 #[test]
 fn a_prompt_is_hashed_where_a_column_is_filled() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -697,23 +1025,21 @@ fn a_prompt_is_hashed_where_a_column_is_filled() {
     assert_eq!((again.id(), again.overlap), (first, WHOLE));
 }
 
-/// A prompt made with no block hashed is hashed behind a pin's answer too.
-/// Under the `manual` preset's sessions rule, with a new key's placement
-/// delegated to the profile's stages, a key's second request goes where
-/// the key is pinned, and the rule tells the profile's stages of it: the
-/// lookup hands the prompt to the record of sent prefixes behind that
-/// answer, and the list is hashed for the write. The same prompt under no
-/// key then goes to the pin's worker by the record alone, which holds
-/// every block of it.
+/// A prompt made with no block hashed is hashed behind a pin's answer too,
+/// where the answer is recorded: under a hash index whose host lends no
+/// placement map. Under the `manual` preset's sessions rule, with a new key's
+/// placement delegated to the profile's stages, the key's second request goes
+/// where the key is pinned and the lookup hands the prompt to the record of
+/// sent prefixes: the list is hashed for the write. The same prompt under no
+/// key then goes to the pin's worker by the record alone.
 #[test]
 fn a_prompt_is_hashed_where_a_pins_answer_is_recorded() {
-    let engine = hosted(InProcess::new(default_under_sessions(RulePlaced::Told)));
+    let engine = hosted(InProcess::new(keyed_under_sessions(RulePlaced::Told)));
     let members = PublishedList::new(pool(8));
     let keyed = [(MANUAL_SESSION_HEADER, "talk-7")];
     let (opening, fresh): (Vec<u32>, Vec<u32>) =
         ((0..1_600).collect(), (100_000..101_600).collect());
     let (opening, fresh) = (Entry::of(&opening), Entry::of(&fresh));
-    // The key's first request: the profile's stages place it and pin it.
     let first = PlaceRequest {
         headers: &keyed,
         ..stating(&members, &opening, None)
@@ -734,7 +1060,6 @@ fn a_prompt_is_hashed_where_a_pins_answer_is_recorded() {
     assert_eq!(asked.expect("a placement").id(), pin, "the pin's worker");
     let hashed = matches!(call.whole.get(), Some(Some(_)));
     assert!(hashed, "the record's write hashed them");
-    // The same prompt under no key: the record alone names its holder.
     let unkeyed = stating(&members, &fresh, None);
     let again = engine.place(&unkeyed).expect("a placement");
     assert_eq!((again.id(), again.overlap), (pin, WHOLE));

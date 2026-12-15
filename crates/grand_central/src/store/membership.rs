@@ -1,6 +1,4 @@
-//! Membership rules for every door that writes the store's rows. The
-//! controller's door uses them behind the wire. A host can use them over
-//! a store it holds in its own process.
+//! Shared registration rules for controller and in-process writes.
 
 #![expect(
     clippy::exhaustive_enums,
@@ -8,13 +6,17 @@
     reason = "the store's table of worker records leaves the crate, and its types with it"
 )]
 
+#[cfg(any(test, feature = "controller"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher};
 #[cfg(any(test, feature = "worker-host"))]
 use std::{sync::Arc, time::Instant};
 
+pub use super::workers::WorkerFactsChange;
 #[cfg(any(test, feature = "worker-host"))]
-use super::workers::{identity, MembershipChange, WorkerPatch};
+use super::workers::{identity, same_worker, MembershipChange, WorkerPatch};
 use super::workers::{Registrant, WorkerFacts, WorkerRow, WorkerStatus};
+use crate::tracking::LeaseId;
 
 /// A write of a row by a caller that did not register it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,12 +48,10 @@ impl fmt::Display for NotRegistrant<'_> {
 }
 
 impl WorkerRow {
-    /// How a registration of `facts` changes this row, by whichever door it
-    /// comes. A drain is of the registration it named and ends with it: a
-    /// registration over a draining row is the URL's next life, whatever
-    /// its facts, and a removal that named the draining row then names a
-    /// row that left. A patch and a second drain keep a drain. Any other
-    /// row is changed as its facts are ([`WorkerFacts::compare_to_standing`]).
+    /// A drain belongs to one registration. Registering over a draining row always
+    /// starts a new life, so a removal targeting the drained row misses its successor.
+    /// Patches and repeated drains preserve the drain. For other rows, use
+    /// [`WorkerFacts::compare_to_standing`].
     pub fn compare_new_facts(&self, facts: &WorkerFacts) -> WorkerFactsChange {
         if self.status == WorkerStatus::Draining {
             WorkerFactsChange::Another
@@ -81,81 +81,18 @@ impl WorkerRow {
     }
 }
 
-/// What a registration's facts make of the row that stands under their key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkerFactsChange {
-    /// The facts are equal.
-    Unmoved,
-    /// The facts change within the same life.
-    InPlace,
-    /// The facts start another life.
-    Another,
-}
-
-impl WorkerFacts {
-    /// How these facts change a standing registration under the same key.
-    ///
-    /// The facts carry the standing row's incarnation, as a registration
-    /// laid over the row does: the one write that asks this copies it first.
-    /// The facts are compared whole, so facts that state another number are
-    /// never `Unmoved`.
-    ///
-    /// Another life starts where the facts change which requests the worker
-    /// can take at all: its role, its wires, its models, whether it takes
-    /// images, or what it states beside that for a request's hard demands.
-    /// The store pays a publication at the write of another life, so a
-    /// decision that starts once the write is answered reads none of the old
-    /// life's facts. A decision that loaded its publication before the write
-    /// still decides over the old life.
-    ///
-    /// A life its vision or its demand facts alone start is handed the
-    /// standing life's status: the store hands a status on where role,
-    /// models and wires match, and it is the same reachable worker.
-    pub fn compare_to_standing(&self, standing: &Self) -> WorkerFactsChange {
-        if self == standing {
-            WorkerFactsChange::Unmoved
-        } else if self.role != standing.role
-            || self.wire_modes != standing.wire_modes
-            || self.vision != standing.vision
-            || self.demand_facts != standing.demand_facts
-            || !self.same_models(standing)
-        {
-            WorkerFactsChange::Another
-        } else {
-            WorkerFactsChange::InPlace
-        }
-    }
-}
-
-/// Whether `new` registers the worker `old` was: its role, its models and
-/// its wires. A registration that differs in one is another worker.
-pub(super) fn same_worker(old: &WorkerFacts, new: &WorkerFacts) -> bool {
-    old.role == new.role && old.same_models(new) && old.wire_modes == new.wire_modes
-}
-
-// The rule's three items are built where a holder of worker objects is:
-// the holder is the rule's one writer. A test build has one more caller,
-// the cases' road to a store's table.
+// Only the worker object holder writes through this rule outside tests.
 #[cfg(any(test, feature = "worker-host"))]
 impl WorkerRow {
-    /// What a registration of `facts` by `maker` makes of `standing`, the
-    /// row that stands under their key, at `now`: the change, and the
-    /// row the change leaves. One rule for every writer of a row, whatever
-    /// the writer reads the standing row from.
+    /// The caller sets the incarnation in `facts`. An existing registration keeps its maker.
+    /// - A new key starts pending at revision 1 under `maker`.
+    /// - The same incarnation keeps its id, status and admission time. Its revision
+    ///   advances. A width change makes this a resize.
+    /// - Replacing the incarnation preserves the registration, with a new id at revision 1,
+    ///   admitted at `now`. [`Self::hands_on`] determines its status.
     ///
-    /// The facts carry the incarnation their door gave them. Under the
-    /// standing row's own they change the row in place: it keeps its id,
-    /// its status, its maker and its admission instant, and its revision
-    /// steps. The change is a resize where the width moved. Under another
-    /// incarnation they are the key's next life: a new id, at revision 1,
-    /// admitted at `now`. The key's registration stands through its new
-    /// incarnation, and so does its maker, and the standing row hands its
-    /// status on by its own rule ([`WorkerRow::hands_on`]). A key no row
-    /// stands under is registered: pending, at revision 1, by `maker`.
-    ///
-    /// A blank value of a descriptor or of an encode offer is no report:
-    /// the row holds what the two rules read. A descriptor that stands so
-    /// is kept where it is, shared or not: a row written again copies none.
+    /// Blank pairing values mean no report. Reuse an already normalized descriptor even
+    /// when shared. Offers follow [`EncodeOffer::normalized`](super::EncodeOffer::normalized).
     pub(crate) fn laid_over(
         mut facts: WorkerFacts,
         standing: Option<&Self>,
@@ -176,6 +113,7 @@ impl WorkerRow {
                 id,
                 facts,
                 status: WorkerStatus::Pending,
+                overloaded: false,
                 revision: 1,
                 admitted_at: now,
                 maker,
@@ -193,6 +131,7 @@ impl WorkerRow {
                 id,
                 facts,
                 status: standing.status,
+                overloaded: standing.overloaded,
                 revision: standing.revision + 1,
                 admitted_at: standing.admitted_at,
                 maker: standing.maker.clone(),
@@ -203,6 +142,7 @@ impl WorkerRow {
         let row = Self {
             id: new,
             status: standing.hands_on(&facts),
+            overloaded: false,
             facts,
             revision: 1,
             admitted_at: now,
@@ -212,15 +152,10 @@ impl WorkerRow {
         (MembershipChange::Replaced { old, new }, row)
     }
 
-    /// The status the key's next life starts in behind this row, where
-    /// `facts` are that life's. The row's own carries over where the
-    /// registration matches ([`same_worker`]), as the registry inherits a
-    /// replaced worker's runtime state. A drain is of the registration it
-    /// named and ends with it: a draining incarnation hands no status on,
-    /// and neither does another worker's. The next life is pending then.
-    /// Whether a worker takes images and what it states for a request's
-    /// hard demands are not asked, though a change of either starts another
-    /// life: it is the same reachable worker.
+    /// Match the registry's runtime state inheritance. A replacement keeps the status
+    /// if [`same_worker`] matches and the row is not draining ([`Self::compare_new_facts`]).
+    /// Otherwise it starts pending. Image support and hard demand facts do not affect
+    /// the match.
     pub(super) fn hands_on(&self, facts: &WorkerFacts) -> WorkerStatus {
         if self.status != WorkerStatus::Draining && same_worker(&self.facts, facts) {
             self.status
@@ -232,9 +167,9 @@ impl WorkerRow {
 
 #[cfg(any(test, feature = "worker-host"))]
 impl WorkerPatch {
-    /// Writes the patch over `facts`: each fact it names, and no other.
-    /// Every field is named: one more stops the build here until it says
-    /// which fact it moves. A patch moves no part of a worker's offer.
+    /// Only named facts change. Destructure every field so adding one requires choosing
+    /// what it changes. Labels can change pairing without touching the encode offer when
+    /// the worker host reads pairing facts such as a prepared-input contract from them.
     pub(crate) fn laid_on(self, facts: &mut WorkerFacts) {
         let Self {
             labels,
@@ -253,7 +188,6 @@ impl WorkerPatch {
     }
 }
 
-/// A fact past its bound, named with the rule it broke.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FactPastBound {
     pub fact: &'static str,
@@ -262,26 +196,23 @@ pub struct FactPastBound {
 
 impl WorkerFacts {
     /// What a row's numbers are charged in [`Self::weight`].
-    pub const NUMBERS: usize = 160;
-    /// What a row is charged beside its numbers where its worker states a
-    /// fact for a request's hard demands: the wire's block at its widest.
+    pub const NUMBERS: usize = 166;
+    /// Wire bytes for nondefault hard demand facts at their widest.
     pub const DEMAND_FACTS: usize = 22;
-    /// What a row is charged beside its numbers where its worker takes
-    /// images: the wire's bit.
+    /// Wire bytes for the image support bit when set.
     pub const VISION: usize = 3;
-    /// What a row is charged beside its numbers where its worker's encode
-    /// offer states anything: the wire's block with every role stated and
-    /// no connector. A connector is charged as any text is.
+    /// Wire bytes for a nondefault offer with all roles. Charge connector and contract
+    /// text separately like other strings.
     pub const ENCODE: usize = 11;
-    /// What a row is charged beside its numbers where its worker states a
-    /// priority other than zero: the wire's number at its widest.
+    /// Maximum wire bytes for a nonzero priority.
     pub const PRIORITY: usize = 7;
-    /// What a row is charged beside its numbers where its worker states a
-    /// drain window: the wire's number at its widest.
+    /// Maximum wire bytes for a stated drain window.
     pub const DRAIN_WINDOW: usize = 7;
+    /// Wire bytes for a known HTTP version.
+    pub const HTTP_VERSION: usize = 3;
     /// What a text is charged beside its own bytes.
     pub const FRAME: usize = 5;
-    /// The most a row weighs.
+    /// Maximum row weight in bytes, including the maker.
     pub const ROW_BYTES: usize = 16 * 1024;
 
     /// An upper bound on the row's wire size. A row within [`Self::ROW_BYTES`]
@@ -304,12 +235,18 @@ impl WorkerFacts {
             if let Some(connector) = &self.encode.connector {
                 bytes += text(connector);
             }
+            if let Some(contract) = &self.encode.contract {
+                bytes += text(contract);
+            }
         }
         if self.priority != 0 {
             bytes += Self::PRIORITY;
         }
         if self.drain_settle_secs.is_some() {
             bytes += Self::DRAIN_WINDOW;
+        }
+        if self.http_version != super::HttpVersion::Unknown {
+            bytes += Self::HTTP_VERSION;
         }
         if let Some(zone) = &self.zone {
             bytes += text(zone);
@@ -398,45 +335,64 @@ impl WorkerFacts {
     }
 }
 
-/// Whether a stated name holds a blank or a control character.
 pub(crate) fn blank(name: &str) -> bool {
     name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// The low bits of a life's number hold the store's epoch, counted from the
-/// door's base; the leader's term stands above them.
-pub const EPOCH_BITS: u32 = 40;
+/// The leader's term stands above the registration count.
+const COUNT_BITS: u32 = u64::BITS - LeaseId::TERM_BITS;
 
-/// The bound of a base and of an epoch, each: their sum and one stay inside
-/// the low bits.
-pub const HALF: u64 = 1 << (EPOCH_BITS - 1);
+/// Bases in the lower half leave at least half the counts for writes.
+pub const HALF: u64 = 1 << (COUNT_BITS - 1);
+const LAST_COUNT: u64 = (1 << COUNT_BITS) - 1;
 
-/// The number of the life a registration makes under `term` in a store that
-/// stands at `epoch`, at a door whose count starts at `base`.
-///
-/// Every life the store held was numbered at an earlier epoch of this term
-/// or under an earlier term, and a registration moves the epoch, so no two
-/// lives share a number, the later of two lives of one run under one term
-/// has the higher one, and the id of a URL's next life is one no life of it
-/// had. Another run under the same term counts from another base. A term
-/// past 2^24, or a base or an epoch past 2^39, would carry into the other's
-/// bits, and a number that wraps repeats: a debug build asserts the three
-/// bounds (a term a second for half a year, a thousand writes a second for
-/// seventeen years).
-pub fn life(term: u64, base: u64, epoch: u64) -> u64 {
-    debug_assert!(
-        term >> (u64::BITS - EPOCH_BITS) == 0,
-        "a term past its 24 bits: {term}"
-    );
-    debug_assert!(base < HALF, "a base past its 39 bits: {base}");
-    debug_assert!(epoch < HALF, "an epoch past its 39 bits: {epoch}");
-    (term << EPOCH_BITS) | (base.wrapping_add(epoch).wrapping_add(1) & ((1 << EPOCH_BITS) - 1))
+/// Runs draw their own bases in case a term recurs. Zero means a part did
+/// not fit and must not be registered.
+pub fn life(term: u64, base: u64, used: u64) -> u64 {
+    if term >= 1 << LeaseId::TERM_BITS || base >= HALF || used >= LAST_COUNT - base {
+        return 0;
+    }
+    (term << COUNT_BITS) | (base + used + 1)
 }
 
-/// A draw of where one run's count of lives starts, below [`HALF`]: 39 bits
-/// of a hash under the keys the standard library draws for a process's maps,
-/// so the crate gains no generator for one number. Each call draws anew: a
-/// run calls it once and hands the value to every door it builds.
+/// Only new lives spend counts. The registration lock covers the capacity
+/// check and every rank, so status writes and restores cannot spend a reservation.
+#[cfg(any(test, feature = "controller"))]
+pub(crate) struct Incarnations {
+    last: AtomicU64,
+}
+
+#[cfg(any(test, feature = "controller"))]
+impl Incarnations {
+    pub(crate) fn after(last: u64) -> Self {
+        Self {
+            last: AtomicU64::new(last),
+        }
+    }
+
+    fn first(&self, term: u64, base: u64) -> Option<u64> {
+        let start = life(term, base, 0);
+        let next = self.last.load(Ordering::Relaxed).checked_add(1)?.max(start);
+        (start != 0 && next >> COUNT_BITS == term).then_some(next)
+    }
+
+    pub(crate) fn fits(&self, term: u64, base: u64, count: u64) -> bool {
+        count == 0
+            || self
+                .first(term, base)
+                .is_some_and(|first| count <= LAST_COUNT - (first & LAST_COUNT) + 1)
+    }
+
+    pub(crate) fn next(&self, term: u64, base: u64) -> Option<u64> {
+        let next = self.first(term, base)?;
+        self.last.store(next, Ordering::Relaxed);
+        Some(next)
+    }
+}
+
+/// Each call draws a base below [`HALF`] from 32 hash bits using fresh map keys,
+/// avoiding a separate generator. Share one draw across all registration doors in
+/// a run. The engine draws once more for the term's ticket count.
 pub fn base() -> u64 {
     RandomState::new().hash_one(0u8) % HALF
 }

@@ -1144,10 +1144,11 @@ impl std::str::FromStr for TransportMode {
 ///   advertises worker-side processing; otherwise preprocess on the router.
 /// - `Router`: always preprocess on the router (kill switch).
 /// - `Worker`: forward references; a request carrying per-item hints
-///   forwards them when every media-processing worker of the model applies
-///   them and the request sets no image detail, carries no audio and is not
-///   pinned to SGLang, and is preprocessed on the router, which applies them,
-///   otherwise; fail when no capable worker exists.
+///   (`max_long_side_pixel`, `fps`, or non-default `detail`) forwards them
+///   when every media-processing worker of the model applies the required
+///   hints (`mm_item_hints` / `mm_item_detail`) and the request carries no
+///   audio and is not pinned to SGLang, and is preprocessed on the router,
+///   which applies them, otherwise; fail when no capable worker exists.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -1193,6 +1194,74 @@ impl std::str::FromStr for MmProcessingMode {
         Self::parse(s).ok_or_else(|| {
             format!("invalid multimodal processing mode '{s}'; expected auto|router|worker")
         })
+    }
+}
+
+// ── Engine dial ─────────────────────────────────────────────────────
+
+/// A retained channel must still have permission to send when it is ready.
+pub trait GrpcSendPolicy: Send + Sync {
+    fn check(&self) -> Result<(), &'static str>;
+}
+
+/// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct EngineDial {
+    api_key: Option<Arc<str>>,
+    key_unsent: bool,
+    policy: Option<Arc<dyn GrpcSendPolicy>>,
+}
+
+impl EngineDial {
+    pub fn for_key(key: Option<&str>) -> Self {
+        key.map_or_else(Self::default, |key| Self::default().with_api_key(key))
+    }
+
+    #[must_use]
+    pub fn with_policy_guard(mut self, guard: Option<impl GrpcSendPolicy + 'static>) -> Self {
+        self.policy = guard.map(|guard| Arc::new(guard) as Arc<dyn GrpcSendPolicy>);
+        self
+    }
+
+    pub fn policy_guard(&self) -> Option<&Arc<dyn GrpcSendPolicy>> {
+        self.policy.as_ref()
+    }
+
+    // HTTP/2 allows an internal tab but no trailing whitespace.
+    pub(crate) fn header_rejects(key: &str) -> bool {
+        key.ends_with([' ', '\t']) || key.bytes().any(|b| b != b'\t' && (b < 0x20 || b == 0x7f))
+    }
+
+    /// Empty means no key. A nonempty key that HTTP/2 cannot carry sets `key_unsent`.
+    #[must_use]
+    pub fn with_api_key(mut self, key: impl AsRef<str>) -> Self {
+        let key = key.as_ref();
+        self.key_unsent = Self::header_rejects(key);
+        let carried = !key.is_empty() && !self.key_unsent;
+        self.api_key = carried.then(|| Arc::from(key));
+        self
+    }
+
+    pub fn shared_api_key(&self) -> Option<&Arc<str>> {
+        self.api_key.as_ref()
+    }
+
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
+    pub fn key_unsent(&self) -> bool {
+        self.key_unsent
+    }
+}
+
+impl std::fmt::Debug for EngineDial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineDial")
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED_API_KEY))
+            .field("key_unsent", &self.key_unsent)
+            .finish()
     }
 }
 
@@ -1869,7 +1938,9 @@ pub struct SchedulerLoadSnapshot {
     /// laid the row is dated at. A report of several ranks is dated by its
     /// last record of any rank, so a reader that dates one rank's values
     /// takes this instant. `None`: the entry is as old as its report, as
-    /// every entry of a polled answer is. Not serialized: it is meaningful
+    /// the entries of a polled answer are, unless the poll carries a push's
+    /// instant: then each entry the poll laid states the poll's read. Not
+    /// serialized: it is meaningful
     /// only in the process that set it.
     #[serde(skip)]
     #[schemars(skip)]
@@ -2975,7 +3046,39 @@ mod constrained_decoding_tests {
 
 #[cfg(test)]
 mod debug_tests {
-    use super::{WorkerSpec, WorkerUpdateRequest};
+    use super::{EngineDial, WorkerSpec, WorkerUpdateRequest};
+
+    #[test]
+    fn an_engine_dial_prints_no_api_key() {
+        let marker = "pebble";
+        let dial = EngineDial::default().with_api_key(marker);
+        assert_eq!(dial.api_key(), Some(marker));
+        for text in [format!("{dial:?}"), format!("{dial:#?}")] {
+            assert!(!text.contains(marker), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+        }
+        let bare = EngineDial::default();
+        assert_eq!(bare.api_key(), None);
+        assert_eq!(
+            format!("{bare:?}"),
+            "EngineDial { api_key: None, key_unsent: false }"
+        );
+        for (key, expected, unsent) in [
+            ("", None, false),
+            ("made-up-key ", None, true),
+            ("made-up-key\t", None, true),
+            ("made-up\nkey", None, true),
+            ("made-up\u{7f}key", None, true),
+            ("made up\tkey", Some("made up\tkey"), false),
+        ] {
+            let dial = EngineDial::for_key(Some(key));
+            assert_eq!(
+                (dial.api_key(), dial.key_unsent()),
+                (expected, unsent),
+                "{key:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_spec_prints_no_api_key() {

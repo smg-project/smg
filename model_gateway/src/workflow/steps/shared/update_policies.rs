@@ -166,6 +166,22 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
 
         let policy_hint = labels.get("policy").map(|s| s.as_str());
 
+        Self::register(&app_context, workers, policy_hint).await;
+        Ok(StepResult::Success)
+    }
+
+    fn is_retryable(&self, _error: &WorkflowError) -> bool {
+        false
+    }
+}
+
+impl UpdatePoliciesStep {
+    /// Install each new worker in the model and role policies that place it.
+    pub(crate) async fn register(
+        app_context: &AppContext,
+        workers: &[Arc<dyn Worker>],
+        policy_hint: Option<&str>,
+    ) {
         // Track unique model IDs we've updated policies for
         let mut updated_models = Vec::new();
 
@@ -198,7 +214,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(&app_context, worker, needs_kv_events).await;
+            start_kv_stream(app_context, worker, needs_kv_events).await;
 
             Self::warn_on_cache_aware_without_kv_events(&model_id, worker, needs_kv_events);
 
@@ -216,7 +232,9 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
         // of a model another label decided, a name that is no policy's, a
         // label the spec refused, a label beside a supplied spec that gives
         // the model another profile, and a label of a model whose single
-        // requests no profile places. The label's value is free text and is
+        // requests no profile places. One refused label writes no line
+        // here: the settings' own policy's, whose model the main profile
+        // places under that policy. The label's value is free text and is
         // not written.
         if let Some(hint) = policy_hint {
             let policies = &app_context.policy_registry;
@@ -254,12 +272,6 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
             workers.len(),
             updated_models.len()
         );
-
-        Ok(StepResult::Success)
-    }
-
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        false
     }
 }
 
@@ -335,7 +347,6 @@ mod tests {
         let mut context = AppContext::clone(&app_context_for_tests(
             config,
             Arc::new(WorkerRegistry::new()),
-            None,
         ));
         let monitor = Arc::new(KvEventMonitor::new());
         context
@@ -418,7 +429,6 @@ mod tests {
             let mut context = AppContext::clone(&app_context_for_tests(
                 config.clone(),
                 Arc::new(WorkerRegistry::new()),
-                None,
             ));
             context.policy_registry = Arc::new(PolicyRegistry::of_config(&config));
             let (policies, workers) = (&context.policy_registry, &context.worker_registry);
@@ -443,15 +453,17 @@ mod tests {
             // the four that carried it wrote the line: the engine's two
             // lines below stand alone behind the classic pass too.
             let placing = policies.placing_profile(MODEL);
-            let named = grand_central.then_some("power_of_two");
-            assert_eq!(placing.as_deref(), named);
+            let named = grand_central.then(|| {
+                smg_grand_central::document::RoutingSettings::label_profile("power_of_two", MODEL)
+            });
+            assert_eq!(placing, named);
             written(if grand_central { 0 } else { others.len() });
             for (nth, (url, label)) in others.into_iter().enumerate() {
                 let worker = grpc_worker_at(url, WorkerType::Regular);
                 register(&app_context, worker, &[("policy", label)]).await;
                 written(if grand_central { nth + 1 } else { others.len() });
             }
-            assert_eq!(policies.placing_profile(MODEL).as_deref(), named);
+            assert_eq!(policies.placing_profile(MODEL), named);
         }
     }
 
@@ -470,7 +482,6 @@ mod tests {
             let mut context = AppContext::clone(&app_context_for_tests(
                 config.clone(),
                 Arc::new(WorkerRegistry::new()),
-                None,
             ));
             let policies = PolicyRegistry::of_config(&config);
             let document = PolicySpec::preset(preset).expect("a stock preset");

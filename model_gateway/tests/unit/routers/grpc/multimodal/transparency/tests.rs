@@ -9,13 +9,23 @@ use smg_worker::{
 
 use super::*;
 use crate::routers::{
-    common::snapshot::test_support::registry_with,
-    grpc::{backend_client::BasicWorkerBuilder, mode::Mode},
+    common::snapshot::{test_support::registry_with, RoutingPool, WorkerRegistry},
+    grpc::{backend_client::BasicWorkerBuilder, mode::Mode, multimodal::mm_image_wire_facts_over},
 };
 
 const MODEL: &str = "vision-model";
 /// The regular pipeline's pool, where the test fleets' workers are.
 const REGULAR: &[RoutingPool] = &[RoutingPool::GrpcPipelineRegular];
+
+/// The rule the frames of a request to `model_id` decode under, as the walk
+/// over the wire pools `pools` resolves it.
+fn transparency_over(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    pools: &[RoutingPool],
+) -> TransparencyPolicy {
+    mm_image_wire_facts_over(registry, model_id, pools).transparency
+}
 
 fn worker(url: &str, runtime: RuntimeType) -> Arc<dyn Worker> {
     worker_of(url, WorkerType::Regular, runtime)
@@ -41,7 +51,7 @@ fn a_vllm_fleet_composites_over_white() {
         worker("http://w2:8000", RuntimeType::Vllm),
     ]);
     assert_eq!(
-        engine_transparency_policy(&registry, MODEL, REGULAR),
+        transparency_over(&registry, MODEL, REGULAR),
         TransparencyPolicy::CompositeOverWhite
     );
 }
@@ -50,7 +60,7 @@ fn a_vllm_fleet_composites_over_white() {
 fn an_sglang_fleet_drops_the_alpha_channel() {
     let registry = registry_with(vec![worker("http://w1:8000", RuntimeType::Sglang)]);
     assert_eq!(
-        engine_transparency_policy(&registry, MODEL, REGULAR),
+        transparency_over(&registry, MODEL, REGULAR),
         TransparencyPolicy::DropAlpha
     );
 }
@@ -59,7 +69,7 @@ fn an_sglang_fleet_drops_the_alpha_channel() {
 fn a_tokenspeed_fleet_keeps_the_frame_as_decoded() {
     let registry = registry_with(vec![worker("http://w1:8000", RuntimeType::TokenSpeed)]);
     assert_eq!(
-        engine_transparency_policy(&registry, MODEL, REGULAR),
+        transparency_over(&registry, MODEL, REGULAR),
         TransparencyPolicy::KeepAlpha
     );
 }
@@ -86,16 +96,16 @@ fn a_mixed_or_empty_fleet_keeps_the_frame_as_decoded() {
         worker("http://w2:8000", RuntimeType::Sglang),
     ]);
     assert_eq!(
-        engine_transparency_policy(&mixed, MODEL, REGULAR),
+        transparency_over(&mixed, MODEL, REGULAR),
         TransparencyPolicy::KeepAlpha
     );
     assert_eq!(
-        engine_transparency_policy(&registry_with(vec![]), MODEL, REGULAR),
+        transparency_over(&registry_with(vec![]), MODEL, REGULAR),
         TransparencyPolicy::KeepAlpha
     );
     let other_model = registry_with(vec![worker("http://w1:8000", RuntimeType::Vllm)]);
     assert_eq!(
-        engine_transparency_policy(&other_model, "another-model", REGULAR),
+        transparency_over(&other_model, "another-model", REGULAR),
         TransparencyPolicy::KeepAlpha
     );
 }
@@ -136,12 +146,12 @@ fn fleet_with_every_role() -> WorkerRegistry {
 fn the_policy_is_resolved_over_the_pools_a_modes_request_can_reach() {
     let registry = fleet_with_every_role();
     assert_eq!(
-        engine_transparency_policy(&registry, MODEL, Mode::Regular.multimodal_wire_pools()),
+        transparency_over(&registry, MODEL, Mode::Regular.multimodal_wire_pools()),
         TransparencyPolicy::CompositeOverWhite,
         "the regular pipeline reaches the vLLM workers only"
     );
     assert_eq!(
-        engine_transparency_policy(
+        transparency_over(
             &registry,
             MODEL,
             Mode::PrefillDecode.multimodal_wire_pools()
@@ -150,7 +160,7 @@ fn the_policy_is_resolved_over_the_pools_a_modes_request_can_reach() {
         "the disaggregated pipeline reaches the SGLang workers only"
     );
     assert_eq!(
-        engine_transparency_policy(
+        transparency_over(
             &registry,
             MODEL,
             Mode::EncodePrefillDecode.multimodal_wire_pools()
@@ -159,7 +169,7 @@ fn the_policy_is_resolved_over_the_pools_a_modes_request_can_reach() {
         "no encode worker registered: the prefill and decode workers decide"
     );
     assert_eq!(
-        engine_transparency_policy(
+        transparency_over(
             &registry,
             MODEL,
             &[
@@ -172,7 +182,7 @@ fn the_policy_is_resolved_over_the_pools_a_modes_request_can_reach() {
         "pools of two families keep the frame as decoded"
     );
     assert_eq!(
-        engine_transparency_policy(&registry, MODEL, &[RoutingPool::GrpcEncode]),
+        transparency_over(&registry, MODEL, &[RoutingPool::GrpcEncode]),
         TransparencyPolicy::KeepAlpha,
         "an empty pool has nothing to agree on"
     );
@@ -191,7 +201,7 @@ fn resolution_cost_over_pools_and_over_the_model() {
     let started = Instant::now();
     let mut sink = 0usize;
     for _ in 0..rounds {
-        sink += engine_transparency_policy(&registry, MODEL, pools) as usize;
+        sink += transparency_over(&registry, MODEL, pools) as usize;
     }
     let over_pools = started.elapsed().as_nanos() as f64 / f64::from(rounds);
     let started = Instant::now();

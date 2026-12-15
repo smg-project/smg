@@ -32,13 +32,34 @@ async fn request_meta_prefers_authenticated_data_plane_identity() {
     let mut request = Request::builder().uri("/").body(Body::empty()).unwrap();
     request
         .extensions_mut()
-        .insert(DataPlaneCaller::new(TenantKey::from("auth:b3c2")));
+        .insert(DataPlaneCaller::with_named_tenant(
+            TenantKey::from("auth:team-red"),
+            Arc::from("team-red"),
+        ));
     request
         .extensions_mut()
         .insert(ConnectInfo("127.0.0.1:8080".parse::<SocketAddr>().unwrap()));
 
     let request_meta = resolve_route_request_meta(&state, &request).expect("a tenant resolves");
-    assert_eq!(request_meta.tenant_key().as_str(), "auth:b3c2");
+    assert_eq!(request_meta.tenant_key().as_str(), "auth:team-red");
+    assert_eq!(
+        request_meta
+            .extension::<AuthenticatedTenantId>()
+            .map(AuthenticatedTenantId::as_str),
+        Some("team-red")
+    );
+}
+
+#[tokio::test]
+async fn request_meta_omits_named_tenant_id_for_shared_key_and_unauthenticated_callers() {
+    let state = resolution_state();
+    let mut shared_req = Request::builder().uri("/").body(Body::empty()).unwrap();
+    shared_req
+        .extensions_mut()
+        .insert(DataPlaneCaller::new(TenantKey::from("auth:b3c2")));
+    let shared_meta = resolve_route_request_meta(&state, &shared_req).expect("a tenant resolves");
+    assert_eq!(shared_meta.tenant_key().as_str(), "auth:b3c2");
+    assert_eq!(shared_meta.extension::<AuthenticatedTenantId>(), None);
 }
 
 /// The lean layer does what the `from_fn` form did: the route sees the
@@ -279,4 +300,34 @@ async fn middleware_attaches_request_meta_extension() {
         .await
         .unwrap();
     assert_eq!(std::str::from_utf8(&body).unwrap(), "auth:tenant-a");
+}
+
+#[cfg(feature = "gateway-api")]
+#[test]
+fn request_meta_copies_inference_pool_scope_by_arc_and_omits_when_absent() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::inference_pool::{scope_of_meta, InferencePoolScope};
+
+    let state = resolution_state();
+
+    // Absent -> none.
+    let unscoped_req = Request::builder().uri("/").body(Body::empty()).unwrap();
+    let unscoped_meta =
+        resolve_route_request_meta(&state, &unscoped_req).expect("a tenant resolves");
+    assert!(scope_of_meta(Some(&unscoped_meta)).is_none());
+
+    // Present -> exact same Arc copied into RouteRequestMeta.
+    let scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "llama-stable").unwrap(),
+        None,
+    ));
+    let mut scoped_req = Request::builder().uri("/").body(Body::empty()).unwrap();
+    scoped_req.extensions_mut().insert(Arc::clone(&scope));
+
+    let scoped_meta = resolve_route_request_meta(&state, &scoped_req).expect("a tenant resolves");
+    let propagated = scoped_meta
+        .extension::<Arc<InferencePoolScope>>()
+        .expect("InferencePoolScope propagated into RouteRequestMeta");
+    assert!(Arc::ptr_eq(propagated, &scope));
 }

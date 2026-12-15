@@ -23,6 +23,10 @@ pub const POLICY: &str = "pair-index";
 struct Worker {
     runtime: Option<String>,
     protocol: Option<String>,
+    /// The prepared-input contract it states. A sheet leaves the field out
+    /// for a worker that states none.
+    #[serde(default)]
+    prepared: Option<String>,
     transport: Option<String>,
     version: Option<String>,
     /// The layout facts it reports: each fact's name and its value.
@@ -96,6 +100,7 @@ fn descriptors(pool: &[Worker]) -> Option<Vec<PairingDescriptor>> {
             }
             let mut descriptor = PairingDescriptor::default();
             descriptor.protocol.clone_from(&worker.protocol);
+            descriptor.prepared_input.clone_from(&worker.prepared);
             descriptor.transport.clone_from(&worker.transport);
             descriptor.version.clone_from(&worker.version);
             descriptor.kv_layout = kv_layout;
@@ -369,9 +374,10 @@ pub fn copied_row_defects(inline: &str, sheet: &str, source: &str) -> Vec<String
 /// every runtime, transport and layout value replaced by a token. The rule
 /// compares names for equality and reads none, and the tokens keep the
 /// names' order, so a row's verdicts, lists and sorted keys are the sheet's
-/// ([`copied_row_defects`] holds each copied row to that).
+/// ([`copied_row_defects`] holds each copied row to that). A prepared-input
+/// contract stands as the sheet writes it: it names no runtime.
 pub const INLINE: &str = r#"{
-  "recorded_from": "64ff5a437b5007af5079f0492b46f4e5a712b66f",
+  "recorded_from": "7b5a2d3dfde8ac24adc01c9a3ad84e39c487f49f",
   "policy": "pair-index",
   "rows": [
     {
@@ -596,6 +602,30 @@ pub const INLINE: &str = r#"{
           "strict": {"verdicts": [[null], [null]], "partners": [[0], [0]], "refusal": null},
           "lenient": {"verdicts": [[null], [null]], "partners": [[0], [0]], "refusal": null},
           "off": {"verdicts": [[null], [null]], "partners": [[0], [0]], "refusal": null}
+        }
+      }
+    },
+    {
+      "name": "pair-a-prepared-contract-pairs-with-its-own-alone",
+      "prefills": [
+        {"runtime": "rho", "protocol": null, "prepared": "one", "transport": "tx-b", "version": null, "kv_layout": [], "key": "rho/tx-b/?+prepared=one"},
+        {"runtime": "rho", "protocol": null, "transport": "tx-b", "version": null, "kv_layout": [], "key": "rho/tx-b/?"}
+      ],
+      "decodes": [
+        {"runtime": "rho", "protocol": null, "prepared": "one", "transport": "tx-b", "version": null, "kv_layout": [], "key": "rho/tx-b/?+prepared=one"},
+        {"runtime": "rho", "protocol": null, "prepared": "two", "transport": "tx-b", "version": null, "kv_layout": [], "key": "rho/tx-b/?+prepared=two"},
+        {"runtime": "rho", "protocol": null, "transport": "tx-b", "version": null, "kv_layout": [], "key": "rho/tx-b/?"}
+      ],
+      "outcome": {
+        "grpc": {
+          "strict": {"verdicts": [[null, "prepared_input", "prepared_input"], ["prepared_input", "prepared_input", null]], "partners": [[0], [2]], "refusal": null},
+          "lenient": {"verdicts": [[null, "prepared_input", "prepared_input"], ["prepared_input", "prepared_input", null]], "partners": [[0], [2]], "refusal": null},
+          "off": {"verdicts": [[null, "prepared_input", "prepared_input"], ["prepared_input", "prepared_input", null]], "partners": [[0], [2]], "refusal": null}
+        },
+        "http": {
+          "strict": {"verdicts": [[null, "prepared_input", "prepared_input"], ["prepared_input", "prepared_input", null]], "partners": [[0], [2]], "refusal": null},
+          "lenient": {"verdicts": [[null, "prepared_input", "prepared_input"], ["prepared_input", "prepared_input", null]], "partners": [[0], [2]], "refusal": null},
+          "off": {"verdicts": [[null, "prepared_input", "prepared_input"], ["prepared_input", "prepared_input", null]], "partners": [[0], [2]], "refusal": null}
         }
       }
     }

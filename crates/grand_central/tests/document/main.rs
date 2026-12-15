@@ -15,3 +15,4 @@ mod schema;
 mod scorer_params;
 mod signal_terms;
 mod signals;
+mod specs;

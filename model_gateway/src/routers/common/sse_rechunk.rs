@@ -5,17 +5,27 @@
 //! its numbers as a [`RechunkPolicy`]. Engines emit one token per event and
 //! tool arguments in one piece, so the gateway buffers `content`,
 //! `reasoning_content`, `reasoning` and tool-call `arguments` and emits them
-//! again in slices of the policy's size. Text is only held back briefly: the
-//! relays flush it when the upstream has been quiet for the policy's idle
-//! flush, except a remainder shorter than its minimum tail (a token or two
-//! that arrived just before the engine paused), which waits for the next
-//! text or the end of the stream: an event of its own would be exactly the
-//! tiny delta the contract forbids. Tool-call arguments keep that tail back
-//! on every cut and idle flush as well, until the stream moves on (another
-//! call opens, text of another field, the end):
+//! again in slices of the policy's size. Text is only held back briefly, by
+//! the policy's [`FlushTiming`]: under [`FlushTiming::Idle`] the relays flush
+//! it when the upstream has been quiet for that long, except a remainder
+//! shorter than its minimum tail (a token or two that arrived just before the
+//! engine paused), which waits for the next text or the end of the stream: an
+//! event of its own would be exactly the tiny delta the contract forbids.
+//! Under [`FlushTiming::Deadline`] they flush what they hold once it has
+//! waited `after` since the first of it was held, however the upstream paces
+//! its tokens, and a remainder shorter than the tail waits for more text or
+//! the longer `tiny_after` from the same moment, and then goes out alone: it
+//! waits longer, not forever. A cut moves neither deadline; text held after
+//! nothing was held starts them anew. Tool-call arguments keep that tail back
+//! on every cut and flush as well, until the stream moves on (another call
+//! opens, text of another field, the end):
 //! a call's closing punctuation is a token of one to four characters that
 //! may arrive on its own after a pause, and it rides with the held tail
-//! instead of being the only thing left when the next call opens.
+//! instead of being the only thing left when the next call opens. No
+//! deadline releases that tail: arguments wait for one only once they hold
+//! a tail beyond it, and the time they wait is counted from then, anew
+//! after a cut or a flush left them only the tail, however the events were
+//! grouped into chunks.
 //!
 //! Only single-choice chat completion streams are re-sliced. Everything else
 //! is forwarded as it came, after any buffered text so the order never
@@ -29,6 +39,21 @@
 //!
 //! The HTTP relay drives [`SseRechunker`] inline; the gRPC pipeline wraps
 //! its own channel in `rechunk_stream`.
+//!
+//! Under continuous usage every delta carries a cumulative usage snapshot.
+//! A snapshot is not a barrier: the stage remembers the latest one it saw
+//! and writes it after the choices of every slice it emits, where the
+//! engine's events carry it, so a split repeats the same snapshot and
+//! nothing is summed or derived from character counts. A snapshot on an
+//! empty delta updates what the held text will carry and makes no event of
+//! its own, unless nothing is held, when the event is written whole. Text
+//! flushed ahead of a structural frame (a role, a tool call's identity, a
+//! finish) carries the snapshot it was held with, and the frame its own.
+//! The final usage frame (`choices: []`) stays a barrier: the held text
+//! leaves first, then the frame written whole. `usage: null` is not a
+//! snapshot: it is the placeholder of a stream that states its usage once,
+//! at its end. The slices made of such chunks carry the placeholder, and
+//! the usage object of the event that closes the stream stays on that event.
 //!
 //! Every slice the stage emits, text or tool-call arguments, is shown to a
 //! [`DeltaObserver`] first, in the pieces the client will see and on both
@@ -59,22 +84,54 @@ use serde_json::value::RawValue;
 /// for re-slicing (`routers::grpc::wire::Wire::rechunk_policy`) and handed
 /// to the stage when it is built. Slices hold at most `slice_chars`
 /// characters and are cut once at least `emit_threshold` are buffered. A cut
-/// never leaves a tail shorter than `min_tail_chars`, and an idle flush
-/// holds back a remainder shorter than it, so only a delta that is tiny in
-/// total yields a tiny event. A tool call's arguments keep `min_tail_chars`
-/// back on every cut and idle flush as well, until the stream moves on: the
-/// call's closer, which may arrive on its own after a pause, then rides with
-/// them. Their cut waits for `min_tail_chars` more than the threshold, so it
-/// still emits at least `emit_threshold` and the pieces keep their size. The
-/// held tail is a whole tail, not one short of it, because the stream may
-/// move on with nothing following and release it alone.
+/// never leaves a tail shorter than `min_tail_chars`, and a timed flush
+/// (`flush`) holds back a remainder shorter than it, so only a delta that is
+/// tiny in total yields a tiny event (under [`FlushTiming::Deadline`], also
+/// one that waited out its own longer deadline). A tool call's arguments keep
+/// `min_tail_chars` back on every cut and timed flush as well, until the
+/// stream moves on: the call's closer, which may arrive on its own after a
+/// pause, then rides with them. Their cut waits for `min_tail_chars` more than
+/// the threshold, so it still emits at least `emit_threshold` and the pieces
+/// keep their size. The held tail is a whole tail, not one short of it,
+/// because the stream may move on with nothing following and release it
+/// alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RechunkPolicy {
     pub slice_chars: usize,
     pub emit_threshold: usize,
     pub min_tail_chars: usize,
-    /// Buffered text is flushed after this much upstream silence.
-    pub idle_flush: Duration,
+    /// When held text leaves without waiting for a cut.
+    pub flush: FlushTiming,
+}
+
+/// When the text a relay holds leaves without waiting for a cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushTiming {
+    /// Held text of at least the minimum tail leaves after this much
+    /// upstream silence, counted from the last chunk. A shorter remainder of
+    /// a text field waits for more text or the end of the stream.
+    Idle(Duration),
+    /// Held text leaves at deadlines counted from when it began to wait
+    /// (the first of a text field's held while nothing was, a tail of a
+    /// call's arguments beyond the kept one), whatever arrives meanwhile: a
+    /// cut does not move them, and text held after a flush emptied the stage
+    /// starts them anew. A frontend that paces a stream by time, not by
+    /// silence, cuts it this way. It needs a minimum tail of at least one
+    /// character: with none, the stage would always count as holding text,
+    /// and the relay's timer would fire again at a deadline already past.
+    Deadline {
+        /// Held text of at least the minimum tail leaves this long after it
+        /// began to wait; a tool call's arguments, this long after they
+        /// came to hold a tail beyond the tail they keep.
+        after: Duration,
+        /// A remainder of a text field shorter than the minimum tail leaves
+        /// alone this long after it was held, when nothing joined it; at
+        /// least `after`, so a tiny remainder waits longer, not sooner. A
+        /// tool call's arguments never do: what they hold under a tail
+        /// beyond the kept one waits for more or for the stream to move on,
+        /// so the call's closer is not left to leave alone.
+        tiny_after: Duration,
+    },
 }
 
 /// An unterminated frame longer than this is forwarded as it comes.
@@ -98,22 +155,19 @@ pub struct SseRechunker<O = NoopObserver> {
     partial: Vec<u8>,
     /// Bytes of `partial` already searched for a delimiter.
     scanned: usize,
-    /// Top-level fields of the latest event except `choices`, `usage` and
-    /// `prompt_text` (the rendered prompt a request asked back, which the
-    /// event that brought it carries alone), serialized as the start of an
-    /// object (`{"id":"x",`), so synthesized events look like the upstream
-    /// ones.
-    envelope: Vec<u8>,
-    /// The latest text-bearing event carried the `usage: null` placeholder
-    /// (a usage object, which closes the stream, leaves the flag as it was):
-    /// every synthesized slice writes the placeholder after its choices.
-    usage_null: bool,
+    /// What every synthesized event is wrapped in: the latest event's head,
+    /// the usage snapshot it carries and the `usage: null` placeholder.
+    envelope: Envelope,
     scratch: Vec<u8>,
     fields: [Pending; PAYLOAD_FIELDS.len()],
     tool_args: BTreeMap<Option<u64>, Pending>,
     /// The buffer that received text last. Text for another buffer flushes
     /// it first, so the stream order is kept.
     last: Option<Slot>,
+    /// How many waits for a timed flush began: text held while nothing was,
+    /// a call's arguments coming to hold a tail beyond the one they keep. A
+    /// relay counts a deadline within one ([`FlushTimer`]).
+    waits: u64,
     role_sent: bool,
     /// Forward everything verbatim from here on.
     passthrough: bool,
@@ -128,10 +182,16 @@ pub struct SseRechunker<O = NoopObserver> {
 }
 
 /// Text waiting to be emitted, with its length in characters kept current
-/// so every event does not rescan the buffer.
+/// so every event does not rescan the buffer. A slice leaves by moving
+/// `start` past it, so cutting one delta into many slices moves none of the
+/// text behind them; the emitted front is dropped when more text arrives.
 #[derive(Default)]
 struct Pending {
+    /// The buffer; the text still waiting starts at `start`.
     text: String,
+    /// Bytes at the front of `text` that were already emitted.
+    start: usize,
+    /// Characters still waiting.
     chars: usize,
 }
 
@@ -221,17 +281,31 @@ impl<O: DeltaObserver> SseRechunker<O> {
     /// A stage re-slicing by `policy` whose slices `observer` sees; it is
     /// told the stream opened.
     pub fn with_observer(policy: RechunkPolicy, mut observer: O) -> Self {
+        if let FlushTiming::Deadline { after, tiny_after } = policy.flush {
+            debug_assert!(
+                tiny_after >= after,
+                "a tiny remainder waits at least as long as other held text"
+            );
+            debug_assert!(
+                policy.min_tail_chars > 0,
+                "a deadline holds back a tail of at least one character"
+            );
+        }
         observer.open();
         Self {
             policy,
             partial: Vec::new(),
             scanned: 0,
-            envelope: b"{".to_vec(),
-            usage_null: false,
+            envelope: Envelope {
+                head: b"{".to_vec(),
+                usage: Vec::new(),
+                usage_null: false,
+            },
             scratch: Vec::new(),
             fields: Default::default(),
             tool_args: BTreeMap::new(),
             last: None,
+            waits: 0,
             role_sent: false,
             passthrough: false,
             forwarded_unknown: 0,
@@ -286,17 +360,18 @@ impl<O: DeltaObserver> SseRechunker<O> {
         Bytes::from(out)
     }
 
-    /// Whether text is waiting that an idle flush would emit: a buffer of at
+    /// Whether text is waiting that a timed flush would emit: a buffer of at
     /// least the policy's minimum tail, or a tool call's arguments of at
     /// least that beyond the tail they keep. A shorter remainder waits for
-    /// more text.
+    /// more text (under [`FlushTiming::Deadline`], also for its own later
+    /// deadline: [`Self::flush_wait`]).
     pub fn has_pending(&self) -> bool {
         let tail = self.policy.min_tail_chars;
         self.fields.iter().any(|pending| pending.chars >= tail)
             || self
                 .tool_args
                 .values()
-                .any(|pending| pending.chars >= 2 * tail)
+                .any(|pending| pending.holds_a_tail_beyond(tail))
     }
 
     /// Emits the buffered text without waiting for more input, except a
@@ -307,7 +382,48 @@ impl<O: DeltaObserver> SseRechunker<O> {
     pub fn flush_pending(&mut self) -> Bytes {
         let mut out = Vec::new();
         let tail = self.policy.min_tail_chars;
-        self.flush_from(tail, tail, &mut out);
+        self.flush_from(tail, Some(tail), &mut out);
+        Bytes::from(out)
+    }
+
+    /// How long the text held may wait before a timed flush, by the policy's
+    /// [`FlushTiming`]; `None` while nothing a timed flush would emit is held.
+    /// Under [`FlushTiming::Idle`], its silence while something
+    /// [`Self::flush_pending`] would emit waits. Under
+    /// [`FlushTiming::Deadline`], `after` while that waits, and `tiny_after`
+    /// while only a remainder of a text field shorter than the tail does; a
+    /// tool call's arguments that hold less than a tail beyond the tail they
+    /// keep (the kept tail alone included) wait for more arguments or for the
+    /// stream to move on, so the call's closer rides with the tail instead of
+    /// the tail leaving alone. A relay arms one timer from it after every
+    /// chunk and every flush (`FlushTimer`) and flushes with
+    /// [`Self::flush_due`] when it fires.
+    pub fn flush_wait(&self) -> Option<Duration> {
+        match self.policy.flush {
+            FlushTiming::Idle(silence) => self.has_pending().then_some(silence),
+            FlushTiming::Deadline { after, tiny_after } => {
+                if self.has_pending() {
+                    Some(after)
+                } else if self.fields.iter().any(|pending| pending.chars > 0) {
+                    Some(tiny_after)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// The flush a timer asks for: what waited ([`Self::flush_pending`]), or
+    /// under [`FlushTiming::Deadline`] a text field's remainder shorter than
+    /// the tail, which leaves alone: the only text that waits for the longer
+    /// deadline. A tool call's kept tail is not released here, whatever
+    /// timer the caller ran.
+    pub fn flush_due(&mut self) -> Bytes {
+        if self.has_pending() || matches!(self.policy.flush, FlushTiming::Idle(_)) {
+            return self.flush_pending();
+        }
+        let mut out = Vec::new();
+        self.flush_from(1, None, &mut out);
         Bytes::from(out)
     }
 
@@ -421,6 +537,21 @@ impl<O: DeltaObserver> SseRechunker<O> {
             .as_ref()
             .and_then(|choice| choice.get("delta"))
             .and_then(parse_object);
+        // The event ends the stream's text: no choice, no delta, or a finish.
+        let ends = choice.is_none()
+            || delta.is_none()
+            || choice
+                .as_ref()
+                .and_then(|choice| choice.get("finish_reason"))
+                .is_some_and(|finish| !is_null(finish));
+        // A stream whose chunks carry the `usage: null` placeholder states
+        // its usage once, on the event that ends it: the object stays on
+        // that event, and the text ahead of it keeps the placeholder. Any
+        // other usage object is a snapshot.
+        let usage = event
+            .get("usage")
+            .filter(|usage| !is_null(usage))
+            .filter(|_| !(ends && self.usage_arrives_once()));
         if choice.as_ref().is_some_and(has_choice_metadata) {
             // logprobs and choice-level usage describe this event's own text,
             // so the event stays whole.
@@ -433,17 +564,17 @@ impl<O: DeltaObserver> SseRechunker<O> {
             }
             self.forward(frame, out);
             self.forwarded_unknown += 1;
+            // The text held before it left with the snapshot it was held
+            // with; the slices after it carry this event's, so the usage the
+            // client reads never goes back.
+            self.remember_usage(usage);
             return;
         }
 
+        // A usage snapshot closes nothing: it rides the slices (see the
+        // module docs); the final usage frame has no choice and closes.
         let mut shape = Shape {
-            closes: choice.is_none()
-                || delta.is_none()
-                || event.get("usage").is_some_and(|usage| !is_null(usage))
-                || choice
-                    .as_ref()
-                    .and_then(|choice| choice.get("finish_reason"))
-                    .is_some_and(|finish| !is_null(finish)),
+            closes: ends,
             ..Shape::default()
         };
         if let Some(delta) = &delta {
@@ -456,10 +587,13 @@ impl<O: DeltaObserver> SseRechunker<O> {
             choice: choice.as_ref(),
             delta: delta.as_ref(),
             shape: &shape,
+            snapshot: usage.is_some(),
         };
         // Text already buffered goes out before an event that opens
         // something; an event that closes something goes out after its own
-        // text, so nothing is split.
+        // text, so nothing is split. Text flushed ahead of a frame carries
+        // the snapshot it was held with; the event's own snapshot is
+        // remembered for the text it carries and for what follows.
         // An event that brings the rendered prompt and would leave as
         // synthesized text alone goes out as an opening one: an event of
         // its own carries the key, ahead of the event's text.
@@ -467,6 +601,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
         match (opens, shape.closes) {
             (true, true) => {
                 self.flush(out);
+                self.remember_usage(usage);
                 self.write_structural(&structural, Variant::Opening, out);
                 self.push_text(&shape, out);
                 self.flush(out);
@@ -474,20 +609,61 @@ impl<O: DeltaObserver> SseRechunker<O> {
             }
             (true, false) => {
                 self.flush(out);
+                self.remember_usage(usage);
                 self.write_structural(&structural, Variant::Whole, out);
                 self.push_text(&shape, out);
                 self.drain_ready(out);
             }
             (false, true) => {
-                self.push_text(&shape, out);
-                self.flush(out);
+                if shape.carries_text() {
+                    self.remember_usage(usage);
+                    self.push_text(&shape, out);
+                    self.flush(out);
+                } else {
+                    self.flush(out);
+                    self.remember_usage(usage);
+                }
                 self.write_structural(&structural, Variant::Whole, out);
             }
             (false, false) => {
+                self.remember_usage(usage);
+                if usage.is_some() && !shape.carries_text() && !self.holds_text() {
+                    // A snapshot with nothing to ride on: the event goes out
+                    // whole, so the client still sees it.
+                    self.write_structural(&structural, Variant::Whole, out);
+                    return;
+                }
                 self.push_text(&shape, out);
                 self.drain_ready(out);
             }
         }
+    }
+
+    /// Keeps `usage` as the snapshot the next slices carry; `None` (no
+    /// usage, or `usage: null`) keeps the one standing. Nothing is kept
+    /// after a stop: no slice follows it.
+    fn remember_usage(&mut self, usage: Option<&RawValue>) {
+        if self.stopped.is_some() {
+            return;
+        }
+        if let Some(usage) = usage {
+            self.envelope.usage.clear();
+            self.envelope
+                .usage
+                .extend_from_slice(usage.get().as_bytes());
+        }
+    }
+
+    /// Whether the stream states its usage once, at its end: its chunks carry
+    /// the `usage: null` placeholder and no snapshot has arrived.
+    fn usage_arrives_once(&self) -> bool {
+        self.envelope.usage_null && self.envelope.usage.is_empty()
+    }
+
+    /// Whether any buffer holds text.
+    fn holds_text(&self) -> bool {
+        self.fields.iter().any(|pending| pending.chars > 0)
+            || self.tool_args.values().any(|pending| pending.chars > 0)
     }
 
     /// Sorts the delta's fields into buffered text and the parts that must
@@ -522,11 +698,13 @@ impl<O: DeltaObserver> SseRechunker<O> {
         }
     }
 
-    /// Keeps the envelope, and the placeholder flag, in step with the latest
-    /// event. A usage object leaves the flag as it was: that event closes the
-    /// stream and goes out whole after the flush, so the flag keeps describing
-    /// the text buffered before it. Returns whether the event brought the
-    /// rendered prompt (`prompt_text`), which stays out of the envelope.
+    /// Keeps the envelope's head, and its placeholder flag, in step with the
+    /// latest event. A usage object leaves the flag as it was: it is a
+    /// snapshot, which `remember_usage` keeps, or the usage a once-only stream
+    /// states on its closing event, which goes out whole after the flush, so
+    /// the flag keeps describing the text buffered before it. Returns whether
+    /// the event brought the rendered prompt (`prompt_text`), which stays out
+    /// of the envelope.
     fn update_envelope(&mut self, event: &RawObject<'_>) -> bool {
         self.scratch.clear();
         self.scratch.push(b'{');
@@ -549,11 +727,11 @@ impl<O: DeltaObserver> SseRechunker<O> {
             self.scratch.extend_from_slice(value.get().as_bytes());
             self.scratch.push(b',');
         }
-        if self.scratch != self.envelope {
-            std::mem::swap(&mut self.scratch, &mut self.envelope);
+        if self.scratch != self.envelope.head {
+            std::mem::swap(&mut self.scratch, &mut self.envelope.head);
         }
         if let Some(usage_null) = usage_null {
-            self.usage_null = usage_null;
+            self.envelope.usage_null = usage_null;
         }
         brings_prompt
     }
@@ -579,12 +757,21 @@ impl<O: DeltaObserver> SseRechunker<O> {
             return;
         }
         self.last = Some(slot);
+        let tail = self.policy.min_tail_chars;
         let pending = match slot {
             Slot::Field(field) => &mut self.fields[field],
             Slot::ToolArgs(index) => self.tool_args.entry(index).or_default(),
         };
-        pending.text.push_str(text);
-        pending.chars += text.chars().count();
+        // Every other buffer was flushed above when the slot changed, so a
+        // wait this buffer begins is the stage's. Counted here, per event,
+        // it begins the same however the events were grouped into chunks:
+        // a cut that left a call's arguments only their kept tail ends
+        // their wait even when the arguments beyond it share its chunk.
+        let waited = pending.waits(slot, tail);
+        pending.push(text);
+        if !waited && pending.waits(slot, tail) {
+            self.waits += 1;
+        }
     }
 
     /// Emits slices while enough text is buffered.
@@ -601,7 +788,6 @@ impl<O: DeltaObserver> SseRechunker<O> {
                 emit_text(
                     policy,
                     &self.envelope,
-                    self.usage_null,
                     &mut self.observer,
                     field,
                     pending,
@@ -616,7 +802,6 @@ impl<O: DeltaObserver> SseRechunker<O> {
                 emit_arguments(
                     policy,
                     &self.envelope,
-                    self.usage_null,
                     &mut self.observer,
                     *index,
                     pending,
@@ -630,13 +815,14 @@ impl<O: DeltaObserver> SseRechunker<O> {
 
     /// Emits every buffered slice: the stream moves on.
     fn flush(&mut self, out: &mut Vec<u8>) {
-        self.flush_from(1, 0, out);
+        self.flush_from(1, Some(0), out);
     }
 
     /// Emits the buffers holding at least `min_chars` characters, all but
     /// the last `held` of a tool call's arguments (a buffer with fewer than
-    /// `min_chars` beyond them stays whole).
-    fn flush_from(&mut self, min_chars: usize, held: usize, out: &mut Vec<u8>) {
+    /// `min_chars` beyond them stays whole); `None` leaves every call's
+    /// arguments as they are.
+    fn flush_from(&mut self, min_chars: usize, held: Option<usize>, out: &mut Vec<u8>) {
         if let Err(stop) = self.emit_from(min_chars, held, out) {
             self.stop(stop, out);
         }
@@ -645,7 +831,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
     fn emit_from(
         &mut self,
         min_chars: usize,
-        held: usize,
+        held: Option<usize>,
         out: &mut Vec<u8>,
     ) -> Result<(), StreamStop> {
         let policy = self.policy;
@@ -655,7 +841,6 @@ impl<O: DeltaObserver> SseRechunker<O> {
                     emit_text(
                         policy,
                         &self.envelope,
-                        self.usage_null,
                         &mut self.observer,
                         field,
                         pending,
@@ -664,13 +849,15 @@ impl<O: DeltaObserver> SseRechunker<O> {
                 }
             }
         }
+        let Some(held) = held else {
+            return Ok(());
+        };
         for (index, pending) in &mut self.tool_args {
             if pending.chars >= min_chars + held {
                 while pending.chars > held {
                     emit_arguments(
                         policy,
                         &self.envelope,
-                        self.usage_null,
                         &mut self.observer,
                         *index,
                         pending,
@@ -692,6 +879,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
         }
         self.tool_args.clear();
         self.last = None;
+        self.envelope.usage.clear();
         write_error_event(&stop, out);
         self.stopped = Some(stop);
     }
@@ -703,8 +891,9 @@ struct Shape<'a> {
     /// Something later text attaches to (a role, a tool-call identity): it
     /// must be written before that text.
     opens: bool,
-    /// Something that ends earlier text (finish_reason, usage, a field this
-    /// module does not merge): it must be written after that text.
+    /// Something that ends earlier text (finish_reason, an event without a
+    /// choice or a delta, a field this module does not merge): it must be
+    /// written after that text. A usage snapshot ends nothing.
     closes: bool,
     /// The event carries the stream's first `role`; later roles are dropped.
     first_role: bool,
@@ -713,6 +902,47 @@ struct Shape<'a> {
     /// Buffered text per `PAYLOAD_FIELDS` position.
     texts: [Option<Text<'a>>; PAYLOAD_FIELDS.len()],
     tool_calls: Vec<ToolCall<'a>>,
+}
+
+impl Shape<'_> {
+    /// Whether the event carried text or tool-call arguments to buffer.
+    fn carries_text(&self) -> bool {
+        self.texts.iter().any(Option::is_some)
+            || self.tool_calls.iter().any(|call| call.arguments.is_some())
+    }
+}
+
+/// What a synthesized slice is wrapped in.
+struct Envelope {
+    /// Top-level fields of the latest event except `choices`, `usage` and
+    /// `prompt_text` (the rendered prompt a request asked back, which the
+    /// event that brought it carries alone), serialized as the start of an
+    /// object (`{"id":"x",`), so synthesized events look like the upstream
+    /// ones.
+    head: Vec<u8>,
+    /// The latest cumulative usage snapshot an event carried, serialized as
+    /// it came; written after the choices of every slice while it stands.
+    /// Empty until a snapshot arrives and after a stop.
+    usage: Vec<u8>,
+    /// The latest text-bearing event carried the `usage: null` placeholder
+    /// (a usage object leaves the flag as it was): a slice with no snapshot
+    /// to carry writes the placeholder after its choices.
+    usage_null: bool,
+}
+
+impl Envelope {
+    /// Closes a slice's object: the snapshot while one stands, else the
+    /// `usage: null` placeholder when the latest event carried one, then
+    /// the frame's end.
+    fn write_end(&self, out: &mut Vec<u8>) {
+        if !self.usage.is_empty() {
+            out.extend_from_slice(b",\"usage\":");
+            out.extend_from_slice(&self.usage);
+        } else if self.usage_null {
+            out.extend_from_slice(b",\"usage\":null");
+        }
+        out.extend_from_slice(b"}\n\n");
+    }
 }
 
 struct ToolCall<'a> {
@@ -809,13 +1039,18 @@ struct Structural<'s, 'a> {
     choice: Option<&'s RawObject<'a>>,
     delta: Option<&'s RawObject<'a>>,
     shape: &'s Shape<'a>,
+    /// The event's usage object is a snapshot, which every half of the
+    /// event carries, not a once-only stream's usage, which only its
+    /// closing half does.
+    snapshot: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Variant {
     Whole,
-    /// The event minus what ends the stream: `finish_reason` becomes null
-    /// and a usage object is left out (the `usage: null` placeholder stays).
+    /// The event minus what ends the stream: `finish_reason` becomes null,
+    /// and a once-only stream's usage object is left out (a snapshot and the
+    /// `usage: null` placeholder stay).
     Opening,
     /// The event with an empty delta, and without the rendered prompt
     /// (`prompt_text`): the opening half carried it.
@@ -833,7 +1068,8 @@ fn write_event(structural: &Structural<'_, '_>, variant: Variant, out: &mut Vec<
                 write_choice(choice, structural, variant, out);
                 out.push(b']');
             }
-            ("usage", _) if variant == Variant::Opening && !is_null(value) => {}
+            ("usage", _)
+                if variant == Variant::Opening && !is_null(value) && !structural.snapshot => {}
             (PROMPT_TEXT, _) if variant == Variant::Closing => {}
             _ => comma.raw(out, key, value),
         }
@@ -937,23 +1173,23 @@ fn write_function(function: &RawObject<'_>, out: &mut Vec<u8>) {
 /// unless the observer ends the stream on it.
 fn emit_text<O: DeltaObserver>(
     policy: RechunkPolicy,
-    envelope: &[u8],
-    usage_null: bool,
+    envelope: &Envelope,
     observer: &mut O,
     field: &'static str,
     pending: &mut Pending,
     out: &mut Vec<u8>,
 ) -> Result<(), StreamStop> {
     let (bytes, chars) = pending.next_slice(policy, 0);
-    observe(observer, DeltaField::Text(field), &pending.text[..bytes])?;
+    let slice = &pending.rest()[..bytes];
+    observe(observer, DeltaField::Text(field), slice)?;
     out.extend_from_slice(b"data: ");
-    out.extend_from_slice(envelope);
+    out.extend_from_slice(&envelope.head);
     out.extend_from_slice(b"\"choices\":[{\"index\":0,\"delta\":{");
     write_json(out, field);
     out.push(b':');
-    write_json(out, &pending.text[..bytes]);
+    write_json(out, slice);
     out.extend_from_slice(b"},\"finish_reason\":null}]");
-    close_synthesized(usage_null, out);
+    envelope.write_end(out);
     pending.cut(bytes, chars);
     Ok(())
 }
@@ -961,14 +1197,9 @@ fn emit_text<O: DeltaObserver>(
 /// Writes one synthesized event with the next slice of `pending` as the
 /// arguments of tool call `index`, unless the observer ends the stream on it.
 /// The slice leaves `keep` characters in the buffer.
-// The stage's numbers and the latest event's frame (envelope, placeholder)
-// ride with the observer, the call and the slice's target: one over clippy's
-// seven.
-#[expect(clippy::too_many_arguments)]
 fn emit_arguments<O: DeltaObserver>(
     policy: RechunkPolicy,
-    envelope: &[u8],
-    usage_null: bool,
+    envelope: &Envelope,
     observer: &mut O,
     index: Option<u64>,
     pending: &mut Pending,
@@ -976,13 +1207,10 @@ fn emit_arguments<O: DeltaObserver>(
     out: &mut Vec<u8>,
 ) -> Result<(), StreamStop> {
     let (bytes, chars) = pending.next_slice(policy, keep);
-    observe(
-        observer,
-        DeltaField::ToolArguments(index),
-        &pending.text[..bytes],
-    )?;
+    let slice = &pending.rest()[..bytes];
+    observe(observer, DeltaField::ToolArguments(index), slice)?;
     out.extend_from_slice(b"data: ");
-    out.extend_from_slice(envelope);
+    out.extend_from_slice(&envelope.head);
     out.extend_from_slice(b"\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{");
     if let Some(index) = index {
         out.extend_from_slice(b"\"index\":");
@@ -990,21 +1218,11 @@ fn emit_arguments<O: DeltaObserver>(
         out.push(b',');
     }
     out.extend_from_slice(b"\"function\":{\"arguments\":");
-    write_json(out, &pending.text[..bytes]);
+    write_json(out, slice);
     out.extend_from_slice(b"}}]},\"finish_reason\":null}]");
-    close_synthesized(usage_null, out);
+    envelope.write_end(out);
     pending.cut(bytes, chars);
     Ok(())
-}
-
-/// Ends a synthesized event after its choices: the `usage: null` placeholder
-/// when the latest event carried one (see `SseRechunker::usage_null`), then
-/// the frame's end.
-fn close_synthesized(usage_null: bool, out: &mut Vec<u8>) {
-    if usage_null {
-        out.extend_from_slice(b",\"usage\":null");
-    }
-    out.extend_from_slice(b"}\n\n");
 }
 
 /// Shows a slice to the observer; the stop it ends the stream with, if so.
@@ -1049,8 +1267,27 @@ fn write_error_event(stop: &StreamStop, out: &mut Vec<u8>) {
 }
 
 impl Pending {
+    /// The text still waiting.
+    fn rest(&self) -> &str {
+        &self.text[self.start..]
+    }
+
+    /// Appends `text` behind what waits. The emitted front leaves the buffer
+    /// here, once for a delta however many slices were cut from it, so the
+    /// buffer of a long stream holds no more than the waiting text and the
+    /// new delta.
+    fn push(&mut self, text: &str) {
+        if self.start > 0 {
+            self.text.drain(..self.start);
+            self.start = 0;
+        }
+        self.text.push_str(text);
+        self.chars += text.chars().count();
+    }
+
     fn clear(&mut self) {
         self.text.clear();
+        self.start = 0;
         self.chars = 0;
     }
 
@@ -1066,17 +1303,35 @@ impl Pending {
         } else {
             policy.slice_chars
         };
-        let bytes = self
-            .text
+        let rest = self.rest();
+        let bytes = rest
             .char_indices()
             .nth(chars)
-            .map_or(self.text.len(), |(byte, _)| byte);
+            .map_or(rest.len(), |(byte, _)| byte);
         (bytes, chars)
     }
 
+    /// Takes the slice `next_slice` measured off the front. Nothing moves:
+    /// a drain here would move the whole tail once per slice, which is
+    /// quadratic in the size of one large delta.
     fn cut(&mut self, bytes: usize, chars: usize) {
-        self.text.drain(..bytes);
+        self.start += bytes;
         self.chars -= chars;
+    }
+
+    /// Whether this buffer, of `slot`'s kind, holds text a timed flush waits
+    /// for: any of a text field's, and a tail of a call's arguments beyond
+    /// the `tail` they keep.
+    fn waits(&self, slot: Slot, tail: usize) -> bool {
+        match slot {
+            Slot::Field(_) => self.chars > 0,
+            Slot::ToolArgs(_) => self.holds_a_tail_beyond(tail),
+        }
+    }
+
+    /// Whether a call's arguments hold a tail beyond the `tail` they keep.
+    fn holds_a_tail_beyond(&self, tail: usize) -> bool {
+        self.chars >= 2 * tail
     }
 }
 
@@ -1258,10 +1513,55 @@ pub(crate) fn find_frame_end(buf: &[u8], from: usize) -> Option<(usize, usize)> 
     })
 }
 
+/// The timer a relay's held text waits for: one timer, armed from
+/// [`SseRechunker::flush_wait`] after every chunk and every flush. Under
+/// [`FlushTiming::Idle`] the wait counts from the arming, so every chunk
+/// starts it again. Under [`FlushTiming::Deadline`] it counts from when the
+/// wait began, so neither a cut nor a chunk that joins the wait moves it,
+/// and a wait that began after the last one ended, within the same chunk as
+/// well, counts from its own start.
+#[derive(Default)]
+pub(crate) struct FlushTimer {
+    /// The wait the deadline belongs to (`SseRechunker::waits`).
+    wait: u64,
+    /// When the wait began; `None` while the timer is not armed.
+    since: Option<tokio::time::Instant>,
+}
+
+impl FlushTimer {
+    /// Whether the timer is armed: held text waits for it.
+    pub(crate) fn armed(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Arms `timer` for the text `rechunker` holds, or disarms it.
+    pub(crate) fn arm<O: DeltaObserver>(
+        &mut self,
+        rechunker: &SseRechunker<O>,
+        timer: Pin<&mut tokio::time::Sleep>,
+    ) {
+        let restart = match rechunker.policy.flush {
+            FlushTiming::Idle(_) => true,
+            FlushTiming::Deadline { .. } => self.wait != rechunker.waits,
+        };
+        if restart {
+            self.wait = rechunker.waits;
+            self.since = None;
+        }
+        match rechunker.flush_wait() {
+            None => self.since = None,
+            Some(wait) => {
+                let since = *self.since.get_or_insert_with(tokio::time::Instant::now);
+                timer.reset(since + wait);
+            }
+        }
+    }
+}
+
 /// Re-chunks a stream of SSE body chunks: every chunk passes through an
 /// [`SseRechunker`] re-slicing by `policy` and watched by `observer`, text
-/// held back is flushed once the upstream has been quiet for the policy's
-/// idle flush, and the tail is flushed
+/// held back is flushed when the policy's [`FlushTiming`] says
+/// ([`FlushTimer`]), and the tail is flushed
 /// when the stream ends. An upstream error still follows whatever text was
 /// pending. A stream the observer stops ends with its error event, and the
 /// upstream is let go: on this relay, that is what cancels the engine's
@@ -1279,18 +1579,25 @@ where
     struct State<S, E, O> {
         inner: S,
         rechunker: SseRechunker<O>,
-        idle_flush: Duration,
-        idle: Pin<Box<tokio::time::Sleep>>,
+        /// When the held text leaves, armed on `timer`.
+        flush: FlushTimer,
+        timer: Pin<Box<tokio::time::Sleep>>,
         /// An upstream error, delivered after the flushed tail.
         deferred: Option<E>,
         ended: bool,
     }
 
+    impl<S, E, O: DeltaObserver> State<S, E, O> {
+        fn arm(&mut self) {
+            self.flush.arm(&self.rechunker, self.timer.as_mut());
+        }
+    }
+
     let state = State {
         inner,
         rechunker: SseRechunker::with_observer(policy, observer),
-        idle_flush: policy.idle_flush,
-        idle: Box::pin(tokio::time::sleep(policy.idle_flush)),
+        flush: FlushTimer::default(),
+        timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         deferred: None,
         ended: false,
     };
@@ -1305,8 +1612,8 @@ where
             tokio::select! {
                 chunk = st.inner.next() => match chunk {
                     Some(Ok(bytes)) => {
-                        st.idle.as_mut().reset(tokio::time::Instant::now() + st.idle_flush);
                         let out = st.rechunker.feed(bytes);
+                        st.arm();
                         st.ended |= st.rechunker.stopped().is_some();
                         if !out.is_empty() {
                             return Some((Ok(out), st));
@@ -1335,9 +1642,9 @@ where
                         return Some((Ok(tail), st));
                     }
                 },
-                () = st.idle.as_mut(), if st.rechunker.has_pending() => {
-                    st.idle.as_mut().reset(tokio::time::Instant::now() + st.idle_flush);
-                    let out = st.rechunker.flush_pending();
+                () = st.timer.as_mut(), if st.flush.armed() => {
+                    let out = st.rechunker.flush_due();
+                    st.arm();
                     st.ended |= st.rechunker.stopped().is_some();
                     if !out.is_empty() {
                         return Some((Ok(out), st));

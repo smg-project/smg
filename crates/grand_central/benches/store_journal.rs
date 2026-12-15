@@ -5,7 +5,7 @@
 //! - `policy_store_journal/status_write/<plain|journaled|told>/<n>`: one
 //!   status flip of a member, which publishes nothing; `told` is the journaled
 //!   write on a log with a listener of the watched kinds, as a controller
-//!   with a watch open has: the write's telling is in the cell;
+//!   with a watch open has: the write's telling is in the cell, no thread woken;
 //! - `policy_store_journal/member_write/<plain|journaled>/<n>`: one refresh
 //!   of a member's facts, the pool derived again;
 //! - `policy_store_journal/read/<events>`: one reader's copy of a batch of
@@ -39,10 +39,11 @@ use smg_grand_central::{
     engine::WorkerId,
     service::replication::Log,
     store::{
-        identity, LeasesStore, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts,
-        WorkerRow, WorkerStatus, WorkersStore,
+        identity, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts, WorkerRow,
+        WorkerStatus,
     },
 };
+use tokio::sync::Notify;
 
 const SIZES: [usize; 3] = [8, 64, 512];
 const MODEL: &str = "m";
@@ -77,6 +78,7 @@ fn row_of(
         id: identity(&facts.key, facts.incarnation),
         facts,
         status,
+        overloaded: false,
         revision,
         admitted_at,
         maker: Registrant::Control,
@@ -86,13 +88,18 @@ fn row_of(
 /// The status of the row `id` moved from `from` to `to`, as the store's
 /// write `epoch`.
 fn moved(store: &MemoryStore, epoch: u64, id: WorkerId, from: WorkerStatus, to: WorkerStatus) {
-    let change = MembershipChange::StatusChanged { id, from, to };
+    let change = MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    };
     store.follow(Position::default(), epoch, change, None);
 }
 
 /// The store stands at the epoch the bench counted: each write landed.
 fn landed(store: &MemoryStore, epoch: u64) {
-    assert_eq!(WorkersStore::epoch(store), epoch, "a write did not land");
+    assert_eq!(MemoryStore::epoch(store), epoch, "a write did not land");
 }
 
 /// One pool of `n` members, each ready and published, in a store with no
@@ -120,14 +127,13 @@ fn pool_on(n: usize, log: Option<Log>) -> Pool {
     // The store leads: its writes are journaled under its term.
     store.set_term(1);
     let now = Instant::now();
-    let mut epoch = WorkersStore::epoch(&store);
+    let mut epoch = MemoryStore::epoch(&store);
     let ids: Vec<WorkerId> = (0..n)
         .map(|index| {
             let row = row_of(facts(index, 0), WorkerStatus::Pending, 1, now);
             let id = row.id;
             let registered = MembershipChange::Registered { id };
             store.follow(Position::default(), epoch + 1, registered, Some(row));
-            store.publish_now();
             epoch += 2;
             moved(
                 &store,
@@ -140,7 +146,7 @@ fn pool_on(n: usize, log: Option<Log>) -> Pool {
         })
         .collect();
     landed(&store, epoch);
-    filled::filled(&store, &ids, MODEL);
+    filled::filled(&ids, MODEL);
     Pool { store, log, ids }
 }
 
@@ -151,11 +157,7 @@ fn status_write(c: &mut Criterion) {
     let pools: [(&str, PoolOf); 3] = [
         ("plain", |n| pool_of(n, false)),
         ("journaled", |n| pool_of(n, true)),
-        // The listener does nothing: the cell holds what the log's telling
-        // adds to the write, and none of a watch's work.
-        ("told", |n| {
-            pool_on(n, Some(Log::new(WATCHED).on_watched(|| {})))
-        }),
+        ("told", |n| pool_on(n, Some(told()))),
     ];
     for (kind, build) in pools {
         for n in SIZES {
@@ -165,11 +167,17 @@ fn status_write(c: &mut Criterion) {
     group.finish();
 }
 
+/// A log with a controller's listener that no task waits on.
+fn told() -> Log {
+    let landed = Notify::new();
+    Log::new(WATCHED).on_watched(move || landed.notify_one())
+}
+
 /// One status flip of the pool's middle member: no world is published.
 fn flips(group: &mut BenchmarkGroup<'_, WallTime>, kind: &str, n: usize, pool: &Pool) {
     let id = pool.ids[n / 2];
     let (mut from, mut to) = (WorkerStatus::Ready, WorkerStatus::NotReady);
-    let mut epoch = WorkersStore::epoch(&pool.store);
+    let mut epoch = MemoryStore::epoch(&pool.store);
     group.bench_with_input(BenchmarkId::new(kind, n), &n, |b, _| {
         b.iter(|| {
             epoch += 1;
@@ -189,7 +197,7 @@ fn member_write(c: &mut Criterion) {
             let id = pool.ids[n / 2];
             let now = Instant::now();
             let mut turn = 0i32;
-            let mut epoch = WorkersStore::epoch(&pool.store);
+            let mut epoch = MemoryStore::epoch(&pool.store);
             let mut revision = 1;
             group.bench_with_input(BenchmarkId::new(kind, n), &n, |b, _| {
                 b.iter(|| {
@@ -201,7 +209,6 @@ fn member_write(c: &mut Criterion) {
                     let refreshed = MembershipChange::Relabelled { id };
                     let store = &pool.store;
                     store.follow(Position::default(), epoch, refreshed, Some(black_box(row)));
-                    store.publish_now();
                 });
             });
             landed(&pool.store, epoch);
@@ -217,7 +224,7 @@ fn read(c: &mut Criterion) {
     // The ring full and written half over again, as a controller
     // that ran a while holds it: the ring's buffer is wrapped at its
     // middle, and a reader's search of it is the search of a full ring.
-    let mut epoch = WorkersStore::epoch(&pool.store);
+    let mut epoch = MemoryStore::epoch(&pool.store);
     for turn in 0..WATCHED + WATCHED / 2 {
         let (from, to) = if turn % 2 == 0 {
             (WorkerStatus::Ready, WorkerStatus::NotReady)

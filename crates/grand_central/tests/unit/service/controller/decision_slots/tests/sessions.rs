@@ -29,7 +29,7 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
         document.generation = 1;
         let profile = document.profiles.get_mut("manual");
         profile.expect("the preset's profile").pick = "told".into();
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the preset's rule");
         (rule.assignment, rule.rule_placed) = (Assignment::Delegate, kept);
         let digest = document.digest().expect("the document digests");
@@ -39,7 +39,7 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
         let at = bed.script.taken;
         let untold = |bed: &Bed, answer: &proto::DecideAnswer| {
             let id = LeaseId(lease_of(answer).id);
-            let filed = LeasesStore::get(&*bed.store, GATEWAY, id);
+            let filed = MemoryStore::get(&bed.store, GATEWAY, id);
             filed.expect("the lease is on file").untold
         };
         let first = bed.ask(keyed(1, 1_001)).await;
@@ -64,9 +64,54 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
     }
 }
 
+/// A gateway's release takes back the claim its lease's decision made
+/// for a new key under two of the wire's seven reasons, a late decision
+/// and a failed commit: the key holds no pin behind it. Under each of
+/// the five others the claim stays. A gateway's sticky map keeps the pin
+/// of a request it selected for and never sent.
+#[tokio::test]
+async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_commit_alone() {
+    use proto::released::Reason as Stated;
+
+    use crate::engine::sticky_sessions::SessionVerdict;
+    let mut bed = bed(Some(preset("manual", 1)), true, (1, 8), []);
+    let hand = Hand::new(GATEWAY);
+    // Each key with the reason its lease is released under, and whether
+    // its claim stays.
+    let rows = [
+        (1, Stated::LateDecision, false),
+        (2, Stated::CommitFailed, false),
+        (3, Stated::Abandoned, true),
+        (4, Stated::ClientGone, true),
+        (5, Stated::Expired, true),
+        (6, Stated::WorkerRemoved, true),
+        (7, Stated::Preempted, true),
+    ];
+    for (key, reason, stays) in rows {
+        let answer = bed.ask(keyed(key, 1_000 + key)).await;
+        let worker = picked(&answer);
+        let id = LeaseId(lease_of(&answer).id);
+        let filed = MemoryStore::get(&bed.store, GATEWAY, id);
+        let lease = filed.expect("the lease is on file").lease;
+        assert_eq!(lease.session_verdict, SessionVerdict::Claimed(worker));
+        let word = proto::Released {
+            what: Some(proto::released::What::LeaseId(id.0)),
+            reason: reason.into(),
+            side: proto::Side::Unspecified.into(),
+        };
+        lifecycle::released(&bed.store, &hand, &word).expect("the frame reads");
+        // The hand leaves the release to a decider still at work behind
+        // its answer, which applies it as it leaves that work.
+        settled(|| MemoryStore::get(&bed.store, GATEWAY, id).is_none()).await;
+        let left = if stays { worker } else { WorkerId(0) };
+        let pins = pins_of(&bed.store, lease.session);
+        assert_eq!(pins, Some([left, WorkerId(0)]), "{reason:?}");
+    }
+}
+
 /// A pinned request is none of the requests its policy sent, through
 /// the service as in a gateway's own process: the case of the same name
-/// in `tests/classic/sticky_override.rs`, asked by frames, with its
+/// in `tests/classic/sticky_override/sends.rs`, asked by frames, with its
 /// counts. Two workers each hold one request, a lease on file, and the
 /// second reports 5,000 tokens waiting. A key's first request of 1,000
 /// tokens goes to the first worker, placed by the policy, and its next
@@ -150,7 +195,7 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
                 dispatch_deadline: at + DISPATCH_TTL,
                 state: LeaseState::ISSUED,
             };
-            assert_eq!(LeasesStore::issue(&*bed.store, held), Ok(()));
+            assert_eq!(MemoryStore::issue(&bed.store, held), Ok(()));
         }
         // The two workers' reports, the second with `waiting` tokens in
         // its queue, sampled ahead of every send: none reflects one.
@@ -169,7 +214,7 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
         };
         let filed = |bed: &Bed, answer: &proto::DecideAnswer| {
             let id = LeaseId(lease_of(answer).id);
-            let filed = LeasesStore::get(&*bed.store, GATEWAY, id);
+            let filed = MemoryStore::get(&bed.store, GATEWAY, id);
             let filed = filed.expect("the lease is on file");
             (filed.lease.session_verdict, filed.untold)
         };
@@ -207,7 +252,7 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
         );
         given_up(&bed, &plain);
         let ended = a_completed(lease_of(&pinned).id, near);
-        lifecycle::completed(&bed.store, &hand, &ended).expect("the frame reads");
+        lifecycle::tests::completed(&bed.store, &hand, &ended).expect("the frame reads");
         let plain = bed.ask(sized(frame(5, 1_005), 1_000)).await;
         assert_eq!(
             picked(&plain),
@@ -225,7 +270,7 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
 async fn the_sweeps_task_takes_a_session_key_out_once_its_idle_time_ended() {
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     (rule.ttl_s, rule.sweep_s) = (1, 1);
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
@@ -275,7 +320,7 @@ async fn the_session_table_lists_a_worker_the_store_removed_until_it_returns() {
     };
     let pinned = picked(&bed.ask(keyed(1, 1_001)).await);
     assert_eq!(absent(&bed), 0, "every worker stands");
-    let row = bed.store.get(pinned).expect("the row");
+    let row = bed.reads.objects.read_row(pinned).expect("the row");
     let objects = &bed.reads.objects;
     let removed = objects.remove(&bed.store, pinned, row.revision);
     assert!(removed.is_some(), "the store took the worker out");
@@ -312,14 +357,14 @@ async fn a_keyed_session_keeps_its_worker_across_an_apply() {
     let mut bed = bed(Some(preset("manual", 1)), true, (1, 8), []);
     let at = bed.script.taken;
     let verdict = |bed: &Bed, answer: &proto::DecideAnswer| {
-        LeasesStore::get(&*bed.store, GATEWAY, LeaseId(lease_of(answer).id))
+        MemoryStore::get(&bed.store, GATEWAY, LeaseId(lease_of(answer).id))
             .expect("the lease is on file")
             .lease
             .session_verdict
     };
     // The key's value as its decision made it, read off the lease.
     let session = |bed: &Bed, answer: &proto::DecideAnswer| {
-        LeasesStore::get(&*bed.store, GATEWAY, LeaseId(lease_of(answer).id))
+        MemoryStore::get(&bed.store, GATEWAY, LeaseId(lease_of(answer).id))
             .expect("the lease is on file")
             .lease
             .session
@@ -402,7 +447,7 @@ async fn handed_on_at_the_cap(frame: impl Fn(u64) -> proto::DecideRequest) {
         service::controller::lifecycle::{self, tests::a_dispatched},
     };
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     rule.inflight_cap = 2;
     // The rule places a key on the worker with the fewest requests: a
@@ -411,7 +456,7 @@ async fn handed_on_at_the_cap(frame: impl Fn(u64) -> proto::DecideRequest) {
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
     let at = bed.script.taken;
     let verdict = |bed: &Bed, answer: &proto::DecideAnswer| {
-        LeasesStore::get(&*bed.store, GATEWAY, LeaseId(lease_of(answer).id))
+        MemoryStore::get(&bed.store, GATEWAY, LeaseId(lease_of(answer).id))
             .expect("the lease is on file")
             .lease
             .session_verdict
@@ -443,12 +488,8 @@ async fn handed_on_at_the_cap(frame: impl Fn(u64) -> proto::DecideRequest) {
     // One of the two ended: the key's next request is under the cap.
     let ended = LeaseId(lease_of(&third).id);
     let gone = ReleaseReason::ClientGone;
-    assert!(LeasesStore::released(
-        &*bed.store,
-        GATEWAY,
-        ended,
-        None,
-        gone
+    assert!(MemoryStore::released(
+        &bed.store, GATEWAY, ended, None, gone
     ));
     let fifth = bed.ask(frame(1_005)).await;
     assert_eq!(picked(&fifth), moved);
@@ -473,7 +514,7 @@ fn keys_counted(bed: &Bed) -> usize {
 async fn the_service_counts_a_keyed_request_under_any_rule_and_under_none() {
     let capped = {
         let mut document = PolicySpec::preset("manual").expect("a preset of this build");
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         rule.expect("the preset's rule").inflight_cap = 2;
         applied(&document)
     };
@@ -508,7 +549,7 @@ async fn the_service_counts_a_keyed_request_under_any_rule_and_under_none() {
 #[tokio::test]
 async fn the_service_places_a_new_key_by_the_keys_its_leases_count_under_no_cap() {
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = crate::document::Assignment::MinGroup;
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
     let (busy, others) = (bed.workers[0], [bed.workers[1], bed.workers[2]]);
@@ -530,7 +571,7 @@ async fn the_service_places_a_new_key_by_the_keys_its_leases_count_under_no_cap(
         assert_ne!(picked(&answer), busy, "key {key}");
         let ended = LeaseId(lease_of(&answer).id);
         let gone = ReleaseReason::ClientGone;
-        let store: &dyn LeasesStore = bed.store.as_ref();
+        let store: &MemoryStore = bed.store.as_ref();
         assert!(store.released(GATEWAY, ended, None, gone));
     }
     // The three keys of the first worker alone: each new key's count
@@ -546,7 +587,7 @@ async fn a_key_under_a_rule_with_no_cap_is_counted_until_its_lease_is_released()
     let answer = bed.ask(keyed(1, 1_001)).await;
     assert_eq!(keys_counted(&bed), 1);
     let ended = LeaseId(lease_of(&answer).id);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert!(store.released(GATEWAY, ended, None, ReleaseReason::ClientGone));
     assert_eq!(keys_counted(&bed), 0);
 }
@@ -564,7 +605,7 @@ async fn a_key_under_a_rule_with_no_cap_is_counted_until_its_dispatch_deadline()
     bed.script.steps.lock().push_back(Step::At(late));
     assert_eq!(bed.submit_at(frame(2, 1_002), GATEWAY, late), None);
     bed.answer().await;
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(GATEWAY), 1, "the late request's lease alone");
     assert_eq!(keys_counted(&bed), 0);
 }
@@ -583,7 +624,7 @@ async fn a_cap_a_new_document_sets_counts_the_requests_that_stood_before_it() {
     let ruled = |cap: Option<u16>, generation: u64| {
         let mut document = PolicySpec::preset("manual").expect("a preset of this build");
         document.generation = generation;
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the preset's rule");
         // A request placed again at the cap leaves the key's worker.
         rule.assignment = crate::document::Assignment::MinLoad;
@@ -623,7 +664,7 @@ async fn a_cap_a_new_document_sets_counts_the_requests_that_stood_before_it() {
     // Three of the key's requests on its pin, two from before the cap.
     let fourth = bed.ask(keyed(1, 1_004)).await;
     assert_ne!(picked(&fourth), owner);
-    let filed = LeasesStore::get(&*bed.store, GATEWAY, LeaseId(lease_of(&fourth).id));
+    let filed = MemoryStore::get(&bed.store, GATEWAY, LeaseId(lease_of(&fourth).id));
     let verdict = filed.expect("the lease is on file").lease.session_verdict;
     assert_eq!(verdict, SessionVerdict::Respill);
 }

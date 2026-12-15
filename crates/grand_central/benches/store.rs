@@ -18,8 +18,8 @@ use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use smg_grand_central::{
     engine::WorkerId,
     store::{
-        identity, GatewayId, HealthSink, MembershipChange, MemoryStore, Position, Registrant,
-        WorkerFacts, WorkerRow, WorkerStatus, WorkersStore,
+        identity, GatewayId, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts,
+        WorkerRow, WorkerStatus,
     },
 };
 
@@ -51,11 +51,12 @@ fn populated() -> (MemoryStore, Vec<WorkerId>) {
                 id,
                 facts,
                 status: WorkerStatus::Pending,
+                overloaded: false,
                 revision: 1,
                 admitted_at: now,
                 maker: Registrant::Control,
             };
-            let epoch = WorkersStore::epoch(&store) + 1;
+            let epoch = MemoryStore::epoch(&store) + 1;
             let registered = MembershipChange::Registered { id };
             store.follow(Position::default(), epoch, registered, Some(row));
             id
@@ -63,19 +64,18 @@ fn populated() -> (MemoryStore, Vec<WorkerId>) {
         .collect();
     // Each registration landed: the store's epoch counts the writes it took.
     assert_eq!(
-        WorkersStore::epoch(&store),
+        MemoryStore::epoch(&store),
         WORKERS,
         "a registration did not land"
     );
-    store.publish_now();
-    filled::filled(&store, &ids, "m");
+    filled::filled(&ids, "m");
     (store, ids)
 }
 
 fn health(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_store/health");
     let (store, ids) = populated();
-    let sink: &dyn HealthSink = &store;
+    let sink: &MemoryStore = &store;
     let gateway = GatewayId(1);
     let now = Instant::now();
     let mut turn = 0usize;
@@ -106,7 +106,7 @@ fn remove(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let (store, ids) = populated();
-                let sink: &dyn HealthSink = &store;
+                let sink: &MemoryStore = &store;
                 let now = Instant::now();
                 for id in &ids {
                     for gateway in [GatewayId(1), GatewayId(2)] {
@@ -114,13 +114,12 @@ fn remove(c: &mut Criterion) {
                     }
                 }
                 let id = ids[ids.len() / 2];
-                let epoch = WorkersStore::epoch(&store) + 1;
+                let epoch = MemoryStore::epoch(&store) + 1;
                 (store, id, epoch)
             },
             |(store, id, epoch)| {
                 let left = MembershipChange::Removed { id: black_box(id) };
                 store.follow(Position::default(), epoch, left, None);
-                store.publish_now();
                 // Returned, so criterion drops the store outside the timed section.
                 store
             },

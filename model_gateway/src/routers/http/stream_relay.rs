@@ -25,13 +25,14 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 
-use super::stream_failure::{
-    mark_head_success_recorded, note_sent, RelaySource, SentTail, UpstreamCut,
+use super::{
+    stream_failure::{mark_head_success_recorded, note_sent, RelaySource, SentTail, UpstreamCut},
+    usage::StreamUsageObserver,
 };
 use crate::routers::common::{
     placement::RequestEnd,
     sse::SSE_CHANNEL_BUFFER,
-    sse_rechunk::{NoopObserver, SseRechunker},
+    sse_rechunk::{FlushTimer, NoopObserver, SseRechunker},
     stream::GuardedStream,
 };
 
@@ -39,6 +40,10 @@ use crate::routers::common::{
 /// relay (the decode side ends at the `[DONE]` sentinel).
 pub(crate) struct ChunkStep {
     pub(crate) bytes: Bytes,
+    /// What follows `bytes`, in order, each sent as it is: a hook hands a
+    /// buffer it shares between its steps here instead of copying it into
+    /// `bytes`. Empty for a hook that shares none.
+    pub(crate) rest: Vec<Bytes>,
     pub(crate) last: bool,
 }
 
@@ -81,16 +86,11 @@ impl ChunkMode {
         matches!(self, Self::Rechunk(rechunker) if rechunker.stopped().is_some())
     }
 
-    /// Whether the re-chunker holds text an idle flush should release.
-    fn has_pending(&self) -> bool {
-        matches!(self, Self::Rechunk(rechunker) if rechunker.has_pending())
-    }
-
-    /// The re-chunker's idle flush; the timer is never armed without one.
-    fn idle_flush(&self) -> Duration {
-        match self {
-            Self::Rechunk(rechunker) => rechunker.policy().idle_flush,
-            Self::Plain | Self::Hook(_) => Duration::ZERO,
+    /// Arms `timer` for the text the re-chunker holds, or disarms it
+    /// (`sse_rechunk::FlushTimer`). Never armed without a re-chunker.
+    fn arm(&self, flush: &mut FlushTimer, timer: std::pin::Pin<&mut tokio::time::Sleep>) {
+        if let Self::Rechunk(rechunker) = self {
+            flush.arm(rechunker, timer);
         }
     }
 
@@ -129,6 +129,14 @@ pub(crate) struct Relay {
     pub(crate) headers: HeaderMap,
     /// How each chunk is read before it is sent.
     pub(crate) mode: ChunkMode,
+    /// Optional usage observer for successful SSE responses, for whoever
+    /// reads the stream's usage: the tenant's metrics, the request's end,
+    /// or both ([`StreamUsageObserver::for_readers`]). One scan reads the
+    /// stream, and a good end states the tokens it reported ahead of its
+    /// report. Where the gateway asked the worker for the stream's usage
+    /// frame, the client reads each chunk as the observer answers it: less
+    /// that frame ([`StreamUsageObserver::read`]).
+    pub(crate) usage: Option<StreamUsageObserver>,
 }
 
 /// Relay `stream` to the client as the response's body. A closed breaker
@@ -148,6 +156,7 @@ where
         end,
         mut headers,
         mut mode,
+        usage,
     } = relay;
     // The relay may change an SSE body's length: re-chunking re-slices it,
     // a decode-side hook re-encodes it, and a cut after a successful head
@@ -201,6 +210,7 @@ where
         drop(end);
         RequestEnd::default()
     };
+    let mut usage = if good_head { usage } else { None };
 
     // The relay runs under the request's span, so a failure after
     // the head went out is logged with the request's id.
@@ -217,10 +227,12 @@ where
             // written on a frame boundary.
             let mut relayed: u64 = 0;
             let mut sent_tail = SentTail::default();
-            // One timer, reset per chunk, instead of a fresh sleep per token.
-            let idle_flush = mode.idle_flush();
-            let idle = tokio::time::sleep(idle_flush);
-            tokio::pin!(idle);
+            // One timer, re-armed as the held text changes, instead of a
+            // fresh sleep per token (the policy's `FlushTiming` says from
+            // when it counts).
+            let mut flush = FlushTimer::default();
+            let timer = tokio::time::sleep(Duration::ZERO);
+            tokio::pin!(timer);
             // One wait for the client's leaving, kept across the chunks: a
             // `closed()` built per `select!` round registers a waiter on the
             // channel and drops it on every chunk; kept, it registers once.
@@ -229,31 +241,56 @@ where
             // The success a closed breaker is owed at the stream's end,
             // unless the worker cuts the stream: the cut is then its sample.
             let mut owes_success = sampled_at_end;
+            let mut ended_cleanly = false;
             loop {
                 tokio::select! {
                     chunk = stream.next() => {
-                        if let ChunkMode::Rechunk(_) = mode {
-                            idle.as_mut().reset(tokio::time::Instant::now() + idle_flush);
-                        }
                         match chunk {
                             // An empty upstream chunk must not become an empty
-                            // h2 DATA frame toward the client.
-                            Some(Ok(bytes)) if bytes.is_empty() => {}
-                            Some(Ok(bytes)) => {
-                                let (bytes, last) = match &mut mode {
-                                    ChunkMode::Plain => (bytes, false),
-                                    ChunkMode::Rechunk(rechunker) => (rechunker.feed(bytes), false),
+                            // h2 DATA frame toward the client. It still
+                            // restarts an idle wait, as every chunk does; a
+                            // deadline is not moved by it.
+                            Some(Ok(bytes)) if bytes.is_empty() => {
+                                mode.arm(&mut flush, timer.as_mut());
+                            }
+                            Some(Ok(mut bytes)) => {
+                                if upstream_sse {
+                                    if let Some(observer) = usage.as_mut() {
+                                        // Nothing of the chunk is the client's
+                                        // yet: a usage frame the observer
+                                        // keeps, or an event still open.
+                                        let Some(read) = observer.read(bytes) else {
+                                            mode.arm(&mut flush, timer.as_mut());
+                                            continue;
+                                        };
+                                        bytes = read;
+                                    }
+                                }
+                                let (bytes, rest, last) = match &mut mode {
+                                    ChunkMode::Plain => (bytes, Vec::new(), false),
+                                    ChunkMode::Rechunk(rechunker) => {
+                                        (rechunker.feed(bytes), Vec::new(), false)
+                                    }
                                     ChunkMode::Hook(hook) => {
                                         let step = hook.step(bytes);
-                                        (step.bytes, step.last)
+                                        (step.bytes, step.rest, step.last)
                                     }
                                 };
-                                if !bytes.is_empty() {
+                                mode.arm(&mut flush, timer.as_mut());
+                                let mut client_left = false;
+                                for bytes in std::iter::once(bytes).chain(rest) {
+                                    if bytes.is_empty() {
+                                        continue;
+                                    }
                                     relayed += bytes.len() as u64;
                                     note_sent(&mut sent_tail, &bytes);
                                     if tx.send(Ok(bytes)).await.is_err() {
+                                        client_left = true;
                                         break;
                                     }
+                                }
+                                if client_left {
+                                    break;
                                 }
                                 // The hook ended the stream (the decode side's
                                 // sentinel), or the observer did: its error
@@ -261,13 +298,22 @@ where
                                 // the upstream cancels the engine's work.
                                 if last || mode.stopped() {
                                     if last {
+                                        // The answer's tokens, ahead of
+                                        // its good end's report.
+                                        if let Some(observer) = &usage {
+                                            observer.state(&end);
+                                        }
                                         end.report(status.as_u16(), || true);
                                     }
+                                    ended_cleanly = last && !mode.stopped();
                                     break;
                                 }
                             }
                             Some(Err(e)) => {
-                                let tail = mode.finish();
+                                let mut tail = mode.finish();
+                                if let Some(observer) = usage.as_mut() {
+                                    tail = observer.behind(tail);
+                                }
                                 if !tail.is_empty() {
                                     note_sent(&mut sent_tail, &tail);
                                     let _ = tx.send(Ok(tail)).await;
@@ -308,23 +354,30 @@ where
                                 break;
                             }
                             None => {
-                                let tail = mode.finish();
-                                if !tail.is_empty() {
-                                    let _ = tx.send(Ok(tail)).await;
+                                let mut tail = mode.finish();
+                                // The answer's tokens, ahead of its good
+                                // end's report, and what the observer holds
+                                // of an event the worker left open.
+                                if let Some(observer) = usage.as_mut() {
+                                    observer.state(&end);
+                                    tail = observer.behind(tail);
                                 }
+                                let tail_sent =
+                                    tail.is_empty() || tx.send(Ok(tail)).await.is_ok();
                                 end.report(status.as_u16(), || true);
+                                ended_cleanly = tail_sent && !mode.stopped();
                                 break;
                             }
                         }
                     },
-                    () = &mut idle, if mode.has_pending() => {
-                        idle.as_mut().reset(tokio::time::Instant::now() + idle_flush);
+                    () = &mut timer, if flush.armed() => {
                         if let ChunkMode::Rechunk(rechunker) = &mut mode {
-                            let tail = rechunker.flush_pending();
+                            let tail = rechunker.flush_due();
                             if !tail.is_empty() && tx.send(Ok(tail)).await.is_err() {
                                 break;
                             }
                         }
+                        mode.arm(&mut flush, timer.as_mut());
                         if mode.stopped() {
                             break;
                         }
@@ -334,6 +387,13 @@ where
                     // closing the upstream connection and letting the
                     // engine abort generation.
                     () = &mut client_gone => break,
+                }
+            }
+            if let Some(observer) = usage {
+                if ended_cleanly {
+                    observer.finish_clean();
+                } else {
+                    observer.finish_interrupted();
                 }
             }
             // The closed breaker's one sample of a stream the worker did

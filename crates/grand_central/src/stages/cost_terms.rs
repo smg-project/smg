@@ -172,6 +172,22 @@ impl Coefficients {
         }
         Some(sum)
     }
+
+    /// The report's terms summed for a reader that keeps a sum of many
+    /// rows, off a request's road ([`Self::add_report`], every optional
+    /// value asked): `None` where the report lacks a value a term names.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn report_sum(&self, row: &LoadRow) -> Option<f64> {
+        let lacks_resident = self.resident_tokens != 0.0 && !row.resident_counted;
+        // A queue reported by depth alone gives no count of its tokens.
+        let lacks_waiting = self.waiting_uncached_tokens != 0.0
+            && row.waiting_uncached_tokens == 0
+            && row.queued != 0;
+        if lacks_resident || lacks_waiting {
+            return None;
+        }
+        self.add_report::<true, true, true>(0.0, row, false)
+    }
 }
 
 #[cfg(test)]

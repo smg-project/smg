@@ -133,13 +133,6 @@ pub(crate) fn isolated<F: Future>(work: F) -> impl Future<Output = Result<F::Out
         .map(|caught| caught.map_err(|payload| Panicked::from_payload(payload.as_ref())))
 }
 
-/// [`isolated`] for a reading that does not await: `work` run with its
-/// panic caught.
-pub(crate) fn isolated_sync<T>(work: impl FnOnce() -> T) -> Result<T, Panicked> {
-    std::panic::catch_unwind(AssertUnwindSafe(work))
-        .map_err(|payload| Panicked::from_payload(payload.as_ref()))
-}
-
 /// The text of a panic's payload: the `&str` or `String` a panic carries,
 /// or a word for a payload of another type.
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {

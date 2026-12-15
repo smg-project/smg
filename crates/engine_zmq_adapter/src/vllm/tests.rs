@@ -112,83 +112,48 @@ async fn generate_e2e_translates_and_streams_vllm_proto() {
     engine_task.await.unwrap();
 }
 
-/// The sampled token also ranks first — the common case under greedy or
-/// low-temperature decoding. The engine repeats it in the ranked columns,
-/// so the shaped list must carry it once and still return `k` candidates.
 #[test]
-fn shape_top_logprobs_dedups_sampled_token_at_rank_one() {
-    let entries = vec![
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 20,
-            logprob: -0.3,
-            rank: 2,
-        },
-    ];
-    assert_eq!(
-        shape_top_logprobs(&entries, 2),
-        vllm::TopLogProbs {
-            values: vec![-0.1, -0.3],
-            token_ids: vec![10, 20],
-        }
-    );
-    assert_eq!(
-        shape_top_logprobs(&entries, 1),
-        vllm::TopLogProbs {
-            values: vec![-0.1],
-            token_ids: vec![10],
-        }
-    );
+fn output_logprobs_keep_each_returned_rank_once() {
+    // (requested ranks, the sample's rank, ranks the engine filled)
+    for (count, sample_rank, filled) in [
+        (0, 1, 0),
+        (1, 1, 1),
+        (1, 5, 1),
+        (5, 3, 5),
+        (5, 5, 5),
+        (5, 6, 5),
+        (20, 21, 20),
+        (2, 1, 1),
+        (5, 2, 3),
+        (3, 4, 2),
+    ] {
+        let entries: Vec<_> = std::iter::once(sample_rank)
+            .chain(1..=filled)
+            .map(|rank| TokenLogprob {
+                token_id: rank * 10,
+                logprob: -(rank as f32),
+                rank,
+            })
+            .collect();
+        let row = shape_output_top_logprobs(&entries, count as usize);
+        let ranks: Vec<_> = (1..=filled).collect();
+        assert_eq!(
+            row.token_ids,
+            ranks.iter().map(|rank| rank * 10).collect::<Vec<_>>(),
+            "count={count}, sample={sample_rank}, filled={filled}"
+        );
+        assert_eq!(
+            row.values,
+            ranks.iter().map(|&rank| -(rank as f32)).collect::<Vec<_>>()
+        );
+    }
 }
 
-/// A sampled token outside the top-k leads the list and the ranked
-/// candidates follow in order, truncated to the requested count.
-#[test]
-fn shape_top_logprobs_keeps_sampled_token_outside_top_k() {
-    let entries = vec![
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.5,
-            rank: 5,
-        },
-        TokenLogprob {
-            token_id: 20,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 30,
-            logprob: -0.3,
-            rank: 2,
-        },
-    ];
-    assert_eq!(
-        shape_top_logprobs(&entries, 2),
-        vllm::TopLogProbs {
-            values: vec![-0.5, -0.1],
-            token_ids: vec![10, 20],
-        }
-    );
-}
-
-/// With `logprobs=k`, each position's ranked candidates are shaped into
-/// `top_logprobs`, taking the sampled entry plus the leading candidates up
-/// to the requested count (matching the gRPC servicer's `islice` behaviour).
 #[tokio::test]
-async fn generate_shapes_top_logprobs_to_requested_count() {
+async fn generate_keeps_all_requested_logprobs_beside_an_outside_sample() {
     let (client, engine, _dir) = connected_pair(RuntimeType::Vllm).await;
 
-    // One position with the sampled token (actual vocab rank) first, then
-    // the engine's ranked candidates. The wire carries `k + 1` entries.
+    // EngineCore sends the sample before the ranks. The response has separate columns.
     let position = PositionLogprobs {
         entries: vec![
             TokenLogprob {
@@ -258,11 +223,9 @@ async fn generate_shapes_top_logprobs_to_requested_count() {
     };
     let mut stream = client.generate_vllm(req).await.expect("generate");
 
-    // The requested count is 2, so `top_logprobs` keeps the sampled entry
-    // plus the leading candidate (the third entry is dropped).
     let expected_top = vec![vllm::TopLogProbs {
-        values: vec![-0.5, -0.1],
-        token_ids: vec![10, 20],
+        values: vec![-0.1, -0.3],
+        token_ids: vec![20, 30],
     }];
 
     // The finish tick carried a token, so the delta streams as a chunk.
@@ -1724,7 +1687,7 @@ fn fan_out_splits_n_into_single_sample_requests() {
     req.request_id = "r1".to_string();
     req.cache_salt = Some("tenant-a".to_string());
 
-    let subs = fan_out_requests(req);
+    let subs: Vec<_> = fan_out_requests(req).collect();
     assert_eq!(subs.len(), 3);
     let rids: Vec<&str> = subs.iter().map(|sub| sub.request_id.as_str()).collect();
     assert_eq!(rids, vec!["r1-0", "r1-1", "r1-2"]);
@@ -1746,16 +1709,17 @@ fn fan_out_splits_n_into_single_sample_requests() {
     }
 
     // No explicit seed: every sub keeps None.
-    let subs = fan_out_requests(tokenized_req(vllm::SamplingParams {
+    let subs: Vec<_> = fan_out_requests(tokenized_req(vllm::SamplingParams {
         n: 2,
         ..Default::default()
-    }));
+    }))
+    .collect();
     assert!(subs
         .iter()
         .all(|sub| sub.sampling_params.as_ref().unwrap().seed.is_none()));
 
     // n<=1 passes through untouched (rid keeps its original form).
-    let single = fan_out_requests(tokenized_req(vllm::SamplingParams::default()));
+    let single: Vec<_> = fan_out_requests(tokenized_req(vllm::SamplingParams::default())).collect();
     assert_eq!(single.len(), 1);
     assert_eq!(single[0].request_id, "r1");
 }
@@ -1779,7 +1743,7 @@ fn fan_out_seeds_reach_the_engine_unsigned() {
         seed: Some(-2),
         ..Default::default()
     }));
-    let seeds: Vec<Option<i64>> = subs.into_iter().map(engine_seed).collect();
+    let seeds: Vec<Option<i64>> = subs.map(engine_seed).collect();
     assert_eq!(seeds, vec![Some(4_294_967_294), Some(4_294_967_295)]);
 
     let single = tokenized_req(vllm::SamplingParams {
@@ -2046,8 +2010,8 @@ fn translate_rejects_sampling_the_engine_would_refuse() {
     }
 }
 
-/// This wire's engine names no cause: an `Error` finish on a constrained
-/// request is as often a decode side's failed KV load (the request
+/// An `Error` finish that names no cause on a constrained request is as
+/// often a decode side's failed KV load (the request
 /// carries `kv_transfer_params`) as a grammar rejection, and an `Abort` the
 /// frontend did not ask for is a pause or a shutdown. Both keep the shape
 /// they have on every request: the `Error` is the engine's own report (the
@@ -2150,6 +2114,100 @@ async fn an_error_or_abort_finish_of_a_constrained_request_keeps_the_engines_own
                     other => panic!("{rid}: expected a Complete, got {other:?}"),
                 }
             }
+        }
+    }
+    engine_task.await.unwrap();
+}
+
+/// A vLLM release from 0.33 on names the cause of an `Error` finish: its
+/// `validation_error` is the engine's own validation refusing the request,
+/// which ends it as the caller's error with the engine's own words, on a
+/// constrained request and an unconstrained one alike, and never as a
+/// constraint failure. Another cause keeps the engine's own report.
+#[tokio::test]
+async fn the_engines_validation_error_fails_the_request_as_the_callers_error() {
+    use smg_grpc_client::is_constraint_failure;
+
+    let (client, engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+    // (rid, the cause's code, constrained, the caller's error)
+    let cases = [
+        ("r1", "validation_error", true, true),
+        ("r2", "engine_paused", true, false),
+        ("r3", "validation_error", false, true),
+    ];
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "engine task ends after responding"
+    )]
+    let engine_task = tokio::spawn(async move {
+        let (mut input, mut output) = engine.split();
+        for (rid, code, _, _) in cases {
+            let request = loop {
+                match input.recv().await.unwrap() {
+                    EngineInbound::Add(request) => break request,
+                    // A dropped stream's abort of a request the engine
+                    // already finished.
+                    EngineInbound::Abort(_) => continue,
+                    other => panic!("expected Add, got {other:?}"),
+                }
+            };
+            assert_eq!(request.request_id, rid);
+            let mut reply = batch(rid, 10, None, Some(EngineCoreFinishReason::Error));
+            let EngineCoreOutputs::RequestBatch(outputs) = &mut reply else {
+                panic!("a request batch");
+            };
+            outputs.outputs[0].error = Some(Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "code": code,
+                    "message": "the schema does not compile",
+                }))
+                .unwrap(),
+            ));
+            output.send_outputs(&reply).await.unwrap();
+        }
+        // Keep the peer alive until the frontend has consumed the replies.
+        (input, output)
+    });
+
+    for (rid, _, constrained, the_callers_error) in cases {
+        let req = vllm::GenerateRequest {
+            request_id: rid.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 2, 3],
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(8),
+                constraint: constrained.then(|| {
+                    vllm::sampling_params::Constraint::JsonSchema(
+                        r#"{"type":"object"}"#.to_string(),
+                    )
+                }),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        let mut stream = client.generate_vllm(req).await.expect("generate");
+        let error = stream.next().await.expect("an item").expect_err("an error");
+        assert!(!is_constraint_failure(&error), "{rid}: {error}");
+        if the_callers_error {
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{rid}");
+            assert_eq!(
+                error.message(),
+                "the schema does not compile",
+                "{rid}: the engine's own words"
+            );
+        } else {
+            assert_eq!(error.code(), tonic::Code::Internal, "{rid}");
+            assert_eq!(
+                error.message(),
+                "engine finished the request with an error (see engine logs)",
+                "{rid}: the engine's own report, word for word"
+            );
         }
     }
     engine_task.await.unwrap();

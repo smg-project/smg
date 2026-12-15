@@ -1,20 +1,13 @@
-//! Shared helpers and state tracking for Regular Responses
-//!
-//! This module contains common utilities used by both streaming and non-streaming paths:
-//! - ToolLoopState for tracking multi-turn tool calling
-//! - Helper functions for tool preparation and extraction
-//! - MCP metadata builders
-//!
-//! A request's history is loaded by the shared
+//! Streaming and non-streaming Responses tool loops use the same history loader,
 //! [`crate::routers::grpc::common::responses::load_history`].
 
 use axum::http;
 use openai_protocol::{
-    chat::ChatCompletionRequest,
+    chat::{ChatCompletionRequest, ChatCompletionResponse},
     common::{Tool, ToolChoice, ToolChoiceValue, ToolReference, Usage},
     responses::{
-        self, ResponseInput, ResponseInputOutputItem, ResponseOutputItem, ResponseUsage,
-        ResponsesRequest,
+        self, ResponseInput, ResponseInputOutputItem, ResponseOutputItem, ResponseReasoningContent,
+        ResponseUsage, ResponsesRequest,
     },
 };
 use serde_json::{json, Value};
@@ -30,45 +23,37 @@ use crate::{
             mcp_utils::prepare_hosted_dispatch_args,
             openai_bridge::{self, ResponseFormat},
         },
-        grpc::common::responses::{
-            history::current_input_items,
-            tool_call_limit,
-            utils::{add_model_call_usage, resolve_function_identity, tool_call_overflow},
+        grpc::{
+            common::responses::{
+                history::current_input_items,
+                streaming::OutputItemKind,
+                tool_call_limit,
+                utils::{add_model_call_usage, resolve_function_identity, tool_call_overflow},
+            },
+            context::SharedComponents,
+            regular::stages::reading,
         },
     },
 };
 
-// ============================================================================
-// Tool Loop State
-// ============================================================================
-
-/// State for tracking multi-turn tool calling loop
-///
-/// The state holds no copy of the request: the loop owns its request and
-/// rebuilds it in place each iteration ([`build_next_request`]), so the input
-/// the loop started from (the request's history loaded, a stored turn's tool
-/// calls and outputs in front of the calls this loop executes) is carried by
-/// the request itself and copied by no iteration.
+/// The loop owns the request and its tool definitions. [`build_next_request`] moves pending
+/// input items from this state without keeping a second copy of the request.
 #[derive(Default)]
 pub(super) struct ToolLoopState {
     pub iteration: usize,
     pub total_calls: usize,
     pub usage: Option<ResponseUsage>,
-    /// The calls this loop executed since its request was last built, each
-    /// with its output, in order: the next build moves them into the request
-    /// behind the items it already carries.
+    /// Calls and outputs since the last build, in execution order.
     pub calls_to_carry: Vec<ResponseInputOutputItem>,
     pub mcp_call_items: Vec<ResponseOutputItem>,
-    /// The request's `max_tool_calls` is spent: the next generation is the
-    /// response's final turn, made with the server tools withheld so the
-    /// model answers on the results it has, and its answer ends the loop
-    /// whatever it holds (a server call made anyway stays hidden and does
-    /// not run).
+    /// If a batch exceeds the remaining `max_tool_calls` budget and the loop continues,
+    /// the next answer ends it. Hide any server calls on that turn and never run them.
     pub final_turn: bool,
+    turn_thought: Option<String>,
+    /// Cache the key, including absence, on the first nonempty thought.
+    thought_key: Option<Option<&'static str>>,
 }
 
-/// Per-request parameters for chat pipeline execution.
-/// Bundles values that are always threaded together through the regular responses call chain.
 pub(super) struct ResponsesCallContext {
     pub headers: Option<http::HeaderMap>,
     pub model_id: String,
@@ -82,8 +67,22 @@ impl ToolLoopState {
         add_model_call_usage(&mut self.usage, usage);
     }
 
-    /// `tools` are the request's own tool definitions, read for the call's
-    /// namespace; the loop's request carries them, so the state keeps no copy.
+    /// Keep a thought for the turn's first [`Self::record_call`] only if the model has a
+    /// `Format::thought_key_beside_calls` key. Empty or absent thoughts skip lookup.
+    /// Move owned text and copy borrowed text only when keeping it. Drop unused thoughts
+    /// at the next turn.
+    pub fn keep_turn_thought(
+        &mut self,
+        thought: Option<impl AsRef<str> + Into<String>>,
+        key: impl FnOnce() -> Option<&'static str>,
+    ) {
+        self.turn_thought = thought
+            .filter(|thought| !thought.as_ref().is_empty())
+            .filter(|_| self.thought_key.get_or_insert_with(key).is_some())
+            .map(Into::into);
+    }
+
+    /// Use the request's tools for the namespace and format `output_item` per `response_format`.
     pub fn record_call(
         &mut self,
         tools: Option<&[responses::ResponseTool]>,
@@ -93,7 +92,19 @@ impl ToolLoopState {
         output_str: String,
         output_item: ResponseOutputItem,
     ) {
-        // Add function_tool_call item with both arguments and output
+        // A retained thought must precede the first call so chat conversion joins both in one
+        // assistant turn. Only the next request reads this reasoning item from the carry.
+        // The stored response gets the turn's reasoning from its output.
+        if let Some(thought) = self.turn_thought.take() {
+            self.calls_to_carry
+                .push(ResponseInputOutputItem::new_reasoning(
+                    OutputItemKind::Reasoning.new_id(),
+                    Vec::new(),
+                    vec![ResponseReasoningContent::ReasoningText { text: thought }],
+                    None,
+                ));
+        }
+
         let id = call_id.clone();
         let (name, namespace) = resolve_function_identity(tools, &tool_name);
         self.calls_to_carry
@@ -108,31 +119,18 @@ impl ToolLoopState {
                 status: Some("completed".to_string()),
             });
 
-        // Add transformed output item (respects tool's response_format)
         self.mcp_call_items.push(output_item);
     }
 }
 
-// ============================================================================
-// Tool Preparation and Extraction
-// ============================================================================
-
-/// Set tool_choice based on iteration (the MCP tools join the request's tools
-/// where the chat request is built: `conversions::responses_to_chat_with_mcp_tools`).
-/// The final turn allows the request's own tools only, the ones
-/// `is_server_tool` does not name: the prompt renders the allowed tools, so
-/// the model is offered no server tool, while the response is read against
-/// the whole list as on every turn. A legacy streaming parser takes a call to
-/// a tool outside that list for text, so a list without the server tools
-/// would leave a repeated server call's markup in the message.
+/// The final turn takes precedence. Exclude `is_server_tool` matches from the prompt so the
+/// model can answer from prior results. Parse against the full list to recognize server calls.
+/// Otherwise use the caller's choice or `auto` on the first turn, then `auto` to avoid loops.
 pub(super) fn prepare_tool_choice(
     chat_request: &mut ChatCompletionRequest,
     state: &ToolLoopState,
     is_server_tool: impl Fn(&str) -> bool,
 ) {
-    // Set tool_choice based on iteration
-    // - Iteration 0: Use user's tool_choice or default to auto
-    // - Iteration 1+: Always use auto to avoid infinite loops
     chat_request.tool_choice = if state.final_turn {
         Some(ToolChoice::AllowedTools {
             tool_type: "allowed_tools".to_string(),
@@ -158,7 +156,6 @@ pub(super) fn prepare_tool_choice(
     };
 }
 
-/// Tool call extracted from a ChatCompletionResponse
 #[derive(Debug, Clone)]
 pub(super) struct ExtractedToolCall {
     pub call_id: String,
@@ -166,12 +163,20 @@ pub(super) struct ExtractedToolCall {
     pub arguments: String,
 }
 
-/// One iteration's extracted tool calls, traced and split into the MCP
-/// calls (those the session exposes) and the function calls, the MCP calls
-/// capped to the request's remaining allowance (see
-/// [`apply_mcp_tool_call_limit`], whose verdict comes with them). The traces
-/// log under this module's target; `streaming` tells the two loops' lines
-/// apart.
+impl ExtractedToolCall {
+    /// Missing arguments default to an empty object.
+    fn new(call_id: String, name: String, arguments: Option<String>) -> Self {
+        Self {
+            call_id,
+            name,
+            arguments: arguments.unwrap_or_else(|| "{}".to_string()),
+        }
+    }
+}
+
+/// Return the session's exposed MCP calls up to the remaining allowance, the other function
+/// calls and the [`apply_mcp_tool_call_limit`] verdict. `streaming` distinguishes the loops
+/// in this module's traces.
 pub(super) fn partition_tool_calls(
     tool_calls: Vec<ExtractedToolCall>,
     session: &McpToolSession,
@@ -190,7 +195,6 @@ pub(super) fn partition_tool_calls(
         tool_calls.len()
     );
 
-    // Separate MCP and function tool calls using session-exposed names.
     let (mut mcp_tool_calls, function_tool_calls): (Vec<ExtractedToolCall>, Vec<_>) = tool_calls
         .into_iter()
         .partition(|tc| session.has_exposed_tool(tc.name.as_str()));
@@ -202,18 +206,14 @@ pub(super) fn partition_tool_calls(
         function_tool_calls.len()
     );
 
-    // Only execute calls that fit; preserve their results before ending
-    // the response when this batch exceeds the remaining allowance.
     let tool_call_limit =
         apply_mcp_tool_call_limit(&mut mcp_tool_calls, state.total_calls, max_tool_calls);
     (mcp_tool_calls, function_tool_calls, tool_call_limit)
 }
 
-/// Keep the prefix of MCP calls that fits the remaining request budget.
-///
-/// A batch that fits may continue to a final model answer. An overflowing
-/// batch executes its permitted prefix, then stops normally for a user cap
-/// or fails for the internal safety cap. A user cap wins when both are equal.
+/// A batch that fits may continue to a final answer. On overflow, execute the permitted
+/// prefix and preserve its results. The user cap allows normal completion and wins ties.
+/// Overflow of the internal safety cap fails the response when that cap takes precedence.
 fn apply_mcp_tool_call_limit(
     calls: &mut Vec<ExtractedToolCall>,
     total_calls: usize,
@@ -232,10 +232,8 @@ fn apply_mcp_tool_call_limit(
     Some(limit)
 }
 
-/// Whether a server call among `calls` has arguments that are not JSON. A
-/// parser can report a call's name before its arguments, so a call whose
-/// output was cut short or failed to parse arrives without them. Like the
-/// calls of a truncated or failed generation, it must not be dispatched.
+/// A parser may report a server call's name before its arguments. Invalid JSON can signal a
+/// truncated or malformed call. As with failed or truncated generations, do not dispatch the call.
 pub(super) fn has_unfinished_mcp_call(
     calls: &[ExtractedToolCall],
     session: &McpToolSession<'_>,
@@ -246,28 +244,24 @@ pub(super) fn has_unfinished_mcp_call(
     })
 }
 
-/// Extract all tool calls from chat response (for parallel tool call support)
+/// Include parallel calls from the first choice only.
 pub(super) fn extract_all_tool_calls_from_chat(
-    response: &openai_protocol::chat::ChatCompletionResponse,
+    response: &ChatCompletionResponse,
 ) -> Vec<ExtractedToolCall> {
-    // Check if response has choices with tool calls
     let Some(choice) = response.choices.first() else {
         return Vec::new();
     };
     let message = &choice.message;
 
-    // Look for tool_calls in the message
     if let Some(tool_calls) = &message.tool_calls {
         tool_calls
             .iter()
-            .map(|tool_call| ExtractedToolCall {
-                call_id: tool_call.id.clone(),
-                name: tool_call.function.name.clone(),
-                arguments: tool_call
-                    .function
-                    .arguments
-                    .clone()
-                    .unwrap_or_else(|| "{}".to_string()),
+            .map(|tool_call| {
+                ExtractedToolCall::new(
+                    tool_call.id.clone(),
+                    tool_call.function.name.clone(),
+                    tool_call.function.arguments.clone(),
+                )
             })
             .collect()
     } else {
@@ -275,11 +269,29 @@ pub(super) fn extract_all_tool_calls_from_chat(
     }
 }
 
-/// The model's argument payload as the object the hosted-tool merge needs,
-/// with the request's hosted-tool config and user merged in. A scalar, an
-/// array or null becomes an empty object first, so caller-declared config is
-/// applied instead of silently dropped (`apply_hosted_tool_overrides` is a
-/// no-op on anything but an object).
+/// Move the first choice's calls without copying when the answer is no longer needed.
+pub(super) fn take_all_tool_calls_from_chat(
+    response: ChatCompletionResponse,
+) -> Vec<ExtractedToolCall> {
+    response
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| choice.message.tool_calls)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|tool_call| {
+            ExtractedToolCall::new(
+                tool_call.id,
+                tool_call.function.name,
+                tool_call.function.arguments,
+            )
+        })
+        .collect()
+}
+
+/// Hosted tool overrides need an object. Start with `{}` for non-objects or invalid JSON
+/// so the request's hosted configuration and user can still apply.
 pub(super) fn dispatch_arguments(
     response_format: ResponseFormat,
     request: &ResponsesRequest,
@@ -298,9 +310,7 @@ pub(super) fn dispatch_arguments(
     arguments
 }
 
-/// An executed MCP call's metrics and its place in the loop's history;
-/// `request` is the loop's current request (its model labels the metrics, its
-/// tools name the call's namespace).
+/// Use the loop's current request for the model label and tool namespace.
 pub(super) fn record_mcp_call(
     state: &mut ToolLoopState,
     request: &ResponsesRequest,
@@ -330,16 +340,21 @@ pub(super) fn record_mcp_call(
     );
 }
 
+/// Use the same `Format::thought_key_beside_calls` table as the chat stages.
+pub(super) fn thought_key_beside_calls(
+    components: &SharedComponents,
+    params: &ResponsesCallContext,
+    model: &str,
+) -> Option<&'static str> {
+    reading::thought_key_beside_calls(components, &params.model_id, model)
+}
+
 pub(super) fn convert_mcp_tools_to_chat_tools(session: &McpToolSession<'_>) -> Vec<Tool> {
     openai_bridge::chat_function_tools(session)
 }
 
-/// Build next request with updated conversation history: the input the loop
-/// started from, then every call this loop executed with its output. The
-/// items the request already carries are moved into the next request as they
-/// are (the loaded input is turned into items once, on the first build) and
-/// the calls recorded since the last build are moved in behind them: no
-/// iteration copies the base input or the calls before it.
+/// Convert loaded input to items once. Move history, including stored calls and outputs,
+/// ahead of newly recorded calls and their outputs without copying prior turns.
 pub(super) fn build_next_request(
     state: &mut ToolLoopState,
     current_request: ResponsesRequest,
@@ -347,7 +362,6 @@ pub(super) fn build_next_request(
     let mut input_items = current_input_items(current_request.input);
     input_items.append(&mut state.calls_to_carry);
 
-    // Build new request for next iteration, moving fields from old request to avoid cloning
     ResponsesRequest {
         input: ResponseInput::Items(input_items),
         model: current_request.model,
@@ -377,10 +391,8 @@ pub(super) fn build_next_request(
         frequency_penalty: current_request.frequency_penalty,
         presence_penalty: current_request.presence_penalty,
         stop: current_request.stop,
-        // Responses API top-level fields (P2): propagate per-request knobs so
-        // multi-turn tool-loop continuations keep the same prompt template,
-        // cache key, safety identifier, streaming options, and context-
-        // management config as the original request.
+        // Keep the original prompt, cache settings, safety identifier, streaming options
+        // and context management across tool turns.
         prompt: current_request.prompt,
         prompt_cache_key: current_request.prompt_cache_key,
         prompt_cache_retention: current_request.prompt_cache_retention,

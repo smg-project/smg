@@ -488,6 +488,172 @@ async fn scheduler_stats_surface_as_load_signal() {
     assert_eq!(load.num_waiting, 5);
 }
 
+/// A load report and a transfer sample are kept under the index of an
+/// engine the client holds, never under an index no engine holds.
+#[tokio::test]
+async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
+    let (client, mut engine, _ns) = connect().await;
+    client.keep_kv_transfer();
+    let mut stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine.recv_request().await.unwrap();
+
+    let report = |engine_index: u32, running: u64| RequestBatchOutputs {
+        engine_index,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: running,
+            ..Default::default()
+        }),
+        kv_transfer: Some(Box::new(
+            KvTransferStats::default().with_samples("transfer_duration", vec![0.1]),
+        )),
+        ..Default::default()
+    };
+    // The client holds the engine of index 0 alone. The chunk of request
+    // "r" follows the report on the same socket, so once the stream yields
+    // it the report before it was read.
+    let stray = EngineCoreOutputs::RequestBatch(report(1, 9));
+    let chunk = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        outputs: vec![EngineCoreOutput {
+            request_id: "r".into(),
+            new_token_ids: vec![7],
+            ..Default::default()
+        }],
+        ..report(0, 3)
+    });
+    for outputs in [stray, chunk] {
+        engine
+            .send_output(vec![Bytes::from(encode_msgpack(&outputs).unwrap())])
+            .await
+            .unwrap();
+    }
+    let chunk = stream.next().await.expect("mid-stream chunk").unwrap();
+    assert!(!chunk.finished());
+
+    assert_eq!(client.engine_load(0).map(|load| load.num_running), Some(3));
+    assert!(
+        client.engine_load(1).is_none(),
+        "a report under index 1 kept"
+    );
+    let taken: Vec<u32> = client
+        .take_kv_transfer()
+        .into_iter()
+        .map(|(engine_index, _)| engine_index)
+        .collect();
+    assert_eq!(taken, [0]);
+}
+
+/// A load reader that handed the client a signal is told of every write it
+/// reads: the dispatch, a stats-only step report (no output any request
+/// stream would see) and the release of a dropped request.
+#[tokio::test]
+async fn a_load_signal_is_told_of_dispatches_step_reports_and_releases() {
+    let (client, mut engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    let told = |seen: u64| {
+        let signal = signal.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), signal.changed(seen))
+                .await
+                .expect("the signal is told");
+        }
+    };
+
+    let seen = signal.version();
+    let stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(signal.version() > seen, "the dispatch is told");
+    engine.recv_request().await.unwrap();
+
+    let seen = signal.version();
+    let step = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            num_waiting_reqs: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&step).unwrap())])
+        .await
+        .unwrap();
+    told(seen).await;
+    assert_eq!(client.engine_load(0).expect("load recorded").num_waiting, 2);
+
+    let seen = signal.version();
+    drop(stream);
+    told(seen).await;
+}
+
+/// A submit that waits for a full input still tells a load reader at once:
+/// its registration started the engine's silence count, which the reader
+/// must see before the send window passes, not after.
+#[tokio::test]
+async fn a_load_signal_hears_of_a_submit_before_its_admission() {
+    let (client, _engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    client.set_send_timeout(SEND_WINDOW);
+    saturate_input(&client).await;
+    let seen = signal.version();
+    let submit = client.submit(request_for("req-blocked", 0));
+    tokio::pin!(submit);
+    tokio::select! {
+        biased;
+        result = &mut submit => panic!(
+            "the submit returned before the signal was told: {:?}",
+            result.err()
+        ),
+        () = signal.changed(seen) => {}
+    }
+    assert!(
+        client.output_silence().is_some(),
+        "the silence count runs from the registration"
+    );
+    let error = submit.await.err().expect("the input is still full");
+    assert!(
+        matches!(error, Error::EngineInputBlocked { .. }),
+        "{error:?}"
+    );
+}
+
+/// An engine lost with a request in flight is told to a load reader at
+/// once, though nobody reads the failed request's stream: the silence count
+/// and the prefill backlog end with the registry.
+#[tokio::test]
+async fn a_load_signal_hears_of_a_lost_engine_with_its_stream_unread() {
+    let (client, mut engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    let _unread = client.submit(request_for("req-lost", 0)).await.unwrap();
+    assert!(matches!(
+        engine.recv().await.unwrap(),
+        EngineInbound::Add(_)
+    ));
+    assert!(client.output_silence().is_some());
+    assert!(client.prefill_pending_tokens() > 0);
+    let seen = signal.version();
+    drop(engine);
+    tokio::time::timeout(TIMEOUT, signal.changed(seen))
+        .await
+        .expect("the loss is told");
+    assert_eq!(client.output_silence(), None, "nothing is in flight now");
+    assert_eq!(client.prefill_pending_tokens(), 0);
+}
+
 #[tokio::test]
 async fn unpinned_requests_prefer_the_least_loaded_engine() {
     let (client, mut engines, _ns) = connect_ranks(2, false).await;
@@ -922,6 +1088,40 @@ async fn persistent_decode_errors_fail_inflight_requests() {
 
     let result = stream.next().await.expect("an error item");
     assert!(matches!(result, Err(Error::Shared(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn persistent_decode_errors_leave_the_last_message_out_of_the_request_error() {
+    let (client, mut engine, _ns) = connect().await;
+    let mut stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    engine.recv_request().await.unwrap();
+
+    for _ in 0..MAX_CONSECUTIVE_DECODE_ERRORS {
+        engine
+            .send_output(vec![Bytes::from_static(b"\xaaframe-text")])
+            .await
+            .unwrap();
+    }
+
+    let error = match stream.next().await.expect("an error item") {
+        Err(error @ Error::Shared(_)) => error,
+        other => panic!("expected the shared terminal error, got {other:?}"),
+    };
+    let text = error.to_string();
+    assert!(
+        !text.contains("frame-text"),
+        "the request error holds the message: {text}"
+    );
+    assert!(
+        text.contains("consecutive output messages undecodable"),
+        "{text}"
+    );
 }
 
 /// The generic connector drives the TokenSpeed protocol over the same shared
@@ -3003,6 +3203,167 @@ async fn a_blocked_input_refuses_add_requests_past_the_byte_bound() {
         .map(|(_, id)| id.as_str())
         .collect();
     assert_eq!(adds, ["req-large", "req-small"], "{seen:?}");
+}
+
+/// An input that accepts every frame inside its window, but slower than the
+/// adds come, refuses past the byte bound: the oldest waiting add has waited
+/// a whole window although no single write did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
+    const PADDING: usize = 6;
+    // A window of its own, wide enough that no 64 MiB write nears it on a
+    // loaded host.
+    const WINDOW: Duration = Duration::from_millis(600);
+    let (client, mut engine, _ns) = connect().await;
+    client.set_send_timeout(WINDOW);
+    client.set_input_queue_limit(usize::MAX, 1 << 20);
+    for _ in 0..PADDING {
+        let (request, aux) = large_request("slow-padding");
+        client
+            .inner
+            .queue_frame(
+                &EngineId::from_engine_index(0),
+                VllmProtocol::add_frame(),
+                encode_msgpack(&request).unwrap(),
+                aux,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    // Each frame is read within half a window of the last: no write stalls a
+    // whole window, while the padding keeps the add behind waiting for several
+    // windows.
+    #[expect(clippy::disallowed_methods, reason = "the reader is awaited below")]
+    let reader = tokio::spawn(async move {
+        for _ in 0..=PADDING {
+            engine.recv().await.unwrap();
+            tokio::time::sleep(WINDOW / 2).await;
+        }
+        engine
+    });
+    // Neither add passes the bound alone; together they do.
+    let behind = client.submit_with_aux(
+        request_for("req-behind", 0),
+        vec![Bytes::from(vec![0u8; 512 << 10])],
+    );
+    let (behind, big) = tokio::join!(behind, async {
+        // Until the add behind has waited a whole window in the queue, while
+        // the write in progress has not: only the new check is tripped.
+        let deadline = std::time::Instant::now() + 10 * WINDOW;
+        loop {
+            let oldest = client.inner.waiting_since.lock().front().copied();
+            if oldest.is_some_and(|since| since.elapsed() >= WINDOW) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the add behind never waited a window: {oldest:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let writing = *client.inner.writing_since.lock();
+        assert!(
+            writing.is_none_or(|since| since.elapsed() < WINDOW),
+            "a single write stalled a window, which the old check already refuses on"
+        );
+        let started = std::time::Instant::now();
+        let result = client
+            .submit_with_aux(
+                request_for("req-big", 0),
+                vec![Bytes::from(vec![0u8; 768 << 10])],
+            )
+            .await;
+        (result, started.elapsed())
+    });
+    let error = behind.err().expect("the add waits behind the padding");
+    assert!(
+        matches!(error, Error::EngineInputBlocked { .. }),
+        "{error:?}"
+    );
+    let (big, waited) = big;
+    let error = big.err().expect("the waiting payload would pass the bound");
+    assert!(matches!(error, Error::EngineInputFull { .. }), "{error:?}");
+    assert!(
+        waited < WINDOW / 2,
+        "refused at once, not after a window: {waited:?}"
+    );
+    assert!(
+        client.inner.refused.load(Ordering::Acquire) >= 1,
+        "the refusal opened an episode"
+    );
+    // The padding writes that complete while the add behind still waits a
+    // window do not end the episode. Read in this order, an ended episode
+    // with that add still waiting is never seen unless a write ended it.
+    let deadline = std::time::Instant::now() + 20 * WINDOW;
+    loop {
+        let refused = client.inner.refused.load(Ordering::Acquire);
+        let oldest = client.inner.waiting_since.lock().front().copied();
+        let Some(since) = oldest else {
+            break;
+        };
+        assert!(
+            refused > 0 || since.elapsed() < WINDOW,
+            "a write ended the episode while the add behind still waited a window"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the add behind never left the queue"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(client.is_alive());
+    drop(reader.await.unwrap());
+    // Drained, with no add waiting: the writer ends the episode.
+    let deadline = std::time::Instant::now() + 10 * WINDOW;
+    while client.inner.refused.load(Ordering::Acquire) != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the episode never ended after the input drained"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Once the input writer died at the death window, the counted frames it
+/// never took are no queue of a blocked engine: a typed frame is refused
+/// with the client closed, not with the input full.
+#[tokio::test]
+async fn a_typed_frame_after_the_writer_died_reports_the_client_closed() {
+    let (client, engine, _ns) = connect().await;
+    client.set_send_timeout(Duration::from_millis(10));
+    client.set_input_queue_limit(1, 1);
+    client.set_input_death_timeout(Duration::from_millis(20));
+    let credit = client.inner.reserve_input(1).await;
+    let id = EngineId::from_engine_index(0);
+    for _ in 0..2 {
+        client
+            .inner
+            .queue_frame(
+                &id,
+                Bytes::from_static(b"x"),
+                vec![0; 4],
+                vec![],
+                None,
+                Some(4),
+            )
+            .unwrap();
+    }
+    tokio::time::timeout(TIMEOUT, async {
+        while !client.inner.input_tx.is_closed() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the writer dies at its death window");
+    // The frame it never took has waited past the send window.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let error = client
+        .send_typed(&id, Bytes::from_static(b"x"), vec![0; 4], vec![])
+        .await
+        .expect_err("the writer is gone");
+    assert!(matches!(error, Error::ClientClosed { .. }), "{error:?}");
+    drop((credit, engine));
 }
 
 /// The silence watchdog counts from the moment work became in flight when

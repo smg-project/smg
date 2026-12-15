@@ -1,3 +1,5 @@
+use engine_zmq_client::LoadSignal;
+
 use super::*;
 
 /// Concurrent intervals count once and capacity expires independently per rank.
@@ -550,4 +552,38 @@ fn each_rank_keeps_its_own_hit_rate_throughput_and_queue() {
     tracker.first_output(1, "b", 400, 0);
     assert_eq!(tracker.estimate_at(1, 1, now).queued_token_work, 300);
     assert_eq!(tracker.estimate_at(2, 1, now), LoadEstimate::default());
+}
+
+/// Every write a load record reads bumps the signal once it is made; reads
+/// and samples that are refused do not.
+#[test]
+fn every_write_bumps_the_load_signal_and_a_read_does_not() {
+    let signal = LoadSignal::default();
+    let tracker = LoadTracker::new(signal.clone());
+    let now = Instant::now();
+    let request: Arc<str> = Arc::from("r");
+    let mut seen = signal.version();
+    let mut wrote = |what: &str| {
+        let version = signal.version();
+        assert_eq!(version, seen + 1, "{what} bumps once");
+        seen = version;
+    };
+    tracker.submitted(0, &request, 100);
+    wrote("a submit");
+    tracker.first_output(0, "r", 100, 40);
+    wrote("a first output");
+    tracker.prefill_computed_at(0, 60, 1.0, 2.0, now);
+    wrote("a prefill sample");
+    tracker.generated_at(0, 3, now);
+    wrote("streamed tokens");
+    tracker.finished("r");
+    wrote("a stream's end");
+    tracker.estimate_at(0, 1, now);
+    tracker.prefill_computed_at(0, 0, 1.0, 2.0, now);
+    tracker.generated_at(0, 0, now);
+    assert_eq!(
+        signal.version(),
+        seen,
+        "a read, a cache hit and no tokens write nothing"
+    );
 }

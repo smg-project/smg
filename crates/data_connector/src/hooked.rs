@@ -336,6 +336,37 @@ impl ConversationItemStorage for HookedConversationItemStorage {
         Ok(result)
     }
 
+    async fn list_page(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
+        // The hook sees the list read it sees for `list_items`: the caller's count and
+        // the rows of the page, not the flag.
+        let payload = serde_json::json!({ "conversation_id": conversation_id, "params": params });
+        let extra = run_before(
+            &*self.hook,
+            StorageOperation::ListItems,
+            &payload,
+            ConversationItemStorageError::Rejected,
+        )
+        .await?;
+
+        let (result, ended) = self.inner.list_page(conversation_id, params).await?;
+
+        let result_json = serde_json::to_value(&result).unwrap_or_default();
+        run_after(
+            &*self.hook,
+            StorageOperation::ListItems,
+            &payload,
+            &result_json,
+            &extra,
+        )
+        .await;
+
+        Ok((result, ended))
+    }
+
     async fn get_item(
         &self,
         item_id: &ConversationItemId,

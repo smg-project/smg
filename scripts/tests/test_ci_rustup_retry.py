@@ -313,7 +313,40 @@ def test_a_connect_that_never_answers_ends_at_the_config_files_limit(tmp_path: P
     assert waited < 30
 
 
+STEP_HEADROOM_SECONDS = 300
+
+
+def collect_step_install_limit_violations(
+    workflows_dir: Path, one_install: int
+) -> tuple[int, list[str]]:
+    """Count workflow rustup installs and return steps whose worst case exceeds job timeout.
+
+    Steps with zero installs are skipped so short jobs without rustup work (for
+    example ``timeout-minutes: 2``) are not charged the post-install headroom.
+    """
+    held, over = 0, []
+    for path in sorted(workflows_dir.glob("*.yml")):
+        workflow = yaml.safe_load(path.read_text()) or {}
+        for name, job in (workflow.get("jobs") or {}).items():
+            limit = job.get("timeout-minutes")
+            for step in job.get("steps") or []:
+                run_text, uses = str(step.get("run") or ""), str(step.get("uses") or "")
+                installs = len(RETRIED.findall(run_text))
+                installs += ("ci_install_rust.sh" in run_text) + ("actions/setup-rust" in uses)
+                if not installs:
+                    continue
+                held += installs
+                if (
+                    isinstance(limit, int)
+                    and not isinstance(limit, bool)
+                    and installs * one_install + STEP_HEADROOM_SECONDS > limit * 60
+                ):
+                    over.append(f"{path.name}: {name}: {installs * one_install} s of {limit * 60}")
+    return held, over
+
+
 def test_the_worst_case_of_one_step_fits_inside_its_jobs_limit() -> None:
+    """Verify every workflow step with rustup installs fits inside its job timeout."""
     # Every attempt of every install of one step ended at its ceiling: the ceilings and the
     # waits between them, with five minutes of the job's own limit left for the step's work.
     calls = {
@@ -325,15 +358,73 @@ def test_the_worst_case_of_one_step_fits_inside_its_jobs_limit() -> None:
     attempts, first_wait, ceiling = (int(number) for number in next(iter(calls)))
     assert f'ci_retry.sh" {attempts} {first_wait} timeout {ceiling} bash ' in INSTALL.read_text()
     one_install = attempts * ceiling + first_wait * (2 ** (attempts - 1) - 1)
-    held, over = 0, []
-    for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
-        for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
-            limit = job.get("timeout-minutes")
-            for step in job.get("steps") or []:
-                run_text, uses = str(step.get("run", "")), str(step.get("uses", ""))
-                installs = len(RETRIED.findall(run_text))
-                installs += ("ci_install_rust.sh" in run_text) + ("actions/setup-rust" in uses)
-                held += installs
-                if isinstance(limit, int) and installs * one_install + 300 > limit * 60:
-                    over.append(f"{path.name}: {name}: {installs * one_install} s of {limit * 60}")
+    held, over = collect_step_install_limit_violations(REPO / ".github" / "workflows", one_install)
     assert held and over == []
+
+
+def test_steps_without_rustup_installs_ignore_headroom_under_short_job_timeouts(
+    tmp_path: Path,
+) -> None:
+    """Ensure short-timeout jobs with zero rustup installs are not flagged for headroom."""
+    (tmp_path / "short.yml").write_text(
+        """\
+jobs:
+  event:
+    timeout-minutes: 2
+    steps:
+      - run: echo 'API review evaluation requested.'
+  non_rustup_retry:
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash scripts/ci_retry.sh 5 10 timeout 300 cargo --version
+"""
+    )
+    held, over = collect_step_install_limit_violations(tmp_path, one_install=1050)
+    assert held == 0
+    assert over == []
+
+
+def test_steps_whose_rustup_installs_exceed_their_jobs_limit_are_reported(tmp_path: Path) -> None:
+    """Ensure steps exceeding job timeout across retried/setup-rust installs are reported."""
+    (tmp_path / "tight.yml").write_text(
+        """\
+jobs:
+  retried_over:
+    timeout-minutes: 22
+    steps:
+      - run: bash scripts/ci_retry.sh 5 10 timeout 180 rustup component add clippy
+  setup_rust_over:
+    timeout-minutes: 20
+    steps:
+      - uses: ./.github/actions/setup-rust
+  install_script_over:
+    timeout-minutes: 22
+    steps:
+      - run: bash scripts/ci_install_rust.sh
+  two_installs_over:
+    timeout-minutes: 39
+    steps:
+      - run: |
+          bash scripts/ci_retry.sh 5 10 timeout 180 rustup component add rustfmt
+          bash scripts/ci_retry.sh 5 10 timeout 180 rustup toolchain install nightly
+  exact_fit:
+    timeout-minutes: 40
+    steps:
+      - run: |
+          bash scripts/ci_retry.sh 5 10 timeout 180 rustup component add rustfmt
+          bash scripts/ci_retry.sh 5 10 timeout 180 rustup toolchain install nightly
+  dynamic_timeout:
+    timeout-minutes: ${{ matrix.timeout }}
+    steps:
+      - uses: ./.github/actions/setup-rust
+"""
+    )
+    held, over = collect_step_install_limit_violations(tmp_path, one_install=1050)
+    assert held == 8
+    assert over == [
+        "tight.yml: retried_over: 1050 s of 1320",
+        "tight.yml: setup_rust_over: 1050 s of 1200",
+        "tight.yml: install_script_over: 1050 s of 1320",
+        "tight.yml: two_installs_over: 2100 s of 2340",
+    ]

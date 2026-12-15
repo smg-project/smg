@@ -1,15 +1,10 @@
-//! The program's own ring, lent with each request.
+//! The program lends the model generation's ring with each request. Under `consistent_hashing`,
+//! the walk starts at the first entry at or past the key's position, wrapping if needed.
+//! Join order must not matter. A pair takes the first worker of each role on the same walk.
+//! A second decode ask must also borrow the ring.
 //!
-//! The program keeps a hash ring of a model's workers for each generation
-//! ([`Ring`]) and lends it with every request. Under `consistent_hashing` a
-//! request's routing key then goes to the worker that ring's walk reaches from
-//! where the key stands.
-//!
-//! Each case reads the ring the program holds. All but two expect the sends
-//! its walk says. One holds the ring's two walks to one order, and one holds
-//! the ring to the order of its workers' places.
-//!
-//! [`Ring`]: crate::ring::Ring
+//! The gateway lends its classic `HashRing` for phases placed by ring. Until the generation's
+//! ring is filled, `ModelRing::of` uses the registry's retained ring or, if none, an empty one.
 
 use std::{
     collections::BTreeSet,
@@ -33,19 +28,15 @@ use crate::{
 /// The header a gateway's settings read a routing key from.
 const KEY_HEADER: &str = "x-smg-routing-key";
 
-/// Sixteen routing keys.
 fn keys() -> Vec<String> {
     (0..16).map(|key| format!("session-{key}")).collect()
 }
 
-/// The addresses the program's ring walks from where `value` stands, over
-/// the generation that stands.
 fn walked(program: &Program, value: &str) -> Vec<String> {
     let lists = program.published(MODEL).expect("the model's generation");
     lists.ring().walked(value).map(str::to_owned).collect()
 }
 
-/// One request under the routing key `key`, as the program answered it.
 fn served_under(program: &Program, key: &str) -> Answer {
     let mut headers = HeaderMap::new();
     let value = HeaderValue::from_str(key).expect("a header's value");
@@ -57,18 +48,7 @@ fn served_under(program: &Program, key: &str) -> Answer {
     program.serve(&asked)
 }
 
-/// Under `consistent_hashing` a routing key goes to the worker the program's
-/// ring puts it on: the first worker of the ring's walk from where the key
-/// stands. Sixteen keys over four workers each go there, every time. They
-/// reach every worker: keys that differ in their last letters alone stand far
-/// apart on this ring.
-///
-/// The gateway lends the ring its own ring policy walks:
-/// `impl LentRing for HashRing` (`model_gateway/src/policies/hash_ring.rs`).
-/// The ring is read for each request whose phases the document places by a
-/// ring: `ModelRing` (`model_gateway/src/routers/common/placement.rs`). So a
-/// key keeps the worker that policy sends it to. Its case there is
-/// `the_engine_places_a_keyed_request_where_the_classic_ring_does`.
+/// Even keys differing only in their suffix should spread across this ring.
 #[test]
 fn a_routing_key_goes_to_the_worker_the_programs_ring_puts_it_on() {
     let fleet = workers(4);
@@ -85,15 +65,6 @@ fn a_routing_key_goes_to_the_worker_the_programs_ring_puts_it_on() {
     assert_eq!(owners.len(), fleet.len(), "the keys reach every worker");
 }
 
-/// The ring is in the order of its workers' places, whatever order the
-/// registry holds them in. The walk from where a worker's own address stands
-/// starts at that worker, for each of four workers. Two programs whose workers
-/// joined in opposite orders walk every key alike.
-///
-/// The gateway's ring is ordered by its entries' places: `HashRing::new` sorts
-/// them. It is walked from the first entry at a position or past it: the
-/// `partition_point` of `HashRing::walk_from`
-/// (`model_gateway/src/policies/hash_ring.rs`).
 #[test]
 fn a_ring_is_in_the_order_of_its_workers_places() {
     let fleet = workers(4);
@@ -110,15 +81,7 @@ fn a_ring_is_in_the_order_of_its_workers_places() {
     }
 }
 
-/// A worker that leaves hands its keys to the next worker of the ring, and
-/// every other key stays where it was. The next generation's ring is the old
-/// one without the worker.
-///
-/// The gateway's ring is one of a generation too. A request is lent the ring
-/// of the generation its list is read from, once that ring is filled:
-/// `ModelRing::of` (`model_gateway/src/routers/common/placement.rs`). Until
-/// then it is lent the ring the registry kept from another generation, and
-/// a ring that holds no worker where the registry kept none.
+/// Only the departing worker's keys should move, each to its successor.
 #[test]
 fn a_worker_that_leaves_hands_its_keys_to_the_next_on_the_ring() {
     let fleet = workers(4);
@@ -144,14 +107,6 @@ fn a_worker_that_leaves_hands_its_keys_to_the_next_on_the_ring() {
     assert!((1..keys.len()).contains(&moved), "{moved} keys moved");
 }
 
-/// A retry walks on from the worker it tried: a key whose worker answers a
-/// server error is asked again at the next worker of the ring's walk.
-///
-/// The gateway's ring policy falls through so, and the engine behind the lent
-/// ring with it. Its cases are
-/// `a_retry_under_consistent_hashing_falls_through_to_the_next_ring_node` and
-/// `the_engine_places_a_keyed_request_where_the_classic_ring_does`
-/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_retry_walks_on_from_the_worker_it_tried() {
     let fleet = workers(4);
@@ -181,13 +136,8 @@ fn a_retry_walks_on_from_the_worker_it_tried() {
     }
 }
 
-/// The ring's two walks agree. From where each key stands, the ids its walk by
-/// ids hands are the ids of the addresses its walk by address hands, in that
-/// order, each worker once.
-///
-/// The engine asks a lent ring the walk by ids alone, and this ring answers it
-/// from the ids it kept. So no request reads the walk by address: the trait
-/// holds the two to one order (`LentRing::walk_ids`).
+/// The engine uses the ID walk alone. For a full walk, `LentRing::walk_ids` must visit
+/// each worker once in the same order as the address walk.
 #[test]
 fn the_rings_two_walks_name_the_same_workers() {
     let fleet = workers(4);
@@ -210,15 +160,6 @@ fn the_rings_two_walks_name_the_same_workers() {
     }
 }
 
-/// One ring serves a pair's two lists: the prefill is the first prefill of the
-/// key's walk and the decode the first decode of it. A worker of the other
-/// kind that stands on the way is passed over.
-///
-/// The gateway reads the model's one ring once for a pair and hands it to both
-/// sides' policies: the `hash_ring` of `pair_pass`
-/// (`model_gateway/src/routers/common/placement.rs`). It lends the engine that
-/// ring: its case there is
-/// `the_engine_places_a_pair_of_two_ring_words_where_its_classic_policies_do`.
 #[test]
 fn a_pairs_two_sides_are_walked_on_the_one_ring() {
     let fleet = pair::fleet(3, 3);
@@ -235,16 +176,6 @@ fn a_pairs_two_sides_are_walked_on_the_one_ring() {
     }
 }
 
-/// A pair sent in turn lends the ring at its second ask too. One prefill and
-/// three decodes stand under `consistent_hashing`, in a document that picks
-/// the decode behind the prefill. The decode a key's request is sent to is the
-/// first decode of the key's walk, which the second ask takes. The sixteen
-/// keys spread over the decodes.
-///
-/// The gateway states a pair's second ask by the request maker of its first,
-/// which lends the model's ring: `with_pair_request` sets the request's
-/// `ring`, and `ByEngine::decode_again` calls it
-/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_decode_asked_again_is_walked_on_the_ring_its_second_ask_lends() {
     let fleet = pair::fleet(1, 3);
@@ -264,13 +195,7 @@ fn a_decode_asked_again_is_walked_on_the_ring_its_second_ask_lends() {
     assert!(decodes.len() > 1, "the keys spread over the decodes");
 }
 
-/// An encode request's item goes to the encoder the ring reaches from where
-/// the item's text stands: the first encoder of that walk. The sides' own
-/// policy reads no ring, and the items are lent one all the same.
-///
-/// The gateway hands each item's selection the model's ring, with the item's
-/// content hash as its routing key: `assign_encode_workers`
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
+/// Items use the content hash as the ring key even when neither side of the pair reads a ring.
 #[test]
 fn an_item_goes_to_the_encoder_the_ring_reaches_from_its_text() {
     let encoders = (0..3).map(|at| {

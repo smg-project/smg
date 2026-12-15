@@ -1,12 +1,12 @@
 use std::{
-    any::Any,
+    any::{Any, TypeId},
     collections::HashMap,
     fmt,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -17,12 +17,14 @@ use tokio::{
     time,
 };
 
+use super::metadata::http_route_url;
 pub use super::metadata::WorkerMetadata;
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
 pub use crate::worker::ConnectionMode;
 use crate::{
     connection::{
+        backend_tls::PoolTlsPolicyGuard,
         engine::{
             EngineConnection, EngineConnectionCache, EngineConnector, LoadSource, ZmqLink,
             NO_ENGINE_CONNECTOR,
@@ -31,24 +33,27 @@ use crate::{
             admin_backend_client, admin_grpc_result, admin_http_post, failed, FLUSH_HTTP_TIMEOUT,
             PROFILE_HTTP_TIMEOUT,
         },
-        http_client::LazyHttpClient,
+        http_client::{LazyHttpClient, STALE_POOL_TLS_POLICY},
     },
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState},
-        resilience::ResolvedResilience,
+        resilience::{ResolvedResilience, StatusTables},
     },
-    identity::error::{WorkerError, WorkerResult},
+    identity::{
+        error::{WorkerError, WorkerResult},
+        metadata::WorkerKeyCheck,
+    },
     metrics::writers::{Metrics, WorkerHandles},
     model_card::ModelCard,
-    pd::pairing::PdPairing,
+    pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
         routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
     },
-    worker::{ProviderType, WorkerInfo, WorkerModels, WorkerStatus},
+    worker::{EngineDial, ProviderType, WorkerInfo, WorkerModels, WorkerStatus},
 };
 pub use crate::{
-    load::inflight::{WorkerLoadGuard, WorkerRoutingKeyLoad},
+    load::inflight::{GuardKept, WorkerLoadGuard, WorkerRoutingKeyLoad},
     runtime::{RoutingState, StallReason, WorkerRuntime},
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
@@ -97,22 +102,33 @@ fn context_length_from(models: &WorkerModels, model_id: &str) -> Option<u32> {
         .and_then(|card| card.context_length)
 }
 
-/// The labels that name a worker's running window, in the order the reader
-/// (`Worker::max_running_requests`) prefers them.
+/// The labels that name a worker's running window, the two spellings engines
+/// use for one count, in the order [`running_window`] prefers them: the order
+/// the servicer's load report reads them in, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 
-/// The running window `labels` name. Whoever builds a worker's metadata
-/// reads it here once, into [`WorkerMetadata::running_window`].
-pub fn running_window(labels: &HashMap<String, String>) -> Option<u16> {
-    WINDOW_LABELS
-        .iter()
-        .find_map(|key| labels.get(*key))
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        // A figure wider than the count (an explicit flag above 65535 on
-        // a large engine) saturates: a window that wide is the widest the
-        // gate and the capacity sum can use, not no window at all.
-        .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
+/// The running window `labels` name: the first label of [`WINDOW_LABELS`]
+/// that holds a count above zero. Whoever builds a worker's metadata reads
+/// it here once, into [`WorkerMetadata::running_window`].
+pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
+    let window = WINDOW_LABELS.iter().find_map(|label| {
+        let value = labels.get(*label)?;
+        let window = value.parse::<u64>().ok().filter(|n| *n > 0);
+        if window.is_none() {
+            tracing::warn!(
+                %worker,
+                %label,
+                value = %value.chars().take(32).collect::<String>(),
+                bytes = value.len(),
+                "skipped a running-window label with no count"
+            );
+        }
+        window
+    })?;
+    // A figure wider than the count (an explicit flag above 65535 on
+    // a large engine) saturates: a window that wide is the widest the
+    // gate and the capacity sum can use, not no window at all.
+    Some(u16::try_from(window).unwrap_or(u16::MAX))
 }
 
 /// The labels that name a model's context window (one spelling per engine
@@ -305,6 +321,18 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Get the current load (number of active requests)
     fn load(&self) -> usize;
 
+    /// Enable bounded load-transition recording on this worker for sample-time
+    /// baseline reconciliation. No-op for implementations without a timeline.
+    fn enable_load_timeline(&self) {}
+
+    /// Reconciled local in-flight count across `[start, end]`, or `None` when
+    /// unknown (timeline inactive, `start` predates retained history, or local
+    /// load changed across `(start, end]`). Defaults to `Some(self.load())`
+    /// only when `start == end` for minimal test doubles without a timeline.
+    fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        (start == end).then(|| self.load())
+    }
+
     /// Increment the load counter
     fn increment_load(&self);
 
@@ -424,22 +452,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         &self.metadata().pd_pairing
     }
 
-    /// Worker-reported in-flight capacity, if available.
-    ///
-    /// Reads the window parsed once at construction from the running-window
-    /// label ([`WorkerMetadata::running_window`]), which the metadata
-    /// discovery pipeline populates (Step 4 of the worker lifecycle).
-    /// Returns `None` when the worker hasn't reported a value or reports
-    /// zero (zero is meaningless for capacity accounting).
-    ///
-    /// Engines spell the same window two ways, `max_num_seqs` and
-    /// `max_running_requests`, and both are the count of requests the
-    /// scheduler will run at once, so both are read here rather than
-    /// leaving the workers of one spelling looking like
-    /// non-reporters. `max_num_seqs` wins when a worker reports both:
-    /// it is the authoritative name for the engines that use it, and
-    /// it is the order the servicer's load report reads them in,
-    /// so the label and the `GetLoads` report cannot disagree.
+    /// The prepared-input capability the worker carries, parsed once when
+    /// the worker was built. A worker that holds none answers `None`.
+    fn prepared_input(&self) -> Option<&PreparedInputCapability> {
+        None
+    }
+
+    /// Worker-reported in-flight capacity: the window [`running_window`]
+    /// read once at construction ([`WorkerMetadata::running_window`]).
+    /// `None` when no label of [`WINDOW_LABELS`] holds a count above zero.
     ///
     /// `WorkerCapacity` uses this to derive total fleet capacity when
     /// every worker reports; falls back to a configured per-worker
@@ -683,11 +704,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         // the breaker on backpressure would amplify a load spike into
         // unavailability, and crediting a success would close a half-open
         // breaker on a request the worker refused.
-        if self
-            .resilience()
-            .capacity_status_codes
-            .contains(&status_code)
-        {
+        if self.resilience().is_capacity_status(status_code) {
             return;
         }
         self.record_circuit_breaker_outcome(!self.is_breaker_failure(status_code));
@@ -699,16 +716,25 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// `routers::common::attempt_ledger` asks this before charging, so a
     /// request's retries charge a worker once.
     fn is_breaker_failure(&self, status_code: u16) -> bool {
+        // Most statuses are successes, which no retryable set holds: asked
+        // first, it answers them in one read.
         let resilience = self.resilience();
-        !resilience.capacity_status_codes.contains(&status_code)
-            && resilience.retryable_status_codes.contains(&status_code)
+        resilience.is_retryable_status(status_code) && !resilience.is_capacity_status(status_code)
     }
 
     /// Get the resolved resilience config for this worker.
     fn resilience(&self) -> &ResolvedResilience;
 
-    /// Get the per-worker HTTP client.
-    fn http_client(&self) -> &reqwest::Client;
+    /// Get the per-worker HTTP client. A [`BasicWorker`] built with none
+    /// builds its fallback client at the first ask: on a host with no root
+    /// certificate that client has no root store, and reaches plaintext
+    /// workers alone.
+    ///
+    /// # Panics
+    ///
+    /// A [`BasicWorker`]'s, where no fallback client builds at all
+    /// ([`LazyHttpClient::client`]).
+    fn http_client(&self) -> Arc<reqwest::Client>;
 
     /// Strong handle to the worker's HTTP client, if one was materialized.
     /// Must not force a deferred client into existence; cache-fed workers
@@ -755,9 +781,22 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().base_url()
     }
 
-    /// Compose an endpoint URL for a specific route.
+    /// Base URL used for worker-directed HTTP requests (inference dispatch,
+    /// health probes, admin calls, native load and metrics scrapes, and label
+    /// refresh).
+    ///
+    /// Defaults to [`Self::base_url`]; overridden when a pinned TLS client
+    /// dials an IP-hosted backend using its `BackendTLSPolicy` SNI origin so
+    /// the TLS ClientHello carries wire SNI while [`Self::base_url`] retains
+    /// the canonical Pod-IP identity.
+    fn http_base_url(&self) -> &str {
+        self.base_url()
+    }
+
+    /// Join a route before the query of [`Self::http_base_url`] in one allocation.
     fn endpoint_url(&self, route: &str) -> String {
-        self.metadata().endpoint_url(route)
+        let base = self.http_base_url();
+        http_route_url(base, route)
     }
 
     /// Whether the router speaks HTTP/2 prior knowledge to this worker.
@@ -938,8 +977,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     async fn flush_cache(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
+                let client = admin_http_client(self, "flush_cache")?;
                 admin_http_post(
-                    self.http_client(),
+                    &client,
                     self.endpoint_url("/flush_cache"),
                     self.api_key(),
                     None,
@@ -971,8 +1011,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                         format!("failed to serialize profile options: {e}"),
                     )
                 })?;
+                let client = admin_http_client(self, "start_profile")?;
                 admin_http_post(
-                    self.http_client(),
+                    &client,
                     self.endpoint_url("/start_profile"),
                     self.api_key(),
                     Some(body),
@@ -998,8 +1039,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     async fn stop_profile(&self) -> WorkerResult<()> {
         match self.connection_mode() {
             ConnectionMode::Http => {
+                let client = admin_http_client(self, "stop_profile")?;
                 admin_http_post(
-                    self.http_client(),
+                    &client,
                     self.endpoint_url("/stop_profile"),
                     self.api_key(),
                     None,
@@ -1019,6 +1061,71 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             }
         }
     }
+}
+
+// Check the actual type first. A wrapper can forward as_any but supply its own client and key.
+fn basic_worker<W: Worker + ?Sized>(worker: &W) -> Option<&BasicWorker> {
+    (Any::type_id(worker) == TypeId::of::<BasicWorker>())
+        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
+        .flatten()
+}
+
+/// A worker's HTTP client for an ask that can answer a failure: the client,
+/// or why the host built none for the worker. It is the slot's own ask
+/// (`LazyHttpClient::try_client`, whose doc says who takes which) for a
+/// worker behind its trait, where [`Worker::http_client`] panics.
+///
+/// A [`BasicWorker`]'s slot costs at most two type tests to find.
+/// Any other implementation is asked by the trait, as before. One that
+/// forwards its accessor to a [`BasicWorker`] whose slot built no client
+/// still panics there.
+pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<Arc<reqwest::Client>, &str> {
+    match basic_worker(worker) {
+        Some(basic) => basic.http_client.try_client(),
+        None => Ok(worker.http_client()),
+    }
+}
+
+/// Whether `worker`'s attached `InferencePool` TLS policy guard (if any) still
+/// matches the active policy in [`PoolBackendTlsRegistry`](crate::connection::backend_tls::PoolBackendTlsRegistry).
+pub fn is_tls_policy_current<W: Worker + ?Sized>(worker: &W) -> bool {
+    basic_worker(worker).is_none_or(|basic| basic.http_client.is_policy_current())
+}
+
+/// Return a clone of `worker`'s attached live `InferencePool` TLS policy guard,
+/// if any.
+pub fn tls_policy_guard<W: Worker + ?Sized>(worker: &W) -> Option<PoolTlsPolicyGuard> {
+    basic_worker(worker).and_then(|basic| basic.http_client.policy_guard().cloned())
+}
+
+impl EngineDial {
+    /// A refused discovery key is absent from the spec, but still forbids a dial.
+    pub fn for_worker(worker: &dyn Worker) -> Result<Self, &'static str> {
+        let basic = basic_worker(worker);
+        let prepare = || {
+            if let Some(basic) = basic {
+                basic.key_check.result()?;
+            }
+            let dial = Self::for_key(worker.api_key().map(String::as_str))
+                .with_policy_guard(tls_policy_guard(worker));
+            dial.check_grpc(worker.url())?;
+            dial.check_grpc(worker.base_url())?;
+            Ok(dial)
+        };
+        match basic {
+            Some(basic) => basic.grpc_dial.get_or_init(prepare).clone(),
+            None => prepare(),
+        }
+    }
+}
+
+/// The client of an HTTP worker's admin post, or the post's failure where
+/// the host built no client for the worker.
+fn admin_http_client<W: Worker + ?Sized>(
+    worker: &W,
+    operation: &str,
+) -> WorkerResult<Arc<reqwest::Client>> {
+    try_http_client(worker).map_err(|cause| failed(worker.url(), operation, cause.to_string()))
 }
 
 /// Extension trait for model_gateway-specific ConnectionMode methods.
@@ -1053,9 +1160,33 @@ pub trait RequestCompletionSink: Send + Sync + fmt::Debug {
     fn request_completed(&self, worker: &dyn Worker);
 }
 
+/// How registration uses the topology of a ZMQ connection. A discovered
+/// rank remembers its original registration so a removal already queued
+/// against that registration can still select it.
+#[derive(Debug, Default, Clone)]
+pub(crate) enum ZmqRankDiscovery {
+    #[default]
+    Disabled,
+    #[cfg(feature = "workflow")]
+    AwaitingHandshake,
+    #[cfg(feature = "workflow")]
+    Expanded {
+        id: crate::registry::WorkerId,
+        revision: u64,
+    },
+}
+
 /// Basic worker implementation
 pub struct BasicWorker {
+    pub(crate) grpc_dial: OnceLock<Result<EngineDial, &'static str>>,
+    pub(crate) key_check: WorkerKeyCheck,
+    pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
+    /// The prepared-input capability among the worker's labels, parsed once
+    /// by the builder beside the pairing descriptor; `Worker::prepared_input`
+    /// reads it, so nothing on a request path parses the label. Labels
+    /// written into a built worker in place are not read again.
+    pub(crate) prepared_input: Option<Arc<PreparedInputCapability>>,
     pub runtime: ArcSwap<WorkerRuntime>,
     pub circuit_breaker: ArcSwap<CircuitBreaker>,
     /// Lazily initialized engine connection (gRPC or ZMQ) for local workers.
@@ -1107,8 +1238,16 @@ pub struct BasicWorker {
     /// Worker-directed HTTP client, shared across same-config workers, built
     /// on first use (see [`LazyHttpClient`]).
     pub http_client: Arc<LazyHttpClient>,
+    /// Transient HTTP dial base URL (for example an SNI origin
+    /// `https://<sni>:<port>` paired with a Pod-IP-pinned TLS client). Never
+    /// serialized and distinct from canonical [`Worker::base_url`] identity.
+    pub http_request_base_url: Option<String>,
     /// Resolved resilience config (retry + circuit breaker settings).
+    /// The breaker accounting reads its two status sets as they stand at the
+    /// build.
     pub resilience: ResolvedResilience,
+    /// The status sets of `resilience` as bit tables, made with them.
+    pub(crate) status_tables: StatusTables,
     /// Request-completion observer, installed by the policy registry; shared
     /// by clones so a DP-rank view reports to the same sink.
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
@@ -1120,7 +1259,11 @@ pub struct BasicWorker {
 impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
+            grpc_dial: self.grpc_dial.clone(),
+            key_check: self.key_check.clone(),
             metadata: self.metadata.clone(),
+            zmq_rank_discovery: self.zmq_rank_discovery.clone(),
+            prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
             runtime: ArcSwap::from(self.runtime.load_full()),
@@ -1138,7 +1281,9 @@ impl Clone for BasicWorker {
             )),
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
             http_client: Arc::clone(&self.http_client),
+            http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
+            status_tables: self.status_tables.clone(),
         }
     }
 }
@@ -1169,9 +1314,24 @@ impl BasicWorker {
         self.circuit_breaker.load().config().clone()
     }
 
-    fn update_running_requests_metrics(&self) {
-        let load = self.load();
+    fn update_running_requests_metrics(&self, load: usize) {
         Metrics::set_worker_requests_active(&self.metric_handles, load);
+    }
+
+    /// Whether `status` is in the retryable set of the settings, asked of
+    /// its bit table.
+    fn is_retryable_status(&self, status: u16) -> bool {
+        self.status_tables
+            .is_retryable(status)
+            .unwrap_or_else(|| self.resilience.is_retryable_status(status))
+    }
+
+    /// Whether `status` is in the capacity set of the settings, asked of its
+    /// bit table.
+    fn is_capacity_status(&self, status: u16) -> bool {
+        self.status_tables
+            .is_capacity(status)
+            .unwrap_or_else(|| self.resilience.is_capacity_status(status))
     }
 
     fn shared_runtime(&self) -> Arc<WorkerRuntime> {
@@ -1350,19 +1510,22 @@ impl BasicWorker {
     /// Only a replacement that dials the same base address adopts it. The
     /// URL alone does not say so: a host may key a worker by a URL of its own
     /// and state the engine's address beside it, and a replacement under that
-    /// key whose address moved reads another engine.
+    /// key whose address moved reads another engine. A gRPC channel also
+    /// retains its key and live policy, which can belong to another registry.
     ///
     /// `zmq_connect_started` is deliberately left cleared rather than copied:
     /// the shared cell already dedupes a handshake in flight, and a cleared
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
-        // A transport or runtime change means a different wire protocol, a
-        // base address change another engine, and a replacement that arrived
-        // with its own client keeps it.
-        if self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
+        if self.key_check.result().is_err()
+            || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
+            || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
+                && (self.api_key() != other.api_key()
+                    || self.http_client_policy_guard().is_some()
+                    || other.http_client_policy_guard().is_some()))
             || self.engine_connection.load_full().get().is_some()
         {
             return;
@@ -1372,6 +1535,22 @@ impl BasicWorker {
 }
 
 impl BasicWorker {
+    /// Rank workers still to be registered once an opted-in endpoint has
+    /// connected. A single engine keeps its original address.
+    #[cfg(feature = "workflow")]
+    pub fn discovered_zmq_ranks(&self) -> Option<usize> {
+        if matches!(self.zmq_rank_discovery, ZmqRankDiscovery::AwaitingHandshake) {
+            return self
+                .engine_connection
+                .load_full()
+                .get()
+                .filter(|connection| connection.is_alive())?
+                .routable_zmq_ranks()
+                .filter(|size| *size > 1);
+        }
+        None
+    }
+
     /// The model cards this worker answers for, read in place: the lazily
     /// discovered list when one was set, the metadata's cards otherwise. The
     /// one place that chooses, so `models` and `any_model` cannot drift
@@ -1392,6 +1571,32 @@ impl BasicWorker {
     /// veto, the circuit breaker).
     fn publish_state(&self) {
         self.publish_state_under(&self.runtime.load(), false);
+    }
+
+    /// [`Worker::record_circuit_breaker_outcome`] for a caller whose word
+    /// must move no circuit that is open or on trial: the outcome is
+    /// recorded where the circuit stands closed, and nowhere else
+    /// ([`CircuitBreaker::record_outcome_while_closed`]). Returns whether it
+    /// was recorded.
+    ///
+    /// `breaker` is the one its caller loaded from
+    /// [`Self::circuit_breaker`], and the record goes on that one: what the
+    /// caller read of it and what it records are of one breaker. A
+    /// replacement stands with a breaker of its own until it takes its
+    /// predecessor's over, and a record on the one that goes is let go with
+    /// it.
+    ///
+    /// A record that leaves the circuit open publishes the routing state,
+    /// as the worker's own record does. Any other publishes nothing, so
+    /// the steady path takes no lock.
+    pub fn record_outcome_while_closed(&self, breaker: &CircuitBreaker, success: bool) -> bool {
+        let recorded = breaker.record_outcome_while_closed(success);
+        // This call's trip, or another thread's across it: the publish
+        // returns early where the series says circuit_open already.
+        if recorded && breaker.peek_state() == CircuitState::Open {
+            self.publish_state();
+        }
+        recorded
     }
 
     /// Say to the manager's loop that the liveness veto moved
@@ -1486,12 +1691,33 @@ impl BasicWorker {
         false
     }
 
+    /// The explicit HTTP request base URL override (e.g. SNI origin), if set.
+    pub fn http_request_base_url(&self) -> Option<&str> {
+        self.http_request_base_url.as_deref()
+    }
+
+    /// Live `InferencePool` TLS policy guard attached to this worker's HTTP
+    /// client, if any.
+    pub fn http_client_policy_guard(&self) -> Option<&PoolTlsPolicyGuard> {
+        self.http_client.policy_guard()
+    }
+
     async fn http_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
-        let health_url = format!("{}{}", self.base_url(), self.metadata.health_endpoint);
+        let health_url = self.endpoint_url(&self.metadata.health_endpoint);
 
-        let mut req = self.http_client.client().get(&health_url).timeout(timeout);
+        // A host that built no client for the worker cannot ask it: the
+        // probe fails with why, as the check does for a worker with no
+        // connector, and its loop goes on to the next worker.
+        let client =
+            self.http_client
+                .try_client()
+                .map_err(|cause| WorkerError::ConnectionFailed {
+                    url: self.metadata.spec.url.clone(),
+                    reason: cause.to_string(),
+                })?;
+        let mut req = client.get(&health_url).timeout(timeout);
         if let Some(api_key) = &self.metadata.spec.api_key {
             req = req.bearer_auth(api_key);
         }
@@ -1560,8 +1786,18 @@ impl Worker for BasicWorker {
         Some(&self.metric_handles)
     }
 
+    fn prepared_input(&self) -> Option<&PreparedInputCapability> {
+        self.prepared_input.as_deref()
+    }
+
     fn url(&self) -> &str {
         &self.metadata.spec.url
+    }
+
+    fn http_base_url(&self) -> &str {
+        self.http_request_base_url
+            .as_deref()
+            .unwrap_or_else(|| self.base_url())
     }
 
     fn redacted_url(&self) -> &str {
@@ -1658,27 +1894,38 @@ impl Worker for BasicWorker {
         self.runtime.load().load()
     }
 
+    fn enable_load_timeline(&self) {
+        self.runtime.load().enable_load_timeline();
+    }
+
+    fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
+        self.runtime.load().load_at_window(start, end)
+    }
+
     fn increment_load(&self) {
-        self.runtime.load().increment_load();
-        self.update_running_requests_metrics();
+        let runtime = self.runtime.load();
+        runtime.increment_load();
+        self.update_running_requests_metrics(runtime.load());
     }
 
     fn try_increment_load(&self, max: usize) -> bool {
-        let incremented = self.runtime.load().try_increment_load(max);
+        let runtime = self.runtime.load();
+        let incremented = runtime.try_increment_load(max);
         if incremented {
-            self.update_running_requests_metrics();
+            self.update_running_requests_metrics(runtime.load());
         }
         incremented
     }
 
     fn decrement_load(&self) {
-        if !self.runtime.load().try_decrement_load() {
+        let runtime = self.runtime.load();
+        if !runtime.try_decrement_load() {
             tracing::warn!(
                 worker_url = %self.metadata.redacted_url,
                 "Attempted to decrement load counter that is already at 0"
             );
         }
-        self.update_running_requests_metrics();
+        self.update_running_requests_metrics(runtime.load());
     }
 
     fn try_admit_pd(&self, count: usize, window: usize) -> bool {
@@ -1947,11 +2194,25 @@ impl Worker for BasicWorker {
         self.publish_state_under(&self.runtime.load(), true);
     }
 
+    // The reading of the default method, each set asked of its table.
+    fn record_outcome(&self, status_code: u16) {
+        if self.is_capacity_status(status_code) {
+            return;
+        }
+        // Past the capacity return, a breaker failure is a retryable status.
+        self.record_circuit_breaker_outcome(!self.is_retryable_status(status_code));
+    }
+
+    // The reading of the default method, each set asked of its table.
+    fn is_breaker_failure(&self, status_code: u16) -> bool {
+        self.is_retryable_status(status_code) && !self.is_capacity_status(status_code)
+    }
+
     fn resilience(&self) -> &ResolvedResilience {
         &self.resilience
     }
 
-    fn http_client(&self) -> &reqwest::Client {
+    fn http_client(&self) -> Arc<reqwest::Client> {
         self.http_client.client()
     }
 
@@ -1960,6 +2221,9 @@ impl Worker for BasicWorker {
     }
 
     fn engine_connection_if_initialized(&self) -> Option<Arc<dyn EngineConnection>> {
+        if !self.http_client.is_policy_current() {
+            return None;
+        }
         self.engine_connection.load_full().get().cloned()
     }
 
@@ -2020,41 +2284,61 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
+                let refused = |reason: &str| WorkerError::ConnectionFailed {
+                    url: self.metadata.spec.url.clone(),
+                    reason: reason.to_owned(),
+                };
+                self.key_check.result().map_err(refused)?;
+                let stale_err = || refused(STALE_POOL_TLS_POLICY);
+                if !self.http_client.is_policy_current() {
+                    return Err(stale_err());
+                }
                 // OnceCell provides lock-free reads after initialization.
-                // get_or_try_init only acquires internal lock on first call.
-                // The initializer's future is boxed: this method's own future
-                // (boxed once per call by the trait) would otherwise carry the
-                // connect path's whole state machine on every call, although
-                // only the first call per worker runs it. The cold path pays
-                // its allocation once; every later call's future holds a
-                // pointer where it held kilobytes.
+                // Box the first dial so its state machine stays out of each call's trait future.
                 let cell = self.engine_connection.load_full();
+                // A connected worker answers from the cell, with no read of
+                // the failed connects.
+                if let Some(client) = cell.get() {
+                    return Ok(Some(Arc::clone(client)));
+                }
+                let failed_before = self.engine_connection.failed.count();
                 let client = cell
                     .get_or_try_init(|| {
                         Box::pin(async {
-                            let runtime_str = self.metadata.spec.runtime_type.to_string();
+                            if !self.http_client.is_policy_current() {
+                                return Err(stale_err());
+                            }
+                            let failure = |e: &str| WorkerError::ConnectionFailed {
+                                url: self.metadata.spec.url.clone(),
+                                reason: format!("Failed to connect to gRPC server: {e}"),
+                            };
+                            // A connect that failed while this caller queued
+                            // is its answer too (`FailedConnects`).
+                            if let Some(e) = self.engine_connection.failed.since(failed_before) {
+                                return Err(failure(&e));
+                            }
+                            let runtime = self.metadata.spec.runtime_type;
                             tracing::info!(
-                                "Lazily initializing gRPC client ({}) for worker: {}",
-                                runtime_str,
+                                "Lazily initializing gRPC client ({runtime}) for worker: {}",
                                 self.metadata.redacted_url
                             );
                             // DP-expanded workers carry a `{base}@{rank}` URL; connect to the base
                             let connected = match &self.engine_connector {
                                 Some(connector) => {
+                                    let dial = EngineDial::for_worker(self).map_err(refused)?;
                                     connector
-                                        .connect_grpc(
-                                            self.metadata.base_url(),
-                                            self.metadata.spec.runtime_type,
-                                        )
+                                        .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
                                         .await
                                 }
                                 None => Err(NO_ENGINE_CONNECTOR.to_string()),
                             };
+                            if !self.http_client.is_policy_current() {
+                                return Err(stale_err());
+                            }
                             match connected {
                                 Ok(client) => {
                                     tracing::info!(
-                                        "Successfully connected gRPC client ({}) for worker: {}",
-                                        runtime_str,
+                                        "Successfully connected gRPC client ({runtime}) for worker: {}",
                                         self.metadata.redacted_url
                                     );
                                     Ok(client)
@@ -2065,15 +2349,15 @@ impl Worker for BasicWorker {
                                         self.metadata.redacted_url,
                                         e
                                     );
-                                    Err(WorkerError::ConnectionFailed {
-                                        url: self.metadata.spec.url.clone(),
-                                        reason: format!("Failed to connect to gRPC server: {e}"),
-                                    })
+                                    Err(failure(&self.engine_connection.failed.record(e)))
                                 }
                             }
                         })
                     })
                     .await?;
+                if !self.http_client.is_policy_current() {
+                    return Err(stale_err());
+                }
                 Ok(Some(Arc::clone(client)))
             }
             ConnectionMode::Zmq => {

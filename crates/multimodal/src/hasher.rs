@@ -1,6 +1,10 @@
-use crate::{media::FrameSampling, types::TransparencyPolicy};
+use crate::{
+    media::{FrameSampling, VideoFetchConfig},
+    types::TransparencyPolicy,
+};
 
-/// Domain tag for digests that mix media bytes with request parameters.
+/// Domain tag for digests that mix media bytes with request parameters or
+/// with their modality.
 ///
 /// Together with the length prefix this makes the `(bytes, params)` encoding
 /// injective, so no two distinct parameter sets share a digest. It separates
@@ -95,7 +99,31 @@ pub fn hash_video_with_sampling(
     max_long_side_pixel: Option<u32>,
     sampling: FrameSampling,
 ) -> String {
+    hash_video_with_config(
+        raw_bytes,
+        &VideoFetchConfig {
+            sample_fps,
+            max_long_side_pixel,
+            sampling,
+            ..VideoFetchConfig::default()
+        },
+    )
+}
+
+/// [`hash_video_with_sampling`] for the frames a clip decodes to under `cfg`:
+/// a rate stated for the engine's loader ([`VideoFetchConfig::loader_fps`])
+/// moves the picks of [`FrameSampling::UpTo`], so its 8 bytes join the digest
+/// there. With none stated, and under every other placement, the digest is
+/// the one [`hash_video_with_sampling`] gives.
+pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -> String {
     const DEFAULT_SAMPLE_FPS: f64 = 2.0;
+    let VideoFetchConfig {
+        sample_fps,
+        max_long_side_pixel,
+        sampling,
+        loader_fps,
+        ..
+    } = *cfg;
     if max_long_side_pixel.is_none()
         && sample_fps == DEFAULT_SAMPLE_FPS
         && sampling == FrameSampling::default()
@@ -118,6 +146,10 @@ pub fn hash_video_with_sampling(
         FrameSampling::UpTo { max_frames } => {
             hasher.update(&[2]);
             hasher.update(&(max_frames as u64).to_le_bytes());
+            // A rate stated for the loader moves this placement's picks.
+            if let Some(rate) = loader_fps {
+                hasher.update(&rate.to_le_bytes());
+            }
         }
         FrameSampling::EvenRounded => {
             hasher.update(&[3]);
@@ -159,13 +191,43 @@ pub fn hash_video_with_sampling(
 }
 
 /// Compute a blake3 hex-digest hash for a single audio payload's raw bytes.
+///
+/// The modality is folded in under `MEDIA_PARAM_DOMAIN`, so the digest is
+/// never the plain one an image or a video of the same bytes takes: the
+/// `mm_hashes` the backend keys its caches on hold one modality's item apart
+/// from another's.
 pub fn hash_audio(raw_bytes: &[u8]) -> String {
-    blake3::hash(raw_bytes).to_hex().to_string()
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(MEDIA_PARAM_DOMAIN);
+    write_len_prefixed(&mut hasher, raw_bytes);
+    hasher.update(b"audio");
+    hasher.finalize().to_hex().to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An audio payload's digest is apart from every image and video digest
+    /// of the same bytes, so no item of one modality takes another's identity.
+    #[test]
+    fn an_audio_digest_is_apart_from_every_image_and_video_digest_of_its_bytes() {
+        let bytes = b"one-payload-read-as-two-modalities";
+        let audio = hash_audio(bytes);
+        let mut others = vec![hash_image(bytes), hash_video(bytes)];
+        for cap in [None, Some(504)] {
+            for policy in [
+                TransparencyPolicy::KeepAlpha,
+                TransparencyPolicy::CompositeOverWhite,
+                TransparencyPolicy::DropAlpha,
+            ] {
+                others.push(hash_image_with_transparency(bytes, cap, policy));
+            }
+        }
+        let shared = others.iter().filter(|other| **other == audio).count();
+        assert_eq!(shared, 0, "image and video digests equal to the audio one");
+        assert_eq!(audio, hash_audio(bytes));
+    }
 
     #[test]
     fn a_transparency_policy_is_part_of_the_hash_except_keep_alpha() {
@@ -224,6 +286,34 @@ mod video_sampling_hash_tests {
         assert_eq!(
             hash_video_with_sampling(CLIP, 2.0, None, FrameSampling::Even),
             hash_video(CLIP)
+        );
+    }
+
+    /// A rate stated for the loader moves the picks of the budget sampler, so
+    /// it has a digest of its own there, also at the rate a clip is sampled by
+    /// when none is stated; no other placement reads it.
+    #[test]
+    fn a_loader_rate_is_part_of_the_hash_under_the_budget_sampler() {
+        let under = |sampling, loader_fps| {
+            hash_video_with_config(
+                CLIP,
+                &VideoFetchConfig {
+                    sampling,
+                    loader_fps,
+                    ..VideoFetchConfig::default()
+                },
+            )
+        };
+        let budget = FrameSampling::UpTo { max_frames: 32 };
+        assert_eq!(
+            under(budget, None),
+            hash_video_with_sampling(CLIP, 2.0, None, budget)
+        );
+        assert_ne!(under(budget, Some(2.0)), under(budget, None));
+        assert_ne!(under(budget, Some(2.0)), under(budget, Some(1.0)));
+        assert_eq!(
+            under(FrameSampling::Interval, Some(1.0)),
+            under(FrameSampling::Interval, None)
         );
     }
 

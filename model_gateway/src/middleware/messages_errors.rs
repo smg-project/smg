@@ -1,20 +1,10 @@
-//! The Messages API's error envelope.
+//! For 4xx and 5xx on `/v1/messages` and its subpaths (including `count_tokens`), wrap even
+//! plain text and empty bodies in the envelope Anthropic SDKs decode. It carries `type: error`,
+//! `error.type`, `error.message`, optional `error.details` and `request_id`.
 //!
-//! Every error answered on `/v1/messages` and `/v1/messages/count_tokens`
-//! leaves as `{"type":"error","error":{"type","message"},"request_id"}`
-//! (with `error.details` when the error carries a code, as a message
-//! thread's refusals do), the shape the Anthropic SDKs decode, whatever
-//! produced it inside: the
-//! gateway's OpenAI-shaped envelope, a plain-text refusal, an empty body. The
-//! status is kept and `error.type` follows from it.
-//!
-//! An OpenAI-shaped error's `error.code` is not copied into the body. Where
-//! the response carries the code in its `x-smg-error-code` header, this
-//! layer keeps the header and a Messages client can read the code there. A
-//! refusal of the request extractors names its code in the body alone and
-//! passes this layer without the header; the HTTP metrics layer, outside
-//! this one, adds it. Any other OpenAI-shaped error that names its code in
-//! the body alone (a worker's relayed refusal) still leaves without one.
+//! The rewrite omits OpenAI's `error.code` but preserves `x-smg-error-code` when present.
+//! For extractor refusals the outer HTTP metrics layer adds the header from an extension.
+//! Other OpenAI errors with body-only codes, such as relayed worker refusals, get no such header.
 
 use std::{
     convert::Infallible,
@@ -28,7 +18,7 @@ use axum::{
     extract::Request,
     http::{
         header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
     },
     response::Response,
 };
@@ -40,25 +30,23 @@ use tower::{Layer, Service};
 
 use super::request_id::{generate_request_id, RequestId};
 
-/// Error bodies are small; one that is not (an upstream relay) is cut here
-/// and the status alone names the error.
+/// If an error body exceeds 1 MiB, derive the error from the status alone.
 const ERROR_BODY_LIMIT: usize = 1 << 20;
 
-/// The routes answered in the Messages API's shape.
+const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
+
 pub fn is_messages_route(path: &str) -> bool {
     path == "/v1/messages" || path.starts_with("/v1/messages/")
 }
 
-/// A request that expects the Messages API's envelope: one to a Messages route,
-/// or one that carries the `anthropic-version` header the Anthropic SDKs send
-/// on every call (a model lookup under `/v1/models`, an unknown URL).
+/// Messages paths qualify even without `anthropic-version`. Anthropic SDKs send that header
+/// on every call, including model lookups and unknown paths.
 pub fn wants_messages_envelope(headers: &HeaderMap, path: &str) -> bool {
-    is_messages_route(path) || headers.contains_key("anthropic-version")
+    is_messages_route(path) || headers.contains_key(ANTHROPIC_VERSION)
 }
 
-/// Anthropic's `error.type` for a status: the documented vocabulary (504 is
-/// its `timeout_error`), the other 4xx as `invalid_request_error`, the other
-/// 5xx as `api_error`.
+/// Use Anthropic's error types, including `timeout_error` for 504. Unlisted 4xx default to
+/// `invalid_request_error` and unlisted 5xx to `api_error`.
 pub fn messages_error_type(status: StatusCode) -> &'static str {
     match status {
         StatusCode::UNAUTHORIZED => "authentication_error",
@@ -74,20 +62,12 @@ pub fn messages_error_type(status: StatusCode) -> &'static str {
     }
 }
 
-/// Re-shapes every error answered on a Messages route into the Messages
-/// API's envelope. Sits outside the route's other middleware so that an
-/// authentication, admission or body-timeout refusal is covered as well, and
-/// once more at the edge, outside the body-size limit, so a declared
-/// over-limit length (refused before any route layer runs) is covered too;
-/// a body already in the shape passes the second pass unchanged.
+/// Wrap route middleware to cover auth, admission and body timeouts. Also wrap the edge body
+/// limit, which can reject a declared length before routing. See [`into_messages_envelope`]
+/// for errors that pass through both layers.
 ///
-/// A layer that costs the other routes nothing: a request to a Messages route
-/// gets its error response re-shaped (a boxed future, as the body is read);
-/// any other request's future is the inner service's own, neither boxed nor
-/// wrapped. (An `axum::middleware::from_fn` form clones and boxes the inner
-/// service and boxes its own future on every request, Messages route or not:
-/// five allocations and several KiB per request on the chat path, measured
-/// 2026-10-21.)
+/// Keep other routes on their own futures. `axum::middleware::from_fn` would clone and box
+/// the inner service and box a future on every request.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MessagesErrorEnvelopeLayer;
 
@@ -99,7 +79,6 @@ impl<S> Layer<S> for MessagesErrorEnvelopeLayer {
     }
 }
 
-/// The service [`MessagesErrorEnvelopeLayer`] wraps a route in.
 #[derive(Clone, Debug)]
 pub struct MessagesErrorEnvelope<S> {
     inner: S,
@@ -131,10 +110,7 @@ where
 }
 
 pin_project! {
-    /// A Messages route's response, its error answers rewritten into the
-    /// API's envelope: the inner future runs in place, and only an error
-    /// answer boxes the rewrite (an `async` block boxed for every Messages
-    /// request was one allocation per request for the rare case).
+    /// Run the inner future in place so only errors allocate a boxed rewrite.
     pub struct EnvelopeFuture<F> {
         #[pin]
         inner: F,
@@ -166,8 +142,7 @@ where
     }
 }
 
-/// The id the request-id middleware assigned (echoed as `x-request-id`), or
-/// a fresh one when the layer is absent.
+/// Uses the ID echoed in `x-request-id` or generates one if the request lacks a `RequestId`.
 pub fn request_id_of(request: &Request) -> String {
     request.extensions().get::<RequestId>().map_or_else(
         || generate_request_id(request.uri().path()),
@@ -175,10 +150,9 @@ pub fn request_id_of(request: &Request) -> String {
     )
 }
 
-/// The response with its body re-shaped into the Messages envelope. Status,
-/// headers and extensions stay (the error-code header and metric label, the
-/// `WWW-Authenticate` challenge, `Retry-After`); a body that already has the
-/// shape keeps its `error` and gains the `request_id` it lacks.
+/// Keep status, extensions and headers like `WWW-Authenticate` and `Retry-After`. Update framing
+/// and encoding for plain JSON. Reuse a Messages error's type, message and decodable `details`
+/// (including thread refusal codes) with the supplied ID. Otherwise derive the type from status.
 pub async fn into_messages_envelope(response: Response, request_id: String) -> Response {
     let (mut parts, body) = response.into_parts();
     let status = parts.status;
@@ -206,15 +180,11 @@ pub async fn into_messages_envelope(response: Response, request_id: String) -> R
     parts
         .headers
         .insert(CONTENT_LENGTH, HeaderValue::from(json.len()));
-    // The body is rebuilt as plain JSON: an encoding or framing the inside
-    // declared for its own body no longer applies.
     parts.headers.remove(CONTENT_ENCODING);
     parts.headers.remove(TRANSFER_ENCODING);
     Response::from_parts(parts, Body::from(json))
 }
 
-/// The `error` of a body that already is a Messages envelope, with the
-/// `details` it carries (the error code a thread refusal names).
 fn messages_error_of(json: &Value) -> Option<ErrorResponse> {
     if json.get("type").and_then(Value::as_str) != Some("error") {
         return None;
@@ -229,8 +199,6 @@ fn messages_error_of(json: &Value) -> Option<ErrorResponse> {
     })
 }
 
-/// The message of a JSON error body of any other shape: the gateway's
-/// `error.message`, a bare `error` string, a top-level `message`.
 fn message_of(json: &Value) -> Option<String> {
     match json.get("error") {
         Some(Value::Object(error)) => match error.get("message") {

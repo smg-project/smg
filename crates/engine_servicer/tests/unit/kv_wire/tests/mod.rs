@@ -1219,3 +1219,53 @@ fn the_hash_checks_parent_memory_counts_physical_copies() {
     assert_eq!((counts.hash_checked, counts.hash_unverifiable), (3, 1));
     assert_eq!((counts.forwarded_stored, counts.forwarded_removed), (4, 2));
 }
+
+/// A batch whose one event is a map of one pair, the key as the caller
+/// encodes it.
+fn batch_keyed(key: rmpv::Value) -> Vec<u8> {
+    let event = rmpv::Value::Map(vec![(key, rmpv::Value::from("AllBlocksCleared"))]);
+    let batch = rmpv::Value::Array(vec![
+        rmpv::Value::from(1.5_f64),
+        rmpv::Value::Array(vec![event]),
+        rmpv::Value::from(0),
+    ]);
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &batch).expect("msgpack encodes");
+    bytes
+}
+
+/// A key sent as msgpack bytes reads as the same key sent as text: the
+/// keys of a tagged map are told in place from either.
+#[test]
+fn a_map_key_sent_as_bytes_reads_as_the_key_sent_as_text() {
+    let text: WireBatch =
+        rmp_serde::from_slice(&batch_keyed(rmpv::Value::from("type"))).expect("decodes");
+    let bytes: WireBatch =
+        rmp_serde::from_slice(&batch_keyed(rmpv::Value::Binary(b"type".to_vec())))
+            .expect("decodes");
+    assert_eq!(
+        text.events,
+        vec![WireEvent::AllBlocksCleared { ownership: None }]
+    );
+    assert_eq!(bytes.events, text.events);
+}
+
+/// A key that is no text is refused in the words an owned `String` key is
+/// refused in: an integer, and bytes that are no UTF-8.
+#[test]
+fn a_map_key_that_is_no_text_is_refused_as_a_string_is() {
+    let refusal = |key: rmpv::Value| {
+        rmp_serde::from_slice::<WireBatch>(&batch_keyed(key))
+            .err()
+            .expect("refused")
+            .to_string()
+    };
+    assert_eq!(
+        refusal(rmpv::Value::from(5)),
+        "invalid type: integer `5`, expected a string"
+    );
+    assert_eq!(
+        refusal(rmpv::Value::Binary(vec![0xff, 0xfe])),
+        "invalid value: byte array, expected a string"
+    );
+}

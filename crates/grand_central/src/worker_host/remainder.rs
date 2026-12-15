@@ -1,5 +1,4 @@
-//! What of a row its object does not hold as stated: the holder keeps it
-//! beside the object, and the two together state the row.
+//! See [`crate::worker_host`] (“The one table”) for how each row field maps to an object.
 
 use std::{sync::Arc, time::Instant};
 
@@ -9,99 +8,69 @@ use super::{found::facts, membership_writer::RowRevision, object::row_status};
 use crate::{
     engine::{demands::DemandFacts, view::WireModes},
     store::{
-        encoding::EncodeOffer, pairing::PairingDescriptor, HealthPolicy, Overload, Reachability,
-        Registrant, Signals, WorkerFacts, WorkerRow,
+        encoding::EncodeOffer, pairing::PairingDescriptor, HealthPolicy, HttpVersion, Overload,
+        Reachability, Registrant, Signals, WorkerFacts, WorkerRow,
     },
 };
 
-/// What a worker's row states and its object does not hold as stated. The
-/// holder keeps one beside each object, and the two together state the row
-/// ([`Objects::row_of`](super::Objects::row_of)).
+/// [`Objects::row_of`](super::Objects::row_of) combines this remainder with the object.
+/// Remove a fact here once the object holds it as stated.
 ///
-/// Of the 24 facts a row states it holds 17 as stated and one bit of an
-/// eighteenth, the engine, and nothing the object holds whole: the key,
-/// the role, the models, the labels, the cache block size and the
-/// bootstrap port are the object's, and so is the status.
-///
-/// Eight facts stand twice, in a narrower form on the object and stated
-/// here; of the engine one bit stands here. The rank and the width share
-/// a line:
-///
-/// | The fact | The object's form | What the object cannot say |
-/// |---|---|---|
-/// | `engine` | the address it dials, where that is not its key | whether the row named its key as its engine or named none: one bit here |
-/// | `dp_rank`, `dp_size` | a width above one, and a rank unless the row is its engine whole | a width of one or of none, and a rank stated beside either |
-/// | `wire_modes` | the one wire it speaks | the other wires of the set |
-/// | `engine_kind` | the runtime the worker crate reads the name as | a name that crate does not know, and a known name as it was written |
-/// | `health` | its checks in whole seconds, off where its host cannot dial the worker | a part of a second, and the policy of a row built with its checks off |
-/// | `overload` | the thresholds its host's monitor judges by, the row's own over the host's defaults, its own alone for an external row or while the host's document switches the defaults off, or none | which of them the row stated |
-/// | `drain_settle_secs` | the window in force | a window stated equal to the object's default, which reads back as none with no word of the row |
-///
-/// Ten are not carried to the object: the incarnation, and the facts a
-/// decision or a collector reads of the row alone. Three of them have a
-/// place of the object's own that no row fills: its priority is unsigned,
-/// it derives its pairing facts at its build, and it reads its admission
-/// window off a label. The row's id and revision, who made it and when
-/// stand here too.
-///
-/// It stays inside the crate: its readers are the crate's own, and a fact
-/// leaves it when the object gets a field that holds the fact as stated.
+/// Keep registered models even though the object holds cards. A gateway can refresh
+/// cards without writing the row, so [`Self::row`] and [`Self::row_before`] can differ.
+/// A health loop can also change the KV engine ID before writing the row. Only the
+/// object needs the labels because the store makes no decision from the old labels.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RowRemainder {
-    /// The row's id, and the revision this was taken at.
     pub standing: RowRevision,
-    /// Who made the row.
     pub maker: Registrant,
     /// When the row was created on the host's clock.
     pub admitted_at: Instant,
     /// The store's number for this life of the key.
     pub incarnation: u64,
-    /// Whether the row names an engine. One that names none dials its key,
-    /// as one that names its key does.
+    /// An omitted engine and an explicit engine equal to the key dial the same address.
     pub names_engine: bool,
-    /// The rank as stated.
+    /// The object omits rank for a whole engine and for widths of zero or one.
     pub dp_rank: u16,
-    /// The width as stated.
+    /// The object cannot distinguish an unstated width from one.
     pub dp_size: u16,
-    /// The whole set of wires.
     pub wire_modes: WireModes,
-    /// The engine family as the handshake named it.
+    /// Preserve the handshake's spelling even for unknown runtimes.
     pub engine_kind: String,
-    /// The policy in its own milliseconds.
+    /// Policy times are in milliseconds. Objects use whole seconds and disable checks
+    /// when the host cannot dial the worker.
     pub health: HealthPolicy,
-    /// The thresholds the registration names for itself, and no default.
+    /// Registered thresholds exclude [host defaults](super::Objects::with_overload_thresholds).
     pub overload: Overload,
-    /// The drain window, where the registration states one.
+    /// Without the row, an explicit window equal to the object's default reads back as absent.
     pub drain_settle_secs: Option<u32>,
-    /// The zone.
     pub zone: Option<String>,
-    /// What the worker offers a prefill-decode partner.
     pub pairing: Option<Arc<PairingDescriptor>>,
-    /// The worker's end of the encode handoff.
     pub encode: EncodeOffer,
-    /// Whether the worker takes images.
     pub vision: bool,
-    /// The engine's admission window.
+    /// The engine's admission window. The object reads its own from a label.
     pub max_running: Option<u32>,
-    /// The priority, signed as the row states it.
+    /// The object's priority is unsigned.
     pub priority: i32,
-    /// From where the worker is reachable.
     pub reachable_from: Reachability,
-    /// How the worker's signals reach the store.
     pub signals: Signals,
-    /// What the worker states for a request's hard demands.
-    pub demand_facts: DemandFacts,
+    pub demand_facts: DemandFacts<()>,
+    /// The registered version distinguishes HTTP/1.1 from unknown. The host may dial another.
+    pub http_version: HttpVersion,
+    /// The controller's runtime and transport number on followed rows, zero otherwise.
+    pub wire_number: u32,
+    /// Registered model IDs in row order.
+    pub models: Box<[String]>,
 }
 
 impl RowRemainder {
-    /// What `row` states and its object does not hold as stated. The row is
-    /// taken apart with no rest pattern, so a fact added to the row does
-    /// not build until this function says where it stands.
+    /// Destructure exhaustively so each new fact requires a choice of where to keep it.
     pub(super) fn of(row: &WorkerRow) -> Self {
         let WorkerRow {
             id,
             facts,
             status: _,
+            overloaded: _,
             revision,
             admitted_at,
             maker,
@@ -113,7 +82,7 @@ impl RowRemainder {
             role: _,
             wire_modes,
             engine_kind,
-            models: _,
+            models,
             dp_rank,
             dp_size,
             labels: _,
@@ -131,6 +100,8 @@ impl RowRemainder {
             overload,
             drain_settle_secs,
             demand_facts,
+            http_version,
+            wire_number,
         } = facts;
         Self {
             standing: RowRevision {
@@ -157,17 +128,15 @@ impl RowRemainder {
             reachable_from: *reachable_from,
             signals: *signals,
             demand_facts: *demand_facts,
+            http_version: *http_version,
+            wire_number: *wire_number,
+            models: models.as_slice().into(),
         }
     }
 
-    /// The row `worker` and this remainder state together: the six facts
-    /// the object holds whole as [`facts`] reads them of it now, its
-    /// status, the address it dials as the engine of a row that names one,
-    /// and every other fact as it was stated.
-    ///
-    /// It is the row the object was laid from, where nothing was set on
-    /// the object since: models set on the object read back as set, under
-    /// the revision this was taken at.
+    /// Reconstruct the original row if the object is unchanged. Refreshed model IDs
+    /// read back under the saved revision. Every registration writer uses the current
+    /// cards to decide whether a key's next life inherits the standing row's status.
     pub(super) fn row(&self, worker: &dyn Worker) -> WorkerRow {
         let Self {
             standing,
@@ -191,14 +160,15 @@ impl RowRemainder {
             reachable_from,
             signals,
             demand_facts,
+            http_version,
+            wire_number,
+            models: _,
         } = self;
         let held = facts(worker, None);
         WorkerRow {
             id: standing.row,
             facts: WorkerFacts {
                 key: held.key,
-                // The object's address is the row's engine, where it named
-                // one.
                 engine: if *names_engine {
                     held.engine
                 } else {
@@ -226,12 +196,24 @@ impl RowRemainder {
                 overload: *overload,
                 drain_settle_secs: *drain_settle_secs,
                 demand_facts: *demand_facts,
+                http_version: *http_version,
+                wire_number: *wire_number,
             },
             status: row_status(worker.status()),
+            overloaded: worker.is_overloaded(),
             revision: standing.revision,
             admitted_at: *admitted_at,
             maker: maker.clone(),
         }
+    }
+
+    /// Use registered models for the store's decisions about session pins across lives
+    /// and which model lists lose this worker. Card refreshes leave those lists unchanged.
+    /// All other fields come from [`Self::row`].
+    pub(super) fn row_before(&self, worker: &dyn Worker) -> WorkerRow {
+        let mut row = self.row(worker);
+        row.facts.models = self.models.to_vec();
+        row
     }
 }
 

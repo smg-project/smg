@@ -51,8 +51,9 @@ async fn execute_passthrough(router: &RouterContext, req_ctx: &RequestContext) -
 
     worker::record_router_request(model_id, true);
     let (url, req_headers) = worker::build_request(&*req_ctx.worker, req_ctx.headers.as_ref());
+    let client = req_ctx.worker.http_client();
     let response = match worker::send_request(
-        &router.http_client,
+        &client,
         &url,
         &req_headers,
         &req_ctx.request,
@@ -184,7 +185,7 @@ async fn run_tool_loop(
 ) -> Result<(), String> {
     let session_id = format!("msg_{}", uuid::Uuid::now_v7());
     let mcp_servers = req_ctx.mcp_servers.take().unwrap_or_default();
-    let session = McpToolSession::new(&router.mcp_orchestrator, mcp_servers, &session_id);
+    let session = McpToolSession::new(&router.mcp_orchestrator, mcp_servers, session_id);
 
     // Inject MCP tools into the request as regular tools
     mcp::inject_mcp_tools_into_request(&mut req_ctx.request, &session);
@@ -193,6 +194,7 @@ async fn run_tool_loop(
     let mut total_input_tokens: u32 = 0;
     let mut total_output_tokens: u32 = 0;
     let mut is_first_iteration = true;
+    let mut calls_run = 0;
     // Reusable SSE encoder shared across every event emitted for this stream.
     let mut encoder = SseEncoder::new();
 
@@ -226,7 +228,14 @@ async fn run_tool_loop(
         }
 
         // Check if we should continue the tool loop
-        match mcp::process_iteration(&consumed.iteration, &session, &req_ctx.model_id).await {
+        match mcp::process_iteration(
+            &consumed.iteration,
+            &session,
+            &req_ctx.model_id,
+            &mut calls_run,
+        )
+        .await
+        {
             mcp::ToolLoopAction::Done => {
                 sse::emit_final(
                     &tx,
@@ -283,8 +292,9 @@ async fn send_streaming_request(
     worker::record_router_request(&req_ctx.model_id, true);
 
     let (url, req_headers) = worker::build_request(&*req_ctx.worker, req_ctx.headers.as_ref());
+    let client = req_ctx.worker.http_client();
     let response = worker::send_request(
-        &router.http_client,
+        &client,
         &url,
         &req_headers,
         &req_ctx.request,

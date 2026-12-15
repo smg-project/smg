@@ -1,10 +1,5 @@
-//! The compatible prefill/decode pairs of a membership snapshot (#2483).
-//!
-//! Pairing descriptors ([`smg_worker::pd::pairing`]) never change after a worker is
-//! built and membership changes rarely, so which decodes a prefill may pair
-//! with is decided once per snapshot, here, and shared by every request.
-//! Placement then reads a prefill's partner list instead of comparing
-//! descriptors on the request path.
+//! Pairing descriptors are fixed at construction and membership changes rarely.
+//! Compute compatible prefill/decode pairs once per snapshot and share the lists across requests.
 
 use std::sync::{Arc, OnceLock};
 
@@ -16,11 +11,9 @@ use smg_worker::{
 
 use crate::routers::common::{pair_classes, place_request::stated_facts, snapshot::RoutingPool};
 
-/// A shared, immutable list of workers, as the routing snapshot holds them.
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// The wire a PD pair is drawn from: each has its own prefill and decode
-/// pools, since the rendezvous rides the transport.
+/// PD rendezvous uses the transport, so each wire has its own prefill and decode pools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdWire {
     Grpc,
@@ -37,7 +30,6 @@ impl PdWire {
         }
     }
 
-    /// The (prefill, decode) pools of this wire.
     pub(crate) const fn pools(self) -> (RoutingPool, RoutingPool) {
         match self {
             Self::Grpc => (RoutingPool::GrpcPrefill, RoutingPool::GrpcDecode),
@@ -45,11 +37,8 @@ impl PdWire {
         }
     }
 
-    /// Whether a pair on this wire must share a runtime. The gRPC wire
-    /// builds one request for the pair, in the message type of the prefill's
-    /// runtime, and each worker's client sends only its own runtime's type:
-    /// a pair of two runtimes cannot be dispatched at all. The HTTP wire
-    /// forwards one JSON body to both sides and has no such fact.
+    /// gRPC builds one request in the prefill runtime's message type. Each client sends
+    /// only its own runtime's type. HTTP forwards the same JSON body to both sides.
     pub(crate) const fn runtime_specific(self) -> bool {
         match self {
             Self::Grpc => true,
@@ -57,13 +46,9 @@ impl PdWire {
         }
     }
 
-    /// Why `prefill` and `decode` cannot pair on this wire under `mode`: the
-    /// wire's own fact first, then the mode's rule over the descriptors
-    /// ([`PdPairing::mismatch`]). The pairing mode says how much of the KV
-    /// handoff is compared and `Off` compares none of it; a known runtime
-    /// difference on a runtime-specific wire is not the handoff's fact but
-    /// the wire's, so no mode switches it off. An unknown runtime is not a
-    /// different one and pairs as the mode says.
+    /// A known runtime difference on a runtime-specific wire takes precedence in every mode.
+    /// Otherwise, including for unknown runtimes, `PdPairing::mismatch` decides. There
+    /// `Off` skips KV handoff checks but still requires matching prepared-input contracts.
     fn mismatch(
         self,
         prefill: &PdPairing,
@@ -77,8 +62,7 @@ impl PdWire {
     }
 }
 
-/// Why no prefill in a snapshot can pair with any decode: each pool's distinct
-/// pairing keys and the components the pools disagreed on, sorted.
+/// Sorted, distinct pairing keys per pool and mismatch components for a refused snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PairingRefusal {
     pub prefill: Vec<String>,
@@ -86,34 +70,22 @@ pub(crate) struct PairingRefusal {
     pub mismatches: Vec<String>,
 }
 
-/// One wire's prefill and decode pools with, for every prefill that has at
-/// least one compatible decode, that prefill's partners.
+/// Use the full pools for role verdicts. Every placement, including the overload default,
+/// must respect these partner lists and the wire they were built for.
 #[derive(Debug)]
 pub(crate) struct PdPairIndex {
-    /// The wire the pairs were made for. Placement reads the wire's facts
-    /// from here, so they are the ones the lists were built by.
     pub wire: PdWire,
-    /// The prefill pool as the snapshot holds it, for role verdicts.
     pub prefill_pool: Arc<[Arc<dyn Worker>]>,
-    /// The decode pool as the snapshot holds it, for role verdicts.
     pub decode_pool: Arc<[Arc<dyn Worker>]>,
     /// Prefill workers with at least one compatible decode, in pool order.
     pub prefill: Arc<[Arc<dyn Worker>]>,
-    /// Parallel to `prefill`: each worker's compatible decodes, in pool
-    /// order. Prefills with equal descriptors share one list.
+    /// Compatible decodes in pool order, parallel to `prefill`. Equal descriptors share a list.
     pub partners: Vec<Arc<[Arc<dyn Worker>]>>,
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
-    /// What Grand Central is lent of this index ([`Published`]): empty
-    /// until the engine first places a pair over it.
     published: OnceLock<Published>,
 }
 
-/// What Grand Central is lent of an index ([`PdPairIndex::lent`]): the
-/// two pools as the engine's published lists, the prefill pool's and then
-/// the decode pool's, and their pair classes. Each list holds its pool, the
-/// cell the engine keeps its value of the pool in, and what this gateway
-/// states of the pool's workers beside their objects ([`stated_facts`]).
 #[derive(Debug)]
 struct Published {
     lists: [PublishedList; 2],
@@ -121,10 +93,6 @@ struct Published {
 }
 
 impl PdPairIndex {
-    /// Pair every prefill with the decodes it can pair with on `wire` under
-    /// `mode` (see [`PdWire::mismatch`]). Every placement of the wire reads
-    /// these lists, the overload default included, so a pair the wire cannot
-    /// carry is handed out by none of them.
     pub(crate) fn build(
         prefill_pool: Arc<[Arc<dyn Worker>]>,
         decode_pool: Arc<[Arc<dyn Worker>]>,
@@ -142,9 +110,6 @@ impl PdPairIndex {
                     let pairs = |d: &Arc<dyn Worker>| {
                         wire.mismatch(descriptor, d.pd_pairing(), mode).is_none()
                     };
-                    // `Off` sorts nothing of the handoff: where the wire
-                    // keeps no decode apart either, the pool itself is the
-                    // list and none is built.
                     let list: Workers =
                         if mode == PdPairingMode::Off && decode_pool.iter().all(pairs) {
                             Arc::clone(&decode_pool)
@@ -177,10 +142,7 @@ impl PdPairIndex {
         }
     }
 
-    /// What the engine is lent of the index, made at the first call and
-    /// kept with the index: a membership pays for it once, and a gateway
-    /// whose pairs no engine places never does. A call that arrives during
-    /// the first waits for it.
+    /// Build once per index on first use by the engine. Concurrent callers wait for initialization.
     fn published(&self) -> &Published {
         let list = |pool: &Workers| PublishedList::stating(Arc::clone(pool), stated_facts(pool));
         self.published.get_or_init(|| Published {
@@ -189,32 +151,21 @@ impl PdPairIndex {
         })
     }
 
-    /// The two pools as Grand Central is lent them, the prefill pool
-    /// and then the decode pool, and their pair classes: the class of every
-    /// worker of the two pools, in each pool's order, and the table of the
-    /// classes that pair, which are these partner lists as the engine's
-    /// pair decision reads them ([`pair_classes::of`]). Each pool is lent
-    /// with the cell that stands beside it in this index and with what the
-    /// gateway states of its workers. The engine keeps its value of the
-    /// list in that cell from the index's first pair on, and the value
-    /// falls with the index, as the lists do.
-    ///
-    /// The lists and the classes are read from one place
-    /// ([`Self::published`]): a pair's lending reads no more than it did
-    /// while the gateway stated no fact.
+    /// Lend prefill then decode, with `stated_facts` and class IDs in each pool's order.
+    /// `pair_classes::of` expresses the partner lists as a table of compatible classes.
+    /// Repeated calls share the facts, classes and each pool's cell. The engine's list value
+    /// lives in that cell from the first pair until the index drops.
     pub(crate) fn lent(&self) -> ([LentList<'_>; 2], &PartnerClasses) {
         let published = self.published();
         let [prefill, decode] = &published.lists;
         ([prefill.lent(), decode.lent()], &published.classes)
     }
 
-    /// Whether some prefill can pair at all: both pools have workers and at
-    /// least one pair is compatible. Availability is not consulted.
+    /// Checks compatibility alone, regardless of worker availability.
     pub(crate) fn can_pair(&self) -> bool {
         !self.prefill.is_empty()
     }
 
-    /// An index over two empty pools of `wire`.
     pub(crate) fn empty(wire: PdWire) -> Self {
         Self {
             wire,
@@ -228,7 +179,6 @@ impl PdPairIndex {
     }
 }
 
-/// The distinct pairing keys of one pool, sorted.
 fn pairing_keys(pool: &[Arc<dyn Worker>]) -> Vec<String> {
     let mut keys: Vec<String> = pool.iter().map(|w| w.pd_pairing().key()).collect();
     keys.sort();
@@ -236,7 +186,6 @@ fn pairing_keys(pool: &[Arc<dyn Worker>]) -> Vec<String> {
     keys
 }
 
-/// The distinct components on which the pools' workers cannot pair, sorted.
 fn pairing_mismatches(
     prefill: &[Arc<dyn Worker>],
     decode: &[Arc<dyn Worker>],
@@ -320,14 +269,12 @@ mod tests {
         );
         assert_eq!(urls(&index.partners[0]), ["grpc://d:nixl"]);
         assert_eq!(urls(&index.partners[1]), ["grpc://d:mooncake"]);
-        // An unknown transport pairs with either side under lenient mode.
         assert_eq!(
             urls(&index.partners[2]),
             ["grpc://d:nixl", "grpc://d:mooncake"]
         );
         assert!(index.refusal.is_none());
 
-        // Strict mode drops the prefill that reports no transport.
         let strict = PdPairIndex::build(
             Arc::clone(&prefill),
             Arc::clone(&decode),
@@ -339,8 +286,6 @@ mod tests {
             ["grpc://p:nixl", "grpc://p:mooncake"]
         );
 
-        // Off compares nothing of the handoff: every prefill of this
-        // one-runtime fleet shares the whole decode pool.
         let off = PdPairIndex::build(
             prefill,
             Arc::clone(&decode),
@@ -388,7 +333,6 @@ mod tests {
                 mismatches: vec!["transport".to_string()],
             })
         );
-        // A pool with no workers at all is not a refusal.
         assert!(PdPairIndex::empty(PdWire::Grpc).refusal.is_none());
     }
 
@@ -404,7 +348,6 @@ mod tests {
         )
     }
 
-    /// Three prefills on three runtimes over decodes on two of them.
     fn three_runtimes() -> (Workers, Workers) {
         let prefill = Arc::from([
             worker_on("grpc://p:a", WorkerType::Prefill, RuntimeType::Vllm),
@@ -427,15 +370,11 @@ mod tests {
             PdWire::Grpc,
             PdPairingMode::Off,
         );
-        // Each prefill lists the decodes of its own runtime; the one with no
-        // decode on its runtime is in no pair, though the pool has decodes.
         assert_eq!(urls(&index.prefill), ["grpc://p:a", "grpc://p:b"]);
         assert_eq!(urls(&index.partners[0]), ["grpc://d:a"]);
         assert_eq!(urls(&index.partners[1]), ["grpc://d:b"]);
         assert!(index.refusal.is_none());
 
-        // The other wire forwards one body to both sides: off pairs
-        // everything there, as it did.
         let http = PdPairIndex::build(
             prefill,
             Arc::clone(&decode),
@@ -476,12 +415,10 @@ mod tests {
                 mismatches: vec!["runtime".to_string()],
             })
         );
-        // One cause, one answer: the mode's own refusal of the same fleet.
         assert_eq!(
             off.refusal,
             build(PdWire::Grpc, PdPairingMode::Lenient).refusal
         );
-        // Where the wire has no such fact the pair stands under off.
         let http = build(PdWire::Http, PdPairingMode::Off);
         assert!(http.can_pair());
         assert!(http.refusal.is_none());
@@ -505,7 +442,6 @@ mod tests {
                 mode,
             )
         };
-        // Unknown is not different: the wire's fact holds nothing apart.
         assert!(build(PdPairingMode::Off).can_pair());
         assert!(build(PdPairingMode::Lenient).can_pair());
         let strict = build(PdPairingMode::Strict);
@@ -516,10 +452,6 @@ mod tests {
         );
     }
 
-    /// The two pools are lent with what the gateway states of each worker:
-    /// the number of its runtime and transport and nothing else, in each
-    /// pool's order. The facts, the cells and the pair classes are the
-    /// index's own: a second lending hands the same ones.
     #[test]
     fn the_pools_are_lent_with_the_wire_each_worker_is_on() {
         let (prefill, decode) = three_runtimes();
@@ -533,14 +465,9 @@ mod tests {
         assert!(Arc::ptr_eq(prefills.workers, &prefill));
         assert!(Arc::ptr_eq(decodes.workers, &decode));
         let numbers = |list: LentList<'_>| -> Vec<u32> {
-            let stated = |facts: &FixedFacts| {
-                let mut wire_alone = FixedFacts::default();
-                wire_alone.demands.runtime = facts.demands.runtime;
-                assert_eq!(*facts, wire_alone, "the wire and nothing else");
-                facts.demands.runtime
-            };
             let facts = list.facts.expect("one fact a worker");
-            facts.iter().map(stated).collect()
+            assert_eq!(facts, &*stated_facts(list.workers), "the one function's");
+            facts.iter().map(|facts| facts.demands.runtime).collect()
         };
         let on = |runtime| wire_number(runtime, ConnectionMode::Grpc);
         assert_eq!(
@@ -563,7 +490,6 @@ mod tests {
         let at = |list: LentList<'_>| list.facts.map(<[FixedFacts]>::as_ptr);
         assert_eq!(at(prefills), at(again));
 
-        // Two empty pools are lent as two lists of no worker and no fact.
         let empty = PdPairIndex::empty(PdWire::Http);
         let ([prefills, decodes], _) = empty.lent();
         assert!(prefills.workers.is_empty() && decodes.workers.is_empty());

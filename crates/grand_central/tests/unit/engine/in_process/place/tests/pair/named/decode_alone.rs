@@ -247,8 +247,8 @@ fn a_decode_named_alone_is_counted_among_the_picks_first_partners() {
 
 /// Where no decode can be sent to, the decode's number is not read: the
 /// pair is placed as one that names no worker. Over decodes that are all
-/// over their thresholds the binding's rule takes the one that holds the
-/// fewest requests, whatever the header's text.
+/// over their thresholds the decode profile places it, whatever the
+/// header's text.
 ///
 /// The classic router takes the least-loaded of the pick's partners over
 /// a decode pool all over its thresholds, with no read of the header
@@ -261,13 +261,11 @@ fn where_no_decode_can_be_sent_to_the_decodes_number_is_not_read() {
     for decode in lists.decodes.iter() {
         decode.set_overloaded(true);
     }
-    lists.decodes[0].increment_load();
-    lists.decodes[2].increment_load();
     let pair = lists.under(&classes, &Open);
     for number in ["0", "2", "7", "one"] {
         let (pairs, missed) = asked(engine, &lists, pair, number, 2);
-        let least = BTreeSet::from([1_usize]);
-        assert_eq!((decodes_of(&pairs), missed), (least, 0), "names {number}");
+        assert_eq!(missed, 0, "names {number}");
+        assert!(!pairs.is_empty(), "names {number}");
     }
 }
 
@@ -555,12 +553,67 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     lists.decodes[0].set_overloaded(true);
     lists.prefills[1].set_status(WorkerStatus::NotReady);
     let pair = lists.under(&classes, &Open);
-    let unnamed = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-    assert_eq!(placed(engine, &lists, &unnamed), Ok((0, 0)), "by load");
+    let ready = BTreeSet::from([(0, 0)]);
     for number in ["0", "1", "one"] {
-        let by_load = (BTreeSet::from([(0, 0)]), 0);
-        assert_eq!(asked(engine, &lists, pair, number, 2), by_load, "{number}");
+        let (pairs, missed) = asked(engine, &lists, pair, number, 2);
+        assert_eq!(missed, 0, "{number}");
+        assert_eq!(pairs, ready, "{number}");
     }
+}
+
+/// Where no prefill the route's rule takes opens the pair, the decode's
+/// number is not read, and the call goes as one that names no worker: the
+/// wait its first decision says goes to the rule. Here the one prefill
+/// stands at its admission limit beside one open decode, and the request
+/// names that decode. Under a rule that refuses the prefill, the count
+/// asks the rule of the two workers and finds no prefill that opens the
+/// pair. The first decision, over the lists whole, says the wait, the
+/// rule is asked of the prefill again, and the pair is shed with no
+/// endpoint under `admits`. A rule that takes the prefill and no decode
+/// opens no pair either: it is asked of both workers again, and the pair
+/// is shed the same way. Under a rule that takes both workers the number
+/// is read: the call is held to the rule's prefill ahead of its first
+/// ask, and the wait that ask says answers it, with the rule asked of no
+/// worker behind it.
+///
+/// The classic router refuses for the prefill's role where its filter
+/// takes no prefill, and for the decode's role where it takes the prefill
+/// and no decode: each ahead of the prefills' limit and of the header
+/// (`P:3469-3472`, `P:3522-3540`, `P:3565-3592` on main `9db3fdac9`).
+#[test]
+fn a_decode_named_alone_whose_number_is_not_read_asks_its_rule_ahead_of_the_wait() {
+    let engine = ring_decode();
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let full = Gates(|_| false, |_| true);
+    let (prefill, decode) = (lists.prefills[0].url(), lists.decodes[0].url());
+    // The call's answer, and how often its rule was asked of a worker.
+    let waiting = |takes: [bool; 2]| {
+        let asked = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            asked.set(asked.get() + 1);
+            (takes[0] || worker.url() != prefill) && (takes[1] || worker.url() != decode)
+        };
+        let headers = [(TARGET, "0")];
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(&rule),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &full)))
+        };
+        (placed(engine, &lists, &request), asked.get())
+    };
+    let ruled = || {
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            emptied_by: "admits",
+            retry_after_secs: 1,
+            side: None,
+        })
+    };
+    let waits = Err(Unplaced::PrefillsFull);
+    assert_eq!(waiting([false, true]), (ruled(), 3), "no prefill taken");
+    assert_eq!(waiting([true, false]), (ruled(), 4), "no decode taken");
+    assert_eq!(waiting([true, true]), (waits, 3), "read");
 }
 
 /// A prefill opens the pair by a partner the call counts, and by no other
@@ -641,9 +694,8 @@ fn a_prefill_over_its_thresholds_opens_the_pair_under_a_profile_that_weighs() {
 /// thresholds opens no pair, though a decode the call counts partners it.
 /// Here every prefill is over them. The second one's partner can be sent
 /// to, and the first one's is over its thresholds too. The header is not
-/// read: the binding's default pairs the first prefill, the less loaded,
-/// with its partner by load, as for a request that names nobody. Lent the
-/// one counted decode's place, that default would pair the second.
+/// read: the binding's default pairs by the profiles, as for a request
+/// that names nobody.
 ///
 /// The classic router lifts the overload veto off a prefill pool for a
 /// policy that weighs load itself and for no other (`P:2672-2674`). Under
@@ -663,11 +715,11 @@ fn a_prefill_over_its_thresholds_opens_no_pair_under_a_profile_that_does_not_wei
         lists.prefills[1].increment_load();
     }
     let pair = lists.under(&classes, &Open);
-    let unnamed = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-    assert_eq!(placed(engine, &lists, &unnamed), Ok((0, 0)), "by load");
+    let partnered = BTreeSet::from([(0, 0), (1, 1)]);
     for number in ["0", "1", "one"] {
-        let by_load = (BTreeSet::from([(0, 0)]), 0);
-        assert_eq!(asked(engine, &lists, pair, number, 2), by_load, "{number}");
+        let (pairs, missed) = asked(engine, &lists, pair, number, 2);
+        assert_eq!(missed, 0, "{number}");
+        assert!(pairs.is_subset(&partnered) && !pairs.is_empty(), "{number}");
     }
 }
 
@@ -831,4 +883,161 @@ fn the_prefills_are_read_as_far_as_the_first_that_opens_the_pair() {
     // The one decode that can be sent to, then each prefill that can.
     let read = [&decodes[1..], &prefills[..3]].concat();
     assert_eq!(asks[..read.len()], read, "no prefill opens the pair");
+}
+
+/// The prefills of 600 rounds of two pairs with no rule and then one pair
+/// that names the decode `0` under `rule`, over three prefills that turn
+/// and three decodes, all of which pair: how often each prefill took a
+/// pair with no rule, and how often it took a pair that names its decode.
+/// `overloaded` puts every decode over its thresholds: where it does not,
+/// each decode stands as its caller left it.
+fn turns_beside_a_named_decode(
+    rule: WorkerRule<'_>,
+    overloaded: bool,
+    lists: &Lists,
+) -> [[usize; 3]; 2] {
+    let engine = ring_decode();
+    let classes = lists.every();
+    if overloaded {
+        for decode in lists.decodes.iter() {
+            decode.set_overloaded(true);
+        }
+    }
+    let key = [(MANUAL_SESSION_HEADER, "talk-1")];
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "0")];
+    let mut prefills = [[0_usize; 3]; 2];
+    for _ in 0..600 {
+        for _ in 0..2 {
+            let plain = PlaceRequest {
+                headers: &key,
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            let (prefill, _) = placed(engine, lists, &plain).expect("a placement");
+            prefills[0][prefill] += 1;
+        }
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(rule),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        match placed(engine, lists, &request) {
+            Ok((prefill, _)) => prefills[1][prefill] += 1,
+            Err(unplaced) => {
+                let ruled = Unplaced::Shed {
+                    reason: ShedReason::NoEndpoints,
+                    emptied_by: "admits",
+                    retry_after_secs: 1,
+                    side: None,
+                };
+                assert_eq!(unplaced, ruled, "shed under the rule's name");
+            }
+        }
+    }
+    prefills
+}
+
+/// A ruled pair that names its decode takes no turn of a list where its
+/// rule alone left no prefill that opens the pair: a rule that takes no
+/// prefill, and one that takes no decode. Beside such pairs the pairs with
+/// no rule go 400, 400 and 400 on the prefills, and each such pair is shed
+/// under the rule's name. Its first decision took a turn of the prefills
+/// before, and the pairs with no rule went 600, 600 and 0. Behind a rule
+/// that takes no decode the call makes one decision more, held to the
+/// rule's prefills and lent no decode: it takes no turn of the prefills.
+#[test]
+fn a_named_decode_whose_rule_leaves_no_prefill_that_opens_takes_no_turn_of_a_list() {
+    for side in 0..2 {
+        let lists = Lists::of(3, 3);
+        let refused = [&lists.prefills, &lists.decodes][side];
+        let refused: Vec<&str> = refused.iter().map(|worker| worker.url()).collect();
+        let none_of_it = |worker: &dyn Worker| !refused.contains(&worker.url());
+        let [plain, named] = turns_beside_a_named_decode(&none_of_it, false, &lists);
+        assert_eq!((plain, named), ([400; 3], [0; 3]), "list {side}");
+    }
+}
+
+/// Where a decision behind such a call's first places the pair, it takes
+/// the list's turn, once. Here the rule takes every prefill and one decode,
+/// which stands over its thresholds beside two open decodes the rule
+/// refuses: under the rule no prefill opens the pair, and under none one
+/// does. The first decision is made over the lists whole and takes no
+/// turn. The next is held to the rule's workers: its prefill is the
+/// profile's pick among the list's every prefill, and its decode goes by
+/// load. Each prefill takes 600 of the 1,800 pairs, and the pairs that
+/// name a decode go to one prefill, the third of each round.
+///
+/// The gateway's own pair selection asks its prefill policy once for such
+/// a request: the decode pool it admits stands over its thresholds alone,
+/// so every prefill is open (`pair_pass` in
+/// `model_gateway/src/routers/common/placement.rs`).
+#[test]
+fn a_named_decode_a_later_decision_places_takes_the_lists_turn_once() {
+    let lists = Lists::of(3, 3);
+    lists.decodes[0].set_overloaded(true);
+    let over = lists.decodes[0].url().to_owned();
+    let prefills: Vec<&str> = lists.prefills.iter().map(|worker| worker.url()).collect();
+    let rule = |worker: &dyn Worker| prefills.contains(&worker.url()) || worker.url() == over;
+    let [plain, named] = turns_beside_a_named_decode(&rule, false, &lists);
+    let both = [0, 1, 2].map(|prefill| plain[prefill] + named[prefill]);
+    assert_eq!(both, [600; 3], "one turn of the list");
+    let (mut plain, mut named) = (plain, named);
+    plain.sort_unstable();
+    named.sort_unstable();
+    assert_eq!((plain, named), ([0, 600, 600], [0, 0, 600]));
+}
+
+/// Where a read that asks no rule finds no prefill that opens the pair
+/// either, the fleet's state left the pair nobody to name, and no rule
+/// did: the pair goes on as before. Here every decode stands over its
+/// thresholds, and the rule takes every worker. The pair is placed behind
+/// the prefill its own profile picks, by the turn of the list that a pair
+/// with no rule takes: each prefill takes 600 of the 1,800 pairs, and the
+/// pairs that name a decode go to one prefill, the third of each round.
+#[test]
+fn a_named_decode_no_decode_of_which_can_be_sent_to_takes_the_lists_turn() {
+    let lists = Lists::of(3, 3);
+    let everyone = |_: &dyn Worker| true;
+    let [plain, named] = turns_beside_a_named_decode(&everyone, true, &lists);
+    let both = [0, 1, 2].map(|prefill| plain[prefill] + named[prefill]);
+    assert_eq!(both, [600; 3], "one turn of the list");
+    let (mut plain, mut named) = (plain, named);
+    plain.sort_unstable();
+    named.sort_unstable();
+    assert_eq!((plain, named), ([0, 600, 600], [0, 0, 600]));
+}
+
+/// A labelled pair whose decode's side alone reads the name counts its
+/// decodes as any pair does: the number counts the decodes the labels
+/// leave out too. A number that reaches a decode that carries them is
+/// placed there, behind a prefill that carries them. One that reaches a
+/// decode they leave out is shed under the target's name, for the decodes,
+/// and so is a number past the count. A request that names no worker is
+/// placed among the workers that carry the labels.
+#[test]
+fn a_labelled_pair_whose_decode_alone_is_named_counts_the_decodes_its_labels_leave_out() {
+    let engine = gold("round_robin", "consistent_hashing");
+    // Prefills 0 and 1 carry the label, and decodes 1 and 2.
+    let lists = carrying([&[true, true, false], &[false, true, true]]);
+    let classes = lists.every();
+    for (number, reached) in [("1", 1), ("2", 2)] {
+        for _ in 0..4 {
+            let answer = named(engine, &lists, lists.under(&classes, &Open), number);
+            let (prefill, decode) = answer.expect("a placement");
+            assert!(prefill < 2, "names {number}: prefill {prefill}");
+            assert_eq!(decode, reached, "names {number}");
+        }
+    }
+    for number in ["0", "3", "7"] {
+        let answer = named(engine, &lists, lists.under(&classes, &Open), number);
+        assert_eq!(answer, Err(missed_on(PairSide::Decode)), "names {number}");
+    }
+    for _ in 0..6 {
+        let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let (prefill, decode) = placed(engine, &lists, &request).expect("a placement");
+        assert!(prefill < 2 && decode > 0, "({prefill}, {decode})");
+    }
 }

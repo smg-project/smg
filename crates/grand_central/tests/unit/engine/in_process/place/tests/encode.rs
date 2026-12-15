@@ -1,9 +1,35 @@
 //! The cases of a request with an encode request's three lists.
 
+#[path = "encode/admission/admitted.rs"]
+mod admitted;
+mod budget;
+mod by_estimate;
+mod by_request;
+mod canary;
+mod canary_by_request;
+#[path = "encode/admission/encoders_load_limit.rs"]
+mod encoders_load_limit;
+#[path = "encode/rule/figures.rs"]
+mod figures;
+#[path = "encode/admission/held.rs"]
+mod held;
+mod holding;
+#[path = "encode/admission/limit.rs"]
 mod limit;
 mod named;
+mod overriding;
+mod ring_by_request;
 mod rows;
+#[path = "encode/rule/ruled.rs"]
 mod ruled;
+#[path = "encode/rule/ruled_ring.rs"]
+mod ruled_ring;
+mod sessions;
+mod trace_rows;
+#[path = "encode/admission/trued.rs"]
+mod trued;
+#[path = "encode/rule/turns.rs"]
+mod turns;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -13,6 +39,7 @@ use super::{
 };
 use crate::{
     engine::{decision_engine::DecodeRefused, EncoderFacts},
+    store::EncodeHandoff,
     tracking::lease::TransportClass,
 };
 
@@ -66,13 +93,20 @@ impl Picker for ByItem {
 /// The encode document of the classic router's recorded lines: the
 /// `power_of_two` preset on each of the three sides, each picking the
 /// worker that holds the fewest requests, with a pair's decode picked when
-/// `decode` says.
+/// `decode` says. No profile keeps the preset's scorer. With no report
+/// that scorer ties the workers that hold as many requests, as a profile
+/// with no scorer does. And it orders by its rows
+/// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
+/// which holds a request that states a route's rule to its rule's workers
+/// ahead of its first decision. Under this document a rule is asked behind
+/// that decision: the road these lines are held on.
 fn fewest(decode: DecodePick) -> PolicySpec {
     let preset = "power_of_two";
     let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
     document.plans.pd_pair.decode = decode;
     for profile in document.profiles.values_mut() {
         profile.pick = "count-first".into();
+        profile.score.clear();
     }
     document
 }
@@ -126,7 +160,7 @@ type Said<'a> = (&'a [EncoderFacts], &'a [u32]);
 /// What an encoder of the one encode class states: no push, no references.
 const PLAIN: EncoderFacts = EncoderFacts {
     class: 1,
-    pushes: false,
+    handoff: EncodeHandoff::Rendezvous,
     references: false,
 };
 
@@ -264,7 +298,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
     }
     // The one encoder pushes, takes references and hands to the prefill.
     let pushes = [EncoderFacts {
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         references: true,
         ..PLAIN
     }];
@@ -296,6 +330,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
 
     let with_none = PlaceRequest {
         media: MediaCounts::NONE,
+        made: Default::default(),
         ..with_an_image
     };
     let mut placement = engine.place(&with_none).expect("a placement");
@@ -335,6 +370,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
             video: 1,
             ..MediaCounts::NONE
         },
+        made: Default::default(),
         ..with_an_image
     };
     let mut placement = engine.place(&with_a_video).expect("a placement");
@@ -422,7 +458,7 @@ fn an_encode_request_is_placed_on_its_pair_and_on_each_items_encoder() {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![rid],
         strip_lineage: false,
     });
@@ -486,7 +522,7 @@ fn items_handed_as_one_are_placed_on_one_encoder_and_the_placement_says_so() {
         ..EncodeItems::default()
     };
     let pushing = [EncoderFacts {
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         ..PLAIN
     }; 2];
     let request = asking(three.lists((&pushing, &[1])), items);
@@ -556,7 +592,7 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     };
     let lists = three.lists((&[PLAIN; 2], &[1]));
     let mut call = Call::default();
-    let asked = ask(
+    let asked = ask::<true, false>(
         engine.loaded(),
         &asking(lists, both),
         &lists,
@@ -571,7 +607,7 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     // be sent to.
     trip(&three.workers[0][0]);
     let mut call = Call::default();
-    let asked = ask(
+    let asked = ask::<true, false>(
         engine.loaded(),
         &asking(lists, both),
         &lists,
@@ -636,12 +672,16 @@ fn a_rule_that_panics_inside_an_encode_requests_decision_passes_its_panic() {
         keys: &keys,
         ..EncodeItems::default()
     };
-    // The rule panics at its first question alone: a panic swallowed there
-    // would leave the walk a rule that admits, and the call's next decision
-    // a second prefill to place the request on.
-    let asked = Cell::new(false);
+    // The sides' scorers order by their rows, so the call asks the rule of
+    // the pair's two lists ahead of its first decision: two prefills and
+    // four decodes. The rule panics at its next question alone, the
+    // decision's own: a panic swallowed there would leave the walk a rule
+    // that admits, and the call's next decision a second prefill to place
+    // the request on.
+    let asked = Cell::new(0);
     let once = |_: &dyn Worker| -> bool {
-        if asked.replace(true) {
+        asked.set(asked.get() + 1);
+        if asked.get() != 7 {
             return true;
         }
         panic!("the route's rule failed")
@@ -716,7 +756,7 @@ fn a_prompt_behind_an_encoder_that_cannot_be_sent_to_is_written_for_no_pair() {
         };
         trip(encoder);
         heard.lock().clear();
-        let asked = ask(
+        let asked = ask::<true, false>(
             engine.loaded(),
             &request,
             &lists,
@@ -783,7 +823,7 @@ fn a_call_takes_its_decisions_answer_on_each_of_five_encoders() {
     };
     let mut call = Call::default();
     let lent = &request.lists;
-    let asked = ask(engine.loaded(), &request, &lists, items, lent, &mut call);
+    let asked = ask::<true, false>(engine.loaded(), &request, &lists, items, lent, &mut call);
     let placement = asked.expect("a decision").expect("a placement");
     assert_eq!(three.places(&placement).2, vec![0, 1, 2, 3, 4]);
     assert!(call.missed.is_empty(), "{:?}", call.missed);
@@ -868,6 +908,7 @@ fn an_encode_sides_send_and_end_say_nothing_and_leave_the_pair_owed() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     placement.sent(Side::Encode);
     placement.ended(Side::Encode, served);
@@ -916,6 +957,7 @@ fn an_encode_requests_shed_is_answered_by_its_name() {
             vision: true,
             ..Demands::default()
         },
+        made: Default::default(),
         ..request
     };
     assert_eq!(gap(engine.place(&demanding)), Some("encode-vision"));
@@ -925,6 +967,7 @@ fn an_encode_requests_shed_is_answered_by_its_name() {
     three.workers[1][0].set_status(WorkerStatus::NotReady);
     let as_a_pair = PlaceRequest {
         encode: None,
+        made: Default::default(),
         ..request
     };
     assert_eq!(gap(engine.place(&as_a_pair)), Some("healthy"));
@@ -1026,7 +1069,7 @@ fn an_id_keyed_requests_item_goes_where_its_key_goes_under_a_prefix_ring() {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![rid],
         strip_lineage: false,
     });
@@ -1193,4 +1236,36 @@ fn a_prompt_sent_past_a_refused_decode_goes_to_its_encode_requests_pair_again() 
         [(prefill, decode); 16],
         "the pair the prompt was sent to"
     );
+}
+
+/// An encode request is hashed at its making under a document whose prefix
+/// rings alone read a request's hashes, on a lent ring that places its
+/// pair's heads. The making leaves the blocks out for a request over one
+/// list and for a pair's two (`pair::no_block`): it asks nothing of an
+/// encode request's third side.
+#[test]
+fn an_encode_request_a_lent_ring_places_is_hashed_at_its_making() {
+    let document = PolicySpec::epd_presets("round_robin", "prefix_hash", "prefix_hash");
+    let engine = hosted(engine_of(&document.expect("the epd presets")));
+    assert!(engine.standing_spec().hashes_keyed_on_rings_alone());
+    let three = Three::of([2, 2, 1], |_, _| false);
+    let sides = three.workers[0].iter().chain(three.workers[1].iter());
+    let ring = Lent(sides.map(|worker| worker.url().to_owned()).collect());
+    let ids: Vec<u32> = (500..800).collect();
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids),
+            ..Prompt::NONE
+        },
+        ring: Some(&ring),
+        ..asking(three.lists((&[PLAIN], &[1, 1])), items)
+    };
+    let (hashed, _, places) = lent_ring::stated_of(engine, &request);
+    assert!(places > 0, "the ring places the pair's heads");
+    assert!(hashed > 0, "an encode request is hashed at its making");
 }

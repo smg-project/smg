@@ -11,7 +11,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock, PoisonError, RwLock,
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -28,7 +28,7 @@ use tracing::{info, warn};
 use crate::{
     engine_link::{ConnectInputs, EngineLink},
     health::HealthReporter,
-    kv_events::{KvEventRelay, LoadFromState, RankLoads},
+    kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads},
     load_tracker::LoadTracker,
     metrics::{MetricsListener, ServicerMetrics, ServicerState, Snapshot},
     requests::RequestRegistry,
@@ -89,11 +89,39 @@ pub(crate) enum RequestOrigin {
     HealthProbe,
 }
 
+/// Lifecycle state of a servicer's KV-event relay.
+#[derive(Clone)]
+pub(crate) enum KvRelayState {
+    /// Multi-node `tcp://` transport is awaiting the engine handshake before
+    /// per-rank publisher endpoints are known; early `SubscribeKvEvents` calls
+    /// receive `UNAVAILABLE` so the gateway retries instead of giving up
+    /// permanently on `UNIMPLEMENTED`.
+    Pending,
+    /// Relay is active and ready to serve `SubscribeKvEvents`.
+    Ready(Arc<KvEventRelay>),
+    /// KV events are disabled (or handshake discovery declined to install a
+    /// relay); `SubscribeKvEvents` returns `UNIMPLEMENTED`.
+    Disabled,
+}
+
+impl From<Option<Arc<KvEventRelay>>> for KvRelayState {
+    fn from(relay: Option<Arc<KvEventRelay>>) -> Self {
+        match relay {
+            Some(relay) => Self::Ready(relay),
+            None => Self::Disabled,
+        }
+    }
+}
+
 /// The half of a servicer's state every wire shares.
 pub(crate) struct Shared {
-    /// The KV-event relay for the engine's ZMQ publisher; `None` when events
-    /// are off (`SubscribeKvEvents` is then UNIMPLEMENTED).
-    pub(crate) kv_relay: Option<Arc<KvEventRelay>>,
+    /// The KV-event relay state for the engine's ZMQ publishers: `Disabled`
+    /// when events are off, `Pending` while a `tcp://` servicer awaits the
+    /// engine handshake, or `Ready` once installed.
+    kv_relay: RwLock<KvRelayState>,
+    /// Load source installed by `Server::start`, re-attached if a wire installs
+    /// a handshake-discovered `KvEventRelay` after boot.
+    kv_load_source: OnceLock<Arc<dyn LoadSource>>,
     /// The local tokenizer directory `GetTokenizer` bundles; `None` when none
     /// resolved.
     pub(crate) tokenizer_dir: Option<String>,
@@ -119,21 +147,24 @@ impl Shared {
     /// A servicer about to start: serving, the engine link unset, no request
     /// admitted yet.
     pub(crate) fn new(
-        kv_relay: Option<Arc<KvEventRelay>>,
+        kv_relay: impl Into<KvRelayState>,
         metrics: Arc<ServicerMetrics>,
         tokenizer_dir: Option<String>,
         warmup_nonce: Option<String>,
     ) -> Self {
+        let engine = EngineLink::default();
+        let loads = LoadTracker::new(engine.load_signal.clone());
         Self {
-            kv_relay,
+            kv_relay: RwLock::new(kv_relay.into()),
+            kv_load_source: OnceLock::new(),
             tokenizer_dir,
-            engine: EngineLink::default(),
+            engine,
             metrics,
             registry: Arc::new(RequestRegistry::with_warmup_nonce(warmup_nonce)),
             serving: AtomicBool::new(true),
             started: Instant::now(),
             started_at: SystemTime::now(),
-            loads: LoadTracker::default(),
+            loads,
         }
     }
 
@@ -242,16 +273,77 @@ impl Shared {
         }
     }
 
+    /// Current lifecycle state of the KV-event relay (`Pending`, `Ready`, or
+    /// `Disabled`).
+    pub(crate) fn kv_relay_state(&self) -> KvRelayState {
+        self.kv_relay
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The active KV-event relay, or `None` when disabled or still pending
+    /// handshake discovery.
+    pub(crate) fn kv_relay(&self) -> Option<Arc<KvEventRelay>> {
+        match self.kv_relay_state() {
+            KvRelayState::Ready(relay) => Some(relay),
+            KvRelayState::Pending | KvRelayState::Disabled => None,
+        }
+    }
+
+    /// Record the servicer's load source for the current relay and any relay
+    /// installed later after handshake.
+    pub(crate) fn set_kv_load_source(&self, source: Arc<dyn LoadSource>) {
+        let _ = self.kv_load_source.set(Arc::clone(&source));
+        if let Some(relay) = self.kv_relay() {
+            relay.set_load_source(source);
+        }
+    }
+
+    /// Install a handshake-discovered KV-event relay, attach the servicer's
+    /// load source, and start subscribing on the current Tokio runtime.
+    pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
+        if let Some(source) = self.kv_load_source.get() {
+            relay.set_load_source(Arc::clone(source));
+        }
+        relay.start_at_boot();
+        // Drop any replaced relay outside the write guard so its Drop impl
+        // never runs while holding the `kv_relay` lock.
+        let _replaced = std::mem::replace(
+            &mut *self
+                .kv_relay
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            KvRelayState::Ready(relay),
+        );
+    }
+
+    /// Mark KV-event relay discovery complete with no relay installed (events
+    /// disabled or declined), transitioning `Pending` to `Disabled` so
+    /// subsequent `SubscribeKvEvents` calls return `UNIMPLEMENTED`.
+    pub(crate) fn disable_kv_relay(&self) {
+        let _replaced = std::mem::replace(
+            &mut *self
+                .kv_relay
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            KvRelayState::Disabled,
+        );
+    }
+
     /// Whether the KV-event relay's subscriptions have reached the engine's
     /// publishers, or there is none to wait for (events off, a relay told to
-    /// start lazily, one that gave up). The lifecycle owner holds its planned
-    /// warm-up until then, so the warm-up's batches start the relay's
-    /// history and a gateway that subscribes later gets the engine's whole
-    /// life.
+    /// start lazily, one that gave up). Returns `false` while a `tcp://`
+    /// servicer is still `Pending` handshake discovery. The lifecycle owner
+    /// holds its planned warm-up until then, so the warm-up's batches start
+    /// the relay's history and a gateway that subscribes later gets the
+    /// engine's whole life.
     pub(crate) fn kv_relay_subscribed(&self) -> bool {
-        self.kv_relay
-            .as_ref()
-            .is_none_or(|relay| relay.subscribed())
+        match self.kv_relay_state() {
+            KvRelayState::Pending => false,
+            KvRelayState::Ready(relay) => relay.subscribed(),
+            KvRelayState::Disabled => true,
+        }
     }
 
     /// SERVING only once the engine link is up and alive and the lifecycle
@@ -414,9 +506,7 @@ impl Server {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let shared = state.shared();
-        if let Some(relay) = &shared.kv_relay {
-            relay.set_load_source(Arc::new(LoadFromState(Arc::downgrade(state))));
-        }
+        shared.set_kv_load_source(Arc::new(LoadFromState(Arc::downgrade(state))));
         let metrics_listener = config
             .metrics_bind_address
             .as_deref()
@@ -439,7 +529,7 @@ impl Server {
             &["", service_name],
             Arc::new(move || health_state.shared().is_serving()),
         );
-        let kv_relay = shared.kv_relay.clone();
+        let kv_relay = shared.kv_relay();
         let silence = config.silence_bounds();
         let ServicerConfig {
             bind_address,
@@ -456,8 +546,10 @@ impl Server {
             move |listener: TcpListener, shutdown: Shutdown, last_error| async move {
                 // The KV-event relay follows the publisher from the start,
                 // before any gateway asks, so its history and live-block
-                // record cover the engine's whole life.
-                if let Some(relay) = &kv_relay {
+                // record cover the engine's whole life. Move `kv_relay` here so
+                // this closure does not pin an extra `Arc` if a wire later
+                // replaces the boot relay with handshake-discovered sources.
+                if let Some(relay) = kv_relay {
                     relay.start_at_boot();
                 }
                 // The address as the engines logged it before the start
@@ -476,6 +568,7 @@ impl Server {
                     ipc_base_url,
                     handshake_address,
                     engine_count,
+                    parallel_config: Default::default(),
                     startup_timeout: engine_startup_timeout,
                     startup_ceiling: engine_startup_ceiling,
                     silence,

@@ -128,7 +128,7 @@ async fn the_prefix_ring_places_a_frame_by_its_prompt_where_its_id_handed_the_ke
         .expect("the frame reads");
     let next = bed.ask(asked(Some(25), true, far, 126)).await;
     assert_eq!(picked(&next), here, "its pin, and not {there:?}");
-    let filed = LeasesStore::get(&*bed.store, GATEWAY, LeaseId(lease_of(&next).id));
+    let filed = MemoryStore::get(&bed.store, GATEWAY, LeaseId(lease_of(&next).id));
     let filed = filed.expect("the lease is on file").lease;
     assert_eq!(filed.session_verdict, SessionVerdict::Pinned);
 }

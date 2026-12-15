@@ -1,79 +1,111 @@
-//! A pair's decision by each side's draw, as the records' own
-//! ([`PoolRecords::decide_pair_drawn`]), with the inputs of one side
-//! beside its records ([`DrawnWorkers`]).
-//!
-//! The decision reads both lists' fixed rows and writes a row as a
-//! single's draw does ([`Singly`]): private items of the parent module,
-//! which this child reads as they are. Nothing of the parent is widened
-//! for it.
+//! Pair decisions by draw use both lists' fixed rows and the same row writer as single draws.
 
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use smg_worker::{identity::basic::Worker, runtime::published_word};
 
 use super::{Live, PoolRecords, Singly};
 use crate::engine::{
-    decision::Decision,
-    framework::{Engine, Scratch},
+    decision::{Decision, PairFallback},
+    framework::{pair_classes::PartnerClasses, Engine, Scratch},
     view::{Candidate, Constraints, RequestFacts},
+    RefusedPlaces,
 };
 
-/// The workers of one side of a pair whose records are written as its
-/// draw asks about them: the workers its list was made from, how they
-/// are read, and the stamp a pair writes on a record beside a single's.
-/// The side's records stand beside them.
+/// After a draw fails with a gate refusal, a 100 ms pause on the decision clock limits
+/// repeat attempts on that prefill list to ten per second, except for draws in flight.
+const NO_DRAW_BEHIND_A_REFUSAL_MICROS: u64 = 100_000;
+
+/// The stamp asks the host whether it admits a drawn place.
 type DrawnWorkers<'a> = (
     &'a [Arc<dyn Worker>],
     &'a Live<'a>,
-    &'a dyn Fn(&mut Candidate),
+    &'a mut dyn FnMut(&mut Candidate),
 );
 
 impl PoolRecords {
-    /// A pair's decision where each side's
-    /// records are written as its draw asks about them ([`Singly`], the
-    /// writer of a single's draw), two a side for a pick of two, whatever the
-    /// lists hold. Asked where both lists stand and neither is read at rest
-    /// or holds an engine's ranks, under the engine's own question
-    /// ([`Engine::pair_drawn_for`]); the caller says that the request states
-    /// nothing beside its lists, and answers two questions of the two lists:
-    /// whether its host's admission refuses no row (`admits`, asked once at
-    /// most: it may read its host) and whether every row of a side pairs with
-    /// every row of the other (`pairs`). A side's stamp is called behind the
-    /// yes of `admits` alone. `None` leaves the decision to the whole pass,
-    /// which writes every record itself.
+    /// Keeps the later deadline if a failed draw met a refusal at a gate its side tests.
+    pub(crate) fn refused_draw(&self, fallback: &PairFallback, now_micros: u64) {
+        if matches!(fallback, PairFallback::GateRefused) {
+            let until = now_micros.saturating_add(NO_DRAW_BEHIND_A_REFUSAL_MICROS);
+            // A later request may have finished its draw first.
+            self.no_draw_before.fetch_max(until, Ordering::Relaxed);
+        }
+    }
+
+    /// After [`Engine::pairs_drawn`], check eligibility with [`Engine::pairs_drawn_over`]
+    /// before checking the prefill pause against the request's timestamp. A quiet list may
+    /// still pay for a failed draw on every request. A false result leaves the whole pass
+    /// unchanged and writes no shared state.
+    ///
+    /// Keep this out of line so the caller's stamp loop can stay in registers.
     #[cfg(feature = "in-process")]
-    pub(crate) fn decide_pair_drawn(
+    #[inline(never)]
+    pub(crate) fn pair_drawn_now(
+        engine: &Engine,
+        rests: bool,
+        [prefills, decodes]: [&Self; 2],
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        classes: &PartnerClasses,
+    ) -> bool {
+        engine.pairs_drawn_over(rests, [prefills.len(), decodes.len()], facts, cx, classes)
+            && facts.now_micros >= prefills.no_draw_before.load(Ordering::Relaxed)
+    }
+
+    /// The caller must check classes via [`Self::pair_drawn_now`] and rule out constraints
+    /// beyond the two lists. Each draw writes only the rows it names. Read the decision only
+    /// on success. On failure the whole pass needs to know whether either side retried a rank,
+    /// even if no gate was asked.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decide_pair_drawn<'a>(
+        engine: &Engine,
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        lists: [(&Self, DrawnWorkers<'_>); 2],
+        refused_places: impl FnOnce() -> (Option<&'a dyn RefusedPlaces>, Option<&'a dyn RefusedPlaces>),
+        rows: [&mut Vec<Candidate>; 2],
+        output: (&mut Scratch, &mut Decision),
+    ) -> Result<(), PairFallback> {
+        let [(_, (_, prefill_live, ..)), _] = &lists;
+        if prefill_live.rest {
+            Self::pair_drawn_in::<true>(engine, facts, cx, lists, refused_places, rows, output)
+        } else {
+            Self::pair_drawn_in::<false>(engine, facts, cx, lists, refused_places, rows, output)
+        }
+    }
+
+    /// At rest, the draw must match the whole pass. The rest test checked both lists, so
+    /// writers need no list states and drawn rows carry no worker veto. When reading records
+    /// in full, check both lists before calling the host. In either case the call may change
+    /// availability, so recheck both lists before accepting the pick.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn pair_drawn_in<'a, const RESTS: bool>(
         engine: &Engine,
         facts: &RequestFacts<'_>,
         cx: &Constraints<'_>,
         [prefills, decodes]: [(&Self, DrawnWorkers<'_>); 2],
-        (admits, pairs): (&mut dyn FnMut() -> bool, &dyn Fn() -> bool),
+        refused_places: impl FnOnce() -> (Option<&'a dyn RefusedPlaces>, Option<&'a dyn RefusedPlaces>),
         rows: [&mut Vec<Candidate>; 2],
-        scratch: &mut Scratch,
-    ) -> Option<Decision> {
+        (scratch, room): (&mut Scratch, &mut Decision),
+    ) -> Result<(), PairFallback> {
         let (prefills, (prefill_workers, prefill_live, prefill_stamp)) = prefills;
         let (decodes, (decode_workers, decode_live, decode_stamp)) = decodes;
-        if prefill_live.rest || prefills.has_ranks() || decodes.has_ranks() {
-            return None;
+        if prefills.has_ranks() || decodes.has_ranks() {
+            return Err(PairFallback::NoRetry);
         }
         let unsaid = prefills.facts(prefill_live, false);
-        let drawn = engine.pair_drawn_for(facts, &unsaid, [prefills.len(), decodes.len()], cx)?;
-        // The lists are asked first, by one load each where no published state
-        // moved: a list with a worker that is not available leaves here before
-        // the host is asked, and its whole pass asks the host itself.
-        let word = published_word();
-        if !(prefills.stands(prefill_workers, word) && decodes.stands(decode_workers, word)) {
-            return None;
-        }
-        // The host's admission is asked behind the engine's own question and
-        // the lists', so that a pair no draw is asked of pays none of it, and
-        // ahead of the classes: a pair with a refused row leaves here.
-        if !admits() {
-            return None;
-        }
-        // The classes are asked last: a yes reads every row's class.
-        if !pairs() {
-            return None;
+        let sizes = [prefills.len(), decodes.len()];
+        let Some(drawn) = engine.pair_drawn_for::<RESTS>(facts, &unsaid, sizes, cx) else {
+            return Err(PairFallback::NoRetry);
+        };
+        let stand = || {
+            let word = published_word();
+            prefills.stands(prefill_workers, word) && decodes.stands(decode_workers, word)
+        };
+        if !RESTS && !stand() {
+            return Err(PairFallback::NoRetry);
         }
         let [prefill_rows, decode_rows] = rows;
         if prefill_rows.len() < prefills.len() {
@@ -82,17 +114,29 @@ impl PoolRecords {
         if decode_rows.len() < decodes.len() {
             decode_rows.resize(decodes.len(), Candidate::default());
         }
-        let prefill_singly = Singly::new(&prefills.reported, prefill_workers, prefill_live);
-        let decode_singly = Singly::new(&decodes.reported, decode_workers, decode_live);
+        let (prefill_singly, decode_singly) = if RESTS {
+            (
+                Singly::rested(prefills, prefill_workers, prefill_live),
+                Singly::rested(decodes, decode_workers, decode_live),
+            )
+        } else {
+            (
+                Singly::new(prefills, prefill_workers, prefill_live),
+                Singly::new(decodes, decode_workers, decode_live),
+            )
+        };
+        // Check eligibility (ranks, binding, availability) first to avoid stale reads on fallback.
+        // Ask the host once per drawn place. Only that side's filters can veto it.
         let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
-            prefill_singly.write(fixed, row);
+            prefill_singly.write_as::<RESTS>(fixed, row);
             prefill_stamp(row);
         };
         let mut write_decode = |fixed: &Candidate, row: &mut Candidate| {
-            decode_singly.write(fixed, row);
+            decode_singly.write_as::<RESTS>(fixed, row);
             decode_stamp(row);
         };
-        let decision = engine.decide_pair_drawn(
+        let mut fallback = PairFallback::NoRetry;
+        let decided = engine.decide_pair_drawn(
             drawn,
             facts,
             &unsaid,
@@ -106,11 +150,24 @@ impl PoolRecords {
                 &mut decode_rows[..decodes.len()],
                 &mut write_decode,
             ),
+            refused_places,
             cx,
             scratch,
+            room,
+            &mut fallback,
         );
         prefills.paid(&prefill_singly);
         decodes.paid(&decode_singly);
-        decision
+        if !decided {
+            return Err(fallback);
+        }
+        // A later availability change invalidates the pick, without suspending future draws.
+        if stand() {
+            Ok(())
+        } else if fallback.retried() {
+            Err(PairFallback::Retried)
+        } else {
+            Err(PairFallback::NoRetry)
+        }
     }
 }

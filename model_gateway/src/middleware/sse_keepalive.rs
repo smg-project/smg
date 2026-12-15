@@ -17,7 +17,11 @@
 use std::{
     future::Future,
     pin::Pin,
-    task::{Context, Poll},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 
@@ -214,6 +218,12 @@ pub(crate) struct KeepAlive {
     /// frame, which is when a timer built with the stream would have been
     /// reset to anyway; a stream that is never quiet never builds it.
     timer: Option<Pin<Box<Sleep>>>,
+    /// The waker the timer is asked under: a quiet poll of the same task
+    /// leaves the timer alone until that waker was woken.
+    armed: Option<Arc<TimerWaker>>,
+    /// How often the timer was polled.
+    #[cfg(test)]
+    timer_polls: usize,
 }
 
 impl KeepAlive {
@@ -225,6 +235,9 @@ impl KeepAlive {
             sent_since: false,
             tail: SentTail::default(),
             timer: None,
+            armed: None,
+            #[cfg(test)]
+            timer_polls: 0,
         }
     }
 
@@ -245,11 +258,31 @@ impl KeepAlive {
             // The first quiet poll after a burst: its last frame just left.
             self.last_sent = Instant::now();
         }
+        // A timer takes its waker again at every poll, and a flowing stream
+        // is quiet behind every frame. The timer is asked under a waker of
+        // its own, and again only once that waker was woken: by the timer
+        // when it fires, or by a poll the runtime turned away.
+        let armed = match &self.armed {
+            Some(armed) if armed.task.will_wake(cx.waker()) => armed,
+            _ => &*self.armed.insert(Arc::new(TimerWaker {
+                woke: AtomicBool::new(true),
+                task: cx.waker().clone(),
+            })),
+        };
+        if !armed.takes_wake() {
+            return Poll::Pending;
+        }
+        let waker = Waker::from(Arc::clone(armed));
+        let cx = &mut Context::from_waker(&waker);
         let first_due = self.last_sent + self.interval;
         let timer = self
             .timer
             .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(first_due)));
         loop {
+            #[cfg(test)]
+            {
+                self.timer_polls += 1;
+            }
             if timer.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
             }
@@ -260,11 +293,36 @@ impl KeepAlive {
             } else if on_frame_boundary(self.tail.as_slice()) {
                 self.last_sent = now;
                 timer.as_mut().reset(now + self.interval);
+                // A fired timer owes its old waker nothing: the next quiet
+                // poll asks it.
+                self.armed = None;
                 return Poll::Ready(self.frame.clone());
             } else {
                 timer.as_mut().reset(now + self.interval);
             }
         }
+    }
+}
+
+/// The waker a keep-alive's timer is asked under: it notes that the timer
+/// woke it, then wakes the task that polls the body.
+struct TimerWaker {
+    woke: AtomicBool,
+    task: Waker,
+}
+
+impl TimerWaker {
+    /// Whether the timer is to be asked: at first, then once behind every
+    /// wake. The load keeps a locked write off the polls that do not ask.
+    fn takes_wake(&self) -> bool {
+        self.woke.load(Ordering::Acquire) && self.woke.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Wake for TimerWaker {
+    fn wake(self: Arc<Self>) {
+        self.woke.store(true, Ordering::Release);
+        self.task.wake_by_ref();
     }
 }
 

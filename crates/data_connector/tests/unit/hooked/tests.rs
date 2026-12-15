@@ -1156,3 +1156,61 @@ async fn multiple_operations_accumulate_hook_calls() {
     assert_eq!(hook.before_calls(), 4);
     assert_eq!(hook.after_calls(), 4);
 }
+
+/// A page read runs the hooks of the list read once, with the caller's count and the
+/// rows of the page, and answers the inner store's own word about the end of the list.
+#[tokio::test]
+async fn hooked_item_page_read_runs_the_list_hooks_over_the_inner_page_read() {
+    /// What each hook call saw: the operation, the payload and, behind the read, the result.
+    #[derive(Default)]
+    struct Sees(parking_lot::Mutex<Vec<(StorageOperation, serde_json::Value, serde_json::Value)>>);
+
+    #[async_trait]
+    impl StorageHook for Sees {
+        async fn before(
+            &self,
+            operation: StorageOperation,
+            _context: Option<&RequestContext>,
+            payload: &serde_json::Value,
+        ) -> Result<BeforeHookResult, HookError> {
+            let seen = (operation, payload.clone(), serde_json::Value::Null);
+            self.0.lock().push(seen);
+            Ok(BeforeHookResult::Continue(ExtraColumns::new()))
+        }
+
+        async fn after(
+            &self,
+            operation: StorageOperation,
+            _context: Option<&RequestContext>,
+            payload: &serde_json::Value,
+            result: &serde_json::Value,
+            extra: &ExtraColumns,
+        ) -> Result<ExtraColumns, HookError> {
+            let seen = (operation, payload.clone(), result.clone());
+            self.0.lock().push(seen);
+            Ok(extra.clone())
+        }
+    }
+
+    let inner = crate::test_support::NeverSaysEnded(MemoryConversationItemStorage::new());
+    let (conversation_id, ids) = crate::test_support::a_conversation_of(&inner, 2).await;
+    let hook = Arc::new(Sees::default());
+    let hooked = HookedConversationItemStorage::new(Arc::new(inner), hook.clone());
+    let params = ListParams {
+        limit: 2,
+        order: SortOrder::Asc,
+        after: None,
+    };
+    let (page, ended) = hooked.list_page(&conversation_id, params).await.unwrap();
+    let listed: Vec<ConversationItemId> = page.iter().map(|item| item.id.clone()).collect();
+    // The trait's rule would ask a third row, find none and say the list ended.
+    assert_eq!((listed, ended), (ids, false));
+
+    let seen = hook.0.lock();
+    assert_eq!(seen.len(), 2, "one call before and one behind: {seen:?}");
+    for (operation, payload, _) in seen.iter() {
+        assert_eq!(*operation, StorageOperation::ListItems);
+        assert_eq!(payload["params"]["limit"], 2, "{payload}");
+    }
+    assert_eq!(seen[1].2, serde_json::to_value(&page).unwrap());
+}

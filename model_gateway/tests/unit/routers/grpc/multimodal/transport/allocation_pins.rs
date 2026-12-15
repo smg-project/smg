@@ -16,8 +16,8 @@ use smg_worker::{
 };
 
 use super::{
-    mm_encoder_input_dtype, mm_sglang_encoder_input_dtype, mm_vllm_encoder_input_dtype,
-    shared_image_wire_dtype_over, DtypeOverrides,
+    image_wire_facts_over, mm_encoder_input_dtype, mm_sglang_encoder_input_dtype,
+    mm_vllm_encoder_input_dtype, DtypeOverrides,
 };
 use crate::routers::{
     common::snapshot::WorkerRegistry,
@@ -165,15 +165,10 @@ fn the_pools_one_pass_dtype_read_allocates_nothing() {
     let pools = Mode::Regular.multimodal_wire_pools();
     let plain = DtypeOverrides::default();
     // Warm: the first read after a membership change builds the snapshots; that build is not the pin's.
-    assert_eq!(
-        shared_image_wire_dtype_over(&registry, "qwen3-vl", pools, &plain),
-        Some(EncoderDtype::BFloat16)
-    );
+    let walk = || image_wire_facts_over(&registry, "qwen3-vl", pools, Some(&plain), &|| false);
+    assert_eq!(walk().dtype, Some(EncoderDtype::BFloat16));
     let bytes = bytes_allocated_during(|| {
-        assert_eq!(
-            shared_image_wire_dtype_over(&registry, "qwen3-vl", pools, &plain),
-            Some(EncoderDtype::BFloat16)
-        );
+        assert_eq!(walk().dtype, Some(EncoderDtype::BFloat16));
     });
     assert_eq!(bytes, 0, "the pools are walked in place");
 }

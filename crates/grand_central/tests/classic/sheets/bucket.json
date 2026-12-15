@@ -1,5 +1,5 @@
 {
-  "recorded_from": "d92647556e91a3601ef647f12ae5784df2080dc3",
+  "recorded_from": "972991f5a960b3161eef854921aefb27cd661b29",
   "policy": "bucket",
   "rows": [
     {
@@ -1369,6 +1369,350 @@
       }
     },
     {
+      "name": "a-worker-that-serves-its-model-again-takes-its-range-again",
+      "config": {
+        "balance_abs_threshold": 1000000000,
+        "balance_rel_threshold": 1.5,
+        "bucket_adjust_interval_secs": 5
+      },
+      "pool": "prefill",
+      "workers": 3,
+      "steps": [
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "unserve": 0
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 1500
+          }
+        },
+        {
+          "serve": 0
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 1500
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 3000
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          1,
+          0,
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "name": "a-worker-back-at-its-model-keeps-its-place-when-another-registers",
+      "config": {
+        "balance_abs_threshold": 1000000000,
+        "balance_rel_threshold": 1.5,
+        "bucket_adjust_interval_secs": 5
+      },
+      "pool": "prefill",
+      "workers": 3,
+      "steps": [
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "unserve": 0
+        },
+        {
+          "serve": 0
+        },
+        "join",
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 1500
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 2500
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 3500
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "name": "a-worker-away-at-a-registration-is-listed-no-longer",
+      "config": {
+        "balance_abs_threshold": 1000000000,
+        "balance_rel_threshold": 1.5,
+        "bucket_adjust_interval_secs": 5
+      },
+      "pool": "prefill",
+      "workers": 3,
+      "steps": [
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "unserve": 0
+        },
+        "join",
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 1500
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 3000
+          }
+        },
+        {
+          "serve": 0
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 3500
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          2,
+          3,
+          1,
+          3
+        ]
+      }
+    },
+    {
+      "name": "a-model-whose-last-worker-left-keeps-the-sizes-it-saw",
+      "config": {
+        "balance_abs_threshold": 1000000000,
+        "balance_rel_threshold": 1.5,
+        "bucket_adjust_interval_secs": 5
+      },
+      "pool": "prefill",
+      "workers": 2,
+      "steps": [
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 100
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 400
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 400
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 400
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 400
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 400
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 1500
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 0,
+            "tokens": 1500
+          }
+        },
+        {
+          "leave": 0
+        },
+        {
+          "leave": 1
+        },
+        "join",
+        "join",
+        {
+          "pick": {
+            "at_ms": 5001,
+            "tokens": 1000
+          }
+        },
+        {
+          "pick": {
+            "at_ms": 5001,
+            "tokens": 300
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          3,
+          2
+        ]
+      }
+    },
+    {
       "name": "a-pool-nobody-listed-is-drawn-from",
       "config": {
         "balance_abs_threshold": 64,
@@ -1389,10 +1733,10 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            1513,
-            1469,
-            1507,
-            1511
+            1500,
+            1531,
+            1498,
+            1471
           ]
         }
       }

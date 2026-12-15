@@ -20,10 +20,11 @@ use crate::{
     made_again, one_burn_micros, plugin_engine, plugin_whose_init_asks, pool, runtime,
     single_engine, spec, steered_runtime, steered_runtime_counting,
     support::wasm_guest::{self as guest, mode},
-    tried, FRAME_MICROS, INIT_FRAME, SLOW_CALIBRATION, SLOW_FRAME_MICROS, TRIES,
+    the_frame_ended_the_rebuild, tried, warnings, FRAME_MICROS, INIT_FRAME, SLOW_CALIBRATION,
+    SLOW_FRAME_MICROS, TRIES,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::{decide, excused, hold, off_cpu_since, the_frame_ended_the_rebuild};
+use crate::{decide, excused, hold, off_cpu_since};
 
 /// How long a decision on a cold slot took, from the engine's call to its
 /// answer, by one reading of each.
@@ -89,6 +90,31 @@ fn decide_on_a_cold_slot(
     took
 }
 
+/// What an `init` the decision's deadline ended leaves behind it, asserted
+/// in a try that is made again: the budget spent by the plugin's own count
+/// and no opening, the slot rebuilt by the close unless the host says that
+/// it ended that `init` at the frame's deadline too, and the remainder gone
+/// for the neighbour.
+fn an_ended_init_leaves_the_budget_spent(cold: &Plugin, neighbour: &Plugin, made: u32) {
+    let s = cold.stats();
+    assert_eq!(
+        (s.answered, s.budget_spent, s.breaker_opens),
+        (0, 1, 0),
+        "an init the budget's deadline ended spends the budget and opens nothing (try {made}): {s:?}"
+    );
+    assert!(
+        cold.is_warm() || the_frame_ended_the_rebuild(cold.name()),
+        "the close rebuilds the slot, unless the host says it ended that init at the frame's deadline too (try {made}): {s:?}; the host said {:?}",
+        warnings(cold.name())
+    );
+    let n = neighbour.stats();
+    assert_eq!(
+        (n.answered, n.budget_spent),
+        (0, 1),
+        "the neighbour's open finds the remainder gone behind an ended init too (try {made}): {n:?}"
+    );
+}
+
 /// An `init` its fuel does not end is ended at its bound on the wall clock.
 /// Nothing watches an `init` (a cold slot's is charged the time it took), so
 /// its deadline ends it: the arm every call takes on a host with no thread
@@ -124,26 +150,67 @@ fn an_init_its_fuel_does_not_end_is_ended_at_its_bound_on_the_wall_clock() {
 /// wall time for `init` as for a call, so the decision's budget is spent: the
 /// plugin's own constructor and the neighbour opened behind it find no
 /// remainder. The instance is kept and nothing counts on the breaker.
+///
+/// The 10 ms are that `init`'s deadline on the wall clock too. Behind its one
+/// host call the guest runs no loop and calls no function, so nothing reads
+/// the deadline there: an `init` that reaches the call is kept, however long
+/// the host takes to answer. One the runner held ahead of the call is ended
+/// at the deadline and leaves the slot to the close, which begins a second
+/// instantiation: two begun for the one the case pays, in a decision that
+/// took its budget or more on the wall clock past the steered clock's naps.
+/// Such a try says so and is made again ([`tried`]), behind what such an
+/// `init` leaves ([`an_ended_init_leaves_the_budget_spent`]). Every read is
+/// asserted in the try that stands, the last one too.
 #[test]
 fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent() {
-    let (clock, runtime, cold) = plugin_whose_init_asks(20, |_| {});
+    tried(a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try);
+}
+
+fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try(made: u32) -> bool {
+    const CASE: &str = "a lazy init long on the clock";
+    /// How long the steered clock takes to answer.
+    const NAP: std::time::Duration = std::time::Duration::from_millis(20);
+    let clock = Arc::new(AtomicU8::new(0));
+    let (runtime, naps) = steered_runtime_counting(&clock, NAP);
+    // A name of the case's own: the host's lines a try reads are found by it.
+    let mut asks = spec("long-init", guest::record_guest(), mode::LEAST_IN_FLIGHT);
+    asks.config.push(mode::INIT_ASKS_THE_CLOCK);
+    let cold = loaded(&runtime, asks);
     let neighbour = load(
         &runtime,
         "after-the-init",
         guest::record_guest(),
         mode::LEAST_IN_FLIGHT,
     );
-    decide_on_a_cold_slot(&clock, 1, &cold, &neighbour, FRAME_MICROS);
+    let before = cold.stats().instantiations;
+    let took = decide_on_a_cold_slot(&clock, 1, &cold, &neighbour, FRAME_MICROS).on_the_wall;
     let s = cold.stats();
+    let begun = s.instantiations - before;
+    let budget = std::time::Duration::from_micros(u64::from(FRAME_MICROS));
+    // Every open of the decision reads the steered clock, and so does an
+    // `init` that reaches its host call: the clock's naps are no hold of the
+    // runner's, and what the decision took past them is the witness's time.
+    let past_the_naps = took.saturating_sub(NAP * naps.load(Ordering::Relaxed));
+    if begun == 2 && past_the_naps >= budget && made < TRIES {
+        an_ended_init_leaves_the_budget_spent(&cold, &neighbour, made);
+        made_again(
+            CASE,
+            &format!(
+                "two instantiations begun for the one the decision pays, and {past_the_naps:?} on the wall clock past the clock's naps, its budget of {budget:?} or more"
+            ),
+        );
+        return false;
+    }
     assert_eq!(
         (
+            begun,
             s.lazy_instantiations,
             s.answered,
             s.budget_spent,
             s.breaker_opens
         ),
-        (1, 0, 1, 0),
-        "the init's 20 ms are the 10 ms decision's budget spent: {s:?}"
+        (1, 1, 0, 1, 0),
+        "the init's 20 ms are the 10 ms decision's budget spent (try {made}, {past_the_naps:?} on the wall clock past the clock's naps): {s:?}"
     );
     assert!(cold.is_warm(), "the instance the init made is kept");
     let n = neighbour.stats();
@@ -152,6 +219,7 @@ fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent() {
         (0, 1),
         "the neighbour's open finds the remainder gone: {n:?}"
     );
+    true
 }
 
 /// A cold slot opened under a budget an earlier open spent makes no
@@ -223,9 +291,12 @@ fn a_lazy_init_that_fails_long_on_the_clock_is_the_decisions_budget_spent_too() 
 /// (the frame it ran out under was its own), and the neighbour's open finds
 /// the remainder gone. The plugin itself counts no budget spent: its `init`
 /// was granted its whole frame, so no clamp ended it, though its charge took
-/// all that was left. An `init` the wall clock ended with its thread off
-/// the CPU burnt no frame: such a decision says so and is made again,
-/// [`TRIES`] at most.
+/// all that was left. An `init` its deadline on the wall clock ended burnt
+/// no frame, whatever its thread had of the CPU: a decision that took the
+/// init frame or more on that clock, with the frame unburnt, says so and is
+/// made again, [`TRIES`] at most. Its fuel alone is not asserted: the charge
+/// is the larger of the fuel and the time, so every other read stands in
+/// that try as behind a frame burnt out, and is asserted in each.
 #[test]
 fn a_lazy_init_that_burns_its_frame_out_is_charged_its_fuel_at_the_calibration() {
     let mut made = 0;
@@ -242,21 +313,16 @@ fn a_lazy_init_that_burns_its_frame_out_is_charged_its_fuel_at_the_calibration()
             mode::LEAST_IN_FLIGHT,
         );
         let before = cold.stats().fuel_used;
-        let held = decide_on_a_cold_slot(&clock, 3, &cold, &neighbour, 100_000).off_the_cpu;
+        let took = decide_on_a_cold_slot(&clock, 3, &cold, &neighbour, 100_000).on_the_wall;
         let s = cold.stats();
-        // The init spins its frame out in a moment of wall time unless the
-        // runner keeps its thread off the CPU: then its deadline on the wall
-        // clock ends it with its fuel unburnt.
-        if s.fuel_used - before < 99_000 && held >= INIT_FRAME / 2 && made < TRIES {
-            made_again(
-                "a lazy init that burns its frame out",
-                "the decision's thread was off the CPU half the init frame, the init's bound on the wall clock",
-            );
-            continue;
-        }
+        // The init spins its frame out in a moment of wall time unless its
+        // deadline on the wall clock comes first: then it ends with its fuel
+        // unburnt, on the CPU or off it.
+        let ended_on_the_clock =
+            s.fuel_used - before < 99_000 && took >= INIT_FRAME && made < TRIES;
         assert!(
-            s.fuel_used - before >= 99_000,
-            "the fuel the failed init burnt is in the plugin's count (try {made}, the thread off the CPU {held:?}): {s:?}"
+            ended_on_the_clock || s.fuel_used - before >= 99_000,
+            "the fuel the failed init burnt is in the plugin's count (try {made}, the decision {took:?} on the wall clock): {s:?}"
         );
         assert_eq!(
             (
@@ -266,15 +332,25 @@ fn a_lazy_init_that_burns_its_frame_out_is_charged_its_fuel_at_the_calibration()
                 s.budget_spent
             ),
             (0, 0, 0, 0),
-            "the init ran its own frame out: one failure, short of the breaker's five, and no budget spent of its own: {s:?}"
+            "the init ended under its own frame: one failure, short of the breaker's five, and no budget spent of its own (try {made}): {s:?}"
         );
-        assert!(!cold.is_warm(), "an init that ran out leaves no instance");
+        assert!(
+            !cold.is_warm(),
+            "an init that ended so leaves no instance (try {made})"
+        );
         let n = neighbour.stats();
         assert_eq!(
             (n.answered, n.budget_spent),
             (0, 1),
-            "the init's fuel at the calibration is the whole 100 ms: {n:?}"
+            "the init's charge, its fuel at the calibration or its time, is the whole 100 ms (try {made}): {n:?}"
         );
+        if ended_on_the_clock {
+            made_again(
+                "a lazy init that burns its frame out",
+                "the decision took the init frame or more on the wall clock, the clock of the init's bound, and the frame is unburnt",
+            );
+            continue;
+        }
         break;
     }
 }
@@ -285,8 +361,23 @@ fn a_lazy_init_that_burns_its_frame_out_is_charged_its_fuel_at_the_calibration()
 /// The init fits and is kept; its fuel at the calibration is the whole
 /// budget, a hundred times its moment on the clock, so the plugin's own
 /// constructor and the neighbour behind it find no remainder.
+///
+/// The budget is that `init`'s bound on the wall clock too, as it is all the
+/// decision has left. An `init` the host ended at that deadline leaves the
+/// slot to the close, which begins a second instantiation under the full
+/// frame: two begun for the one the case pays, and no third, in a decision
+/// that took its budget or more on that clock. Such a try says so and is
+/// made again ([`tried`]), behind what such an `init` leaves: the budget
+/// spent by the plugin's own count, the remainder gone for the neighbour,
+/// and the slot rebuilt unless the host says that it ended that `init` too.
+/// Every read is asserted in the try that stands, the last one too.
 #[test]
 fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration() {
+    tried(a_kept_lazy_init_is_charged_its_fuel_at_the_calibration_in_a_try);
+}
+
+fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration_in_a_try(made: u32) -> bool {
+    const CASE: &str = "a kept lazy init is charged its fuel";
     let runtime = runtime();
     let mut row = spec("kept-init", guest::record_guest(), mode::BURN_IN_INIT);
     row.fuel_per_micro = 10;
@@ -300,18 +391,31 @@ fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration() {
         guest::record_guest(),
         mode::LEAST_IN_FLIGHT,
     );
-    decide_on_a_cold_slot(&AtomicU8::new(0), 0, &cold, &neighbour, init_micros);
+    let took =
+        decide_on_a_cold_slot(&AtomicU8::new(0), 0, &cold, &neighbour, init_micros).on_the_wall;
     let s = cold.stats();
+    let begun = s.instantiations - loaded.instantiations;
+    let budget = std::time::Duration::from_micros(u64::from(init_micros));
+    if begun == 2 && took >= budget && made < TRIES {
+        an_ended_init_leaves_the_budget_spent(&cold, &neighbour, made);
+        made_again(
+            CASE,
+            &format!(
+                "two instantiations begun for the one the decision pays, and {took:?} on the wall clock, its budget of {budget:?} or more"
+            ),
+        );
+        return false;
+    }
     assert_eq!(
         (
-            s.instantiations - loaded.instantiations,
+            begun,
             s.lazy_instantiations,
             s.answered,
             s.budget_spent,
             s.breaker_opens
         ),
         (1, 1, 0, 1, 0),
-        "the kept init's fuel at the calibration is the whole {init_micros} us budget: {s:?}"
+        "the kept init's fuel at the calibration is the whole {init_micros} us budget (try {made}, the decision {took:?} on the wall clock): {s:?}"
     );
     assert!(cold.is_warm(), "the instance the init made is kept");
     let n = neighbour.stats();
@@ -320,6 +424,7 @@ fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration() {
         (0, 1),
         "the neighbour's open finds the remainder gone: {n:?}"
     );
+    true
 }
 
 /// The rule's operator on the same arm: the larger of the two terms, not
@@ -399,8 +504,7 @@ fn a_kept_lazy_init_is_charged_the_larger_of_its_terms_not_their_sum() {
 /// after it, whose time is what the thread had. The window of sixty-four
 /// holds one slow sample and opens nothing, over inits that keep their
 /// instance and over inits that refuse (a threshold of a hundred failures
-/// keeps their count out of it). Before that rule a wait the host serves
-/// was the plugin's sixty-four times, and the window opened. That it stays
+/// keeps their count out of it). That it stays
 /// shut is asserted where no cold decision's thread had half the budget on
 /// the CPU: an `init` that long by a reading is slow by it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -542,8 +646,6 @@ fn a_lazy_init_slow_by_its_own_fuel_on_every_cold_slot_opens_the_window() {
     let mut row = spec("init-burns", guest::record_guest(), mode::BURN_IN_INIT);
     row.fuel_per_micro = CALIBRATION;
     let plugin = loaded(&runtime, row);
-    // The load ran `init` once: its fuel at the calibration, the same every
-    // time.
     let init_micros = u32::try_from(plugin.stats().fuel_used.div_ceil(CALIBRATION)).expect("fits");
     let engine = plugin_engine(&plugin);
     let decide_cold = |seed: u64| {
@@ -599,8 +701,6 @@ fn a_lazy_init_is_read_against_the_init_frame_under_a_request_with_no_budget() {
         let mut gauge = spec("init-gauge", guest::record_guest(), mode::BURN_IN_INIT);
         gauge.fuel_per_micro = CALIBRATION;
         let gauge = loaded(&runtime, gauge);
-        // The load ran `init` once: its fuel at the calibration, the same
-        // every time.
         let init_micros =
             u32::try_from(gauge.stats().fuel_used.div_ceil(CALIBRATION)).expect("fits");
         let mut row = spec(
@@ -672,8 +772,6 @@ fn a_lazy_inits_time_is_in_the_sample_of_the_decision_that_paid_it_alone() {
     let mut row = spec("init-burns", guest::record_guest(), mode::BURN_IN_INIT);
     row.fuel_per_micro = CALIBRATION;
     let plugin = loaded(&runtime, row);
-    // The load ran `init` once: its fuel at the calibration, the same every
-    // time.
     let init_micros = u32::try_from(plugin.stats().fuel_used.div_ceil(CALIBRATION)).expect("fits");
     let engine = plugin_engine(&plugin);
     let decide_under = |seed: u64| {
@@ -803,7 +901,6 @@ fn an_inits_sample_is_read_over_the_init_frame_alone_behind_a_decision_that_char
     );
     for seed in 1..=64 {
         plugin.forget_instance();
-        // The clock's answer of two makes the guest's `init` spin.
         decide_at(3, seed);
     }
     let stats = plugin.stats();
@@ -833,6 +930,15 @@ fn an_inits_sample_is_read_over_the_init_frame_alone_behind_a_decision_that_char
 /// thread off the CPU as long as the plugin's frame makes that sample one
 /// slow by time nothing read, which arms the thread: such a try says so and
 /// is made again, [`TRIES`] at most.
+///
+/// The first decision's instance is a lazy `init`, on the wall clock: one
+/// the host ended at its frame's deadline is the one instantiation the
+/// decision began and no instance made, and no score runs. Such a try says
+/// so and is made again as well. The count tells it from a try that stands:
+/// the clock reads the init frame's length or more for both, as a score
+/// that ran takes the plugin's own frame, which is as long. A close's
+/// rebuild is a second instantiation, behind a score that ran: no part of
+/// this witness.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_call_its_own_bound_ended_marks_no_later_decision() {
@@ -868,17 +974,33 @@ fn a_call_its_own_bound_ended_marks_no_later_decision() {
                     &Constraints::default(),
                     &mut Scratch::new(),
                 );
-                let off_the_cpu = off_cpu_since(wall, cpu);
+                let on_the_wall = wall.elapsed();
+                let off_the_cpu = on_the_wall.saturating_sub(bound_clock().saturating_sub(cpu));
                 assert!(
                     matches!(decision, Decision::Pick(_)),
                     "steer {steer}: decision {seed}: {decision:?}"
                 );
-                off_the_cpu
+                (on_the_wall, off_the_cpu)
             };
             // The score spins a whole frame of its own, under a request
             // that states no budget.
-            let off_the_cpu = decide_cold(1, u32::MAX);
+            let stood = plugin.stats();
+            let (took, off_the_cpu) = decide_cold(1, u32::MAX);
             let first = plugin.stats();
+            let (begun, paid) = (
+                first.instantiations - stood.instantiations,
+                first.lazy_instantiations - stood.lazy_instantiations,
+            );
+            if (begun, paid) == (1, 0)
+                && a_slow_try_an_instance_short_is_made_again(
+                    CASE,
+                    (begun, paid),
+                    took,
+                    made >= TRIES,
+                )
+            {
+                return false;
+            }
             let frame = std::time::Duration::from_micros(u64::from(OWN_FRAME_MICROS));
             if off_the_cpu >= frame && made < TRIES {
                 made_again(

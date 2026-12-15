@@ -10,7 +10,8 @@
 
 use std::{
     collections::VecDeque,
-    future::{pending, Future},
+    convert::Infallible,
+    future::{pending, ready, Future},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -20,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::{
+    extract::FromRequestParts, http::request::Parts, middleware::from_extractor_with_state,
+};
 use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
@@ -28,7 +32,9 @@ use tokio::{
     sync::{mpsc, watch},
 };
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{server::NamedService, transport::Server, Request, Response, Status};
+use tonic::{
+    server::NamedService, service::InterceptorLayer, transport::Server, Request, Response, Status,
+};
 use tonic_health::pb::{
     health_check_response::ServingStatus,
     health_server::{Health, HealthServer},
@@ -36,20 +42,22 @@ use tonic_health::pb::{
 };
 
 use crate::{
-    admin_ops::{AdminOps, ProfileOptions},
-    bootstrap::{accept_and_close, bind},
-    config::{Config, Role, SchedulerWire},
-    drain::{InFlight, WorkerInFlight},
+    admin_ops::{AdminOps, Call, Media, ProfileOptions},
+    bootstrap::{accept_and_close, bind, handed, serve_encode_bootstrap, EncodeRooms},
+    config::{ApiKey, Config, Role, SchedulerWire},
+    drain::{Counted, InFlight, WorkerInFlight},
     engine::{self, Engine, KvEventStream, LoadsLike, NewRequest},
     kv_zmq,
     overrides::{self, for_port, WorkerOverrides},
     replay::Capture,
     script::{self, Answer, MatchedStop},
+    stated_load,
 };
 
 mod record;
 mod sglang;
 mod tokenspeed;
+mod trtllm;
 mod vllm;
 
 /// What a recorded engine's model info says that shapes the requests a
@@ -156,10 +164,144 @@ pub async fn serve_with_listener_until(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
+    serve_on(cfg, listener, None, Subscriptions::Enabled, shutdown).await;
+}
+
+/// Simulate an older worker that answers `GetLoads` but lacks `SubscribeKvEvents`.
+pub async fn serve_polled_until(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_on(cfg, listener, None, Subscriptions::Unimplemented, shutdown).await;
+}
+
+/// [`serve_with_listener_until`] with the bootstrap port bound by the caller
+/// too: `bootstrap` stands on the port the configuration numbers for this
+/// worker ([`Config::bootstrap_port_for`]), and the worker answers it as it
+/// answers the one it binds itself. A caller that needs a free bootstrap
+/// port binds port 0, reads the number back into the configuration and hands
+/// the listener over, so the number is never free between the pick and the
+/// worker's bind. A listener on any other port stops the worker as a port
+/// that cannot be bound does, and so does one handed to a worker that
+/// numbers none or to a recorder, which binds none.
+pub async fn serve_with_listeners_until(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    bootstrap: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_on(
+        cfg,
+        listener,
+        Some(bootstrap),
+        Subscriptions::Enabled,
+        shutdown,
+    )
+    .await;
+}
+
+#[derive(Clone, Copy)]
+enum Subscriptions {
+    Enabled,
+    Unimplemented,
+}
+
+/// The check every call of a worker's server passes, as an engine that asks
+/// for its API key checks it: with `key`, a call whose `authorization` is not
+/// `Bearer KEY` is refused `UNAUTHENTICATED`, in words that name no key, and
+/// counted in `overrides`; with none, every call passes.
+fn asks_for_key(
+    key: Option<&ApiKey>,
+    overrides: Arc<WorkerOverrides>,
+) -> impl FnMut(Request<()>) -> Result<Request<()>, Status> + Clone {
+    let asked = key.map(|key| format!("Bearer {}", key.0));
+    move |request: Request<()>| {
+        let Some(asked) = &asked else {
+            return Ok(request);
+        };
+        let sent = request.metadata().get("authorization");
+        if sent.is_some_and(|sent| sent.as_bytes() == asked.as_bytes()) {
+            Ok(request)
+        } else {
+            overrides.note_key_refusal();
+            Err(Status::unauthenticated("this worker asks for its API key"))
+        }
+    }
+}
+
+/// The method a call to `path` counts under, on a worker whose scheduler
+/// service is `scheduler`: none for a call not for the worker's data.
+fn counted_call(scheduler: &str, path: &str) -> Option<Call> {
+    let (service, method) = path.strip_prefix('/')?.split_once('/')?;
+    if service == <HealthServer<MockHealth> as NamedService>::NAME {
+        return matches!(method, "Check" | "Watch").then_some(Call::Health);
+    }
+    if service != scheduler {
+        return None;
+    }
+    match method {
+        "HealthCheck" => Some(Call::Health),
+        "GetLoads" => Some(Call::GetLoads),
+        "GetTokenizer" => Some(Call::GetTokenizer),
+        "GetModelInfo" => Some(Call::GetModelInfo),
+        "GetServerInfo" => Some(Call::GetServerInfo),
+        "SubscribeKvEvents" => Some(Call::SubscribeKvEvents),
+        _ => None,
+    }
+}
+
+/// The first step of a worker's server: it counts each call as it arrives,
+/// before any check can refuse it (the API key's included).
+#[derive(Clone)]
+struct CallCounter {
+    ops: Arc<AdminOps>,
+    scheduler: &'static str,
+}
+
+/// What the counting step extracts: nothing, once the call is counted.
+struct CountedCall;
+
+impl FromRequestParts<CallCounter> for CountedCall {
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        counter: &CallCounter,
+    ) -> impl Future<Output = Result<Self, Infallible>> + Send {
+        if let Some(call) = counted_call(counter.scheduler, parts.uri.path()) {
+            counter.ops.record_call(call);
+        }
+        ready(Ok(Self))
+    }
+}
+
+/// The worker behind both listener forms. `bootstrap` is the bootstrap
+/// listener its caller bound; with `None` the worker binds the port its
+/// configuration numbers, where it numbers one.
+async fn serve_on(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    bootstrap: Option<TcpListener>,
+    subscriptions: Subscriptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    let addr = listener.local_addr().ok();
     if let Some(upstream) = cfg.replay.record_upstream.clone() {
+        // A recorder forwards every call to its upstream unchecked, so it
+        // serves no worker that asks for a key: it does not start.
+        if cfg.grpc_api_key.is_some() {
+            tracing::error!("grpc worker {addr:?}: a recorder asks for no API key");
+            return;
+        }
+        // A recorder binds no bootstrap port: it advertises none to a
+        // listener handed to it.
+        if let Some(Err(e)) = bootstrap.map(|bound| handed(bound, None)) {
+            tracing::error!("grpc worker {addr:?} {e}");
+            return;
+        }
         return record::serve(&cfg, &upstream, listener, shutdown).await;
     }
-    let addr = listener.local_addr().ok();
     let capture = match &cfg.replay.capture {
         Some(path) => match Capture::open(path) {
             Ok(capture) => Some(Arc::new(capture)),
@@ -186,7 +328,11 @@ pub async fn serve_with_listener_until(
         .map(|a| a.port())
         .and_then(|port| port.checked_sub(cfg.grpc_base_port))
         .and_then(|index| cfg.bootstrap_port_for(index));
-    let bootstrap = match bind(&cfg.host, bootstrap_port).await {
+    let bootstrap = match bootstrap {
+        Some(bound) => handed(bound, bootstrap_port),
+        None => bind(&cfg.host, bootstrap_port).await,
+    };
+    let bootstrap = match bootstrap {
         Ok(listener) => listener,
         Err(e) => {
             tracing::error!("grpc worker {addr:?} {e}");
@@ -198,6 +344,9 @@ pub async fn serve_with_listener_until(
     let name = format!("grpc:{}", addr.map(|a| a.port()).unwrap_or(0));
     // The count before the name: a fleet list that names the worker finds it.
     let ops = AdminOps::register(&name);
+    // Ahead of the script's name, which lists the worker in the fleet, and
+    // held until the worker stops.
+    let registration = stated_load::register(&name, Rank::reported(&cfg));
     script::register(&name);
     let ranks = Rank::spawn_all(&cfg, &name);
     // The worker's vLLM-wire KV-event publisher, numbered by its port offset:
@@ -219,23 +368,42 @@ pub async fn serve_with_listener_until(
         let _ = stop.send(true);
     };
     let overrides = overrides_at_start(&cfg, addr.map(|a| a.port()).unwrap_or(0));
+    let key_check = asks_for_key(cfg.grpc_api_key.as_ref(), Arc::clone(&overrides));
     let wire = cfg.grpc_wire;
+    let counter = CallCounter {
+        ops: Arc::clone(&ops),
+        scheduler: service_name(wire),
+    };
     let health = MockHealth {
         overrides: Arc::clone(&overrides),
         stopped: stopped.clone(),
         service: health_service_name(wire, cfg.role),
     };
-    let bootstrap = bootstrap.map(|listener| accept_and_close(listener, stopped.clone()));
+    let encode_rooms = (cfg.role == Some(Role::Encode) && wire == SchedulerWire::TokenSpeed)
+        .then(|| Arc::new(EncodeRooms::new()));
+    let bootstrap = bootstrap.map(|listener| {
+        let rooms = encode_rooms.clone();
+        let stopped = stopped.clone();
+        async move {
+            match rooms {
+                Some(rooms) => serve_encode_bootstrap(listener, rooms, stopped).await,
+                None => accept_and_close(listener, stopped).await,
+            }
+        }
+    });
     let service = MockScheduler {
         cfg,
         name,
         ranks,
+        stated: registration.source(),
+        subscriptions,
         scan_start: Arc::new(AtomicUsize::new(0)),
         capture,
         stopped,
         in_flight: WorkerInFlight::default(),
         overrides,
         bootstrap_port,
+        encode_rooms,
         ops,
     };
     let server = async {
@@ -266,7 +434,9 @@ pub async fn serve_with_listener_until(
         let mut builder = Server::builder()
             .initial_stream_window_size(Some(16 * 1024 * 1024))
             .initial_connection_window_size(Some(64 * 1024 * 1024))
-            .max_frame_size(Some(1024 * 1024));
+            .max_frame_size(Some(1024 * 1024))
+            .layer(from_extractor_with_state::<CountedCall, _>(counter))
+            .layer(InterceptorLayer::new(key_check));
         let routes = match wire {
             // An encode worker on this wire mounts the engine's encoder service
             // beside the scheduler's, as the servicer does: the gateway's encode
@@ -308,6 +478,11 @@ pub async fn serve_with_listener_until(
                     )
                     .add_optional_service(encoder)
             }
+            SchedulerWire::Trtllm => builder.add_service(
+                trtllm::Server::new(service)
+                    .max_decoding_message_size(max_message_bytes)
+                    .max_encoding_message_size(max_message_bytes),
+            ),
         };
         if let Err(e) = routes
             .add_service(HealthServer::new(health))
@@ -371,6 +546,8 @@ struct MockScheduler {
     /// a canned worker). A pinned request runs on its rank, an unpinned one
     /// on the rank holding the fewest of this worker's requests.
     ranks: Vec<Rank>,
+    stated: Arc<stated_load::Source>,
+    subscriptions: Subscriptions,
     /// Where the unpinned scan starts, one rank further each time, so
     /// all-zero ties do not always resolve to rank 0.
     scan_start: Arc<AtomicUsize>,
@@ -390,6 +567,8 @@ struct MockScheduler {
     /// The bootstrap port this worker bound and advertises: a prefill
     /// worker's, when it was given one.
     bootstrap_port: Option<u16>,
+    /// Rendezvous rooms completed by a TokenSpeed encode worker.
+    encode_rooms: Option<Arc<EncodeRooms>>,
 }
 
 /// One data-parallel rank of a gRPC worker: its engine, the prefill work in
@@ -404,6 +583,16 @@ struct Rank {
 }
 
 impl Rank {
+    /// How many ranks a worker of `cfg` reports its load by: its engines,
+    /// and one for a canned worker, which has none.
+    fn reported(cfg: &Config) -> usize {
+        if cfg.realistic {
+            usize::from(cfg.grpc_dp_size.max(1))
+        } else {
+            1
+        }
+    }
+
     /// The worker's ranks: `--grpc-dp-size` realistic engines with the
     /// worker's parameters ([`Config::engine_for`]), rank `r` named
     /// `<worker>:r<r>` in the process fleet (a single rank keeps the worker's
@@ -413,7 +602,7 @@ impl Rank {
         if !cfg.realistic {
             return Vec::new();
         }
-        let size = usize::from(cfg.grpc_dp_size.max(1));
+        let size = Self::reported(cfg);
         let engine = cfg.engine_for(worker);
         (0..size)
             .map(|rank| {
@@ -481,9 +670,14 @@ impl MockScheduler {
                     .unwrap_or(0)
             }
         };
+        Ok((rank, self.hold(rank)))
+    }
+
+    /// Count one more request on `rank` until the guard is dropped.
+    fn hold(&self, rank: usize) -> Placed {
         let in_flight = Arc::clone(&self.ranks[rank].in_flight);
         in_flight.fetch_add(1, Ordering::Relaxed);
-        Ok((rank, Placed(in_flight)))
+        Placed(in_flight)
     }
 }
 
@@ -507,14 +701,42 @@ pub(crate) struct GenerateInput {
     pub(crate) stream: bool,
     pub(crate) logprobs: Option<usize>,
     pub(crate) score_ids: Vec<u32>,
+    /// The top logprobs and the ids to score as the request names them,
+    /// where `logprobs` and `score_ids` are what the worker serves of them:
+    /// what [`script::asked`] reads.
+    pub(crate) named_logprobs: Option<i64>,
+    pub(crate) named_score_ids: Vec<u32>,
     pub(crate) pin: Option<i32>,
     pub(crate) rendezvous: Rendezvous,
+    /// How many of the request's media items an encode worker encodes for
+    /// this prefill side, whose engine waits on their embeddings before it
+    /// prefills: the rooms of a TokenSpeed request's encode bootstrap info,
+    /// the media an SGLang prepared control counts; 0 on any other request.
+    pub(crate) encode_items: usize,
     pub(crate) media: Box<dyn FnOnce() -> Vec<MediaSpan> + Send>,
-    /// The fold of what the request asks beyond its prompt, for the recorded
-    /// lines of a script ([`script::ask_fold`]); read off the request only
-    /// while such lines are held.
-    pub(crate) ask: Option<u64>,
+    /// What the request asks beyond its prompt, as a recorder writes it under
+    /// `recorded.asked`: its fold keys the recorded lines of a script
+    /// ([`script::ask_fold`]), and the log says it where its prompt is
+    /// recorded asked otherwise; read off the request only while such lines
+    /// are held.
+    pub(crate) asked: Option<serde_json::Value>,
+    /// The W3C `traceparent` of the call's metadata, where the caller sent
+    /// one: what [`script::asked`] reads.
+    pub(crate) traceparent: Option<String>,
 }
+
+/// The W3C `traceparent` a call's metadata carries, where it is text.
+pub(crate) fn trace_context(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
+    metadata
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// How many bytes of what a request asked the error log line of a replay
+/// miss holds: a longer ask is cut there, at a character boundary, and the
+/// line says how many bytes it leaves out.
+const ASKED_IN_LOG: usize = 2048;
 
 /// One placeholder span of a media item as the realistic engine's cache keys
 /// it: where the item's tokens sit in the prompt, and the item's identity, a
@@ -555,7 +777,7 @@ fn overrides_at_start(cfg: &Config, port: u16) -> Arc<WorkerOverrides> {
     overrides
 }
 
-/// The identity of a media item for [`GenerateInput::ask`]: what the request
+/// The identity of a media item for [`GenerateInput::asked`]: what the request
 /// states for it (a content hash), else the fold of its payload. A reference
 /// is handed in as a payload, so its URL is folded whatever its length; a
 /// statement past 200 bytes is folded too.
@@ -567,13 +789,13 @@ pub(crate) fn media_id(stated: &str, payload: &[u8]) -> String {
     }
 }
 
-/// A request's constraint for [`GenerateInput::ask`], as `{"kind", "value"}`.
+/// A request's constraint for [`GenerateInput::asked`], as `{"kind", "value"}`.
 pub(crate) fn constraint(kind: &str, value: impl Into<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({ "kind": kind, "value": value.into() })
 }
 
 /// The fields of a request that shape its answer and that most requests
-/// leave alone, as every wire carries them, for [`GenerateInput::ask`].
+/// leave alone, as every wire carries them, for [`GenerateInput::asked`].
 pub(crate) struct Shaping<'a> {
     pub(crate) min_p: f32,
     pub(crate) frequency_penalty: f32,
@@ -862,6 +1084,7 @@ pub(crate) fn service_name(wire: SchedulerWire) -> &'static str {
         SchedulerWire::TokenSpeed => <tokenspeed::Server as NamedService>::NAME,
         SchedulerWire::Vllm => <vllm::Server as NamedService>::NAME,
         SchedulerWire::Sglang => <sglang::Server as NamedService>::NAME,
+        SchedulerWire::Trtllm => <trtllm::Server as NamedService>::NAME,
     }
 }
 
@@ -879,20 +1102,42 @@ pub(crate) fn health_service_name(wire: SchedulerWire, role: Option<Role>) -> &'
     }
 }
 
+/// How long an encode worker takes for `references` media references at
+/// `ms_per_item` each (`--encode-ms-per-item`): zero at the default.
+pub(crate) fn encode_wait(ms_per_item: u64, references: usize) -> Duration {
+    let references = u64::try_from(references).unwrap_or(u64::MAX);
+    Duration::from_millis(ms_per_item.saturating_mul(references))
+}
+
+/// The [`Media`] of a wire's modality: video and audio as named, anything
+/// else an image, as the engines read a media item that names no modality.
+pub(crate) fn media_of(modality: common::Modality) -> Media {
+    match modality {
+        common::Modality::Video => Media::Video,
+        common::Modality::Audio => Media::Audio,
+        _ => Media::Image,
+    }
+}
+
 impl MockScheduler {
     /// The realistic engine's fault and admission hooks for a side that
     /// serves no tokens (the prefill role's prompt-side completion, the
     /// encode role's encoder completion), as the regular path counts them
-    /// ([`Engine::admit_without_tokens`]), then the canned delay. `Ok(true)`
-    /// when the fault asks for a `finish=error` completion, counted as a cut.
+    /// ([`Engine::admit_without_tokens`]), then the canned delay. The first
+    /// field is true when the fault asks for a `finish=error` completion,
+    /// counted as a cut; the second is the rank the request was admitted on
+    /// (`None` on a worker of no ranks), whose count it leaves before the
+    /// canned delay.
     pub(crate) async fn admit_without_tokens(
         &self,
         request_id: &str,
         pin: Option<i32>,
-    ) -> Result<bool, Status> {
+    ) -> Result<(bool, Option<usize>), Status> {
         let mut finish_error = false;
+        let mut admitted_on = None;
         if !self.ranks.is_empty() {
             let (rank, _placed) = self.place_logged(request_id, pin)?;
+            admitted_on = Some(rank);
             finish_error = self.ranks[rank]
                 .engine
                 .admit_without_tokens()
@@ -902,7 +1147,33 @@ impl MockScheduler {
         if !self.cfg.gen_delay.is_zero() {
             tokio::time::sleep(self.cfg.gen_delay).await;
         }
-        Ok(finish_error)
+        Ok((finish_error, admitted_on))
+    }
+
+    /// The encode role's own work on the media of an admitted request, each
+    /// entry `references` of one [`Media`]: they count in the admin answer,
+    /// then the answer waits `encode_ms_per_item` for each of them
+    /// ([`encode_wait`]; none at the default), the request in flight and
+    /// counted on `rank`, the rank it was admitted on.
+    pub(crate) async fn encode_media(&self, rank: Option<usize>, taken: &[(Media, usize)]) {
+        for &(media, references) in taken {
+            self.ops.record_encoded(media, references);
+        }
+        let references = taken.iter().map(|&(_, references)| references).sum();
+        self.hold_encode(rank, references).await;
+    }
+
+    /// Wait `encode_ms_per_item` for each of `references` media references
+    /// ([`encode_wait`]; none at the default), the request in flight and
+    /// counted on `rank` where one is given (`None` where the caller's own
+    /// guard counts it): the encode worker's work on its media, and the wait
+    /// of a prefill worker for the embeddings an encode worker sends it.
+    async fn hold_encode(&self, rank: Option<usize>, references: usize) {
+        let wait = encode_wait(self.cfg.encode_ms_per_item, references);
+        if !wait.is_zero() {
+            let _placed = rank.map(|rank| self.hold(rank));
+            tokio::time::sleep(wait).await;
+        }
     }
 
     /// Place a request on a rank ([`Self::place`]) and, where the worker
@@ -921,8 +1192,8 @@ impl MockScheduler {
     /// prompt goes to the rank's engine as a request of no output, so the
     /// engine prefills it as a regular worker's prompt: its prefix cache,
     /// its request record, its KV events and its load record see it, and
-    /// the rank counts it as pending prefill until its relay settles: the
-    /// engine's end once the stream is read, or the drop of the stream. The
+    /// the rank counts it as pending prefill until its stream settles its
+    /// share: the engine's end once the stream is read, or its drop. The
     /// answer stays the prompt side's completion alone, sent once the
     /// engine has prefilled the prompt, with the engine's cached count; the
     /// engine's prefill paces it in place of the canned delay. An armed
@@ -934,7 +1205,7 @@ impl MockScheduler {
         &self,
         mut input: GenerateInput,
         in_flight: InFlight,
-    ) -> Result<FrameStream, Status> {
+    ) -> Result<Counted<Result<Frame, Status>>, Status> {
         let (rank, placed) = self.place_logged(&input.request_id, input.pin)?;
         let rank = &self.ranks[rank];
         let finish_error = rank
@@ -942,24 +1213,23 @@ impl MockScheduler {
             .admit_without_tokens()
             .await
             .map_err(injected_status)?;
+        // The embeddings of the media an encode worker encodes come first;
+        // `placed` counts the request on its rank meanwhile.
+        self.hold_encode(None, input.encode_items).await;
         let key_ids = key_by_media(
             self.cfg.grpc_wire == SchedulerWire::Vllm,
             (input.media)(),
             &mut input.prompt_ids,
         );
-        let (relay, frames) =
+        let (share, from_engine) =
             submit_choice(rank, input.request_id, input.prompt_ids, key_ids, 0, 0);
-        let fan_out = FanOut {
-            relays: vec![relay],
-            streams: VecDeque::from([generate_stream(frames, false, None, 0)]),
-            current: None,
-        };
+        let frames = generate_stream(from_engine, share, false, None, 0);
         // The hook counted an armed `finish=error` as a cut: the prompt
         // side's completion says `error` whatever the engine's end. With none
         // armed the engine ends a request of no output at its limit, where
         // the completion says `stop`; any other end keeps the engine's word
         // (an abort).
-        let stream = fan_out.map(move |item| {
+        let stream = frames.map(move |item| {
             let _placed = &placed;
             item.map(|frame| match frame {
                 Frame::Complete(mut complete) => {
@@ -973,7 +1243,7 @@ impl MockScheduler {
                 chunk @ Frame::Chunk(_) => chunk,
             })
         });
-        Ok(Box::pin(in_flight.until_done(stream)))
+        Ok(in_flight.until_done(stream))
     }
 
     /// A prefill or decode worker refuses a request without its KV rendezvous,
@@ -1038,9 +1308,27 @@ impl MockScheduler {
     /// for and this worker's load report counts it.
     pub(crate) async fn generate_frames(
         &self,
+        input: GenerateInput,
+    ) -> Result<Counted<Result<Frame, Status>>, Status> {
+        self.receive(&input.request_id);
+        self.generate_received(input).await
+    }
+
+    /// The receipt of a generation request, filed as the request arrives
+    /// ([`AdminOps::file_receipt`]).
+    pub(crate) fn receive(&self, request_id: &str) {
+        self.ops.file_receipt(self.cfg.role, request_id, None);
+    }
+
+    /// [`Self::generate_frames`] of a request whose receipt is filed
+    /// already: a wire that holds a request ahead of its frames receives it
+    /// first ([`Self::receive`]), and the request is counted here, where
+    /// every request is.
+    pub(crate) async fn generate_received(
+        &self,
         mut input: GenerateInput,
-    ) -> Result<FrameStream, Status> {
-        self.ops.record_request();
+    ) -> Result<Counted<Result<Frame, Status>>, Status> {
+        self.ops.count_request();
         self.check_rendezvous(&input.rendezvous)?;
         let in_flight = InFlight::enter_on(&self.in_flight);
 
@@ -1052,20 +1340,21 @@ impl MockScheduler {
         // admission hooks apply as to any request (`admit_without_tokens`):
         // `finish=error` ends the prompt side with `error` whatever the
         // status; with no output to cut after, a status cut fires at once.
-        // Under `--prefill-engine` the realistic engine prefills the prompt
-        // before that answer ([`Self::prefill_on_engine`]).
+        // Where an encode worker encodes the request's media
+        // (`encode_items`), the answer first waits for them on its rank, as
+        // the engine's prefill waits on their embeddings
+        // ([`Self::hold_encode`]). Under `--prefill-engine` the realistic
+        // engine prefills the prompt before that answer
+        // ([`Self::prefill_on_engine`]).
         if self.cfg.role == Some(Role::Prefill) {
             if self.cfg.prefill_engine && !self.ranks.is_empty() {
                 return self.prefill_on_engine(input, in_flight).await;
             }
-            let finish_reason = if self
+            let (finish_error, rank) = self
                 .admit_without_tokens(&input.request_id, input.pin)
-                .await?
-            {
-                "error"
-            } else {
-                "stop"
-            };
+                .await?;
+            self.hold_encode(rank, input.encode_items).await;
+            let finish_reason = if finish_error { "error" } else { "stop" };
             let complete = Frame::Complete(Complete {
                 output_ids: Vec::new(),
                 finish_reason: finish_reason.to_string(),
@@ -1076,7 +1365,7 @@ impl MockScheduler {
                 matched_stop: None,
                 index: 0,
             });
-            return Ok(Box::pin(in_flight.until_done(stream::iter([Ok(complete)]))));
+            return Ok(in_flight.until_done(stream::iter([Ok(complete)])));
         }
 
         // A scripted answer, ahead of either engine mode: the worker's queue
@@ -1084,13 +1373,26 @@ impl MockScheduler {
         // choice the request samples; the rendered prompt the gateway sends
         // beside the ids serves the answers filed under a text (read without
         // a tokenizer).
-        let scripted = script::take_ids_per_choice(
+        let ask = input.asked.as_ref().map(script::ask_fold);
+        // What this call asked stays with its worker ([`script::asked`]):
+        // kept where it takes its answers, under the lock of the take.
+        let scripted = script::take_ids_kept(
             &self.cfg,
             &self.name,
             &input.prompt_ids,
             &input.rendered,
             input.choices,
-            input.ask,
+            ask,
+            Some(&|| script::Asked {
+                request_id: input.request_id.clone(),
+                prompt_ids: input.prompt_ids.clone(),
+                choices: input.choices,
+                max_new: input.max_new,
+                stream: input.stream,
+                logprobs: input.named_logprobs,
+                score_ids: input.named_score_ids.clone(),
+                traceparent: input.traceparent.clone(),
+            }),
         )
         .map_err(Status::failed_precondition)?;
         if let Some(answers) = scripted {
@@ -1100,6 +1402,19 @@ impl MockScheduler {
                 .into_iter()
                 .map(|answer| answer.cut_to(input.max_new).counted_on(self.cfg.grpc_wire))
                 .collect();
+            // A paused worker sends nothing: the answers wait, taken at
+            // their arrival, until no rank of the worker is paused (a canned
+            // worker runs no rank, so the pause holds nothing there).
+            for rank in &self.ranks {
+                rank.engine.until_resumed().await;
+            }
+            // The answers' stall, ahead of all the call sends: the head of
+            // the call waits with its first frame, and with the status of a
+            // call that fails with nothing sent.
+            let stall = Answer::stall_of(&answers);
+            if !stall.is_zero() {
+                tokio::time::sleep(stall).await;
+            }
             // A call the recorded engine failed. With nothing to send ahead
             // of the status (every choice left open, none with a chunk for
             // this request) the status answers the call, as the engine
@@ -1120,16 +1435,32 @@ impl MockScheduler {
                 input.logprobs,
                 input.score_ids,
             );
-            return Ok(Box::pin(in_flight.until_done(stream)));
+            return Ok(in_flight.until_done(stream));
         }
         // A recording is replayed whole: a request none of its lines answers
         // fails as a request an engine took and failed on, with the key it
-        // missed, and reads no answer of the worker's own engine.
-        if let Some(why) = input
-            .ask
-            .and_then(|ask| script::not_recorded(&input.prompt_ids, ask))
+        // missed, and reads no answer of the worker's own engine. Where the
+        // prompt is recorded asked otherwise, the log says what this request
+        // asked, to read beside `recorded.asked` of the prompt's lines; the
+        // status keeps to the key, as an ask has no size a header must hold.
+        if let Some((why, otherwise)) =
+            ask.and_then(|ask| script::not_recorded(&input.prompt_ids, ask))
         {
-            tracing::error!("{}: {why}", self.name);
+            match input.asked.filter(|_| otherwise) {
+                Some(asked) => {
+                    // The line holds the ask up to a bound of its own and,
+                    // behind a longer one, the count of the bytes it leaves
+                    // out.
+                    let asked = asked.to_string();
+                    let (shown, rest) = asked.split_at(asked.floor_char_boundary(ASKED_IN_LOG));
+                    let more = match rest.len() {
+                        0 => String::new(),
+                        bytes => format!(" (and {bytes} bytes more)"),
+                    };
+                    tracing::error!("{}: {why}; this request asked {shown}{more}", self.name);
+                }
+                None => tracing::error!("{}: {why}", self.name),
+            }
             return Err(Status::internal(why));
         }
 
@@ -1187,37 +1518,61 @@ impl MockScheduler {
             // them, a dropped stream releases them all at the next pass. The
             // first cut of the fault hook, of either kind, ends the whole stream.
             let choices = u32::try_from(input.choices.max(1)).unwrap_or(128);
-            let mut relays = Vec::with_capacity(choices as usize);
-            let mut streams = VecDeque::with_capacity(choices as usize);
+            // One choice streams from the start: it reads the engine's events
+            // itself, and only more choices relay them (see [`FanOut`]). The
+            // first choice is read from the start; the rest wait in order.
+            let mut relays = Vec::with_capacity(if choices > 1 { choices as usize } else { 0 });
+            let mut current = None;
+            let mut streams = VecDeque::with_capacity(choices as usize - 1);
             // The admission hooks: the request is held here, between the
             // gateway and the engine, as a backlog in transit would hold it;
             // the load record does not see it until it lands.
             engine.admit().await;
             // The cache keys a media item's tokens by the item
             // ([`key_by_media`]).
-            let key_ids = key_by_media(
+            let mut key_ids = key_by_media(
                 self.cfg.grpc_wire == SchedulerWire::Vllm,
                 (input.media)(),
                 &mut input.prompt_ids,
             );
             for index in 0..choices {
-                let (relay, frames) = submit_choice(
-                    rank,
-                    input.request_id.clone(),
-                    input.prompt_ids.clone(),
-                    key_ids.clone(),
-                    max_new,
+                // The last choice takes what the request owns; the others copy it.
+                let (request_id, prompt_ids, keys) = if index + 1 == choices {
+                    (
+                        std::mem::take(&mut input.request_id),
+                        std::mem::take(&mut input.prompt_ids),
+                        key_ids.take(),
+                    )
+                } else {
+                    (
+                        input.request_id.clone(),
+                        input.prompt_ids.clone(),
+                        key_ids.clone(),
+                    )
+                };
+                let (share, from_engine) =
+                    submit_choice(rank, request_id, prompt_ids, keys, max_new, index);
+                let frames = choice_stream(
+                    from_engine,
+                    share,
+                    choices,
+                    &mut relays,
+                    input.stream,
+                    cut.clone(),
                     index,
                 );
-                relays.push(relay);
-                streams.push_back(generate_stream(frames, input.stream, cut.clone(), index));
+                if index == 0 {
+                    current = Some(frames);
+                } else {
+                    streams.push_back(frames);
+                }
             }
             let stream = stream::unfold(
                 (
                     FanOut {
                         relays,
                         streams,
-                        current: None,
+                        current,
                     },
                     false,
                 ),
@@ -1241,7 +1596,7 @@ impl MockScheduler {
                 let _placed = &placed;
                 item
             });
-            return Ok(Box::pin(in_flight.until_done(stream)));
+            return Ok(in_flight.until_done(stream));
         }
 
         // Canned mode: a single up-front delay, then synthetic token ids.
@@ -1259,19 +1614,8 @@ impl MockScheduler {
                     .unwrap_or(100 + i)
             })
             .collect();
-        let mut items: Vec<Result<Frame, Status>> = Vec::new();
-        for id in &ids {
-            items.push(Ok(Frame::Chunk(Chunk {
-                token_ids: vec![*id],
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                cached_tokens: 0,
-                logprobs: None,
-                index: 0,
-            })));
-        }
-        items.push(Ok(Frame::Complete(Complete {
-            output_ids: ids,
+        let complete = Frame::Complete(Complete {
+            output_ids: ids.clone(),
             finish_reason: "stop".to_string(),
             prompt_tokens: 1,
             completion_tokens: self.cfg.output_tokens,
@@ -1279,8 +1623,23 @@ impl MockScheduler {
             logprobs: None,
             matched_stop: None,
             index: 0,
-        })));
-        Ok(Box::pin(in_flight.until_done(stream::iter(items))))
+        });
+        // Each chunk is built when the stream is polled, not held up front.
+        let frames = ids
+            .into_iter()
+            .map(|id| {
+                Frame::Chunk(Chunk {
+                    token_ids: vec![id],
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                    logprobs: None,
+                    index: 0,
+                })
+            })
+            .chain(std::iter::once(complete))
+            .map(Ok);
+        Ok(in_flight.until_done(stream::iter(frames)))
     }
 
     /// The admin fan-out's flush: every rank's cache cleared at once, whatever
@@ -1330,6 +1689,7 @@ impl MockScheduler {
     /// Abort `request_id` on every rank: the abort does not name the
     /// request's rank, and an unknown id is harmless.
     pub(crate) fn abort_everywhere(&self, request_id: &str) {
+        self.ops.record_abort(request_id);
         for rank in &self.ranks {
             rank.engine.abort(request_id.to_string());
         }
@@ -1411,57 +1771,35 @@ impl MockScheduler {
     /// alone, as the servicers answer; each wire shapes the rows into its
     /// `SchedulerLoad`. A canned worker is one rank whose running count is
     /// the canned and scripted answers with a stream still open on this
-    /// worker (not the process's other workers); nothing waits there, and
-    /// with no engine to count them its row carries no resident tokens.
+    /// worker. Only a stated load can give it a queue or resident tokens.
     /// A rank under the load-fail hook has no row, and a poll the hook
     /// leaves with none is answered with the hook's status.
     pub(crate) fn load_rows(
         &self,
         wanted: Option<i32>,
-    ) -> Result<Vec<(i32, engine::LoadSnapshot)>, Status> {
+    ) -> Result<Vec<(i32, engine::LoadSnapshot, stated_load::Fields)>, Status> {
         self.overrides.note_loads_poll();
         let asked = |rank: i32| wanted.is_none_or(|wanted| wanted == rank);
         let mut refused = None;
-        let rows: Vec<(i32, engine::LoadSnapshot)> = if self.ranks.is_empty() {
-            let running = i32::try_from(self.in_flight.get()).unwrap_or(i32::MAX);
-            let canned = (
-                0,
-                engine::LoadSnapshot {
-                    num_running_reqs: running,
-                    num_waiting_reqs: 0,
-                    num_waiting_uncached_tokens: 0,
-                    num_used_tokens: 0,
-                    max_total_num_tokens: 1_000_000,
-                    max_running_requests: 0,
-                    token_usage: 0.0,
-                    gen_throughput: 0.0,
-                    prefill_throughput: None,
-                    cache_hit_rate: 0.0,
-                    num_cached_blocks: 0,
-                    num_preemptions: 0,
-                    num_kv_batches: 0,
-                    num_resident_tokens: None,
-                },
-            );
-            Vec::from_iter(asked(0).then_some(canned))
-        } else {
-            self.ranks
-                .iter()
-                .enumerate()
-                .filter_map(|(index, rank)| {
-                    let index = i32::try_from(index).unwrap_or(i32::MAX);
-                    if !asked(index) {
-                        return None;
-                    }
-                    if let Some(status) = rank.engine.load_refused() {
-                        refused.get_or_insert(status);
-                        return None;
-                    }
-                    let load = rank.engine.load().as_reported_by(self.cfg.loads_like);
-                    Some((index, load))
-                })
-                .collect()
-        };
+        let mut rows = Vec::new();
+        let stated = self.stated.current();
+        for index in 0..self.dp_size() {
+            let dp_rank = i32::try_from(index).unwrap_or(i32::MAX);
+            if !asked(dp_rank) {
+                continue;
+            }
+            let mut load = if let Some(rank) = self.ranks.get(index) {
+                if let Some(status) = rank.engine.load_refused() {
+                    refused.get_or_insert(status);
+                    continue;
+                }
+                rank.engine.load().as_reported_by(self.cfg.loads_like)
+            } else {
+                engine::LoadSnapshot::canned(self.in_flight.get())
+            };
+            let fields = stated.overlay(index, &mut load, || self.load_values(index));
+            rows.push((dp_rank, load, fields));
+        }
         match refused {
             // The mapping's code alone: a load poll is no constrained
             // request, so 422 carries no constraint report here.
@@ -1472,56 +1810,44 @@ impl MockScheduler {
         }
     }
 
-    /// The KV-event subscription every wire serves alike (the batches are the
-    /// shared proto's). Realistic mode with prefix caching, and
-    /// `--grpc-kv-events` left on: the ranks' KV
-    /// events on one stream, each batch stamped with its rank and carrying
-    /// the load record a servicer attaches for that rank; one record state
-    /// over the merged stream, as the Rust relay keeps one per subscription
-    /// (every rank's heartbeat on the rank's own clock).
     pub(crate) fn kv_events(
         &self,
         request: common::SubscribeKvEventsRequest,
     ) -> Result<KvEventStream, Status> {
-        if request.loads_only {
-            // The load records alone, every rank's at the record's cadence,
-            // from the ranks' engines whether or not they publish KV events:
-            // a servicer's own figures need no relay.
-            let wire = self.cfg.grpc_wire;
-            let sources: Vec<RankLoadSource> = self
-                .ranks
-                .iter()
-                .enumerate()
-                .map(|(index, rank)| RankLoadSource::of(rank, wire, self.load_values(index)))
-                .collect();
-            if sources.is_empty() {
-                return Err(Status::unimplemented(
-                    "mock-worker (load records require --engine realistic)",
-                ));
-            }
-            let records = load_records_only(sources, self.cfg.loads_like, self.cfg.step_reports);
-            // The cut hook of any rank's engine ends this stream as it ends
-            // the event streams.
-            let records = self
-                .ranks
-                .iter()
-                .fold(records, |records, rank| rank.engine.until_cut(records));
-            let mut stopped = self.stopped.clone();
-            let stop = async move {
-                let _ = stopped.wait_for(|stop| *stop).await;
-            };
-            return Ok(Box::pin(records.take_until(stop)));
+        if matches!(self.subscriptions, Subscriptions::Unimplemented) {
+            return Err(Status::unimplemented("SubscribeKvEvents"));
         }
-        let sources: Vec<RankLoadSource> = self
+        let batches = if request.loads_only {
+            // A loads-only stream has no first KV batch to wait for.
+            let sources = (0..self.dp_size())
+                .map(|index| RankLoadSource::of(self, index))
+                .collect();
+            let records = load_records_only(sources);
+            // A cut on any engine ends the whole subscription.
+            self.ranks
+                .iter()
+                .fold(records, |records, rank| rank.engine.until_cut(records))
+        } else {
+            self.cache_events(request)?
+        };
+        // Graceful shutdown waits for open streams, including subscriptions.
+        let mut stopped = self.stopped.clone();
+        Ok(Box::pin(batches.take_until(async move {
+            let _ = stopped.wait_for(|stop| *stop).await;
+        })))
+    }
+
+    fn cache_events(
+        &self,
+        request: common::SubscribeKvEventsRequest,
+    ) -> Result<KvEventStream, Status> {
+        let ranks: Vec<_> = self
             .ranks
             .iter()
             .enumerate()
             .filter(|(_, rank)| self.cfg.grpc_kv_events && rank.engine.kv_enabled())
-            .map(|(index, rank)| {
-                RankLoadSource::of(rank, self.cfg.grpc_wire, self.load_values(index))
-            })
             .collect();
-        if sources.is_empty() {
+        if ranks.is_empty() {
             // Unimplemented, on which the gateway's KvEventMonitor gives up
             // cleanly instead of keeping an idle per-worker task.
             return Err(Status::unimplemented(
@@ -1529,7 +1855,7 @@ impl MockScheduler {
                  and --grpc-kv-events true)",
             ));
         }
-        if sources.len() > 1 && request.start_sequence_number != 0 {
+        if ranks.len() > 1 && request.start_sequence_number != 0 {
             // One cursor names one rank's sequence (the gateway resumes with
             // rank 0's). The relay refuses it over several ranks and the
             // gateway comes back from zero; resuming every rank at that
@@ -1537,29 +1863,22 @@ impl MockScheduler {
             return Err(Status::out_of_range(format!(
                 "mock-worker: {} ranks and a cursor names one rank's sequence; \
                  resubscribe from zero",
-                sources.len()
+                ranks.len()
             )));
         }
-        let streams: Vec<KvEventStream> = sources
+        let sources = ranks
             .iter()
-            .map(|source| source.engine.subscribe_kv(request.start_sequence_number))
+            .map(|&(index, _)| RankLoadSource::of(self, index))
             .collect();
-        let events = with_load_records(
+        let streams = ranks
+            .into_iter()
+            .map(|(_, rank)| rank.engine.subscribe_kv(request.start_sequence_number));
+        Ok(with_load_records(
             sources,
-            self.cfg.loads_like,
-            self.cfg.step_reports,
             request.load_records_before_first_batch,
             request.start_sequence_number,
             Box::pin(stream::select_all(streams)),
-        );
-        // A subscription ends with the worker's stop, as a serving engine's
-        // ends with its process; nothing else ends it, and the server's
-        // shutdown waits for it.
-        let mut stopped = self.stopped.clone();
-        let stop = async move {
-            let _ = stopped.wait_for(|stop| *stop).await;
-        };
-        Ok(Box::pin(events.take_until(stop)))
+        ))
     }
 }
 
@@ -1576,12 +1895,15 @@ impl MockScheduler {
         let (stop, stopped) = watch::channel(false);
         let service = MockScheduler {
             ranks: Rank::spawn_all(&cfg, &name),
+            stated: Arc::default(),
+            subscriptions: Subscriptions::Enabled,
             scan_start: Arc::new(AtomicUsize::new(0)),
             capture: None,
             stopped,
             in_flight: WorkerInFlight::default(),
             overrides: overrides_at_start(&cfg, port),
             bootstrap_port: cfg.bootstrap_base_port,
+            encode_rooms: None,
             ops: AdminOps::register(&name),
             name,
             cfg,
@@ -1735,8 +2057,13 @@ enum CutEnd {
     EngineError,
 }
 
-/// The generate stream's state between items.
+/// The generate stream of a choice and its state between items.
 struct Generating {
+    /// The choice's share of the rank's pending prefill where this stream
+    /// reads the engine itself, settled at the first token or the end.
+    /// Declared ahead of `rx`: fields drop in order, so a dropped stream
+    /// settles its share before the engine sees its channel close.
+    share: PrefillShare,
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     output_ids: Vec<u32>,
     stream_chunks: bool,
@@ -1755,14 +2082,34 @@ struct Generating {
 /// pending prefill count settles at the engine's first token for it (or at
 /// the engine's end, or at the drop), not when its turn to stream comes.
 struct ChoiceRelay {
+    /// This choice's share of the rank's pending prefill, settled first at
+    /// the drop.
+    share: PrefillShare,
     /// The engine's events for this choice; `None` once the engine is done.
     from_engine: Option<mpsc::UnboundedReceiver<engine::GenEvent>>,
     /// The frame stream's side, dropped with the engine's end so the stream
     /// sees it.
     to_frames: Option<mpsc::UnboundedSender<engine::GenEvent>>,
-    /// The rank's pending-prefill counter and this choice's share of it (its
-    /// own prompt), settled once.
-    share: Option<(Arc<AtomicU64>, u64)>,
+}
+
+/// A choice's share of its rank's pending prefill count (its own prompt),
+/// settled once: at the engine's first token for it, at the engine's end, or
+/// at the drop.
+struct PrefillShare(Option<(Arc<AtomicU64>, u64)>);
+
+impl PrefillShare {
+    /// The prompt is prefilled: it no longer counts as pending prefill.
+    fn settle(&mut self) {
+        if let Some((counter, tokens)) = self.0.take() {
+            counter.fetch_sub(tokens, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for PrefillShare {
+    fn drop(&mut self) {
+        self.settle();
+    }
 }
 
 impl ChoiceRelay {
@@ -1777,7 +2124,7 @@ impl ChoiceRelay {
             match polled {
                 Poll::Ready(Some(event)) => {
                     if matches!(event, engine::GenEvent::Token { .. }) {
-                        self.settle();
+                        self.share.settle();
                     }
                     if let Some(to_frames) = &self.to_frames {
                         // A frame stream that ended early (a cut) reads
@@ -1786,7 +2133,7 @@ impl ChoiceRelay {
                     }
                 }
                 Poll::Ready(None) => {
-                    self.settle();
+                    self.share.settle();
                     self.from_engine = None;
                     self.to_frames = None;
                     return;
@@ -1795,31 +2142,22 @@ impl ChoiceRelay {
             }
         }
     }
-
-    /// The prompt is prefilled (the engine's first token, or its end): it no
-    /// longer counts as pending prefill.
-    fn settle(&mut self) {
-        if let Some((counter, tokens)) = self.share.take() {
-            counter.fetch_sub(tokens, Ordering::Relaxed);
-        }
-    }
-}
-
-impl Drop for ChoiceRelay {
-    fn drop(&mut self) {
-        self.settle();
-    }
 }
 
 /// The choices of one request, streamed one after another in index order;
-/// every poll relays every choice's engine events first, so a later choice's
+/// every poll relays the engine events of the choice being read and of each
+/// choice whose prompt still counts as pending prefill, so a later choice's
 /// prefill settles as the engine produces it while an earlier one streams.
+/// Once settled, a later choice is relayed again at its turn: its events wait
+/// in its channel and wake the stream at most once more meanwhile, by the
+/// waker its last relay left. A request of one choice has no relay: its
+/// frame stream reads the engine's events and settles the share itself.
 struct FanOut {
     relays: Vec<ChoiceRelay>,
     /// The frame streams still to be read, in index order.
-    streams: VecDeque<FrameStream>,
+    streams: VecDeque<Generating>,
     /// The frame stream being read.
-    current: Option<FrameStream>,
+    current: Option<Generating>,
 }
 
 impl Stream for FanOut {
@@ -1827,12 +2165,22 @@ impl Stream for FanOut {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+        // A choice whose prompt still counts as pending prefill is relayed
+        // first, so it settles as the engine produces its first token.
         for relay in &mut this.relays {
-            relay.pump(cx);
+            if relay.share.0.is_some() {
+                relay.pump(cx);
+            }
         }
         loop {
             if this.current.is_none() {
                 this.current = this.streams.pop_front();
+            }
+            // The streams taken so far are done but the current one: its
+            // relay is the last of them.
+            let reading = this.relays.len().saturating_sub(this.streams.len() + 1);
+            if let Some(relay) = this.relays.get_mut(reading) {
+                relay.pump(cx);
             }
             let Some(current) = this.current.as_mut() else {
                 return Poll::Ready(None);
@@ -1846,39 +2194,73 @@ impl Stream for FanOut {
     }
 }
 
-/// Map the engine's [`engine::GenEvent`] channel to the generate stream's
-/// frames. In streaming mode each token becomes a chunk; otherwise tokens
-/// are accumulated and only the final completion is sent. After the engine's
-/// `Done` it has dropped the sender, so the next `recv()` yields `None` and
-/// the stream ends. With `cut`, the stream ends with the given status or
-/// engine-failure completion instead once the engine has produced more than
-/// the given number of tokens (the fault hook's `after_tokens`); an output no
-/// longer than that completes as usual.
-fn generate_stream(
-    rx: mpsc::UnboundedReceiver<engine::GenEvent>,
+/// The frame stream of a choice: the only choice of a request reads the
+/// engine's events itself; each of more choices reads a channel that its
+/// relay, pushed onto `relays`, fills (see [`FanOut`]).
+fn choice_stream(
+    from_engine: mpsc::UnboundedReceiver<engine::GenEvent>,
+    share: PrefillShare,
+    choices: u32,
+    relays: &mut Vec<ChoiceRelay>,
     stream_chunks: bool,
     cut: Option<(u32, CutEnd, Arc<AtomicU64>)>,
     index: u32,
-) -> FrameStream {
-    let init = Generating {
+) -> Generating {
+    if choices == 1 {
+        return generate_stream(from_engine, share, stream_chunks, cut, index);
+    }
+    let (to_frames, frames) = mpsc::unbounded_channel();
+    relays.push(ChoiceRelay {
+        share,
+        from_engine: Some(from_engine),
+        to_frames: Some(to_frames),
+    });
+    generate_stream(frames, PrefillShare(None), stream_chunks, cut, index)
+}
+
+/// Map the engine's [`engine::GenEvent`] channel to the generate stream's
+/// frames. In streaming mode each token becomes a chunk; otherwise tokens
+/// are accumulated and only the final completion is sent. After the engine's
+/// `Done` it has dropped the sender, so the next read yields `None` and
+/// the stream ends. With `cut`, the stream ends with the given status or
+/// engine-failure completion instead once the engine has produced more than
+/// the given number of tokens (the fault hook's `after_tokens`); an output no
+/// longer than that completes as usual. A stream given a share settles it at
+/// the engine's first token or at its end, as a relay would.
+fn generate_stream(
+    rx: mpsc::UnboundedReceiver<engine::GenEvent>,
+    share: PrefillShare,
+    stream_chunks: bool,
+    cut: Option<(u32, CutEnd, Arc<AtomicU64>)>,
+    index: u32,
+) -> Generating {
+    Generating {
         rx,
+        share,
         output_ids: Vec::new(),
         stream_chunks,
         cut,
         index,
         ended: false,
-    };
-    Box::pin(stream::unfold(init, |mut st| async move {
+    }
+}
+
+impl Stream for Generating {
+    type Item = Result<Frame, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let st = &mut *self;
         if st.ended {
-            return None;
+            return Poll::Ready(None);
         }
         loop {
-            match st.rx.recv().await {
+            match std::task::ready!(st.rx.poll_recv(cx)) {
                 Some(engine::GenEvent::Token {
                     token_id,
                     prompt_tokens,
                     cached_tokens,
                 }) => {
+                    st.share.settle();
                     st.output_ids.push(token_id);
                     if let Some((after, end, cut_total)) = &st.cut {
                         if st.output_ids.len() > *after as usize {
@@ -1902,7 +2284,7 @@ fn generate_stream(
                             };
                             cut_total.fetch_add(1, Ordering::Relaxed);
                             st.ended = true;
-                            return Some((item, st));
+                            return Poll::Ready(Some(item));
                         }
                     }
                     if st.stream_chunks {
@@ -1914,7 +2296,7 @@ fn generate_stream(
                             logprobs: None,
                             index: st.index,
                         });
-                        return Some((Ok(chunk), st));
+                        return Poll::Ready(Some(Ok(chunk)));
                     }
                     // Non-streaming: keep accumulating until Done.
                 }
@@ -1924,6 +2306,7 @@ fn generate_stream(
                     completion_tokens,
                     cached_tokens,
                 }) => {
+                    st.share.settle();
                     let complete = Frame::Complete(Complete {
                         output_ids: std::mem::take(&mut st.output_ids),
                         finish_reason: finish_reason.to_string(),
@@ -1934,12 +2317,12 @@ fn generate_stream(
                         matched_stop: None,
                         index: st.index,
                     });
-                    return Some((Ok(complete), st));
+                    return Poll::Ready(Some(Ok(complete)));
                 }
-                None => return None,
+                None => return Poll::Ready(None),
             }
         }
-    }))
+    }
 }
 
 /// The cache keys a media item's tokens by the item: the ids
@@ -2006,8 +2389,8 @@ fn key_by_media(
 }
 
 /// Submit one choice of a request to a rank's engine. The prompt counts as
-/// the rank's pending prefill until the choice's relay settles its share;
-/// the engine's events for the choice come back for its frame stream.
+/// the rank's pending prefill until the returned share settles; the engine's
+/// events for the choice come back on the returned channel.
 fn submit_choice(
     rank: &Rank,
     request_id: String,
@@ -2015,10 +2398,9 @@ fn submit_choice(
     key_ids: Option<Vec<u32>>,
     max_new: u32,
     choice: u32,
-) -> (ChoiceRelay, mpsc::UnboundedReceiver<engine::GenEvent>) {
+) -> (PrefillShare, mpsc::UnboundedReceiver<engine::GenEvent>) {
     let prompt_tokens = prompt_ids.len() as u64;
     let (to_engine, from_engine) = mpsc::unbounded_channel();
-    let (to_frames, frames) = mpsc::unbounded_channel();
     rank.prefill_pending
         .fetch_add(prompt_tokens, Ordering::Relaxed);
     let request = NewRequest {
@@ -2029,12 +2411,9 @@ fn submit_choice(
         events: to_engine,
     };
     rank.engine.submit_keyed(request, key_ids);
-    let relay = ChoiceRelay {
-        from_engine: Some(from_engine),
-        to_frames: Some(to_frames),
-        share: Some((Arc::clone(&rank.prefill_pending), prompt_tokens)),
-    };
-    (relay, frames)
+    // A prompt of no tokens leaves nothing to settle.
+    let share = (prompt_tokens > 0).then(|| (Arc::clone(&rank.prefill_pending), prompt_tokens));
+    (PrefillShare(share), from_engine)
 }
 
 /// The generate stream of the scripted answers of a request, one per choice
@@ -2059,6 +2438,7 @@ fn scripted_stream(
         /// Output tokens sent so far (the chunks' running `completion_tokens`).
         sent: u32,
         started: bool,
+        top: script::TopTable<u32>,
     }
     struct Scripted {
         choices: VecDeque<Choice>,
@@ -2082,6 +2462,7 @@ fn scripted_stream(
             answer,
             sent: 0,
             started: false,
+            top: script::TopTable::new(logprobs.unwrap_or(0)),
         })
         .collect();
     let init = Scripted {
@@ -2101,12 +2482,12 @@ fn scripted_stream(
             {
                 // Every frame of the choice went out: its completion, then
                 // the next choice from its first frame.
-                let choice = st.choices.pop_front()?;
+                let mut choice = st.choices.pop_front()?;
                 let answer = &choice.answer;
                 if answer.left_open() {
                     continue;
                 }
-                let mut logprobs = st.logprobs.and_then(|top| {
+                let mut logprobs = st.logprobs.and_then(|_| {
                     answer
                         .logprobs
                         .as_ref()
@@ -2114,7 +2495,11 @@ fn scripted_stream(
                         .map(|logprobs| LogProbs {
                             token_logprobs: logprobs.clone(),
                             token_ids: answer.output_ids.clone(),
-                            top: answer.top_logprobs(&answer.output_ids, logprobs, top),
+                            top: answer.top_logprobs_in(
+                                &mut choice.top,
+                                &answer.output_ids,
+                                logprobs,
+                            ),
                             scores: Vec::new(),
                         })
                 });
@@ -2182,10 +2567,14 @@ fn scripted_stream(
             let logprobs = st
                 .logprobs
                 .filter(|_| frame.logprobs.len() == frame.ids.len())
-                .map(|top| LogProbs {
+                .map(|_| LogProbs {
                     token_logprobs: frame.logprobs.clone(),
                     token_ids: frame.ids.clone(),
-                    top: choice.answer.top_logprobs(&frame.ids, &frame.logprobs, top),
+                    top: choice.answer.top_logprobs_in(
+                        &mut choice.top,
+                        &frame.ids,
+                        &frame.logprobs,
+                    ),
                     scores: Vec::new(),
                 });
             let chunk = Frame::Chunk(Chunk {
@@ -2203,7 +2592,7 @@ fn scripted_stream(
 
 /// The load record the engine's `GetLoads` figures make: the queued
 /// token-work on every load shape, as each servicer's pushed record has it.
-fn load_record(snapshot: &engine::LoadSnapshot, sample: u64) -> common::EngineLoad {
+fn load_record(snapshot: &engine::LoadSnapshot) -> common::EngineLoad {
     let unsigned = |value: i32| u32::try_from(value).unwrap_or(0);
     common::EngineLoad {
         running_requests: unsigned(snapshot.num_running_reqs),
@@ -2214,7 +2603,6 @@ fn load_record(snapshot: &engine::LoadSnapshot, sample: u64) -> common::EngineLo
         prefill_throughput: snapshot.prefill_throughput,
         max_running_requests: unsigned(snapshot.max_running_requests),
         age_ms: 0,
-        sample,
         load_only: false,
         // What both reports carry beyond the core (the mock has no
         // memory, queue, speculative, LoRA or disaggregation sections).
@@ -2238,12 +2626,9 @@ fn silence_ms(engine: &Engine) -> Option<u32> {
         .map(|silence| u32::try_from(silence.as_millis()).unwrap_or(u32::MAX))
 }
 
-/// Whether a record moved enough from `last` to be worth a `load_only`
-/// batch: the Rust relay's rule (any queue, running or window change, KV
-/// usage by half a percent, either rate by 5 % or 50 tokens per second, the
-/// measured input capacity appearing or expiring, the engine's silence by a
-/// whole second).
+/// Match the Rust relay's thresholds for noisy engine measurements.
 fn load_changed(last: &common::EngineLoad, current: &common::EngineLoad) -> bool {
+    let active = |load: &common::EngineLoad| load.active_token_usage.unwrap_or(load.token_usage);
     let prefill_changed = match (last.prefill_throughput, current.prefill_throughput) {
         (Some(last), Some(current)) => throughput_changed(last, current),
         (None, None) => false,
@@ -2253,8 +2638,10 @@ fn load_changed(last: &common::EngineLoad, current: &common::EngineLoad) -> bool
         || last.running_requests != current.running_requests
         || last.waiting_requests != current.waiting_requests
         || last.waiting_uncached_tokens != current.waiting_uncached_tokens
+        || last.num_resident_tokens != current.num_resident_tokens
         || last.max_running_requests != current.max_running_requests
         || (last.token_usage - current.token_usage).abs() > 0.005
+        || (active(last) - active(current)).abs() > 0.005
         || throughput_changed(last.gen_throughput, current.gen_throughput)
         || last.engine_silence_ms.map(|ms| ms / 1000)
             != current.engine_silence_ms.map(|ms| ms / 1000)
@@ -2274,148 +2661,202 @@ const LOAD_TICK: Duration = Duration::from_millis(100);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const HEARTBEAT_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Where a rank's load record comes from: its engine, the prompt tokens
-/// handed to it with no token yet, whether its wire's report counts
-/// resident tokens, and the named values the rank states
-/// (`--worker-load-values`).
+enum RankState {
+    Canned(WorkerInFlight),
+    Realistic(Rank),
+}
+
 struct RankLoadSource {
-    engine: Engine,
-    prefill_pending: Arc<AtomicU64>,
-    counts_resident: bool,
-    values: Vec<common::NamedValue>,
+    stated: Arc<stated_load::Source>,
+    dp_rank: usize,
+    state: RankState,
+    loads_like: LoadsLike,
+    step_reports: bool,
+    wire: SchedulerWire,
+    values: Arc<Vec<common::NamedValue>>,
+}
+
+struct LoadSample {
+    record: common::EngineLoad,
+    values: Arc<Vec<common::NamedValue>>,
 }
 
 impl RankLoadSource {
-    fn of(rank: &Rank, wire: SchedulerWire, values: Vec<common::NamedValue>) -> Self {
+    fn of(worker: &MockScheduler, dp_rank: usize) -> Self {
         Self {
-            engine: rank.engine.clone(),
-            prefill_pending: Arc::clone(&rank.prefill_pending),
-            counts_resident: wire.counts_resident_tokens(),
-            values,
+            stated: Arc::clone(&worker.stated),
+            dp_rank,
+            state: match worker.ranks.get(dp_rank) {
+                Some(rank) => RankState::Realistic(rank.clone()),
+                None => RankState::Canned(worker.in_flight.clone()),
+            },
+            loads_like: worker.cfg.loads_like,
+            step_reports: worker.cfg.step_reports,
+            wire: worker.cfg.grpc_wire,
+            values: Arc::new(worker.load_values(dp_rank)),
         }
     }
 
-    /// The rank's current record, numbered `sample`: its engine's load as
-    /// `GetLoads` reports it plus the liveness fields. One report on two
-    /// wires: the record carries the resident figure where the polled
-    /// answer does, and the rank's named values as its polled row does.
-    fn record(&self, like: LoadsLike, step_reports: bool, sample: u64) -> common::EngineLoad {
-        let snapshot = self.engine.load().as_reported_by(like);
-        let mut record = load_record(&snapshot, sample);
-        record.num_resident_tokens = snapshot
-            .num_resident_tokens
-            .filter(|_| self.counts_resident)
-            .map(|held| u64::try_from(held).unwrap_or(0));
-        record.engine_silence_ms = silence_ms(&self.engine);
-        record.engine_reports_steps = Some(step_reports);
-        record.prefill_pending_tokens = Some(pending_u32(&self.prefill_pending));
-        record.values.clone_from(&self.values);
-        record
+    fn changed(&self, last: &mut LoadSample, current: &LoadSample) -> bool {
+        if matches!(self.state, RankState::Realistic(_)) {
+            return load_changed(&last.record, &current.record);
+        }
+        // Canned values have no measurement noise. A configured NaN is
+        // unchanged while it belongs to the same list.
+        if last.record != current.record {
+            return true;
+        }
+        if Arc::ptr_eq(&last.values, &current.values) {
+            return false;
+        }
+        if last.values != current.values {
+            return true;
+        }
+        // Compare a repeated POST's equal values only once.
+        last.values.clone_from(&current.values);
+        false
+    }
+
+    fn sample(&self, core_only: bool) -> Option<LoadSample> {
+        let mut snapshot = match &self.state {
+            RankState::Canned(in_flight) => engine::LoadSnapshot::canned(in_flight.get()),
+            RankState::Realistic(rank) if rank.engine.load_muted() => return None,
+            RankState::Realistic(rank) => rank.engine.load().as_reported_by(self.loads_like),
+        };
+        let fields = self
+            .stated
+            .current()
+            .overlay(self.dp_rank, &mut snapshot, Vec::new);
+        let mut record = load_record(&snapshot);
+        if core_only {
+            smg_grpc_client::engine_load::core_only(&mut record);
+            record.num_used_tokens = fields.num_used_tokens;
+            record.max_total_num_tokens = fields.max_total_num_tokens;
+        }
+        if self.wire.counts_resident_tokens() {
+            record.num_resident_tokens = snapshot
+                .num_resident_tokens
+                .map(|held| u64::try_from(held).unwrap_or(0));
+        }
+        if self.wire == SchedulerWire::TokenSpeed {
+            record.active_token_usage = fields.active_token_usage.flatten();
+        }
+        record.engine_reports_steps = Some(self.step_reports);
+        if let RankState::Realistic(rank) = &self.state {
+            record.engine_silence_ms = silence_ms(&rank.engine);
+            record.prefill_pending_tokens = Some(pending_u32(&rank.prefill_pending));
+        }
+        Some(LoadSample {
+            record,
+            values: fields.values.unwrap_or_else(|| Arc::clone(&self.values)),
+        })
     }
 }
 
-/// One rank's clock on a stream of load records: what it last sent and when,
-/// as the Rust servicer's (`RankClock` in
-/// `crates/engine_servicer/src/kv_events.rs`).
+/// Each rank has its own heartbeat, even when other ranks are busy.
 struct RankClock {
-    last_record: Option<common::EngineLoad>,
-    last_sent_at: Option<Instant>,
+    source: RankLoadSource,
+    /// The sequence a heartbeat repeats. Older event subscribers need a batch first.
+    sequence: Option<u64>,
+    last: Option<(LoadSample, Instant)>,
     idle_heartbeats: u32,
 }
 
 impl RankClock {
-    const fn new() -> Self {
+    fn new(source: RankLoadSource, sequence: Option<u64>) -> Self {
         Self {
-            last_record: None,
-            last_sent_at: None,
+            source,
+            sequence,
+            last: None,
             idle_heartbeats: 0,
         }
     }
 
-    /// Whether `record` goes out on a `load_only` batch at `now`: it moved
-    /// since the rank's last one sent, or the rank has been silent for the
-    /// heartbeat interval (the backoff interval after two unchanged
-    /// heartbeats). Counts the heartbeat.
-    fn due(&mut self, record: &common::EngineLoad, now: Instant) -> bool {
-        let changed = self
-            .last_record
-            .as_ref()
-            .is_none_or(|last| load_changed(last, record));
-        let due_after = if self.idle_heartbeats >= 2 {
+    fn due(&mut self, current: &LoadSample, now: Instant) -> bool {
+        let Some((last, sent_at)) = &mut self.last else {
+            return true;
+        };
+        if self.source.changed(last, current) {
+            self.idle_heartbeats = 0;
+            return true;
+        }
+        let interval = if self.idle_heartbeats >= 2 {
             HEARTBEAT_BACKOFF
         } else {
             HEARTBEAT_INTERVAL
         };
-        let silent_for = self
-            .last_sent_at
-            .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
-        if !changed && silent_for < due_after {
+        if now.saturating_duration_since(*sent_at) < interval {
             return false;
         }
-        self.idle_heartbeats = if changed {
-            0
-        } else {
-            self.idle_heartbeats.saturating_add(1)
-        };
+        self.idle_heartbeats = self.idle_heartbeats.saturating_add(1);
         true
     }
 
-    /// `record` went out at `now`, on a `load_only` batch or with events.
-    fn sent(&mut self, record: &common::EngineLoad, now: Instant) {
-        self.last_record = Some(record.clone());
-        self.last_sent_at = Some(now);
+    fn due_batch(&mut self, now: Instant, sample: &mut u64) -> Option<common::KvEventBatch> {
+        let sequence_number = self.sequence?;
+        let current = self.source.sample(false)?;
+        if !self.due(&current, now) {
+            return None;
+        }
+        let mut record = self.sent(current, now, sample);
+        record.load_only = true;
+        Some(common::KvEventBatch {
+            sequence_number,
+            timestamp: engine::unix_seconds(),
+            dp_rank: Some(i32::try_from(self.source.dp_rank).unwrap_or(i32::MAX)),
+            load: Some(record),
+            ..Default::default()
+        })
+    }
+
+    fn stamp(&mut self, batch: &mut common::KvEventBatch, sample: &mut u64) {
+        // A muted rank still advances the sequence its next heartbeat repeats.
+        self.sequence = Some(batch.sequence_number);
+        let current = self.source.sample(*sample > 0);
+        batch.load = current.map(|current| {
+            self.idle_heartbeats = 0;
+            self.sent(current, Instant::now(), sample)
+        });
+    }
+
+    fn sent(&mut self, current: LoadSample, now: Instant, sample: &mut u64) -> common::EngineLoad {
+        // Keep the stream number and load_only flag out of the change check.
+        *sample += 1;
+        let record = common::EngineLoad {
+            sample: *sample,
+            values: current.values.as_ref().clone(),
+            ..current.record.clone()
+        };
+        self.last = Some((current, now));
+        record
     }
 }
 
-/// The records-only stream a `loads_only` subscriber gets, as the Rust
-/// servicer's (`crates/engine_servicer/src/load_stream.rs`): every rank's
-/// record at the first tick, then a rank's when its record moved or its
-/// heartbeat is due, each rank on its own clock; `load_only`, numbered 0,
-/// never an event.
-struct LoadRecordsOnly {
-    ranks: Vec<RankLoadSource>,
-    clocks: Vec<RankClock>,
-    like: LoadsLike,
-    step_reports: bool,
-    /// The ranks the current look has still to visit, one batch per poll: a
-    /// rank's record is read, judged and numbered as its batch goes out, so
-    /// the load-mute hook holds from the batch after it was set.
+struct LoadRecords {
+    ranks: Vec<RankClock>,
+    // Sample one rank per batch so a mute between batches takes effect immediately.
     to_visit: std::ops::Range<usize>,
     next_tick: Instant,
     sample: u64,
 }
 
-impl LoadRecordsOnly {
-    /// The `load_only` batch of rank `index` if its record is due now.
-    /// Under the load-mute hook the rank sends none and its clock stands.
-    fn due_batch(&mut self, index: usize) -> Option<common::KvEventBatch> {
-        let (source, clock) = (self.ranks.get(index)?, self.clocks.get_mut(index)?);
-        if source.engine.load_muted() {
-            return None;
+impl LoadRecords {
+    fn new(sources: Vec<RankLoadSource>, sequence: Option<u64>) -> Self {
+        Self {
+            ranks: sources
+                .into_iter()
+                .map(|source| RankClock::new(source, sequence))
+                .collect(),
+            to_visit: 0..0,
+            next_tick: Instant::now() + LOAD_TICK,
+            sample: 0,
         }
-        let now = Instant::now();
-        let mut record = source.record(self.like, self.step_reports, 0);
-        if !clock.due(&record, now) {
-            return None;
-        }
-        self.sample += 1;
-        record.sample = self.sample;
-        record.load_only = true;
-        clock.sent(&record, now);
-        Some(common::KvEventBatch {
-            sequence_number: 0,
-            timestamp: engine::unix_seconds(),
-            events: Vec::new(),
-            dp_rank: Some(i32::try_from(index).unwrap_or(i32::MAX)),
-            snapshot: None,
-            load: Some(record),
-        })
     }
 
     async fn next(&mut self) -> common::KvEventBatch {
         loop {
-            while let Some(index) = self.to_visit.next() {
-                if let Some(batch) = self.due_batch(index) {
+            for index in self.to_visit.by_ref() {
+                if let Some(batch) = self.ranks[index].due_batch(Instant::now(), &mut self.sample) {
                     return batch;
                 }
             }
@@ -2424,219 +2865,50 @@ impl LoadRecordsOnly {
             self.to_visit = 0..self.ranks.len();
         }
     }
+
+    fn stamp(&mut self, batch: &mut common::KvEventBatch) {
+        let index = batch
+            .dp_rank
+            .and_then(|rank| usize::try_from(rank).ok())
+            .filter(|&index| index < self.ranks.len())
+            .unwrap_or(0);
+        self.ranks[index].stamp(batch, &mut self.sample);
+    }
 }
 
-fn load_records_only(
-    ranks: Vec<RankLoadSource>,
-    like: LoadsLike,
-    step_reports: bool,
-) -> KvEventStream {
-    let records = LoadRecordsOnly {
-        clocks: ranks.iter().map(|_| RankClock::new()).collect(),
-        ranks,
-        like,
-        step_reports,
-        to_visit: 0..0,
-        next_tick: Instant::now(),
-        sample: 0,
-    };
+fn load_records_only(ranks: Vec<RankLoadSource>) -> KvEventStream {
+    let mut records = LoadRecords::new(ranks, Some(0));
+    records.to_visit = 0..records.ranks.len();
     Box::pin(stream::unfold(records, |mut records| async move {
         let batch = records.next().await;
         Some((Ok(batch), records))
     }))
 }
 
-struct LoadRecords {
-    stream: KvEventStream,
-    /// The ranks' sources, by rank; a batch's record is its rank's.
-    ranks: Vec<RankLoadSource>,
-    like: LoadsLike,
-    /// What the record says of the wire (`--step-reports`).
-    step_reports: bool,
-    /// The subscriber takes `load_only` batches before the stream's first
-    /// batch, numbered 0 (`SubscribeKvEventsRequest.
-    /// load_records_before_first_batch`); unset, it waits for that batch.
-    records_before_first_batch: bool,
-    /// Per rank: the last sequence of it sent, which the rank's `load_only`
-    /// batches repeat (`None` before the rank's first batch; a stream that
-    /// resumed starts at its cursor), and the rank's record clock.
-    beats: Vec<(Option<u64>, RankClock)>,
-    /// The ranks the current look has still to visit, one `load_only` batch
-    /// per poll: a rank is judged as its batch goes out, so the load-mute
-    /// hook holds from the batch after it was set.
-    to_visit: std::ops::Range<usize>,
-    /// When the records are looked at next: a deadline kept across batches,
-    /// as the Rust relay's.
-    next_tick: Instant,
-    sample: u64,
-}
-
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the item is matched and moved out at once; boxing it would allocate per batch"
-)]
-enum Waited {
-    Item(Option<Result<common::KvEventBatch, Status>>),
-    Tick,
-}
-
-impl LoadRecords {
-    /// The source of `rank`'s record: rank 0's for a batch that names none
-    /// or one past the ranks.
-    fn source(&self, rank: Option<i32>) -> &RankLoadSource {
-        rank.and_then(|rank| usize::try_from(rank).ok())
-            .and_then(|rank| self.ranks.get(rank))
-            .unwrap_or(&self.ranks[0])
-    }
-
-    /// The current record of `rank`, numbered `sample`.
-    fn current(&self, rank: Option<i32>, sample: u64) -> common::EngineLoad {
-        self.source(rank)
-            .record(self.like, self.step_reports, sample)
-    }
-
-    fn record(&mut self, rank: Option<i32>, load_only: bool) -> common::EngineLoad {
-        self.sample += 1;
-        let mut record = self.current(rank, self.sample);
-        record.load_only = load_only;
-        // As the Rust relay: telemetry on heartbeats and the first record.
-        if !load_only && self.sample > 1 {
-            smg_grpc_client::engine_load::core_only(&mut record);
-        }
-        record
-    }
-
-    /// A batch of `rank`'s events goes out numbered `sequence`, with
-    /// `record` on it unless the load-mute hook withholds it: the rank's
-    /// `load_only` batches repeat that sequence, and with a record the
-    /// rank's silence starts over. As [`source`](Self::source), a batch that
-    /// names no rank or one past the ranks counts for rank 0.
-    fn published(&mut self, rank: Option<i32>, sequence: u64, record: Option<&common::EngineLoad>) {
-        let index = rank
-            .and_then(|rank| usize::try_from(rank).ok())
-            .filter(|&index| index < self.beats.len())
-            .unwrap_or(0);
-        if let Some((last, clock)) = self.beats.get_mut(index) {
-            *last = Some(sequence);
-            if let Some(record) = record {
-                clock.idle_heartbeats = 0;
-                clock.sent(record, Instant::now());
-            }
-        }
-    }
-
-    /// The `load_only` batch of rank `index` if its record moved since the
-    /// rank's last one sent, or after the heartbeat interval of the rank's
-    /// silence (the backoff interval after two unchanged heartbeats): each
-    /// rank on its own clock, as the Rust relay. A batch repeats the rank's
-    /// last sequence sent, or the cursor the stream resumed at, as the
-    /// gateway expects. With neither there is none to repeat: as the Rust
-    /// relay, the mock sends one numbered 0 only to a subscriber that asked
-    /// for records before the first batch, and keeps an older subscriber
-    /// waiting for that batch. Under the load-mute hook the rank sends none
-    /// and its clock stands.
-    fn due_batch(&mut self, index: usize) -> Option<common::KvEventBatch> {
-        let now = Instant::now();
-        let rank = i32::try_from(index).ok();
-        let sequence_number = self
-            .beats
-            .get(index)
-            .and_then(|(last, _)| last.or_else(|| self.records_before_first_batch.then_some(0)))?;
-        if self.source(rank).engine.load_muted() {
-            return None;
-        }
-        let current = self.current(rank, 0);
-        let due = self
-            .beats
-            .get_mut(index)
-            .is_some_and(|(_, clock)| clock.due(&current, now));
-        if !due {
-            return None;
-        }
-        let record = self.record(rank, true);
-        if let Some((_, clock)) = self.beats.get_mut(index) {
-            clock.sent(&record, now);
-        }
-        Some(common::KvEventBatch {
-            sequence_number,
-            timestamp: engine::unix_seconds(),
-            events: Vec::new(),
-            dp_rank: rank,
-            snapshot: None,
-            load: Some(record),
-        })
-    }
-}
-
-/// `stream` (the ranks' batches, each stamped with its rank) with the
-/// rank's load record on every batch and `load_only` batches while the
-/// stream is quiet, as the Rust servicer's relay sends them
-/// (`crates/engine_servicer/src/kv_events.rs`): one record state per
-/// subscription, every rank's heartbeat on the rank's own clock (so a quiet
-/// rank's records keep coming while another rank is active, as on the
-/// servicer); from the subscription on for a subscriber that takes records
-/// before the first batch (`records_before_first_batch`) and for a one-rank
-/// stream that resumed at `cursor` (not 0), which its `load_only` batches
-/// repeat; from the rank's first batch otherwise.
+/// An event stream keeps its heartbeat deadline across batches. A cursor can
+/// name only one rank, so multi-rank subscriptions always start at zero.
 fn with_load_records(
     ranks: Vec<RankLoadSource>,
-    like: LoadsLike,
-    step_reports: bool,
     records_before_first_batch: bool,
     cursor: u64,
     stream: KvEventStream,
 ) -> KvEventStream {
     assert!(!ranks.is_empty(), "a load record needs a rank's source");
-    let records = LoadRecords {
-        // A cursor names rank 0's sequence (several ranks refuse one): its
-        // heartbeats start there, as the relay's map of sent sequences does.
-        beats: ranks
-            .iter()
-            .enumerate()
-            .map(|(index, _)| {
-                let resumed_at = (index == 0 && cursor != 0).then_some(cursor);
-                (resumed_at, RankClock::new())
-            })
-            .collect(),
-        stream,
-        ranks,
-        like,
-        step_reports,
-        records_before_first_batch,
-        to_visit: 0..0,
-        next_tick: Instant::now() + LOAD_TICK,
-        sample: 0,
-    };
-    Box::pin(stream::unfold(records, |mut records| async move {
-        loop {
-            while let Some(index) = records.to_visit.next() {
-                if let Some(batch) = records.due_batch(index) {
-                    return Some((Ok(batch), records));
-                }
-            }
-            let waited = tokio::select! {
-                item = records.stream.next() => Waited::Item(item),
-                () = tokio::time::sleep_until(records.next_tick.into()) => Waited::Tick,
+    let sequence = (cursor != 0 || records_before_first_batch).then_some(cursor);
+    let records = LoadRecords::new(ranks, sequence);
+    Box::pin(stream::unfold(
+        (records, stream),
+        |(mut records, mut stream)| async move {
+            let batch = tokio::select! {
+                event = stream.next() => event?.map(|mut batch| {
+                    records.stamp(&mut batch);
+                    batch
+                }),
+                load = records.next() => Ok(load),
             };
-            match waited {
-                Waited::Item(None) => return None,
-                Waited::Item(Some(Err(status))) => return Some((Err(status), records)),
-                Waited::Item(Some(Ok(mut batch))) => {
-                    // As a relay whose load source knows nothing: the
-                    // events of a rank under the load-mute hook go out
-                    // without a record.
-                    let muted = records.source(batch.dp_rank).engine.load_muted();
-                    batch.load = (!muted).then(|| records.record(batch.dp_rank, false));
-                    records.published(batch.dp_rank, batch.sequence_number, batch.load.as_ref());
-                    return Some((Ok(batch), records));
-                }
-                Waited::Tick => {
-                    records.next_tick = Instant::now() + LOAD_TICK;
-                    records.to_visit = 0..records.beats.len();
-                }
-            }
-        }
-    }))
+            Some((batch, (records, stream)))
+        },
+    ))
 }
 
 /// A profile call's answer: the engines report a refused call as
@@ -2755,6 +3027,159 @@ mod tests {
             status.message()
         );
         assert!(fetch.next().await.is_none());
+    }
+
+    /// A call counts under its method on the worker's scheduler service and
+    /// on the standard health service, and under none elsewhere.
+    #[test]
+    fn a_call_counts_under_its_method_only_on_the_services_the_worker_serves() {
+        let scheduler = service_name(SchedulerWire::Sglang);
+        let other = service_name(SchedulerWire::Vllm);
+        let health = <HealthServer<MockHealth> as NamedService>::NAME;
+        let table = [
+            (format!("/{scheduler}/HealthCheck"), Some(Call::Health)),
+            (format!("/{scheduler}/GetLoads"), Some(Call::GetLoads)),
+            (
+                format!("/{scheduler}/GetTokenizer"),
+                Some(Call::GetTokenizer),
+            ),
+            (
+                format!("/{scheduler}/GetModelInfo"),
+                Some(Call::GetModelInfo),
+            ),
+            (
+                format!("/{scheduler}/GetServerInfo"),
+                Some(Call::GetServerInfo),
+            ),
+            (
+                format!("/{scheduler}/SubscribeKvEvents"),
+                Some(Call::SubscribeKvEvents),
+            ),
+            (format!("/{health}/Check"), Some(Call::Health)),
+            (format!("/{health}/Watch"), Some(Call::Health)),
+            (format!("/{scheduler}/Generate"), None),
+            (format!("/{other}/HealthCheck"), None),
+            (format!("/{other}/GetLoads"), None),
+            (format!("/{health}/List"), None),
+            ("/".to_owned(), None),
+        ];
+        for (path, call) in table {
+            assert_eq!(counted_call(scheduler, &path), call, "{path}");
+        }
+    }
+
+    /// A worker that asks for its API key serves a call that carries it as
+    /// `authorization: Bearer KEY`, on the scheduler's service and on the
+    /// standard health service alike, and refuses one with no key or another
+    /// key `UNAUTHENTICATED`, in words that name no key.
+    #[tokio::test]
+    async fn a_worker_that_asks_for_its_key_serves_only_the_calls_that_carry_it() {
+        const KEY: &str = "made-up-key";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let overrides = overrides::fresh_for_port(addr.port());
+        // A port an earlier test served keeps its counts, so this reads the change.
+        let health_calls = || {
+            AdminOps::find(&format!("grpc:{}", addr.port()))
+                .and_then(|ops| ops.status()["calls"]["health"].as_u64())
+                .unwrap_or(0)
+        };
+        let before = health_calls();
+        let cfg = Config {
+            grpc_api_key: Some(ApiKey(KEY.to_owned())),
+            ..Config::default()
+        };
+        assert!(
+            !format!("{cfg:?}").contains(KEY),
+            "the config prints the key"
+        );
+        let (_stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the worker serves for the test's length and ends with its runtime"
+        )]
+        tokio::spawn(serve_with_listener_until(
+            Arc::new(cfg),
+            listener,
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        let carrying = |sent: Option<&str>| {
+            let mut request = Request::new(ts::HealthCheckRequest::default());
+            if let Some(sent) = sent {
+                let value = sent.parse().expect("a header value");
+                request.metadata_mut().insert("authorization", value);
+            }
+            request
+        };
+        let mut scheduler = TokenSpeedSchedulerClient::new(channel.clone());
+        let served = scheduler
+            .health_check(carrying(Some("Bearer made-up-key")))
+            .await;
+        assert!(
+            served
+                .expect("the keyed call is served")
+                .into_inner()
+                .healthy
+        );
+        for sent in [None, Some("Bearer another-key"), Some("made-up-key")] {
+            let refused = scheduler
+                .health_check(carrying(sent))
+                .await
+                .expect_err("a call without the key is refused");
+            assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+            assert!(!refused.message().contains(KEY), "{refused:?}");
+        }
+        let mut health = HealthClient::new(channel);
+        let bare = HealthCheckRequest {
+            service: String::new(),
+        };
+        let refused = health.check(bare.clone()).await.expect_err("refused");
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+        let mut keyed = Request::new(bare);
+        let value = "Bearer made-up-key".parse().expect("a header value");
+        keyed.metadata_mut().insert("authorization", value);
+        let answer = health
+            .check(keyed)
+            .await
+            .expect("the keyed check is served");
+        assert_eq!(answer.into_inner().status(), ServingStatus::Serving);
+        assert_eq!(overrides.key_refusals(), 4, "each refusal is counted");
+        assert_eq!(
+            health_calls() - before,
+            6,
+            "each call counts, refused or served"
+        );
+    }
+
+    /// A recorder forwards its calls unchecked, so one configured with a key
+    /// does not start: its listener closes and no call reaches an upstream.
+    #[tokio::test]
+    async fn a_recorder_with_a_key_does_not_start() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let mut cfg = Config {
+            grpc_api_key: Some(ApiKey("made-up-key".to_owned())),
+            ..Config::default()
+        };
+        // A writable record file: the recorder would start but for the key.
+        let records = tempfile::tempdir().expect("a scratch folder");
+        cfg.replay.record_upstream = Some("http://127.0.0.1:1".to_owned());
+        cfg.replay.record = Some(records.path().join("record.jsonl"));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("the recorder returns at once");
+        let dialled = TcpStream::connect(addr).await;
+        assert!(dialled.is_err(), "the recorder's listener still stands");
     }
 
     /// A watch has no end of its own, so the worker's stop ends it: the
@@ -3389,6 +3814,93 @@ mod tests {
         );
     }
 
+    /// A later choice whose prompt has settled stops waking the stream while
+    /// an earlier choice is read: its events wait in its channel for its turn.
+    /// Each engine pass gives every choice one token and the stream is read
+    /// dry between passes: a pass wakes it twice for the choice being read
+    /// (its engine event and its frame), and a later choice only in the first
+    /// two passes (its first token, then once by the waker that the poll which
+    /// settled it left).
+    #[test]
+    fn a_settled_later_choice_stops_waking_the_stream_until_its_turn() {
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        const TOKENS: usize = 32;
+        let mut counts = Vec::new();
+        for choices in [1usize, 4, 16] {
+            let pending = Arc::new(AtomicU64::new(choices as u64));
+            let mut engines = Vec::new();
+            let mut relays = Vec::new();
+            let mut streams = VecDeque::new();
+            for index in 0..choices {
+                let (to_relay, from_engine) = mpsc::unbounded_channel();
+                let (to_frames, frames) = mpsc::unbounded_channel();
+                relays.push(ChoiceRelay {
+                    from_engine: Some(from_engine),
+                    to_frames: Some(to_frames),
+                    share: PrefillShare(Some((Arc::clone(&pending), 1))),
+                });
+                streams.push_back(generate_stream(
+                    frames,
+                    PrefillShare(None),
+                    true,
+                    None,
+                    index as u32,
+                ));
+                engines.push(to_relay);
+            }
+            let mut fan_out = FanOut {
+                relays,
+                streams,
+                current: None,
+            };
+            let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+            let waker = std::task::Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            let mut read = 0;
+            assert!(fan_out.poll_next_unpin(&mut cx).is_pending());
+            for token_id in 0..TOKENS as u32 {
+                for engine in &engines {
+                    engine
+                        .send(engine::GenEvent::Token {
+                            token_id,
+                            prompt_tokens: 1,
+                            cached_tokens: 0,
+                        })
+                        .expect("the relay reads");
+                }
+                while let Poll::Ready(Some(frame)) = fan_out.poll_next_unpin(&mut cx) {
+                    frame.expect("a chunk");
+                    read += 1;
+                }
+            }
+            assert_eq!(
+                read, TOKENS,
+                "the first choice streams each token as it comes"
+            );
+            assert_eq!(pending.load(Ordering::Relaxed), 0, "every prompt settled");
+            counts.push((choices, wakes.0.load(Ordering::Relaxed)));
+            drop(engines);
+            while let Poll::Ready(Some(_)) = fan_out.poll_next_unpin(&mut cx) {}
+            assert!(
+                fan_out.current.is_none() && fan_out.streams.is_empty(),
+                "every choice read"
+            );
+        }
+        let expected: Vec<_> = [1usize, 4, 16]
+            .into_iter()
+            .map(|choices| (choices, 2 * TOKENS + 2 * (choices - 1)))
+            .collect();
+        assert_eq!(
+            counts, expected,
+            "the wakes of the stream by its count of choices"
+        );
+    }
+
     /// One `finish=error` cut on a non-streaming `n = 2` request ends the
     /// stream at the first choice's `error` complete and counts once: the
     /// second choice is never read, so it cannot run to a cut of its own.
@@ -3611,6 +4123,55 @@ mod tests {
             .map(|rank| rank.in_flight.load(Ordering::Relaxed))
             .collect();
         assert_eq!(counts, vec![0, 0, 0]);
+    }
+
+    /// An encode request's priced wait counts on the rank it was admitted
+    /// on, so an unpinned request admitted meanwhile goes to the other rank
+    /// even where the scan starts at the busy one.
+    #[tokio::test]
+    async fn a_priced_encode_wait_counts_on_its_rank() {
+        use futures::FutureExt;
+
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_dp_size: 2,
+                role: Some(Role::Encode),
+                encode_ms_per_item: 60_000,
+                engine: engine::EngineParams {
+                    timing: engine::TimingModel::linear(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            65_417,
+        );
+        let counts = |service: &MockScheduler| -> Vec<usize> {
+            service
+                .ranks
+                .iter()
+                .map(|rank| rank.in_flight.load(Ordering::Relaxed))
+                .collect()
+        };
+        async fn admit(service: &MockScheduler, id: &str) -> usize {
+            let (finish_error, rank) = service.admit_without_tokens(id, None).await.expect(id);
+            assert!(!finish_error);
+            rank.expect("a worker of ranks places its requests")
+        }
+        let busy = admit(&service, "enc-wait-a").await;
+        let mut wait = Box::pin(service.encode_media(Some(busy), &[(Media::Image, 1)]));
+        assert!(
+            wait.as_mut().now_or_never().is_none(),
+            "the image takes its cost"
+        );
+        let mut expected = vec![0, 0];
+        expected[busy] = 1;
+        assert_eq!(counts(&service), expected);
+        admit(&service, "enc-wait-b").await;
+        let next = admit(&service, "enc-wait-c").await;
+        assert_ne!(next, busy, "the scan starts at the busy rank");
+        drop(wait);
+        assert_eq!(counts(&service), vec![0, 0]);
     }
 
     /// Every rank of the worker `--worker-kv-tokens` names reports the
@@ -3851,21 +4412,35 @@ mod tests {
         assert_eq!(ranks(poll(None).await.expect("both report")), vec![0, 1]);
     }
 
+    fn load_source(engine: Engine, dp_rank: usize) -> RankLoadSource {
+        RankLoadSource {
+            stated: Arc::default(),
+            dp_rank,
+            state: RankState::Realistic(Rank {
+                engine,
+                prefill_pending: Arc::default(),
+                in_flight: Arc::default(),
+            }),
+            loads_like: LoadsLike::Mock,
+            step_reports: false,
+            wire: SchedulerWire::Vllm,
+            values: Arc::default(),
+        }
+    }
+
     /// One report on two wires: a rank's pushed record carries the resident
     /// figure where its wire's polled answer does, zero for an idle rank,
     /// and none on a wire whose engine reports none.
     #[tokio::test]
     async fn a_load_record_counts_resident_tokens_where_the_wire_reports_them() {
-        let engine = Engine::spawn(engine::EngineParams::default());
-        for (counts_resident, wanted) in [(true, Some(0)), (false, None)] {
-            let source = RankLoadSource {
-                engine: engine.clone(),
-                prefill_pending: Arc::new(AtomicU64::new(0)),
-                counts_resident,
-                values: Vec::new(),
-            };
-            let record = source.record(LoadsLike::Mock, false, 0);
-            assert_eq!(record.num_resident_tokens, wanted);
+        let mut source = load_source(Engine::spawn(engine::EngineParams::default()), 0);
+        for (wire, wanted) in [
+            (SchedulerWire::TokenSpeed, Some(0)),
+            (SchedulerWire::Vllm, None),
+        ] {
+            source.wire = wire;
+            let sample = source.sample(false).expect("unmuted");
+            assert_eq!(sample.record.num_resident_tokens, wanted);
         }
     }
 
@@ -3874,15 +4449,11 @@ mod tests {
     /// never unset.
     #[tokio::test]
     async fn a_load_record_carries_the_queued_token_work_on_both_shapes() {
-        let source = RankLoadSource {
-            engine: Engine::spawn(engine::EngineParams::default()),
-            prefill_pending: Arc::new(AtomicU64::new(0)),
-            counts_resident: false,
-            values: Vec::new(),
-        };
+        let mut source = load_source(Engine::spawn(engine::EngineParams::default()), 0);
         for like in [LoadsLike::Mock, LoadsLike::Vllm] {
-            let record = source.record(like, false, 0);
-            assert_eq!(record.waiting_uncached_tokens, Some(0), "{like:?}");
+            source.loads_like = like;
+            let sample = source.sample(false).expect("unmuted");
+            assert_eq!(sample.record.waiting_uncached_tokens, Some(0), "{like:?}");
         }
     }
 
@@ -4178,19 +4749,7 @@ mod tests {
     async fn load_records_before_the_first_batch_go_to_the_subscriber_that_asked() {
         let engine = Engine::spawn(engine::EngineParams::default());
         let records = |asked: bool, kv: KvEventStream| {
-            with_load_records(
-                vec![RankLoadSource {
-                    engine: engine.clone(),
-                    prefill_pending: Arc::new(AtomicU64::new(0)),
-                    counts_resident: false,
-                    values: Vec::new(),
-                }],
-                LoadsLike::Mock,
-                false,
-                asked,
-                0,
-                kv,
-            )
+            with_load_records(vec![load_source(engine.clone(), 0)], asked, 0, kv)
         };
         let quiet = || Box::pin(stream::pending()) as KvEventStream;
         let load_only =
@@ -4248,14 +4807,7 @@ mod tests {
         let engine = Engine::spawn(engine::EngineParams::default());
         for asked in [true, false] {
             let mut resumed = with_load_records(
-                vec![RankLoadSource {
-                    engine: engine.clone(),
-                    prefill_pending: Arc::new(AtomicU64::new(0)),
-                    counts_resident: false,
-                    values: Vec::new(),
-                }],
-                LoadsLike::Mock,
-                false,
+                vec![load_source(engine.clone(), 0)],
                 asked,
                 5,
                 Box::pin(stream::pending()) as KvEventStream,
@@ -4287,12 +4839,7 @@ mod tests {
         let engines: Vec<Engine> = (0..3)
             .map(|_| Engine::spawn(engine::EngineParams::default()))
             .collect();
-        let source = |rank: usize| RankLoadSource {
-            engine: engines[rank].clone(),
-            prefill_pending: Arc::new(AtomicU64::new(0)),
-            counts_resident: false,
-            values: Vec::new(),
-        };
+        let source = |rank: usize| load_source(engines[rank].clone(), rank);
         engines[1].fault_load_mute(true);
         let seventh = common::KvEventBatch {
             sequence_number: 7,
@@ -4301,8 +4848,6 @@ mod tests {
         };
         let mut events = with_load_records(
             vec![source(1)],
-            LoadsLike::Mock,
-            false,
             true,
             0,
             Box::pin(stream::iter([Ok::<_, Status>(seventh)]).chain(stream::pending())),
@@ -4328,16 +4873,89 @@ mod tests {
         assert!(beat.load.as_ref().is_some_and(|load| load.load_only));
         assert_eq!(beat.sequence_number, 7, "the batch under the hook counts");
 
-        let mut records = load_records_only(
-            vec![source(0), source(1), source(2)],
-            LoadsLike::Mock,
-            false,
-        );
+        let mut records = load_records_only(vec![source(0), source(1), source(2)]);
         let first = records.next().await.expect("an item").expect("a batch");
         assert_eq!(first.dp_rank, Some(0));
         engines[1].fault_load_mute(true);
         let second = records.next().await.expect("an item").expect("a batch");
         assert_eq!(second.dp_rank, Some(2), "the look skips the muted rank");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_reads_its_engine_settles_the_share_at_the_first_token() {
+        let pending = Arc::new(AtomicU64::new(7));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let share = PrefillShare(Some((Arc::clone(&pending), 5)));
+        let mut stream = generate_stream(rx, share, true, None, 0);
+        tx.send(token(1)).unwrap();
+        assert_eq!(chunk_ids(stream.next().await), vec![1]);
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            2,
+            "settled at the first token"
+        );
+        tx.send(token(2)).unwrap();
+        assert_eq!(chunk_ids(stream.next().await), vec![2]);
+        assert_eq!(pending.load(Ordering::Relaxed), 2, "settled once");
+    }
+
+    #[tokio::test]
+    async fn one_choice_reads_its_engine_and_more_choices_relay() {
+        let pending = Arc::new(AtomicU64::new(7));
+        let mut relays = Vec::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let share = PrefillShare(Some((Arc::clone(&pending), 5)));
+        let mut stream = choice_stream(rx, share, 1, &mut relays, true, None, 0);
+        assert!(relays.is_empty(), "one choice builds no relay");
+        tx.send(token(1)).unwrap();
+        assert_eq!(chunk_ids(stream.next().await), vec![1]);
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            2,
+            "its stream settled the share"
+        );
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let share = PrefillShare(Some((Arc::clone(&pending), 2)));
+        let _stream = choice_stream(rx, share, 2, &mut relays, true, None, 1);
+        assert_eq!(relays.len(), 1, "each of more choices has a relay");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_reads_its_engine_settles_the_share_at_an_end_of_no_output() {
+        let pending = Arc::new(AtomicU64::new(5));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let share = PrefillShare(Some((Arc::clone(&pending), 5)));
+        let mut stream = generate_stream(rx, share, false, None, 0);
+        tx.send(done(0)).unwrap();
+        assert!(matches!(stream.next().await, Some(Ok(Frame::Complete(_)))));
+        assert_eq!(pending.load(Ordering::Relaxed), 0, "settled at the end");
+        drop(tx);
+    }
+
+    /// A stream dropped before the engine's first token for it (a caller
+    /// gone during prefill) settles its share, whether it reads the engine
+    /// itself or its relay drops with the request.
+    #[test]
+    fn a_stream_dropped_before_its_first_token_settles_the_share() {
+        let pending = Arc::new(AtomicU64::new(7));
+        let mut relays = Vec::new();
+        let (_one_tx, rx) = mpsc::unbounded_channel();
+        let share = PrefillShare(Some((Arc::clone(&pending), 5)));
+        drop(choice_stream(rx, share, 1, &mut relays, true, None, 0));
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            2,
+            "the dropped stream settled its share"
+        );
+        let (_two_tx, rx) = mpsc::unbounded_channel();
+        let share = PrefillShare(Some((Arc::clone(&pending), 2)));
+        drop(choice_stream(rx, share, 2, &mut relays, true, None, 1));
+        drop(relays);
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            0,
+            "the dropped relay settled its share"
+        );
     }
 
     #[tokio::test]
@@ -4354,7 +4972,7 @@ mod tests {
             CutEnd::Status(Status::unavailable("injected")),
             Arc::clone(&cuts),
         ));
-        let mut stream = generate_stream(rx, true, cut, 0);
+        let mut stream = generate_stream(rx, PrefillShare(None), true, cut, 0);
         assert_eq!(chunk_ids(stream.next().await), vec![1]);
         assert_eq!(chunk_ids(stream.next().await), vec![2]);
         let cut = stream.next().await.expect("the cut");
@@ -4373,7 +4991,7 @@ mod tests {
         drop(tx);
         let cuts = Arc::new(AtomicU64::new(0));
         let cut = Some((2, CutEnd::EngineError, Arc::clone(&cuts)));
-        let mut stream = generate_stream(rx, true, cut, 0);
+        let mut stream = generate_stream(rx, PrefillShare(None), true, cut, 0);
         assert_eq!(chunk_ids(stream.next().await), vec![1]);
         assert_eq!(chunk_ids(stream.next().await), vec![2]);
         let item = stream
@@ -4409,7 +5027,7 @@ mod tests {
             CutEnd::Status(Status::internal("injected")),
             Arc::clone(&cuts),
         ));
-        let mut stream = generate_stream(rx, true, cut, 0);
+        let mut stream = generate_stream(rx, PrefillShare(None), true, cut, 0);
         assert_eq!(chunk_ids(stream.next().await), vec![1]);
         let complete = stream.next().await.expect("complete").expect("ok");
         assert!(matches!(complete, Frame::Complete(_)));
@@ -4440,6 +5058,53 @@ mod tests {
         let constraint = injected_status(422);
         assert_eq!(constraint.code(), Code::FailedPrecondition);
         assert!(smg_grpc_client::is_constraint_failure(&constraint));
+    }
+
+    #[test]
+    fn a_canned_load_change_resets_heartbeat_backoff() {
+        let (worker, _stop) = MockScheduler::for_tests(Config::default(), 65_132);
+        let mut clock = RankClock::new(RankLoadSource::of(&worker, 0), Some(0));
+        let start = Instant::now();
+        let mut sample = 0;
+        let mut sends = |ms| {
+            let now = start + Duration::from_millis(ms);
+            clock.due_batch(now, &mut sample).is_some()
+        };
+        assert!(sends(0));
+        assert!(!sends(999));
+        assert!(sends(1_000));
+        assert!(!sends(1_999));
+        assert!(sends(2_000));
+        assert!(!sends(6_999));
+        assert!(sends(7_000));
+
+        let _request = InFlight::enter_on(&worker.in_flight);
+        assert!(sends(7_100));
+        assert!(!sends(8_099));
+        assert!(sends(8_100));
+    }
+
+    #[test]
+    fn resident_tokens_and_active_kv_usage_each_trigger_a_load_record() {
+        let last = common::EngineLoad {
+            token_usage: 0.75,
+            num_resident_tokens: Some(10),
+            ..Default::default()
+        };
+        let mut resident = last.clone();
+        resident.num_resident_tokens = Some(11);
+        assert!(load_changed(&last, &resident));
+        resident.num_resident_tokens = None;
+        assert!(load_changed(&last, &resident));
+
+        let active = |usage| common::EngineLoad {
+            active_token_usage: Some(usage),
+            ..last.clone()
+        };
+        assert!(!load_changed(&last, &active(0.749)));
+        assert!(load_changed(&last, &active(0.70)));
+        assert!(load_changed(&active(0.70), &active(0.60)));
+        assert!(load_changed(&active(0.70), &last));
     }
 
     /// The measured input capacity alone moves a record: appearing, expiring
@@ -4822,10 +5487,14 @@ mod tests {
                         stream: true,
                         logprobs: None,
                         score_ids: Vec::new(),
+                        named_logprobs: None,
+                        named_score_ids: Vec::new(),
                         pin: None,
                         rendezvous: Rendezvous::None,
+                        encode_items: 0,
                         media: Box::new(Vec::new),
-                        ask: None,
+                        asked: None,
+                        traceparent: None,
                     })
                     .await
                     .expect("accepted");
@@ -4875,10 +5544,14 @@ mod tests {
                     stream: true,
                     logprobs: None,
                     score_ids: Vec::new(),
+                    named_logprobs: None,
+                    named_score_ids: Vec::new(),
                     pin: None,
                     rendezvous: Rendezvous::None,
+                    encode_items: 0,
                     media: Box::new(Vec::new),
-                    ask: None,
+                    asked: None,
+                    traceparent: None,
                 })
                 .await
                 .expect("accepted");
@@ -4891,5 +5564,55 @@ mod tests {
                 .await;
             assert_eq!(ids, [vec![], vec![7, 8, 9]], "{grpc_wire:?}");
         }
+    }
+
+    /// A paused worker holds its scripted answer as its engine holds a
+    /// queued request: nothing is sent while it is paused, and the whole
+    /// answer once it is resumed.
+    #[tokio::test]
+    async fn a_paused_worker_holds_its_scripted_answer_until_the_resume() {
+        let (service, _stop) = scheduler_with_ranks(1, 65_181);
+        let line = serde_json::json!({"output_ids": [7, 8, 9], "chunks": [0]});
+        script::enqueue(&service.name, vec![Answer::parse(&line).expect("a line")])
+            .expect("a registered worker");
+        let engine = &service.ranks[0].engine;
+        engine.pause();
+        let mut answer = std::pin::pin!(async {
+            let frames = service
+                .generate_frames(GenerateInput {
+                    request_id: "paused-scripted".to_string(),
+                    prompt_ids: vec![1, 2],
+                    rendered: String::new(),
+                    choices: 1,
+                    max_new: None,
+                    stream: true,
+                    logprobs: None,
+                    score_ids: Vec::new(),
+                    named_logprobs: None,
+                    named_score_ids: Vec::new(),
+                    pin: None,
+                    rendezvous: Rendezvous::None,
+                    encode_items: 0,
+                    media: Box::new(Vec::new),
+                    asked: None,
+                    traceparent: None,
+                })
+                .await
+                .expect("accepted");
+            frames
+                .map(|frame| match frame.expect("a frame") {
+                    Frame::Chunk(chunk) => chunk.token_ids,
+                    Frame::Complete(complete) => complete.output_ids,
+                })
+                .collect::<Vec<Vec<u32>>>()
+                .await
+        });
+        let paused = tokio::time::timeout(Duration::from_millis(200), answer.as_mut()).await;
+        assert!(paused.is_err(), "a paused worker sent its scripted answer");
+        engine.resume();
+        let ids = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the answer is sent once the worker is resumed");
+        assert_eq!(ids, [vec![], vec![7, 8, 9]]);
     }
 }

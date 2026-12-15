@@ -139,10 +139,12 @@ fn a_request_is_made_of_what_its_caller_states() {
 
 /// A request states its id with no making. An engine that keeps a sample of
 /// its decisions asks it of a plain request, which is never made. A request
-/// with no id states an empty one.
+/// with no id states an empty one. The case's view lists a header: a making
+/// fills the request's list of them, and a view that lists none has no list
+/// made.
 #[test]
 fn a_request_states_its_id_with_no_making() {
-    let engine = preset("round_robin");
+    let engine = preset("manual");
     let request = PlaceRequest {
         request_id: Some("request-1"),
         ..PlaceRequest::of(MODEL, WorkerLists::None)
@@ -152,6 +154,13 @@ fn a_request_states_its_id_with_no_making() {
     assert!(made.headers.get().is_none(), "the request was not made");
     let _ = made.make(engine.standing_spec());
     assert!(made.headers.get().is_some(), "a making fills its headers");
+    let listless = preset("round_robin");
+    let made = Made::new(&listless, &request, &[]);
+    let _ = made.make(listless.standing_spec());
+    assert!(
+        made.headers.get().is_none(),
+        "a view that lists none has no list made"
+    );
     let bare = PlaceRequest::of(MODEL, WorkerLists::None);
     let made = Made::new(&engine, &bare, &[]);
     assert!(made.request_id(engine.standing_spec()).is_empty());
@@ -166,7 +175,7 @@ fn a_request_states_its_id_with_no_making() {
 fn an_explain_id_is_no_id_of_the_request_made() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()
@@ -609,6 +618,12 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
         None,
         "a missed target"
     );
+    // Nor is a request that its call holds to places of its list.
+    let held = Made {
+        places: Some(&[1]),
+        ..Made::new(&engine, &plain, &[])
+    };
+    assert_eq!(held.plain(), None, "held to a place");
     // A decode asked again is a pair's word: over one list it asks nothing.
     let again = PlaceRequest {
         decode_again: true,
@@ -700,7 +715,7 @@ fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{
         "filter":["healthy",{"has-room":{
             "used":{"candidate.in_flight":100,"request.max_output_tokens":1},
-            "capacity":1000}}],
+            "capacity_per_worker":1000}}],
         "pick":"passthrough"}}}"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a well-formed document");
     let engine = hosted(engine_of(&document));
@@ -738,9 +753,8 @@ fn a_sessions_rule_pins_the_value_the_requests_own_id_handed() {
         recovery: Recovery::Latest,
         ..PolicySpec::preset("manual")
             .expect("a built-in preset")
-            .bindings
-            .remove(0)
-            .sessions
+            .rule(0)
+            .cloned()
             .expect("the manual preset's rule")
     };
     let engine = hosted(prefixed_by_id(&[], Some(rule)));
@@ -858,6 +872,41 @@ fn the_last_of_256_view_headers_is_named_by_its_place() {
         value: "last",
     };
     assert_eq!(made.make(engine.standing_spec()).facts.headers, [last]);
+}
+
+/// A stage is shown every listed header a request carries, in the view's order.
+#[test]
+fn a_request_is_shown_its_listed_headers_in_the_views_order_at_any_count() {
+    let mut document = PolicySpec::preset("random").expect("a built-in preset");
+    document.view.headers = (0..6).map(|at| format!("x-header-{at}")).collect();
+    let engine = engine_of(&document);
+    let values = ["a", "b", "c", "d", "e", "f"];
+    for count in 0..=values.len() {
+        // Carried last to first, beside a header the view does not list.
+        let mut carried: Vec<(String, &str)> = (0..count)
+            .rev()
+            .map(|at| (format!("x-header-{at}"), values[at]))
+            .collect();
+        carried.push(("x-unlisted".to_owned(), "z"));
+        let mut headers = HeaderMap::new();
+        for (name, value) in &carried {
+            let name = HeaderName::from_bytes(name.as_bytes()).expect("a header's name");
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::None)
+        };
+        let made = Made::new(&engine, &request, &[]);
+        let expected: Vec<Header<'_>> = (0..count)
+            .map(|at| Header {
+                name: u8::try_from(at).expect("under 256"),
+                value: values[at],
+            })
+            .collect();
+        let facts = made.make(engine.standing_spec()).facts;
+        assert_eq!(facts.headers, expected.as_slice(), "{count} carried");
+    }
 }
 
 /// A later document whose view differs in its header list alone keeps the
@@ -1046,4 +1095,320 @@ fn the_picker_is_told_the_budget_a_request_states() {
     let placement = engine.place(&request).expect("a placement");
     assert!(placement.owes_events(), "the pick has a lease");
     assert_eq!(budgets.lock().as_slice(), [5_000]);
+}
+
+/// What a request's maker says of its routing value ahead of its making
+/// ([`RequestMaker::states_session_key`]) is the making's own word: a value
+/// where the request made states one, and none where it states none. So
+/// for each source a document can name: a header of its `view.routing_key`
+/// block, the request's own id and a sessions rule's own header; for a
+/// value a source cannot hand, which is empty, past its cap or no text;
+/// and for a client's source, which hands no routing value. A request
+/// under a document that names no source states none, and neither does
+/// one its call makes with no key.
+#[test]
+fn a_makers_word_of_its_routing_value_is_its_makings_own() {
+    /// What the maker of a request of `headers` and `request_id` says
+    /// under `engine`'s document, held against the request it then makes
+    /// and against the request a maker that was asked no word makes.
+    fn said(engine: &InProcess, headers: &dyn HeaderRead, request_id: Option<&str>) -> bool {
+        let request = PlaceRequest {
+            headers,
+            request_id,
+            ..PlaceRequest::of(MODEL, WorkerLists::None)
+        };
+        let spec = engine.standing_spec();
+        let made = Made::new(engine, &request, &[]);
+        let word = made.states_session_key(spec);
+        let key = made.make(spec).facts.session_key;
+        assert_eq!(word, !key.is_none(), "the word against the key made");
+        let unasked = Made::new(engine, &request, &[]);
+        assert_eq!(key, unasked.make(spec).facts.session_key);
+        word
+    }
+
+    let engine = keyed();
+    let both = [("x-conversation", "talk-7"), ("x-client", "10.0.0.7")];
+    let client = [("x-client", "10.0.0.7")];
+    assert!(said(&engine, &both, None), "a header of the block");
+    assert!(said(&engine, &client, Some("request-1")), "its own id");
+    assert!(
+        !said(&engine, &client, None),
+        "a client's source hands none"
+    );
+    assert!(!said(&engine, &(), None), "no source holds a value");
+    assert!(!said(&engine, &[("x-conversation", "")], None), "empty");
+    assert!(!said(&engine, &(), Some("")), "an empty id");
+    let long = "k".repeat(129);
+    let past = [("x-conversation", long.as_str())];
+    assert!(!said(&engine, &past, None), "past the source's cap");
+    assert!(said(&engine, &past, Some("request-1")), "the next source");
+    let mut bytes = HeaderMap::new();
+    let value = HeaderValue::from_bytes(&[0xFF, 0xFE]).expect("a header's value");
+    bytes.insert(HeaderName::from_static("x-conversation"), value);
+    assert!(!said(&engine, &bytes, None), "no text");
+
+    // A sessions rule's own header, under the stock rule.
+    let ruled = preset("manual");
+    let stated = [(MANUAL_SESSION_HEADER, "talk-7")];
+    assert!(said(&ruled, &stated, Some("request-1")));
+    assert!(
+        !said(&ruled, &both, Some("request-1")),
+        "no header of the rule"
+    );
+
+    // A document that names no source.
+    let unkeyed = preset("round_robin");
+    assert!(!said(&unkeyed, &both, Some("request-1")));
+
+    // A request its call makes with no key, whatever it carries.
+    let request = PlaceRequest {
+        headers: &both,
+        request_id: Some("request-1"),
+        ..PlaceRequest::of(MODEL, WorkerLists::None)
+    };
+    let call = Call {
+        unkeyed: true,
+        ..Call::default()
+    };
+    let (document, spec) = (engine.in_force(), engine.standing_spec());
+    let made = Made::asked(engine.under(&document), &request, &call);
+    assert!(!made.states_session_key(spec));
+    assert_eq!(made.make(spec).facts.session_key, Identity::NONE);
+}
+
+/// A making behind the maker's word takes the routing value the word
+/// derived under the same document: the value's sources are read once a
+/// decision. The word's answer is taken once, so a later making reads the
+/// sources itself. So does a making under a document of another generation
+/// than the word's, whose sources may be others: its key is that
+/// document's own.
+#[test]
+fn a_making_behind_the_makers_word_reads_the_values_sources_once() {
+    const FIRST: &str = "x-conversation";
+
+    /// Headers as pairs, with how many times the first source was read.
+    struct Counted<'a>(&'a [(&'a str, &'a str)], Cell<u32>);
+
+    impl HeaderRead for Counted<'_> {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == FIRST {
+                self.1.set(self.1.get() + 1);
+            }
+            let (_, value) = self.0.iter().find(|(held, _)| *held == name)?;
+            Some(value.as_bytes())
+        }
+    }
+
+    let engine = keyed();
+    let spec = engine.standing_spec();
+    let carried = [(FIRST, "talk-7"), ("x-other", "talk-9")];
+    let headers = Counted(&carried, Cell::new(0));
+    let request = PlaceRequest {
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::None)
+    };
+    let made = Made::new(&engine, &request, &[]);
+    assert!(made.states_session_key(spec));
+    assert_eq!(headers.1.get(), 1, "the word reads the source");
+    let key = made.make(spec).facts.session_key;
+    assert_eq!(key.hash, fingerprint(b"talk-7"));
+    assert_eq!(headers.1.get(), 1, "the making reads it no second time");
+    let again = made.make(spec).facts.session_key;
+    assert_eq!((again, headers.1.get()), (key, 2), "a later making does");
+
+    // A document of another generation, whose one source is another header.
+    let mut other = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    other.generation = spec.generation() + 1;
+    other.view.routing_key = Some(RoutingKeySpec {
+        sources: vec![KeySourceSpec {
+            header: Some("x-other".to_owned()),
+            ..KeySourceSpec::default()
+        }],
+        strip_lineage: false,
+    });
+    let other = AppliedSpec::validate(&other).expect("the document validates");
+    let made = Made::new(&engine, &request, &[]);
+    assert!(made.states_session_key(spec));
+    let key = made.make(&other).facts.session_key;
+    assert_eq!(
+        key.hash,
+        fingerprint(b"talk-9"),
+        "the making's own document"
+    );
+}
+
+/// A document that reads a routing value from a header and a
+/// client's value from two more, in order.
+fn two_clients() -> PolicySpec {
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    let header = |name: &str, client| KeySourceSpec {
+        header: Some(name.to_owned()),
+        client,
+        ..KeySourceSpec::default()
+    };
+    document.view.routing_key = Some(RoutingKeySpec {
+        sources: vec![
+            header("x-conversation", false),
+            header("x-client", true),
+            header("x-proxy", true),
+        ],
+        strip_lineage: false,
+    });
+    document
+}
+
+/// What a request's maker says of its client's value ahead of its making
+/// ([`RequestMaker::states_client_key`]) is the making's own word: a value
+/// where the request made states a client's key, and none where it states
+/// none. So for each kind of client source a document can name: the first
+/// client header, and a later one behind a header the request does not
+/// carry; and for a value a source cannot hand, which is empty or no
+/// visible text, behind which no source is read. A request under a
+/// document that names no source states none, and neither does one its
+/// call makes with no key. The engine asks the word behind the word of the
+/// routing value, which says none here.
+#[test]
+fn a_makers_word_of_its_clients_value_is_its_makings_own() {
+    /// What the maker of a request of `headers` says of its client's
+    /// value under `engine`'s document, held against the request it then
+    /// makes and against the request a maker that was asked no word makes.
+    fn said(engine: &InProcess, headers: &dyn HeaderRead) -> bool {
+        let request = PlaceRequest {
+            headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::None)
+        };
+        let spec = engine.standing_spec();
+        let made = Made::new(engine, &request, &[]);
+        assert!(!made.states_session_key(spec), "no routing value");
+        let word = made.states_client_key(spec);
+        let facts = made.make(spec).facts;
+        assert!(facts.session_key.is_none());
+        assert_eq!(word, facts.client_key != 0, "the word against the key made");
+        let unasked = Made::new(engine, &request, &[]);
+        assert_eq!(facts.client_key, unasked.make(spec).facts.client_key);
+        word
+    }
+
+    let engine = engine_of(&two_clients());
+    let first = [("x-client", "10.0.0.7")];
+    assert!(said(&engine, &first), "the first client source");
+    let later = [("x-proxy", "10.0.0.9")];
+    assert!(said(&engine, &later), "behind a header not carried");
+    assert!(!said(&engine, &()), "no source holds a value");
+    let empty = [("x-client", ""), ("x-proxy", "10.0.0.9")];
+    assert!(!said(&engine, &empty), "empty, and no source behind it");
+    let mut bytes = HeaderMap::new();
+    let value = HeaderValue::from_bytes(&[0xFF, 0xFE]).expect("a header's value");
+    bytes.insert(HeaderName::from_static("x-client"), value);
+    bytes.insert(
+        HeaderName::from_static("x-proxy"),
+        HeaderValue::from_static("10.0.0.9"),
+    );
+    assert!(!said(&engine, &bytes), "no visible text");
+
+    // The stock document's two client sources.
+    let stock = preset("consistent_hashing");
+    assert!(said(&stock, &[("x-forwarded-for", "10.0.0.7")]));
+    assert!(said(&stock, &[("cookie", "session=1")]));
+    assert!(!said(&stock, &first), "no source of this document");
+
+    // A document that names no source.
+    let unkeyed = preset("round_robin");
+    assert!(!said(&unkeyed, &first));
+
+    // A request its call makes with no key, whatever it carries.
+    let request = PlaceRequest {
+        headers: &first,
+        ..PlaceRequest::of(MODEL, WorkerLists::None)
+    };
+    let call = Call {
+        unkeyed: true,
+        ..Call::default()
+    };
+    let (document, spec) = (engine.in_force(), engine.standing_spec());
+    let made = Made::asked(engine.under(&document), &request, &call);
+    assert!(!made.states_session_key(spec));
+    assert!(!made.states_client_key(spec));
+    assert_eq!(made.make(spec).facts.client_key, 0);
+}
+
+/// A making behind the maker's two words takes the client's value the
+/// second word found under the same document: the client's sources are
+/// read once a decision, and so are the routing value's. The words'
+/// answers are taken once, so a later making reads the sources itself. So
+/// does a making under a document of another generation than the words',
+/// whose sources may be others: its key is that document's own.
+#[test]
+fn a_making_behind_the_makers_words_reads_the_clients_sources_once() {
+    const CLIENT: &str = "x-client";
+
+    /// Headers as pairs, with how many times the client's source was read.
+    struct Counted<'a>(&'a [(&'a str, &'a str)], Cell<u32>);
+
+    impl HeaderRead for Counted<'_> {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == CLIENT {
+                self.1.set(self.1.get() + 1);
+            }
+            let (_, value) = self.0.iter().find(|(held, _)| *held == name)?;
+            Some(value.as_bytes())
+        }
+    }
+
+    let engine = engine_of(&two_clients());
+    let spec = engine.standing_spec();
+    let carried = [(CLIENT, "10.0.0.7"), ("x-proxy", "10.0.0.9")];
+    let headers = Counted(&carried, Cell::new(0));
+    let request = PlaceRequest {
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::None)
+    };
+    let made = Made::new(&engine, &request, &[]);
+    assert!(!made.states_session_key(spec));
+    assert!(made.states_client_key(spec));
+    assert_eq!(headers.1.get(), 1, "the word reads the source");
+    let key = made.make(spec).facts.client_key;
+    assert_eq!(key, fingerprint(b"10.0.0.7"));
+    assert_eq!(headers.1.get(), 1, "the making reads it no second time");
+    let again = made.make(spec).facts.client_key;
+    assert_eq!((again, headers.1.get()), (key, 2), "a later making does");
+
+    // A request with neither value: the making behind the two words reads
+    // no source again.
+    let none = Counted(&[], Cell::new(0));
+    let request = PlaceRequest {
+        headers: &none,
+        ..PlaceRequest::of(MODEL, WorkerLists::None)
+    };
+    let made = Made::new(&engine, &request, &[]);
+    assert!(!made.states_session_key(spec));
+    assert!(!made.states_client_key(spec));
+    assert_eq!(none.1.get(), 1);
+    assert_eq!(made.make(spec).facts.client_key, 0);
+    assert_eq!(none.1.get(), 1, "no second read");
+
+    // A document of another generation, whose one client source is another
+    // header.
+    let mut other = two_clients();
+    other.generation = spec.generation() + 1;
+    let header = |name: &str, client| KeySourceSpec {
+        header: Some(name.to_owned()),
+        client,
+        ..KeySourceSpec::default()
+    };
+    other.view.routing_key = Some(RoutingKeySpec {
+        sources: vec![header("x-conversation", false), header("x-proxy", true)],
+        strip_lineage: false,
+    });
+    let other = AppliedSpec::validate(&other).expect("the document validates");
+    let request = PlaceRequest {
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::None)
+    };
+    let made = Made::new(&engine, &request, &[]);
+    assert!(!made.states_session_key(spec));
+    assert!(made.states_client_key(spec));
+    let key = made.make(&other).facts.client_key;
+    assert_eq!(key, fingerprint(b"10.0.0.9"), "the making's own document");
 }

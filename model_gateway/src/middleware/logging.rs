@@ -49,13 +49,21 @@ use super::{
     metrics::{matched_path_label, BodyProgress, CLIENT_CLOSED_REQUEST_STATUS},
     request_id::RequestId,
     request_start::{clock_now, RequestStarted},
+    scheduler::HEADER_X_SMG_PREEMPTED,
 };
+#[cfg(feature = "gateway-api")]
+use crate::gateway_api::listeners::ClientCertIdentity as GatewayClientCertIdentity;
 use crate::{
     config::AccessLogField,
     observability::{
         metrics::{method_to_static_str, Metrics},
         otel_trace::{extract_trace_context_http, inject_trace_context_http, is_otel_enabled},
     },
+    routers::{
+        common::attempt_ledger::UpstreamAnswer,
+        error::{extract_error_code_from_response, is_admission_refusal},
+    },
+    server::ClientCertIdentity,
 };
 
 /// Response-extension marker for orchestrator probe responses (`/health`,
@@ -334,6 +342,11 @@ impl<B> MakeSpan<B> for RequestSpan {
             response_bytes = Empty,
             response_bytes_sent = Empty,
             worker = Empty,
+            // Verified client-certificate identity when inbound mTLS is active
+            // (classic HTTPS or Gateway API listener); recorded only when
+            // present, never emitted otherwise.
+            client_cert_subject = Empty,
+            client_cert_spiffe_uri = Empty,
             // What the Symphony reader leaves of an output it did not read
             // clean (`regular::symphony::telemetry::Mark`), recorded when
             // the output ends, never for a clean one.
@@ -382,12 +395,32 @@ pub fn trace_context_on_response(mut response: Response) -> Response {
     inject_trace_context_http(headers);
     // The propagator writes `tracestate` even when there is none to carry.
     if headers
-        .get("tracestate")
+        .get(&TRACESTATE)
         .is_some_and(|state| state.is_empty())
     {
-        headers.remove("tracestate");
+        headers.remove(&TRACESTATE);
     }
     response
+}
+
+static TRACESTATE: HeaderName = HeaderName::from_static("tracestate");
+static PARSER: HeaderName = HeaderName::from_static("x-smg-parser");
+
+/// Strip backend parser identity from all responses. The routed worker ID is visible in debug mode.
+pub fn debug_headers(enabled: bool) -> fn(Response) -> Response {
+    if enabled {
+        |mut response| {
+            response.headers_mut().remove(&PARSER);
+            response
+        }
+    } else {
+        |mut response| {
+            let headers = response.headers_mut();
+            headers.remove(&PARSER);
+            headers.remove(&ROUTED_WORKER_ID);
+            response
+        }
+    }
 }
 
 /// Custom on_request handler
@@ -402,6 +435,23 @@ impl<B> OnRequest<B> for RequestLogger {
         // This will work if RequestIdLayer has already run
         if let Some(request_id) = request.extensions().get::<RequestId>() {
             span.record("request_id", request_id.0.as_str());
+        }
+        if let Some(identity) = request.extensions().get::<ClientCertIdentity>() {
+            if !identity.subject.is_empty() {
+                span.record("client_cert_subject", identity.subject.as_str());
+            }
+            if let Some(spiffe) = identity.spiffe_uri() {
+                span.record("client_cert_spiffe_uri", spiffe);
+            }
+        }
+        #[cfg(feature = "gateway-api")]
+        if let Some(identity) = request.extensions().get::<GatewayClientCertIdentity>() {
+            if !identity.subject.is_empty() {
+                span.record("client_cert_subject", identity.subject.as_str());
+            }
+            if let Some(spiffe) = identity.spiffe_uri() {
+                span.record("client_cert_spiffe_uri", spiffe);
+            }
         }
 
         let method = method_to_static_str(request.method().as_str());
@@ -424,6 +474,19 @@ impl<B> OnRequest<B> for RequestLogger {
     }
 }
 
+/// The code the gateway minted for a 5xx admission refusal or preemption,
+/// never a worker's answer, whatever code or `X-SMG-Preempted` it bears.
+fn policy_refusal_code<B>(response: &Response<B>) -> Option<&str> {
+    if !response.status().is_server_error()
+        || response.extensions().get::<UpstreamAnswer>().is_some()
+    {
+        return None;
+    }
+    let code = extract_error_code_from_response(response);
+    let preempted = !code.is_empty() && response.headers().contains_key(HEADER_X_SMG_PREEMPTED);
+    (preempted || is_admission_refusal(code)).then_some(code)
+}
+
 /// Custom on_response handler
 #[derive(Clone, Debug, Default)]
 pub struct ResponseLogger;
@@ -437,11 +500,13 @@ impl<B> OnResponse<B> for ResponseLogger {
         span.record("status_code", status_code);
         // Use microseconds as integer to avoid format! string allocation
         span.record("latency", latency.as_micros() as u64);
+        let policy_refusal = policy_refusal_code(response);
         // The span's status, so the trace backend can filter by outcome: a
         // 5xx is the server's failure (as is a body that fails later, see
         // `StreamFailureLogger`); anything else is left unset, as the HTTP
-        // server conventions have it.
-        if status.is_server_error() {
+        // server conventions have it. A 5xx policy refusal is left unset too,
+        // against those conventions: a decision, not a failure.
+        if status.is_server_error() && policy_refusal.is_none() {
             span.record("otel.status_code", "ERROR");
         }
 
@@ -461,6 +526,12 @@ impl<B> OnResponse<B> for ResponseLogger {
             debug!(
                 target: "smg::response",
                 "request refused; reported by the refusing router"
+            );
+        } else if let Some(error_code) = policy_refusal {
+            warn!(
+                target: "smg::response",
+                error_code,
+                "request refused by policy"
             );
         } else if status.is_server_error() {
             error!(

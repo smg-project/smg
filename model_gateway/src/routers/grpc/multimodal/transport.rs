@@ -16,13 +16,16 @@ use std::{
     time::Duration,
 };
 
-use llm_multimodal::{EncoderDtype, Modality};
+use llm_multimodal::{EncoderDtype, Modality, TransparencyPolicy};
 use openai_protocol::worker::{ConnectionMode, RuntimeType, TransportMode};
 use smg_mm_rdma::{RdmaConfig, RdmaExporter, STAGES_OVER_RDMA};
 use smg_worker::identity::basic::Worker;
 use tracing::{error, info, warn};
 
-use super::{encoder_budget::WIRE_MESSAGE_CAP, serialize::wire_dtype, settings::mm_settings};
+use super::{
+    encoder_budget::WIRE_MESSAGE_CAP, serialize::wire_dtype, settings::mm_settings,
+    transparency::runtime_transparency_policy,
+};
 use crate::routers::{
     common::snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
     grpc::{
@@ -578,43 +581,122 @@ impl DtypeOverrides {
     }
 }
 
-/// The dtype every worker of the model's routing pools `pools` (the
-/// pipeline mode's pools) reads its image encoder input in, resolved before
-/// any of them is selected from what each already advertises (its runtime,
-/// its `multimodal_encoder_dtype` label) and the router's overrides, by the
-/// rules assembly applies to the selected worker. The pools are read as the
+/// What a request's pixels read from every worker the selection can pick
+/// (over `pools`, the pools of the pipeline's mode) before any image is
+/// decoded, all three from ONE walk of the pools. The pools are read as the
 /// selection reads them (the wildcard model id resolves over the global
 /// snapshot), so the workers resolved here are the workers that can be
-/// picked. `None` for an empty or a disagreeing set, and whenever a worker is
-/// served otherwise (the pixels' own bytes for an engine that normalizes on
-/// device, a wire that carries no preprocessed floats): the per-destination
-/// write then stays as it is. `None` as well when the one-pass wire write
-/// is switched off (the `one_pass_wire` setting, `SMG_MM_ONE_PASS_WIRE=0`):
-/// every request then takes the two-pass path (the patch layout, then the
-/// write in the worker's dtype at assembly), which writes the same bytes.
-pub(crate) fn mm_shared_image_wire_dtype_over(
-    registry: &WorkerRegistry,
-    model_id: &str,
-    pools: &[RoutingPool],
-) -> Option<EncoderDtype> {
-    if !mm_settings().one_pass_wire.value {
-        return None;
-    }
-    shared_image_wire_dtype_over(registry, model_id, pools, &DtypeOverrides::from_env())
+/// picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ImageWireFacts {
+    /// The dtype every one of those workers reads its image encoder input
+    /// in, resolved from what each already advertises (its runtime, its
+    /// `multimodal_encoder_dtype` label) and the router's overrides, by the
+    /// rules assembly applies to the selected worker. `None` for an empty or
+    /// a disagreeing set, and whenever a worker is served otherwise (the
+    /// pixels' own bytes for an engine that normalizes on device, a wire
+    /// that carries no preprocessed floats): the per-destination write then
+    /// stays as it is. `None` as well when the one-pass wire write is
+    /// switched off (the `one_pass_wire` setting, `SMG_MM_ONE_PASS_WIRE=0`):
+    /// every request then takes the two-pass path (the patch layout, then
+    /// the write in the worker's dtype at assembly), which writes the same
+    /// bytes.
+    pub(crate) dtype: Option<EncoderDtype>,
+    /// The byte bound the request's pixel tensors must stay within, when
+    /// every one of those workers takes them inline in the gateway's own
+    /// Generate message: the gRPC framing's [`WIRE_MESSAGE_CAP`]. `None` when
+    /// any may take them another way (an SHM handle, the RDMA lane, a
+    /// TRT-LLM worker's file bytes, a ZMQ wire with no such framing) or when
+    /// none is known: the framing itself still refuses a message it cannot
+    /// carry, as the request's own size.
+    pub(crate) cap: Option<usize>,
+    /// The rule the frames decode under: every worker of those pools shares
+    /// one runtime in a deployment the router can match, and that runtime's
+    /// loader rule applies ([`runtime_transparency_policy`]). A model whose
+    /// workers in the pools mix runtimes, or has none there, keeps the frame
+    /// as decoded, which is the behaviour before this policy existed.
+    pub(crate) transparency: TransparencyPolicy,
+    /// The one runtime of those workers, under the same rule; `None` for
+    /// mixed runtimes or none: the configs then stand as loaded.
+    pub(crate) runtime: Option<RuntimeType>,
 }
 
-fn shared_image_wire_dtype_over(
+/// [`ImageWireFacts`] for a request to `model_id` over `pools`.
+pub(crate) fn mm_image_wire_facts_over(
     registry: &WorkerRegistry,
     model_id: &str,
     pools: &[RoutingPool],
-    overrides: &DtypeOverrides,
-) -> Option<EncoderDtype> {
-    let mut agreed = None;
+) -> ImageWireFacts {
+    let overrides = mm_settings()
+        .one_pass_wire
+        .value
+        .then(DtypeOverrides::from_env);
+    image_wire_facts_over(
+        registry,
+        model_id,
+        pools,
+        overrides.as_ref(),
+        &rdma_lane_stages,
+    )
+}
+
+/// [`mm_image_wire_facts_over`] with the dtype overrides given (`None` when
+/// the one-pass write is off: no dtype is read) and the RDMA lane's reading
+/// as a closure, evaluated only when a TokenSpeed candidate comes up (the
+/// exporter is built lazily on its first read, an arena and its
+/// registration, which a fleet without TokenSpeed never needs), and so that
+/// a test reads both states. Each answer folds the workers until one
+/// decides it; the walk ends once all three are decided. One pool's
+/// snapshot after the other, nothing allocated.
+fn image_wire_facts_over(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    pools: &[RoutingPool],
+    overrides: Option<&DtypeOverrides>,
+    rdma_lane_stages: &dyn Fn() -> bool,
+) -> ImageWireFacts {
+    // Each answer is `None` once a worker decided it. Open, the dtype holds
+    // the overrides and the dtype agreed so far, the cap whether a pool
+    // walked whole had a worker, the runtime the one shared so far.
+    let mut dtype = overrides.map(|overrides| (overrides, None));
+    let mut cap = Some(false);
+    let mut runtime = Some(None);
     for pool in pools {
+        if dtype.is_none() && cap.is_none() && runtime.is_none() {
+            break;
+        }
         let workers = registry.get_routing_pool(model_id, *pool);
-        agree_on_image_wire_dtype(&mut agreed, workers.iter(), overrides)?;
+        for worker in workers.iter() {
+            if let Some((overrides, agreed)) = &mut dtype {
+                if agree_on_image_wire_dtype(agreed, std::iter::once(worker), overrides).is_none() {
+                    dtype = None;
+                }
+            }
+            if cap.is_some() && !pixels_ride_in_the_message(worker, rdma_lane_stages) {
+                cap = None;
+            }
+            if let Some(shared) = runtime {
+                let own = worker.metadata().spec.runtime_type;
+                runtime = shared
+                    .is_none_or(|shared| shared == own)
+                    .then_some(Some(own));
+            }
+            if dtype.is_none() && cap.is_none() && runtime.is_none() {
+                break;
+            }
+        }
+        if let Some(any) = &mut cap {
+            *any |= !workers.is_empty();
+        }
     }
-    agreed
+    ImageWireFacts {
+        dtype: dtype.and_then(|(_, agreed)| agreed),
+        cap: cap.filter(|any| *any).map(|_| WIRE_MESSAGE_CAP),
+        transparency: runtime
+            .flatten()
+            .map_or(TransparencyPolicy::KeepAlpha, runtime_transparency_policy),
+        runtime: runtime.flatten(),
+    }
 }
 
 /// Defer one-pass writes until every destination has a known, matching
@@ -638,21 +720,6 @@ fn agree_on_image_wire_dtype<'a>(
     Some(())
 }
 
-/// The byte bound a request's pixel tensors must stay within before any image
-/// is decoded, when every worker the selection can pick (over `pools`) takes
-/// them inline in the gateway's own Generate message: the gRPC framing's
-/// [`WIRE_MESSAGE_CAP`]. `None` when any candidate may take them another way
-/// (an SHM handle, the RDMA lane, a TRT-LLM worker's file bytes, a ZMQ wire
-/// with no such framing) or when no candidate is known: the framing itself
-/// still refuses a message it cannot carry, as the request's own size.
-pub(crate) fn mm_image_wire_cap_over(
-    registry: &WorkerRegistry,
-    model_id: &str,
-    pools: &[RoutingPool],
-) -> Option<usize> {
-    image_wire_cap_over(registry, model_id, pools, &rdma_lane_stages)
-}
-
 /// Whether the RDMA lane stages pixels in this process: a build with the real
 /// exporter ([`STAGES_OVER_RDMA`]; the default build's exporter constructs but
 /// exports nothing, so its bytes ride inline) and the exporter built (the lane
@@ -660,30 +727,6 @@ pub(crate) fn mm_image_wire_cap_over(
 /// the lane never constructs the exporter from this reading.
 fn rdma_lane_stages() -> bool {
     STAGES_OVER_RDMA && mm_rdma_exporter().is_some()
-}
-
-/// [`mm_image_wire_cap_over`] with the RDMA lane's reading given as a closure,
-/// evaluated only when a TokenSpeed candidate comes up (the exporter is built
-/// lazily on its first read, an arena and its registration, which a fleet
-/// without TokenSpeed never needs), and so that a test reads both states.
-fn image_wire_cap_over(
-    registry: &WorkerRegistry,
-    model_id: &str,
-    pools: &[RoutingPool],
-    rdma_lane_stages: &dyn Fn() -> bool,
-) -> Option<usize> {
-    let mut any = false;
-    for pool in pools {
-        let workers = registry.get_routing_pool(model_id, *pool);
-        if !workers
-            .iter()
-            .all(|worker| pixels_ride_in_the_message(worker, rdma_lane_stages))
-        {
-            return None;
-        }
-        any |= !workers.is_empty();
-    }
-    any.then_some(WIRE_MESSAGE_CAP)
 }
 
 /// Whether `worker` takes a request's pixel tensors inline in the Generate

@@ -30,7 +30,7 @@ use axum::response::Response;
 use llm_multimodal::{
     hub::HubFetchError, AudioClip, EncoderFieldLayouts, EncoderInputFormat, ImageFrame,
     MediaConnectorError, MediaErrorCode, MediaFault, Modality, MultiModalError, PlaceholderRange,
-    PreprocessedEncoderInputs, VideoClip,
+    PreprocessedEncoderInputs, TransformError, VideoClip,
 };
 use llm_tokenizer::{Encoding, TokenizerTrait};
 
@@ -70,6 +70,7 @@ mod inflight;
 mod item_limits;
 mod pixel_cache;
 mod plan;
+mod prefill_prefix;
 mod process;
 mod refs;
 mod resolve;
@@ -87,7 +88,7 @@ pub(crate) use assemble::{
 };
 pub(crate) use capability::{
     decode_takes_media_identity, ensure_backend_supports_modalities, ensure_model_accepts_media,
-    fleet_reads_format, prefill_returns_media_identity, request_needs_vision,
+    fleet_reads_format, media_counts, prefill_returns_media_identity, request_needs_vision,
     worker_language_model_only, worker_takes_stripped_refs_side, MediaFacts,
 };
 #[cfg(test)]
@@ -96,7 +97,7 @@ pub(crate) use config::{
     load_image_preprocessor_config, load_video_preprocessor_config, MultimodalComponents,
     MultimodalConfigRegistry, MultimodalModelConfig,
 };
-pub(crate) use detect::{media_plan_chat, media_plan_messages};
+pub(crate) use detect::{media_plan_chat, media_plan_chat_as_rendered, media_plan_messages};
 pub(crate) use encoder_budget::engine_encoder_budget;
 pub(crate) use inflight::{
     reserve_multimodal_inflight, InflightPermit, UNIT_BYTES as INFLIGHT_UNIT_BYTES,
@@ -106,23 +107,23 @@ pub(crate) use plan::{
     anchor_rendered_markers, prepare_placeholder_tokens, resolve_media_part_order,
     validate_rendered_media_anchors, DeploymentFault, MediaPlan, PlaceholderTokens, RequestRefusal,
 };
+pub(crate) use prefill_prefix::prefill_image_prefix;
 pub(crate) use process::process_multimodal_plan;
 pub(crate) use refs::{
     assemble_media_refs, check_forwarded_references, ensure_selection_supports_media_refs,
-    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_hints,
-    pool_processes_media_refs, registration_lacks_media_processing, resolve_mm_processing_for,
-    worker_accepts_media_refs, worker_applies_hints, worker_supports_ec_transfer, MmProcessing,
-    MmRefsError, GATEWAY_PIPELINE_PROCESSOR,
+    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_detail,
+    plan_has_hints, pool_processes_media_refs, registration_lacks_media_processing,
+    resolve_mm_processing_for, worker_accepts_media_refs, worker_applies_hints,
+    worker_supports_ec_transfer, worker_takes_item_detail, MmProcessing, MmRefsError,
+    GATEWAY_PIPELINE_PROCESSOR,
 };
 #[cfg(test)]
-pub(crate) use refs::{MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
+pub(crate) use refs::{MM_ITEM_DETAIL_LABEL, MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
 pub(crate) use resolve::{resolve_media, MediaContext, ResolvedMedia};
 pub(crate) use serialize::WireMismatch;
 pub(crate) use settings::{init_mm_settings, mm_settings, MultimodalSettings};
-pub(crate) use transparency::engine_transparency_policy;
 pub(crate) use transport::{
-    init_mm_transport_defaults, mm_image_wire_cap_over, mm_rdma_exporter,
-    mm_shared_image_wire_dtype_over,
+    init_mm_transport_defaults, mm_image_wire_facts_over, mm_rdma_exporter,
 };
 
 /// The response for an error of assembling or planning a request's
@@ -189,9 +190,9 @@ pub(crate) fn media_verdict(error: &anyhow::Error) -> Option<&MediaConnectorErro
 /// the same code, so a client can tell what to fix from what to retry, and
 /// terminal for the retry layer (another attempt would meet the same host);
 /// this process's own fault (a scratch file, a decoder it cannot run, a
-/// decode task that died) a 500; a failure with no verdict in its chain (a
-/// part the pipeline does not take, a model it has no spec for) stays a 400
-/// `multimodal_processing_failed`.
+/// decode task that died, a buffer the allocator refused) a 500; a failure
+/// with no verdict in its chain (a part the pipeline does not take, a model
+/// it has no spec for) stays a 400 `multimodal_processing_failed`.
 /// An item the engine could never place ([`encoder_budget::ItemOverEncoderBudget`])
 /// is a 400 under a code of its own, so a client can tell the item's size from a
 /// fetch or a decode that failed. A video part on a process without a video
@@ -230,6 +231,9 @@ pub(crate) fn processing_failed_response(error: &anyhow::Error) -> Response {
         matches!(
             cause.downcast_ref::<MultiModalError>(),
             Some(MultiModalError::Join(_))
+        ) || matches!(
+            cause.downcast_ref::<TransformError>(),
+            Some(TransformError::ReserveRefused(_))
         ) || cause.downcast_ref::<tokio::task::JoinError>().is_some()
     });
     if ours {
@@ -261,8 +265,10 @@ pub(crate) fn is_request_media_fault(error: &anyhow::Error) -> bool {
 /// chain names the hub's address. The response is left retryable: nothing of
 /// the model is kept from the failed attempt, so the next request resolves
 /// the checkpoint again (unlike a media host's transient fault, which the
-/// same host would repeat). The cause (the file, the hub's answer) is for the
-/// log at the call site. `None` for any other failure.
+/// same host would repeat); a passing fault of the hub may clear by then, but
+/// a file the hub announces above the fetch ceiling is refused the same way on
+/// every try. The cause (the file, the hub's answer) is for the log at the
+/// call site. `None` for any other failure.
 pub(crate) fn config_unavailable_response(error: &anyhow::Error) -> Option<Response> {
     HubFetchError::is(error).then(|| {
         error::bad_gateway(

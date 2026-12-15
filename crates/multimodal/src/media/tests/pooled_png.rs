@@ -38,6 +38,39 @@ fn a_png_decode_reuses_the_returned_buffer_and_writes_the_same_pixels() {
     });
 }
 
+/// A PNG under the pool's smallest class decodes into a kept buffer of the
+/// lowest class: handed back, it is the buffer the next such decode takes.
+#[test]
+fn a_short_png_decode_takes_the_returned_buffer_again() {
+    static MINE: BufferPool = BufferPool::new();
+    buffer_pool::with_pool(&MINE, || {
+        let small = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let mut png = Vec::new();
+        small
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        let first = decode_image_bytes(&png, None, TransparencyPolicy::KeepAlpha).expect("decoded");
+        assert!(first.as_bytes() == small.as_bytes());
+        let address = first.as_bytes().as_ptr();
+        buffer_pool::recycle_image(first);
+        assert_eq!(
+            MINE.held(),
+            buffer_pool::SMALLEST,
+            "the short decode took a buffer of the lowest class"
+        );
+        let second =
+            decode_image_bytes(&png, None, TransparencyPolicy::KeepAlpha).expect("decoded");
+        assert_eq!(
+            second.as_bytes().as_ptr(),
+            address,
+            "the second decode took the first's buffer"
+        );
+        assert!(second.as_bytes() == small.as_bytes());
+    });
+}
+
 /// A policy that flattens the alpha hands the frame a new image, so the
 /// decoder's buffer is back in the pool when the decode returns.
 #[test]

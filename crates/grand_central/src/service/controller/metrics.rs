@@ -1,57 +1,85 @@
 //! The controller's process series: its state, its start time, the load
-//! monitor's counts, the decide call's and the store's two counts (design 14
-//! names the rest, which arrive with the scopes, the replication and the
-//! election), and the engine's family of the panics it held, as a
-//! gateway names it. They live on a recorder of the controller's own, not the
-//! process global, so a gateway that embeds the controller keeps its
-//! recorder and two controllers in one test process keep theirs; the admin
-//! listener renders it in the Prometheus text form. The monitor's counts
-//! are read from the worker crate at each render, the decide call's from
-//! their atomics and the store's from the store, so none carries a recorder
-//! handle and a decision writes no series.
+//! monitor's counts, the decide call's, the store's and the holder's count
+//! of the members outside a list, and the engine's
+//! families of the panics it held and of its shadow decisions and the
+//! worker crate's count of health probes, each as a gateway names it.
+//! All but the decision histogram live on a
+//! recorder of the controller's own, not the process global, so a gateway
+//! that embeds the controller keeps its recorder and two controllers in
+//! one test process keep theirs; the admin listener renders it in the
+//! Prometheus text form. The monitor's counts are read from the worker
+//! crate at each render, the probes' from the prober, the decide call's
+//! from their atomics, the store's from the store and the members outside
+//! a list from the holder of the worker objects, so none carries a
+//! recorder handle and a decision writes no series. The engine's shadow
+//! counts are read from the store's engine at each render too, and each
+//! series is added what its count grew by. Each held worker's load and the
+//! overloaded count are read from the objects and the load snapshot at each
+//! render, onto a recorder of that render's own.
 
 use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
-    },
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use metrics::{Counter, Gauge, Key, KeyName, Label, Level, Metadata, Recorder};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use parking_lot::Mutex;
-use smg_worker::load::counts::{FailureTotals, PollTotals};
+use smg_worker::{
+    identity::basic::Worker,
+    load::{
+        counts::{FailureTotals, PollTotals},
+        state::LoadReceiver,
+    },
+    metrics::{intern_model_label, writers::registered_engine_role},
+    metrics_labels::{CB_FAILURE, CB_SUCCESS},
+    registry::WorkerRegistry,
+    worker::WorkerType,
+};
+use tokio::task::{self, JoinHandle};
 
 use super::{
-    decision_slots::DecideStats,
-    generations::Generations,
+    decision_slots::{DecideCounter, DecideStats, ANSWER_TIME_BOUNDS},
+    policy::generations::Generations,
     readiness::{Sample, State},
+    settings::Mismatches,
 };
 use crate::{
-    engine::{POLICY_FAULTS_HELP, POLICY_FAULT_KINDS},
-    store::StoreStats,
+    document::operator::SerialTurn,
+    engine::{
+        explain::shadow::{ShadowCount, ShadowsRead, POLICY_SHADOW_DECISIONS_HELP},
+        POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
+    },
+    store::{MemoryStore, StoreStats},
+    worker_host::Members,
 };
 
 /// `1` for the controller's state (`starting`, `leader`, `syncing`,
 /// `follower`, `draining`), `0` for the other four. The admin listener sets it from the
 /// readiness at each render, so the role is the fence's at the scrape, and
 /// one scrape's sample is one write: two scrapes never mix theirs.
-pub const STATE: &str = "smg_grand_central_state";
+pub(crate) const STATE: &str = "smg_grand_central_state";
 /// The controller's start, in seconds since the Unix epoch.
-pub const START_TIME_SECONDS: &str = "smg_grand_central_start_time_seconds";
+pub(crate) const START_TIME_SECONDS: &str = "smg_grand_central_start_time_seconds";
 /// `1` while this replica does not lead and its standby is synced with its
 /// leader, `0` otherwise: a leader's is `0`.
-pub const REPLICATION_SYNCED: &str = "smg_grand_central_replication_synced";
+pub(crate) const REPLICATION_SYNCED: &str = "smg_grand_central_replication_synced";
+/// `1` on a replica under a shared lease that follows no leader, so copies
+/// nothing from it; `0` on one that follows and on one alone over its own
+/// lease. Set once, at the serve's start.
+pub(crate) const REPLICATION_OFF: &str = "smg_grand_central_replication_off";
+const SETTINGS_MISMATCHES: &str = "smg_grand_central_settings_mismatches";
 /// The age in seconds of the last frame that left this replica at its
 /// leader's head. `0` while it leads and before any such frame, where
 /// [`REPLICATION_SYNCED`] is `0` too.
-pub const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_lag_seconds";
+pub(crate) const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_lag_seconds";
 /// How many times this replica asked its leader to be restored from a
 /// snapshot: an event of the leader's did not land on its tables or its
 /// log. The leader cannot tell such an ask from a place it does not hold,
 /// so the count is the standby's.
-pub const REPLICATION_RESTORES_ASKED_TOTAL: &str =
+pub(crate) const REPLICATION_RESTORES_ASKED_TOTAL: &str =
     "smg_grand_central_replication_restores_asked_total";
 /// Load polls by the arbitration's decision (`mode`: `poll`, `fallback`,
 /// `suppressed`; a suppressed one made no call): one for each worker on a
@@ -63,75 +91,94 @@ pub const REPLICATION_RESTORES_ASKED_TOTAL: &str =
 /// worker while a fetch of its own to the worker's engine is open. Each
 /// rank that is a worker of its own counts, and a worker that serves two
 /// models counts in both groups.
-pub const LOAD_POLLS_TOTAL: &str = "smg_grand_central_load_polls_total";
+pub(crate) const LOAD_POLLS_TOTAL: &str = "smg_grand_central_load_polls_total";
 /// Load polls over a connection that produced no report, by `reason`.
-pub const LOAD_POLL_FAILURES_TOTAL: &str = "smg_grand_central_load_poll_failures_total";
+pub(crate) const LOAD_POLL_FAILURES_TOTAL: &str = "smg_grand_central_load_poll_failures_total";
 /// Load reads over HTTP that produced the engine's report.
-pub const LOAD_SCRAPES_TOTAL: &str = "smg_grand_central_load_scrapes_total";
+pub(crate) const LOAD_SCRAPES_TOTAL: &str = "smg_grand_central_load_scrapes_total";
 /// Load reads over HTTP that produced no report, by `reason`.
-pub const LOAD_SCRAPE_FAILURES_TOTAL: &str = "smg_grand_central_load_scrape_failures_total";
+pub(crate) const LOAD_SCRAPE_FAILURES_TOTAL: &str = "smg_grand_central_load_scrape_failures_total";
 /// Rank rows of polled answers the load monitor published.
-pub const LOAD_ROWS_TOTAL: &str = "smg_grand_central_load_rows_total";
+pub(crate) const LOAD_ROWS_TOTAL: &str = "smg_grand_central_load_rows_total";
 /// Named values the bounds took out of the load monitor's polled answers.
-pub const LOAD_VALUES_DROPPED_TOTAL: &str = "smg_grand_central_load_values_dropped_total";
+pub(crate) const LOAD_VALUES_DROPPED_TOTAL: &str = "smg_grand_central_load_values_dropped_total";
 /// The generation of the policy spec the controller runs. Rendered by a
 /// controller with a spec source, from its first document on.
-pub const SPEC_GENERATION: &str = "smg_policy_spec_generation";
+pub(crate) const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 /// Policy spec documents a running source handed over, by `result`:
 /// `applied` as a new generation, or `rejected` with the running generation
 /// kept. A document that is the standing one counts as neither. Rendered
 /// with [`SPEC_GENERATION`].
-pub const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
+pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
+/// `1` while this replica's standby is synced, no restore that stated no generation
+/// stands, and its spec file would not stand as the generation it runs: another
+/// digest, or another `generation` line.
+pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
+/// Generations on file above the one the controller runs: ones its start
+/// refused, until a write runs above them. 0 without a spec store.
+pub(crate) const SPEC_STORE_REFUSED: &str = "smg_grand_central_spec_store_refused";
 /// Decide requests answered `Busy`, by the `reason` the answer carries
 /// (`unspecified`, `queue_depth`, `no_credit`, `budget_gone_on_arrival`,
 /// `not_leader`): each is one the gateway decided locally. A refused
 /// decode call counts under a reason of its own (`decode_no_lease`,
 /// `decode_not_chosen`, `decode_prefill_not_held`, `decode_stands`): its
 /// gateway sends the decode its first pick named.
-pub const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
+pub(crate) const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 /// Decide requests this build had no decision for, by `cause` (`fault`,
 /// `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`,
-/// `document_awaited`): the `Busy` answers with no reason, each under what
-/// took its decision. `document_awaited` is a new leader's moment: the
-/// start's document of a replica under a shared lease had not landed yet.
-pub const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
+/// `document_awaited`, `no_member`): the `Busy` answers with no reason,
+/// each under what took its decision. `document_awaited` is a request
+/// under no document: the controller holds none, or the start's document
+/// of a replica under a shared lease has not landed yet. Its gateway
+/// decides such a request. `no_member` is a side issued on a worker that is no
+/// member of the store: neither the decision's world nor the store's own
+/// lookup lists it, and the side got no lease. A request that a leader
+/// answers so while its list of workers is unproven is none of these: the
+/// `unspecified` reason of [`DECIDE_BUSY_TOTAL`] alone counts it.
+pub(crate) const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 /// Decide requests that carried more block hashes than their generation
 /// reads of them: decided over the first ones, the rest hashed for nothing.
-pub const DECIDE_HASHES_CUT_TOTAL: &str = "smg_grand_central_decide_hashes_cut_total";
+pub(crate) const DECIDE_HASHES_CUT_TOTAL: &str = "smg_grand_central_decide_hashes_cut_total";
 /// Answers no decide stream took, by `cause`: `stream_gone` for a stream
 /// that had ended, before the answer was made or with it still in the
 /// stream's queue, `queue_full` for one whose queue had no place, which a
 /// stream's window rules out.
-pub const DECIDE_ANSWERS_DROPPED_TOTAL: &str = "smg_grand_central_decide_answers_dropped_total";
+pub(crate) const DECIDE_ANSWERS_DROPPED_TOTAL: &str =
+    "smg_grand_central_decide_answers_dropped_total";
 /// Decide requests their gateway said it asked again, holding no answer to
 /// the first ask, by what became of the lease that ask was issued
 /// (`earlier_lease`): `ended` where it still waited for a dispatch, `none`
 /// where no lease of the request waited.
-pub const DECIDE_ASKED_AGAIN_TOTAL: &str = "smg_grand_central_decide_asked_again_total";
+pub(crate) const DECIDE_ASKED_AGAIN_TOTAL: &str = "smg_grand_central_decide_asked_again_total";
 /// Candidates a gateway's wires took from its decisions: members that
 /// share no wire with the gateway that asked.
-pub const DECIDE_CANDIDATES_UNDIALED_TOTAL: &str =
+pub(crate) const DECIDE_CANDIDATES_UNDIALED_TOTAL: &str =
     "smg_grand_central_decide_candidates_undialed_total";
 /// Decisions cut at their last read, with under a microsecond of the budget
 /// or under a millisecond of the lease's dispatch span left: each is
 /// answered `Busy` under `budget_gone_on_arrival`, and counted here apart
 /// from a request that arrived late and from a pick whose span ended while
 /// it waited to be sent.
-pub const DECIDE_BUDGET_OUTLASTED_TOTAL: &str = "smg_grand_central_decide_budget_outlasted_total";
+pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
+    "smg_grand_central_decide_budget_outlasted_total";
+/// A histogram of the time from a decide request's receipt to its decider's
+/// last clock read before the answer, by `outcome` (`decision`, `busy`). A
+/// request answered before it reaches a decider is not in it.
+pub(crate) const DECIDE_SECONDS: &str = "smg_grand_central_decide_seconds";
 /// Members whose engine family or zone the standing generation's list does
 /// not name, by `list` (`engines`, `zones`). Such a member is admitted and
 /// reads position 0 in that field. A generation with no list counts none.
-pub const MEMBERS_OUTSIDE_LIST: &str = "smg_grand_central_members_outside_list";
+pub(crate) const MEMBERS_OUTSIDE_LIST: &str = "smg_grand_central_members_outside_list";
 /// Overload verdicts of a worker that changed, either way: the load
 /// monitor's own, a lead's end that takes each one off among them.
-pub const OVERLOAD_FLIPS_TOTAL: &str = "smg_grand_central_overload_flips_total";
+pub(crate) const OVERLOAD_FLIPS_TOTAL: &str = "smg_grand_central_overload_flips_total";
 /// Lifecycle calls that panicked as a lease's event was applied (a
 /// dispatch, a completion, a release a frame brings, a dispatch
 /// deadline's end, a decode call's issue): each is held there, so it ends
 /// no thread. A call that unwinds the decision it was made in (the issue
 /// of a single request's lease or a pair's, the release of a lease the
 /// decision gives up) counts with the requests that got no decision.
-pub const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_total";
+pub(crate) const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_total";
 /// Panics the store's one engine held under its own catches, by
 /// `kind`: `decision` (a whole decision, a shadow's
 /// beside a live decision among them), `event` (a stage at a word the
@@ -144,14 +191,42 @@ pub const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_tot
 /// never starts again at a new document.
 ///
 /// On a controller `upkeep` is a run of the upkeep at the presence sweep's
-/// tick, and `event` is a stage's panic at a change of membership: the one
+/// tick, or a read of a load snapshot for an admission's load limits. There
+/// `event` is a stage's panic at a change of membership: the one
 /// word a store says under the engine's catch. A stage's panic at a
 /// lease's word is held by the controller: it counts with the requests
 /// that got no decision where it unwinds the decision that told the word,
 /// and in [`LIFECYCLE_FAULTS_TOTAL`] at every other word, a decode call's
 /// issue among them. A live decision's panic also counts as a request
 /// with no decision ([`DECIDE_NO_DECISION_TOTAL`], `fault`).
-pub const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
+pub(crate) const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
+/// Shadow decisions of the store's one engine beside live ones, by the
+/// `binding`'s place in the policy document, by the `side` the shadow is
+/// asked beside and by `kind`. It is a gateway's family of that name: the
+/// labels' texts and the description are the engine's, and the name stays
+/// a literal here, as every series this module declares. A case holds the
+/// series' text to the one a gateway's endpoint shows.
+///
+/// The counts are read from the engine at each scrape, and each series is
+/// added what its count grew by since the scrape before. A count read
+/// under another policy document is added whole: a document starts its
+/// counts at zero. Every binding that names a shadow has its series from
+/// the first scrape under its document, at zero too. The counts are this
+/// replica's own: a standby decides no request and counts none.
+pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisions_total";
+/// Health probes that completed, by `worker_type` and `result`: the worker
+/// crate's own series, under its name and its labels, as a gateway
+/// renders it. A replica counts the probes of the terms it leads. A pair
+/// of labels joins the render at its first probe, as it does on a gateway.
+pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_total";
+/// Running requests by rank from the registered worker's own report.
+pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
+/// Waiting requests, as [`ENGINE_RUNNING_REQUESTS`] renders running ones.
+pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
+/// Overloaded workers per model label, including zero, even without a load report.
+pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
+
+const SCRAPES_WAITING: usize = 32;
 
 /// The controller's series and the handle that renders them.
 pub(crate) struct Metrics {
@@ -161,9 +236,18 @@ pub(crate) struct Metrics {
     /// The standby's sync and its lag, from the same sample as the state.
     synced: Gauge,
     lag: Gauge,
+    /// Whether this replica copies nothing from a leader, set at the
+    /// serve's start.
+    off: Gauge,
+    mismatches: Mismatches,
+    mismatch_gauge: Gauge,
     /// The restores this replica asked of its leader, from that sample too.
     restores: Counter,
     loads: LoadCounters,
+    /// The health probes by worker type and result, in the order of
+    /// [`ProbeTotals`]. Each joins the recorder at its first count, so a
+    /// pair that never counted renders no series.
+    probes: [[OnceLock<Counter>; 2]; 4],
     decides: DecideCounters,
     /// The members outside a list: `engines`, then `zones`.
     outside: [Gauge; 2],
@@ -171,14 +255,122 @@ pub(crate) struct Metrics {
     lifecycle_faults: Counter,
     /// The panics the store's engine held: `decision`, `event`, `upkeep`.
     policy_faults: [Counter; 3],
+    render_queue: SerialTurn,
     /// Held from a scrape's sample of the state to the end of its render:
-    /// the gauges are written from one sample and read back whole.
-    scrape: Mutex<()>,
+    /// the gauges are written from one sample and read back whole. It
+    /// holds the engine's shadow counts as the scrape before read them, so
+    /// one scrape reads a count and adds its growth in one turn.
+    scrape: Mutex<ShadowsRead>,
     /// The recorder itself: the spec's series is registered on it when a
     /// spec source is bound, so a controller with none renders none.
     recorder: PrometheusRecorder,
     /// The spec's series and the generations it reads, once bound.
     spec: OnceLock<SpecSeries>,
+    held_loads: OnceLock<HeldLoads>,
+}
+
+struct HeldLoads {
+    registry: Arc<WorkerRegistry<Members>>,
+    loads: LoadReceiver,
+}
+
+impl HeldLoads {
+    fn render(&self, page: &mut String) {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let descriptions = [
+            (
+                ENGINE_RUNNING_REQUESTS,
+                "Engine-reported running requests by worker, model, dp_rank, role",
+            ),
+            (
+                ENGINE_WAITING_REQUESTS,
+                "Engine-reported waiting requests by worker, model, dp_rank, role",
+            ),
+            (
+                WORKERS_OVERLOADED,
+                "Workers currently flagged overloaded and excluded from routing, by model",
+            ),
+        ];
+        for (name, description) in descriptions {
+            recorder.describe_gauge(KeyName::from_const_str(name), None, description.into());
+        }
+        let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+        self.for_each_sample(|key, value| {
+            recorder.register_gauge(&key, &metadata).set(value);
+        });
+        page.push_str(&recorder.handle().render());
+    }
+
+    /// Count each worker once per model label. Sum backends that share a gateway rank.
+    fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) {
+        let workers = self.registry.get_all_with_ids();
+        let loads = Arc::clone(&self.loads.borrow());
+        let mut overloaded = BTreeMap::<Label, u32>::new();
+        for (id, worker) in workers {
+            let models = model_labels(worker.as_ref());
+            let flagged = u32::from(worker.is_overloaded());
+            for model in &models {
+                *overloaded.entry(model.clone()).or_default() += flagged;
+            }
+            let Some(report) = loads.report_or_kept_for(&worker) else {
+                continue;
+            };
+            let mut ranks = BTreeMap::<_, (f64, f64)>::new();
+            for row in &report.loads {
+                let (running, waiting) = ranks.entry(row.dp_rank).or_default();
+                *running += f64::from(row.num_running_reqs);
+                *waiting += f64::from(row.num_waiting_reqs);
+            }
+            // Redaction can give distinct registrations the same address.
+            let url = worker.redacted_url();
+            let address: Arc<str> = if url == worker.url() {
+                url.into()
+            } else {
+                format!("{url} [{}]", id.as_str()).into()
+            };
+            let address = literal_label("worker", address);
+            let role =
+                Label::from_static_parts("role", registered_engine_role(*worker.worker_type()));
+            for (rank, (running, waiting)) in ranks {
+                let rank = Label::new("dp_rank", Arc::<str>::from(rank.to_string()));
+                for model in &models {
+                    let labels = vec![address.clone(), model.clone(), rank.clone(), role.clone()];
+                    sample(
+                        Key::from_parts(ENGINE_RUNNING_REQUESTS, labels.clone()),
+                        running,
+                    );
+                    sample(Key::from_parts(ENGINE_WAITING_REQUESTS, labels), waiting);
+                }
+            }
+        }
+        for (model, count) in overloaded {
+            sample(
+                Key::from_parts(WORKERS_OVERLOADED, vec![model]),
+                f64::from(count),
+            );
+        }
+    }
+}
+
+fn model_labels(worker: &dyn Worker) -> BTreeSet<Label> {
+    let label = |model: &str| literal_label("model", intern_model_label(model));
+    let mut labels = BTreeSet::new();
+    worker.any_model(&mut |card| {
+        labels.insert(label(&card.id));
+        false
+    });
+    if labels.is_empty() {
+        labels.insert(label(worker.model_id()));
+    }
+    labels
+}
+
+// The exporter treats a backslash before another backslash or a quote as an escape.
+fn literal_label(name: &'static str, mut value: Arc<str>) -> Label {
+    if value.contains('\\') {
+        value = value.replace('\\', r"\\").into();
+    }
+    Label::new(name, value)
 }
 
 /// The spec's series, set from the generations at each render.
@@ -187,10 +379,13 @@ struct SpecSeries {
     generation: Gauge,
     applied: Counter,
     rejected: Counter,
+    file_differs: Gauge,
+    store_refused: Gauge,
 }
 
-/// What the load monitor's polls did and how often an overload verdict of a
-/// worker changed: one read of the worker crate's counts, for a render.
+/// What the load monitor's polls did, how often an overload verdict of a
+/// worker changed and how the health probes ended: one read of the counts
+/// kept beside the worker objects, for a render.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LoadTotals {
     /// The monitor's polls, as its one read answers them.
@@ -198,6 +393,39 @@ pub(crate) struct LoadTotals {
     /// The overload verdicts that changed, as the monitor's registry counts
     /// its edges.
     pub(crate) overload_flips: u64,
+    /// The health probes that completed, as the prober counts them.
+    pub(crate) probes: ProbeTotals,
+}
+
+/// The health probes that completed on this replica, by the worker type of
+/// the object probed and by result: one read of the prober's count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProbeTotals {
+    /// In the order of [`Self::TYPES`], then failed and passed.
+    pub(crate) counts: [[u64; 2]; 4],
+}
+
+impl ProbeTotals {
+    /// The worker types, in the order of the counts.
+    pub(crate) const TYPES: [WorkerType; 4] = [
+        WorkerType::Regular,
+        WorkerType::Prefill,
+        WorkerType::Decode,
+        WorkerType::Encode,
+    ];
+    /// The `result` label of a failed probe and of a passed one, in the
+    /// order of the counts: the worker crate's own words.
+    const RESULTS: [&str; 2] = [CB_FAILURE, CB_SUCCESS];
+
+    /// The place of `worker_type` in the counts.
+    pub(crate) const fn slot(worker_type: WorkerType) -> usize {
+        match worker_type {
+            WorkerType::Regular => 0,
+            WorkerType::Prefill => 1,
+            WorkerType::Decode => 2,
+            WorkerType::Encode => 3,
+        }
+    }
 }
 
 /// The `reason` labels of a failed poll or read, in the order of
@@ -243,23 +471,42 @@ struct DecideCounters {
     /// In the order of [`DecideStats::BUSY`].
     busy: [Counter; 9],
     /// `fault`, `pair_side`, `prompt_text`, `decider_gone`,
-    /// `lease_ids_spent`, `document_awaited`.
-    no_decision: [Counter; 6],
+    /// `lease_ids_spent`, `document_awaited`, `no_member`.
+    no_decision: [Counter; 7],
     hashes_cut: Counter,
     /// `queue_full`, `stream_gone`.
     dropped: [Counter; 2],
-    /// `none`, `ended`: in the order of [`DecideStats::again`].
+    /// `none`, `ended`.
     again: [Counter; 2],
     undialed: Counter,
     outlasted: Counter,
 }
 
+/// What one scrape reads of the store: its counts, and the members outside
+/// the standing generation's lists, `engines` then `zones`, as the holder
+/// of the rows counts them at the scrape. The store's counts alone state
+/// no member outside a list.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Scraped<'a> {
+    pub(crate) store: StoreStats,
+    pub(crate) outside: [u32; 2],
+    /// The store whose engine counted the shadow decisions this scrape
+    /// shows ([`POLICY_SHADOW_DECISIONS_TOTAL`]). The render reads them of
+    /// it under the scrape's lock. With none, the family is not written.
+    pub(crate) shadows: Option<&'a MemoryStore>,
+}
+
 impl Metrics {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::observing(Mismatches::default())
+    }
+
     /// A recorder with the series registered and the start time set.
     ///
-    /// No histogram lives here yet, so the recorder needs no upkeep task;
-    /// the first histogram brings one.
-    pub(crate) fn new() -> Self {
+    /// No histogram lives on the recorder, so it needs no upkeep task:
+    /// [`DECIDE_SECONDS`] is written beside its render.
+    pub(super) fn observing(mismatches: Mismatches) -> Self {
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
@@ -278,6 +525,16 @@ impl Metrics {
             KeyName::from_const_str(REPLICATION_SYNCED),
             None,
             "1 while this replica does not lead and its standby is synced with its leader, 0 otherwise".into(),
+        );
+        recorder.describe_gauge(
+            KeyName::from_const_str(REPLICATION_OFF),
+            None,
+            "1 on a replica under a shared lease that follows no leader and copies nothing from it, 0 otherwise".into(),
+        );
+        recorder.describe_gauge(
+            KeyName::from_const_str(SETTINGS_MISMATCHES),
+            None,
+            "Open gateway and replication streams whose hello reported different settings".into(),
         );
         recorder.describe_gauge(
             KeyName::from_const_str(REPLICATION_LAG_SECONDS),
@@ -365,6 +622,11 @@ impl Metrics {
             None,
             POLICY_FAULTS_HELP.into(),
         );
+        recorder.describe_counter(
+            KeyName::from_const_str(POLICY_SHADOW_DECISIONS_TOTAL),
+            None,
+            POLICY_SHADOW_DECISIONS_HELP.into(),
+        );
         recorder.describe_gauge(
             KeyName::from_const_str(MEMBERS_OUTSIDE_LIST),
             None,
@@ -381,6 +643,9 @@ impl Metrics {
         });
         let start = recorder.register_gauge(&Key::from_name(START_TIME_SECONDS), &metadata);
         let synced = recorder.register_gauge(&Key::from_name(REPLICATION_SYNCED), &metadata);
+        let off = recorder.register_gauge(&Key::from_name(REPLICATION_OFF), &metadata);
+        let mismatch_gauge =
+            recorder.register_gauge(&Key::from_name(SETTINGS_MISMATCHES), &metadata);
         let lag = recorder.register_gauge(&Key::from_name(REPLICATION_LAG_SECONDS), &metadata);
         let restores =
             recorder.register_counter(&Key::from_name(REPLICATION_RESTORES_ASKED_TOTAL), &metadata);
@@ -411,6 +676,7 @@ impl Metrics {
                 "decider_gone",
                 "lease_ids_spent",
                 "document_awaited",
+                "no_member",
             ]
             .map(|cause| counter(DECIDE_NO_DECISION_TOTAL, "cause", cause)),
             hashes_cut: recorder
@@ -445,16 +711,22 @@ impl Metrics {
             state,
             synced,
             lag,
+            off,
+            mismatches,
+            mismatch_gauge,
             restores,
             loads,
+            probes: Default::default(),
             decides,
             outside,
             overload_flips,
             lifecycle_faults,
             policy_faults,
-            scrape: Mutex::new(()),
+            render_queue: SerialTurn::new(SCRAPES_WAITING),
+            scrape: Mutex::new(ShadowsRead::default()),
             recorder,
             spec: OnceLock::new(),
+            held_loads: OnceLock::new(),
         };
         metrics.set_state(State::Starting);
         metrics
@@ -476,6 +748,16 @@ impl Metrics {
                 None,
                 "Policy spec documents a source handed over, by result (applied, rejected)".into(),
             );
+            self.recorder.describe_gauge(
+                KeyName::from_const_str(SPEC_FILE_DIFFERS),
+                None,
+                "1 while this replica's standby is synced, no restore that stated no generation stands, and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
+            );
+            self.recorder.describe_gauge(
+                KeyName::from_const_str(SPEC_STORE_REFUSED),
+                None,
+                "Generations on file above the one the controller runs: ones its start refused, until a write runs above them".into(),
+            );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
                     &Key::from_parts(SPEC_APPLY_TOTAL, vec![Label::new("result", result)]),
@@ -488,78 +770,128 @@ impl Metrics {
                     .register_gauge(&Key::from_name(SPEC_GENERATION), &metadata),
                 applied: result("applied"),
                 rejected: result("rejected"),
+                file_differs: self
+                    .recorder
+                    .register_gauge(&Key::from_name(SPEC_FILE_DIFFERS), &metadata),
+                store_refused: self
+                    .recorder
+                    .register_gauge(&Key::from_name(SPEC_STORE_REFUSED), &metadata),
                 generations,
             }
         });
+    }
+
+    pub(super) fn worker_loads(&self, registry: Arc<WorkerRegistry<Members>>, loads: LoadReceiver) {
+        let _ = self.held_loads.set(HeldLoads { registry, loads });
+    }
+
+    /// Sets [`REPLICATION_OFF`]: `off` where this replica is under a shared
+    /// lease and follows no leader. Written once, at the serve's start.
+    pub(crate) fn replication_off(&self, off: bool) {
+        self.off.set(if off { 1.0 } else { 0.0 });
+    }
+
+    pub(super) fn settings_mismatches(&self) -> u64 {
+        self.mismatches.count()
+    }
+
+    /// Wait before taking a blocking thread. The render keeps its turn after a disconnect.
+    pub(super) async fn start_scrape(
+        self: &Arc<Self>,
+        render: impl FnOnce(&Self) -> String + Send + 'static,
+    ) -> Option<JoinHandle<String>> {
+        let turn = self.render_queue.take().await?;
+        let metrics = Arc::clone(self);
+        Some(task::spawn_blocking(move || {
+            let _turn = turn;
+            render(&metrics)
+        }))
     }
 
     /// One scrape's text form: the state and the standby's lag sampled once
     /// by `sample` and their gauges written, the load monitor's counts, the
     /// decide call's and the store's read, and the render, with no other
     /// scrape between the sample and the render. Two scrapes across a change
-    /// of role each render one state, their own.
-    pub(crate) fn render<S: Into<Sample>>(
+    /// of role each render one state, their own, and a shadow count's
+    /// growth is added by one of them.
+    pub(crate) fn render<'a, S: Into<Sample>, C: Into<Scraped<'a>>>(
         &self,
         sample: impl FnOnce() -> S,
         loads: &LoadTotals,
         decides: &DecideStats,
-        store: impl FnOnce() -> StoreStats,
+        store: impl FnOnce() -> C,
     ) -> String {
-        let _one = self.scrape.lock();
+        let mut one = self.scrape.lock();
         let sample = sample().into();
         self.set_state(sample.state);
+        self.mismatch_gauge.set(self.settings_mismatches() as f64);
         self.synced.set(if sample.synced { 1.0 } else { 0.0 });
         self.lag
             .set(sample.lag.map_or(0.0, |lag| lag.as_secs_f64()));
         self.restores.absolute(sample.restores);
         self.observe_loads(loads);
+        self.observe_probes(&loads.probes);
         if let Some(spec) = self.spec.get() {
             let counts = spec.generations.apply_counts();
             spec.generation.set(spec.generations.generation() as f64);
             spec.applied.absolute(counts.applied);
             spec.rejected.absolute(counts.rejected);
+            let differs = spec.generations.file_differs(sample.synced);
+            spec.file_differs.set(if differs { 1.0 } else { 0.0 });
+            spec.store_refused
+                .set(spec.generations.refused_above_standing() as f64);
         }
         self.observe_decides(decides);
-        self.observe_store(store());
-        self.handle.render()
+        self.observe_store(store().into(), &mut one);
+        let mut page = self.handle.render();
+        write_decide_seconds(decides, &mut page);
+        if let Some(held) = self.held_loads.get() {
+            held.render(&mut page);
+        }
+        page
     }
 
     /// Sets the decide counters from the deciders' and the streams' atomics.
     fn observe_decides(&self, counts: &DecideStats) {
-        let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
-        for (counter, count) in self.decides.busy.iter().zip(&counts.busy) {
-            counter.absolute(read(count));
-        }
-        let causes = [
-            &counts.faults,
-            &counts.pair_sides,
-            &counts.texts,
-            &counts.gone,
-            &counts.unleased,
-            &counts.awaited,
-        ];
-        for (counter, count) in self.decides.no_decision.iter().zip(causes) {
-            counter.absolute(read(count));
-        }
-        self.decides.hashes_cut.absolute(counts.hashes_cut());
-        let dropped = [&counts.dropped_full, &counts.dropped_gone];
-        for (counter, count) in self.decides.dropped.iter().zip(dropped) {
-            counter.absolute(read(count));
-        }
-        for (counter, count) in self.decides.again.iter().zip(&counts.again) {
-            counter.absolute(read(count));
-        }
-        self.decides.undialed.absolute(counts.undialed());
-        self.decides.outlasted.absolute(read(&counts.outlasted));
+        let counters = &self.decides;
+        counts.observe(|key, value| {
+            let counter = match key {
+                DecideCounter::Busy(reason) => &counters.busy[reason],
+                DecideCounter::Fault => &counters.no_decision[0],
+                DecideCounter::PairSide => &counters.no_decision[1],
+                DecideCounter::PromptText => &counters.no_decision[2],
+                DecideCounter::DeciderGone => &counters.no_decision[3],
+                DecideCounter::LeaseIdsSpent => &counters.no_decision[4],
+                DecideCounter::DocumentAwaited => &counters.no_decision[5],
+                DecideCounter::NoMember => &counters.no_decision[6],
+                DecideCounter::HashesCut => &counters.hashes_cut,
+                DecideCounter::QueueFull => &counters.dropped[0],
+                DecideCounter::StreamGone => &counters.dropped[1],
+                DecideCounter::AskedAgain(lease) => &counters.again[lease],
+                DecideCounter::Undialed => &counters.undialed,
+                DecideCounter::BudgetOutlasted => &counters.outlasted,
+            };
+            counter.absolute(value);
+        });
     }
 
-    /// Sets the store's series from one read of its counts: the members
-    /// outside a list, the lifecycle calls that panicked, and the panics
-    /// its engine held, by kind.
-    fn observe_store(&self, counts: StoreStats) {
-        let [engines, zones] = &self.outside;
-        engines.set(f64::from(counts.outside.engines));
-        zones.set(f64::from(counts.outside.zones));
+    /// Sets the store's series from one read of its counts, the lifecycle
+    /// calls that panicked and the panics its engine held, by kind, and
+    /// the members outside a list as the scrape counted them. Then it adds
+    /// the growth of the engine's shadow counts since `last` read them
+    /// ([`Self::observe_shadows`]).
+    fn observe_store(
+        &self,
+        Scraped {
+            store: counts,
+            outside,
+            shadows,
+        }: Scraped<'_>,
+        last: &mut ShadowsRead,
+    ) {
+        for (gauge, count) in self.outside.iter().zip(outside) {
+            gauge.set(f64::from(count));
+        }
         self.lifecycle_faults.absolute(counts.lifecycle_faults);
         // The engine's counts stand for the store's life, whichever
         // document each rose under: each series is set to its count as read.
@@ -568,6 +900,31 @@ impl Metrics {
         for (counter, count) in self.policy_faults.iter().zip(read) {
             counter.absolute(count);
         }
+        if let Some(store) = shadows {
+            self.observe_shadows(store, last);
+        }
+    }
+
+    /// Adds each shadow count of `store`'s engine what it grew by since
+    /// `last` read it, under [`POLICY_SHADOW_DECISIONS_TOTAL`]: the
+    /// engine's own rule of a count's growth (`Loaded::shadow_growth`).
+    /// A count is told at zero too, so its series stands from the first
+    /// scrape under its document. A series is registered where its count
+    /// is first told and found again at each scrape behind it: a scrape's
+    /// work, and none of a decision's.
+    fn observe_shadows(&self, store: &MemoryStore, last: &mut ShadowsRead) {
+        let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+        store.shadow_growth(last, |count: ShadowCount, grew| {
+            let labels = vec![
+                Label::new("binding", count.binding.to_string()),
+                Label::new("side", count.side.as_str()),
+                Label::new("kind", count.kind.as_str()),
+            ];
+            let key = Key::from_parts(POLICY_SHADOW_DECISIONS_TOTAL, labels);
+            self.recorder
+                .register_counter(&key, &metadata)
+                .increment(grew);
+        });
     }
 
     /// Sets the load counters and the overload flips from one read of the
@@ -592,6 +949,43 @@ impl Metrics {
         self.overload_flips.absolute(totals.overload_flips);
     }
 
+    /// Sets the health probes' counters from one read of the prober's
+    /// count. A counter joins the recorder at its first count: a worker
+    /// type and result that never counted render no series, as on a
+    /// gateway, whose series the worker crate writes at a probe.
+    fn observe_probes(&self, totals: &ProbeTotals) {
+        let types = self.probes.iter().zip(totals.counts);
+        for ((cells, counts), worker_type) in types.zip(ProbeTotals::TYPES) {
+            let results = cells.iter().zip(counts).zip(ProbeTotals::RESULTS);
+            for ((cell, count), result) in results {
+                if count > 0 {
+                    cell.get_or_init(|| self.probe_counter(worker_type, result))
+                        .absolute(count);
+                }
+            }
+        }
+    }
+
+    /// The counter of the probes of `worker_type` that ended in `result`,
+    /// registered under the worker crate's name, description and labels: a
+    /// case holds the three against that crate's own write.
+    fn probe_counter(&self, worker_type: WorkerType, result: &'static str) -> Counter {
+        self.recorder.describe_counter(
+            KeyName::from_const_str(WORKER_HEALTH_CHECKS_TOTAL),
+            None,
+            "Health check results by worker_type and result".into(),
+        );
+        let labels = vec![
+            Label::new("worker_type", worker_type.as_str()),
+            Label::new("result", result),
+        ];
+        let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+        self.recorder.register_counter(
+            &Key::from_parts(WORKER_HEALTH_CHECKS_TOTAL, labels),
+            &metadata,
+        )
+    }
+
     /// Moves the state gauge: `1` on `now`, `0` on the others.
     fn set_state(&self, now: State) {
         for (gauge, state) in self.state.iter().zip(State::ALL) {
@@ -600,6 +994,33 @@ impl Metrics {
     }
 }
 
+const DECIDE_BOUNDS: [&str; ANSWER_TIME_BOUNDS.len()] = [
+    "0.00001", "0.000025", "0.00005", "0.0001", "0.00025", "0.0005", "0.001", "0.0025", "0.005",
+    "0.01", "0.025", "0.05", "0.1",
+];
+
+/// Each outcome's count is its cumulative `+Inf` bucket.
+fn write_decide_seconds(counts: &DecideStats, page: &mut String) {
+    let name = DECIDE_SECONDS;
+    let help = "Time from receipt to the decider's last clock read before answering, by the decider's outcome";
+    let _ = writeln!(page, "# HELP {name} {help}\n# TYPE {name} histogram");
+    for (index, outcome) in DecideStats::OUTCOMES.iter().enumerate() {
+        let (buckets, nanos) = counts.answer_times(index);
+        let bounds = DECIDE_BOUNDS.iter().copied().chain(["+Inf"]);
+        let mut under = 0_u64;
+        for (bound, count) in bounds.zip(buckets) {
+            under += count;
+            let _ = writeln!(
+                page,
+                "{name}_bucket{{outcome=\"{outcome}\",le=\"{bound}\"}} {under}"
+            );
+        }
+        let seconds = nanos as f64 / 1_000_000_000.0;
+        let _ = writeln!(page, "{name}_sum{{outcome=\"{outcome}\"}} {seconds}");
+        let _ = writeln!(page, "{name}_count{{outcome=\"{outcome}\"}} {under}");
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/service/controller/metrics/tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -142,6 +142,141 @@ async fn a_stream_cut_by_the_request_timeout_fails_the_response_with_the_timeout
     }
 }
 
+/// The emitter of a streamed turn shares the turn's request: a turn over a
+/// long input allocates less than that input, where a copy of the request
+/// kept for the stream allocates more than it.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_streamed_turn_keeps_no_copy_of_its_input() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let message = "u".repeat(512);
+    let input: Vec<Value> = (0..256)
+        .map(|_| json!({"role": "user", "content": message}))
+        .collect();
+    let input_len = (input.len() * message.len()) as u64;
+    let request: ResponsesRequest =
+        serde_json::from_value(json!({"model": "test-model", "input": input, "store": false}))
+            .unwrap();
+    let request = Arc::new(request);
+    let frames = vec![
+        chat_event(
+            json!({"role": "assistant", "content": "Hello there."}),
+            None,
+        ),
+        chat_event(json!({}), Some("stop")),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let body = Body::from_stream(futures_util::stream::iter(
+        frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+    ));
+    let response_storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let conversation_storage = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+    let item_storage = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+    let (tx, mut rx) = mpsc::channel(64);
+
+    let bytes = bytes_allocated_during(|| {
+        futures::executor::block_on(process_and_transform_sse_stream(
+            body,
+            Arc::clone(&request),
+            None,
+            None,
+            response_storage,
+            conversation_storage,
+            item_storage,
+            None,
+            None,
+            tx,
+        ))
+        .unwrap();
+    });
+
+    let events = futures::executor::block_on(drained_events(&mut rx));
+    let terminal = events.last().expect("a terminal event");
+    assert_eq!(terminal["type"], "response.completed", "{terminal}");
+    assert!(
+        bytes < input_len,
+        "the turn allocated {bytes} B for an input of {input_len} B"
+    );
+}
+
+/// An unstored streamed turn builds no final object, which only a record
+/// reads: a turn whose request carries a long text format allocates less
+/// than that format, where a final object built for no record copies it.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn an_unstored_streamed_turn_builds_no_final_object() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let description = "d".repeat(512);
+    let properties: serde_json::Map<String, Value> = (0..256)
+        .map(|i| {
+            let property = json!({"type": "string", "description": description});
+            (format!("field_{i}"), property)
+        })
+        .collect();
+    let format_len = (properties.len() * description.len()) as u64;
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "input": "hi",
+        "store": false,
+        "text": {"format": {
+            "type": "json_schema",
+            "name": "answer",
+            "schema": {"type": "object", "properties": properties}
+        }}
+    }))
+    .unwrap();
+    let request = Arc::new(request);
+    let frames = vec![
+        chat_event(
+            json!({"role": "assistant", "content": "Hello there."}),
+            None,
+        ),
+        chat_event(json!({}), Some("stop")),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let body = Body::from_stream(futures_util::stream::iter(
+        frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+    ));
+    let response_storage = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let conversation_storage = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+    let item_storage = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+    let (tx, mut rx) = mpsc::channel(64);
+
+    let bytes = bytes_allocated_during(|| {
+        futures::executor::block_on(process_and_transform_sse_stream(
+            body,
+            request,
+            None,
+            None,
+            response_storage,
+            conversation_storage,
+            item_storage,
+            None,
+            None,
+            tx,
+        ))
+        .unwrap();
+    });
+
+    let events = futures::executor::block_on(drained_events(&mut rx));
+    let terminal = events.last().expect("a terminal event");
+    assert_eq!(terminal["type"], "response.completed", "{terminal}");
+    assert!(
+        bytes < format_len,
+        "the turn allocated {bytes} B for a text format of {format_len} B"
+    );
+}
+
 /// The `data:` payloads the client read, in order, once the transform has
 /// dropped its sender.
 async fn drained_events(rx: &mut mpsc::Receiver<Result<Bytes, std::io::Error>>) -> Vec<Value> {
@@ -233,7 +368,7 @@ async fn the_stored_streamed_object_serializes_responses_api_usage() {
 /// `response.output_item.added` carried (the reasoning item `rs_`, the
 /// message `msg_`, the function call `fc_`), a function call's own id
 /// beside the `call_id` the client echoes, and the terminal event names
-/// the same items.
+/// the same items. The reasoning item keeps the thought it streamed.
 #[tokio::test]
 async fn the_stored_streamed_object_carries_the_items_the_events_announced() {
     let frames = vec![
@@ -254,6 +389,7 @@ async fn the_stored_streamed_object_carries_the_items_the_events_announced() {
         .map(|item| item["type"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, ["reasoning", "message", "function_call"], "{stored}");
+    assert_eq!(output[0]["content"][0]["text"], "think", "{stored}");
     for (item, prefix) in output.iter().zip(["rs_", "msg_", "fc_"]) {
         let id = item["id"].as_str().unwrap();
         assert!(id.starts_with(prefix), "{item}");
@@ -1378,4 +1514,253 @@ fn a_frame_of_valid_bytes_is_borrowed_and_an_invalid_one_is_replaced() {
     let frame = frame_text(invalid);
     assert!(matches!(frame, Cow::Owned(_)));
     assert_eq!(frame.as_ref(), "data: \u{FFFD}\n\n");
+}
+
+/// A stream's future stays within the size measured for it. The departure
+/// that only a stored stream its client left runs is boxed, but no size in
+/// a test build shows that box today: the case tells a growth of the
+/// stream's future, not a lost box. The figure is a test build's on
+/// x86_64 Linux, and the case runs nowhere else.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn a_streams_future_stays_within_its_measured_size() {
+    let (tx, _rx) = mpsc::channel(1);
+    let request = Arc::new(ResponsesRequest::default());
+    let responses = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let conversations = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+    let items = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+    let departure = record_departure(
+        ResponseStreamEventEmitter::new("resp_1".to_string(), request.model.clone(), 0),
+        None,
+        &request,
+        responses.clone(),
+        conversations.clone(),
+        items.clone(),
+        None,
+        None,
+        &tx,
+    );
+    let stream = process_and_transform_sse_stream(
+        Body::empty(),
+        request.clone(),
+        None,
+        None,
+        responses,
+        conversations,
+        items,
+        None,
+        None,
+        tx.clone(),
+    );
+    // Boxed, the departure's future lies outside the stream's future. No
+    // size shows it today: in a test build the stream's future is 6,832 B
+    // with the departure boxed and 6,832 B with it awaited in place, since
+    // the departure's future (5,504 B) takes no room beyond what the
+    // stream's other states take. So the pin holds the stream's future at
+    // that size: a departure that grows past that room and is awaited in
+    // place sizes the stream's future past it. A change that shrinks the
+    // future lowers the ceiling.
+    let held = size_of_val(&stream);
+    let departure = size_of_val(&departure);
+    assert!(
+        held <= 6832,
+        "a stream's future is {held} B, over its 6832 B; its departure's future is {departure} B"
+    );
+}
+
+/// One turn of the tool loop as the engine streams it: a thought, a text
+/// and a server call whose arguments come in two pieces.
+fn tool_turn_frame() -> String {
+    [
+        chat_event(json!({"role":"assistant","reasoning_content":"why "}), None),
+        chat_event(json!({"reasoning_content":"so"}), None),
+        chat_event(json!({"content":"Looking"}), None),
+        chat_event(json!({"content":" up"}), None),
+        chat_event(
+            json!({"tool_calls":[{"index":0,"id":"call_server","type":"function",
+                "function":{"name":"server_tool","arguments":"{\"q\":"}}]}),
+            None,
+        ),
+        chat_event(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}),
+            None,
+        ),
+        chat_event(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat()
+}
+
+/// A turn of the tool loop reaches the client and the stored response
+/// whole through the emitter, while the answer the loop reads keeps its
+/// thought and its calls and no text.
+#[tokio::test]
+async fn a_streamed_tool_turn_reaches_the_client_whole_and_its_answer_keeps_no_text() {
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, mut rx) = mpsc::channel(64);
+    let answer =
+        convert_and_accumulate_stream(Body::from(tool_turn_frame()), &mut emitter, &tx, |name| {
+            name == "server_tool"
+        })
+        .await
+        .unwrap();
+    emitter.emit_terminal(None, None, &tx).await.unwrap();
+    drop(tx);
+    let events = drained_events(&mut rx).await;
+    let deltas: String = events
+        .iter()
+        .filter(|e| e["type"].as_str().is_some_and(|t| t.ends_with(".delta")))
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    assert_eq!(deltas, "why soLooking up");
+    let output = &events.last().unwrap()["response"]["output"];
+    let kinds: Vec<&str> = output
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["reasoning", "message"], "{output}");
+    let stored = output.to_string();
+    assert!(
+        stored.contains("\"why so\"") && stored.contains("\"Looking up\""),
+        "{stored}"
+    );
+
+    let message = &answer.choices[0].message;
+    assert_eq!(message.reasoning_content.as_deref(), Some("why so"));
+    let calls = message.tool_calls.as_deref().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "call_server");
+    assert_eq!(calls[0].function.name, "server_tool");
+    assert_eq!(calls[0].function.arguments.as_deref(), Some("{\"q\":1}"));
+    assert_eq!(message.content, None, "the emitter alone holds the text");
+}
+
+/// The loop moves the thought and the call out of the answer of a streamed
+/// turn: the next request carries the thought ahead of the call, both as
+/// the engine streamed them.
+#[tokio::test]
+async fn the_next_request_carries_the_thought_and_the_call_of_a_streamed_turn() {
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    let (tx, _rx) = mpsc::channel(64);
+    let mut answer =
+        convert_and_accumulate_stream(Body::from(tool_turn_frame()), &mut emitter, &tx, |name| {
+            name == "server_tool"
+        })
+        .await
+        .unwrap();
+    let mut state = ToolLoopState::default();
+    let thought = answer
+        .choices
+        .first_mut()
+        .and_then(|choice| choice.message.reasoning_content.take());
+    state.keep_turn_thought(thought, || Some("reasoning_content"));
+    let call = take_all_tool_calls_from_chat(answer).remove(0);
+    state.record_call(
+        None,
+        call.call_id,
+        call.name,
+        call.arguments,
+        "found".to_string(),
+        openai_protocol::responses::ResponseOutputItem::new_function_tool_call(
+            "fc_server".to_string(),
+            "call_server".to_string(),
+            "server_tool".to_string(),
+            "{\"q\":1}".to_string(),
+            None,
+            "completed".to_string(),
+        ),
+    );
+    let carry = serde_json::to_value(&state.calls_to_carry).unwrap();
+    assert_eq!(carry[0]["type"], "reasoning", "{carry}");
+    assert!(carry[0].to_string().contains("\"why so\""), "{carry}");
+    assert_eq!(carry[1]["type"], "function_call", "{carry}");
+    assert_eq!(carry[1]["call_id"], "call_server");
+    assert_eq!(carry[1]["name"], "server_tool");
+    assert_eq!(carry[1]["arguments"], "{\"q\":1}");
+    assert_eq!(carry.as_array().unwrap().len(), 2, "{carry}");
+}
+
+/// A stored streamed turn gives the text it gathered to its record: the
+/// record reads the whole text, and storing the turn costs less, above the
+/// same turn unstored (which builds no final object), than twice the text:
+/// the final object reads the text once from its item and gives it to the
+/// record. A copy of the text on its way to the store made it cost more.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[tokio::test]
+async fn a_stored_streamed_turn_gives_its_text_to_the_record_not_a_copy() {
+    const ID: &str = "resp_stored_turn";
+
+    // Bytes this thread allocated while one streamed turn ran to its end,
+    // its store included: the allocator's own counter of the thread (frees
+    // do not subtract). The id is given up front, so the record is read
+    // behind the count from the storage handed back.
+    async fn allocated_by_turn(
+        frames: Vec<String>,
+        store: bool,
+    ) -> (u64, Arc<smg_data_connector::MemoryResponseStorage>) {
+        let counter = tikv_jemalloc_ctl::thread::allocatedp::read().expect("thread.allocatedp");
+        let body = Body::from_stream(futures_util::stream::iter(
+            frames.into_iter().map(Ok::<_, std::convert::Infallible>),
+        ));
+        let responses = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+        let conversations = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+        let items = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+        let request = Arc::new(ResponsesRequest {
+            store: Some(store),
+            ..Default::default()
+        });
+        let id = Some(ID.to_string());
+        let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+        let before = counter.get();
+        let drain = async move { while rx.recv().await.is_some() {} };
+        let run = process_and_transform_sse_stream(
+            body,
+            request,
+            None,
+            id,
+            responses.clone(),
+            conversations,
+            items,
+            None,
+            None,
+            tx,
+        );
+        let (result, ()) = tokio::join!(run, drain);
+        let allocated = counter.get() - before;
+        result.expect("the turn streams to its end");
+        (allocated, responses)
+    }
+
+    let delta = format!("{} ", "x".repeat(63));
+    let mut events: Vec<String> = (0..2000)
+        .map(|_| chat_event(json!({ "content": delta }), None))
+        .collect();
+    events.push(chat_event(json!({}), Some("stop")));
+    events.push("data: [DONE]\n\n".to_string());
+    let frames: Vec<String> = events.chunks(50).map(|chunk| chunk.concat()).collect();
+    let text = 2000 * delta.len() as u64;
+
+    // A turn of each kind first: what a process builds once counts on
+    // neither side.
+    allocated_by_turn(frames.clone(), true).await;
+    allocated_by_turn(frames.clone(), false).await;
+    let (stored, storage) = allocated_by_turn(frames.clone(), true).await;
+    let (unstored, _) = allocated_by_turn(frames, false).await;
+
+    let record = stored_record(&storage, ID).await;
+    assert!(
+        record["output"][0]["content"][0]["text"] == delta.repeat(2000),
+        "the record does not read the 2,000 deltas as its message text"
+    );
+    let cost = stored.saturating_sub(unstored);
+    assert!(
+        cost < 2 * text,
+        "storing the turn allocated {cost} B above the unstored turn; its text is {text} B"
+    );
 }

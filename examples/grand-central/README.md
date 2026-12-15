@@ -159,9 +159,11 @@ Notes on the tally behind `DispatchCredit::read`:
   profile's `sent_ttl_ms` or at the worker's removal.
   [What a factory can ask](../../crates/grand_central/docs/extending.md#what-a-factory-can-ask)
   has the rules.
-- When a send arrives with 8,192 or more held on a row, the tally lets one of
-  the row's sends go at any age, or none. As a rule it is the oldest. None
-  goes where the row, the new send counted, holds no more than 8,192.
+- A row folds what stands past 8,192 entries: its newest sends keep an entry
+  each, and one or two folds hold the older ones. A folded send counts on,
+  and stops counting when the newest send of its fold does.
+- A row with 49,152 folded sends folds no more: where it would fold, it lets
+  go the oldest sends outside its folds, down to 8,192 of them.
 
 `Pack` reads `Candidate::load` and says so in `needs`. The example's tests
 hand the engine a worker list and its engines' load reports, and read where

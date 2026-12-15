@@ -8,12 +8,14 @@ use std::{
 use async_trait::async_trait;
 use futures::future::join_all;
 use smg_grpc_client::tokenspeed_encoder::TokenSpeedEncoderClient;
+use smg_worker::identity::basic::Worker;
 use tokio::sync::Semaphore;
 use tracing::{debug, error};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::forget_cache_events::forget_cache_events;
 use crate::{
+    app_context::AppContext,
     policies::PolicyRegistry,
     routers::common::snapshot::WorkerRegistry,
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
@@ -55,10 +57,8 @@ impl RemoveFromPolicyRegistryStep {
         }
     }
 
-    /// Closes the encode connections pooled to `url` unless a worker stands
-    /// under it. The pool is keyed by the URL alone: a URL a worker stands
-    /// under again when a removal's close runs keeps its pool, the
-    /// connections dialled before the removal included.
+    /// A new registration at the dial URL keeps the existing pool during cleanup.
+    /// The exact lookup misses ranks registered under `url@rank`.
     pub(crate) fn forget_encode_pool_if_unserved(registry: &WorkerRegistry, url: &str) {
         if registry.get_by_url(url).is_none() {
             TokenSpeedEncoderClient::forget_cached(url);
@@ -79,6 +79,28 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers_to_remove".to_string()))?;
 
+        Self::forget(
+            app_context,
+            workers_to_remove,
+            &context.data.removed_workers,
+        )
+        .await;
+
+        Ok(StepResult::Success)
+    }
+
+    fn is_retryable(&self, _error: &WorkflowError) -> bool {
+        false
+    }
+}
+
+impl RemoveFromPolicyRegistryStep {
+    /// Remove the per-URL policy state of workers that left the registry.
+    pub(super) async fn forget(
+        app_context: &AppContext,
+        workers_to_remove: &[Arc<dyn Worker>],
+        removed_workers: &[Arc<dyn Worker>],
+    ) {
         debug!(
             "Removing {} worker(s) from policy registry",
             workers_to_remove.len()
@@ -99,11 +121,8 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
             app_context
                 .policy_registry
                 .remove_worker_from_policies(worker.url());
-            // Its pooled encode connections go too: the pool is keyed by
-            // this URL and outlived the worker otherwise. A worker
-            // registered under the URL while the cleanups above ran keeps
-            // the pool.
-            Self::forget_encode_pool_if_unserved(&app_context.worker_registry, worker.url());
+            // Ranks share the pool at the dial URL.
+            Self::forget_encode_pool_if_unserved(&app_context.worker_registry, worker.base_url());
         }
 
         // The removed workers' URLs leave their models' trees too, those of
@@ -111,10 +130,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
         // now: a same-URL replacement during the drain is the one removed,
         // and its models can differ from the found worker's.
         let mut cache_removals: HashMap<String, HashSet<String>> = HashMap::new();
-        for worker in workers_to_remove
-            .iter()
-            .chain(&context.data.removed_workers)
-        {
+        for worker in workers_to_remove.iter().chain(removed_workers) {
             for model_id in WorkerRegistry::policy_model_ids(worker) {
                 cache_removals
                     .entry(model_id)
@@ -136,7 +152,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
         // removed.
         let models: HashSet<String> = workers_to_remove
             .iter()
-            .chain(&context.data.removed_workers)
+            .chain(removed_workers)
             .flat_map(WorkerRegistry::policy_model_ids)
             .collect();
         for model_id in &models {
@@ -149,11 +165,5 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
             "Removed {} worker(s) from policy registry",
             workers_to_remove.len()
         );
-
-        Ok(StepResult::Success)
-    }
-
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        false
     }
 }

@@ -46,7 +46,7 @@ fn a_holder_handed_tables_keeps_a_lane_for_each_row_that_asks_for_events() {
     assert_eq!(tables.indexed_blocks(again, 0), 0);
     assert_eq!(tables.cursor(again, 0), None, "unheard");
     // A removed row's lane leaves with it.
-    let left = store.by_key(C).expect("the row");
+    let left = objects.read_row_under(C).expect("the row");
     let removed = objects.remove(&store, left.id, left.revision);
     assert!(removed.is_some());
     assert_eq!(lanes(&tables, &[quiet, again]), [false, true]);

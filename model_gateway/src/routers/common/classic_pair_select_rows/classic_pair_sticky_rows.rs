@@ -1,36 +1,23 @@
-//! The recorder of the gateway's pair placement under the sticky
-//! routing-key override: a prefill pool and a decode pool of the pair
-//! placement recorder's own shape ([`super`]), the override's assignment
-//! mode, and a sequence of steps: a request with a routing key or with
-//! none, a worker that stops or starts being routable, the requests a pool
-//! holds, and the requests of one key in flight on a pool's workers. Each
-//! request is answered by the pair it was placed on, on a sheet of its own.
+//! Placement asks the registry once per role, among prefills with open partners and then
+//! among the pick's open partners. `PolicyRegistry::sticky_for` skips the override for
+//! `consistent_hashing` and `manual` because those policies handle keys themselves.
 //!
-//! The pair placement asks the registry once a role: the prefill over the
-//! prefills with an open partner, then the decode over the picked prefill's
-//! open partners (`pair_pass` in `placement.rs`). The override places a role
-//! only where that role's policy does not read the key itself
-//! (`PolicyRegistry::sticky_for`): `consistent_hashing` and `manual` do. It
-//! tags the key by its model and its role, so the two roles of one key pin
-//! apart in one map. A pin with fewer than two of the key's requests in
-//! flight on its worker takes the request and asks the role's policy
-//! nothing. At that cap the role is placed again, and the pin moves only to
-//! another worker under the cap. A key with no usable pin is placed by the
-//! role's policy under the `delegate` mode, or by the map's own assignment,
-//! and pinned at that selection.
+//! A valid `x-smg-routing-key` takes precedence over the caller's ID-derived key.
+//! Turn and retry suffixes drop from header keys (`conv_t2_r1` becomes `conv`).
+//! Without a key, each policy picks without setting a pin.
 //!
-//! A request's key travels in the header `x-smg-routing-key`, or is the key
-//! its caller derived from the request's own id, which the header's key
-//! goes ahead of. A header's key loses its turn and retry suffixes
-//! (`conv_t2_r1` keys as `conv`), and an id's key is stated as its caller
-//! derived it. The count a cap reads is the worker's own count of the key's
-//! text, the same on both sides: a step states it a side at a time.
+//! The map separates pins by model and role. The cap uses each worker's in-flight
+//! count for the key text alone. Below two requests a pin among candidates bypasses the policy.
+//! At or above the cap, placement picks again for that role. Even a pick at the cap
+//! takes the request, but the pin moves only to a different worker below the cap.
 //!
-//! A sequence row is recorded twenty times from fresh pools, fresh policies
-//! and a fresh map and must come out the same each time; a drawn row
-//! records how often each pair took the row's last request over its draws.
+//! With no usable pin, `delegate` puts the policy's pick ahead of older pins. Other
+//! modes let the map choose without consulting the policy and append the new worker
+//! behind earlier pins, so a returning worker can lead again.
 //!
-//! To record this sheet again:
+//! Both sticky recorders use a fresh map per run and skip eviction since rows are short.
+//! Taking 100 times as many draws as replay cuts the standard deviation of recorded
+//! shares to a tenth of replay's, reducing chance failures.
 //!
 //! ```text
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
@@ -48,13 +35,10 @@ use crate::{
     routers::common::placement::{select_pair, PlacementInputs, Stated},
 };
 
-/// The fewest requests in flight decides: no draw, no state.
 const BY_COUNT: &str = "power_of_two:least_requests";
 
-/// The hash policy: it reads the routing key itself.
 const RING: &str = "consistent_hashing";
 
-/// A side of the pair.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Side {
@@ -65,10 +49,8 @@ enum Side {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: the routing key its header carries, if it carries one,
-    /// the key of its own id, if it states one, its model, and the pair a
-    /// failed attempt of it was sent to, where the request is a retry: the
-    /// prefill's place, then the decode's.
+    /// `key` is the header value and `id` the caller's ID-derived key. On retries, `tried`
+    /// holds the failed attempt's pool indices in (prefill, decode) order.
     Pick {
         key: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,15 +59,11 @@ enum Step {
         #[serde(skip_serializing_if = "Option::is_none")]
         tried: Option<(usize, usize)>,
     },
-    /// A worker of a side stops being routable.
     Down(Side, usize),
-    /// The worker is routable again.
     Up(Side, usize),
-    /// The requests the router holds on each worker of a side, from here
-    /// on.
+    /// Replace the in-flight request counts in pool order for subsequent steps.
     Loads(Side, Vec<u32>),
-    /// The requests of one routing key in flight on each worker of a side,
-    /// from here on: the count the override's cap reads.
+    /// Set the cap's per-worker counts for this key and side for subsequent steps.
     Held {
         key: &'static str,
         side: Side,
@@ -98,8 +76,7 @@ enum Step {
 enum Outcome {
     /// The answer to each `Pick` step, in order.
     Sequence(Vec<Answer>),
-    /// How often each pair took the row's last request over `draws` runs of
-    /// the row: prefill, decode, count; a pair never placed is not listed.
+    /// Nonzero (prefill index, decode index, count) triples for the last request.
     Counts {
         draws: u32,
         pairs: Vec<(usize, usize, u32)>,
@@ -109,7 +86,6 @@ enum Outcome {
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// Each pool's policy, in its configuration spelling.
     prefill_policy: &'static str,
     decode_policy: &'static str,
     /// The sticky map's assignment mode, in its configuration spelling.
@@ -120,7 +96,6 @@ struct Row {
     outcome: Outcome,
 }
 
-/// A row before its outcome is recorded.
 struct Sticky {
     cell: Cell,
     assignment: &'static str,
@@ -128,9 +103,6 @@ struct Sticky {
 }
 
 impl Sticky {
-    /// The pair placement recorder's bed in the row's starting state, its
-    /// registry built again with the override on: a fresh map under the
-    /// row's assignment mode, and the row's two side policies.
     fn bed(&self) -> Bed {
         let mut bed = Bed::new(&self.cell);
         let assignment_mode = match self.assignment {
@@ -140,7 +112,6 @@ impl Sticky {
             "delegate" => ManualAssignmentMode::Delegate,
             other => panic!("{}: no assignment mode {other}", self.cell.name),
         };
-        // No eviction task: a row runs far inside any idle time.
         bed.policies = PolicyRegistry::with_override(
             config_of("random"),
             RoutingKeyOverrideConfig {
@@ -159,7 +130,6 @@ impl Sticky {
         bed
     }
 
-    /// One step; a request answers the pair it was placed on.
     fn step(bed: &Bed, step: &Step) -> Option<Answer> {
         let pool = |side: Side| match side {
             Side::Prefill => &bed.prefills,
@@ -197,6 +167,7 @@ impl Sticky {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 )))
             }
             Step::Down(side, place) => {
@@ -253,8 +224,6 @@ impl Sticky {
         }
     }
 
-    /// The row's requests, one after another: the same answers in each of
-    /// twenty recordings.
     fn sequence(self) -> Row {
         let first = self.run();
         for _ in 0..19 {
@@ -267,10 +236,6 @@ impl Sticky {
         self.row(Outcome::Sequence(first))
     }
 
-    /// The row drawn 600,000 times: how often each pair took its last
-    /// request. A replay draws a hundredth of that, so one deviation of
-    /// the recording is a tenth of a replay's. A recording that falls far
-    /// from its mean then fails no replay by chance.
     fn drawn(self) -> Row {
         const DRAWS: u32 = 600_000;
         let mut counts = vec![vec![0u32; self.cell.decodes.len()]; self.cell.prefills.len()];
@@ -297,8 +262,6 @@ impl Sticky {
     }
 }
 
-/// Three prefills and three decodes that name no transport, each by its
-/// requests in flight: every prefill pairs with every decode.
 fn open(
     name: &'static str,
     policies: (&'static str, &'static str),
@@ -329,10 +292,7 @@ fn open(
     }
 }
 
-/// Two prefills of two transports and three decodes: one of each transport
-/// and one that names none. The first prefill pairs with decodes 0 and 2,
-/// the second with decodes 1 and 2. Under the `delegate` mode, each side by
-/// its fewest requests.
+/// Same partners as [`super::fleet`], with `delegate` on both sides.
 fn two_transports(
     name: &'static str,
     prefills: [u32; 2],
@@ -364,7 +324,6 @@ fn two_transports(
     }
 }
 
-/// A request of `key` for the model every row but one asks for.
 fn keyed(key: &'static str) -> Step {
     under(key, "m")
 }
@@ -377,12 +336,10 @@ fn keyless() -> Step {
     asked(None, None, "m")
 }
 
-/// A request with no key in its header, whose own id gives `key`.
 fn by_id(key: &'static str) -> Step {
     asked(None, Some(key), "m")
 }
 
-/// A request whose header carries `key` and whose own id gives `id`.
 fn with_id(key: &'static str, id: &'static str) -> Step {
     asked(Some(key), Some(id), "m")
 }
@@ -396,7 +353,6 @@ fn asked(key: Option<&'static str>, id: Option<&'static str>, model: &'static st
     }
 }
 
-/// A retry of `key`'s request whose failed attempt went to that pair.
 fn retried(key: &'static str, prefill: usize, decode: usize) -> Step {
     Step::Pick {
         key: Some(key),
@@ -423,12 +379,8 @@ fn rows() -> Vec<Row> {
     use Step::{Down, Up};
     const DELEGATE: &str = "delegate";
     const COUNTS: (&str, &str) = (BY_COUNT, BY_COUNT);
-    // A side policy that draws: a row whose answers do not draw shows that
-    // the policy was not asked.
     const DRAWS: (&str, &str) = ("random", "random");
     vec![
-        // The pins: a key keeps its pair, each side under its own pin,
-        // whatever the loads say behind its first request.
         open(
             "sticky-pair-delegate-a-key-keeps-its-pair-past-the-loads",
             COUNTS,
@@ -445,8 +397,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A request with no key is each side's policy's own, and pins
-        // nothing.
         open(
             "sticky-pair-a-request-with-no-key-is-each-policys-own",
             COUNTS,
@@ -461,7 +411,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // One key under two models pins a pair for each.
         open(
             "sticky-pair-one-key-pins-apart-under-two-models",
             COUNTS,
@@ -480,8 +429,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A key from the request's own id pins as a header's key does, and
-        // a header's key goes ahead of the id's.
         open(
             "sticky-pair-a-key-from-the-requests-id-pins-as-a-headers-does-and-behind-it",
             COUNTS,
@@ -501,8 +448,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The turns and the retries of one conversation share its key: its
-        // pair, and the count its cap reads, under the key with no suffix.
         open(
             "sticky-pair-a-keys-turns-and-retries-share-its-pair-and-its-cap",
             COUNTS,
@@ -519,8 +464,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The map's own modes place a key seen first on each side, and the
-        // side policies, which draw, are asked nothing.
         open(
             "sticky-pair-min-load-a-new-key-takes-each-sides-least-load-and-keeps-it",
             DRAWS,
@@ -537,8 +480,7 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The fewest keys in flight decide, whatever the loads: the keys
-        // other requests hold on each worker are stated first.
+        // `min_group` prefers the fewest distinct keys in flight even on a busier worker.
         open(
             "sticky-pair-min-group-a-new-key-takes-each-sides-fewest-keys",
             DRAWS,
@@ -571,10 +513,6 @@ fn rows() -> Vec<Row> {
             vec![keyed("k1"), keyed("k1")],
         )
         .drawn(),
-        // The cap, a side at a time: two of the key's requests in flight
-        // on its prefill place the prefill again, and the pin moves to the
-        // policy's pick, which holds none of them. The decode keeps its
-        // pin.
         open(
             "sticky-pair-the-prefills-cap-moves-the-prefill-alone",
             COUNTS,
@@ -609,8 +547,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // At the cap the policy picks the pinned prefill again: the pin
-        // stays.
         open(
             "sticky-pair-at-the-cap-a-pinned-prefill-picked-again-keeps-its-pin",
             COUNTS,
@@ -627,8 +563,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // At the cap the policy's pick is at the key's cap too: it takes
-        // the request and no pin moves.
         open(
             "sticky-pair-at-the-cap-a-pick-at-the-cap-too-moves-no-pin",
             COUNTS,
@@ -645,9 +579,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A pinned worker that stops being routable: under `delegate` the
-        // side is placed again and the new worker leads the key's pins for
-        // good.
         open(
             "sticky-pair-delegate-a-prefill-down-moves-its-pin-for-good",
             COUNTS,
@@ -678,10 +609,8 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The worker a side left stays behind its new one, among that
-        // side's own pins: where the new one stops being routable in its
-        // turn the side goes back, whatever the loads say then, and the
-        // other side's pin is no part of it.
+        // When the replacement goes down, `delegate` reuses the role's earlier pin
+        // despite its higher load.
         open(
             "sticky-pair-delegate-a-prefill-down-again-goes-back-to-the-one-before",
             COUNTS,
@@ -720,8 +649,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // Under the map's own assignment the worker placed next joins
-        // behind the first, which leads again once it is routable.
         open(
             "sticky-pair-min-load-a-prefill-down-lends-the-key-another-until-it-is-back",
             DRAWS,
@@ -752,10 +679,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The decode's pin is read among the picked prefill's partners
-        // alone. The key's prefill moves to the other transport: its
-        // pinned decode pairs with that prefill no more and the decode is
-        // placed again.
         two_transports(
             "sticky-pair-a-pinned-decode-no-partner-of-the-new-prefill-is-placed-again",
             [0, 1],
@@ -769,7 +692,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A pinned decode that pairs with both prefills stays.
         two_transports(
             "sticky-pair-a-pinned-decode-that-pairs-with-both-prefills-stays",
             [0, 1],
@@ -783,8 +705,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A pinned prefill whose partners are all down is no candidate:
-        // the key is placed again on the other transport.
         two_transports(
             "sticky-pair-a-pinned-prefill-with-no-open-partner-is-placed-again",
             [0, 1],
@@ -800,8 +720,7 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // A retry steps aside from the pair its failed attempt went to,
-        // each side while another worker is left: the pins move with it.
+        // Each side avoids the failed engine while an untried candidate remains.
         open(
             "sticky-pair-delegate-a-retry-steps-off-its-pair-and-moves-both-pins",
             COUNTS,
@@ -820,8 +739,6 @@ fn rows() -> Vec<Row> {
             vec![keyed("k1"), retried("k1", 1, 1), keyed("k1")],
         )
         .sequence(),
-        // A side under the hash policy reads the key itself: the override
-        // places the other side alone.
         open(
             "sticky-pair-a-hash-prefill-is-the-rings-beside-a-pinned-decode",
             (RING, BY_COUNT),

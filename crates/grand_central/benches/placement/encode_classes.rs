@@ -1,32 +1,14 @@
-//! The cost of the encode classes over one model of `n` prefill and decode
-//! workers, a quarter of them prefills, and `n / 8` encoders, at `n` of 8,
-//! 64 and 512:
+//! Measure encode class derivation separately from membership writes. The store
+//! derives neither encode nor pair classes, even for fleets with encoders.
 //!
-//! - `policy_encodes/derive/<fleet>/<n>`: one derivation over the encoders
-//!   and the prefills;
-//! - `policy_encodes/membership_write/<fleet>/<n>`: one membership write of
-//!   a store that holds the fleet: a registration refreshed with the facts
-//!   it had, every pool derived again, and published;
-//! - `policy_encodes/models_write/apart/<models>`: one membership write
-//!   over that many models, each of the fleet `apart` at 64: the first
-//!   prefill of the first model registers with another runtime each time.
+//! Each initial fleet uses one runtime and wire. Size `n` counts prefills and decodes
+//! per model, excluding encoders.
 //!
-//! A store derives no encode class and no pair class: the two write cells
-//! say what a membership write costs over a fleet that holds encoders.
-//!
-//! The fleets, each of one runtime and one wire:
-//!
-//! - `none`: no encoder at all, what a model with no encode stage pays;
-//! - `silent`: nobody states an end of the encode handoff, as a store holds
-//!   its workers until a registration or a handshake states one: no class;
-//! - `meeting`: every encoder and prefill meets at a rendezvous: one class;
-//! - `connectors`: every encoder and prefill pushes on one of eight
-//!   connectors: a class a connector that has an encoder;
-//! - `apart`: every encoder pushes on a connector of its own and the
-//!   prefills take from them in turn: a class an encoder.
-//!
-//! Before the timed cells the bench prints, per fleet and size, what the
-//! derivation holds: its classes and the bytes of their tables.
+//! - `none` measures the cost without an encode stage.
+//! - `silent` has no class until registration or handshake supplies handoff information.
+//! - `meeting` shares one rendezvous class.
+//! - `connectors` has one class per connector with an encoder, up to eight.
+//! - `apart` has one class per encoder, with prefills taking connectors in turn.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer"
@@ -42,7 +24,7 @@ use smg_grand_central::{
     engine::{EncodeClasses, EncodeMember, Role, WireModes},
     store::{
         identity, EncodeHandoff, EncodeOffer, MembershipChange, MemoryStore, Position, Registrant,
-        WorkerFacts, WorkerRow, WorkerStatus, WorkersStore,
+        WorkerFacts, WorkerRow, WorkerStatus,
     },
 };
 
@@ -50,8 +32,7 @@ const SIZES: [usize; 3] = [8, 64, 512];
 const MODEL: &str = "m";
 const FLEETS: [&str; 5] = ["none", "silent", "meeting", "connectors", "apart"];
 
-/// What worker `index` of `role` states in `fleet`, a fleet of `stage`
-/// encoders.
+/// `stage` is the number of encoders.
 fn offer(fleet: &str, role: Role, index: usize, stage: usize) -> EncodeOffer {
     let push = |connector: usize| {
         let mut offer = EncodeOffer::default();
@@ -73,8 +54,6 @@ fn offer(fleet: &str, role: Role, index: usize, stage: usize) -> EncodeOffer {
     }
 }
 
-/// The fleet at `n`: `n / 4` prefills, the rest of `n` decodes, then
-/// `n / 8` encoders, or none of them in the fleet `none`.
 fn fleet(fleet: &str, n: usize) -> Vec<WorkerFacts> {
     let stage = if fleet == "none" { 0 } else { n / 8 };
     let worker = |role: Role, side: &str, index: usize| {
@@ -98,7 +77,6 @@ fn fleet(fleet: &str, n: usize) -> Vec<WorkerFacts> {
     prefills.chain(decodes).chain(encoders).collect()
 }
 
-/// One role's workers as the encode handoff's rule reads them.
 fn members(fleet: &[WorkerFacts], role: Role) -> Vec<EncodeMember<'_>> {
     let of_role = fleet.iter().filter(|facts| facts.role == role);
     of_role
@@ -106,36 +84,30 @@ fn members(fleet: &[WorkerFacts], role: Role) -> Vec<EncodeMember<'_>> {
         .collect()
 }
 
-/// The row of `facts` as a registration by a control call leaves it, at
-/// `revision`. The stores here have no holder of worker objects: each
-/// takes a row as a decided change ([`MemoryStore::follow`]). The bench
-/// states the row and counts the epoch the write steps to. Every offer
-/// here is stated whole, as a registration's rule would leave it.
+/// With no worker object holder, the bench supplies [`MemoryStore::follow`] with
+/// the complete offer a control registration would leave and tracks each write's epoch.
 fn row_of(facts: WorkerFacts, revision: u64, admitted_at: Instant) -> WorkerRow {
     WorkerRow {
         id: identity(&facts.key, facts.incarnation),
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision,
         admitted_at,
         maker: Registrant::Control,
     }
 }
 
-/// One row written again in place as the store's write `epoch`, and the
-/// build it leaves owed.
 fn written_again(store: &MemoryStore, epoch: u64, row: WorkerRow) {
     let refreshed = MembershipChange::Relabelled { id: row.id };
     store.follow(Position::default(), epoch, refreshed, Some(row));
-    store.publish_now();
 }
 
 /// The store stands at the epoch the bench counted: each write landed.
 fn landed(store: &MemoryStore, epoch: u64) {
-    assert_eq!(WorkersStore::epoch(store), epoch, "a write did not land");
+    assert_eq!(MemoryStore::epoch(store), epoch, "a write did not land");
 }
 
-/// A store that holds `fleet`.
 fn store_of(fleet: &[WorkerFacts]) -> MemoryStore {
     let store = MemoryStore::new();
     let now = Instant::now();
@@ -145,8 +117,6 @@ fn store_of(fleet: &[WorkerFacts]) -> MemoryStore {
         store.follow(Position::default(), epoch, registered, Some(row));
     }
     landed(&store, fleet.len() as u64);
-    store.publish_now();
-    // The first row's pool: its own model's, where a fleet holds several.
     if let Some(first) = fleet.first() {
         let model = first.models.first().map_or(MODEL, String::as_str);
         let pool = fleet
@@ -155,7 +125,7 @@ fn store_of(fleet: &[WorkerFacts]) -> MemoryStore {
         let ids: Vec<_> = pool
             .map(|facts| identity(&facts.key, facts.incarnation))
             .collect();
-        filled::filled(&store, &ids, model);
+        filled::filled(&ids, model);
     }
     store
 }
@@ -206,7 +176,7 @@ fn membership_write(c: &mut Criterion) {
             let store = store_of(&fleet);
             let refreshed = fleet.first().expect("a prefill").clone();
             let now = Instant::now();
-            let (mut epoch, mut revision) = (WorkersStore::epoch(&store), 1);
+            let (mut epoch, mut revision) = (MemoryStore::epoch(&store), 1);
             group.bench_function(BenchmarkId::new(name, n), |b| {
                 b.iter_batched(
                     || {
@@ -226,9 +196,7 @@ fn membership_write(c: &mut Criterion) {
     group.finish();
 }
 
-/// A membership write that moves an offer in one model of several: the
-/// first prefill of the first model registers with another runtime each
-/// time. Every model holds the fleet `apart` at 64.
+/// Only the first model's first prefill changes runtime, even in the multi-model case.
 fn models_write(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_encodes/models_write");
     for models in [1, 8] {
@@ -252,7 +220,7 @@ fn models_write(c: &mut Criterion) {
         };
         let mut turn = false;
         let now = Instant::now();
-        let (mut epoch, mut revision) = (WorkersStore::epoch(&store), 1);
+        let (mut epoch, mut revision) = (MemoryStore::epoch(&store), 1);
         group.bench_function(BenchmarkId::new("apart", models), |b| {
             b.iter_batched(
                 || {

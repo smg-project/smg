@@ -41,14 +41,19 @@ pub(crate) const CREDENTIALED_WORKER_URL: &str = "https://user:secret@127.0.0.1:
 pub(crate) const MASKED_WORKER_URL: &str = "https://***@127.0.0.1:1";
 
 /// The tests' HTTP client, the process TLS crypto provider installed first.
+pub(crate) fn http_client() -> reqwest::Client {
+    http_client_with_deadline(Duration::from_secs(5))
+}
+
+/// The same client with a deadline of the test's own.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test binary's client factory; the process TLS crypto provider is installed first"
 )]
-pub(crate) fn http_client() -> reqwest::Client {
+pub(crate) fn http_client_with_deadline(deadline: Duration) -> reqwest::Client {
     let _ = default_provider().install_default();
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(deadline)
         .build()
         .expect("a client")
 }
@@ -115,17 +120,22 @@ pub(crate) struct StubWorker {
     url: String,
     redacted: String,
     healthy: bool,
-    client: reqwest::Client,
+    client: Arc<reqwest::Client>,
 }
 
 impl StubWorker {
     /// A healthy worker at `url`.
     pub(crate) fn at(url: &str) -> Arc<dyn ExternalWorker> {
+        Self::with_client(url, http_client())
+    }
+
+    /// A healthy worker at `url` backed by a specific `reqwest::Client`.
+    pub(crate) fn with_client(url: &str, client: reqwest::Client) -> Arc<dyn ExternalWorker> {
         Arc::new(Self {
             url: url.to_string(),
             redacted: worker::redacted_url(url).into_owned(),
             healthy: true,
-            client: http_client(),
+            client: Arc::new(client),
         })
     }
 
@@ -139,7 +149,7 @@ impl StubWorker {
             url: url.to_string(),
             redacted: worker::redacted_url(url).into_owned(),
             healthy: false,
-            client: http_client(),
+            client: Arc::new(http_client()),
         })
     }
 }
@@ -180,8 +190,8 @@ impl ExternalWorker for StubWorker {
 
     fn record_outcome(&self, _status_code: u16) {}
 
-    fn http_client(&self) -> &reqwest::Client {
-        &self.client
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        Arc::clone(&self.client)
     }
 
     fn hold_load(&self, _headers: Option<&HeaderMap>) -> LoadHold {
@@ -191,10 +201,10 @@ impl ExternalWorker for StubWorker {
 
 /// A worker source over a fixed set of workers; it selects none of them.
 #[cfg_attr(
-    not(any(feature = "openai", feature = "gemini")),
+    not(any(feature = "anthropic", feature = "openai", feature = "gemini")),
     expect(
         dead_code,
-        reason = "read by the health answers' and the Gemini step's tests alone"
+        reason = "read by the health answers', the Gemini step's and the Messages tool loop's tests alone"
     )
 )]
 #[derive(Debug, Default)]

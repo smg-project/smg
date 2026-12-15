@@ -16,14 +16,14 @@ pub(crate) fn check_guard(
     let maker = Registrant::Control;
     let by = Remover::Registrant(&maker);
     assert!(door.found_one(&maker, URL, &|_| stated()).is_ok());
-    let first = store.by_key(URL).ok_or("the first row")?;
+    let first = door.read_under(URL).ok_or("the first row")?;
     assert!(door
         .found_one(&maker, URL, &|_| WorkerFacts {
             role: Role::Decode,
             ..stated()
         })
         .is_ok());
-    let replacement = store.by_key(URL).ok_or("the replacement row")?;
+    let replacement = door.read_under(URL).ok_or("the replacement row")?;
     assert_ne!(first.id, replacement.id);
     assert_eq!(first.revision, replacement.revision);
     let epoch = store.epoch();
@@ -42,7 +42,7 @@ pub(crate) fn check_guard(
             Err(MembershipWriteRefused::Moved)
         );
     }
-    assert_eq!(store.by_key(URL), Some(replacement));
+    assert_eq!(door.read_under(URL), Some(replacement));
     assert_eq!(store.epoch(), epoch);
     Ok(())
 }
@@ -69,16 +69,16 @@ pub(crate) fn check_provider(
             Some("the row is provider other's: its worker is changed at the provider's source"),
         ),
     ] {
-        let (store, door) = open();
+        let (_, door) = open();
         assert!(door.found_one(&maker, URL, &|_| stated()).is_ok());
-        let row = store.by_key(URL).ok_or("the registered row")?;
+        let row = door.read_under(URL).ok_or("the registered row")?;
         let by = Remover::Provider("pool");
         let seen = standing(&row);
         if let Some(refusal) = refusal {
             let expected = Err(MembershipWriteRefused::NotRegistrant(refusal.to_owned()));
             assert_eq!(door.drained(by, URL, seen), expected);
             assert_eq!(door.gone(by, URL, seen), expected);
-            assert_eq!(store.by_key(URL), Some(row));
+            assert_eq!(door.read_under(URL), Some(row));
         } else {
             assert_eq!(
                 door.drained(by, URL, seen),
@@ -88,7 +88,7 @@ pub(crate) fn check_provider(
                 door.gone(by, URL, seen),
                 Ok(MembershipWriteOutcome::Removed(row.id))
             );
-            assert_eq!(store.by_key(URL), None);
+            assert_eq!(door.read_under(URL), None);
         }
     }
     Ok(())
@@ -109,9 +109,9 @@ pub(crate) fn check_health_scope(
         (UnhealthyRemovalScope::AllLocal, true, true),
     ] {
         for (maker, allowed) in [(&Registrant::Control, control), (&provider, discovered)] {
-            let (store, door) = open();
+            let (_, door) = open();
             assert!(door.found_one(maker, URL, &|_| stated()).is_ok());
-            let row = store.by_key(URL).ok_or("the registered row")?;
+            let row = door.read_under(URL).ok_or("the registered row")?;
             let by = Remover::Health(scope);
             let seen = standing(&row);
             if allowed {
@@ -123,7 +123,7 @@ pub(crate) fn check_health_scope(
                     door.gone(by, URL, seen),
                     Ok(MembershipWriteOutcome::Removed(row.id))
                 );
-                assert_eq!(store.by_key(URL), None);
+                assert_eq!(door.read_under(URL), None);
             } else {
                 assert_eq!(
                     door.drained(by, URL, seen),
@@ -133,7 +133,7 @@ pub(crate) fn check_health_scope(
                     door.gone(by, URL, seen),
                     Err(MembershipWriteRefused::OutOfScope)
                 );
-                assert_eq!(store.by_key(URL), Some(row));
+                assert_eq!(door.read_under(URL), Some(row));
             }
         }
     }
@@ -148,16 +148,16 @@ fn a_removal_leaves_the_rows_maker_as_it_was() {
 pub(crate) fn check_maker(
     open: impl FnOnce() -> (Arc<MemoryStore>, Box<dyn Rows>),
 ) -> Result<(), &'static str> {
-    let (store, door) = open();
+    let (_, door) = open();
     let maker = Registrant::provider("pool", "private/key").map_err(|_| "the source's maker")?;
     assert!(door.found_one(&maker, URL, &|_| stated()).is_ok());
-    let row = store.by_key(URL).ok_or("the registered row")?;
+    let row = door.read_under(URL).ok_or("the registered row")?;
     assert_eq!(
         door.drained(Remover::Provider("pool"), URL, standing(&row)),
         Ok(MembershipWriteOutcome::Draining(row.id))
     );
     assert_eq!(
-        store.by_key(URL),
+        door.read_under(URL),
         Some(WorkerRow {
             status: WorkerStatus::Draining,
             ..row

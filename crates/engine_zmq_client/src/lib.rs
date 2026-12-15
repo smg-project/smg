@@ -27,6 +27,7 @@
 pub mod codec;
 pub mod connector;
 mod error;
+mod load_signal;
 pub mod protocol;
 pub mod startup;
 pub mod transport;
@@ -40,13 +41,14 @@ pub mod mock_engine;
 // Crate-root shortcuts for what consumers actually build against; everything
 // else stays reachable through its own module path.
 pub use connector::{
-    Client, EngineCoreClient, EngineCoreStream, RequestStream, SglangClient, SglangStream,
+    AtSend, Client, EngineCoreClient, EngineCoreStream, RequestStream, SglangClient, SglangStream,
     TokenSpeedClient, TokenSpeedStream, TrtllmClient, TrtllmStream, ENGINE_PREFILL_TOKENS_PER_SEC,
     ENGINE_SILENCE_DEATH_TIMEOUT,
 };
 pub use error::{Error, Result};
+pub use load_signal::LoadSignal;
 pub use startup::{EngineLiveness, StartupBudget};
 pub use transport::{
     check_engine_layouts, connect_handshake, ConnectedEngine, EngineCount, EngineId,
-    ENGINE_CORE_DEAD_SENTINEL,
+    HandshakeConfig, ENGINE_CORE_DEAD_SENTINEL,
 };

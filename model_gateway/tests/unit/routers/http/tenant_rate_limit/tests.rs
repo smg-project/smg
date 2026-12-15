@@ -229,9 +229,373 @@ fn usage_that_cannot_be_read_whole_is_none() {
     );
 }
 
+/// Settlement reads the public wire fields. A private marker cannot supply counters,
+/// either directly or as JSON text hidden in a string.
+#[test]
+fn usage_reads_only_public_token_fields() {
+    let token = "$serde_json::private::RawValue";
+    let counts = r#"{"prompt_tokens": 2, "completion_tokens": 5}"#;
+    let entry = format!(r#"{{"text": "x", "meta_info": {counts}}}"#);
+    for (route, body) in [
+        ("/v1/chat/completions", json!({"usage": {token: counts}})),
+        (
+            "/v1/chat/completions",
+            json!({"usage": {"prompt_tokens": {token: "2"}, "completion_tokens": 5}}),
+        ),
+        ("/generate", json!({"meta_info": {token: counts}})),
+        ("/generate", json!([{token: entry}])),
+        ("/generate", json!({token: format!("[{entry}]")})),
+    ] {
+        assert_eq!(parse(route, body.clone()), None, "{route}: {body}");
+    }
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"usage": {token: counts, "prompt_tokens": 2, "completion_tokens": 5}}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"usage": {"prompt_tokens": 2, token: "[]", "completion_tokens": 5}}),
+        ),
+        (
+            "/generate",
+            json!({"text": {token: "no json"}, "meta_info": {"prompt_tokens": 2, "completion_tokens": 5}}),
+        ),
+    ] {
+        assert_eq!(
+            parse(route, body.clone()),
+            Some(usage(2, 5)),
+            "{route}: {body}"
+        );
+    }
+    let body = format!(r#"{{"text": "\ud800", "meta_info": {counts}}}"#);
+    assert_eq!(usage_from_body("/generate", 1, body.as_bytes()), None);
+    let mut not_utf8 = entry.into_bytes();
+    not_utf8[10] = 0xff;
+    assert_eq!(usage_from_body("/generate", 1, &not_utf8), None);
+}
+
+/// On chat, completions and Responses, an OpenAI pair with a count absent,
+/// `null`, a fraction, negative or past a `u32` gives way to the Responses
+/// pair; a whole OpenAI pair is read first.
+#[test]
+fn an_openai_pair_not_read_whole_gives_way_to_the_responses_pair() {
+    let mut usage_objects = vec![
+        json!({"completion_tokens": 3, "input_tokens": 5, "output_tokens": 2}),
+        json!({"prompt_tokens": 7, "input_tokens": 5, "output_tokens": 2}),
+    ];
+    for count in [
+        Value::Null,
+        json!(7.5),
+        json!(-7),
+        json!(u64::from(u32::MAX) + 1),
+    ] {
+        usage_objects.push(json!({
+            "prompt_tokens": count.clone(), "completion_tokens": 3, "input_tokens": 5, "output_tokens": 2,
+        }));
+        usage_objects.push(json!({
+            "prompt_tokens": 7, "completion_tokens": count, "input_tokens": 5, "output_tokens": 2,
+        }));
+    }
+    for route in ["/v1/chat/completions", "/v1/completions", "/v1/responses"] {
+        for usage_object in &usage_objects {
+            let body = json!({"usage": usage_object});
+            assert_eq!(
+                parse(route, body.clone()),
+                Some(usage(5, 2)),
+                "{route}: {body}"
+            );
+        }
+        let both = json!({"usage": {
+            "prompt_tokens": 7, "completion_tokens": 3, "input_tokens": 5, "output_tokens": 2,
+        }});
+        assert_eq!(parse(route, both), Some(usage(7, 3)), "{route}");
+    }
+}
+
+/// A count a route may leave out reads as zero where it is absent or `null`,
+/// and any other value that is not a `u32` voids the read: the completions
+/// of embeddings and classify, the cache counts of Messages and the totals
+/// of Interactions but its input, which must be there.
+#[test]
+fn a_count_left_out_or_null_reads_zero_and_any_other_voids_the_read() {
+    for (route, rest, key, read) in [
+        (
+            "/v1/embeddings",
+            json!({"prompt_tokens": 8}),
+            "completion_tokens",
+            usage(8, 0),
+        ),
+        (
+            "/v1/classify",
+            json!({"prompt_tokens": 8}),
+            "completion_tokens",
+            usage(8, 0),
+        ),
+        (
+            "/v1/messages",
+            json!({"input_tokens": 5, "output_tokens": 2}),
+            "cache_read_input_tokens",
+            usage(5, 2),
+        ),
+        (
+            "/v1/messages",
+            json!({"input_tokens": 5, "output_tokens": 2}),
+            "cache_creation_input_tokens",
+            usage(5, 2),
+        ),
+        (
+            "/v1/interactions",
+            json!({"total_input_tokens": 6}),
+            "total_output_tokens",
+            usage(6, 0),
+        ),
+        (
+            "/v1/interactions",
+            json!({"total_input_tokens": 6}),
+            "total_thought_tokens",
+            usage(6, 0),
+        ),
+        (
+            "/v1/interactions",
+            json!({"total_input_tokens": 6}),
+            "total_tool_use_tokens",
+            usage(6, 0),
+        ),
+    ] {
+        assert_eq!(
+            parse(route, json!({"usage": rest})),
+            Some(read),
+            "{route}: {key} absent"
+        );
+        for count in [
+            Value::Null,
+            json!("1"),
+            json!(1.5),
+            json!(-1),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            let read = count.is_null().then_some(read);
+            let mut usage_object = rest.clone();
+            usage_object[key] = count;
+            let body = json!({"usage": usage_object});
+            assert_eq!(parse(route, body.clone()), read, "{route}: {body}");
+        }
+    }
+    for (route, body) in [
+        ("/v1/embeddings", json!({"usage": {"prompt_tokens": null}})),
+        (
+            "/v1/interactions",
+            json!({"usage": {"total_output_tokens": 1}}),
+        ),
+        (
+            "/v1/interactions",
+            json!({"usage": {"total_input_tokens": null, "total_output_tokens": 1}}),
+        ),
+    ] {
+        assert_eq!(parse(route, body.clone()), None, "{route}: {body}");
+    }
+}
+
+/// A `/generate` answer settles by one entry or a non-empty array of them,
+/// as many to each prompt as its samples (no samples reads as one), each
+/// with both counts as `u32`s: the prompts sum, then divide by the samples,
+/// rounding up; a quotient or a completion sum past a `u32` is unreadable.
+#[test]
+fn a_generate_answer_settles_by_its_entries_and_samples() {
+    let entry = |prompt: u64, completion: u64| json!({"text": "x", "meta_info": {"prompt_tokens": prompt, "completion_tokens": completion}});
+    let most = u64::from(u32::MAX);
+    for (samples, body, read) in [
+        (0, json!([entry(2, 9), entry(4, 1)]), Some(usage(6, 10))),
+        (2, json!([entry(4, 9), entry(5, 1)]), Some(usage(5, 10))),
+        (
+            2,
+            json!([entry(most, 1), entry(most, 1)]),
+            Some(usage(u32::MAX, 2)),
+        ),
+    ] {
+        assert_eq!(
+            parse_generate(samples, body.clone()),
+            read,
+            "{samples}: {body}"
+        );
+    }
+    for meta_info in [
+        json!({"prompt_tokens": 4}),
+        json!({"prompt_tokens": 4, "completion_tokens": null}),
+        json!({"prompt_tokens": 4.0, "completion_tokens": 1}),
+        json!({"prompt_tokens": -4, "completion_tokens": 1}),
+        json!({"prompt_tokens": most + 1, "completion_tokens": 1}),
+        json!({"prompt_tokens": "4", "completion_tokens": 1}),
+        json!(null),
+        json!([4, 1]),
+    ] {
+        let body = json!([entry(2, 9), {"text": "x", "meta_info": meta_info}]);
+        assert_eq!(parse_generate(1, body.clone()), None, "{body}");
+    }
+    for body in [json!(null), json!("x"), json!(4), json!([[entry(2, 9)]])] {
+        assert_eq!(parse_generate(1, body.clone()), None, "{body}");
+    }
+}
+
+/// A repeated key keeps its last value, as in a `serde_json::Value`: in a
+/// `usage` object, in a `/generate` entry and in its `meta_info`. An answer
+/// that repeats its `usage` key reports none.
+#[test]
+fn a_repeated_key_keeps_its_last_value() {
+    for (route, body, read) in [
+        (
+            "/v1/chat/completions",
+            r#"{"usage": {"prompt_tokens": 1, "completion_tokens": 3, "prompt_tokens": 7}}"#,
+            Some(usage(7, 3)),
+        ),
+        (
+            "/v1/chat/completions",
+            r#"{"usage": {"prompt_tokens": "1", "completion_tokens": 3, "prompt_tokens": 7}}"#,
+            Some(usage(7, 3)),
+        ),
+        (
+            "/v1/chat/completions",
+            r#"{"usage": {"prompt_tokens": 7, "completion_tokens": 3, "prompt_tokens": "1"}}"#,
+            None,
+        ),
+        (
+            "/v1/messages",
+            r#"{"usage": {"input_tokens": 5, "cache_read_input_tokens": 9, "output_tokens": 2, "cache_read_input_tokens": null}}"#,
+            Some(usage(5, 2)),
+        ),
+        (
+            "/generate",
+            r#"{"meta_info": {"prompt_tokens": 1, "completion_tokens": 1}, "meta_info": {"prompt_tokens": 4, "completion_tokens": 9}}"#,
+            Some(usage(4, 9)),
+        ),
+        (
+            "/generate",
+            r#"{"meta_info": {"prompt_tokens": 1, "completion_tokens": 9, "prompt_tokens": 4}}"#,
+            Some(usage(4, 9)),
+        ),
+        (
+            "/generate",
+            r#"{"meta_info": {"prompt_tokens": 4, "completion_tokens": 9}, "meta_info": null}"#,
+            None,
+        ),
+        (
+            "/v1/chat/completions",
+            r#"{"usage": {"prompt_tokens": 7, "completion_tokens": 3}, "usage": {"prompt_tokens": 7, "completion_tokens": 3}}"#,
+            None,
+        ),
+    ] {
+        assert_eq!(
+            usage_from_body(route, 1, body.as_bytes()),
+            read,
+            "{route}: {body}"
+        );
+    }
+}
+
+/// A `/generate` answer is read whole as a `serde_json::Value` reads it: a
+/// member anywhere in it that a `Value` refuses (a number past the range of
+/// a float, a nesting past the depth bound of the parser) leaves it unread.
+/// Of the other routes, the `usage` object alone is read so.
+#[test]
+fn a_member_a_value_refuses_leaves_the_answer_unread() {
+    let counts = r#""meta_info": {"prompt_tokens": 4, "completion_tokens": 9}"#;
+    let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    for (body, read) in [
+        (
+            format!(r#"{{"text": "x", {counts}, "weight": 1e400}}"#),
+            None,
+        ),
+        (
+            r#"{"meta_info": {"prompt_tokens": 4, "completion_tokens": 9, "weight": -1e400}}"#
+                .to_string(),
+            None,
+        ),
+        (
+            format!(r#"[{{"text": "x", {counts}}}, {{"logprobs": [[0, 1e400]], {counts}}}]"#),
+            None,
+        ),
+        (format!(r#"{{"text": {}, {counts}}}"#, nested(200)), None),
+        (
+            format!(r#"{{"text": {}, {counts}}}"#, nested(100)),
+            Some(usage(4, 9)),
+        ),
+    ] {
+        assert_eq!(
+            usage_from_body("/generate", 1, body.as_bytes()),
+            read,
+            "{body}"
+        );
+    }
+    let usage_object = r#""usage": {"prompt_tokens": 4, "completion_tokens": 9}"#;
+    for (body, read) in [
+        (
+            format!(r#"{{"weight": 1e400, {usage_object}}}"#),
+            Some(usage(4, 9)),
+        ),
+        (
+            format!(r#"{{"text": {}, {usage_object}}}"#, nested(200)),
+            Some(usage(4, 9)),
+        ),
+        (
+            r#"{"usage": {"prompt_tokens": 4, "completion_tokens": 9, "weight": 1e400}}"#
+                .to_string(),
+            None,
+        ),
+    ] {
+        assert_eq!(
+            usage_from_body("/v1/chat/completions", 1, body.as_bytes()),
+            read,
+            "{body}"
+        );
+    }
+}
+
+/// Reading the usage of an answer allocates no more than scanning past it:
+/// no tree is built, of a `/generate` answer and its text, or of the `usage`
+/// object of the other routes.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn reading_an_answers_usage_builds_no_tree() {
+    use serde::de::IgnoredAny;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let text = "word ".repeat(16 << 10);
+    let meta_info = json!({"prompt_tokens": 4, "completion_tokens": 9});
+    let generate = json!({"text": text, "meta_info": meta_info}).to_string();
+    let chat = json!({
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 9, "total_tokens": 13},
+    })
+    .to_string();
+
+    for (route, body) in [("/generate", generate), ("/v1/chat/completions", chat)] {
+        let scan = bytes_allocated_during(|| {
+            serde_json::from_slice::<IgnoredAny>(body.as_bytes()).unwrap();
+        });
+        let mut read = None;
+        let allocated = bytes_allocated_during(|| {
+            read = usage_from_body(route, 1, body.as_bytes());
+        });
+        assert_eq!(read, Some(usage(4, 9)), "{route}");
+        assert!(
+            allocated <= scan,
+            "{route}: {allocated} bytes allocated against {scan} for a scan past the answer"
+        );
+    }
+}
+
 const TEN_WORDS: &str = "one two three four five six seven eight nine ten";
 
-fn request<T: serde::de::DeserializeOwned>(body: Value) -> T {
+fn request<T: de::DeserializeOwned>(body: Value) -> T {
     serde_json::from_value(body).unwrap()
 }
 
@@ -587,4 +951,134 @@ fn a_chat_estimate_charges_no_marker_of_a_part_that_is_no_text() {
             assert_eq!(chat.estimated_input_tokens(Some(&routed)), own, "{routed}");
         }
     }
+}
+
+/// A request's estimate reads the same with its routing text as without
+/// it, so a route that renders no text where no policy reads it charges
+/// the tenant the same figure.
+#[test]
+fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
+    fn same(charge: &impl TenantCharge) {
+        assert_eq!(
+            charge.estimated_input_tokens(Some(&charge.routing_text())),
+            charge.estimated_input_tokens(None)
+        );
+    }
+    same(&request::<ChatCompletionRequest>(json!({
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": TEN_WORDS},
+            {"role": "user", "content": [
+                {"type": "text", "text": TEN_WORDS},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            ]},
+        ],
+    })));
+    same(&request::<ChatCompletionRequest>(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": TEN_WORDS}],
+    })));
+    same(&request::<CompletionRequest>(
+        json!({"model": "m", "prompt": TEN_WORDS}),
+    ));
+    same(&request::<GenerateRequest>(
+        json!({"model": "m", "text": TEN_WORDS}),
+    ));
+    same(&request::<ResponsesRequest>(
+        json!({"model": "m", "input": TEN_WORDS}),
+    ));
+    same(&request::<CreateMessageRequest>(json!({
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": TEN_WORDS}],
+    })));
+}
+
+/// A call's arguments count the words of the value they parse to: a key
+/// the object repeats once, with its last value. Arguments that do not parse
+/// count their runs.
+#[test]
+fn call_arguments_count_the_words_of_the_value_they_parse_to() {
+    for arguments in [
+        r#"{"city":"Paris","days":3,"units":"metric"}"#,
+        r#"{"city":"Paris","days":3,"city":"Lyon and Nice"}"#,
+        r#"{"a":{"b":1,"b":[1,2,3]},"a":"x y"}"#,
+        r#"{"city":1,"city":"two words"}"#,
+        r#"{"x":1,"$serde_json::private::RawValue":"[1, 2]"}"#,
+        r#"[true, null, -1.5e3, "a,b", {}]"#,
+        r#""tab\tsplit""#,
+    ] {
+        let value: Value = serde_json::from_str(arguments).unwrap();
+        assert_eq!(argument_words(arguments), json_words(&value), "{arguments}");
+    }
+    // An object key and its string value are counted as written. JSON inside
+    // the string contributes its words just like any other argument string.
+    assert_eq!(
+        argument_words(r#"{"$serde_json::private::RawValue":"[1, \"two words\"]"}"#),
+        4
+    );
+    assert_eq!(
+        argument_words(r#"{"$serde_json::private::RawValue":"[1]","b":2}"#),
+        4
+    );
+    for (arguments, runs) in [
+        (r#"{"city":"Paris","days":3,"uni"#, 5),
+        (r#"{"a":1e400}"#, 2),
+        ("", 0),
+    ] {
+        assert!(
+            serde_json::from_str::<Value>(arguments).is_err(),
+            "{arguments}"
+        );
+        assert_eq!(argument_words(arguments), runs, "{arguments}");
+    }
+}
+
+#[test]
+fn call_argument_depth_counts_containers_and_leaves_strings_literal() {
+    let wrap =
+        |arrays: usize, value: &str| format!("{}{value}{}", "[".repeat(arrays), "]".repeat(arrays));
+    // At 127 actual containers the key and its single-word string count once
+    // each, even when the string itself looks like deeply nested JSON.
+    let quoted = json!({"$serde_json::private::RawValue": wrap(DEPTH_LIMIT, "0")}).to_string();
+    let under = wrap(DEPTH_LIMIT - 2, &quoted);
+    assert_eq!(json_text_words(&under).unwrap(), 2);
+    assert_eq!(argument_words(&under), 2);
+
+    // A real object at depth 128 crosses the limit. The fallback counts both
+    // occurrences of the key, whereas a parsed object would keep the last.
+    let at_limit = wrap(DEPTH_LIMIT - 1, r#"{"k":1,"k":2}"#);
+    assert!(json_text_words(&at_limit).is_err());
+    assert_eq!(argument_words(&at_limit), 4);
+}
+
+/// The words of a call's arguments are counted as the parser reads them,
+/// without the strings, lists and maps of a parsed value.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn call_arguments_are_counted_without_building_their_value() {
+    use std::hint::black_box;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let arguments = json!({
+        "path": "src/main.rs",
+        "content": "one two three four ".repeat(100),
+        "options": {"create": true, "mode": "overwrite", "tags": ["a", "b"]},
+    })
+    .to_string();
+    let parsed = bytes_allocated_during(|| {
+        black_box(serde_json::from_str::<Value>(black_box(&arguments)).unwrap());
+    });
+    let counted = bytes_allocated_during(|| {
+        black_box(argument_words(black_box(&arguments)));
+    });
+    assert!(
+        counted * 4 < parsed,
+        "{counted} bytes allocated to count against {parsed} to parse"
+    );
 }

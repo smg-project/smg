@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 pub use crate::settings::PdPairingMode;
 use crate::{
     identity::basic::MORIIO_MODE_LABEL,
+    pd::prepared_input::PAIRING_KEY_LABEL,
     worker::{RuntimeType, WorkerSpec},
 };
 
@@ -187,7 +188,7 @@ impl PdPairing {
         Self {
             runtime: spec.runtime_type,
             explicit,
-            prepared: non_empty(labels.get("sglang_prepared_key")),
+            prepared: non_empty(labels.get(PAIRING_KEY_LABEL)),
             transport,
             profile,
             version: non_empty(labels.get("version")),
@@ -198,6 +199,11 @@ impl PdPairing {
     /// The operator-set protocol, when there is one.
     pub fn explicit(&self) -> Option<&str> {
         self.explicit.as_deref()
+    }
+
+    /// The prepared-input contract the worker states, when it states one.
+    pub fn prepared(&self) -> Option<&str> {
+        self.prepared.as_deref()
     }
 
     /// The KV transport, when known.

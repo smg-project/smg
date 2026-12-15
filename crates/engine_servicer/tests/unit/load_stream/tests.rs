@@ -3,14 +3,22 @@ use std::sync::{
     Mutex, PoisonError,
 };
 
+use engine_zmq_client::LoadSignal;
 use futures::StreamExt;
 
 use super::*;
 
-/// A source of `ranks` ranks whose records are set by the test.
+/// A source of `ranks` ranks whose records are set by the test, each set
+/// told to the stream's signal as the servicer's writes are.
 struct Ranks {
     count: AtomicUsize,
     records: Mutex<Vec<Option<common::EngineLoad>>>,
+    signal: LoadSignal,
+    /// Records read, sent or not: what the stream's reads cost.
+    reads: AtomicUsize,
+    /// When rank 0's engine went silent: its record's `engine_silence_ms`
+    /// grows with the clock from there, with no write.
+    silent_since: Mutex<Option<Instant>>,
 }
 
 fn record(running: u32, waiting: u32) -> common::EngineLoad {
@@ -30,11 +38,35 @@ impl Ranks {
         Arc::new(Self {
             count: AtomicUsize::new(records.len()),
             records: Mutex::new(records),
+            signal: LoadSignal::default(),
+            reads: AtomicUsize::new(0),
+            silent_since: Mutex::new(None),
         })
     }
 
+    /// Rank `rank`'s record is `record` now, and the signal says so.
     fn set(&self, rank: usize, record: Option<common::EngineLoad>) {
+        self.set_quietly(rank, record);
+        self.signal.bump();
+    }
+
+    /// Rank `rank`'s record is `record` now, with no write told: a figure
+    /// that moved with time alone.
+    fn set_quietly(&self, rank: usize, record: Option<common::EngineLoad>) {
         self.records.lock().unwrap_or_else(PoisonError::into_inner)[rank] = record;
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// The records-only stream over these ranks at `cadence`.
+    fn stream(self: &Arc<Self>, cadence: Cadence) -> BoxStream<common::KvEventBatch> {
+        load_records(
+            Arc::clone(self) as Arc<dyn RankedLoads>,
+            Some(self.signal.clone()),
+            cadence,
+        )
     }
 }
 
@@ -44,16 +76,42 @@ impl RankedLoads for Ranks {
     }
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        records.get(usize::try_from(rank).ok()?).cloned().flatten()
+        let mut record = records
+            .get(usize::try_from(rank).ok()?)
+            .cloned()
+            .flatten()?;
+        if rank == 0 {
+            if let Some(since) = *self
+                .silent_since
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+            {
+                let silence = Instant::now().saturating_duration_since(since).as_millis();
+                record.engine_silence_ms = Some(u32::try_from(silence).unwrap_or(u32::MAX));
+            }
+        }
+        Some(record)
     }
 }
 
+/// The cadence of the tests written against the 100 ms tick, scaled down:
+/// a read at most every 10 ms, the tick's old period.
 fn cadence() -> Cadence {
     Cadence {
+        min_gap: Duration::from_millis(10),
         load_tick: Duration::from_millis(10),
         heartbeat_interval: Duration::from_millis(100),
         heartbeat_backoff: Duration::from_millis(300),
+    }
+}
+
+/// A rank at rest: no throughput in its window, no engine silence.
+fn idle(running: u32) -> common::EngineLoad {
+    common::EngineLoad {
+        gen_throughput: 0.0,
+        ..record(running, 0)
     }
 }
 
@@ -92,7 +150,7 @@ async fn every_rank_reports_at_once_then_on_change_and_heartbeat() {
         Some(record(2, 0)),
         Some(record(3, 0)),
     ]);
-    let mut stream = load_records(Arc::clone(&ranks) as Arc<dyn RankedLoads>, cadence());
+    let mut stream = ranks.stream(cadence());
 
     // The first tick: one batch per rank, numbered 0, load_only, with the
     // telemetry, samples counted per stream.
@@ -156,7 +214,7 @@ async fn every_rank_reports_at_once_then_on_change_and_heartbeat() {
 #[tokio::test(start_paused = true)]
 async fn a_rank_without_a_record_is_skipped_and_the_count_may_grow() {
     let ranks = Ranks::new(vec![Some(record(1, 0)), None]);
-    let mut stream = load_records(Arc::clone(&ranks) as Arc<dyn RankedLoads>, cadence());
+    let mut stream = ranks.stream(cadence());
     let first = read(&mut stream).await;
     assert_eq!(rank_of(&first), 0);
     let quiet = read_for(&mut stream, Duration::from_millis(40)).await;
@@ -176,19 +234,242 @@ async fn a_rank_without_a_record_is_skipped_and_the_count_may_grow() {
 #[tokio::test(start_paused = true)]
 async fn the_stream_ends_with_the_servicer() {
     let ranks = Ranks::new(vec![Some(record(1, 0))]);
-    let mut stream = load_records(Arc::clone(&ranks) as Arc<dyn RankedLoads>, cadence());
+    let mut stream = ranks.stream(cadence());
     read(&mut stream).await;
+    // The state's end bumps the signal (`EngineLink`'s drop): the stream
+    // reads at once, finds no ranks and ends.
+    let gone_at = Instant::now();
     ranks.count.store(0, Ordering::Relaxed);
+    ranks.signal.bump();
     let end = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
         .expect("the stream ends in time");
     assert!(end.is_none(), "the stream ends once the state is gone");
+    assert!(
+        gone_at.elapsed() <= cadence().min_gap,
+        "it ends within a gap: {:?}",
+        gone_at.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_with_no_signal_is_read_every_load_tick() {
+    let ranks = Ranks::new(vec![Some(idle(1))]);
+    let mut stream = load_records(
+        Arc::clone(&ranks) as Arc<dyn RankedLoads>,
+        None,
+        production(),
+    );
+    read(&mut stream).await;
+    let start = Instant::now();
+    ranks.set_quietly(0, Some(idle(2)));
+    let change = read(&mut stream).await;
+    assert_eq!(change.load.as_ref().expect("a record").running_requests, 2);
+    assert_eq!(start.elapsed(), production().load_tick);
 }
 
 #[test]
 fn the_default_cadence_is_the_relays() {
     let cadence = Cadence::default();
+    assert_eq!(cadence.min_gap, DEFAULT_MIN_GAP);
     assert_eq!(cadence.load_tick, DEFAULT_LOAD_TICK);
     assert_eq!(cadence.heartbeat_interval, DEFAULT_HEARTBEAT_INTERVAL);
     assert_eq!(cadence.heartbeat_backoff, DEFAULT_HEARTBEAT_BACKOFF);
+}
+
+/// The production cadence: a read at most every 20 ms, a throughput re-read
+/// every 100 ms, heartbeats at 1 s backing off to 5 s.
+fn production() -> Cadence {
+    Cadence::default()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_goes_out_when_it_is_written_not_at_a_tick() {
+    let ranks = Ranks::new(vec![Some(idle(1)), Some(idle(1))]);
+    let mut stream = ranks.stream(production());
+    read(&mut stream).await;
+    read(&mut stream).await;
+    // Idle for a while, then rank 1 moves at an instant no tick of 100 ms
+    // would have read at (time is paused: instants are exact).
+    let quiet = read_for(&mut stream, Duration::from_millis(437)).await;
+    assert!(quiet.is_empty(), "nothing moved: {quiet:?}");
+    let written_at = Instant::now();
+    ranks.set(1, Some(idle(2)));
+    let change = read(&mut stream).await;
+    assert_eq!(rank_of(&change), 1);
+    assert_eq!(change.load.as_ref().expect("a record").running_requests, 2);
+    assert_eq!(
+        written_at.elapsed(),
+        Duration::ZERO,
+        "a write after a quiet gap is read at once"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_writes_is_one_read_per_gap_and_its_last_figures_go_out() {
+    let ranks = Ranks::new(vec![Some(idle(0))]);
+    let mut stream = ranks.stream(production());
+    read(&mut stream).await;
+    let reads_before = ranks.reads();
+    // A busy rank: a write every millisecond for 100 ms (a token per
+    // request per step, many requests), each moving the record.
+    let writer = {
+        let ranks = Arc::clone(&ranks);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the writer is joined below, before the test ends"
+        )]
+        tokio::spawn(async move {
+            for running in 1..=100 {
+                ranks.set(0, Some(idle(running)));
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let sent = read_for(&mut stream, Duration::from_millis(130)).await;
+    writer.await.expect("the writer ran");
+    let gap = production().min_gap;
+    let window = Duration::from_millis(130);
+    let most = usize::try_from(window.as_millis() / gap.as_millis()).expect("small") + 1;
+    assert!(
+        (2..=most).contains(&sent.len()),
+        "100 writes, at most one record per {gap:?}: {} records",
+        sent.len()
+    );
+    assert!(
+        ranks.reads() - reads_before <= most,
+        "one read per gap however many writes it holds: {} reads",
+        ranks.reads() - reads_before
+    );
+    let last = sent
+        .last()
+        .expect("a record")
+        .load
+        .as_ref()
+        .expect("a record");
+    assert_eq!(
+        last.running_requests, 100,
+        "the burst's last figures go out"
+    );
+    let samples: Vec<u64> = sent
+        .iter()
+        .map(|batch| batch.load.as_ref().expect("a record").sample)
+        .collect();
+    assert!(samples.windows(2).all(|pair| pair[1] == pair[0] + 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_rank_heartbeats_on_the_same_cadence_and_is_read_only_then() {
+    let ranks = Ranks::new(vec![Some(idle(0))]);
+    let mut stream = ranks.stream(production());
+    let start = Instant::now();
+    read(&mut stream).await;
+    let reads_before = ranks.reads();
+    // Nothing writes for a minute: heartbeats at 1 s and 2 s, then every
+    // 5 s after two unchanged ones, each read at the instant it is due.
+    let mut beats = Vec::new();
+    while start.elapsed() < Duration::from_secs(60) {
+        let beat = read(&mut stream).await;
+        assert_eq!(beat.load.as_ref().expect("a record").running_requests, 0);
+        beats.push(start.elapsed());
+    }
+    let expected: Vec<Duration> = [1, 2]
+        .into_iter()
+        .chain((1..=12).map(|beat| 2 + 5 * beat))
+        .map(Duration::from_secs)
+        .collect();
+    assert_eq!(beats, expected, "the heartbeat cadence is the tick's");
+    assert_eq!(
+        ranks.reads() - reads_before,
+        beats.len(),
+        "a rank at rest is read at its heartbeats alone, never in between"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_growing_engine_silence_goes_out_at_each_whole_second_with_no_write() {
+    let ranks = Ranks::new(vec![Some(idle(1))]);
+    // Heartbeats far off, so what goes out is the silence alone.
+    let cadence = Cadence {
+        heartbeat_interval: Duration::from_secs(30),
+        heartbeat_backoff: Duration::from_secs(30),
+        ..production()
+    };
+    let mut stream = ranks.stream(cadence);
+    read(&mut stream).await;
+    let quiet = read_for(&mut stream, Duration::from_millis(500)).await;
+    assert!(quiet.is_empty(), "nothing moved: {quiet:?}");
+    // A request went in and the engine said nothing since: the dispatch is a
+    // write, the silence that follows is time alone.
+    let silent_from = Instant::now();
+    *ranks
+        .silent_since
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(silent_from);
+    ranks.signal.bump();
+    let dispatched = read(&mut stream).await;
+    assert_eq!(
+        dispatched
+            .load
+            .as_ref()
+            .expect("a record")
+            .engine_silence_ms,
+        Some(0)
+    );
+    let reads_before = ranks.reads();
+    for second in 1..=3_u32 {
+        let batch = read(&mut stream).await;
+        let silence = batch
+            .load
+            .as_ref()
+            .expect("a record")
+            .engine_silence_ms
+            .expect("a silence");
+        assert_eq!(silence, second * 1_000, "out the instant it is crossed");
+        assert_eq!(silent_from.elapsed(), Duration::from_secs(second.into()));
+    }
+    assert_eq!(
+        ranks.reads() - reads_before,
+        3,
+        "a silence is read at the seconds it crosses, not polled"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_throughput_in_its_window_is_read_again_every_load_tick() {
+    // A rank that just streamed: its generation throughput decays as the
+    // window slides, with no write.
+    let ranks = Ranks::new(vec![Some(record(0, 0))]);
+    let mut stream = ranks.stream(production());
+    read(&mut stream).await;
+    let start = Instant::now();
+    ranks.set_quietly(
+        0,
+        Some(common::EngineLoad {
+            gen_throughput: 400.0,
+            ..record(0, 0)
+        }),
+    );
+    let decayed = read(&mut stream).await;
+    assert_eq!(
+        decayed.load.as_ref().expect("a record").gen_throughput,
+        400.0
+    );
+    assert_eq!(start.elapsed(), production().load_tick, "read at the tick");
+    // Once the window is empty, the rank is at rest: its next read is its
+    // heartbeat, a second after its last record.
+    ranks.set_quietly(0, Some(idle(0)));
+    let emptied = read(&mut stream).await;
+    assert_eq!(emptied.load.as_ref().expect("a record").gen_throughput, 0.0);
+    let reads_before = ranks.reads();
+    let heartbeat = read(&mut stream).await;
+    assert_eq!(
+        heartbeat.load.as_ref().expect("a record").gen_throughput,
+        0.0
+    );
+    assert_eq!(
+        ranks.reads() - reads_before,
+        1,
+        "nothing in motion: the heartbeat is the only read"
+    );
 }

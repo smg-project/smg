@@ -13,7 +13,8 @@ use smg_worker::{
 use super::*;
 use crate::{
     document::spec::{
-        Assignment, Capacity, FilterSpec, FilterStage, HasRoomParams, PickSpec, PolicySpec,
+        Assignment, BoundedLoadParams, Capacity, ConsistentHashParams, FilterSpec, FilterStage,
+        HasRoomParams, PickSpec, PolicySpec, ProfileSpec, ScoreStage,
     },
     engine::{
         decision::Decision,
@@ -23,13 +24,28 @@ use crate::{
     },
 };
 
+mod carrying;
 mod claims;
 mod conversion;
+mod counted;
 mod draws;
+mod kinds;
+mod retries;
 mod standing_rows;
+mod taken_up;
 mod turns;
 
 const MODEL: &str = "model-a";
+
+/// What the crate's cases read of a thread's kept rows.
+#[cfg(feature = "in-process")]
+impl KeptRows {
+    /// The rows as the last write left them: a case reads what a decision
+    /// wrote.
+    pub(crate) fn rows(&self) -> &[Candidate] {
+        &self.rows
+    }
+}
 
 fn url(at: usize) -> String {
     format!("http://worker-{at}:8000")
@@ -48,6 +64,14 @@ fn applied_of(mut document: PolicySpec) -> AppliedSpec {
 
 fn applied(preset: &str) -> AppliedSpec {
     applied_of(PolicySpec::preset(preset).expect("a built-in preset"))
+}
+
+/// Whether a decision under `spec` may write its rows at rest, by the
+/// engine's word for the binding a request of [`MODEL`] takes
+/// ([`Engine::rows_stand_under`]): the document's own word where it
+/// stands whole.
+fn stands_of(spec: &AppliedSpec) -> bool {
+    spec.engine().rows_stand_under(&single(), || false)
 }
 
 /// A snapshot that holds one report a worker of `queued`, by position:
@@ -218,6 +242,45 @@ fn a_record_states_what_its_worker_object_says_at_the_decision() {
     assert_eq!(written[2].in_flight, 1);
 }
 
+/// The `manual` preset's picker leaves the placement to its binding's
+/// sessions rule, and the stock rule assigns at random: no stage reads a
+/// count, and the document's rows are written with no read of a worker
+/// object. A rule that places a key by the fewest requests or the fewest
+/// keys reads every object. So does `delegate`, and so does a binding
+/// that states no rule: with no stage to delegate to, such a profile's
+/// request is placed by the fewest requests in flight.
+#[test]
+fn the_manual_preset_rests_its_rows_under_a_rule_that_assigns_at_random() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    // What the object alone knows.
+    workers[1].increment_load();
+    let mut rows = Vec::new();
+    let mut read = |document: PolicySpec| {
+        let spec = applied_of(document);
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        written[1].in_flight
+    };
+    let manual = || PolicySpec::preset("manual").expect("a built-in preset");
+    assert_eq!(read(manual()), 0, "a random rule: no count is read");
+    let counting = [
+        Assignment::MinLoad,
+        Assignment::MinGroup,
+        Assignment::Delegate,
+    ];
+    for assignment in counting {
+        let mut document = manual();
+        document.rule_mut(0).expect("the preset's rule").assignment = assignment;
+        assert_eq!(read(document), 1, "{assignment:?}: the count is read");
+    }
+    let mut document = manual();
+    document.set_rule(0, None);
+    assert_eq!(read(document), 1, "no rule: the count is read");
+}
+
 /// Under a document no stage of which reads a count, a list whose every
 /// worker publishes available is written with no read of a worker object.
 /// A veto on one worker is read by the next decision of every list that
@@ -237,7 +300,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     let mut rows = Vec::new();
     let mut read = |at: usize| {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pools[at].stands(lists[at], word));
+            .rested_where(stands_of(&spec), |word| pools[at].stands(lists[at], word));
         let (written, _) = pools[at].write(lists[at], &live, &mut rows);
         let routable = written.iter().filter(|row| row.health.routable());
         let in_flight = written.iter().map(|row| row.in_flight);
@@ -265,7 +328,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     let pool = PoolRecords::new(&mixed, &spec, &clock);
     for _ in 0..2 {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&mixed, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&mixed, word));
         let (written, _) = pool.write(&mixed, &live, &mut rows);
         assert_eq!(written[0].in_flight, 1);
     }
@@ -276,17 +339,144 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     for profile in keyed.profiles.values_mut() {
         profile.pick = PickSpec::from("round-robin");
     }
-    for binding in &mut keyed.bindings {
-        let rule = binding.sessions.as_mut().expect("the preset's rule");
-        rule.assignment = Assignment::MinLoad;
-    }
+    keyed.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinLoad;
     for spec in [applied("least_load"), applied_of(keyed)] {
         let pool = PoolRecords::new(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
         let (written, _) = pool.write(&workers, &live, &mut rows);
         assert_eq!(written[2].in_flight, 1);
     }
+}
+
+/// Each preset whose picker reads no count leaves its document's rows to
+/// be written with no read of a worker object: `round_robin`, `random`
+/// and `passthrough`, whose picker takes the first rows its test keeps
+/// and reads no count of one. A document with no scorer whose picker
+/// reads the count reads every object: the engine holds the pickers that
+/// read none by name, and `count-first` is not among them. So does
+/// `power_of_two`, whose scorer reads the count.
+#[test]
+fn a_document_whose_picker_reads_no_count_rests_its_rows() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    // What the object alone knows.
+    workers[1].increment_load();
+    let mut rows = Vec::new();
+    let mut read = |spec: AppliedSpec| {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        written[1].in_flight
+    };
+    for preset in ["round_robin", "random", "passthrough"] {
+        assert_eq!(read(applied(preset)), 0, "{preset}: no count is read");
+    }
+    // The stock `random` profile under a picker that reads the count.
+    let mut document = PolicySpec::preset("random").expect("a built-in preset");
+    let profile = document.profiles.get_mut("random").expect("its profile");
+    profile.pick = "count-first".into();
+    let count = read(applied_of(document));
+    assert_eq!(count, 1, "count-first: it reads the count");
+    let count = read(applied("power_of_two"));
+    assert_eq!(count, 1, "its scorer reads the count");
+}
+
+/// The hash ring with no load bound orders the rows by its walk from the
+/// request's key, and the picker of the best score draws among equal
+/// ones: neither reads a count. So `consistent_hashing` leaves its
+/// document's rows to be written with no read of a worker object, and so
+/// does the ring keyed by a prompt's first tokens. The ring bounded by
+/// load reads every survivor's requests in flight: `prefix_hash` reads
+/// every object, and so does the plain ring once its spec states a
+/// bound. So does a ring beside a second scorer, and a ring under a
+/// picker that compares counts: the engine holds what reads no count by
+/// name.
+#[test]
+fn the_hash_ring_with_no_load_bound_rests_its_rows() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    // What the object alone knows.
+    workers[1].increment_load();
+    let mut rows = Vec::new();
+    let mut read = |spec: AppliedSpec| {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        written[1].in_flight
+    };
+    // The preset `name` with its profile's stages rewritten.
+    let staged = |name: &str, restage: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = PolicySpec::preset(name).expect("a built-in preset");
+        restage(document.profiles.get_mut(name).expect("its profile"));
+        applied_of(document)
+    };
+    let ring = |prefix_tokens, bounded_load| {
+        let ring = ConsistentHashParams {
+            prefix_tokens,
+            bounded_load,
+            ..ConsistentHashParams::default()
+        };
+        ScoreStage::ConsistentHash(ring).into()
+    };
+    assert_eq!(read(applied("consistent_hashing")), 0, "no count is read");
+    let by_prefix = staged("prefix_hash", &|profile| {
+        profile.score = vec![ring(Some(256), None)];
+    });
+    assert_eq!(read(by_prefix), 0, "keyed by a prefix: no count is read");
+    assert_eq!(read(applied("prefix_hash")), 1, "its bound reads the count");
+    let bounded = staged("consistent_hashing", &|profile| {
+        profile.score = vec![ring(None, Some(BoundedLoadParams::default()))];
+    });
+    assert_eq!(read(bounded), 1, "a bound reads the count");
+    let beside = staged("consistent_hashing", &|profile| {
+        profile.score = vec![ring(None, None), "least-requests".into()];
+    });
+    assert_eq!(read(beside), 1, "a second scorer reads the count");
+    let by_count = staged("consistent_hashing", &|profile| {
+        profile.score = vec![ring(None, None)];
+        profile.pick = "count-first".into();
+    });
+    assert_eq!(read(by_count), 1, "count-first: it reads the count");
+}
+
+/// `bucket` leads a prefill by its own book of the tokens it booked and
+/// scores the rows of every other request alike, and the picker of the
+/// best score draws among equal ones: neither reads a count. So `bucket`
+/// leaves its document's rows to be written with no read of a worker
+/// object, a single request's too. A second scorer beside it reads every
+/// object, and so does a picker that compares counts under it.
+#[test]
+fn bucket_rests_its_rows() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    // What the object alone knows.
+    workers[1].increment_load();
+    let mut rows = Vec::new();
+    let mut read = |spec: AppliedSpec| {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        written[1].in_flight
+    };
+    // The preset with its profile's stages rewritten.
+    let staged = |restage: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = PolicySpec::preset("bucket").expect("a built-in preset");
+        restage(document.profiles.get_mut("bucket").expect("its profile"));
+        applied_of(document)
+    };
+    assert_eq!(read(applied("bucket")), 0, "no count is read");
+    let beside = staged(&|profile| {
+        profile.score.push("least-requests".into());
+    });
+    assert_eq!(read(beside), 1, "a second scorer reads the count");
+    let by_count = staged(&|profile| {
+        profile.pick = "count-first".into();
+    });
+    assert_eq!(read(by_count), 1, "count-first: it reads the count");
 }
 
 #[test]
@@ -355,14 +545,10 @@ fn a_session_count_is_read_only_for_a_document_that_reads_it() {
     // A sessions rule that places a new key on the worker with the fewest
     // sessions reads the count of keys on each worker.
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rules = 0;
-    for binding in &mut document.bindings {
-        if let Some(rule) = &mut binding.sessions {
-            rule.assignment = Assignment::MinGroup;
-            rules += 1;
-        }
-    }
-    assert!(rules > 0, "the manual preset states a sessions rule");
+    let rule = document
+        .rule_mut(0)
+        .expect("the manual preset states a sessions rule");
+    rule.assignment = Assignment::MinGroup;
     let grouped = applied_of(document);
     assert!(grouped.engine().needs().active_sessions);
     let pool = PoolRecords::new(&workers, &grouped, &clock);
@@ -584,6 +770,67 @@ fn each_record_states_its_engines_place_among_the_lists_engines() {
     let (written, _) = pool.write(&ranked, &live, &mut rows);
     assert_eq!(places(written), stated);
     assert_eq!(pool.conversions(), 1);
+}
+
+/// A rank of the data-parallel engine at `engine`, registered at its own
+/// address `at`.
+fn rank_of(engine: &str, rank: usize, at: usize) -> Arc<dyn Worker> {
+    Arc::new(
+        <BasicWorkerBuilder>::from_spec(WorkerSpec {
+            dp_base_url: Some(format!("grpc://{engine}:9000")),
+            dp_rank: Some(rank),
+            dp_size: Some(4),
+            ..WorkerSpec::new(format!("grpc://{engine}:9000@{at}"))
+        })
+        .health_config(no_health_check())
+        .build(),
+    )
+}
+
+/// Each record's engine place, then the positions engine after engine and
+/// each engine's end, as a list of `workers` builds them.
+fn engines_listed(workers: &[Arc<dyn Worker>]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let pool = PoolRecords::new(workers, &applied("least_load"), &DecisionClock::new());
+    let places = pool.fixed().iter().map(|row| row.engine).collect();
+    (places, pool.engine_rows.to_vec(), pool.engine_ends.to_vec())
+}
+
+#[test]
+fn engines_stand_in_the_order_of_their_first_rows_and_ranks_in_rank_order() {
+    assert_eq!(engines_listed(&fleet(3)), (vec![0, 1, 2], vec![], vec![]));
+
+    let interleaved = [
+        rank_of("b", 1, 0),
+        rank_of("a", 2, 1),
+        rank_of("b", 0, 2),
+        rank_of("a", 0, 3),
+        rank_of("a", 1, 4),
+    ];
+    let listed = (vec![0, 1, 0, 1, 1], vec![2, 0, 3, 4, 1], vec![2, 5]);
+    assert_eq!(engines_listed(&interleaved), listed);
+
+    // Ranks stated twice keep their listing order.
+    let repeated = [
+        rank_of("a", 1, 0),
+        rank_of("a", 0, 1),
+        rank_of("a", 1, 2),
+        rank_of("a", 0, 3),
+    ];
+    let listed = (vec![0; 4], vec![1, 3, 0, 2], vec![4]);
+    assert_eq!(engines_listed(&repeated), listed);
+
+    let mixed = [
+        ready_worker(&url(0), MODEL),
+        rank_of("a", 1, 1),
+        ready_worker(&url(2), MODEL),
+        rank_of("a", 0, 3),
+        rank_of("b", 0, 4),
+        ready_worker(&url(5), MODEL),
+        rank_of("b", 1, 6),
+    ];
+    let places = vec![0, 1, 2, 1, 3, 4, 3];
+    let listed = (places, vec![0, 3, 1, 2, 4, 6, 5], vec![1, 3, 4, 6, 7]);
+    assert_eq!(engines_listed(&mixed), listed);
 }
 
 #[test]
@@ -916,4 +1163,57 @@ fn two_ranks_are_each_aged_from_their_own_sample() {
         ages_at(second_at + Duration::from_millis(5), reports),
         [Some(25), Some(5)]
     );
+}
+
+/// A list's records answer a demand that every worker of the list meets
+/// by the list's own entry, with no walk of its rows
+/// ([`PoolRecords::all_meet`]). Of three workers two state a window, the
+/// narrower of 4,096 tokens: an input of that size is met by every one,
+/// as the walk answers too, and a token more is not. The workers state
+/// two runtimes, so the entry answers for no runtime, and the walk judges
+/// each row: it keeps the two that state the number. A list that states
+/// nothing meets a demand for no fact, and none for a runtime.
+#[test]
+fn a_lists_records_answer_a_demand_every_worker_meets_with_no_walk() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let mut stated = [(7, 8_192), (7, 4_096), (8, 0)].into_iter();
+    let pool = PoolRecords::with_fixed_facts(&fleet(3), &spec, &clock, |_| {
+        let (runtime, window) = stated.next().expect("three workers");
+        FixedFacts {
+            demands: DemandFacts {
+                runtime,
+                window,
+                ..DemandFacts::default()
+            },
+            ..FixedFacts::default()
+        }
+    });
+    let none = Demands::default();
+    let mut kept = Vec::new();
+    let fits = Demands {
+        input_window: 4_096,
+        ..none
+    };
+    assert!(pool.all_meet(fits), "the narrowest window stated");
+    assert_eq!(pool.meeting(fits, None, &mut kept), None);
+
+    let over = Demands {
+        input_window: 4_097,
+        ..none
+    };
+    assert!(!pool.all_meet(over));
+    let unmet = pool.meeting(over, None, &mut kept);
+    assert_eq!((unmet, &kept[..]), (Some(UnmetDemand::Window), &[0, 2][..]));
+
+    let stays = Demands { runtime: 7, ..none };
+    assert!(!pool.all_meet(stays), "two runtimes: the entry states none");
+    let unmet = pool.meeting(stays, None, &mut kept);
+    assert_eq!(
+        (unmet, &kept[..]),
+        (Some(UnmetDemand::Runtime), &[0, 1][..])
+    );
+
+    let plain = PoolRecords::new(&fleet(2), &spec, &clock);
+    assert!(plain.all_meet(fits) && !plain.all_meet(stays));
 }

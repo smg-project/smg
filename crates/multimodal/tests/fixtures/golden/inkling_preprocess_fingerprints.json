@@ -75,7 +75,7 @@
       "feature_token_counts": [
         8
       ],
-      "fnv1a_f32": "805b484186624851",
+      "fnv1a_f32": "8d27540d5d626cfd",
       "height": 4,
       "name": "seeded_6x4_patch2",
       "patch_size": 2,
@@ -97,7 +97,7 @@
       "feature_token_counts": [
         12
       ],
-      "fnv1a_f32": "1230b211e8ebc9d9",
+      "fnv1a_f32": "8a8db5cf41260941",
       "height": 7,
       "name": "seeded_10x7_patch3",
       "patch_size": 3,

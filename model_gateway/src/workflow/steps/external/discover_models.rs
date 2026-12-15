@@ -15,7 +15,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 use crate::{
     admin::worker_service::{control_character_refusal, logged_strings},
     routers::provider_support,
-    server::http_client_builder,
+    server::worker_client_builder,
     workflow::data::WorkerWorkflowData,
 };
 
@@ -25,7 +25,7 @@ use crate::{
     reason = "Lazy static initialization — reqwest::Client::build() only fails on TLS backend misconfiguration which is unrecoverable"
 )]
 static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
-    http_client_builder()
+    worker_client_builder()
         .timeout(Duration::from_secs(30))
         .build()
         .expect("Failed to create HTTP client")

@@ -1,5 +1,6 @@
 //! What a registration or removal workflow's steps do, done on the registry's
-//! events for a worker with no workflow here: one imported from a mesh peer.
+//! events for a worker with no workflow here: one imported from a mesh peer,
+//! or one a controller's worker list told (`--grand-central-address`).
 
 use std::sync::Arc;
 
@@ -33,16 +34,13 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
             let Some(context) = app_context.upgrade() else {
                 break;
             };
-            // The removal workflow's step drops the encode connections pooled
-            // to its worker's URL; a worker a peer's tombstone took ran none.
-            // A URL a worker stands under again by the time this event is read
-            // keeps its pool, the connections dialled before the removal
-            // included. A removal lost in a lag keeps its pool: the walk below
-            // cannot name the URLs that left.
+            // A peer's tombstone skips the removal workflow. Use its cleanup
+            // check here too, since the dial URL may have been registered again.
+            // The walk after a lag cannot name removed URLs to close their pools.
             if let Some(WorkerEvent::Removed { worker, .. }) = &event {
                 RemoveFromPolicyRegistryStep::forget_encode_pool_if_unserved(
                     &context.worker_registry,
-                    worker.url(),
+                    worker.base_url(),
                 );
             }
             match event {
@@ -84,8 +82,17 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
     });
 }
 
-/// Submits the tokenizer job a local registration's step would. A worker of
-/// local origin is left to that step, which runs right after its event.
+/// Whether no workflow here registered the worker: a mesh peer's import, and
+/// every worker of a gateway under a controller, whose list alone writes the
+/// registry.
+fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
+    context.follows_controller()
+        || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
+}
+
+/// Submits the tokenizer job a local registration's step would, for a worker
+/// no workflow registered here. Any other worker is left to that step, which
+/// runs right after its event.
 async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
@@ -93,7 +100,7 @@ async fn load_tokenizer_of_import(
 ) {
     let model_id = worker.model_id();
     if !worker.connection_mode().uses_grpc_pipeline()
-        || context.worker_registry.origin_of(worker_id) != Some(WorkerOrigin::Mesh)
+        || !registered_by_no_workflow(context, worker_id)
         || context.tokenizer_registry.contains(model_id)
     {
         return;

@@ -24,12 +24,12 @@
 //! is a type error there, refused by the deserializer before this validation
 //! runs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use validator::ValidationError;
 
 use crate::{
-    common::{invalid, json_type_name},
+    common::{invalid, json_type_name, validate_stop_sequence_len},
     messages::{
         CreateMessageRequest, InputContent, InputContentBlock, InputMessage, MessageThread,
         MessagesBetas, Role, ThinkingConfig, Tool,
@@ -343,7 +343,14 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                 pending_at = turn.at;
             }
             Role::User => {
-                let mut answered: HashSet<&str> = HashSet::new();
+                // Each pending id and whether a result answered it: one probe
+                // a result, however many calls the turn before holds. `open`
+                // counts the ids no result answered yet.
+                #[cfg(test)]
+                count_pending_ids_read(pending.len());
+                let mut answered: HashMap<&str, bool> =
+                    pending.iter().map(|id| (*id, false)).collect();
+                let mut open = answered.len();
                 for (index, message) in &turn.messages {
                     let InputContent::Blocks(blocks) = &message.content else {
                         continue;
@@ -353,7 +360,9 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                             continue;
                         };
                         let id = result.tool_use_id.as_str();
-                        if !pending.contains(&id) {
+                        #[cfg(test)]
+                        count_pending_ids_read(1);
+                        let Some(done) = answered.get_mut(id) else {
                             return Err(invalid(
                                 "unexpected_tool_use_id",
                                 format!(
@@ -363,8 +372,8 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                                      message."
                                 ),
                             ));
-                        }
-                        if !answered.insert(id) {
+                        };
+                        if std::mem::replace(done, true) {
                             return Err(invalid(
                                 "duplicate_tool_result",
                                 format!(
@@ -373,14 +382,15 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                                 ),
                             ));
                         }
+                        open -= 1;
                     }
                 }
-                let missing: Vec<&str> = pending
-                    .iter()
-                    .copied()
-                    .filter(|id| !answered.contains(id))
-                    .collect();
-                if !missing.is_empty() {
+                if open != 0 {
+                    let missing: Vec<&str> = pending
+                        .iter()
+                        .copied()
+                        .filter(|id| answered.get(id) == Some(&false))
+                        .collect();
                     return Err(unanswered(pending_at, &missing));
                 }
                 pending.clear();
@@ -394,19 +404,53 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
     }
 }
 
-/// A stop sequence is matched against generated text, so it needs text.
+#[cfg(test)]
+thread_local! {
+    /// The pending call ids this thread's pairing rule read to index them
+    /// and to place tool results: the work a unit test counts, with the
+    /// harness running each test on a thread of its own.
+    static PENDING_IDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `ids` pending call ids read on this thread.
+#[cfg(test)]
+fn count_pending_ids_read(ids: usize) {
+    PENDING_IDS_READ.with(|count| count.set(count.get() + ids as u64));
+}
+
+/// The pending call ids this thread's pairing rule read so far.
+#[cfg(test)]
+fn pending_ids_read() -> u64 {
+    PENDING_IDS_READ.with(std::cell::Cell::get)
+}
+
+/// The most stop sequences a Messages request takes.
+const MAX_STOP_SEQUENCES: usize = 64;
+
+/// A stop sequence is matched against generated text, so it needs text; the
+/// stop matcher of a request holds every one, so their count and the length
+/// of each are bounded.
 fn validate_stop_sequences(sequences: Option<&[String]>) -> Result<(), ValidationError> {
-    if sequences
-        .unwrap_or_default()
-        .iter()
-        .any(|sequence| sequence.trim().is_empty())
-    {
+    let sequences = sequences.unwrap_or_default();
+    if sequences.len() > MAX_STOP_SEQUENCES {
+        return Err(invalid(
+            "too_many_stop_sequences",
+            format!(
+                "stop_sequences: at most {MAX_STOP_SEQUENCES} stop sequences are allowed, but \
+                 the request has {}",
+                sequences.len()
+            ),
+        ));
+    }
+    if sequences.iter().any(|sequence| sequence.trim().is_empty()) {
         return Err(invalid(
             "invalid_stop_sequence",
             "stop_sequences: each stop sequence must contain non-whitespace".to_owned(),
         ));
     }
-    Ok(())
+    sequences
+        .iter()
+        .try_for_each(|sequence| validate_stop_sequence_len("stop_sequences", sequence))
 }
 
 fn tool_name(tool: &Tool) -> Option<&str> {
@@ -756,6 +800,59 @@ mod tests {
         );
     }
 
+    /// A call id that stands twice among the calls of one turn is one id to
+    /// answer: one result answers both blocks, a second result for it is
+    /// refused as answered twice, and with no result the turn is refused
+    /// naming the id once for each block.
+    #[test]
+    fn a_call_id_that_stands_twice_in_a_turn_is_one_id_to_answer() {
+        accepted(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a")]}
+        ]}));
+        let again = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a"), tool_result("toolu_a")]}
+        ]}));
+        assert!(
+            again.contains("messages.2.content.1: `tool_result` blocks must each answer a different `tool_use_id`: toolu_a is answered twice."),
+            "{again}"
+        );
+        let open = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "user", "content": [tool_result("toolu_b")]}
+        ]}));
+        assert!(
+            open.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a, toolu_a. Each `tool_use` block"),
+            "{open}"
+        );
+    }
+
+    /// A turn of many calls costs the pairing rule two reads a call, whatever
+    /// the count: each pending id is read once to index it and each result
+    /// probes the index once. A search of the pending calls for every result
+    /// read them count times count over.
+    #[test]
+    fn a_turn_of_many_tool_calls_pairs_up_in_two_reads_a_call() {
+        let reads = [1_000usize, 8_000].map(|calls| {
+            let ids: Vec<String> = (0..calls).map(|i| format!("toolu_{i:06}")).collect();
+            let uses: Vec<Value> = ids.iter().map(|id| tool_use(id)).collect();
+            let results: Vec<Value> = ids.iter().map(|id| tool_result(id)).collect();
+            let req = request(json!({"messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": uses},
+                {"role": "user", "content": results}
+            ]}));
+            let before = pending_ids_read();
+            req.validate().expect("every call is answered once");
+            pending_ids_read() - before
+        });
+        assert_eq!(reads, [2_000, 16_000]);
+    }
+
     /// A `tool_use` block's `input` is the arguments object: a string, or any
     /// other value, is refused naming the block; an object of any shape is
     /// accepted, and a system prompt in its own field stays accepted beside
@@ -832,6 +929,19 @@ mod tests {
         assert!(rejection(json!({"stop_sequences": ["   "]}))
             .contains("stop_sequences: each stop sequence must contain non-whitespace"));
         accepted(json!({"stop_sequences": ["END", " stop "]}));
+    }
+
+    #[test]
+    fn stop_sequences_are_bounded_in_count_and_length() {
+        accepted(json!({"stop_sequences": vec!["s".repeat(1024); 64]}));
+
+        assert!(rejection(json!({"stop_sequences": vec!["END"; 65]}))
+            .contains("stop_sequences: at most 64 stop sequences are allowed"));
+        assert!(
+            rejection(json!({"stop_sequences": ["END", "s".repeat(1025)]})).contains(
+                "Invalid 'stop_sequences': each stop sequence must be at most 1024 bytes"
+            )
+        );
     }
 
     fn custom_tool(name: &str) -> Value {

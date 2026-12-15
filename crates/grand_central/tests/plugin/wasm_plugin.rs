@@ -9,10 +9,11 @@
 //! One module a subject holds the cases, each a file under
 //! `wasm_plugin_cases/`: `loading.rs`, `stages.rs`, `budgets.rs`,
 //! `unwinding.rs`, `timing.rs`, `samples.rs`, `init.rs`, `instances.rs`,
-//! `lifecycle.rs`, `tries.rs` and `measurement.rs`. This file holds what
-//! two of them read: the loads, the profiles and the decisions over the
-//! guests, the host's lines a case reads, the tries of a case that a hold
-//! of the runner can move, and the clocks a case steers.
+//! `lifecycle.rs`, `tries.rs`, `measurement.rs` and `named.rs` (a plugin a
+//! document names). This file holds what two of them read: the loads, the
+//! profiles and the decisions over the guests, the host's lines a case
+//! reads, the tries of a case that a hold of the runner can move, and the
+//! clocks a case steers.
 #![cfg(feature = "wasm")]
 #![expect(
     clippy::expect_used,
@@ -60,6 +61,8 @@ mod lifecycle;
 mod loading;
 #[path = "wasm_plugin_cases/measurement.rs"]
 mod measurement;
+#[path = "wasm_plugin_cases/named.rs"]
+mod named;
 #[path = "wasm_plugin_cases/samples.rs"]
 mod samples;
 #[path = "wasm_plugin_cases/stages.rs"]
@@ -168,25 +171,49 @@ fn the_frame_ended_the_init<T>(made: &Result<T, LoadError>) -> bool {
 }
 
 thread_local! {
-    /// The warm-ups this thread made again ([`warmed`]): an instance each,
-    /// for the case that counts its instances behind one.
+    /// The warm-ups this thread made again ([`warmed`]): an instantiation
+    /// each, for the case that counts its instantiations behind one.
     static WARMED_AGAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A warm-up that must succeed: its case claims nothing of the `init`'s
 /// time. As a load ([`loaded`]): made again where the host ended the `init`
 /// at the frame's deadline, [`LOADS`] warm-ups at most, and the last
-/// asserts what it says. One made again is an instance more, counted for
-/// its thread in [`WARMED_AGAIN`].
+/// asserts what it says. A warm-up reads that deadline on the wall clock as
+/// well ([`the_last_warm_up`]). One made again is an instantiation more,
+/// counted for its thread in [`WARMED_AGAIN`], and says so in one line.
 fn warmed(plugin: &Plugin) {
-    let mut warms = 0;
+    let (made, again) = the_last_warm_up(plugin);
+    WARMED_AGAIN.set(WARMED_AGAIN.get() + again);
+    warm_ups_made_again(again);
+    made.expect("it warms");
+}
+
+/// [`warmed`] short of its assertion, its count and its lines: what the
+/// last warm-up answered, and how many were made again before it. A warm-up
+/// is made again where the host ended its `init` by the interrupt and the
+/// warm-up took the init frame or more on the wall clock, the clock of that
+/// bound: an interrupt that comes sooner is no deadline's, and is answered
+/// as it is. Nothing here asserts or prints, for a thread that others wait
+/// for: its case says the warm-ups made again once the others are let go
+/// ([`warm_ups_made_again`]).
+fn the_last_warm_up(plugin: &Plugin) -> (Result<(), LoadError>, u64) {
+    let mut again = 0;
     loop {
+        let began = std::time::Instant::now();
         let made = plugin.warm();
-        warms += 1;
-        if !the_frame_ended_the_init(&made) || warms == LOADS {
-            return made.expect("it warms");
+        let took = began.elapsed();
+        let ended_at_the_deadline = the_frame_ended_the_init(&made) && took >= INIT_FRAME;
+        if !ended_at_the_deadline || again + 1 == u64::from(LOADS) {
+            return (made, again);
         }
-        WARMED_AGAIN.set(WARMED_AGAIN.get() + 1);
+        again += 1;
+    }
+}
+
+/// One line for each of `again` warm-ups made again ([`made_again`]).
+fn warm_ups_made_again(again: u64) {
+    for _ in 0..again {
         made_again(
             "a warm-up",
             "the host ended its init at the frame's deadline",
@@ -248,13 +275,24 @@ fn bound_profile(
 
 fn single_engine(profile: Profile) -> Engine {
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = Plan::Single;
     binding.decode_profile = None;
     binding.shadow = None;
     binding.decode_shadow = None;
     binding.sessions = None;
     Engine::new(vec![profile], vec![binding], 1, Needs::default())
+}
+
+/// [`single_engine`]'s binding over `live`, with `shadow` as its shadow
+/// profile.
+fn shadowed_engine(live: Profile, shadow: Profile) -> Engine {
+    let mut binding = Binding::of("*".into(), 0);
+    binding.plan = Plan::Single;
+    binding.decode_profile = None;
+    binding.shadow = Some(1);
+    binding.decode_shadow = None;
+    binding.sessions = None;
+    Engine::new(vec![live, shadow], vec![binding], 1, Needs::default())
 }
 
 fn plugin_engine(plugin: &Arc<Plugin>) -> Engine {
@@ -521,7 +559,6 @@ fn openings(plugin: &str) -> Vec<String> {
 
 fn pair_engine(profiles: Vec<Profile>, decode_profile: u16) -> Engine {
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = Plan::PdPair;
     binding.decode_profile = Some(decode_profile);
     binding.shadow = None;
@@ -635,7 +672,9 @@ fn held_counts_are_made_again(
 /// clock, the clock of an `init`'s bound: `took` is the time of the
 /// decision that made none, the shortest of them where a try has several,
 /// or the longest of the try's clocked decisions where the try does not
-/// tell them apart. And it is not the `last`. It says so in one line.
+/// tell them apart; where a told event made none, it is the time of the
+/// tellings the try clocked together. And it is not the `last`. It says so
+/// in one line.
 ///
 /// That is what an `init` the host ended at its frame's deadline leaves.
 /// The host says nothing of a lazy `init` it ends, so the counts and the

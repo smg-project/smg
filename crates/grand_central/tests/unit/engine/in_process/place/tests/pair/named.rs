@@ -1,5 +1,5 @@
 //! The cases of a pair that names its worker: a side at a time, by the
-//! number its request carries under the binding's target source.
+//! number its request carries under the view's target source.
 //!
 //! Every case names the lines of the classic router's pair selection it
 //! answers as (`model_gateway/src/routers/common/placement.rs`, `P` below)
@@ -12,10 +12,11 @@ use super::{
 };
 use crate::engine::DecodeRefused;
 
+mod by_request;
 mod decode_alone;
 
 /// The stock pair of the presets `prefill` and `decode`. A side that is
-/// the hash ring brings the binding its target source.
+/// the hash ring sets the view's target source.
 fn stock(prefill: &str, decode: &str) -> &'static InProcess {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
     document.generation = 1;
@@ -25,6 +26,49 @@ fn stock(prefill: &str, decode: &str) -> &'static InProcess {
 /// The stock pair of two hash rings: both sides read the target source.
 fn rings() -> &'static InProcess {
     stock("consistent_hashing", "consistent_hashing")
+}
+
+/// The stock pair of the presets `prefill` and `decode` whose binding
+/// holds its workers to those that carry `tier=gold`, under a host whose
+/// catalog says that it holds a binding's labels.
+pub(super) fn gold(prefill: &str, decode: &str) -> &'static InProcess {
+    let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
+    document.generation = 1;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(applied.expect("the document validates")))
+}
+
+/// A caller's two lists of ready workers, which carry `tier=gold` where
+/// `carries` says so: the prefills, then the decodes.
+pub(super) fn carrying(carries: [&[bool]; 2]) -> Lists {
+    let side = |name: &str, worker_type, carries: &[bool]| -> Arc<[Arc<dyn Worker>]> {
+        let ready = |(at, &gold): (usize, &bool)| -> Arc<dyn Worker> {
+            let made = <BasicWorkerBuilder>::from_spec(WorkerSpec {
+                worker_type,
+                ..WorkerSpec::new(format!("grpc://{name}-{at}:9000"))
+            });
+            let made = if gold {
+                made.label("tier", "gold")
+            } else {
+                made
+            };
+            let worker = made.health_config(no_health_check()).build();
+            worker.set_status(WorkerStatus::Ready);
+            Arc::new(worker)
+        };
+        carries.iter().enumerate().map(ready).collect()
+    };
+    let prefills = side("prefill", WorkerType::Prefill, carries[0]);
+    let decodes = side("decode", WorkerType::Decode, carries[1]);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    Lists {
+        prefills,
+        decodes,
+        published,
+    }
 }
 
 /// The places in `lists` of the pair `request` is placed on.
@@ -106,9 +150,10 @@ fn a_pair_that_names_its_worker_goes_to_that_worker_on_each_side() {
 /// the one named and the decode takes its turns. Under a round robin
 /// prefill beside a ring decode the prefill takes its turns and the decode
 /// is the one named, whatever the request's routing value
-/// ([`decode_alone`]). A pair none of whose sides is the ring is read for
-/// no target, though its binding names a target source. Under a document
-/// that names no target source the header is never read.
+/// ([`decode_alone`]). A pair none of whose sides is the ring never reads
+/// the header, though the view names a target source: its sides are
+/// asked ahead of the read. Under a document that names no target source
+/// the header is never read either.
 ///
 /// The classic router holds the side whose own policy reads the header and
 /// no other: the prefill alone (`P:3695`, its second half), the decode
@@ -151,7 +196,7 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     assert_eq!(prefills.len(), 3, "the prefill takes its turns");
     assert_eq!(
         (decodes, reads),
-        (named, once.clone()),
+        (named, once),
         "the decode is the one named"
     );
 
@@ -162,12 +207,12 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     assert!(no_ring.spec().names_target());
     let ([prefills, decodes], reads) = six(no_ring);
     assert_eq!((prefills.len(), decodes.len()), (3, 3), "no side is held");
-    assert_eq!(reads, once);
+    let never = BTreeSet::from([0_u32]);
+    assert_eq!(reads, never, "no read where no side reads the number");
 
     let unnamed = stock("round_robin", "round_robin");
     assert!(!unnamed.spec().names_target());
     let (_, reads) = six(unnamed);
-    let never = BTreeSet::from([0_u32]);
     assert_eq!(reads, never, "no read under a document that names none");
 }
 
@@ -325,6 +370,53 @@ fn a_named_prefill_at_its_limit_is_waited_for_and_a_full_decode_is_taken() {
     assert_eq!(at("1"), Ok((1, 1)), "the decode with no free room");
 }
 
+/// A pair that names a worker keeps the wait for its named prefill's
+/// room, and its route's rule is asked of no worker behind its count. The
+/// count asks the rule of each available worker of both lists, ahead of
+/// the call's first decision: the prefill the call waits for is one the
+/// rule took there. So the wait that decision says answers the call, for
+/// a pair held to its prefill alone and for one held on both sides alike.
+/// A rule that turns behind the count is not heard: each call below asks
+/// it of the four workers, at the count, and waits.
+///
+/// The classic router asks the rule where it counts a prefill, ahead of
+/// the named prefill's limit, and answers that the prefill is at capacity
+/// (`P:3469-3472`, `P:3669-3674` on main `9db3fdac9`).
+#[test]
+fn a_pair_that_names_a_worker_keeps_the_wait_with_no_rule_asked_behind_its_count() {
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let full = Gates(|prefill| prefill != 1, |_| true);
+    // The count asks the rule of the four workers. Behind those four the
+    // rule would refuse the workers `refused` names.
+    let turning = |engine: &'static InProcess, refused: fn(&Lists, &dyn Worker) -> bool| {
+        let asked = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            asked.set(asked.get() + 1);
+            asked.get() <= 4 || !refused(&lists, worker)
+        };
+        let headers = [(TARGET, "1")];
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(&rule),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &full)))
+        };
+        (placed(engine, &lists, &request), asked.get())
+    };
+    let nobody = |_: &Lists, _: &dyn Worker| false;
+    let its_prefill = |lists: &Lists, worker: &dyn Worker| worker.url() == lists.prefills[1].url();
+    let every_decode = |lists: &Lists, worker: &dyn Worker| {
+        let mut decodes = lists.decodes.iter();
+        decodes.any(|decode| decode.url() == worker.url())
+    };
+    let waits = || Err(Unplaced::PrefillsFull);
+    let alone = stock("consistent_hashing", "round_robin");
+    assert_eq!(turning(alone, nobody), (waits(), 4), "taken");
+    assert_eq!(turning(alone, its_prefill), (waits(), 4), "its prefill");
+    assert_eq!(turning(alone, every_decode), (waits(), 4), "every decode");
+    assert_eq!(turning(rings(), its_prefill), (waits(), 4), "both named");
+}
+
 /// A retry that names its pair is handed the pair again, though its failed
 /// attempt was sent to both workers. A side that is not held steps aside
 /// from the worker the request tried.
@@ -356,25 +448,22 @@ fn a_retry_that_names_its_pair_is_handed_it_again() {
     }
 }
 
-/// A pair held to its prefill alone asks again as any pair's does, and
-/// stays at that prefill. The route's rule takes the last of sixteen
-/// decodes alone here, and the decode's profile takes its turns over all
-/// of them: a decision names four targets at most, so most first decisions
-/// name no decode the rule takes. The call then asks the rule of the named
-/// prefill's one place and of the decodes, and its next decision takes the
-/// named prefill with the one decode, under every routing value.
-///
-/// The classic router hands its decode policy the partners the route's
-/// rule takes (`P:2635-2640`, `P:2884-2887`), behind a prefill its hash
-/// policy holds (`P:2854-2855`).
+/// Only the count sees the refused decodes (`P:2635-2640`, `P:2884-2887`).
 #[test]
-fn a_pair_held_to_its_prefill_alone_asks_again_at_that_prefill() {
+fn a_pair_held_to_its_prefill_alone_takes_turns_over_the_decodes_its_rule_takes() {
     let engine = stock("consistent_hashing", "round_robin");
     let lists = Lists::of(3, 16);
     let classes = lists.every();
     let taken = lists.decodes[15].url();
     let prefills: Vec<_> = lists.prefills.iter().map(|prefill| prefill.url()).collect();
-    let rule = |worker: &dyn Worker| worker.url() == taken || prefills.contains(&worker.url());
+    let refused = Cell::new(0);
+    let rule = |worker: &dyn Worker| {
+        let accepts = worker.url() == taken || prefills.contains(&worker.url());
+        if !accepts {
+            refused.set(refused.get() + 1);
+        }
+        accepts
+    };
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         for number in ["0", "1", "2"] {
             let headers = [(MANUAL_SESSION_HEADER, key), (TARGET, number)];
@@ -384,8 +473,10 @@ fn a_pair_held_to_its_prefill_alone_asks_again_at_that_prefill() {
                 ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
             };
             let place: usize = number.parse().expect("a number");
+            refused.set(0);
             let pair = placed(engine, &lists, &request);
             assert_eq!(pair, Ok((place, 15)), "{key}, names {number}");
+            assert_eq!(refused.get(), 15, "each refused decode is read once");
         }
     }
 }
@@ -847,7 +938,7 @@ fn a_pair_held_to_its_prefill_alone_that_spends_its_asks_names_the_side_its_last
 /// Where no decode can be sent to, a decode over its overload thresholds
 /// alone counts as a prefill's partner: the prefill's number is read, and
 /// the decode's is not. The decode goes by the binding's rule for decodes
-/// that are all over them, to the one that holds the fewest requests.
+/// that are all over them, where the decode profile places it.
 /// Under a binding that sheds such a pool no decode counts so: no prefill
 /// is counted, the header is not read, and the pair is shed as saturated,
 /// as the same pair is with no named worker.
@@ -868,7 +959,8 @@ fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
     }
     lists.decodes[0].increment_load();
     let at = |number: &str| named(engine, &lists, lists.under(&classes, &Open), number);
-    assert_eq!((at("0"), at("1")), (Ok((0, 1)), Ok((1, 1))));
+    let prefill = |number| at(number).map(|(prefill, _)| prefill);
+    assert_eq!((prefill("0"), prefill("1")), (Ok(0), Ok(1)));
     assert_eq!(
         at("2"),
         Err(missed_on(PairSide::Prefill)),
@@ -900,9 +992,8 @@ fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
 /// Where no prefill is counted there is nobody to name: the pair leaves
 /// its hold and is placed as one that names no worker, whatever its
 /// header's text. Over prefills that are all over their thresholds it goes
-/// to the one that holds the fewest requests, under each routing value,
-/// as the same pair does with no named worker: a pair's routing value
-/// keeps no prefill over a veto, so the pair is made with its own.
+/// where its profile places it, under each routing value, as the same pair
+/// does with no named worker.
 ///
 /// The classic router finds no prefill its policy could be handed, and
 /// pairs by load with no read of the header (`P:2729-2747`).
@@ -914,12 +1005,7 @@ fn where_no_prefill_is_counted_the_pair_leaves_its_hold() {
     for prefill in lists.prefills.iter() {
         prefill.set_overloaded(true);
     }
-    lists.prefills[1].increment_load();
     let at = |number: &str| named(engine, &lists, lists.under(&classes, &Open), number);
-    for number in ["1", "7", "one"] {
-        let (prefill, _) = at(number).expect("a placement");
-        assert_eq!(prefill, 0, "names {number}: the prefill of the least load");
-    }
     let prefill_of = |carried: &[(&str, &str)]| {
         let headers = Counted::of(carried);
         let request = PlaceRequest {
@@ -928,10 +1014,13 @@ fn where_no_prefill_is_counted_the_pair_leaves_its_hold() {
         };
         placed(engine, &lists, &request).expect("a placement").0
     };
+    for number in ["1", "7", "one"] {
+        assert!(at(number).is_ok(), "names {number}: a placement");
+    }
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         let keyed = (MANUAL_SESSION_HEADER, key);
-        assert_eq!(prefill_of(&[keyed]), 0, "{key}, no named worker");
-        assert_eq!(prefill_of(&[keyed, (TARGET, "1")]), 0, "{key}, names 1");
+        let alone = prefill_of(&[keyed]);
+        assert_eq!(prefill_of(&[keyed, (TARGET, "1")]), alone, "{key}, names 1");
     }
 }
 
@@ -1249,13 +1338,13 @@ fn a_pair_that_names_its_worker_under_a_capped_sessions_rule_goes_there_or_nowhe
         PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("presets");
     document.generation = 1;
     // The stock rule with a cap of one request a session on a worker. Its
-    // own header names are left out: the binding's sources name the key.
+    // own header names are left out: the view's sources name the key.
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone().expect("the stock rule");
+    let mut rule = stock.rule(0).cloned().expect("the stock rule");
     rule.sticky_header.clear();
     rule.headers.clear();
     rule.inflight_cap = 1;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(3, 3);
     let classes = lists.every();
@@ -1348,4 +1437,193 @@ fn a_pair_held_to_the_decode_it_names_books_it_with_its_prefill() {
         (2, Err(BOOKED), 2),
         "the decode named behind a prefill of another profile"
     );
+}
+
+/// A pair that names its worker is not held ahead of its first ask, under
+/// a picker that takes turns too: its count asked the rule. Here the
+/// prefills' side reads the number and the decodes turn, over one prefill
+/// and one decode, and the rule refuses the prefill. The count asks the
+/// rule of the two workers and counts no prefill, so the call goes on as
+/// one that names no worker. Its first decision picks the two, the rule is
+/// asked of both and refuses the prefill, and it is asked of the prefill
+/// once more behind that decision: five calls, and the request is shed
+/// under the rule's name. Held ahead, the prefill would be asked a sixth
+/// time.
+#[test]
+fn a_pair_whose_number_counts_no_prefill_is_not_held_ahead_of_its_first_ask() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let prefill = lists.prefills[0].url();
+    let asked = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        worker.url() != prefill
+    };
+    let headers = [(TARGET, "0")];
+    let request = PlaceRequest {
+        headers: &headers,
+        admits: Some(&rule),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let ruled = Err(Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    });
+    assert_eq!((placed(engine, &lists, &request), asked.get()), (ruled, 5));
+}
+
+/// A ruled pair that names its worker takes no turn of a list where its
+/// rule alone left no prefill to count. Here the prefills' side reads the
+/// number and the decodes turn, over three prefills and three decodes that
+/// all pair, and the rule refuses every prefill. Run 600 times, two pairs
+/// with no rule and then one such pair: the pairs with no rule go 400, 400
+/// and 400 on the decodes, and each such pair is shed under the rule's
+/// name. Its first decision took a turn of the decodes before, and the
+/// pairs with no rule went 600, 600 and 0.
+#[test]
+fn a_named_pair_whose_rule_leaves_no_prefill_to_count_takes_no_turn_of_a_list() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(3, 3);
+    let classes = lists.every();
+    let prefills: Vec<&str> = lists.prefills.iter().map(|worker| worker.url()).collect();
+    let no_prefill = |worker: &dyn Worker| !prefills.contains(&worker.url());
+    let key = [(MANUAL_SESSION_HEADER, "talk-1")];
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "0")];
+    let ruled = Err(Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    });
+    let mut decodes = [0_usize; 3];
+    for _ in 0..600 {
+        for _ in 0..2 {
+            let plain = PlaceRequest {
+                headers: &key,
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            let (_, decode) = placed(engine, &lists, &plain).expect("a placement");
+            decodes[decode] += 1;
+        }
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(&no_prefill),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        assert_eq!(placed(engine, &lists, &request), ruled);
+    }
+    assert_eq!(decodes, [400; 3]);
+}
+
+/// A pair whose binding lists labels counts its workers as any pair does:
+/// on each side the number counts the workers the labels leave out too. A
+/// number that reaches a worker that carries them on both sides is placed
+/// there. One that reaches a worker they leave out is shed under the
+/// target's name, for the side of that worker, the prefills' first. A pair
+/// that names no worker goes to workers that carry the labels.
+#[test]
+fn a_labelled_pairs_number_counts_the_workers_its_labels_leave_out() {
+    let engine = gold("consistent_hashing", "consistent_hashing");
+    // Prefills 0 and 1 carry the label, and decodes 1 and 2.
+    let lists = carrying([&[true, true, false], &[false, true, true]]);
+    let classes = lists.every();
+    let asked = |number: &str| named(engine, &lists, lists.under(&classes, &Open), number);
+    assert_eq!(asked("1"), Ok((1, 1)));
+    assert_eq!(asked("0"), Err(missed_on(PairSide::Decode)));
+    assert_eq!(asked("2"), Err(missed_on(PairSide::Prefill)));
+    for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {
+        let headers = [(MANUAL_SESSION_HEADER, key)];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let (prefill, decode) = placed(engine, &lists, &request).expect("a placement");
+        assert!(prefill < 2 && decode > 0, "{key}: ({prefill}, {decode})");
+    }
+}
+
+/// A pair that names its prefill alone goes where the same pair held to that prefill goes,
+/// though its labels' one decode is masked by its host and one they leave out is not.
+#[test]
+fn a_named_prefill_keeps_the_labelled_decode_its_host_masks() {
+    let engine = gold("consistent_hashing", "round_robin");
+    let lists = carrying([&[true], &[false, true]]);
+    let classes = lists.every();
+    let masked = || PairLists {
+        decode_stalled: &[1],
+        ..lists.under(&classes, &Open)
+    };
+    let held = PlaceRequest::of(
+        MODEL,
+        WorkerLists::Pair(PairLists {
+            prefill_places: Some(&[0][..]),
+            ..masked()
+        }),
+    );
+    let unnamed = placed(engine, &lists, &held);
+    assert_eq!(unnamed, Ok((0, 1)), "held to the prefill");
+    assert_eq!(named(engine, &lists, masked(), "0"), unnamed);
+}
+
+/// A pair that names its prefill alone does not count a prefill whose one partner is masked,
+/// with its decodes available or all over their thresholds.
+#[test]
+fn a_named_prefills_number_skips_a_prefill_whose_one_partner_is_masked() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(2, 2);
+    let classes = PartnerClasses::number(2, [&[0_u32][..], &[1][..]]);
+    let masked = || PairLists {
+        decode_stalled: &[0],
+        ..lists.under(&classes, &Open)
+    };
+    for overloaded in [false, true] {
+        for decode in lists.decodes.iter() {
+            decode.set_overloaded(overloaded);
+        }
+        let answer = named(engine, &lists, masked(), "0");
+        assert_eq!(answer, Ok((1, 1)), "overloaded={overloaded}");
+    }
+}
+
+/// The count of a pair that names its prefill alone asks the rule once of each decode,
+/// though every decode is over its thresholds: a decode it refused at its first ask is
+/// not counted as the prefill's partner.
+#[test]
+fn a_named_prefills_count_asks_the_rule_once_of_a_decode_over_its_thresholds() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    assert!(lists.decodes[0].set_overloaded(true));
+    let decode = lists.decodes[0].url();
+    let asked = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        if worker.url() != decode {
+            return true;
+        }
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    };
+    let headers = [(TARGET, "0")];
+    let request = PlaceRequest {
+        headers: &headers,
+        admits: Some(&rule),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    assert_eq!(placed(engine, &lists, &request), Ok((0, 0)));
+}
+
+/// A pair that names its prefill alone keeps the decodes its labels take for placement,
+/// though the one that carries them is over its thresholds and one they leave out is not.
+#[test]
+fn a_named_prefill_keeps_the_labelled_decode_over_its_thresholds() {
+    let engine = gold("consistent_hashing", "round_robin");
+    // The prefill and decode 1 carry the label.
+    let lists = carrying([&[true], &[false, true]]);
+    assert!(lists.decodes[1].set_overloaded(true));
+    let classes = lists.every();
+    let asked = named(engine, &lists, lists.under(&classes, &Open), "0");
+    assert_eq!(asked, Ok((0, 1)));
 }

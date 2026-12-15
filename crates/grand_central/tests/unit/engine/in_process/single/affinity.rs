@@ -76,7 +76,7 @@ fn a_keys_count_is_read_under_the_name_its_requests_maker_states() {
         // The stock rule with an in-flight cap of two, which places a
         // key on the worker with the fewest requests.
         let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the stock rule");
         (rule.inflight_cap, rule.assignment) = (2, Assignment::MinLoad);
         document.generation = 1;
@@ -203,6 +203,7 @@ fn a_followed_pin_is_stored_in_a_lent_tree_by_the_rules_word() {
                     tokens_in: 0,
                     tokens_out: 0,
                     duration_micros: 0,
+                    tokens_cached: 0,
                 },
                 now,
             );
@@ -271,7 +272,7 @@ fn a_request_with_no_key_is_never_its_sessions_rules() {
         let engine = {
             let mut document = PolicySpec::preset("manual").expect("a built-in preset");
             if !ruled {
-                document.bindings[0].sessions = None;
+                document.set_rule(0, None);
             }
             document.generation = 1;
             let applied = AppliedSpec::validate(&document).expect("the document validates");
@@ -389,6 +390,7 @@ fn a_followed_pin_of_text_is_stored_in_a_lent_string_tree() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
             now,
         );
@@ -452,6 +454,7 @@ fn a_pinned_key_held_to_places_is_decided_among_them() {
                 tokens_in: 0,
                 tokens_out: 0,
                 duration_micros: 0,
+                tokens_cached: 0,
             },
             now,
         );

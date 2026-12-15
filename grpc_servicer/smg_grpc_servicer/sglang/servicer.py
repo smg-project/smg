@@ -41,10 +41,12 @@ from smg_grpc_proto.generated import common_pb2
 
 from smg_grpc_servicer.engine_status import abort_for_constraint_failure
 from smg_grpc_servicer.health_probe import await_probe
+from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.sglang.compat import (
     get_disaggregation_types,
     get_multimodal_types,
     get_tokenizer,
+    redact_engine_secrets,
 )
 from smg_grpc_servicer.sglang.config_view import EngineConfigView, v41_vision
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
@@ -731,7 +733,10 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             else:
                 return str(obj)
 
-        serializable_args = make_serializable(server_args_dict)
+        # A credential among the args never leaves the engine.
+        serializable_args = redact_secrets(
+            make_serializable(redact_engine_secrets(server_args_dict))
+        )
         from smg_grpc_servicer.sglang.mm_defaults import encoder_dtype
 
         serializable_args["multimodal_encoder_dtype"] = encoder_dtype(
