@@ -15,8 +15,7 @@ fn an_encode_request_held_to_a_runtime_is_taken_on_that_runtime_alone() {
     let held = Demands {
         runtime: 7,
         references: References::Any,
-        input_window: 10,
-        output_window: 10,
+        vision: true,
         ..Demands::default()
     };
     let sides = held.beside_encoders();

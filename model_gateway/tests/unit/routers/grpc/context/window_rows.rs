@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
-use smg_grand_central::engine::{DemandFacts, Demands, Role};
+use smg_grand_central::{
+    engine::{DemandFacts, Demands},
+    worker_host,
+};
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
 
 use crate::routers::grpc::{
@@ -31,23 +34,18 @@ fn worker(kind: WorkerType, mode: ConnectionMode, window: Option<u32>) -> Arc<dy
 }
 
 /// The controller holds a request to a found worker's window as the gateway
-/// does: the row states its card's window on the gRPC wire alone, a prefill
-/// is held to the input alone, and a row with no window takes any request.
+/// does, for a worker carded for the one model it serves: its row states the
+/// card's window on the gRPC wire alone, a prefill is held to the input alone,
+/// and a row with no window takes any request.
 #[test]
 fn a_controller_holds_a_request_to_a_rows_window_as_the_gateway_does() {
-    let roles = [
-        (WorkerType::Regular, Role::Single),
-        (WorkerType::Prefill, Role::Prefill),
-        (WorkerType::Decode, Role::Decode),
-    ];
-    for (kind, role) in roles {
+    for kind in [WorkerType::Regular, WorkerType::Prefill, WorkerType::Decode] {
         for mode in [ConnectionMode::Grpc, ConnectionMode::Http] {
             for window in [None, Some(64), Some(256)] {
                 let worker = worker(kind, mode, window);
+                let found = worker_host::facts(worker.as_ref(), None);
                 let mut row = DemandFacts::default();
-                if mode == ConnectionMode::Grpc {
-                    row.window = window.unwrap_or(0);
-                }
+                row.window = found.demand_facts.window;
                 for input in [0, 63, 64, 65, 300] {
                     for scoring in [false, true] {
                         for budget in [None, Some(64), Some(65), Some(300)] {
@@ -55,7 +53,7 @@ fn a_controller_holds_a_request_to_a_rows_window_as_the_gateway_does() {
                             let mut demands = Demands::default();
                             request.require_windows(&mut demands);
                             assert_eq!(
-                                demands.held_by(role).met_by(true, row),
+                                demands.held_by(found.role).met_by(true, row),
                                 request.admits(worker.as_ref(), MODEL),
                                 "{kind:?} on {mode:?}, window {window:?}: input {input}, \
                                  scoring {scoring}, budget {budget:?}"
