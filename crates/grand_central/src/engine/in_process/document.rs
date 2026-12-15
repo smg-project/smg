@@ -493,7 +493,7 @@ impl InForce {
         warn!(
             generation = spec.generation(),
             bindings = %places.join(", "),
-            "a binding stands behind one of its plan that asks nothing of a request and matches every model it matches: that one takes each of its requests, so write it first or remove it"
+            "a binding stands behind one of its plan that asks nothing of a request and matches every model it matches: no request reaches it, so write it first or remove it"
         );
     }
 

@@ -406,6 +406,11 @@ fn a_binding_an_earlier_one_hides_is_warned_of_at_its_start() {
         (SINGLE, "x-b"),
     ]));
     assert!(said.contains("bindings=3 behind 1, 4 behind 0"), "{said}");
+    // `abc` takes its own requests ahead of the first hider, so the row says none reach `a*`.
+    let said = row(&ordered(&[(SINGLE, "abc"), (SINGLE, "*"), (SINGLE, "a*")]));
+    for stated in ["bindings=2 behind 1", "no request reaches it"] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
     let said = row(&ordered(&[
         (SINGLE, "m"),
         (PAIR, "pd/*"),
