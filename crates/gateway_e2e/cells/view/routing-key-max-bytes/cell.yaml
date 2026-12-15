@@ -5,13 +5,13 @@ workers:
   - name: b
 
 script:
-  # Fourteen bytes of x-conv, one new value each request, and one x-user:
+  # Fourteen bytes of x-conv, a new first byte each request, and one x-user:
   # the key is x-user's. Cut to 8 bytes or read whole, x-conv's values
   # would make four keys, placed in turn.
   - send:
       as: long
       count: 4
-      headers: { x-conv: "conversation-${n}", x-user: user-1 }
+      headers: { x-conv: "${n}-conversation", x-user: user-1 }
   # Eight bytes, the cap itself: x-conv is the key, a new one each time.
   - send:
       as: short

@@ -4,17 +4,20 @@ workers:
   - name: a
 
 script:
-  # Counts of 1, 2 and 4: a value read into the wrong band would move a
+  # Counts of 1, 2, 4 and 8: a value read into the wrong band would move a
   # total. The table is read with no regard to case, and trimmed.
   - send: { as: gold, count: 1, headers: { x-class: " GOLD " } }
   - send: { as: lead, count: 2, headers: { x-class: lead } }
   # The stock header is no longer read: these stay in the default band, 0.
-  - send: { as: stock, count: 4, headers: { x-smg-priority: bulk } }
+  # Read with the stock table, bulk would be -100; with this one, gold 200.
+  - send: { as: stock-bulk, count: 4, headers: { x-smg-priority: bulk } }
+  - send: { as: stock-gold, count: 8, headers: { x-smg-priority: gold } }
 
 expect:
   - answers: { of: gold, status: 200 }
   - answers: { of: lead, status: 200 }
-  - answers: { of: stock, status: 200 }
+  - answers: { of: stock-bulk, status: 200 }
+  - answers: { of: stock-gold, status: 200 }
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: bands, band: "200", result: passed }
@@ -26,5 +29,5 @@ expect:
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: bands, band: "0", result: passed }
-      is: 4
-  - received: { a: 7 }
+      is: 12
+  - received: { a: 15 }
