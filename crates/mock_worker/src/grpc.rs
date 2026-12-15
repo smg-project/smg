@@ -10,7 +10,8 @@
 
 use std::{
     collections::VecDeque,
-    future::{pending, Future},
+    convert::Infallible,
+    future::{pending, ready, Future},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -20,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::{
+    extract::FromRequestParts, http::request::Parts, middleware::from_extractor_with_state,
+};
 use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
@@ -38,7 +42,7 @@ use tonic_health::pb::{
 };
 
 use crate::{
-    admin_ops::{AdminOps, Media, ProfileOptions},
+    admin_ops::{AdminOps, Call, Media, ProfileOptions},
     bootstrap::{accept_and_close, bind, handed, serve_encode_bootstrap, EncodeRooms},
     config::{ApiKey, Config, Role, SchedulerWire},
     drain::{Counted, InFlight, WorkerInFlight},
@@ -226,6 +230,52 @@ fn asks_for_key(
     }
 }
 
+/// The method a call to `path` counts under, on a worker whose scheduler
+/// service is `scheduler`: none for a call not for the worker's data.
+fn counted_call(scheduler: &str, path: &str) -> Option<Call> {
+    let (service, method) = path.strip_prefix('/')?.split_once('/')?;
+    if service == <HealthServer<MockHealth> as NamedService>::NAME {
+        return matches!(method, "Check" | "Watch").then_some(Call::Health);
+    }
+    if service != scheduler {
+        return None;
+    }
+    match method {
+        "HealthCheck" => Some(Call::Health),
+        "GetLoads" => Some(Call::GetLoads),
+        "GetTokenizer" => Some(Call::GetTokenizer),
+        "GetModelInfo" => Some(Call::GetModelInfo),
+        "GetServerInfo" => Some(Call::GetServerInfo),
+        "SubscribeKvEvents" => Some(Call::SubscribeKvEvents),
+        _ => None,
+    }
+}
+
+/// The first step of a worker's server: it counts each call as it arrives,
+/// before any check can refuse it (the API key's included).
+#[derive(Clone)]
+struct CallCounter {
+    ops: Arc<AdminOps>,
+    scheduler: &'static str,
+}
+
+/// What the counting step extracts: nothing, once the call is counted.
+struct CountedCall;
+
+impl FromRequestParts<CallCounter> for CountedCall {
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        counter: &CallCounter,
+    ) -> impl Future<Output = Result<Self, Infallible>> + Send {
+        if let Some(call) = counted_call(counter.scheduler, parts.uri.path()) {
+            counter.ops.record_call(call);
+        }
+        ready(Ok(Self))
+    }
+}
+
 /// The worker behind both listener forms. `bootstrap` is the bootstrap
 /// listener its caller bound; with `None` the worker binds the port its
 /// configuration numbers, where it numbers one.
@@ -320,6 +370,10 @@ async fn serve_on(
     let overrides = overrides_at_start(&cfg, addr.map(|a| a.port()).unwrap_or(0));
     let key_check = asks_for_key(cfg.grpc_api_key.as_ref(), Arc::clone(&overrides));
     let wire = cfg.grpc_wire;
+    let counter = CallCounter {
+        ops: Arc::clone(&ops),
+        scheduler: service_name(wire),
+    };
     let health = MockHealth {
         overrides: Arc::clone(&overrides),
         stopped: stopped.clone(),
@@ -381,6 +435,7 @@ async fn serve_on(
             .initial_stream_window_size(Some(16 * 1024 * 1024))
             .initial_connection_window_size(Some(64 * 1024 * 1024))
             .max_frame_size(Some(1024 * 1024))
+            .layer(from_extractor_with_state::<CountedCall, _>(counter))
             .layer(InterceptorLayer::new(key_check));
         let routes = match wire {
             // An encode worker on this wire mounts the engine's encoder service
@@ -2974,6 +3029,45 @@ mod tests {
         assert!(fetch.next().await.is_none());
     }
 
+    /// A call counts under its method on the worker's scheduler service and
+    /// on the standard health service, and under none elsewhere.
+    #[test]
+    fn a_call_counts_under_its_method_only_on_the_services_the_worker_serves() {
+        let scheduler = service_name(SchedulerWire::Sglang);
+        let other = service_name(SchedulerWire::Vllm);
+        let health = <HealthServer<MockHealth> as NamedService>::NAME;
+        let table = [
+            (format!("/{scheduler}/HealthCheck"), Some(Call::Health)),
+            (format!("/{scheduler}/GetLoads"), Some(Call::GetLoads)),
+            (
+                format!("/{scheduler}/GetTokenizer"),
+                Some(Call::GetTokenizer),
+            ),
+            (
+                format!("/{scheduler}/GetModelInfo"),
+                Some(Call::GetModelInfo),
+            ),
+            (
+                format!("/{scheduler}/GetServerInfo"),
+                Some(Call::GetServerInfo),
+            ),
+            (
+                format!("/{scheduler}/SubscribeKvEvents"),
+                Some(Call::SubscribeKvEvents),
+            ),
+            (format!("/{health}/Check"), Some(Call::Health)),
+            (format!("/{health}/Watch"), Some(Call::Health)),
+            (format!("/{scheduler}/Generate"), None),
+            (format!("/{other}/HealthCheck"), None),
+            (format!("/{other}/GetLoads"), None),
+            (format!("/{health}/List"), None),
+            ("/".to_owned(), None),
+        ];
+        for (path, call) in table {
+            assert_eq!(counted_call(scheduler, &path), call, "{path}");
+        }
+    }
+
     /// A worker that asks for its API key serves a call that carries it as
     /// `authorization: Bearer KEY`, on the scheduler's service and on the
     /// standard health service alike, and refuses one with no key or another
@@ -2984,6 +3078,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let overrides = overrides::fresh_for_port(addr.port());
+        // A port an earlier test served keeps its counts, so this reads the change.
+        let health_calls = || {
+            AdminOps::find(&format!("grpc:{}", addr.port()))
+                .and_then(|ops| ops.status()["calls"]["health"].as_u64())
+                .unwrap_or(0)
+        };
+        let before = health_calls();
         let cfg = Config {
             grpc_api_key: Some(ApiKey(KEY.to_owned())),
             ..Config::default()
@@ -3050,6 +3151,11 @@ mod tests {
             .expect("the keyed check is served");
         assert_eq!(answer.into_inner().status(), ServingStatus::Serving);
         assert_eq!(overrides.key_refusals(), 4, "each refusal is counted");
+        assert_eq!(
+            health_calls() - before,
+            6,
+            "each call counts, refused or served"
+        );
     }
 
     /// A recorder forwards its calls unchecked, so one configured with a key

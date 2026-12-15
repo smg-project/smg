@@ -1,19 +1,14 @@
-//! A rate limit that a controller counts under `count-only` refuses no
-//! request of the regular HTTP router: a limit by admission, and one by
-//! tenant. The controller counts what the limit would refuse, and each
-//! request is answered.
+//! The controller counts requests over an admission or tenant limit as `would-refuse`
+//! in `count-only` mode. The regular HTTP router still sends them to the worker.
+//! A tenant limit gives each tenant a separate budget.
 
 use super::*;
 
-/// The requests a minute that the cases' limit takes.
+/// Requests per minute.
 const BUDGET: u32 = 3;
-/// The requests its controller's own answers place in a case: two more
-/// than [`BUDGET`] holds.
+/// Target controller placements, two over budget.
 const ANSWERED: u64 = 5;
 
-/// The stock single spec under one limit of its one admission
-/// ([`placement::hold::limited_spec`]): [`BUDGET`] requests a minute by
-/// `by`, under `count-only`.
 fn counting_by(by: &str) -> PolicySpec {
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let limits = serde_json::json!([
@@ -22,16 +17,9 @@ fn counting_by(by: &str) -> PolicySpec {
     placement::hold::limited_spec(document, limits)
 }
 
-/// Sends `/generate` requests of `caller` through `router` until its
-/// controller's own answers have placed `wanted` of them, [`WITHIN`] at
-/// most, and says how many it sent. `series` counts those placements
-/// ([`counted_for_the_controller`]). Every request must be answered 200,
-/// whoever decided it: a refusal fails the case.
-///
-/// A request whose answer came behind the wait is decided by the gateway's
-/// own engine, which runs the same spec. The controller counts each ask
-/// that it decides, in time or late. So its count of the requests it
-/// decided stands between `wanted` and the requests sent.
+/// The gateway uses the same spec locally if the controller answers late. The selection
+/// series counts controller placements, but `limit_counted` includes late decisions too.
+/// The controller's decision count can therefore range from `wanted` to the number sent.
 async fn generated_until_answered(
     router: &Router,
     series: &metrics_exporter_prometheus::PrometheusHandle,
@@ -55,25 +43,8 @@ async fn generated_until_answered(
     sent
 }
 
-/// A limit by `by` its controller counts under `count-only` refuses no
-/// request of the regular HTTP router. The controller's spec takes
-/// [`BUDGET`] requests a minute, under `count-only` ([`counting_by`]). The
-/// case sends one caller's requests until the controller's own answers
-/// have placed [`ANSWERED`] of them ([`generated_until_answered`]): each is
-/// answered 200, and the worker is sent every one.
-///
-/// The controller's admin page tells what its limit counted
-/// ([`limit_counted`]): each request the controller decided once, under
-/// `passed` while the budget had room and under `would-refuse` behind it,
-/// and none under `refused`. The budget refills evenly, one request in
-/// twenty seconds, and the requests end inside twenty. So one at least of
-/// the requests the controller's answers placed stands under
-/// `would-refuse`.
-///
-/// Under a limit by tenant the caller is one tenant, and another tenant's
-/// budget is its own. That tenant's requests follow, until the controller's
-/// own answer has placed one: the page tells more under `passed` than
-/// before, and none under `no-tenant`, since each ask stated its tenant.
+/// The budget refills evenly at one request per 20 seconds. If the controller places
+/// `ANSWERED` requests for one caller within `WITHIN`, at least one exceeds the budget.
 async fn counted_and_refused_no_request(by: &str) {
     let spec = counting_by(by);
     let (controller, [address, admin], _file) = controller_limiting(&spec).await;
@@ -131,17 +102,11 @@ async fn counted_and_refused_no_request(by: &str) {
     served.expect("the controller stops clean");
 }
 
-/// A limit by admission its controller counts under `count-only` refuses
-/// no request of the regular HTTP router
-/// ([`counted_and_refused_no_request`]).
 #[tokio::test]
 async fn a_limit_its_controller_counts_under_count_only_refuses_no_http_request() {
     Box::pin(counted_and_refused_no_request("admission")).await;
 }
 
-/// A limit by tenant its controller counts under `count-only` refuses no
-/// request of the regular HTTP router, and counts each tenant in a budget
-/// of its own ([`counted_and_refused_no_request`]).
 #[tokio::test]
 async fn a_limit_by_tenant_its_controller_counts_under_count_only_refuses_no_http_request() {
     Box::pin(counted_and_refused_no_request("tenant")).await;
