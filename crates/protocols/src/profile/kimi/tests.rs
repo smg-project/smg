@@ -744,12 +744,37 @@ fn a_position_every_placement_holds_declares_its_schema() {
             "the clause written two ways",
             one_null(json!({"contains": {"const": null}, "maxContains": 1})),
         ),
+        (
+            "one schema at both positions",
+            json!({"type": "array", "minItems": 2, "maxItems": 2,
+                   "prefixItems": [{"$ref": "#/$defs/Item"}, {"$ref": "#/$defs/Item"}],
+                   "contains": {"type": "null"}, "maxContains": 1,
+                   "$defs": {"Link": link, "Item": {"type": ["object", "null"],
+                             "properties": {"link": {"$ref": "#/$defs/Link"}}}}}),
+        ),
     ] {
         if judge(&schema, &mut WORK_PER_REQUEST.clone()) != Verdict::Endless {
             served.push(shape);
         }
     }
     assert!(served.is_empty(), "served: {served:?}");
+}
+
+/// Before 2019-09 an identifier of a plain-name fragment is an anchor.
+#[test]
+fn a_plain_fragment_identifier_names_a_schema_before_2019() {
+    for (dialect, key, endless) in [
+        ("http://json-schema.org/draft-04/schema#", "id", true),
+        ("http://json-schema.org/draft-07/schema#", "$id", true),
+        ("https://json-schema.org/draft/2020-12/schema", "$id", false),
+    ] {
+        let node = json!({(key): "#Node", "type": "object", "required": ["next"],
+                          "properties": {"next": {"$ref": "#Node"}}});
+        let schema = json!({"$schema": dialect, "type": "object", "required": ["child"],
+                            "properties": {"child": node}});
+        let verdict = judge(&schema, &mut WORK_PER_REQUEST.clone());
+        assert_eq!(verdict == Verdict::Endless, endless, "{dialect}");
+    }
 }
 
 /// Comparing the two names would read a megabyte at every branch.
@@ -1463,12 +1488,153 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             false,
         ),
         (
+            json!({"type": "object", "additionalProperties": {"$ref": "#"},
+                   "oneOf": [true, {"additionalProperties": false}]}),
+            true,
+        ),
+        (
+            json!({"type": "array", "items": {"$ref": "#"}, "oneOf": [true, {"items": false}]}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["n"],
+                   "properties": {"n": {"oneOf": [
+                       {"$ref": "#"},
+                       {"oneOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                       {"oneOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}]}}}),
+            true,
+        ),
+        (
             json!({"type": "object", "maxProperties": 4,
                    "properties": {"a": {}, "b": {}, "c": {}, "d": {"$ref": "#/$defs/Link"},
                                   "e": {}},
                    "dependentRequired": {"a": ["b"], "b": ["c"], "c": ["d"], "d": ["e"]},
                    "$defs": {"Link": link}}),
             true,
+        ),
+        (
+            json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}, "y": {}},
+                   "dependentRequired": {"x": ["y"]}, "$defs": {"Link": link}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}, "y": false},
+                   "dependentRequired": {"x": ["y"]}, "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "maxProperties": 1,
+                   "properties": {"x": {"$ref": "#/$defs/Link"}, "y": {}},
+                   "dependentRequired": {"x": ["y"]}, "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "maxProperties": 1,
+                   "properties": {"a": {}, "b": {}, "x": {"$ref": "#/$defs/Link"}},
+                   "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+                   "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}},
+                   "dependentRequired": {"x": ["y"]}, "additionalProperties": false,
+                   "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "array", "prefixItems": [{"type": "string"}, {"type": "string"}],
+                   "contains": {"type": "string"}, "maxContains": 1,
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+            false,
+        ),
+        (
+            json!({"type": "array",
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}},
+                   "anyOf": [{"maxItems": 0}, {"items": false}]}),
+            false,
+        ),
+        (
+            json!({"type": "object", "minProperties": 1, "maxProperties": 2,
+                   "additionalProperties": false,
+                   "properties": {"a": {}, "b": {"type": "object", "required": ["tail"],
+                                  "properties": {"tail": {"$ref": "#/properties/b"}}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}},
+                   "dependentRequired": {"x": ["y"]}, "$defs": {"Link": link}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}},
+                   "oneOf": [true, {"required": ["x"]}], "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "maxProperties": 1, "required": ["a"],
+                   "properties": {"a": {}, "x": {"$ref": "#/$defs/Link"}},
+                   "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "maxProperties": 2, "required": ["a"],
+                   "properties": {"a": {}, "x": {"$ref": "#/$defs/Link"}},
+                   "$defs": {"Link": link}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["xs"],
+                   "properties": {"xs": {"type": "array", "items": {"$ref": "#/$defs/Link"}}},
+                   "anyOf": [{"properties": {"xs": {"maxItems": 0}}},
+                             {"properties": {"xs": {"items": false}}}],
+                   "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "array", "oneOf": [true, {"minItems": 1}],
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+            "properties": {"next": {"oneOf": [
+                {"$ref": "#"},
+                {"type": "string", "minLength": 1},
+                {"type": ["string"], "minLength": 1},
+            ]}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"oneOf": [{"$ref": "#"},
+                                                     {"type": "string", "minLength": 1},
+                                                     {"allOf": [{"type": "string", "minLength": 1}]}]}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["a"],
+                   "properties": {"a": {}, "x": {"$ref": "#/$defs/Link"}},
+                   "oneOf": [true, {"required": ["a", "x"]}], "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "array", "minItems": 1,
+                   "items": {"type": "array", "items": {"$ref": "#"}},
+                   "contains": {"enum": [[], [1]]}, "minContains": 0, "maxContains": 0}),
+            true,
+        ),
+        (
+            json!({"type": "object", "properties": {"head": {"$ref": "#/$defs/Link"}},
+                   "anyOf": [{}, {}], "$defs": {"Link": link}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 1, "additionalProperties": false,
+                   "properties": {"xs": {"type": "array", "items": {"$ref": "#/$defs/Link"}}},
+                   "anyOf": [{"properties": {"xs": {"maxItems": 0}}},
+                             {"properties": {"xs": {"items": false}}}],
+                   "$defs": {"Link": link}}),
+            false,
         ),
     ] {
         let graph = read(&schema);

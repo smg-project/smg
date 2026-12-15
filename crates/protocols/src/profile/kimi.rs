@@ -371,6 +371,19 @@ impl Dialect {
     }
 
     fn resource_id(self, schema: &Keywords) -> Option<&str> {
+        self.identifier(schema)
+            .filter(|_| self.legacy_anchor(schema).is_none())
+    }
+
+    /// Before 2019-09 an identifier of a plain-name fragment names a schema
+    /// within its resource, as `$anchor` does later, and starts no resource.
+    fn legacy_anchor(self, schema: &Keywords) -> Option<&str> {
+        let name = self.identifier(schema)?.strip_prefix('#')?;
+        let plain = !name.is_empty() && !name.starts_with('/');
+        (self.ignores_ref_siblings() && plain).then_some(name)
+    }
+
+    fn identifier(self, schema: &Keywords) -> Option<&str> {
         let key = if self == Self::Draft4 { "id" } else { "$id" };
         self.local_keywords(schema)?.get(key)?.as_str()
     }
@@ -477,12 +490,30 @@ fn unordered(key: &str) -> bool {
     matches!(key, "required" | "type" | "enum" | "allOf" | "anyOf")
 }
 
+/// Two matches fail a `oneOf`, so its repeats count while its order does not.
+fn counted_in_any_order(key: &str) -> bool {
+    key == "oneOf"
+}
+
 fn reference(key: &str) -> bool {
     matches!(key, "$ref" | "$dynamicRef" | "$recursiveRef")
 }
 
 fn reference_or_annotation(key: &str) -> bool {
     reference(key) || annotation(key)
+}
+
+/// The one member of an `allOf` beside which a schema asserts nothing, and
+/// which therefore means the same as the schema.
+fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
+    let mut asserted = schema.iter().filter(|(key, _)| !annotation(key));
+    match (asserted.next(), asserted.next()) {
+        (Some((key, Value::Array(list))), None) if key == "allOf" => match list.as_slice() {
+            [member] => Some(member),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Bounds a request's time and memory: its strict schemas share this work.
@@ -555,15 +586,15 @@ impl<'a> Resources<'a> {
                 continue;
             }
             resources.schema_objects.insert(from_ref(value));
+            let anchor = |keyword: &str, read: bool| schema.get(keyword).filter(|_| read);
             let anchors = [
-                ("$anchor", modern),
-                ("$dynamicAnchor", dialect == Dialect::Draft2020),
+                anchor("$anchor", modern).and_then(Value::as_str),
+                anchor("$dynamicAnchor", dialect == Dialect::Draft2020).and_then(Value::as_str),
+                dialect.legacy_anchor(schema),
             ];
-            for (keyword, _) in anchors.into_iter().filter(|&(_, read)| read) {
-                if let Some(name) = schema.get(keyword).and_then(Value::as_str) {
-                    let entry = resources.anchors.entry(name);
-                    entry.and_modify(|slot| *slot = None).or_insert(Some(value));
-                }
+            for name in anchors.into_iter().flatten() {
+                let entry = resources.anchors.entry(name);
+                entry.and_modify(|slot| *slot = None).or_insert(Some(value));
             }
             dialect.push_subschemas(schema, true, &mut pending);
         }
@@ -622,6 +653,8 @@ struct SchemaNode {
     /// these prove cycles but declare nothing.
     counts: Vec<Requirement>,
     optional: Vec<usize>,
+    /// Each choice reads this same value with one more branch or a single kind.
+    branches: Vec<Requirement>,
     /// A miss its kinds or `settled_miss` do not settle may rule out every optional child.
     unsettled_miss: bool,
 }
@@ -633,8 +666,14 @@ type Requirement = (u64, Vec<(usize, u64)>);
 enum Miss<'a> {
     /// The container holds more entries than this.
     Above(u64),
+    /// The container holds fewer entries than this.
+    Below(u64),
     /// The object holds this property, and its value misses the schema.
     Property(&'a str, &'a Value),
+    /// The object lacks this property.
+    Absent(&'a str),
+    /// The container is not empty, and it misses literals the walk does not settle.
+    Nonempty,
 }
 
 enum LiteralCheck<'a> {
@@ -644,6 +683,9 @@ enum LiteralCheck<'a> {
 }
 
 type Dependencies = IndexMap<usize, Vec<usize>>;
+
+/// The schema no value meets, for a property a miss rules out.
+static NEVER: Value = Value::Bool(false);
 
 #[derive(Clone, Default)]
 struct ObjectFields<'a> {
@@ -905,7 +947,8 @@ impl<'a> SchemaGraph<'a> {
             return Ok(());
         };
         let mut minimum = u64::from(next.nonempty & named != 0);
-        let mut missed_properties = Vec::new();
+        let mut maximum = u64::MAX;
+        let (mut missed_properties, mut absent) = (Vec::new(), Vec::new());
         for &schema in &next.excluded {
             let kinds = self.named_bounds(schema)?.kinds;
             if kinds.possible & named & !kinds.guaranteed == 0 {
@@ -913,13 +956,22 @@ impl<'a> SchemaGraph<'a> {
             }
             match self.settled_miss(schema, named)? {
                 Some(Miss::Above(cap)) => minimum = minimum.max(cap.saturating_add(1)),
+                Some(Miss::Below(floor)) => maximum = maximum.min(floor - 1),
                 Some(Miss::Property(name, missed)) => missed_properties.push((name, missed)),
+                Some(Miss::Absent(name)) => absent.push(name),
+                Some(Miss::Nonempty) => {
+                    minimum = minimum.max(1);
+                    self.nodes[index].unsettled_miss = true;
+                }
                 None => self.nodes[index].unsettled_miss = true,
             }
         }
         match named {
-            OBJECT => self.properties(index, &parts, minimum, &missed_properties)?,
-            ARRAY => self.array(index, &parts, minimum)?,
+            OBJECT => {
+                let missed = (missed_properties.as_slice(), absent.as_slice());
+                self.properties(index, &parts, (minimum, maximum), missed)?;
+            }
+            ARRAY => self.array(index, &parts, (minimum, maximum))?,
             _ => {}
         }
         if !lists.is_empty() {
@@ -970,10 +1022,21 @@ impl<'a> SchemaGraph<'a> {
                 let cap = limit(keywords, word, u64::MAX);
                 (cap < u64::MAX).then_some(Miss::Above(cap))
             }
+            (OBJECT, "minProperties", _) | (ARRAY, "minItems", _) => {
+                let floor = limit(keywords, word, 0);
+                (floor > 0).then_some(Miss::Below(floor))
+            }
+            // Alone, these admit no member, as a cap of zero does.
+            (OBJECT, "additionalProperties", Value::Bool(false))
+            | (ARRAY, "items", Value::Bool(false)) => Some(Miss::Above(0)),
             (OBJECT, "properties", Value::Object(properties)) if properties.len() == 1 => {
                 let first = properties.iter().next();
                 first.map(|(name, missed)| Miss::Property(name.as_str(), missed))
             }
+            (OBJECT, "required", Value::Array(names)) => match names.as_slice() {
+                [name] => name.as_str().map(Miss::Absent),
+                _ => None,
+            },
             // Missing only the empty container of this kind leaves larger ones.
             (OBJECT | ARRAY, "const" | "enum", _) => {
                 let literals = match value {
@@ -981,10 +1044,14 @@ impl<'a> SchemaGraph<'a> {
                     _ => std::slice::from_ref(value),
                 };
                 self.spend(literals.len())?;
-                let mut of_kind = literals.iter().filter(|&literal| kind_of(literal) == kind);
-                let first = of_kind.next();
-                (first.is_some_and(is_empty_container) && of_kind.all(is_empty_container))
-                    .then_some(Miss::Above(0))
+                let of_kind = literals.iter().filter(|&literal| kind_of(literal) == kind);
+                let (empty, others): (Vec<_>, Vec<_>) =
+                    of_kind.partition(|&l| is_empty_container(l));
+                match (empty.is_empty(), others.is_empty()) {
+                    (false, true) => Some(Miss::Above(0)),
+                    (false, false) => Some(Miss::Nonempty),
+                    (true, _) => None,
+                }
             }
             _ => None,
         })
@@ -1013,7 +1080,7 @@ impl<'a> SchemaGraph<'a> {
                     if held.any(|&other| !std::ptr::eq(other, taken)) {
                         self.nodes[node.index].impossible = true;
                     }
-                    let siblings = self.deciding_siblings(&list, node.named)?;
+                    let siblings = self.rival_siblings(&list, node.named)?;
                     self.spend(siblings.len())?;
                     let others = siblings
                         .iter()
@@ -1044,7 +1111,7 @@ impl<'a> SchemaGraph<'a> {
                 [] => self.nodes[node.index].impossible = true,
                 &[branch] => {
                     forced.push(branch);
-                    let siblings = self.deciding_siblings(&list, node.named)?;
+                    let siblings = self.rival_siblings(&list, node.named)?;
                     let others = siblings
                         .iter()
                         .copied()
@@ -1062,10 +1129,15 @@ impl<'a> SchemaGraph<'a> {
         Ok(Some(choices))
     }
 
-    fn array(&mut self, owner: usize, parts: &[&'a Keywords], minimum: u64) -> WalkResult {
+    fn array(
+        &mut self,
+        owner: usize,
+        parts: &[&'a Keywords],
+        (minimum, maximum): (u64, u64),
+    ) -> WalkResult {
         let mut slots = Positions {
             minimum,
-            maximum: u64::MAX,
+            maximum,
             kinds: ANY,
             ..Positions::default()
         };
@@ -1290,7 +1362,10 @@ impl<'a> SchemaGraph<'a> {
                 // A position holds a value only when every one before it does.
                 let child = self.id(&schemas, positions.kinds, &excluded)?;
                 let reached = self.require_both(prefix, child);
-                self.nodes[owner].optional.push(reached);
+                // A bounded count of matches may keep this position out of every value.
+                if !bounded {
+                    self.nodes[owner].optional.push(reached);
+                }
                 if !last {
                     prefix = Some(reached);
                 }
@@ -1656,8 +1731,8 @@ impl<'a> SchemaGraph<'a> {
         &mut self,
         owner: usize,
         parts: &[&'a Keywords],
-        minimum: u64,
-        missed: &[(&'a str, &'a Value)],
+        (minimum, maximum): (u64, u64),
+        (missed, absent): (&[(&'a str, &'a Value)], &[&'a str]),
     ) -> WalkResult {
         let mut misses: IndexMap<usize, Vec<&'a Value>> = IndexMap::new();
         for &(name, schema) in missed {
@@ -1668,6 +1743,11 @@ impl<'a> SchemaGraph<'a> {
         }
         let mut object = self.object_fields(parts, misses.keys().copied().collect())?;
         object.minimum = object.minimum.max(minimum);
+        object.maximum = object.maximum.min(maximum);
+        for &name in absent {
+            let field = Property::Named(self.property_id(name));
+            object.fields.entry(field).or_default().push(&NEVER);
+        }
         let (fields, rules) = (&mut object.fields, &object.rules);
         if object.maximum < object.minimum.max(object.required.len() as u64) {
             self.nodes[owner].impossible = true;
@@ -1810,13 +1890,24 @@ impl<'a> SchemaGraph<'a> {
         let mut named = IndexMap::new();
         let mut closures = IndexMap::new();
         let mut choices = Vec::new();
-        let (mut optional, mut fitting) = (Vec::new(), HashSet::new());
-        // No name brings more names than there are. Whether optional names that
-        // bring others fit is read within the object's own size; past it a name
-        // whose fit is unread is not declared.
-        let capped = object.maximum < self.property_names.len() as u64;
-        let dependencies = object.dependencies.values().map(Vec::len).sum::<usize>();
-        let mut fit_reads = Some(object.fields.len() + dependencies);
+        let (mut optional, mut bringing) = (Vec::new(), Vec::new());
+        // The limits here count names past the required ones. Optional names fit
+        // when every other name this object knows fits under the cap, or when
+        // they alone meet both limits. Past that no search runs, so they are not declared.
+        let known = object.fields.keys().filter_map(|name| match name {
+            Property::Named(id) => Some(*id),
+            Property::Other(_) => None,
+        });
+        let dependencies = object.dependencies.iter();
+        let brought = dependencies.flat_map(|(&id, names)| names.iter().copied().chain([id]));
+        let known: HashSet<usize> = known
+            .chain(object.required.iter().copied())
+            .chain(brought)
+            .collect();
+        self.spend(known.len())?;
+        let others = (known.len() - object.required.len()) as u64;
+        let (lowest, highest) = (object.minimum, object.maximum);
+        let fits = |extra: u64| highest >= others || (lowest..=highest).contains(&extra);
         for (name, mut schemas) in object.fields {
             let (declared, before) = (!schemas.is_empty(), schemas.len());
             self.apply_rules(&name, &mut schemas, &object.rules)?;
@@ -1828,37 +1919,50 @@ impl<'a> SchemaGraph<'a> {
                     None => self.id(&schemas, ANY, &[])?,
                 };
                 let (required, rules) = (&object.required, &object.dependencies);
-                let reads_fit = minimum == 0
-                    && declared
-                    && capped
-                    && rules.contains_key(&id)
-                    && !fitting.contains(&id);
-                let read = minimum > 0 || (reads_fit && fit_reads.is_some());
-                let closure = if read {
-                    let closure = self.names_brought_by(id, required, rules, object.maximum)?;
-                    if reads_fit {
-                        let brought = closure.len() - 1;
-                        fit_reads = fit_reads.and_then(|left| left.checked_sub(brought));
-                    }
-                    closure
-                } else {
-                    IndexSet::from([id])
-                };
-                // The required names may leave no room for this name and those it
-                // requires. Every name a fitting closure holds brings fewer.
-                let fits = closure.len() as u64 <= object.maximum;
-                if reads_fit && read && fits {
-                    fitting.extend(closure.iter().copied());
-                }
-                if declared && fits && (read || !reads_fit) {
+                if declared && rules.contains_key(&id) {
+                    bringing.push(id);
+                } else if declared && fits(1) {
                     optional.push(child);
                 }
+                named.insert(id, child);
                 if minimum > 0 {
-                    named.insert(id, child);
+                    let closure = self.names_brought_by(id, required, rules, object.maximum)?;
                     closures.insert(id, closure);
                 }
             } else if !schemas.iter().any(|s| matches!(s, Value::Bool(false))) {
                 choices.push((self.id(&schemas, ANY, &[])?, minimum));
+            }
+        }
+        // A name that brings others is declared with them when all fit and none
+        // brings more; a longer chain is not searched, so its name is not declared.
+        for id in bringing {
+            let brought = &object.dependencies[&id];
+            self.spend(brought.len())?;
+            let mut together = IndexSet::from([id]);
+            together.extend(
+                brought
+                    .iter()
+                    .filter(|name| !object.required.contains(*name)),
+            );
+            // A brought name the object does not declare takes the rules' schemas.
+            for &name in together.iter().skip(1) {
+                if !named.contains_key(&name) {
+                    let mut schemas = Vec::new();
+                    self.apply_rules(&Property::Named(name), &mut schemas, &object.rules)?;
+                    named.insert(name, self.id(&schemas, ANY, &[])?);
+                }
+            }
+            let reachable = fits(together.len() as u64)
+                && together
+                    .iter()
+                    .skip(1)
+                    .all(|name| !object.dependencies.contains_key(name));
+            if reachable {
+                let mut child = named[&id];
+                for name in together.iter().skip(1) {
+                    child = self.require_both(Some(child), named[name]);
+                }
+                optional.push(child);
             }
         }
         self.nodes[owner].optional.extend(optional);
@@ -2049,10 +2153,10 @@ impl<'a> SchemaGraph<'a> {
             let object = self.id(&schemas, OBJECT, &node.excluded)?;
             let array = self.id(&schemas, ARRAY, &node.excluded)?;
             let kinds = vec![(object, 1), (array, 1)];
-            self.nodes[index].alternatives.push((1, kinds));
+            self.nodes[index].branches.push((1, kinds));
         }
         for list in lists {
-            let siblings = self.deciding_siblings(&list, named)?;
+            let siblings = self.rival_siblings(&list, named)?;
             let mut taken = Vec::new();
             for &branch in list.members.values() {
                 self.spend(1)?;
@@ -2068,30 +2172,31 @@ impl<'a> SchemaGraph<'a> {
                     schemas.pop();
                 }
             }
-            self.nodes[index].alternatives.push((1, taken));
+            self.nodes[index].branches.push((1, taken));
         }
         Ok(())
     }
 
     /// The `oneOf` siblings a branch's value must also miss: one every value
     /// of these kinds matches, or one whose miss settles what the value holds.
-    /// Read once per list and kinds, however many of its members are held.
-    fn deciding_siblings(
-        &mut self,
-        list: &Branches<'a>,
-        named: Kinds,
-    ) -> WalkResult<Rc<[&'a Value]>> {
+    /// Two unsettled siblings stand for the rest, so every branch misses one
+    /// and declares nothing optional. Read once per list and kinds.
+    fn rival_siblings(&mut self, list: &Branches<'a>, named: Kinds) -> WalkResult<Rc<[&'a Value]>> {
         let key = (from_ref(list), named);
         if let Some(siblings) = self.siblings.get(&key) {
             return Ok(Rc::clone(siblings));
         }
-        let mut siblings = Vec::new();
+        let (mut siblings, mut unsettled) = (Vec::new(), 0);
         for other in list.one_of.into_iter().flatten() {
             self.spend(1)?;
             let kinds = self.named_bounds(other)?.kinds;
-            if named & kinds.possible != 0
-                && (named & !kinds.guaranteed == 0 || self.settled_miss(other, named)?.is_some())
-            {
+            if named & kinds.possible == 0 {
+                continue;
+            }
+            if named & !kinds.guaranteed == 0 || self.settled_miss(other, named)?.is_some() {
+                siblings.push(other);
+            } else if unsettled < 2 {
+                unsettled += 1;
                 siblings.push(other);
             }
         }
@@ -2153,12 +2258,19 @@ impl<'a> SchemaGraph<'a> {
                 return Ok(at);
             }
             let (targets, local) = self.reference_and_keywords(at)?;
-            let &[Some(target)] = targets.as_slice() else {
-                break at;
+            let target = match targets.as_slice() {
+                &[Some(target)]
+                    if !local
+                        .is_some_and(|map| map.keys().any(|key| !reference_or_annotation(key))) =>
+                {
+                    target
+                }
+                [] => match local.and_then(sole_conjunct) {
+                    Some(member) => member,
+                    None => break at,
+                },
+                _ => break at,
             };
-            if local.is_some_and(|map| map.keys().any(|key| !reference_or_annotation(key))) {
-                break at;
-            }
             self.spend(1)?;
             at = target;
         };
@@ -2457,9 +2569,16 @@ impl<'a> SchemaGraph<'a> {
                         if schema && annotation(name) {
                             continue;
                         }
-                        let literal = match child.as_array() {
-                            Some(list) if schema && unordered(name) => {
-                                self.literal_set(child, list)?
+                        let literal = match child {
+                            Value::Array(list) if schema && unordered(name) => {
+                                self.literal_set(child, list, true)?
+                            }
+                            Value::Array(list) if schema && counted_in_any_order(name) => {
+                                self.literal_set(child, list, false)?
+                            }
+                            // One type name reads as the list of that name.
+                            Value::String(_) if schema && name == "type" => {
+                                self.literal_set(child, std::slice::from_ref(child), true)?
                             }
                             _ => self.literal(child),
                         };
@@ -2476,12 +2595,20 @@ impl<'a> SchemaGraph<'a> {
         Ok(self.literal(root))
     }
 
-    /// A keyword list JSON Schema reads as a set, keyed by its distinct members.
-    fn literal_set(&mut self, value: &'a Value, list: &[Value]) -> WalkResult<Literal> {
+    /// A keyword list JSON Schema reads without order, keyed by its sorted
+    /// members, each once when `distinct`.
+    fn literal_set(
+        &mut self,
+        value: &'a Value,
+        list: &[Value],
+        distinct: bool,
+    ) -> WalkResult<Literal> {
         self.spend(sort_cost(list.len()))?;
         let mut members: Vec<_> = list.iter().map(|member| self.literal(member)).collect();
         members.sort_unstable();
-        members.dedup();
+        if distinct {
+            members.dedup();
+        }
         Ok((
             ARRAY,
             self.literals.insert_full(LiteralKey::Set(members), value).0,
@@ -2557,8 +2684,13 @@ impl<'a> SchemaGraph<'a> {
         let mut gates = vec![Gate::default(); self.nodes.len()];
         let mut owners = vec![Vec::new(); gates.len()];
         for (index, node) in self.nodes.iter().enumerate() {
-            let requirements = node.alternatives.iter().chain(&node.counts);
-            let count = (node.needs.len() + node.alternatives.len() + node.counts.len()) as u64;
+            let requirements = node
+                .alternatives
+                .iter()
+                .chain(&node.branches)
+                .chain(&node.counts);
+            let count = node.needs.len() + node.alternatives.len() + node.branches.len();
+            let count = (count + node.counts.len()) as u64;
             let needed = count + u64::from(node.impossible);
             let available = u128::from(count);
             gates[index] = Gate { needed, available };
@@ -2614,19 +2746,44 @@ impl<'a> SchemaGraph<'a> {
             }
             let node = &self.nodes[index];
             let declares = declares && !node.unsettled_miss;
-            declared.extend(node.needs.iter().map(|&id| (id, declares)));
-            if declares {
-                declared.extend(node.optional.iter().map(|&id| (id, true)));
-            }
-            for (minimum, choices) in &node.alternatives {
-                let possible = choices
+            // A branch may narrow a child; one every finite branch holds unchanged
+            // it does not. A branch's unsettled miss may rule out any child.
+            let choices = node.branches.iter().flat_map(|(_, choices)| choices);
+            let held: Vec<HashSet<usize>> = choices
+                .filter(|&&(id, _)| gates[id].outcome() == Some(true))
+                .map(|&(id, _)| match &self.nodes[id] {
+                    branch if branch.unsettled_miss => HashSet::new(),
+                    branch => branch
+                        .needs
+                        .iter()
+                        .chain(&branch.optional)
+                        .copied()
+                        .collect(),
+                })
+                .collect();
+            let kept = |id: &usize| declares && held.iter().all(|children| children.contains(id));
+            declared.extend(node.needs.iter().map(|id| (*id, kept(id))));
+            declared.extend(
+                node.optional
                     .iter()
-                    .copied()
-                    .filter(|&(id, _)| gates[id].outcome() != Some(false));
-                let available: u128 = possible.clone().map(|(_, weight)| u128::from(weight)).sum();
-                for (id, weight) in possible {
-                    if available - u128::from(weight) < u128::from(*minimum) {
-                        declared.push((id, declares));
+                    .filter(|id| kept(id))
+                    .map(|&id| (id, true)),
+            );
+            // A choice is indispensable when the others cannot meet the minimum
+            // without it, wherever it stands among them.
+            let children = node.alternatives.iter().map(|choices| (choices, false));
+            let branches = node.branches.iter().map(|choices| (choices, true));
+            for ((minimum, choices), branch) in children.chain(branches) {
+                let mut weights: IndexMap<usize, u128> = IndexMap::new();
+                for &(id, weight) in choices {
+                    if gates[id].outcome() != Some(false) {
+                        *weights.entry(id).or_default() += u128::from(weight);
+                    }
+                }
+                let available: u128 = weights.values().sum();
+                for (&id, &weight) in &weights {
+                    if available - weight < u128::from(*minimum) {
+                        declared.push((id, if branch { declares } else { kept(&id) }));
                     }
                 }
             }
