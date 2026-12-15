@@ -2141,8 +2141,8 @@ fn send_t(a: &TreeSyncAdapter, items: &[(u64, &str)]) {
 }
 
 fn deliv(a: &TreeSyncAdapter, sid: Uuid, idx: u32, entries: Vec<RepairEntry>, last: bool) {
-    let page = make_page(sid, "glm-5", TreeKind::Token, idx, entries, last);
-    a.handle_incoming_repair_page(&[Bytes::from(bincode::serialize(&page).unwrap())]);
+    let page = make_page(sid, "glm-5", TreeKind::Token, idx, entries, None, last);
+    a.handle_incoming_repair_page(&[page_bytes(&page)]);
 }
 
 fn deliv1(a: &TreeSyncAdapter, sid: Uuid, idx: u32, toks: &[u32], url: &str, last: bool) {
@@ -2156,6 +2156,7 @@ fn seed_tok(p: &crate::policies::CacheAwarePolicy, toks: &[u32], url: &str) {
         TreeKind::Token,
         0,
         vec![token_entry(toks, &[(url, 1)])],
+        None,
         true,
     );
     p.apply_repair_page(&pg);
@@ -2177,7 +2178,7 @@ fn ins_tok(h: &dyn TreeHandle, hash: u64, url: &str) -> bool {
 fn tok_entry(p: &crate::policies::CacheAwarePolicy, hash: u64) -> Option<Vec<String>> {
     match p.lookup_repair_entry("glm-5", TreeKind::Token, hash)? {
         RepairEntry::Token { tenants, .. } => {
-            let mut urls: Vec<_> = tenants.into_iter().map(|(u, _)| u.into_owned()).collect();
+            let mut urls: Vec<_> = tenants.into_iter().map(|(u, _)| u.to_string()).collect();
             urls.sort_unstable();
             Some(urls)
         }
@@ -2197,15 +2198,15 @@ async fn unknown_hash_repair_routes_to_matching_policy_and_coalesces_siblings() 
     seed_tok(resp.dec.as_ref().unwrap(), &d48_toks, "http://d0:8000");
     let rm = MeshKV::new("node-a".into());
     let responder = adapter_over(&rm, resp.h, empty_peers());
-    let req = make_request(
+    let mut req = make_request(
         Uuid::now_v7(),
         "node-a",
         "node-b",
         "glm-5",
         TreeKind::Token,
         None,
-    )
-    .with_reason(RepairReason::UnknownHash(h48));
+    );
+    req.reason = RepairReason::UnknownHash(h48);
     let pages = collect_pages(&responder, &rm, req);
     assert!(!pages.is_empty());
 
@@ -2284,6 +2285,7 @@ async fn out_of_order_repair_promotes_trigger_and_coalesced_aliases_past_cap() {
         TreeKind::Token,
         0,
         entries[..256].to_vec(),
+        None,
         true,
     );
     assert_eq!(env.h.apply_repair_page(&init), 256);
@@ -2375,7 +2377,7 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
     mock.mark_known("glm-5", TreeKind::Token, purged_h);
     mock.mark_known("other-model", TreeKind::Token, other_h);
     let ex_a = adapter_over(&MeshKV::new("node-b".into()), mock.clone(), empty_peers());
-    let add = |sid, model: &str, th, age, items: &[(u64, &str)]| {
+    let add = |sid, model: &str, th, age: Duration, items: &[(u64, &str)]| {
         let mut p =
             RepairProgress::with_trigger_hash(sid, "node-a".into(), Instant::now() - age, th);
         if !age.is_zero() {
@@ -2426,9 +2428,10 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
         TreeKind::Token,
         0,
         Vec::new(),
+        None,
         true,
     );
-    ex_a.handle_incoming_repair_page(&[Bytes::from(bincode::serialize(&end).unwrap())]);
+    ex_a.handle_incoming_repair_page(&[page_bytes(&end)]);
 
     let applied = mock.applied_calls();
     assert!(applied

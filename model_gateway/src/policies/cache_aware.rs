@@ -4199,7 +4199,7 @@ impl CacheAwarePolicy {
         &self,
         workers: &[Arc<dyn Worker>],
         healthy_indices: &[usize],
-        matched_tenants: &[kv_index::TenantId],
+        matched_tenants: &[TenantId],
         matched: usize,
         input: usize,
         request_len: usize,

@@ -279,10 +279,7 @@ async fn producer_hook_publishes_delta_on_select_worker() {
 async fn bridge_returns_fallbacks_and_dispatches_default_policy() {
     use kv_index::hash_node_path;
 
-    use crate::{
-        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
-        policies::TreeSeedState,
-    };
+    use crate::{mesh::adapters::tree_sync::TreeRepairPage, policies::TreeSeedState};
 
     let eh = PolicyRegistryTreeHandle::new(Arc::new(PolicyRegistry::new(PolicyConfig::Random)));
     assert_eq!(
@@ -467,10 +464,13 @@ async fn bridge_lookup_and_merge_across_policies_and_block_sizes() {
         .lookup_repair_entry("glm-5", TreeKind::String, s_hash)
         .is_none());
 
-    let (ea, eb): (Vec<u32>, Vec<u32>) = (
-        (0..32).chain(100..116).collect(),
-        (0..32).chain(200..216).collect(),
-    );
+    let s_toks: Vec<u32> = (1000..1032).collect();
+    let s_th = hash_token_path(&s_toks);
+    assert_eq!(seed1_t(pre_s.as_ref(), &s_toks, "http://p0:8000"), 1);
+    let mut ea = s_toks.clone();
+    ea.extend(100..116);
+    let mut eb = s_toks;
+    eb.extend(200..216);
     let e_t = vec![
         RepairEntry::Token {
             tokens: ea,
@@ -479,7 +479,7 @@ async fn bridge_lookup_and_merge_across_policies_and_block_sizes() {
         tok_entry(eb, &[("http://d8:8000", 9)]),
     ];
     assert_eq!(seed(d, TreeKind::Token, e_t), 2);
-    assert!(l_tok(d, h_tok).is_none());
+    assert!(l_tok(d, s_th).is_none());
 
     let mut expected: Vec<String> = (0..9).map(|i| format!("http://d{i}:8000")).collect();
     expected.push("http://p0:8000".into());
@@ -488,7 +488,7 @@ async fn bridge_lookup_and_merge_across_policies_and_block_sizes() {
         .lookup_repair_entry("glm-5", TreeKind::String, s_hash)
         .unwrap();
     assert_eq!(entry_urls(&s_entry), expected);
-    assert_eq!(urls_tok(&pd_s, h_tok), expected);
+    assert_eq!(urls_tok(&pd_s, s_th), expected);
 
     let (bs_h, p32, _) = pd_handle(32, 16);
     let t48: Vec<u32> = (0..48).collect();
@@ -589,12 +589,11 @@ async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap()
         |h: &dyn TreeHandle, id| h.open_repair_stream_bound("glm-5", TreeKind::String, id, None);
     let (handle, prefill, decode) = pd_handle(16, 16);
     prefill.add_worker(
-        BasicWorkerBuilder::new("http://p0:8000")
+        &BasicWorkerBuilder::new("http://p0:8000")
             .worker_type(WorkerType::Prefill)
             .model(openai_protocol::model_card::ModelCard::new("glm-5"))
             .health_config(no_health_check())
-            .build()
-            .as_ref(),
+            .build(),
     );
     assert_eq!(cnt(prefill.as_ref(), "glm-5"), Some(0));
     assert_eq!(cnt(&handle, "glm-5"), Some(0));
@@ -815,7 +814,7 @@ async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
         .collect();
     let (p0, p_last) = (prompt(0), prompt(cap));
     let (h0, h_last) = (hash_token_path(&p0), hash_token_path(&p_last));
-    let prom = |m, p: &[u32], h| sh.promote_remote_alias(m, TreeKind::Token, p, h);
+    let prom = |m: &str, p: &[u32], h| sh.promote_remote_alias(m, TreeKind::Token, p, h);
     assert_eq!(seed(&sh, TreeKind::Token, vec![bulk[0].clone()]), 1);
     prom("glm-5", &p0, h0);
     assert_eq!(seed(&sh, TreeKind::Token, bulk[1..].to_vec()), cap);

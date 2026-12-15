@@ -829,6 +829,10 @@ impl TokenTree {
                 })
     }
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal helper matching entry_by_hash tuple shape"
+    )]
     fn lookup_hashed_node(
         &self,
         path_hash: u64,

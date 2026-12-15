@@ -3628,7 +3628,7 @@ fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_ev
             h32,
             Some((h48, 48)),
             true,
-        )
+        );
     };
     let out = |h, u| tree.insert_tenant_by_hash_outcome(h, u);
     seed();
