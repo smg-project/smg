@@ -700,7 +700,8 @@ DEFAULT_REASONING_EFFORT = "high""#;
 
     /// A request with tools renders `medium` as the budget of the checkpoint's
     /// template for tools (`tool_use` in `tokenizer_config.json`), the one such
-    /// a request would render through; a request without tools, the default's.
+    /// a request would render through, here one that writes it only when tools
+    /// are declared; a request without tools, the default's.
     #[test]
     fn v41_medium_with_tools_renders_the_budget_of_the_template_for_tools() {
         let template = |medium: u8| {
@@ -713,7 +714,7 @@ DEFAULT_REASONING_EFFORT = "high""#;
         let (tmp, tok) = write_v41_model_dir(None);
         let config = json!({"chat_template": [
             {"name": "default", "template": template(75)},
-            {"name": "tool_use", "template": template(40)},
+            {"name": "tool_use", "template": format!("{{%- if tools -%}}{}{{%- endif -%}}", template(40))},
         ]});
         fs::write(tmp.path().join("tokenizer_config.json"), config.to_string()).unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();

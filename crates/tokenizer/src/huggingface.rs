@@ -3997,7 +3997,7 @@ impl HuggingFaceTokenizer {
                 apply_deepseek_v4(messages, &params).map(|marked| (marked, false))
             }
             Renderer::DeepseekV41(table) => {
-                // The budget of the template a request with tools would render through.
+                // The budget of the template this request renders through, with or without tools.
                 let medium_budget = self.medium_budgets[usize::from(params.tools.is_some())];
                 apply_deepseek_v41(messages, &params, table, medium_budget)
                     .map(|marked| (marked, false))
@@ -4464,8 +4464,8 @@ fn detect_dsv41_effort_table(dir: &Path) -> deepseek_v41::EffortTable {
 }
 
 /// V4.1's `medium` budgets from `template`, for a request without tools and
-/// one with them, each read from the template such a request would render
-/// through (`ChatTemplateState::template_for_tools`). Read only under the
+/// one with them, each read from a render that declares tools as such a
+/// request does, so the render goes through the same template. Read only under the
 /// rescaled effort table, whose numbers the templates carry; `[None; 2]`
 /// (the table's budget stands) under the first encoder's table and for any
 /// other renderer.
@@ -4476,8 +4476,7 @@ fn template_medium_budgets(renderer: Renderer, template: &ChatTemplateState) -> 
     ) {
         return [None; 2];
     }
-    let budgets =
-        [false, true].map(|tools| template_medium_budget(template.template_for_tools(tools)));
+    let budgets = [false, true].map(|tools| template_medium_budget(template, tools));
     debug!(
         ?budgets,
         "DeepSeek V4.1 `medium` budgets from the chat template, without and with tools \
@@ -4487,15 +4486,24 @@ fn template_medium_budgets(renderer: Renderer, template: &ChatTemplateState) -> 
 }
 
 /// The budget `template` writes for `reasoning_effort: "medium"`: the number
-/// in the encoder's own effort line ([`deepseek_v41::REASONING_EFFORT_TEMPLATE`])
-/// where the template's render of a thinking `medium` turn writes it. No V4.1
+/// after the encoder's effort label (`Reasoning Effort: ` in
+/// [`deepseek_v41::REASONING_EFFORT_TEMPLATE`]) where the template's render of
+/// a thinking `medium` turn, with one function tool when `tools`, writes it. No V4.1
 /// encoder maps `medium` (DeepSeek's own refuses it), so the checkpoint's chat
 /// template is the one reference for it, and its revisions differ: 62 in
 /// DeepSeek-V4.1-Flash's, 75 in its 1017 and 1214 releases'. `None` (the
 /// effort table's budget stands) when the template refuses `medium`, writes
-/// no such line, or a budget outside 1 to 100.
-fn template_medium_budget(template: &ChatTemplateState) -> Option<u8> {
-    let (before, after) = deepseek_v41::REASONING_EFFORT_TEMPLATE.split_once("{budget}")?;
+/// no such label with a number after it, or a budget outside 1 to 100.
+fn template_medium_budget(template: &ChatTemplateState, tools: bool) -> Option<u8> {
+    let (label, _) = deepseek_v41::REASONING_EFFORT_TEMPLATE.split_once("{budget}")?;
+    let tool = [serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "probe",
+            "description": "probe",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    })];
     // A thinking turn, in each spelling V4.1's templates take: `thinking_mode`
     // and its `thinking` and `enable_thinking` aliases. (`params.thinking`
     // would set the toggle the template's source suggests, `thinking_mode:
@@ -4511,14 +4519,16 @@ fn template_medium_budget(template: &ChatTemplateState) -> Option<u8> {
             &[serde_json::json!({"role": "user", "content": "probe"})],
             ChatTemplateParams {
                 add_generation_prompt: true,
+                tools: tools.then_some(&tool[..]),
                 template_kwargs: Some(&kwargs),
                 ..Default::default()
             },
         )
         .ok()?;
-    let line = &rendered[rendered.find(before)? + before.len()..];
-    let (budget, _) = line.split_once(after.trim_end())?;
-    budget
+    let after = &rendered[rendered.find(label)? + label.len()..];
+    after
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
         .parse::<u8>()
         .ok()
         .filter(|budget| (1..=100).contains(budget))

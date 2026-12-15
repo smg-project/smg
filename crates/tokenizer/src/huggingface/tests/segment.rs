@@ -665,6 +665,10 @@ fn medium_renders_the_budget_the_active_v41_template_writes() {
             format!("{{{{ strftime_now('%s.%f') }}}}{{%- set budget = 75 -%}}{EFFORT_LINE}{messages}"),
             "a template that writes the time",
         ),
+        (
+            format!("{{%- set budget = 75 -%}}Reasoning Effort: {{{{ budget }}}} (range 1-100)\n{messages}"),
+            "a short effort line",
+        ),
     ] {
         tok.set_chat_template(template).unwrap();
         assert_eq!(budget_written(&tok, json!("medium")), 75, "{case}");
