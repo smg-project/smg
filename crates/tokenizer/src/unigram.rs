@@ -325,6 +325,12 @@ impl UnigramEncoder {
         kept
     }
 
+    /// Whether the map leaves `byte` as it is, so that it is copied as it
+    /// is: a byte of ASCII of [`Self::kept`].
+    fn keeps(&self, byte: u8) -> bool {
+        byte < 0x80 && self.kept[usize::from(byte)]
+    }
+
     /// `text` as the character map leaves it. The map works one cluster at
     /// a time, and between two bytes of ASCII there is always a cluster
     /// boundary (a carriage return before a line feed apart). So a run of
@@ -332,42 +338,29 @@ impl UnigramEncoder {
     /// [`Self::stretch`]; a kept byte beside a character beyond ASCII goes
     /// with that character, for the two may be one cluster.
     fn normalized<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
-        let bytes = text.as_bytes();
-        let fast = |at: usize| bytes[at] < 0x80 && self.kept[usize::from(bytes[at])];
-        if (0..bytes.len()).all(fast) {
+        if text.bytes().all(|byte| self.keeps(byte)) {
             return text;
         }
         self.mapped(map, text, out)
     }
 
-    /// `text`, which holds a byte the map may change, as the map leaves it.
-    /// `#[inline(never)]`: a text the map keeps whole pays its check in
-    /// [`Self::normalized`] and nothing of this function.
+    /// `text`, which holds a byte the map may change, as the map leaves it:
+    /// each run of bytes the map keeps copied, and [`Self::stretch`]
+    /// writing the rest. `#[inline(never)]`: a text the map keeps whole
+    /// pays its check in [`Self::normalized`] and nothing of this function.
     #[inline(never)]
     fn mapped<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
-        self.stretches(text, out, |stretch, out| Self::stretch(map, stretch, out))
-    }
-
-    /// `text`, which holds a byte the map may change, with each run of
-    /// bytes the map keeps copied and `map_stretch` writing the rest.
-    fn stretches<'a>(
-        &self,
-        text: &'a str,
-        out: &'a mut String,
-        mut map_stretch: impl FnMut(&str, &mut String),
-    ) -> &'a str {
         let bytes = text.as_bytes();
-        let fast = |at: usize| bytes[at] < 0x80 && self.kept[usize::from(bytes[at])];
         out.clear();
         let mut done = 0;
         let mut at = 0;
         while at < bytes.len() {
-            if !fast(at) {
+            if !self.keeps(bytes[at]) {
                 at += 1;
                 continue;
             }
             let mut start = at;
-            while at < bytes.len() && fast(at) {
+            while at < bytes.len() && self.keeps(bytes[at]) {
                 at += 1;
             }
             let mut end = at;
@@ -379,14 +372,14 @@ impl UnigramEncoder {
             }
             if start < end {
                 if done < start {
-                    map_stretch(&text[done..start], out);
+                    Self::stretch(map, &text[done..start], out);
                 }
                 out.push_str(&text[start..end]);
                 done = end;
             }
         }
         if done < bytes.len() {
-            map_stretch(&text[done..], out);
+            Self::stretch(map, &text[done..], out);
         }
         out
     }
@@ -418,22 +411,26 @@ impl UnigramEncoder {
     }
 
     /// How many bytes from the start of `bytes`, a stretch, are taken one
-    /// character at a time: each a byte of ASCII other than a carriage
-    /// return or a line feed, or a character of three bytes for which
-    /// [`Self::unit`] holds, and each followed by the stretch's end or by a
-    /// character for which [`Self::unit`] holds. The walk stops at the
-    /// first character that fails either test and does not go on past it.
-    /// Each character taken has the stretch's start or a character taken
-    /// before it on its left: so, under the property [`Self::unit`] states
-    /// and the test `every_character_of_the_ranges_is_cut_from_its_neighbors`
-    /// checks, each is a cluster of its own, and the end of the prefix is a
-    /// place no cluster spans.
+    /// character at a time. A byte of ASCII other than a carriage return,
+    /// or a character of three bytes for which [`Self::unit`] holds, is
+    /// taken where the character after it is one for which [`Self::unit`]
+    /// holds or the stretch ends; a line feed is taken whatever follows it,
+    /// for the segmenter cuts after every line feed. The walk stops at the
+    /// first character it does not take and does not go on past it. Each
+    /// character taken has the stretch's start or a character taken before
+    /// it on its left, and neither is a carriage return: a stretch never
+    /// starts right after one, for [`Self::kept`] holds no carriage return
+    /// and so a run copied as it is never ends with one. So, under the
+    /// property [`Self::unit`] states and the test
+    /// `every_character_of_the_ranges_is_cut_from_its_neighbors` checks,
+    /// each character taken is a cluster of its own, and the end of the
+    /// prefix is a place no cluster spans.
     fn taken(bytes: &[u8]) -> usize {
         let mut at = 0;
         while at < bytes.len() {
             let byte = bytes[at];
             let end = if byte < 0x80 {
-                if byte == b'\r' || byte == b'\n' {
+                if byte == b'\r' {
                     break;
                 }
                 at + 1
@@ -442,7 +439,7 @@ impl UnigramEncoder {
             } else {
                 break;
             };
-            if end < bytes.len() && !Self::unit(bytes, end) {
+            if end < bytes.len() && !Self::unit(bytes, end) && byte != b'\n' {
                 break;
             }
             at = end;
@@ -451,20 +448,20 @@ impl UnigramEncoder {
     }
 
     /// Whether the character that starts at `at` of `bytes`, valid UTF-8,
-    /// is cut from a neighbor that is another such character: a byte of
-    /// ASCII, or a
-    /// character of the ranges from [`CJK_PUNCTUATION_FIRST`] to
-    /// [`FULLWIDTH_FORMS_LAST`], each a part of the Unicode block its
-    /// constant names. Characters of two and four bytes are not, planes 2
-    /// and 3 among them. The encoder relies on one property
-    /// of the characters of the ranges: the library's grapheme segmenter
-    /// cuts each of them from a byte of ASCII on either side and from a
-    /// character of the ranges on either side, so one with such neighbors,
-    /// or a stretch's edge, is a cluster of its own. Under the segmentation
-    /// rules of Unicode that holds for the class Other, which every one of
-    /// them has in the data of `unicode-segmentation` 1.13 (Unicode 17).
-    /// The crate does not depend on `unicode-segmentation` and cannot read
-    /// the version the library is built with: the test
+    /// is a byte of ASCII or a character of the ranges from
+    /// [`CJK_PUNCTUATION_FIRST`] to [`FULLWIDTH_FORMS_LAST`], each a part of
+    /// the Unicode block its constant names: two such characters side by
+    /// side are two clusters, a carriage return before a line feed apart.
+    /// Characters of two and four bytes are not, planes 2 and 3 among them.
+    /// The encoder relies on one property of the characters of the ranges:
+    /// the library's grapheme segmenter cuts each of them from a byte of
+    /// ASCII on either side and from a character of the ranges on either
+    /// side, so one with such neighbors, or a stretch's edge, is a cluster
+    /// of its own. Under the segmentation rules of Unicode that holds for
+    /// the class Other, which every one of them has in the data of
+    /// `unicode-segmentation` 1.13 (Unicode 17). The crate does not depend
+    /// on `unicode-segmentation` and cannot read the version the library is
+    /// built with: the test
     /// `every_character_of_the_ranges_is_cut_from_its_neighbors` holds every
     /// code point of the ranges to the property in every build. Hangul is
     /// not taken: its syllables join the jamo after them, and the ranges
