@@ -56,10 +56,11 @@ pub(super) const USER: &str = control!("<｜User｜>");
 pub(super) const ASSISTANT: &str = control!("<｜Assistant｜>");
 pub(super) const LATEST_REMINDER: &str = control!("<｜latest_reminder｜>");
 
-/// The grounding tokens of the V4 family. Their spellings in an assistant
-/// message's content or reasoning are the one place the family's reference
-/// library turns request text into control tokens (a vision model's earlier
-/// answer quotes them); every other spelling there stays text.
+/// The grounding tokens of the V4 family. These are the only spellings in
+/// request text that the family's reference library turns into control
+/// tokens: in an assistant message's content or reasoning (a vision model's
+/// earlier answer quotes them), and under V4.1 also in a tool call's
+/// parameters ([`DsmlTags::marks_grounding`]). Every other spelling stays text.
 const GROUNDING_TOKENS: [&str; 8] = [
     "<｜ref｜>",
     "<｜/ref｜>",
@@ -71,8 +72,8 @@ const GROUNDING_TOKENS: [&str; 8] = [
     "<｜/polygon｜>",
 ];
 
-/// Assistant content or reasoning with each grounding token in it marked as
-/// a control token, the rest left as it is; borrowed when it has none.
+/// Assistant text with each grounding token in it marked as a control token,
+/// the rest left as it is; borrowed when it has none.
 pub(super) fn mark_grounding_tokens(text: &str) -> Cow<'_, str> {
     static MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
     if !text.contains('<') {
@@ -102,7 +103,8 @@ pub(super) fn mark_grounding_tokens(text: &str) -> Cow<'_, str> {
     Cow::Owned(marked)
 }
 
-/// DSML tag strings that differ between the V4-family DSML dialects.
+/// What differs between the V4-family DSML dialects: the tag strings, and
+/// whether a call's arguments mark grounding tokens.
 ///
 /// V4 uses bare `invoke`/`parameter`; V4.1 uses ` invoke`/` parameter` (a
 /// leading space on each). The block name (`tool_calls` vs. ` calls`) is
@@ -112,6 +114,10 @@ pub(super) fn mark_grounding_tokens(text: &str) -> Cow<'_, str> {
 pub(super) struct DsmlTags {
     pub invoke: &'static str,
     pub parameter: &'static str,
+    /// Whether the grounding tokens in a call's parameter names and values
+    /// are control tokens, as in the assistant turn's content: V4.1 follows
+    /// DeepSeek-V4.1-Flash-1214's encoder, which marks them; V4 keeps them text.
+    pub marks_grounding: bool,
 }
 
 /// Errors raised when a message list is malformed: one type for the three
@@ -426,7 +432,7 @@ pub(super) fn drop_thinking_messages(
 
 /// Encode a single tool call's `arguments` value into `<DSML_TOKEN><parameter>`
 /// blocks, mirroring the reference `encode_arguments_to_dsml` (HF
-/// `encoding.py`, identical in the engine's port).
+/// `encoding.py`).
 ///
 /// `arguments` may arrive as a JSON *string* (raw OpenAI tool_calls) or as an
 /// already-parsed value — `model_gateway`'s `process_tool_call_arguments`
@@ -475,12 +481,24 @@ pub(super) fn push_arguments_dsml(out: &mut String, arguments: &Value, tags: &Ds
             Value::String(text) => ("true", Cow::Borrowed(text.as_str())),
             other => ("false", Cow::Owned(to_json(other))),
         };
+        // The parse above makes a mark a client escaped in JSON text (`\ufdd0`) a
+        // character after the request's marks were stripped: strip it here, so that
+        // only the renderer's own marks reach the prompt.
+        let (key, value_str) = (marks::strip(key), marks::strip(&value_str));
+        let (key, value_str) = if tags.marks_grounding {
+            (
+                mark_grounding_tokens(&key),
+                mark_grounding_tokens(&value_str),
+            )
+        } else {
+            (Cow::Borrowed(&*key), Cow::Borrowed(&*value_str))
+        };
         out.extend([
             "<",
             DSML,
             tags.parameter,
             " name=\"",
-            key,
+            &*key,
             "\" string=\"",
             is_str,
             "\">",
@@ -811,11 +829,37 @@ mod tests {
     const V41_TAGS: DsmlTags = DsmlTags {
         invoke: " invoke",
         parameter: " parameter",
+        marks_grounding: true,
     };
     const V4_TAGS: DsmlTags = DsmlTags {
         invoke: "invoke",
         parameter: "parameter",
+        marks_grounding: false,
     };
+
+    /// V4.1 marks the grounding tokens in parameter names and values (the
+    /// JSON text of a non-string value included) as control tokens; V4
+    /// writes the same flat text with none marked.
+    #[test]
+    fn v41_marks_grounding_tokens_in_parameter_names_and_values_and_v4_does_not() {
+        let arguments = json!({"<｜ref｜>k": "the <｜ref｜>cat<｜/ref｜>", "n": ["<｜box｜>"]});
+        let v41 = encode_arguments_to_dsml(&arguments, &V41_TAGS);
+        let v4 = encode_arguments_to_dsml(&arguments, &V4_TAGS);
+        let marked = |text: &str, token: &str| text.matches(&*marks::mark(token)).count();
+        assert_eq!(marked(&v41, "<｜ref｜>"), 2);
+        assert_eq!(marked(&v41, "<｜/ref｜>"), 1);
+        assert_eq!(marked(&v41, "<｜box｜>"), 1);
+        for token in ["<｜ref｜>", "<｜/ref｜>", "<｜box｜>"] {
+            assert_eq!(marked(&v4, token), 0, "{token}");
+        }
+        assert_eq!(
+            marks::strip(&v41).replace(" parameter", "parameter"),
+            marks::strip(&v4)
+        );
+        // Arguments that are no JSON object are one `arguments` parameter, marked alike.
+        let fallback = encode_arguments_to_dsml(&json!("x <｜ref｜>"), &V41_TAGS);
+        assert_eq!(marked(&fallback, "<｜ref｜>"), 1);
+    }
 
     /// The helper is shared with V4: these are the three input shapes whose
     /// V4 output changed when it started mirroring the reference (they used
