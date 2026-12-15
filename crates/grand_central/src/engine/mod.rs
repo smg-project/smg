@@ -63,6 +63,8 @@ pub use framework::{
     ScoreSpread, Scorer, Scratch, Shortlist, TieBand, WeightedScorer, DRAW_BOUND, DRAW_FROM,
 };
 #[cfg(feature = "in-process")]
+pub use framework::{EpdBindingRule, EpdOverloadMode};
+#[cfg(feature = "in-process")]
 pub use in_process::encode::EncodeLists;
 #[cfg(feature = "in-process")]
 pub use in_process::lent_trees::{EngineCaches, LentTree, LentTrees, TreeHost, TreeWord};

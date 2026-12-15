@@ -137,7 +137,7 @@ impl HeaderAsked {
     /// each with values, and share none of them. A request is read one
     /// value of a header ([`Self::carried_by`]). Each value of the shorter
     /// list is searched in the longer, sorted one ([`Self::of`]).
-    fn apart_from(&self, other: &Self) -> bool {
+    pub(super) fn apart_from(&self, other: &Self) -> bool {
         if self.at != other.at || self.values.is_empty() || other.values.is_empty() {
             return false;
         }
@@ -148,6 +148,22 @@ impl HeaderAsked {
         };
         !few.iter().any(|value| many.binary_search(value).is_ok())
     }
+
+    /// Whether every request carrying `self` also satisfies `other`.
+    #[cfg(feature = "in-process")]
+    pub(super) fn covered_by(&self, other: &Self) -> bool {
+        if self.at != other.at {
+            return false;
+        }
+        if other.values.is_empty() {
+            return true;
+        }
+        !self.values.is_empty()
+            && self
+                .values
+                .iter()
+                .all(|value| other.values.binary_search(value).is_ok())
+    }
 }
 
 /// Whether two closed ranges that two matches state of one fact share no
@@ -157,9 +173,24 @@ fn ranges_apart<T: PartialOrd>(one: Option<(T, T)>, other: Option<(T, T)>) -> bo
     one.zip(other).is_some_and(apart)
 }
 
-// `asks_nothing`, `holds`, `apart_from` and (with `in-process`)
-// `sizes_and_bands` destructure every field, so a new field fails the
-// build until each handles it.
+/// Inserts a closed range into sorted, disjoint, non-adjacent intervals.
+fn cover_range(covered: &mut Vec<(u32, u32)>, (mut start, mut end): (u32, u32)) {
+    let first = covered.partition_point(|&(_, r_end)| r_end < start.saturating_sub(1));
+    let mut last = first;
+    while let Some(&(r_start, r_end)) = covered.get(last) {
+        if r_start > end.saturating_add(1) {
+            break;
+        }
+        start = start.min(r_start);
+        end = end.max(r_end);
+        last += 1;
+    }
+    covered.splice(first..last, [(start, end)]);
+}
+
+// `asks_nothing`, `holds`, `apart_from`, `prompt_only_range` and (with
+// `in-process`) `sizes_and_bands` destructure every field, so a new field
+// fails the build until each handles it.
 impl RequestMatch {
     /// Whether the binding asks nothing of a request: every request of its
     /// model and phase is its own.
@@ -229,6 +260,25 @@ impl RequestMatch {
             || ranges_apart(*priority, other.priority)
             || tenants.is_some_and(|(one, other)| one.hash != other.hash)
             || headers.is_some_and(|(one, other)| one.apart_from(other))
+    }
+
+    /// The prompt-token range this match takes when it asks nothing else
+    /// (`uncached`, `tenant`, `priority` and `header` are `None`).
+    pub(super) const fn prompt_only_range(&self) -> Option<(u32, u32)> {
+        let Self {
+            prompt_size,
+            uncached,
+            tenant,
+            priority,
+            header,
+        } = self;
+        if uncached.is_some() || tenant.is_some() || priority.is_some() || header.is_some() {
+            return None;
+        }
+        Some(match prompt_size {
+            Some(sizes) => *sizes,
+            None => (0, u32::MAX),
+        })
     }
 
     /// The prompt sizes and the priority bands this match takes, a range it
@@ -994,16 +1044,24 @@ impl Engine {
         let asked = self.by_model.as_deref();
         let asked = asked.filter(|table| table.asks_requests());
         let bindings: &[Entry] = if asked.is_some() { &self.bindings } else { &[] };
-        // Whether the walk goes on: behind a binding that asks nothing no
-        // other takes a request.
+        // Whether the walk goes on: behind a binding that asks nothing (or once
+        // prompt-only bindings already cover `0..=u32::MAX`) no other takes a request.
         let mut open = true;
+        let mut covered: Vec<(u32, u32)> = Vec::new();
         let named = bindings.iter().enumerate();
         named
             .filter(move |(_, entry)| entry.takes(model, phase))
             .map(move |(at, entry)| (at, entry, asked.and_then(|table| table.asks(at))))
             .take_while(move |(.., asks)| {
                 let taken = open;
-                open = asks.is_some();
+                if let Some((start, end)) = asks.and_then(RequestMatch::prompt_only_range) {
+                    if start <= end {
+                        cover_range(&mut covered, (start, end));
+                    }
+                    open = covered.as_slice() != [(0, u32::MAX)];
+                } else if asks.is_none() {
+                    open = false;
+                }
                 taken
             })
     }

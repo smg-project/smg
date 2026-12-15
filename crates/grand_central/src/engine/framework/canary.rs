@@ -29,7 +29,7 @@ use super::{
     Plan, ShadowRows, Tenant, CANARIES, PAIR_CANARIES, PHASES,
 };
 #[cfg(feature = "in-process")]
-use super::{rest_under, ByBinding, Drawn, DrawnPair, Scratch};
+use super::{rest_under, ByBinding, Drawn, DrawnPair, RequestMatch, Scratch};
 #[cfg(feature = "in-process")]
 use crate::engine::{
     decision::Decision,
@@ -173,6 +173,39 @@ impl Canary {
     #[cfg(feature = "in-process")]
     pub(super) const fn told_by_request(&self) -> bool {
         !matches!(self.by, CanaryBy::Share(_))
+    }
+
+    /// Whether this canary takes every request matched by its binding.
+    #[cfg(feature = "in-process")]
+    pub(super) fn takes_all_matching(&self, asks: Option<&RequestMatch>) -> bool {
+        match &self.by {
+            CanaryBy::Share(100..) => true,
+            CanaryBy::Header(header) => asks
+                .and_then(|match_rule| match_rule.header.as_ref())
+                .is_some_and(|bound| bound.covered_by(header)),
+            CanaryBy::Tenants(tenants) => asks
+                .and_then(|match_rule| match_rule.tenant.as_ref())
+                .is_some_and(|bound| tenants.contains(bound)),
+            CanaryBy::Share(_) => false,
+        }
+    }
+
+    /// Whether this canary takes no request matched by its binding.
+    #[cfg(feature = "in-process")]
+    pub(super) fn takes_none_matching(&self, asks: Option<&RequestMatch>) -> bool {
+        match &self.by {
+            CanaryBy::Share(0) => true,
+            CanaryBy::Header(header) => asks
+                .and_then(|match_rule| match_rule.header.as_ref())
+                .is_some_and(|bound| bound.apart_from(header)),
+            CanaryBy::Tenants(tenants) => {
+                tenants.is_empty()
+                    || asks
+                        .and_then(|match_rule| match_rule.tenant.as_ref())
+                        .is_some_and(|bound| !tenants.contains(bound))
+            }
+            CanaryBy::Share(_) => false,
+        }
     }
 
     /// Whether the canary decides the request of `facts`.

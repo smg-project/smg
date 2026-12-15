@@ -37,10 +37,14 @@ use super::{
     lists::LentList, made::Made, signals, single, single::Stepped, with_shadow::Beside, InProcess,
     Loaded, PoolMembers,
 };
-use crate::engine::{
-    decision::{Decision, ShedReason, BINDING_LABELS},
-    decision_engine::{Request, RequestMaker},
-    view::{Constraints, Phase},
+use crate::{
+    document::Pairing,
+    engine::{
+        decision::{Decision, ShedReason, BINDING_LABELS},
+        decision_engine::{Request, RequestMaker},
+        framework::EpdBindingRule,
+        view::{Constraints, Phase},
+    },
 };
 
 thread_local! {
@@ -327,6 +331,31 @@ impl InProcess {
         let records = own.members_of(list).records(spec, &own.clock);
         // A request held to no place yet is held to the list's own cut.
         Some(records.carrying(mask).len())
+    }
+
+    /// Evaluates `f` against one consistent in-force document snapshot for `model`:
+    /// active pair mode, reachable non-`single` rules at [`Phase::Prefill`], and a
+    /// label-mask resolver.
+    pub fn with_epd_bindings<R>(
+        &self,
+        model: &str,
+        f: impl FnOnce(
+            Pairing,
+            &[EpdBindingRule],
+            &dyn Fn(u64, LentList<'_>) -> Option<Vec<usize>>,
+        ) -> R,
+    ) -> R {
+        let document = self.in_force();
+        let own = self.under(&document);
+        let spec = &own.document.spec;
+        let rules = spec.engine().epd_binding_rules(model);
+        let resolve = |mask: u64, list: LentList<'_>| {
+            (mask != 0).then(|| {
+                let records = own.members_of(list).records(spec, &own.clock);
+                records.carrying(mask).iter().map(|&i| i as usize).collect()
+            })
+        };
+        f(spec.pairing(), &rules, &resolve)
     }
 
     /// Whether the document in force places the request a host's route

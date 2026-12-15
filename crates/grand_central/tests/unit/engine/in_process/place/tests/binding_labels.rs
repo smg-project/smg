@@ -1658,3 +1658,103 @@ fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
         "a size selects single requests"
     );
 }
+
+#[test]
+fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_canary() {
+    let rr_prof = PolicySpec::preset("round_robin")
+        .unwrap()
+        .profiles
+        .remove("round_robin")
+        .unwrap();
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .naming_profiles()
+        .following_first_decisions();
+    let build = |d: &PolicySpec| {
+        hosted(InProcess::new(
+            AppliedSpec::validate_in(d, &catalog, &[]).expect("valid"),
+        ))
+    };
+
+    use serde_json::json;
+    fn jv<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+    let mut doc = PolicySpec::epd_presets("round_robin", "cache_aware", "round_robin").unwrap();
+    doc.view.labels.push("tier=gold".to_owned());
+    doc.profiles.insert("rr".into(), rr_prof.clone());
+    doc.profiles.insert(
+        "h".into(),
+        jv(json!({"filter":["healthy"],"pick":"round-robin"})),
+    );
+    doc.bindings = jv(json!([
+        {"match": {"model": "single-*"}, "profile": "rr"},
+        {"match": {"model": "healthy-*"}, "plan": "epd", "profile": {"encode": "h", "prefill": "h", "decode": "decode"}},
+        {"match": {"model": "ca-*"}, "plan": "epd", "profile": {"encode": "encode", "prefill": "prefill", "decode": "decode"}, "labels": ["tier=gold"], "canary": {"profile": {"prefill": "rr"}, "percent": 100}},
+        {"match": {"model": "*"}, "plan": "epd", "profile": {"encode": "encode", "prefill": "prefill", "decode": "decode"}}
+    ]));
+    let engine = build(&doc);
+    engine.with_epd_bindings("single-1", |p, r, _| {
+        assert!(p == crate::document::Pairing::Lenient && r.is_empty());
+    });
+    let list = six();
+    let members = PublishedList::new(Arc::clone(&list));
+    engine.with_epd_bindings("healthy-1", |_, rules, _| {
+        let m: Vec<_> = rules[0].overload_modes().collect();
+        assert!(rules.len() == 1 && m.len() == 1 && !m[0].prefill_weighs_load);
+        assert!(
+            m[0].prefill_ignores_overload
+                && m[0].encode_ignores_overload
+                && !m[0].decode_ignores_overload
+        );
+    });
+    engine.with_epd_bindings("ca-1", |_, rules, resolve| {
+        let m: Vec<_> = rules[0].overload_modes().collect();
+        assert!(
+            rules.len() == 1 && rules[0].places_encode && m.len() == 1 && !m[0].prefill_weighs_load
+        );
+        assert!(resolve(0, members.lent()).is_none());
+        assert_eq!(
+            resolve(rules[0].label_mask, members.lent()),
+            Some(vec![0, 1, 4])
+        );
+    });
+
+    let mut req_doc = PolicySpec::pair_presets("cache_aware", "round_robin").expect("pd preset");
+    req_doc.view.labels.push("tier=gold".to_owned());
+    req_doc.profiles.insert("rr".to_owned(), rr_prof);
+    req_doc.bindings = jv(json!([
+        {"match": {"model": "gold-*", "prompt_tokens": {"min": 128}}, "plan": "pd-pair", "profile": {"prefill": "prefill", "decode": "decode"}, "labels": ["tier=gold"]},
+        {"match": {"model": "gold-*", "prompt_tokens": {"max": 127}}, "plan": "pd-pair", "profile": {"prefill": "prefill", "decode": "decode"}, "canary": {"profile": {"prefill": "rr"}, "percent": 50}},
+        {"match": {"model": "*"}, "plan": "pd-pair", "profile": {"prefill": "prefill", "decode": "decode"}}
+    ]));
+    let req_engine = build(&req_doc);
+    req_engine.with_epd_bindings(GOLD, |_, rules, resolve| {
+        let w = |i: usize| {
+            rules[i]
+                .overload_modes()
+                .map(|m| m.prefill_weighs_load)
+                .collect::<Vec<_>>()
+        };
+        assert!(rules.len() == 2 && !rules[0].places_encode && !rules[1].places_encode);
+        assert_eq!((w(0), w(1)), (vec![true], vec![false, true]));
+        assert!(
+            resolve(rules[0].label_mask, members.lent()) == Some(vec![0, 1, 4])
+                && rules[1].label_mask == 0
+        );
+    });
+    req_engine.with_epd_bindings("unmatched", |_, r, _| assert_eq!(r.len(), 1));
+
+    let mut hdr_doc = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap();
+    hdr_doc.view.headers.push("x-canary".into());
+    hdr_doc
+        .profiles
+        .insert("h".into(), doc.profiles["h"].clone());
+    hdr_doc.bindings = jv(json!([
+        {"match": {"model": "*", "header": {"name": "x-canary", "values": ["on"]}}, "plan": "epd", "profile": {"encode": "h", "prefill": "h", "decode": "decode"}, "canary": {"profile": {"encode": "encode", "prefill": "prefill"}, "header": {"name": "x-canary", "values": ["on"]}}}
+    ]));
+    build(&hdr_doc).with_epd_bindings("m", |_, rules, _| {
+        let m: Vec<_> = rules[0].overload_modes().collect();
+        assert!(m.len() == 1 && !m[0].prefill_ignores_overload && !m[0].encode_ignores_overload);
+    });
+}

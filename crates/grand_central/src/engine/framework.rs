@@ -105,6 +105,8 @@ pub(crate) use alone::AloneAsks;
 pub(crate) use alone::ModelTakers;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 #[cfg(feature = "in-process")]
+pub use binding_labels::{EpdBindingRule, EpdOverloadMode};
+#[cfg(feature = "in-process")]
 pub(crate) use canary::NumberHolds;
 pub(crate) use canary::{Canary, CanaryBy};
 use canary::{ASKED, OWN, TAKEN};

@@ -22315,6 +22315,159 @@ mod tests {
             assert_eq!(decode_sel.url(), "grpc://127.0.0.1:8973");
         }
     }
+
+    /// Plain-text requests (including multipart text-only chat) succeed on the
+    /// prefill/decode pair with no encode assignments when zero encode workers
+    /// are registered or when all encode workers are `NotReady` or
+    /// overload-shed, while multimodal requests fail cleanly with `503`. Holds
+    /// across SGLang `PreparedInput`, vLLM `Push`, and TokenSpeed `Rendezvous`,
+    /// under both Classic and Grand Central InProcess placement.
+    #[tokio::test]
+    async fn epd_selection_serves_plain_text_and_rejects_multimodal_without_healthy_encode() {
+        use openai_protocol::{chat::ChatCompletionRequest, worker::WorkerStatus};
+
+        use crate::routers::grpc::common::stages::encode::{
+            plan_prepared_input, test_capability, test_components,
+        };
+
+        let model = "epd-no-encode-model";
+        let chat_req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Plain text multipart"}]}]
+        }))
+        .unwrap();
+        let chat_ctx = RequestContext::for_chat(
+            Arc::new(chat_req),
+            None,
+            model.to_string(),
+            test_components(),
+        );
+        assert!(plan_prepared_input(&chat_ctx)
+            .expect("text-only plan")
+            .is_none());
+
+        let build = |url: &str, runtime: RuntimeType, role: WorkerType, status| {
+            let mut b = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(model))
+                .worker_type(role)
+                .runtime_type(runtime)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(status)
+                .health_config(no_health_check())
+                .label("supports_vision", "true");
+            if runtime == RuntimeType::Sglang {
+                let mut cap = test_capability(role, 1);
+                cap.embedding_backend = "mooncake".into();
+                b = b
+                    .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+                    .label("sglang_prepared_key", "same-pd-contract")
+                    .label(
+                        "mm_processor",
+                        if role == WorkerType::Encode {
+                            "smg"
+                        } else {
+                            ""
+                        },
+                    )
+                    .label("mm_media_ref_schemes", "http,https,data");
+            } else if runtime == RuntimeType::Vllm {
+                b = b.label("supports_ec_transfer", "true");
+                if let Some(ec) = match role {
+                    WorkerType::Encode => Some("ec_producer"),
+                    WorkerType::Prefill => Some("ec_consumer"),
+                    _ => None,
+                } {
+                    b = b
+                        .label("ec_role", ec)
+                        .label("ec_connector", "ECCPUConnector");
+                }
+            }
+            Arc::new(b.build()) as Arc<dyn Worker>
+        };
+
+        let demands = EpdDemands {
+            wire: None,
+            encode: MediaDemands {
+                vision: true,
+                ..MediaDemands::NONE
+            },
+            decode_vision: false,
+            image_fanout: false,
+            partition: CachePartitionDemand::default(),
+        };
+
+        for grand_central in [false, true] {
+            for (runtime, base) in [
+                (RuntimeType::Sglang, 8980u16),
+                (RuntimeType::Vllm, 8983),
+                (RuntimeType::TokenSpeed, 8986),
+            ] {
+                for case in [0u8, 1, 2] {
+                    let reg = Arc::new(WorkerRegistry::new());
+                    let p_url = format!("grpc://127.0.0.1:{}", base + 1);
+                    let d_url = format!("grpc://127.0.0.1:{}", base + 2);
+                    for (url, role) in [(&p_url, WorkerType::Prefill), (&d_url, WorkerType::Decode)]
+                    {
+                        reg.register(build(url, runtime, role, WorkerStatus::Ready))
+                            .unwrap();
+                    }
+                    if case > 0 {
+                        let st = if case == 1 {
+                            WorkerStatus::NotReady
+                        } else {
+                            WorkerStatus::Ready
+                        };
+                        let enc = build(
+                            &format!("grpc://127.0.0.1:{base}"),
+                            runtime,
+                            WorkerType::Encode,
+                            st,
+                        );
+                        reg.register(Arc::clone(&enc)).unwrap();
+                        if case == 2 {
+                            reg.set_overload_shed(true);
+                            reg.set_worker_overloaded(&enc, true);
+                        }
+                    }
+                    let stage = WorkerSelectionStage::new(
+                        Arc::clone(&reg),
+                        Arc::new(epd_policies(None, grand_central, case == 2)),
+                        WorkerSelectionMode::EncodePrefillDecode,
+                        None,
+                    );
+
+                    let mut ctx = prepared_ctx(Arc::clone(&reg), None);
+                    ctx.input.model_id = model.to_string();
+                    stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect("plain-text selects P/D");
+                    let selected = ctx.state.workers.as_ref().expect("selected workers");
+                    assert!(selected.encode_assignments().is_none());
+                    assert_eq!(selected.prefill_worker().unwrap().url(), p_url);
+                    assert_eq!(selected.decode_worker().unwrap().url(), d_url);
+
+                    let err = stage
+                        .admit_encode_prefill_decode_workers(
+                            model,
+                            PlacementInputs::default,
+                            None,
+                            &[vec![0x42]],
+                            demands,
+                            || {
+                                let mut s = EncodeStated::default();
+                                s.media.images = 1;
+                                s
+                            },
+                        )
+                        .await
+                        .err()
+                        .expect("multimodal without healthy encode must fail");
+                    assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

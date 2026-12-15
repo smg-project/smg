@@ -501,3 +501,180 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
          more request of the prefill and of the decode worker"
     );
 }
+
+/// Verify an SSE text-chat stream completes with `[DONE]`, non-empty text, finish reason, and usage.
+fn assert_text_stream_succeeded(stream: &str, context: &str) {
+    let events: Vec<&str> = stream
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    let done = events.last().copied();
+    assert!(done == Some("[DONE]"), "{context}: {stream}");
+    let chunks: Vec<Value> = events[..events.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str(e).expect(context))
+        .collect();
+    let ok_c = !chunks.is_empty() && chunks.iter().all(|c| c.get("error").is_none());
+    assert!(ok_c, "{stream}");
+    let text: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    let fin = chunks
+        .iter()
+        .any(|c| !c["choices"][0]["finish_reason"].is_null());
+    assert!(!text.is_empty() && fin);
+    let usage = chunks
+        .iter()
+        .rev()
+        .find_map(|c| c.get("usage").filter(|u| !u.is_null()));
+    assert!(usage.map(|u| &u["completion_tokens"]) == Some(&json!(OUTPUT_TOKENS)));
+}
+
+#[tokio::test]
+async fn a_prepared_input_epd_gateway_serves_plain_text_without_encode_and_recovers_multimodal() {
+    use smg::server::health::ProbeState;
+    use smg_worker::worker::WorkerStatus;
+
+    let boot_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (boot, prefill, decode) = (
+        boot_l.local_addr().unwrap().port(),
+        worker(Role::Prefill, "prefill", Some(boot_l)).await,
+        worker(Role::Decode, "decode", None).await,
+    );
+    let url = |port: u16| format!("grpc://127.0.0.1:{port}");
+    let epd_cfg = |e, p, d| {
+        grpc_router_config()
+            .mode(RoutingMode::EncodePrefillDecode {
+                encode_urls: e,
+                prefill_urls: p,
+                decode_urls: d,
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            })
+            .round_robin_policy()
+            .startup_worker_runtime_type(Some(RuntimeType::Sglang))
+            .worker_startup_timeout_secs(60)
+            .worker_startup_check_interval_secs(1)
+            .build_unchecked()
+    };
+    let config = epd_cfg(vec![], vec![(url(prefill), Some(boot))], vec![url(decode)]);
+
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("config.json"), "{}").unwrap();
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let m = MockTokenizer::new().with_content_format(ChatTemplateContentFormat::OpenAI);
+    let tok: Arc<dyn Tokenizer> = Arc::new(m.with_chat_template(CHAT_TEMPLATE).unwrap());
+    let dir = src.path().to_string_lossy();
+    tokenizers
+        .load("no-encode-tok", MODEL, &dir, || async { Ok(tok) })
+        .await
+        .unwrap();
+
+    let mut ctx_cfg = config.clone();
+    ctx_cfg.health_check.disable_health_check = true;
+    let app = common::create_test_context_with_tokenizer_registry(ctx_cfg, tokenizers).await;
+    let q = app.worker_job_queue.get().unwrap();
+    let submit = |c| {
+        q.submit(Job::InitializeWorkersFromConfig {
+            router_config: Box::new(c),
+        })
+    };
+    submit(config).await.unwrap();
+    let reg = app.worker_registry.clone();
+    async fn wait(f: impl Fn() -> bool) {
+        let t0 = Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < REGISTRATION_BOUND);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    wait(|| reg.get_all().iter().filter(|w| w.is_healthy()).count() >= 2).await;
+
+    let json_body = |resp: axum::response::Response| async move {
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&b).unwrap()
+    };
+    let check_ready = |p: &ProbeState, code: http::StatusCode, mode: Option<&'static str>| {
+        p.recompute(
+            &app.worker_registry,
+            &app.tokenizer_registry,
+            &app.router_config,
+        );
+        let (actual, resp) = (p.readiness().degraded_mode, p.readiness_response());
+        async move {
+            assert_eq!((resp.status(), actual), (code, mode));
+            let b = json_body(resp).await;
+            let ok_body = mode.map_or_else(
+                || b.get("degraded").is_none() && b.get("degraded_mode").is_none(),
+                |m| b["degraded"] == true && b["degraded_mode"] == m,
+            );
+            assert!(ok_body);
+        }
+    };
+
+    let (ok, unav) = (http::StatusCode::OK, http::StatusCode::SERVICE_UNAVAILABLE);
+    let probe = ProbeState::new(app.inflight_tracker.clone());
+    check_ready(&probe, ok, Some("text_only")).await;
+    let router = grpc_router(&app, Vec::new()).await;
+
+    let (st, b) = chat(router.as_ref(), json!("Say hello without encode.")).await;
+    assert!(st == ok && b["usage"]["completion_tokens"] == OUTPUT_TOKENS);
+    let mp = json!([{"type": "text", "text": "Multipart text."}]);
+    assert_eq!(chat(router.as_ref(), mp).await.0, ok);
+    let (st, s) = streamed_chat(router.as_ref(), json!("Stream plain text.")).await;
+    assert_eq!(st, ok, "{s}");
+    assert_text_stream_succeeded(&s, "0-E startup stream");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("pd-prepared-input-test-tenant"));
+    let multi_req = serde_json::from_value(json!({"model": MODEL, "messages": [{"role": "user", "content": "Two choices."}], "max_completion_tokens": 8, "n": 2, "stream": false})).unwrap();
+    let mr = router
+        .route_chat(None, &tenant, Arc::new(multi_req), MODEL)
+        .await;
+    assert_eq!(mr.status(), ok);
+    let mb = json_body(mr).await;
+    assert_eq!(mb["choices"].as_array().map(Vec::len), Some(2));
+    let comp_req = serde_json::from_value(
+        json!({"model": MODEL, "prompt": "Complete.", "max_tokens": 8, "stream": false}),
+    )
+    .unwrap();
+    let cr = router
+        .route_completion(None, &tenant, comp_req, MODEL)
+        .await;
+    assert_eq!(cr.status(), ok);
+
+    let img = json!([{"type": "text", "text": "Describe."}, {"type": "image_url", "image_url": {"url": IMAGE}}]);
+    assert_eq!(chat(router.as_ref(), img.clone()).await.0, unav);
+
+    let e_port = worker(Role::Encode, "encoder", None).await;
+    let e_url = url(e_port);
+    let e_cfg = epd_cfg(vec![(e_url.clone(), None)], vec![], vec![]);
+    submit(e_cfg).await.unwrap();
+    wait(|| reg.get_by_url(&e_url).is_some_and(|w| w.is_healthy())).await;
+
+    check_ready(&probe, ok, None).await;
+    let before = counted(e_port);
+    assert_eq!(chat(router.as_ref(), img.clone()).await.0, ok);
+    assert_eq!(counted(e_port)[1] - before[1], 1);
+
+    let e_w = reg.get_by_url(&e_url).unwrap();
+    e_w.set_status(WorkerStatus::NotReady);
+    check_ready(&probe, ok, Some("text_only")).await;
+    let t_down = chat(router.as_ref(), json!("Text while E down.")).await.0;
+    assert_eq!(t_down, ok);
+    let (st, s) = streamed_chat(router.as_ref(), json!("Stream while E down.")).await;
+    assert_eq!(st, ok, "{s}");
+    assert_text_stream_succeeded(&s, "E-outage stream");
+    assert_eq!(chat(router.as_ref(), img.clone()).await.0, unav);
+
+    e_w.set_status(WorkerStatus::Ready);
+    check_ready(&probe, ok, None).await;
+    assert_eq!(chat(router.as_ref(), img).await.0, ok);
+    reg.get_by_url(&url(prefill))
+        .unwrap()
+        .set_status(WorkerStatus::NotReady);
+    check_ready(&probe, unav, None).await;
+}

@@ -15,7 +15,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
     document::{AppliedSpec, Needs, PolicySpec},
-    engine::{Engine, InProcess, Phase},
+    engine::{Engine, InProcess, LentList, Phase},
     service::worker_follower::{self, UnderControllerCell},
 };
 use smg_worker::{
@@ -54,8 +54,10 @@ use crate::{
         header_utils::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
         },
+        pair_index::{PdPairIndex, PdWire},
         place_request::Callers,
-        snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
+        placement::PdOverloadMode,
+        snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
     },
 };
 
@@ -291,6 +293,52 @@ impl TextNeeds {
             Self::TEXT
         };
         self.0 & (text | Self::REQUEST_ID) != 0
+    }
+}
+
+/// Resolved per-binding overload/lift and label scope for EPD/PD readiness checks.
+pub(crate) struct EpdBindingCheck {
+    pub(crate) places_encode: bool,
+    pub(crate) shed: bool,
+    grand_central: bool,
+    modes: [Option<(PdOverloadMode, bool)>; 4],
+    pub(crate) grpc_prefill_allowed: Option<HashSet<String>>,
+    pub(crate) grpc_decode_allowed: Option<HashSet<String>>,
+    pub(crate) grpc_encode_allowed: Option<HashSet<String>>,
+    pub(crate) http_prefill_allowed: Option<HashSet<String>>,
+    pub(crate) http_decode_allowed: Option<HashSet<String>>,
+}
+
+impl EpdBindingCheck {
+    pub(crate) const fn classic(weighs: bool, shed: bool) -> Self {
+        Self {
+            places_encode: true,
+            shed,
+            grand_central: false,
+            modes: [
+                Some((PdOverloadMode::classic(weighs), false)),
+                None,
+                None,
+                None,
+            ],
+            grpc_prefill_allowed: None,
+            grpc_decode_allowed: None,
+            grpc_encode_allowed: None,
+            http_prefill_allowed: None,
+            http_decode_allowed: None,
+        }
+    }
+
+    pub(crate) const fn is_grand_central(&self) -> bool {
+        self.grand_central
+    }
+
+    pub(crate) fn overload_modes(&self) -> impl Iterator<Item = PdOverloadMode> + '_ {
+        self.modes.iter().flatten().map(|&(mode, _)| mode)
+    }
+
+    pub(crate) fn epd_overload_modes(&self) -> impl Iterator<Item = (PdOverloadMode, bool)> + '_ {
+        self.modes.iter().flatten().copied()
     }
 }
 
@@ -1018,6 +1066,93 @@ impl PolicyRegistry {
     #[inline]
     pub(crate) fn engine(&self) -> Option<&'static InProcess> {
         self.engine.get().copied()
+    }
+
+    /// Resolves pair indexes and reachable EPD/PD binding checks for `model`. Under Grand
+    /// Central, resolves pairing mode, reachable non-`single` rules at [`Phase::Prefill`], and
+    /// all snapshot pool label masks against one consistent in-force document; under Classic
+    /// policies, returns one unrestricted check.
+    pub(crate) fn epd_binding_checks(
+        &self,
+        model: &str,
+        snapshot: &ModelWorkerSnapshot,
+        shed: bool,
+        sglang_epd: bool,
+    ) -> (
+        Arc<PdPairIndex>,
+        Option<Arc<PdPairIndex>>,
+        Vec<EpdBindingCheck>,
+    ) {
+        let Some(engine) = self.engine() else {
+            let weighs = self.get_prefill_policy().balances_load_against_affinity();
+            let grpc_pairs = snapshot.pd_pairs(PdWire::Grpc, self.pd_pairing_mode);
+            let http_pairs =
+                (!sglang_epd).then(|| snapshot.pd_pairs(PdWire::Http, self.pd_pairing_mode));
+            return (
+                grpc_pairs,
+                http_pairs,
+                vec![EpdBindingCheck::classic(weighs, shed)],
+            );
+        };
+        let ge_pool = snapshot.pool(RoutingPool::GrpcEncode);
+        let ge_lent = snapshot.lent(RoutingPool::GrpcEncode);
+        engine.with_epd_bindings(model, |doc_pairing, rules, resolve| {
+            let pairing = if self.under_controller {
+                RouterConfig::pd_pairing_of(doc_pairing)
+            } else {
+                self.pd_pairing_mode
+            };
+            let grpc_pairs = snapshot.pd_pairs(PdWire::Grpc, pairing);
+            let http_pairs = (!sglang_epd).then(|| snapshot.pd_pairs(PdWire::Http, pairing));
+            let ([gp_lent, gd_lent], _) = grpc_pairs.lent();
+            let hp_lent = http_pairs.as_deref().map(|h| h.lent().0);
+            let urls = |mask: u64, pool: &[Arc<dyn Worker>], lent: LentList<'_>| {
+                if mask == 0 || pool.is_empty() {
+                    return None;
+                }
+                let idxs = resolve(mask, lent)?;
+                Some(
+                    idxs.into_iter()
+                        .filter_map(|i| pool.get(i).map(|w| w.url().to_owned()))
+                        .collect(),
+                )
+            };
+            let checks = rules
+                .iter()
+                .map(|rule| {
+                    let mut modes = [None; 4];
+                    for (slot, m) in modes.iter_mut().zip(rule.overload_modes()) {
+                        *slot = Some((
+                            PdOverloadMode {
+                                prefill_weighs_load: m.prefill_weighs_load,
+                                prefill_ignores_overload: m.prefill_ignores_overload,
+                                decode_ignores_overload: m.decode_ignores_overload,
+                            },
+                            m.encode_ignores_overload,
+                        ));
+                    }
+                    let m = rule.label_mask;
+                    EpdBindingCheck {
+                        places_encode: rule.places_encode,
+                        shed: rule.shed,
+                        grand_central: true,
+                        modes,
+                        grpc_prefill_allowed: urls(m, &grpc_pairs.prefill_pool, gp_lent),
+                        grpc_decode_allowed: urls(m, &grpc_pairs.decode_pool, gd_lent),
+                        grpc_encode_allowed: urls(m, ge_pool, ge_lent),
+                        http_prefill_allowed: http_pairs
+                            .as_deref()
+                            .zip(hp_lent)
+                            .and_then(|(h, [lp, _])| urls(m, &h.prefill_pool, lp)),
+                        http_decode_allowed: http_pairs
+                            .as_deref()
+                            .zip(hp_lent)
+                            .and_then(|(h, [_, ld])| urls(m, &h.decode_pool, ld)),
+                    }
+                })
+                .collect();
+            (grpc_pairs, http_pairs, checks)
+        })
     }
 
     /// Hands the registry the engine the gateway started, once: a second

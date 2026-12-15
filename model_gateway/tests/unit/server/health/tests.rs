@@ -1210,6 +1210,888 @@ async fn epd_readiness_asks_encode_of_a_model_with_an_encode_worker() {
     );
 }
 
+fn epd_config() -> RouterConfig {
+    let mut c = prepared_config();
+    (c.disable_tokenizer_autoload, c.startup_worker_runtime_type) = (false, None);
+    c
+}
+
+const TB_KEY: &str = "disaggregation_transfer_backend";
+const MM: (&str, &str) = ("mm_processor", "smg");
+const MC: (&str, &str) = (TB_KEY, "mooncake");
+const NX: (&str, &str) = (TB_KEY, "nixl");
+
+fn jv<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+fn epd_rr() -> PolicySpec {
+    PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap()
+}
+
+fn gc_of(mut c: RouterConfig) -> RouterConfig {
+    c.grand_central = true;
+    c
+}
+
+fn strict_of(mut c: RouterConfig) -> RouterConfig {
+    c.pd_pairing_mode = PdPairingMode::Strict;
+    c
+}
+
+fn with_rr(doc: &mut PolicySpec, name: &str) {
+    let p = PolicySpec::preset("round_robin").unwrap().profiles;
+    doc.profiles.insert(name.into(), p["round_robin"].clone());
+}
+
+type Rt = openai_protocol::worker::RuntimeType;
+
+fn gw(
+    url: &str,
+    model: &str,
+    role: WorkerType,
+    rt: Rt,
+    st: WorkerStatus,
+    labels: &[(&str, &str)],
+) -> Arc<dyn Worker> {
+    let mut b = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new(model))
+        .worker_type(role)
+        .runtime_type(rt)
+        .connection_mode(ConnectionMode::Grpc)
+        .status(st)
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        });
+    for &(k, v) in labels {
+        b = b.label(k, v);
+    }
+    Arc::new(b.build())
+}
+
+fn gp(p: u16, r: WorkerType, rt: Rt, st: WorkerStatus, l: &[(&str, &str)]) -> Arc<dyn Worker> {
+    gw(
+        &format!("grpc://127.0.0.1:{p}"),
+        PREPARED_MODEL,
+        r,
+        rt,
+        st,
+        l,
+    )
+}
+
+fn cw(
+    p: u16,
+    role: WorkerType,
+    kv: &str,
+    emb: Option<&str>,
+    rev: Option<&str>,
+    st: WorkerStatus,
+    extra: &[(&str, &str)],
+) -> Arc<dyn Worker> {
+    let mut cap = test_capability(role, 1);
+    cap.kv_backend = kv.into();
+    if let Some(e) = emb {
+        cap.embedding_backend = e.into();
+    }
+    if let Some(r) = rev {
+        cap.model_revision = r.into();
+    }
+    let cj = serde_json::to_string(&cap).expect("cap");
+    let mut labels = vec![(CAPABILITY_LABEL, cj.as_str())];
+    labels.extend_from_slice(extra);
+    gp(p, role, Rt::Sglang, st, &labels)
+}
+
+fn pw(p: u16, r: WorkerType, kv: &str, emb: &str, st: WorkerStatus) -> Arc<dyn Worker> {
+    cw(p, r, kv, Some(emb), None, st, &[])
+}
+fn pr(p: u16, r: WorkerType, st: WorkerStatus, extra: &[(&str, &str)]) -> Arc<dyn Worker> {
+    cw(p, r, "mooncake", None, None, st, extra)
+}
+
+fn ec_l(role: &'static str, conn: &'static str) -> [(&'static str, &'static str); 3] {
+    [
+        ("supports_ec_transfer", "true"),
+        ("ec_role", role),
+        ("ec_connector", conn),
+    ]
+}
+
+fn rw(ws: impl IntoIterator<Item = Arc<dyn Worker>>) -> WorkerRegistry {
+    let reg = WorkerRegistry::new();
+    for w in ws {
+        reg.register(w).unwrap();
+    }
+    reg
+}
+
+struct Probe {
+    state: Arc<ProbeState>,
+    _policies: Arc<PolicyRegistry>,
+}
+impl std::ops::Deref for Probe {
+    type Target = ProbeState;
+    fn deref(&self) -> &ProbeState {
+        &self.state
+    }
+}
+
+fn gc(doc: &PolicySpec, cfg: &RouterConfig) -> Probe {
+    use smg_grand_central::{document::AppliedSpec, engine::InProcess};
+    let spec =
+        AppliedSpec::validate_in(doc, &RouterConfig::hosted_stages(None), &[]).expect("spec");
+    let _policies = Arc::new(PolicyRegistry::of_config(cfg));
+    _policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+    Probe {
+        state: ProbeState::following(InFlightRequestTracker::new(), None, Some(&_policies)),
+        _policies,
+    }
+}
+
+fn classic(cfg: &RouterConfig) -> Probe {
+    let _policies = Arc::new(PolicyRegistry::of_config(cfg));
+    Probe {
+        state: ProbeState::following(InFlightRequestTracker::new(), None, Some(&_policies)),
+        _policies,
+    }
+}
+
+#[track_caller]
+fn check_epd(s: &ProbeState, r: &WorkerRegistry, c: &RouterConfig, ok: bool, m: Option<&str>) {
+    recompute(s, r, c);
+    let snap = s.readiness();
+    assert_eq!((snap.workers_ready, snap.degraded_mode), (ok, m));
+}
+#[track_caller]
+fn epd_ok(s: &ProbeState, r: &WorkerRegistry, c: &RouterConfig) {
+    check_epd(s, r, c, true, None);
+}
+#[track_caller]
+fn epd_txt(s: &ProbeState, r: &WorkerRegistry, c: &RouterConfig) {
+    check_epd(s, r, c, true, Some(DEGRADED_MODE_TEXT_ONLY));
+}
+#[track_caller]
+fn epd_no(s: &ProbeState, r: &WorkerRegistry, c: &RouterConfig) {
+    check_epd(s, r, c, false, None);
+}
+#[track_caller]
+fn epd_np(s: &ProbeState, r: &WorkerRegistry, c: &RouterConfig) {
+    epd_no(s, r, c);
+    assert_eq!(
+        s.readiness().models[0].reason,
+        Some("no_compatible_epd_pipeline")
+    );
+}
+#[track_caller]
+fn epd_tr(s: &ProbeState, r: &WorkerRegistry, c: &RouterConfig, rsn: &str) {
+    epd_txt(s, r, c);
+    assert_eq!(s.readiness().models[0].reason, Some(rsn));
+}
+
+#[tokio::test]
+async fn epd_readiness_degrades_to_text_only_without_healthy_encode_and_recovers() {
+    use openai_protocol::worker::RuntimeType::TokenSpeed;
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode as D, Encode as E, Prefill as P};
+
+    let (state, reg, mut cfg) = (probe_state(), WorkerRegistry::new(), epd_config());
+    let mut pd_readiness = PdReadinessConfig::default();
+    pd_readiness.decode.min_healthy_workers = 2;
+    cfg.pd_readiness = Some(pd_readiness);
+    let add = |u, r| reg.register(gw(u, "m", r, TokenSpeed, Ready, &[])).unwrap();
+    let p1 = add("grpc://p1:8", P);
+    add("grpc://d1:8", D);
+
+    epd_no(&state, &reg, &cfg);
+    let b = json_of(state.readiness_response()).await;
+    assert!(b.get("degraded").is_none() && b.get("degraded_mode").is_none());
+
+    add("grpc://d2:8", D);
+    epd_txt(&state, &reg, &cfg);
+    let b = json_of(state.readiness_response()).await;
+    assert!(b["degraded"] == true && b["degraded_mode"] == "text_only");
+    assert!(b["roles"]["encode"]["ready"] == false && b["roles"]["encode"]["registered"] == 0);
+
+    let e1 = add("grpc://e1:8", E);
+    epd_ok(&state, &reg, &cfg);
+    let b = json_of(state.readiness_response()).await;
+    assert!(b.get("degraded").is_none() && b["roles"]["encode"]["ready"] == true);
+
+    reg.transition_status(&e1, NotReady);
+    epd_txt(&state, &reg, &cfg);
+    let b = json_of(state.readiness_response()).await;
+    assert!(
+        b["roles"]["encode"]["ready"] == false
+            && b["models"][0]["reason"] == "no_healthy_encode_worker"
+    );
+
+    reg.transition_status(&e1, Ready);
+    epd_ok(&state, &reg, &cfg);
+    reg.transition_status(&p1, NotReady);
+    epd_no(&state, &reg, &cfg);
+    let resp = state.readiness_response();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let b = json_of(resp).await;
+    assert!(b.get("degraded").is_none() && b.get("degraded_mode").is_none());
+}
+
+#[test]
+fn sglang_epd_zero_encode_requires_compatible_pd_pair() {
+    use openai_protocol::worker::RuntimeType::{Sglang, Vllm};
+    use WorkerStatus::Ready;
+    use WorkerType::{Decode as D, Prefill as P};
+
+    let (cfg, state) = (prepared_config(), probe_state());
+    let reg = rw([
+        pw(9511, P, "mooncake", "ea", Ready),
+        pw(9512, D, "mooncake", "eb", Ready),
+    ]);
+    epd_txt(&state, &reg, &cfg);
+    let strict_cfg = strict_of(prepared_config());
+    epd_np(&state, &reg, &strict_cfg);
+    let diff_kv = rw([
+        pw(9513, P, "mooncake", "a", Ready),
+        pw(9514, D, "nixl", "a", Ready),
+    ]);
+    epd_np(&state, &diff_kv, &cfg);
+
+    let mut off_cfg = prepared_config();
+    off_cfg.pd_pairing_mode = PdPairingMode::Off;
+    let cap = |r| serde_json::to_string(&test_capability(r, 1)).unwrap();
+    let (cp, cd, sk) = (cap(P), cap(D), "sglang_prepared_key");
+    for (d_rt, d_key) in [(Sglang, "key-b"), (Vllm, "key-a")] {
+        let lp = [(CAPABILITY_LABEL, cp.as_str()), (sk, "key-a")];
+        let ld = [(CAPABILITY_LABEL, cd.as_str()), (sk, d_key)];
+        let pair = rw([
+            gp(9515, P, Sglang, Ready, &lp),
+            gp(9516, D, d_rt, Ready, &ld),
+        ]);
+        epd_np(&state, &pair, &off_cfg);
+    }
+}
+
+#[test]
+fn sglang_epd_unhealthy_or_incompatible_encode_degrades_when_pd_pair_fits() {
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode as D, Encode as E, Prefill as P};
+
+    let (cfg, state) = (prepared_config(), probe_state());
+    let reg = prepared_pool("mooncake");
+    reg.get_by_url("grpc://127.0.0.1:9501")
+        .unwrap()
+        .set_status(NotReady);
+    epd_tr(&state, &reg, &cfg, "no_healthy_encode_worker");
+
+    let me = rw([
+        pw(9521, E, "mooncake", "other", Ready),
+        pw(9522, P, "mooncake", "mooncake", Ready),
+        pw(9523, D, "mooncake", "mooncake", Ready),
+    ]);
+    epd_tr(&state, &me, &cfg, "no_compatible_epd_pipeline");
+    epd_np(&state, &prepared_pool("nixl"), &cfg);
+}
+
+#[test]
+fn sglang_epd_bare_pd_pair_tolerates_dead_prepared_worker_and_rejects_malformed_or_mixed() {
+    use openai_protocol::worker::RuntimeType::Sglang;
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode as D, Prefill as P};
+
+    let (cfg, state) = (prepared_config(), probe_state());
+    let bare = rw([
+        gp(9531, P, Sglang, Ready, &[]),
+        gp(9532, D, Sglang, Ready, &[]),
+        pw(9533, P, "mc", "mc", NotReady),
+    ]);
+    epd_txt(&state, &bare, &cfg);
+    let bad = rw([
+        gp(9534, P, Sglang, Ready, &[(CAPABILITY_LABEL, "{bad")]),
+        gp(9535, D, Sglang, Ready, &[]),
+    ]);
+    let mixed = rw([
+        gp(9536, P, Sglang, Ready, &[]),
+        pw(9537, D, "mc", "mc", Ready),
+    ]);
+    epd_np(&state, &bad, &cfg);
+    epd_np(&state, &mixed, &cfg);
+}
+
+#[test]
+fn sglang_epd_overload_shed_degrades_overloaded_encode_and_fails_overloaded_pd() {
+    use WorkerStatus::Ready;
+    use WorkerType::{Decode as D, Encode as E, Prefill as P};
+
+    let (cfg, state) = (prepared_config(), probe_state());
+    let (e, p, d) = (
+        pr(9501, E, Ready, &[MM]),
+        pr(9502, P, Ready, &[]),
+        pr(9503, D, Ready, &[]),
+    );
+    let reg = rw([e.clone(), p.clone(), d.clone()]);
+    e.set_overloaded(true);
+    reg.set_overload_shed(true);
+    epd_tr(&state, &reg, &cfg, "no_compatible_epd_pipeline");
+    reg.set_overload_shed(false);
+    epd_ok(&state, &reg, &cfg);
+
+    p.set_overloaded(true);
+    d.set_overloaded(true);
+    reg.set_overload_shed(true);
+    epd_no(&state, &reg, &cfg);
+    reg.set_overload_shed(false);
+    epd_ok(&state, &reg, &cfg);
+}
+
+#[test]
+fn non_sglang_epd_degraded_readiness_requires_wire_compatible_grpc_pair() {
+    use openai_protocol::worker::RuntimeType::{TokenSpeed, Vllm};
+    use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, runtime::StallReason};
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode as D, Encode as E, Prefill as P};
+
+    let mut cfg = epd_config();
+    (cfg.disable_tokenizer_autoload, cfg.pd_pairing_mode) = (true, PdPairingMode::Off);
+    let state = probe_state();
+    let v_r = |p, r, l: &[(&str, &str)]| gp(p, r, Vllm, Ready, l);
+    let reg = rw([v_r(9561, P, &[]), gp(9562, D, TokenSpeed, Ready, &[])]);
+    epd_np(&state, &reg, &cfg);
+
+    let ep_n = ec_l("ec_producer", "nixl");
+    let e_vllm = reg.register(gp(9560, E, Vllm, NotReady, &ep_n)).unwrap();
+    for s in [NotReady, Ready] {
+        reg.transition_status(&e_vllm, s);
+        epd_no(&state, &reg, &cfg);
+    }
+    reg.transition_status(&e_vllm, NotReady);
+    let d_vllm = v_r(9563, D, &[]);
+    reg.register(d_vllm.clone()).unwrap();
+    epd_txt(&state, &reg, &cfg);
+
+    let p_vllm = reg.get_by_url("grpc://127.0.0.1:9561").unwrap();
+    let solo = rw([p_vllm.clone(), d_vllm.clone()]);
+    d_vllm.set_overloaded(true);
+    solo.set_overload_shed(true);
+    epd_np(&state, &solo, &cfg);
+    d_vllm.set_overloaded(false);
+
+    for shed in [false, true] {
+        solo.set_overload_shed(shed);
+        for w in [&p_vllm, &d_vllm] {
+            w.set_stall(Some(StallReason::Wedged));
+            epd_txt(&state, &solo, &cfg);
+            w.set_stall(None);
+        }
+    }
+
+    let hc = HealthCheckConfig {
+        disable_health_check: true,
+        ..Default::default()
+    };
+    let cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..Default::default()
+    };
+    let mut b = BasicWorkerBuilder::new("grpc://127.0.0.1:9564")
+        .model(ModelCard::new(PREPARED_MODEL))
+        .worker_type(E)
+        .runtime_type(Vllm)
+        .connection_mode(ConnectionMode::Grpc)
+        .status(Ready)
+        .health_config(hc)
+        .circuit_breaker_config(cb);
+    for (k, v) in ep_n {
+        b = b.label(k, v);
+    }
+    let open_e = Arc::new(b.build());
+    let ec_n = ec_l("ec_consumer", "nixl");
+    let p_ec_b = v_r(9565, P, &ec_n);
+    let breaker_reg = rw([open_e.clone(), p_ec_b.clone(), d_vllm.clone()]);
+    epd_ok(&state, &breaker_reg, &cfg);
+    open_e.record_circuit_breaker_outcome(false);
+    epd_txt(&state, &breaker_reg, &cfg);
+
+    let sg_push = rw([
+        pr(9620, E, Ready, &[MM]),
+        pr(9621, P, Ready, &[]),
+        pr(9622, D, Ready, &[]),
+    ]);
+    epd_txt(&state, &sg_push, &cfg);
+
+    type L = (&'static str, &'static str);
+    let join = |a: [L; 3], b: L| [a[0], a[1], a[2], b];
+    let strict_cfg = strict_of(cfg.clone());
+    let (kv_mc, kv_nx) = (
+        ("kv_connector", "MooncakeConnector"),
+        ("kv_connector", "NixlConnector"),
+    );
+    let (d_a, e_b) = (
+        v_r(9624, D, &[kv_mc]),
+        v_r(9625, E, &ec_l("ec_producer", "other")),
+    );
+    d_a.set_overloaded(true);
+    e_b.set_overloaded(true);
+    let ec_split = rw([
+        v_r(9623, E, &ep_n),
+        v_r(9630, P, &join(ec_n, kv_mc)),
+        d_a,
+        e_b,
+        v_r(9626, P, &join(ec_l("ec_consumer", "other"), kv_nx)),
+        v_r(9627, D, &[kv_nx]),
+    ]);
+    ec_split.set_overload_shed(false);
+    epd_txt(&state, &ec_split, &strict_cfg);
+
+    p_ec_b.set_stall(Some(StallReason::Wedged));
+    let gc_cfg = gc_of(cfg.clone());
+    let gc_st = gc(&epd_rr(), &gc_cfg);
+    d_vllm.set_stall(Some(StallReason::Wedged));
+    let two_rt = rw([
+        v_r(9628, E, &ep_n),
+        p_ec_b.clone(),
+        d_vllm.clone(),
+        gp(9629, D, TokenSpeed, Ready, &[]),
+    ]);
+    epd_ok(&gc_st, &two_rt, &gc_cfg);
+    d_vllm.set_stall(None);
+
+    let (mc, d_sg) = ("mooncake", pw(9568, D, "mooncake", "mooncake", Ready));
+    d_sg.set_stall(Some(StallReason::Wedged));
+    let mm_run = |e_sg| {
+        let r = rw([
+            v_r(9569, E, &join(ep_n, MM)),
+            p_ec_b.clone(),
+            d_vllm.clone(),
+            e_sg,
+            pw(9567, P, mc, mc, Ready),
+            d_sg.clone(),
+        ]);
+        state.recompute_with(&r, &cfg, |_| true, MmProcessingMode::Worker);
+        state.readiness()
+    };
+    let s1 = mm_run(pw(9566, E, mc, mc, Ready));
+    assert!(s1.workers_ready && s1.degraded_mode.is_none());
+    let s2 = mm_run(cw(9566, E, mc, Some(mc), None, Ready, &[MM]));
+    assert!(!s2.workers_ready && s2.degraded_mode.is_none());
+}
+
+#[test]
+fn epd_degraded_readiness_honors_classic_overload_lifting_policy() {
+    use openai_protocol::worker::RuntimeType::Sglang;
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode as D, Prefill as P};
+
+    let p_b = gp(9573, P, Sglang, Ready, &[NX]);
+    p_b.set_overloaded(true);
+    let reg = rw([
+        gp(9571, P, Sglang, Ready, &[MC]),
+        gp(9572, D, Sglang, NotReady, &[MC]),
+        p_b,
+        gp(9574, D, Sglang, Ready, &[NX]),
+    ]);
+    reg.set_overload_shed(false);
+
+    let pol_cfg = |policy| {
+        let mut c = strict_of(prepared_config());
+        c.policy = policy;
+        c
+    };
+    let txt = Some(DEGRADED_MODE_TEXT_ONLY);
+    for (policy, ready, mode) in [
+        (PolicyConfig::RoundRobin, false, None),
+        (PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1000), true, txt),
+    ] {
+        let cfg = pol_cfg(policy);
+        check_epd(&classic(&cfg), &reg, &cfg, ready, mode);
+    }
+
+    let mut gc_doc = PolicySpec::epd_presets("round_robin", "cache_aware", "round_robin").unwrap();
+    gc_doc.plans.pd_pair.pairing = Pairing::Strict;
+    let gc_cfg = gc_of(pol_cfg(PolicyConfig::RoundRobin));
+    epd_txt(&gc(&gc_doc, &gc_cfg), &reg, &gc_cfg);
+
+    with_rr(&mut gc_doc, "rr");
+    gc_doc.bindings[0].canary = Some(jv(json!({"profile":{"prefill":"rr"},"percent":100})));
+    epd_no(&gc(&gc_doc, &gc_cfg), &reg, &gc_cfg);
+
+    let mut h_doc = epd_rr();
+    h_doc.plans.pd_pair.pairing = Pairing::Strict;
+    reg.set_overload_shed(true);
+    epd_no(&gc(&h_doc, &gc_cfg), &reg, &gc_cfg);
+    let h = || jv(json!({"filter":["healthy"],"pick":"round-robin"}));
+    h_doc.profiles.insert("h".into(), h());
+    with_rr(&mut h_doc, "rr");
+    h_doc.bindings[0].profile = Some(jv(
+        json!({"encode":"encode","prefill":"h","decode":"decode"}),
+    ));
+    epd_txt(&gc(&h_doc, &gc_cfg), &reg, &gc_cfg);
+
+    h_doc.view.headers.push("x-canary".into());
+    h_doc.bindings = jv(json!([
+        {"match":{"model":"*","header":{"name":"x-canary","values":["on"]}},"plan":"epd","profile":{"encode":"encode","prefill":"h","decode":"decode"},"canary":{"profile":{"prefill":"rr"},"header":{"name":"x-canary","values":["on"]}}},
+        {"match":{"model":"*"},"plan":"epd","profile":{"encode":"encode","prefill":"rr","decode":"decode"}}
+    ]));
+    epd_no(&gc(&h_doc, &gc_cfg), &reg, &gc_cfg);
+}
+
+#[test]
+fn epd_degraded_readiness_rules_out_grand_central_binding_excluding_side() {
+    use openai_protocol::worker::RuntimeType::Sglang;
+    use smg_worker::runtime::StallReason;
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode as D, Encode as E, Prefill as P};
+
+    let mut doc = epd_rr();
+    doc.view.labels.push("tier=gold".into());
+    doc.bindings[0].labels.push("tier=gold".into());
+    let router_cfg = gc_of(prepared_config());
+    let state = gc(&doc, &router_cfg);
+
+    let (gold, gold_e) = (&[("tier", "gold")], &[MM, ("tier", "gold")]);
+    let d_unlabelled = pr(9582, D, Ready, &[]);
+    let reg = rw([pr(9581, P, Ready, gold), d_unlabelled.clone()]);
+    let e_gold = reg.register(pr(9580, E, NotReady, gold_e)).unwrap();
+    let assert_e_no = |r: &WorkerRegistry| {
+        for s in [NotReady, Ready] {
+            r.transition_status(&e_gold, s);
+            epd_no(&state, r, &router_cfg);
+        }
+    };
+    assert_e_no(&reg);
+
+    d_unlabelled.set_stall(Some(StallReason::Wedged));
+    let req_reg = rw([pr(9585, P, Ready, gold), d_unlabelled.clone()]);
+    let mut req_doc = doc.clone();
+    let mut min_b = req_doc.bindings[0].clone();
+    min_b.labels.clear();
+    min_b.matcher.prompt_tokens = Some(jv(json!({"min": 128})));
+    req_doc.bindings.insert(0, min_b);
+    epd_txt(&gc(&req_doc, &router_cfg), &req_reg, &router_cfg);
+    epd_no(&state, &req_reg, &router_cfg);
+    req_doc.bindings = jv(json!([
+        {"match":{"model":"*","prompt_tokens":{"min":128}},"plan":"epd","profile":{"encode":"encode","prefill":"prefill","decode":"decode"},"labels":["tier=gold"]},
+        {"match":{"model":"*","prompt_tokens":{"max":127}},"plan":"epd","profile":{"encode":"encode","prefill":"prefill","decode":"decode"},"labels":["tier=gold"]},
+        {"match":{"model":"*"},"plan":"epd","profile":{"encode":"encode","prefill":"prefill","decode":"decode"}}
+    ]));
+    epd_no(&gc(&req_doc, &router_cfg), &req_reg, &router_cfg);
+    d_unlabelled.set_stall(None);
+
+    let d_gold = pr(9583, D, NotReady, gold);
+    let d_gold_id = reg.register(d_gold.clone()).unwrap();
+    assert_e_no(&reg);
+    reg.set_overload_shed(false);
+    reg.transition_status(&e_gold, NotReady);
+    reg.transition_status(&d_gold_id, Ready);
+    d_gold.set_overloaded(true);
+    epd_txt(&state, &reg, &router_cfg);
+    d_gold.set_overloaded(false);
+
+    reg.transition_status(&e_gold, Ready);
+    epd_ok(&state, &reg, &router_cfg);
+    reg.transition_status(&e_gold, NotReady);
+    let e_un = reg.register(pr(9584, E, Ready, &[MM])).unwrap();
+    epd_tr(&state, &reg, &router_cfg, "no_compatible_epd_pipeline");
+
+    let pair_doc = PolicySpec::pair_presets("round_robin", "round_robin").unwrap();
+    reg.transition_status(&e_un, NotReady);
+    let pair_st = gc(&pair_doc, &router_cfg);
+    epd_txt(&pair_st, &reg, &router_cfg);
+    let me = &pair_st.readiness().models[0];
+    assert!(me.ready && me.reason.is_none());
+
+    let mut pd_then_epd =
+        PolicySpec::epd_presets("round_robin", "cache_aware", "round_robin").unwrap();
+    pd_then_epd.plans.pd_pair.pairing = Pairing::Strict;
+    with_rr(&mut pd_then_epd, "rr");
+    pd_then_epd.bindings.insert(0, jv(json!({"match":{"model":PREPARED_MODEL},"plan":"pd-pair","profile":{"prefill":"rr","decode":"rr"}})));
+    let strict_gc = strict_of(router_cfg);
+    let pd_epd_state = gc(&pd_then_epd, &strict_gc);
+    let partial = rw([
+        pr(9616, E, NotReady, &[MM, MC]),
+        pr(9617, P, Ready, &[MC]),
+        pr(9618, D, Ready, &[MC]),
+    ]);
+    epd_txt(&pd_epd_state, &partial, &strict_gc);
+    let me = &pd_epd_state.readiness().models[0];
+    assert!(me.ready && me.reason.is_none());
+    let p_a = pr(9612, P, Ready, &[MC]);
+    p_a.set_overloaded(true);
+    let split = rw([
+        pr(9611, E, Ready, &[MM, MC]),
+        p_a.clone(),
+        pr(9613, D, Ready, &[MC]),
+        gp(9614, P, Sglang, Ready, &[NX]),
+        gp(9615, D, Sglang, NotReady, &[NX]),
+    ]);
+    epd_np(&pd_epd_state, &split, &strict_gc);
+    p_a.set_overloaded(false);
+    epd_txt(&pd_epd_state, &split, &strict_gc);
+}
+
+#[test]
+fn sglang_epd_recovery_requires_media_ref_and_vision_capable_encoder() {
+    use openai_protocol::worker::RuntimeType::{Sglang, Vllm};
+    use smg_worker::{labels::SUPPORTS_VISION_LABEL, runtime::StallReason};
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode as D, Encode as E, Prefill as P};
+
+    let (cfg, state) = (prepared_config(), probe_state());
+    let (mce, nxe) = (&[MM, MC], &[MM, NX]);
+
+    let e_no_refs = pr(9591, E, Ready, &[]);
+    let reg = rw([
+        e_no_refs.clone(),
+        pr(9592, P, Ready, &[]),
+        pr(9593, D, Ready, &[]),
+    ]);
+    reg.set_overload_shed(false);
+    for overloaded in [false, true] {
+        e_no_refs.set_overloaded(overloaded);
+        epd_txt(&state, &reg, &cfg);
+    }
+    reg.register(pr(9594, E, Ready, &[MM, (SUPPORTS_VISION_LABEL, "false")]))
+        .unwrap();
+    epd_txt(&state, &reg, &cfg);
+    reg.register(pr(9595, E, Ready, &[MM])).unwrap();
+    epd_ok(&state, &reg, &cfg);
+
+    let (e_a, p_a, d_a) = (
+        pr(9596, E, Ready, mce),
+        pr(9597, P, Ready, &[MC]),
+        pr(9598, D, Ready, &[MC]),
+    );
+    p_a.set_overloaded(true);
+    let rr_cfg = strict_of(RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        ..prepared_config()
+    });
+    let rr_state = classic(&rr_cfg);
+
+    let split_bare = rw([
+        e_a.clone(),
+        p_a.clone(),
+        d_a.clone(),
+        gp(9599, P, Sglang, Ready, &[NX]),
+        gp(9600, D, Sglang, NotReady, &[NX]),
+    ]);
+    epd_ok(&rr_state, &split_bare, &rr_cfg);
+    let split_prep = rw([
+        e_a,
+        p_a,
+        d_a,
+        pr(9601, P, Ready, &[NX]),
+        pr(9602, D, NotReady, &[NX]),
+    ]);
+    epd_no(&rr_state, &split_prep, &rr_cfg);
+
+    let rb = |p, r, st, l: &[(&str, &str)]| cw(p, r, "mooncake", None, Some("rev-b"), st, l);
+    let (p_w, e_b) = (pr(9632, P, Ready, &[MC]), rb(9634, E, Ready, nxe));
+    p_w.set_stall(Some(StallReason::Wedged));
+    e_b.set_overloaded(true);
+    let cl_mix = rw([
+        pr(9631, E, Ready, mce),
+        p_w,
+        pr(9633, D, Ready, &[MC]),
+        rb(9635, P, Ready, &[NX]),
+        rb(9636, D, NotReady, &[NX]),
+    ]);
+    cl_mix.set_overload_shed(false);
+    epd_ok(&rr_state, &cl_mix, &rr_cfg);
+    let e_b_id = cl_mix.register(e_b).unwrap();
+    epd_no(&rr_state, &cl_mix, &rr_cfg);
+    cl_mix.remove(&e_b_id);
+    epd_ok(&rr_state, &cl_mix, &rr_cfg);
+
+    let gc_epd = gc_of(rr_cfg);
+    let mut g_doc = epd_rr();
+    g_doc.view.labels.push("tier=gold".into());
+    g_doc.bindings[0].labels.push("tier=gold".into());
+    let gold_st = gc(&g_doc, &gc_epd);
+    let g = ("tier", "gold");
+    let (d_w, e_ov) = (
+        pr(9643, D, Ready, &[MC, g]),
+        rb(9644, E, Ready, &[MM, NX, g]),
+    );
+    d_w.set_stall(Some(StallReason::Wedged));
+    e_ov.set_overloaded(true);
+    let gc_dec = rw([
+        pr(9641, E, Ready, &[MM, MC, g]),
+        pr(9642, P, Ready, &[MC, g]),
+        d_w,
+        e_ov,
+        rb(9645, D, Ready, &[NX, g]),
+    ]);
+    gc_dec.set_overload_shed(false);
+    epd_no(&gold_st, &gc_dec, &gc_epd);
+    g_doc.bindings[0].overload = Some(jv(json!({"shed_when_all_vetoed": true})));
+    gc_dec.set_overload_shed(true);
+    epd_ok(&gc(&g_doc, &gc_epd), &gc_dec, &gc_epd);
+    gc_dec.set_overload_shed(false);
+    gc_dec.register(pr(9651, D, Ready, &[MC])).unwrap();
+    epd_ok(&gold_st, &gc_dec, &gc_epd);
+
+    let plain_doc = epd_rr();
+    let e_v1 = pr(9646, E, Ready, mce);
+    e_v1.set_overloaded(true);
+    let mut cap_v2 = test_capability(E, 1);
+    cap_v2.version = 2;
+    let c2 = serde_json::to_string(&cap_v2).unwrap();
+    let v2_reg = rw([
+        e_v1,
+        gp(9649, E, Sglang, Ready, &[(CAPABILITY_LABEL, &c2), MM]),
+        pr(9647, P, Ready, &[MC]),
+        pr(9648, D, Ready, &[MC]),
+    ]);
+    v2_reg.set_overload_shed(false);
+    epd_ok(&gc(&plain_doc, &gc_epd), &v2_reg, &gc_epd);
+    let ec = ec_l("ec_producer", "nixl");
+    let e_ec = gp(9650, E, Vllm, Ready, &[MM, ec[0], ec[1], ec[2]]);
+    v2_reg.register(e_ec).unwrap();
+    epd_txt(&gc(&plain_doc, &gc_epd), &v2_reg, &gc_epd);
+    let mut h_enc = plain_doc;
+    let h_p = jv(json!({"filter":["healthy"],"pick":"round-robin"}));
+    h_enc.profiles.insert("encode".into(), h_p);
+    epd_ok(&gc(&h_enc, &gc_epd), &v2_reg, &gc_epd);
+
+    v2_reg.set_overload_shed(true);
+    v2_reg.register(rb(9652, E, Ready, nxe)).unwrap();
+    epd_ok(&gc(&h_enc, &gc_epd), &v2_reg, &gc_epd);
+
+    let (e_ovr, d_ovr) = (
+        cw(9655, E, "mc", Some("mc"), Some("fp"), Ready, &[MM]),
+        cw(9658, D, "mc", None, Some("fp"), Ready, &[MC]),
+    );
+    e_ovr.set_overloaded(true);
+    d_ovr.set_overloaded(true);
+    let fp_reg = rw([
+        e_ovr,
+        cw(9656, E, "mc", Some("nx"), Some("fp"), Ready, &[MM]),
+        cw(9657, P, "mc", Some("mc"), Some("fp"), Ready, &[MC]),
+        d_ovr,
+        cw(9659, E, "mc", Some("mc"), Some("fp2"), NotReady, &[MM]),
+        cw(9661, P, "mc", None, Some("fp2"), Ready, &[MC]),
+        cw(9660, D, "mc", None, Some("fp2"), Ready, &[MC]),
+    ]);
+    fp_reg.set_overload_shed(true);
+    epd_txt(&gc(&h_enc, &gc_epd), &fp_reg, &gc_epd);
+}
+
+#[tokio::test]
+async fn epd_tokenizer_gate_holds_readiness_without_spurious_degraded_mode() {
+    use openai_protocol::worker::RuntimeType::TokenSpeed;
+    use WorkerStatus::Ready;
+    use WorkerType::{Decode as D, Encode as E, Prefill as P};
+
+    let (cfg, state) = (epd_config(), probe_state());
+    let rec = |r, ok| state.recompute_with(r, &cfg, move |_| ok, MmProcessingMode::Auto);
+    let w = |u, r| gw(u, "m", r, TokenSpeed, Ready, &[]);
+    let full = rw([w("grpc://e:1", E), w("grpc://p:2", P), w("grpc://d:3", D)]);
+    rec(&full, false);
+    let resp = state.readiness_response();
+    assert!(resp.status() == StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.readiness().degraded_mode.is_none());
+    let body = json_of(resp).await;
+    assert!(body.get("degraded").is_none() && body["models"][0]["reason"] == "tokenizer_not_ready");
+
+    let text_reg = rw([w("grpc://p:4", P), w("grpc://d:5", D)]);
+    rec(&text_reg, false);
+    assert!(state.readiness_response().status() == StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.readiness().degraded_mode.is_none());
+    rec(&text_reg, true);
+    let resp = state.readiness_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let b = json_of(resp).await;
+    assert!(b["degraded"] == true && b["degraded_mode"] == "text_only");
+}
+
+#[test]
+fn epd_multi_model_and_wildcard_aggregation() {
+    use openai_protocol::worker::RuntimeType::TokenSpeed;
+    use WorkerStatus::Ready;
+    use WorkerType::{Decode as D, Encode as E, Prefill as P};
+
+    let (cfg, state) = (epd_config(), probe_state());
+    let w = |u, m, r| gw(u, m, r, TokenSpeed, Ready, &[]);
+    let ok_r = rw([
+        w("grpc://ae", "a", E),
+        w("grpc://ap", "a", P),
+        w("grpc://ad", "a", D),
+        w("grpc://bp", "b", P),
+        w("grpc://bd", "b", D),
+    ]);
+    epd_ok(&state, &ok_r, &cfg);
+    let no_r = rw([
+        w("grpc://ae", "a", E),
+        w("grpc://bp", "b", P),
+        w("grpc://cd", "c", D),
+    ]);
+    epd_no(&state, &no_r, &cfg);
+    let hw = |u, r| worker(u, "a", r, ConnectionMode::Http, Ready);
+    let h_r = rw([hw("http://he", E), hw("http://hp", P), hw("http://hd", D)]);
+    epd_txt(&state, &h_r, &cfg);
+
+    let u = UNKNOWN_MODEL_ID;
+    let wc = rw([w("grpc://wp", u, P), w("grpc://wd", u, D)]);
+    epd_txt(&state, &wc, &cfg);
+    assert!(state.readiness().models.is_empty());
+    wc.register(w("grpc://we", u, E)).unwrap();
+    epd_ok(&state, &wc, &cfg);
+    assert!(state.readiness().models.is_empty());
+}
+
+#[test]
+fn epd_degraded_mode_logs_transitions_once() {
+    use std::sync::Mutex;
+
+    use openai_protocol::worker::RuntimeType::TokenSpeed;
+    use tracing::Level;
+    use tracing_subscriber::Layer;
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode as D, Encode as E, Prefill as P};
+
+    use crate::observability::logging::test_support::test_subscriber;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<(Level, String)>>>);
+    struct Msg(String);
+    impl tracing::field::Visit for Msg {
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            if f.name() == "message" {
+                self.0 = format!("{v:?}");
+            }
+        }
+    }
+    impl<S: tracing::Subscriber> Layer<S> for Capture {
+        fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            let mut m = Msg(String::new());
+            e.record(&mut m);
+            self.0.lock().unwrap().push((*e.metadata().level(), m.0));
+        }
+    }
+
+    let cap = Capture::default();
+    let _sub = test_subscriber(cap.clone());
+    let (state, reg, cfg) = (probe_state(), WorkerRegistry::new(), epd_config());
+    let add = |u, r| reg.register(gw(u, "m", r, TokenSpeed, Ready, &[])).unwrap();
+    let step = |lvl: Level, needle: &str| {
+        recompute(&state, &reg, &cfg);
+        let l = std::mem::take(&mut *cap.0.lock().unwrap());
+        assert!(l.len() == 1 && l[0].0 == lvl && l[0].1.contains(needle));
+        recompute(&state, &reg, &cfg);
+        assert!(cap.0.lock().unwrap().is_empty());
+    };
+    add("grpc://p1:8", P);
+    let d1 = add("grpc://d1:8", D);
+    step(Level::WARN, "entered degraded mode");
+    let e1 = add("grpc://e1:8", E);
+    step(Level::INFO, "recovered from degraded mode");
+    reg.transition_status(&e1, NotReady);
+    step(Level::WARN, "entered degraded mode");
+    reg.transition_status(&d1, NotReady);
+    step(Level::WARN, "lost degraded mode");
+}
+
 #[test]
 fn drain_flips_readiness_but_not_liveness() {
     let inflight_tracker = InFlightRequestTracker::new();

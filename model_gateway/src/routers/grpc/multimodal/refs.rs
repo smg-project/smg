@@ -394,7 +394,7 @@ fn fleet_applies_media_hints(
 
 /// Whether an encode worker's handoff carries media references
 /// (`PreparedInput`, or `Push` with `supports_ec_transfer`).
-fn encoder_takes_ref_handoff(worker: &dyn Worker) -> bool {
+pub(crate) fn encoder_takes_ref_handoff(worker: &dyn Worker) -> bool {
     match PdProtocol::encode_handoff(worker.metadata().spec.runtime_type) {
         Some(EncodeHandoff::PreparedInput) => true,
         Some(EncodeHandoff::Push) => worker_supports_ec_transfer(worker),
