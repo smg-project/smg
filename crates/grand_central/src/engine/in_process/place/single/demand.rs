@@ -1,7 +1,15 @@
-//! The ask of a single request that states a hard demand ([`demanding`]).
-//! A demand that every worker of the request's list meets narrows nothing
-//! ([`met`]). A first attempt whose demand a worker of the list fails is
-//! held to the workers that meet it ([`unmet`], [`held_to_demand`]).
+//! Hard demands on single requests without a route rule.
+//!
+//! A decision filters the list before any stage runs. No later stage reads the demand,
+//! so [`held_to_demand`] can ask with the demand cleared over the same places. The
+//! crate's rotation takes the same turn on that subset as a full decision, leaving
+//! the list's turn untouched. Other pickers and profiles needing an admission charge,
+//! labels or a session key require a full decision for a held request.
+//!
+//! Only a spec that asks for a place or key first can use this held pick. A spec that
+//! draws has no rotation. The pick must be the whole answer, with no sample or lease.
+//! Even the session table has nothing to record for it. Specs requiring more start
+//! with the decision for a request with a hard demand.
 
 use super::{ask, single};
 use crate::{
@@ -20,36 +28,10 @@ use crate::{
     tracking::Placement,
 };
 
-/// [`not_plain`] of a request that states a hard demand.
-///
-/// A hard demand that every worker of the request's list meets narrows
-/// nothing: the request's decision would keep every worker the demand is
-/// judged of. Such a request is asked again as one that states none, where
-/// that makes it plain ([`met`]). A first attempt whose demand a worker of
-/// the list fails is held to the workers that meet it, where one pick
-/// among them answers it ([`unmet`]). A retry is handed to its decision,
-/// as it was.
-///
-/// Two tests here tell the three apart early. A retry is never plain
-/// ([`plain_of`]), so it leaves ahead of the list's entry: a host may
-/// state a retry's runtime as a demand, and a list of one runtime meets
-/// that. Then the demand's runtime alone is judged of the list
-/// ([`list_meets`]), the first of a request's demands
-/// ([`Demands::unmet_by`]): a list of two runtimes fails it. The whole
-/// demand is judged behind both ([`met`], [`held_to_demand`]), so neither
-/// test decides what a request is answered.
-///
-/// Out of line: a request that states no demand runs none of it. The
-/// whole demand is not judged here, and no demand behind the runtime is
-/// judged here alone. Judged at once, the whole demand read every field
-/// ahead of its first compare, in a frame of six saved registers: a
-/// request whose list failed the runtime paid 54 instructions more than
-/// its decision, counted with Callgrind. Judged here one demand after
-/// another, the later demands were left as calls, and the frame they
-/// need was built for every request: that request paid 44 more, and one
-/// whose list failed the last demand 145.
-///
-/// [`not_plain`]: super::not_plain
+/// A retry is never plain, even when its runtime matches the entire list. Check runtime
+/// first on an initial attempt, as in [`Demands::unmet_by`], to avoid reading every
+/// field on a runtime mismatch. This only selects a path. Both [`met`] and
+/// [`held_to_demand`] test the full demand before asking with it cleared.
 #[inline(never)]
 pub(super) fn demanding<'a, 'l>(
     engine: Loaded<'static, '_>,
@@ -71,26 +53,11 @@ pub(super) fn demanding<'a, 'l>(
     unmet(engine, request, list, call)
 }
 
-/// Whether every worker of `list` meets `demands`: the runtime a request
-/// states alone ([`demanding`]), or the whole of what it states ([`met`]).
-/// `false` where no list is lent.
-///
-/// The list says so by its own entry, one judgement for the list and no
-/// row read
-/// ([`PoolRecords::all_meet`](crate::engine::records::PoolRecords::all_meet)).
-/// The entry is read where the list's records stand
-/// ([`Loaded::members_kept`]): nothing is made here, so the test refuses
-/// no list lent wrong and stands under no catch.
-///
-/// So a request that states a demand is decided, as it was, in three
-/// cases, whatever its list states. A list's first such request is, where
-/// nothing made the list's records ahead of it: its decision makes them.
-/// A request whose named profile brings in a document of its own is, each
-/// time: a list's cell takes the value of the document in force first.
-/// And so is each such request over a list that its host published ahead
-/// of the document in force, until the host publishes the list again.
-///
-/// In its caller's own lines: it calls nothing.
+/// Read the summary only if the cell's first entry belongs to this spec. No fill means
+/// no catch or refusal here. `false` need not mean a worker failed. It also covers a
+/// missing list or records the decision must build. A first entry for the active spec
+/// misses a named profile's separate spec. An entry for an older spec misses the new
+/// one until the host republishes the list.
 #[inline(always)]
 fn list_meets(engine: Loaded<'static, '_>, list: Option<LentList<'_>>, demands: Demands) -> bool {
     let records = list.and_then(|lent| engine.members_kept(lent));
@@ -98,26 +65,9 @@ fn list_meets(engine: Loaded<'static, '_>, list: Option<LentList<'_>>, demands: 
     records.is_some_and(|records| records.all_meet(demands))
 }
 
-/// [`demanding`] of a first attempt whose list meets the runtime it
-/// demands.
-///
-/// Where every worker of the list meets the whole demand ([`list_meets`])
-/// and the request is plain but for it ([`plain_of`]), a copy of the
-/// request with the demand cleared takes the road the document asks of a
-/// plain request ([`placed_under`]), with the band that its call made of
-/// it ([`placed_cut`]): it is placed where the plain request
-/// is, and no decision is made for it. One whose demand a worker fails
-/// goes the way of a list that fails the runtime ([`unmet`]). One that is
-/// not plain for another reason too is handed to its decision, as it was.
-///
-/// The whole demand is judged, and not the part of it that the request's
-/// role holds ([`Demands::held_by`]): a list that meets the whole meets
-/// each part, and a request whose role holds less is decided, as it was.
-///
-/// Both tests stand ahead of the copy that is asked: a request that is
-/// decided pays for none. Out of line: [`demanding`] builds no frame.
-///
-/// [`placed_cut`]: crate::engine::in_process::place::placed_cut
+/// A list meeting the whole demand also meets any part required by the role. A partial
+/// match alone cannot justify clearing the demand here. For an otherwise plain request,
+/// [`placed_under`] can reuse any band the call already made.
 #[inline(never)]
 fn met<'a, 'l>(
     engine: Loaded<'static, '_>,
@@ -139,39 +89,11 @@ fn met<'a, 'l>(
     placed_under(engine, &undemanding())
 }
 
-/// [`demanding`] of a first attempt whose list does not meet its demand by
-/// the list's entry ([`list_meets`]): a worker fails the runtime it
-/// demands, or a demand judged behind the runtime ([`met`]), or the list
-/// keeps no records yet.
-///
-/// Under a document one of whose profiles turns the crate's own rotation
-/// ([`Engine::turns_a_set`]) the request is held first to the workers that
-/// meet its demand, where one pick among them answers it
-/// ([`held_to_demand`]). Under every other document it is handed to its
-/// decision, as it was, behind one read of the build's mark.
-///
-/// So it is under a document that names a source of a routing value
-/// ([`AppliedSpec::names_key_source`]), behind one read more: a request
-/// made states its key, which its placement names, and a pick names
-/// none. Such a request's placement names the value, as it did, so the
-/// hold turns no answer of any document.
-///
-/// Where a hold may follow, the word the list keeps is read ahead of it,
-/// of whatever model it is
-/// ([`PoolMembers::alone_of_first`]). A word that names no
-/// place the rotation picks at alone hands the request to its decision
-/// here: no pick would follow a hold, and a place of another kind pays
-/// these reads and no more. No name is compared for it. A gateway's list
-/// is one model's, and a request of another model than the list's is
-/// decided there, as it was. Where the word names such a place, and where
-/// the list keeps none yet, the hold compares the name and asks what is
-/// missing.
-///
-/// Out of line, and it builds no frame: it reads what stands and calls
-/// nothing, and the call it hands the request to is its last act.
-///
-/// [`Engine::turns_a_set`]: crate::engine::framework::Engine::turns_a_set
-/// [`AppliedSpec::names_key_source`]: super::AppliedSpec::names_key_source
+/// A pick here makes no request and returns no routing value. A spec naming any key
+/// source needs the decision to preserve the value its binding may derive.
+/// A gateway list serves one model. Its first cached answer can rule out a rotation
+/// pick without comparing names, even for a different requested model. A possible
+/// pick still needs the model check in [`held_to_demand`].
 #[inline(never)]
 fn unmet<'a, 'l>(
     engine: Loaded<'static, '_>,
@@ -198,86 +120,11 @@ fn unmet<'a, 'l>(
     held_to_demand(engine, request, list, call)
 }
 
-/// [`unmet`] under a document one of whose profiles turns the crate's own
-/// rotation: the call's first ask ([`ask`]), behind the hold of that
-/// rotation to the workers that meet the request's demand.
-///
-/// A request's decision keeps the workers of its list that meet its hard
-/// demand ahead of every stage, and is made among their places
-/// ([`PoolRecords::meeting`]). Under the crate's own rotation that
-/// decision takes no turn of the list: the workers it keeps take turns by
-/// the rotation of their own set. One pick among the same places names
-/// the same worker by the same turn, as it does for a request held to the
-/// workers its route's rule takes ([`ruled`]). So the call is held here as
-/// that one is held ([`hold_ahead`]): the places the demand keeps stand in
-/// the call ([`Call::admitted`]) under the rotation's mark
-/// ([`Call::held_by_rotation`]), and a copy of the request with the demand
-/// cleared is asked. Where one kind of worker alone meets the demand, the
-/// list lends the call that kind's places as it keeps them
-/// ([`PoolRecords::held_to`]): the hold allocates nothing and copies no
-/// place. The copy is plain but for the places
-/// ([`Made::held`]): the engine's short path picks among them, and no
-/// whole decision is made. Where that path names no pick, the copy is
-/// decided among the places: where no worker that meets the demand is
-/// eligible, where the list is dialed on no wire the request states, and
-/// at each later ask of the call. No stage reads a request's demand
-/// behind the door that keeps it, so that decision is the one the request
-/// was asked.
-///
-/// No request is made for a pick, so a pick's placement names no routing
-/// value. A decision's names the one its binding's sources derive, so no
-/// request comes here under a document that names such a source
-/// ([`unmet`]): the pick withholds no value that the decision named.
-///
-/// The pick is the whole answer: none is noted with a lease
-/// ([`single::noted`](crate::engine::in_process::single::noted)). A first attempt is
-/// held here where the call asks a place or a key first ([`not_plain`]):
-/// the document of a draw names no place of the rotation. Such a document
-/// keeps no sample, and takes no word on a lease beside its session
-/// table's, which has none for this pick. Under a document that asks
-/// more of a pick, the call asks a request that states a demand its
-/// decision first, as the request states it.
-///
-/// The request is held where all of this is so, and is handed to its
-/// decision ([`single`]) where any of it is not. Its list keeps records:
-/// nothing is made here, as nothing is where the list's entry is read
-/// ([`list_meets`]). Its place is one where a pick follows the hold: the
-/// list's own word names the place's profile and asks nothing beside it
-/// ([`AloneAsks::Nothing`], as the short path reads it), and that
-/// profile's picker is the crate's own rotation ([`OwnPicker::Turns`]).
-/// At a place that asks more of a request (the charge of its binding's
-/// admission, its labels, a key of its sessions rule), and under any
-/// other picker, the short path names no pick for a held request: every
-/// ask is a whole decision, which its own door holds to the same places,
-/// and no hold is opened for it. The word is read as the list keeps it
-/// ([`PoolMembers::alone_kept`]): that read asks no stage
-/// and fills nothing. A list that keeps no word of the request's model
-/// is asked it under the engine's catch ([`word_asked`]). Most requests
-/// whose place takes no pick never come here: [`unmet`] reads the list's
-/// word first, with no name compared. The request is plain but for its
-/// demand ([`plain_of`]). And a worker of the list fails the demand while
-/// another meets it, judged as the decision judges a single request's: as
-/// the request states it, of the list whole. A demand that no worker
-/// meets is the decision's to refuse by its own word, as it is behind a
-/// rule that takes no worker ([`taken_by_none`]).
-///
-/// The hold is none of the call's asks ([`ASKS`]), and its time is the
-/// request's: the count of the budget starts ahead of it
-/// ([`Call::begin`]), as ahead of a rule's hold.
-///
-/// Out of line: a request under a document with no such profile runs none
-/// of it.
-///
-/// [`PoolRecords::meeting`]: crate::engine::records::PoolRecords::meeting
-/// [`PoolRecords::held_to`]: crate::engine::records::PoolRecords::held_to
-/// [`ASKS`]: crate::engine::in_process::call::ASKS
-/// [`taken_by_none`]: crate::engine::in_process::place::taken_by_none
-/// [`hold_ahead`]: crate::engine::in_process::place::hold_ahead
-/// [`ask`]: super::ask
-/// [`ruled`]: super::ruled
-/// [`Made::held`]: super::Made::held
-/// [`not_plain`]: super::not_plain
-/// [`single`]: super::single
+/// Hold an otherwise plain first attempt only if some workers qualify and others fail.
+/// Leave an empty selection to the decision for its refusal reason. `PoolRecords::held_to`
+/// can lend one kind's places without allocation or copying. Start any budget before the
+/// hold, which consumes no ask. The decision still uses the held places on later asks,
+/// on a wire mismatch or when no qualifying worker is eligible.
 #[inline(never)]
 fn held_to_demand<'a, 'l>(
     engine: Loaded<'static, '_>,
@@ -322,18 +169,8 @@ fn held_to_demand<'a, 'l>(
     ask::<false, false>(engine, &undemanding, list, call)
 }
 
-/// The list's own word of the single place of `model`, asked where
-/// `members` keeps no word of that model
-/// ([`PoolMembers::alone`]): the list's first fill, or the
-/// word of another model than the list's, which asks the document. It
-/// runs under the engine's catch, as the same ask ahead of a plain
-/// request's pick does ([`place_ahead`]): a fault costs its request alone.
-/// The list keeps its first fill, so every later request of that model
-/// reads the word where it stands.
-///
-/// Out of line: a gateway's list is one model's, and asks once.
-///
-/// [`place_ahead`]: super::place_ahead
+/// The list caches the first model's answer. Other models consult the spec.
+/// Catch faults on either lookup so they affect only this request.
 #[cold]
 #[inline(never)]
 fn word_asked(
