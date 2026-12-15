@@ -3187,9 +3187,11 @@ async fn deepseek_v41_invalid_effort_is_a_bad_request() {
 
 /// The names DeepSeek's API accepts for compatibility render the level it
 /// maps them to, through the whole chat path, under a served name that
-/// selects no DeepSeek profile: `medium` and `xhigh` `high`'s budget (75),
-/// `minimal` thinking at `low`'s (50), the top-level field and the template
+/// selects no DeepSeek profile: `medium` and `xhigh` render `high`'s prompt
+/// and `minimal` thinks at `low`'s, the top-level field and the template
 /// kwarg alike (https://api-docs.deepseek.com/api/create-chat-completion/).
+/// Each is held to its level's prompt on the loaded checkpoint, whichever
+/// effort table its encoder carries.
 #[tokio::test]
 async fn deepseek_v41_compatibility_efforts_render_the_level_the_api_maps_them_to() {
     let Some(dir) = deepseek_v41_model_dir().await else {
@@ -3202,43 +3204,37 @@ async fn deepseek_v41_compatibility_efforts_render_the_level_the_api_maps_them_t
             .expect("utf-8 tokenizer path"),
     )
     .expect("load the DeepSeek-V4.1 tokenizer");
-    let requests = ["medium", "xhigh", "minimal"]
-        .into_iter()
-        .flat_map(|effort| {
-            [
-                serde_json::json!({
-                    "model": MODEL,
-                    "messages": [{"role": "user", "content": "Hi"}],
-                    "reasoning_effort": effort,
-                    "max_tokens": 1,
-                }),
-                serde_json::json!({
-                    "model": MODEL,
-                    "messages": [{"role": "user", "content": "Hi"}],
-                    "chat_template_kwargs": {"reasoning_effort": effort},
-                    "max_tokens": 1,
-                }),
-            ]
+    let request = |effort: &str, in_kwargs: bool| {
+        let mut body = serde_json::json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 1,
         });
-    for request in requests {
-        let budget = if request.to_string().contains("minimal") {
-            50
+        if in_kwargs {
+            body["chat_template_kwargs"] = serde_json::json!({"reasoning_effort": effort});
         } else {
-            75
-        };
-        let (status, body, ids, _) = v41_run_chat(&dir, request.clone(), false).await;
-        assert_eq!(
-            status,
-            http::StatusCode::OK,
-            "{request}: {}",
-            String::from_utf8_lossy(&body)
-        );
-        let prompt = tokenizer.decode(&ids[0], false).expect("decode the prompt");
-        assert!(
-            prompt.contains(&format!("Reasoning Effort: {budget} (range"))
-                && prompt.ends_with("<think>"),
-            "{request}: {prompt}"
-        );
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
+        body
+    };
+    for (effort, level) in [("medium", "high"), ("xhigh", "high"), ("minimal", "low")] {
+        for in_kwargs in [false, true] {
+            let (status, body, ids, _) =
+                v41_run_chat(&dir, request(effort, in_kwargs), false).await;
+            assert_eq!(
+                status,
+                http::StatusCode::OK,
+                "{effort}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let (_, _, level_ids, _) = v41_run_chat(&dir, request(level, in_kwargs), false).await;
+            assert_eq!(ids, level_ids, "{effort} renders {level}'s prompt");
+            let prompt = tokenizer.decode(&ids[0], false).expect("decode the prompt");
+            assert!(
+                prompt.contains("Reasoning Effort: ") && prompt.ends_with("<think>"),
+                "{effort}: {prompt}"
+            );
+        }
     }
 }
 

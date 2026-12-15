@@ -149,9 +149,15 @@ impl EffortTable {
             (_, ReasoningEffort::Budget(budget)) => budget,
             (_, ReasoningEffort::Max) => 100,
             (Self::Original, ReasoningEffort::Low) => 25,
-            (Self::Original, ReasoningEffort::High) => 50,
+            (
+                Self::Original,
+                ReasoningEffort::High | ReasoningEffort::Medium | ReasoningEffort::XHigh,
+            ) => 50,
             (Self::Rescaled, ReasoningEffort::Low) => 50,
-            (Self::Rescaled, ReasoningEffort::High) => 75,
+            (
+                Self::Rescaled,
+                ReasoningEffort::High | ReasoningEffort::Medium | ReasoningEffort::XHigh,
+            ) => 75,
         }
     }
 
@@ -193,6 +199,12 @@ pub enum ReasoningEffort {
     Max,
     /// A raw budget, as the encoder accepts it in `1..=100`.
     Budget(u8),
+    /// `medium`, which DeepSeek's API reads as `high`: it renders `High`'s
+    /// budget. Kept so code built against earlier releases still builds;
+    /// the parser reads the name as [`Self::High`].
+    Medium,
+    /// `xhigh`, read as `high` as DeepSeek's API reads it (see [`Self::Medium`]).
+    XHigh,
 }
 
 impl ReasoningEffort {
@@ -919,12 +931,29 @@ mod tests {
         assert_eq!(EffortTable::default(), EffortTable::Rescaled);
     }
 
+    /// `Medium` and `XHigh`, kept for code built against earlier releases,
+    /// render `High`'s budget under either table, as DeepSeek's API reads
+    /// `medium` and `xhigh`.
+    #[test]
+    fn the_kept_medium_and_xhigh_variants_render_highs_budget() {
+        for table in [EffortTable::Original, EffortTable::Rescaled] {
+            for kept in [ReasoningEffort::Medium, ReasoningEffort::XHigh] {
+                assert_eq!(
+                    table.budget(kept),
+                    table.budget(ReasoningEffort::High),
+                    "{table:?} {kept:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn parse_effort_reads_the_apis_names_and_rejects_none_floats_and_out_of_range() {
         for bad in [
             json!("none"),
             json!("turbo"),
-            json!("turbo"),
+            json!("High"),
+            json!("42"),
             json!(0),
             json!(101),
             json!(1.5),
