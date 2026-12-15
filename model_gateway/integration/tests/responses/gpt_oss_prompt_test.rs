@@ -1,6 +1,5 @@
-//! What the chat template of the gpt-oss family is handed through the Responses route and
-//! the chat route: a tool the client declared with no description, and the thought of a turn
-//! that called a tool.
+//! The model name selects rendering rules even for bindings. Chat and Responses share tool
+//! preparation. For gpt-oss, tools presented as functions include namespace members.
 
 use axum::http::StatusCode;
 use llm_tokenizer::MockTokenizer;
@@ -13,11 +12,8 @@ use super::gpt_oss_loop_harness::{
     ANSWER,
 };
 
-/// A template that reads what the family's own reads, in its manner: it joins the description
-/// of every declared tool to a text, and takes the thought of an assistant message from the
-/// key `thinking`. It marks a thought that stands under the key every template is handed, so a
-/// case can tell under which key the thought stood. Under its own key it refuses a thought
-/// that spells a channel tag, as the family's does.
+/// Like gpt-oss, join every function description as text. Mark `reasoning_content` separately
+/// from `thinking` to show which key reached the template.
 const JOINS: &str = "\
 {%- for tool in tools %}{{ '// ' + tool.function.description + '\\n' }}{{ 'type ' + tool.function.name + '\\n' }}{% endfor %}\
 {%- for message in messages %}{{ '<' + message.role + '>' }}\
@@ -27,17 +23,13 @@ const JOINS: &str = "\
 {%- if message.tool_calls %}{% for call in message.tool_calls %}{{ '[call ' + call.function.name + ']' }}{% endfor %}{% endif %}\
 {{- '\\n' }}{% endfor %}";
 
-/// A template that writes every declared tool as JSON, as the template of another model does.
 const DUMPS: &str = "\
 {%- for tool in tools %}{{ tool.function | tojson }}{{ '\\n' }}{% endfor %}\
 {%- for message in messages %}{{ '<' + message.role + '>' }}{{ '\\n' }}{% endfor %}";
 
-/// A thought, up to the next message of the turn.
 const THOUGHT: &str = "<|channel|>analysis<|message|>THOUGHT-ONE<|end|><|start|>assistant";
-/// A call to the mock tool server's search tool, whole.
 const CALL: &str = "<|channel|>commentary to=functions.brave_web_search <|constrain|>json<|message|>{\"query\": \"usage\"}<|call|>";
 
-/// A generation that writes `text` and ends by itself.
 fn turn(text: &str) -> Turn {
     Turn {
         output_ids: token_ids(&[text]).into_iter().next().unwrap_or_default(),
@@ -51,11 +43,7 @@ fn prompt(served: &Served, at: usize) -> &str {
     served.prompts.get(at).map_or("", String::as_str)
 }
 
-/// A tool declared with no description reaches the family's template with an empty one. The
-/// template joins the description of every tool to a text and renders no tool that holds
-/// none, so the request would fail where the family's own builder served it. Every kind of
-/// tool the route hands the model as a function is read so, and a description the client gave
-/// stays as given.
+/// The gpt-oss template needs the empty default because joining a missing description would fail.
 #[tokio::test]
 async fn a_tool_declared_with_no_description_renders_with_an_empty_one() {
     let schema = json!({"type": "object", "properties": {"text": {"type": "string"}}});
@@ -100,7 +88,6 @@ async fn a_tool_declared_with_no_description_renders_with_an_empty_one() {
     }
 }
 
-/// The members of a namespace are handed the model as functions too.
 #[tokio::test]
 async fn the_members_of_a_namespace_with_no_description_render_with_an_empty_one() {
     let tools = [json!({
@@ -122,9 +109,6 @@ async fn the_members_of_a_namespace_with_no_description_render_with_an_empty_one
     }
 }
 
-/// Another model's tools reach its template as declared: the family's table alone says its
-/// template needs a description, so a template that writes a tool as JSON is handed no
-/// description the client did not give.
 #[tokio::test]
 async fn another_models_tool_keeps_no_description() {
     let tools = [json!({"type": "custom", "name": "exec_command"})];
@@ -146,11 +130,7 @@ async fn another_models_tool_keeps_no_description() {
     );
 }
 
-/// The thought of a turn that called a tool reaches the next prompt in the message of its
-/// call, under the key the family's template reads, in the plain loop and in the streamed
-/// one: the model reads what it thought when it reads the tool's result. The response and the
-/// stored object hold that thought alike and the stored input is the request's own: the
-/// item that carries it to the next request is not stored.
+/// The gpt-oss loop replays the thought with the call but must keep replay out of stored input.
 #[tokio::test]
 async fn the_thought_of_a_turn_reaches_the_next_prompt_beside_its_call() {
     let turns = [turn(&format!("{THOUGHT}{CALL}")), turn(ANSWER)];
@@ -182,9 +162,6 @@ async fn the_thought_of_a_turn_reaches_the_next_prompt_beside_its_call() {
     }
 }
 
-/// A history the client sends holds the thought of a turn the same way: a reasoning item ahead
-/// of a call reaches the family's template in the message of that call, under the key the
-/// template reads.
 #[tokio::test]
 async fn a_client_sent_thought_reaches_the_prompt_beside_its_call() {
     let input = json!([
@@ -211,9 +188,6 @@ async fn a_client_sent_thought_reaches_the_prompt_beside_its_call() {
     assert!(!first.contains("[reasoning_content"), "{first}");
 }
 
-/// A chat request of the family whose history holds one assistant turn that called `lookup`
-/// `calls` times, and the results of those calls. `turn` holds what else the turn carries: a
-/// thought, a content.
 fn history(model: &str, turn: Value, calls: usize) -> Value {
     let ids: Vec<String> = (1..=calls).map(|n| format!("call_{n}")).collect();
     let mut assistant = turn;
@@ -236,7 +210,6 @@ fn history(model: &str, turn: Value, calls: usize) -> Value {
     })
 }
 
-/// The setup of the family's model under the template that reads as its own does.
 fn family() -> Setup<'static> {
     Setup {
         template: Some(JOINS),
@@ -244,8 +217,6 @@ fn family() -> Setup<'static> {
     }
 }
 
-/// The chat route hands the family's template a function declared with no description the
-/// same way: one road prepares the tools of both routes.
 #[tokio::test]
 async fn a_function_with_no_description_renders_through_the_chat_route() {
     let setup = family();
@@ -262,10 +233,6 @@ async fn a_function_with_no_description_renders_through_the_chat_route() {
     assert!(first.contains("// \ntype echo\n"), "{first}");
 }
 
-/// A history the client sends through the chat route holds the thought of a turn the same
-/// way: the thought of an assistant message with calls reaches the family's template under
-/// the key the template reads, in the message of the turn's first call; every call of the
-/// turn is a message of its own, followed by its result.
 #[tokio::test]
 async fn a_client_sent_chat_turn_keeps_its_thought_beside_its_calls() {
     let setup = family();
@@ -286,9 +253,7 @@ async fn a_client_sent_chat_turn_keeps_its_thought_beside_its_calls() {
     assert!(!first.contains("[reasoning_content"), "{first}");
 }
 
-/// Beside a content the thought of a client-sent turn stays under the key every template is
-/// handed: the family's template refuses a content beside its own key, and renders the
-/// content of a turn with calls itself.
+/// The gpt-oss template renders content on turns with calls and rejects content beside `thinking`.
 #[tokio::test]
 async fn a_client_sent_thought_beside_a_content_keeps_the_common_key() {
     let setup = family();
@@ -309,9 +274,7 @@ async fn a_client_sent_thought_beside_a_content_keeps_the_common_key() {
     assert!(!first.contains("[thinking"), "{first}");
 }
 
-/// A client-sent thought that spells a channel tag meets the refusal of the family's
-/// template under the template's key, as a content that spells one does: the route answers
-/// the template's words as a bad request and asks the worker for nothing.
+/// The gpt-oss template rejects channel tags in a thought under `thinking` just as in content.
 #[tokio::test]
 async fn a_thought_that_spells_a_channel_tag_is_refused_as_the_template_refuses_it() {
     let setup = family();
@@ -332,7 +295,6 @@ async fn a_thought_that_spells_a_channel_tag_is_refused_as_the_template_refuses_
     assert_eq!(chat.generations, 0);
 }
 
-/// Another model's tool loop carries its calls and tool results without replaying its thoughts.
 #[tokio::test]
 async fn another_models_loop_carries_no_thought() {
     const OTHER: &str = "<think>\nTHOUGHT-TWO\n</think>\n\n<tool_call>\n{\"name\": \"brave_web_search\", \"arguments\": {\"query\": \"usage\"}}\n</tool_call>";
@@ -358,9 +320,7 @@ async fn another_models_loop_carries_no_thought() {
     }
 }
 
-/// A template that takes the calls of a message as the family's own does: it writes the first
-/// call of an assistant message alone. It writes with a tool result the id of the call it
-/// answers, so a case can tell which call a result follows.
+/// The family renders only the first call per assistant message. Result IDs expose pairing.
 const FIRST_CALL: &str = "\
 {%- for message in messages %}{{ '<' + message.role + '>' }}\
 {%- if message.thinking %}{{ '[thinking ' + message.thinking + ']' }}{% endif %}\
@@ -368,13 +328,10 @@ const FIRST_CALL: &str = "\
 {%- if message.tool_call_id %}{{ '[result ' + message.tool_call_id + ']' }}{% endif %}\
 {{- '\\n' }}{% endfor %}";
 
-/// What the family's template is handed of a turn that holds a thought and two calls, `lookup`
-/// then `fetch`, with both results behind them: one message a call, each followed by its own
-/// result, the thought in the first.
+/// For gpt-oss, split client calls into separate messages, each followed by its result.
+/// Only the first gets `thinking` when the turn has a thought and no content.
 const ONE_CALL_A_MESSAGE: &str = "<assistant>[thinking CLIENT-THOUGHT][call lookup]\n<tool>[result call_1]\n<assistant>[call fetch]\n<tool>[result call_2]\n";
 
-/// A chat request whose history holds one assistant turn with a thought and two calls,
-/// `lookup` then `fetch`, and then both results.
 fn two_calls(model: &str) -> Value {
     let call = |id: &str, name: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}});
     let tool = |name: &str| {
@@ -396,9 +353,6 @@ fn two_calls(model: &str) -> Value {
     })
 }
 
-/// Every call of a client-sent turn reaches the prompt, each followed by its own result: the
-/// family's template writes the first call of a message alone, so the chat route hands it the
-/// turn as one message a call, through the chat template.
 #[tokio::test]
 async fn every_call_of_a_client_sent_turn_reaches_the_prompt_before_its_result() {
     let setup = Setup {
@@ -411,9 +365,6 @@ async fn every_call_of_a_client_sent_turn_reaches_the_prompt_before_its_result()
     assert!(first.contains(ONE_CALL_A_MESSAGE), "THE PROMPT: {first:?}");
 }
 
-/// The Responses route hands such a turn the same way, plain and streamed: two calls the
-/// client sends side by side and then their outputs reach the family's template as one
-/// message a call, each followed by its own output.
 #[tokio::test]
 async fn every_call_of_a_client_sent_responses_turn_reaches_the_prompt_before_its_output() {
     let input = json!([
@@ -445,8 +396,6 @@ async fn every_call_of_a_client_sent_responses_turn_reaches_the_prompt_before_it
     }
 }
 
-/// A turn of several calls reaches the template of another model as one message, as before:
-/// its template receives the full list of calls and the usual reasoning field.
 #[tokio::test]
 async fn another_models_turn_keeps_every_call_in_one_message() {
     let setup = Setup {
@@ -465,8 +414,6 @@ async fn another_models_turn_keeps_every_call_in_one_message() {
     );
 }
 
-/// A Messages request whose history holds one assistant turn with a thought and two calls,
-/// `lookup` then `fetch`, and then both results in one user turn.
 fn two_calls_messages(model: &str) -> Value {
     let call =
         |id: &str, name: &str| json!({"type": "tool_use", "id": id, "name": name, "input": {}});
@@ -492,8 +439,6 @@ fn two_calls_messages(model: &str) -> Value {
     })
 }
 
-/// The Messages route hands such a turn as the chat route does: every call a message of its
-/// own, followed by its own result, the thought under the key the family's template reads.
 #[tokio::test]
 async fn every_call_of_a_client_sent_messages_turn_reaches_the_prompt_before_its_result() {
     let setup = Setup {
@@ -507,8 +452,6 @@ async fn every_call_of_a_client_sent_messages_turn_reaches_the_prompt_before_its
     assert!(first.contains(ONE_CALL_A_MESSAGE), "{first:?}");
 }
 
-/// The Messages route hands the family's template a tool declared with no description with
-/// the empty one, as the chat route does.
 #[tokio::test]
 async fn a_tool_with_no_description_renders_through_the_messages_route() {
     let setup = family();
@@ -524,8 +467,6 @@ async fn a_tool_with_no_description_renders_through_the_messages_route() {
     assert!(first.contains("// \ntype echo\n"), "{first}");
 }
 
-/// The count route of the Messages route counts the prompt that route renders: a tool
-/// declared with no description is counted with the empty one.
 #[tokio::test]
 async fn the_count_route_counts_a_tool_with_no_description_as_the_messages_route_renders_it() {
     let setup = family();
@@ -540,8 +481,6 @@ async fn the_count_route_counts_a_tool_with_no_description_as_the_messages_route
     assert!(first.contains("// \ntype echo\n"), "{first}");
 }
 
-/// The count route of the Messages route counts a client-sent turn of several calls as that
-/// route renders it: every call a message of its own, followed by its own result.
 #[tokio::test]
 async fn the_count_route_counts_a_turn_of_several_calls_as_the_messages_route_renders_it() {
     let setup = Setup {
@@ -558,8 +497,6 @@ async fn the_count_route_counts_a_turn_of_several_calls_as_the_messages_route_re
     assert!(first.contains(ONE_CALL_A_MESSAGE), "THE PROMPT: {first:?}");
 }
 
-/// A turn of several calls reaches another model's template through the Messages route as
-/// one message, as before, the thought under the key every template is handed.
 #[tokio::test]
 async fn another_models_messages_turn_keeps_every_call_in_one_message() {
     let setup = Setup {
@@ -579,10 +516,6 @@ async fn another_models_messages_turn_keeps_every_call_in_one_message() {
     );
 }
 
-/// A caller outside the pipeline (the bindings) renders the same turns through the public
-/// render functions of both routes: the table that reads the model's name says how, so the
-/// family gets one message a call and the thought under its key, and another model every
-/// call in one message, as before.
 #[test]
 fn the_public_render_functions_read_the_table_of_the_models_name() {
     let tokenizer = MockTokenizer::new()
@@ -614,9 +547,6 @@ fn the_public_render_functions_read_the_table_of_the_models_name() {
     }
 }
 
-/// A caller outside the pipeline renders a tool declared with no description through the
-/// public render function of the Messages route as that route does: the table of the
-/// model's name hands the family's template the empty description.
 #[test]
 fn the_public_messages_render_hands_a_tool_with_no_description_the_empty_one() {
     let tokenizer = MockTokenizer::new()
@@ -639,8 +569,6 @@ fn the_public_messages_render_hands_a_tool_with_no_description_the_empty_one() {
     );
 }
 
-/// Another model's whole prompt reads byte for byte as before through the public render
-/// functions of both routes: the table of the model's name moves the family alone.
 #[test]
 fn another_models_whole_prompt_reads_as_before_on_both_routes() {
     let tokenizer = MockTokenizer::new()
@@ -661,15 +589,11 @@ fn another_models_whole_prompt_reads_as_before_on_both_routes() {
     );
 }
 
-/// The prompt of [`another_models_whole_prompt_reads_as_before_on_both_routes`] on both
-/// routes, as main renders it.
+/// Both renderers must preserve this other model's prompt byte for byte.
 const OTHER_MODEL_PROMPT: &str =
     "<user>\n<assistant>[call lookup]\n<tool>[result call_1]\n<tool>[result call_2]\n";
 
-/// A turn of the family's loop holds one call: a generation ends at the end of its first call,
-/// so a second call written behind it is never read, and the next prompt holds the thought
-/// beside that one call and its result. A turn of several calls reaches the template from a
-/// history the client sends alone.
+/// Only client history supplies multi-call turns here. Generation stops at the first call.
 #[tokio::test]
 async fn a_loop_turn_ends_at_its_first_call() {
     let both = format!("{THOUGHT}{CALL}<|start|>assistant{CALL}");
@@ -695,7 +619,6 @@ async fn a_loop_turn_ends_at_its_first_call() {
     }
 }
 
-/// A plain chat request of `model`, under `ignore_eos` where asked.
 fn hello(model: &str, ignore_eos: bool) -> Value {
     json!({
         "model": model,
@@ -704,16 +627,12 @@ fn hello(model: &str, ignore_eos: bool) -> Value {
     })
 }
 
-/// The two stop tokens of the family's format as ids of the scripted vocabulary, in the
-/// order its table names them.
+/// Match the family's table order using the scripted tokenizer's IDs.
 fn stops_of_the_format() -> Vec<u32> {
     token_ids(&["<|call|><|return|>"]).concat()
 }
 
-/// A request of the family carries the two stop tokens of its format to the worker as stop
-/// token ids, resolved by the tokenizer the worker serves, so the engine ends a turn at a
-/// call whatever end ids the checkpoint's files list. The chat route and the Responses
-/// route, plain and streamed, send the same two for this family.
+/// Use the served tokenizer's format stop IDs so a call ends regardless of checkpoint EOS IDs.
 #[tokio::test]
 async fn a_request_of_the_family_sends_the_worker_the_stop_ids_of_its_format() {
     let stops = [stops_of_the_format()];
@@ -730,8 +649,7 @@ async fn a_request_of_the_family_sends_the_worker_the_stop_ids_of_its_format() {
     }
 }
 
-/// A request of the family that sets `ignore_eos` asks the engine to run past its end: it
-/// carries no stop token id of the format.
+/// `ignore_eos` asks the engine to continue past EOS, so omit the format's stop IDs.
 #[tokio::test]
 async fn a_request_of_the_family_under_ignore_eos_sends_no_stop_id() {
     let setup = Setup::default();
@@ -740,8 +658,7 @@ async fn a_request_of_the_family_under_ignore_eos_sends_no_stop_id() {
     assert_eq!(chat.stop_token_ids, [Vec::<u32>::new()]);
 }
 
-/// Another model's request carries none on either route: no table but the family's names
-/// stop tokens for the engine.
+/// Only the gpt-oss table names engine stop tokens.
 #[tokio::test]
 async fn another_models_request_sends_no_stop_id() {
     let setup = Setup {

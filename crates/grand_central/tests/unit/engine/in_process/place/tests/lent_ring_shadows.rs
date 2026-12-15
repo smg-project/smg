@@ -277,18 +277,16 @@ fn a_sides_shadow_alone_walks_the_lent_ring() {
             list[1].increment_load();
         }
         // Every worker overloaded: no prefill stands but for the veto, and
-        // the pair is made past it, which the prefill's buffer marks. The
-        // ring lent then panics where it is asked.
+        // the pair is made past it, which the prefill's buffer marks.
         if lifted {
             for worker in list.iter() {
                 worker.set_overloaded(true);
             }
         }
         let headers = [("x-smg-routing-key", "conv-1")];
-        let lender: &dyn LentRing = if lifted { &Unasked } else { &ring };
         let request = PlaceRequest {
             headers: &headers,
-            ring: Some(lender),
+            ring: Some(&ring),
             ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair_of(&members, &classes)))
         };
         let placement = engine.place(&request).expect("a pair");
@@ -320,13 +318,11 @@ fn a_sides_shadow_alone_walks_the_lent_ring() {
         "the prefill's prefix form"
     );
     // Beside a pair made past a veto that left the prefills nobody, each
-    // side's shadow follows the pair's default and agrees. Neither is
-    // stated a place: the filters empty the prefill shadow's own set, and
-    // the default asks for none. So the lender is not asked, and a ring
-    // that panics where it is asked counts no fault.
+    // side's shadow follows the pair's default, and its scorer picks the
+    // ring's owner there on the lent ring, as it would promoted.
     assert_eq!(
         walks(plain, plain, true),
-        (0, [agreed, agreed, [0; 4]], 0),
+        (2, [another, another, [0; 4]], 0),
         "the veto's mark"
     );
 }
@@ -725,14 +721,14 @@ fn a_decode_decided_again_walks_the_lent_ring_once_more() {
 }
 
 /// A decode's shadow the all-vetoed rule steers, none of whose filters
-/// declares the ring need, is stated no place: every partner of the
-/// prefill stands over its thresholds, the rule picks among them for the
-/// shadow as it does for the live decode, and no stage reads a place. The
-/// lender is not asked, at the pair's decision or at the decode decided
-/// again: a ring that panics where it is asked counts no fault, and the
-/// shadow agrees both times.
+/// declares the ring need, is stated its place on the lent ring: every
+/// partner of the prefill stands over its thresholds, and its scorer picks
+/// among them by that ring, as it would where it was promoted. The lent
+/// ring's owner is the idle decode the live side picks by load, so the
+/// shadow agrees, where its own ring would pick the other. The lender is
+/// walked at the pair's decision and again at the decode decided again.
 #[test]
-fn a_steered_decodes_shadow_asks_the_lender_nothing() {
+fn a_steered_decodes_shadow_is_stated_its_place_on_the_lent_ring() {
     let plain = "consistent_hashing";
     let mut document = ring_shadowed(plain, plain, true);
     // The decode's shadow alone: the prefill's would ask for its place.
@@ -749,10 +745,15 @@ fn a_steered_decodes_shadow_asks_the_lender_nothing() {
     for worker in decodes.iter() {
         worker.set_overloaded(true);
     }
-    // One decode the busier: the rule's pick is the other, for both.
+    // One decode the busier: the live side's pick is the other.
     for _ in 0..8 {
         decodes[1].increment_load();
     }
+    // The lent ring's owner is the idle decode: in this order the key
+    // stands at the second address.
+    let addresses = decodes.iter().rev().map(|worker| worker.url().to_owned());
+    let ring = Walked(Lent(addresses.collect()), AtomicU32::new(0));
+    assert_eq!(ring.position("conv-1") % 2, 1, "the key's owner");
     let headers = [("x-smg-routing-key", "conv-1")];
     let pair = PairLists {
         decode: decode_members.lent(),
@@ -760,18 +761,25 @@ fn a_steered_decodes_shadow_asks_the_lender_nothing() {
     };
     let request = PlaceRequest {
         headers: &headers,
-        ring: Some(&Unasked),
+        ring: Some(&ring),
         decode_again: true,
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
-    let seen = || (sides_said(engine), engine.faults());
+    let seen = || {
+        let walks = ring.1.load(atomic::Ordering::Relaxed);
+        (walks, sides_said(engine), engine.faults())
+    };
     let agreed = [1, 0, 0, 0];
     let mut placement = engine.place(&request).expect("a pair");
-    assert_eq!(seen(), ([[0; 4], agreed, [0; 4]], 0), "the pair's decision");
+    assert_eq!(
+        seen(),
+        (1, [[0; 4], agreed, [0; 4]], 0),
+        "the pair's decision"
+    );
     placement.sent(Side::Prefill);
     let decided = placement.decode_again(&request);
     assert!(decided.is_ok(), "the decode decided again");
-    assert_eq!(seen(), ([[0; 4], agreed, agreed], 0), "the later call");
+    assert_eq!(seen(), (2, [[0; 4], agreed, agreed], 0), "the later call");
 }
 
 /// The prefix form of the ring as a shadow behind a live profile that
@@ -948,8 +956,9 @@ fn a_filter_that_declares_the_ring_need_is_shown_the_ring_a_sides_shadow_is_lent
 /// place of the request's key on it in those steps too, as it is in the
 /// shadow's own run: the prefill's shadow in the default's first step,
 /// the decode's in its second. Every worker is overloaded, so no prefill
-/// stands but for the veto and the pair is made past it. Each side's
-/// shadow agrees with its live side, and neither faults. The lender is
+/// stands but for the veto and the pair is made past it. The prefill's
+/// shadow picks by the ring where its live side picks by load, each is
+/// compared, and neither faults. The lender is
 /// asked once for each side's shadow: for the prefill's in its run, for
 /// the decode's in the default's step.
 #[test]
@@ -993,9 +1002,11 @@ fn a_filter_that_declares_the_ring_need_is_shown_the_lent_ring_in_the_defaults_s
     };
     let maker = Recorded(Made::new(engine, &request, &[]), RefCell::default());
     assert!(engine.decide_at(&maker, Instant::now).is_ok(), "a pair");
-    let agreed = [1, 0, 0, 0];
-    let said = (sides_said(engine), engine.faults());
-    assert_eq!(said, ([agreed, agreed, [0; 4]], 0), "the sides' words");
+    let [prefill, decode, again] = sides_said(engine);
+    assert_eq!((again, engine.faults()), ([0; 4], 0));
+    for side in [prefill, decode] {
+        assert_eq!((side.iter().sum::<u64>(), side[3]), (1, 0), "compared");
+    }
     let shown = [0, 1].map(|at| std::mem::take(&mut *cells[at].lock()));
     let placed = Shown::from([(true, vec![ring.position("conv-1")])]);
     assert_eq!(shown, [placed.clone(), placed], "each side's filter");
@@ -1350,9 +1361,9 @@ impl LendsLists for Counted<'_, '_> {
 
 /// How often a pair's decision asks the lender for the ring of a side's
 /// shadow: once where the shadow's filters keep a worker, whether or not
-/// one of them declares the ring need; once too where one declares it and
-/// they empty the set, ahead of them; and never where none declares it
-/// and they empty the set.
+/// one of them declares the ring need; once too where they empty the set
+/// on overload alone, ahead of them where one declares it and behind
+/// them else, as the all-vetoed rule's pick is scored.
 #[test]
 fn a_sides_shadow_asks_the_lender_once_a_decision_or_never() {
     // The asks of one pair's decision and the engine's faults, under the
@@ -1409,7 +1420,7 @@ fn a_sides_shadow_asks_the_lender_once_a_decision_or_never() {
     assert_eq!(asks(true, false), (1, 0), "declared, a worker kept");
     assert_eq!(asks(true, true), (1, 0), "declared, the set emptied");
     assert_eq!(asks(false, false), (1, 0), "not declared, a worker kept");
-    assert_eq!(asks(false, true), (0, 0), "not declared, the set emptied");
+    assert_eq!(asks(false, true), (1, 0), "not declared, the set emptied");
 }
 
 /// A decode's shadow that cuts a request by another depth than the
