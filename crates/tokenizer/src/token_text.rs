@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Result;
 use tokenizers::{
     decoders::{wordpiece, DecoderWrapper},
     pre_tokenizers::metaspace::PrependScheme,
@@ -28,13 +29,11 @@ use tokenizers::{
 
 use crate::{
     byte_level::max_token_id,
-    traits::TokenIdType,
+    traits::{IncrementalDecoder, TokenIdType},
     word_cache::{decode_entries, Listing},
 };
 
-/// What an id contributes to a decode. The kind a decode always reads
-/// stands ahead of the two it can skip: the skip test a window step asks of
-/// every id is then one compare of the kind.
+/// What an id contributes to a decode while the table is built.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Token {
     /// A token with text.
@@ -46,17 +45,126 @@ enum Token {
     Absent,
 }
 
+/// The per-id flags packed into the first byte of [`Later`].
+///
+/// Ordered so every decode predicate is a single range compare:
+/// kept tokens with `skip_special_tokens` on are `<= TEXT_PLAIN` (`0..=1`),
+/// kept tokens with it off are `<= SPECIAL_ODD` (`0..=3`), and plain tokens
+/// for a direct step are `flag.wrapping_sub(TEXT_PLAIN) < limit` (`limit` is
+/// `0` while inactive, `1` when skipping specials, `2` when keeping them).
+const TEXT_ODD: u8 = 0;
+const TEXT_PLAIN: u8 = 1;
+const SPECIAL_PLAIN: u8 = 2;
+const SPECIAL_ODD: u8 = 3;
+const ABSENT: u8 = 4;
+
+/// The widest `later` piece length [`Later`] encodes (24 bits).
+const MAX_LATER_LEN: u32 = 0xFF_FFFF;
+
+/// The upper bound for `flag.wrapping_sub(TEXT_PLAIN) < limit` on a direct
+/// step once the stream has seen a kept token and holds nothing back.
+#[inline(always)]
+const fn active_limit(skip_special_tokens: bool) -> u8 {
+    if skip_special_tokens {
+        1
+    } else {
+        2
+    }
+}
+
+/// The highest [`Later`] flag kept by a decode under `skip_special_tokens`.
+#[inline(always)]
+const fn kept_limit(skip_special_tokens: bool) -> u8 {
+    if skip_special_tokens {
+        TEXT_PLAIN
+    } else {
+        SPECIAL_ODD
+    }
+}
+
+/// One id's later-token span and classification in 8 bytes.
+///
+/// Keeping `flag` as a separate leading byte lets `render_into` test skipped
+/// tokens with one byte compare against memory rather than loading all 8 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+struct Later {
+    flag: u8,
+    len_lo: u8,
+    len_hi: u16,
+    start: u32,
+}
+
+impl Later {
+    fn of(kind: Token, (start, end): (u32, u32), text: &str) -> Option<Self> {
+        let len = end.checked_sub(start)?;
+        if len > MAX_LATER_LEN {
+            return None;
+        }
+        let flag = match kind {
+            Token::Absent => ABSENT,
+            Token::Text => {
+                if !text.is_empty()
+                    && !(text.as_bytes().last() == Some(&0xBD) && text.ends_with('\u{FFFD}'))
+                {
+                    TEXT_PLAIN
+                } else {
+                    TEXT_ODD
+                }
+            }
+            Token::Special => {
+                if !text.is_empty()
+                    && !(text.as_bytes().last() == Some(&0xBD) && text.ends_with('\u{FFFD}'))
+                {
+                    SPECIAL_PLAIN
+                } else {
+                    SPECIAL_ODD
+                }
+            }
+        };
+        Some(Self {
+            flag,
+            len_lo: len as u8,
+            len_hi: (len >> 8) as u16,
+            start,
+        })
+    }
+
+    #[inline(always)]
+    const fn flag(self) -> u8 {
+        self.flag
+    }
+
+    #[inline(always)]
+    const fn start(self) -> usize {
+        self.start as usize
+    }
+
+    #[inline(always)]
+    const fn len(self) -> usize {
+        (self.len_lo as usize) | ((self.len_hi as usize) << 8)
+    }
+
+    #[inline(always)]
+    const fn is_kept(self, skip_special_tokens: bool) -> bool {
+        self.flag <= kept_limit(skip_special_tokens)
+    }
+}
+
 /// Per-id text, as the first token decoded and as a later one, for a
 /// vocabulary whose decoder is one this module describes (see
 /// [`TokenTextTable::build`]).
 pub(crate) struct TokenTextTable {
-    /// `later[id]` spans `text`: the token's text after another token.
-    later: Vec<(u32, u32)>,
+    /// `later[id]` packs the token's text after another token (`start`, `len`)
+    /// and its step flag into one word.
+    later: Vec<Later>,
     /// `first[id]` spans `text`: the token's text as the first token decoded
     /// (a slice of its later text when it is one).
     first: Vec<(u32, u32)>,
-    token: Vec<Token>,
     text: String,
+    /// Whether the vocabulary's decoder is `Metaspace` (which streams through
+    /// [`MetaspaceStream`] without a decode window).
+    metaspace: bool,
 }
 
 /// How a decoder renders one token.
@@ -171,8 +279,8 @@ impl TokenTextTable {
         let mut table = Self {
             later: Vec::with_capacity(ids),
             first: Vec::with_capacity(ids),
-            token: Vec::with_capacity(ids),
             text: String::with_capacity(ids * 6),
+            metaspace: matches!(rule, Rule::Metaspace { .. }),
         };
         for entry in decode_entries(tokenizer, listing, max_id) {
             match entry {
@@ -186,6 +294,12 @@ impl TokenTextTable {
         }
         table.text.shrink_to_fit();
         Some(Arc::new(table))
+    }
+
+    /// Whether this table describes a standalone `Metaspace` decoder.
+    #[inline]
+    pub(crate) fn is_metaspace(&self) -> bool {
+        self.metaspace
     }
 
     /// Appends one id's texts, the shorter inside the longer when it is a
@@ -202,9 +316,9 @@ impl TokenTextTable {
         } else {
             (self.append(first)?, self.append(later)?)
         };
+        let packed = Later::of(kind, later_span, later)?;
         self.first.push(first_span);
-        self.later.push(later_span);
-        self.token.push(kind);
+        self.later.push(packed);
         Some(())
     }
 
@@ -219,6 +333,7 @@ impl TokenTextTable {
         Some((start, start.checked_add(u32::try_from(len).ok()?)?))
     }
 
+    #[inline(always)]
     fn text_of(&self, (start, end): (u32, u32)) -> &str {
         // The spans were cut at the ends of whole texts and of slices found
         // by `str::find`: character boundaries.
@@ -227,29 +342,31 @@ impl TokenTextTable {
             .unwrap_or_default()
     }
 
+    #[inline(always)]
+    fn later_text(&self, entry: Later) -> &str {
+        let start = entry.start();
+        self.text
+            .get(start..start + entry.len())
+            .unwrap_or_default()
+    }
+
     /// The index of a token the decode keeps: in the vocabulary, and not a
     /// special token `skip_special_tokens` strips.
+    #[inline(always)]
     fn kept(&self, id: TokenIdType, skip_special_tokens: bool) -> Option<usize> {
         let index = usize::try_from(id).ok()?;
-        match self.token.get(index)? {
-            Token::Absent => None,
-            Token::Special if skip_special_tokens => None,
-            Token::Text | Token::Special => Some(index),
-        }
+        self.later
+            .get(index)?
+            .is_kept(skip_special_tokens)
+            .then_some(index)
     }
 
     /// Whether [`Self::render`] reads nothing for `id`, wherever it stands
     /// among the ids: a special token the decode strips under
     /// `skip_special_tokens`, or an id the vocabulary has no token for.
+    #[inline]
     pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
-        let token = usize::try_from(id)
-            .ok()
-            .and_then(|index| self.token.get(index));
-        match token {
-            None | Some(Token::Absent) => true,
-            Some(Token::Special) => skip_special_tokens,
-            Some(Token::Text) => false,
-        }
+        self.kept(id, skip_special_tokens).is_none()
     }
 
     /// Whether the text [`Self::render`] gives ends in a replacement
@@ -257,7 +374,7 @@ impl TokenTextTable {
     /// text ends in one as the first token decoded and as a later one.
     pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         self.kept(id, skip_special_tokens).is_some_and(|index| {
-            self.text_of(self.later[index]).ends_with('\u{FFFD}')
+            self.later_text(self.later[index]).ends_with('\u{FFFD}')
                 && self.text_of(self.first[index]).ends_with('\u{FFFD}')
         })
     }
@@ -276,17 +393,24 @@ impl TokenTextTable {
         skip_special_tokens: bool,
         out: &mut String,
     ) {
+        let limit = kept_limit(skip_special_tokens);
         let mut at_start = true;
         for &id in ids {
-            let Some(index) = self.kept(id, skip_special_tokens) else {
+            let Some(index) = usize::try_from(id).ok() else {
                 continue;
             };
-            let span = if at_start {
-                self.first[index]
-            } else {
-                self.later[index]
+            let Some(entry) = self.later.get(index) else {
+                continue;
             };
-            out.push_str(self.text_of(span));
+            if entry.flag > limit {
+                continue;
+            }
+            let piece = if at_start {
+                self.text_of(self.first[index])
+            } else {
+                self.later_text(*entry)
+            };
+            out.push_str(piece);
             at_start = false;
         }
     }
@@ -296,15 +420,167 @@ impl TokenTextTable {
     /// text on its own, the prefix of the window it becomes. `None` for a
     /// token the step algorithm skips or holds: absent, a skipped special,
     /// an empty text, a text ending in the replacement character.
+    #[inline]
     pub(crate) fn step_texts(
         &self,
         id: TokenIdType,
         skip_special_tokens: bool,
     ) -> Option<(&str, &str)> {
-        let index = self.kept(id, skip_special_tokens)?;
-        let later = self.text_of(self.later[index]);
-        (!later.is_empty() && !later.ends_with('\u{FFFD}'))
-            .then(|| (later, self.text_of(self.first[index])))
+        let index = usize::try_from(id).ok()?;
+        let entry = *self.later.get(index)?;
+        (entry.flag().wrapping_sub(TEXT_PLAIN) < active_limit(skip_special_tokens))
+            .then(|| (self.later_text(entry), self.text_of(self.first[index])))
+    }
+}
+
+/// Per-stream state for a standalone `Metaspace` decoder, over its
+/// [`TokenTextTable`], with no decode window.
+///
+/// Under `Metaspace`, any slice of ids renders as the `first` text of its
+/// first kept token followed by the `later` text of every subsequent kept
+/// token. A stream therefore depends only on whether a kept token has been
+/// seen and on any text held back while the latest non-empty piece ended in
+/// U+FFFD (`pending`, which stays empty and unallocated on vocabularies with
+/// no U+FFFD-ending pieces). On every plain token after the first kept one,
+/// `entry.flag.wrapping_sub(TEXT_PLAIN) < self.fast_limit` succeeds in one
+/// entry load and appends `later` straight to `out`.
+///
+/// Returned only from [`crate::traits::Decoder::sequence_decoder`] (used by
+/// [`crate::Sequence`]), not from [`crate::traits::Decoder::incremental_decoder`],
+/// so callers that expect a decode window for context replay keep `main`'s road.
+pub(crate) struct MetaspaceStream {
+    table: Arc<TokenTextTable>,
+    /// Held text while the latest non-empty piece ended in U+FFFD (or while a
+    /// seed ending in U+FFFD awaits a settling generated token).
+    pending: String,
+    /// `0` while `!seen_kept` or `!pending.is_empty()`; otherwise
+    /// `active_limit(skip_special_tokens)`.
+    fast_limit: u8,
+    seen_kept: bool,
+    skip_special_tokens: bool,
+}
+
+impl MetaspaceStream {
+    pub(crate) fn new(table: Arc<TokenTextTable>, skip_special_tokens: bool) -> Self {
+        Self {
+            table,
+            pending: String::new(),
+            fast_limit: 0,
+            seen_kept: false,
+            skip_special_tokens,
+        }
+    }
+
+    /// Initializes the stream after `seed` tokens, matching the window step:
+    /// if the seed renders to text ending in U+FFFD, that text is held in
+    /// `pending` and released once a generated token settles it (or on
+    /// `finish` after at least one generated token); otherwise the seed is
+    /// prompt context and only `seen_kept` carries forward.
+    pub(crate) fn with_seed(
+        table: Arc<TokenTextTable>,
+        seed: &[TokenIdType],
+        skip_special_tokens: bool,
+    ) -> Self {
+        let mut seen_kept = false;
+        let mut ends_fffd = false;
+        for &id in seed {
+            let Some(index) = table.kept(id, skip_special_tokens) else {
+                continue;
+            };
+            let piece = if seen_kept {
+                table.later_text(table.later[index])
+            } else {
+                seen_kept = true;
+                table.text_of(table.first[index])
+            };
+            if !piece.is_empty() {
+                ends_fffd = piece.ends_with('\u{FFFD}');
+            }
+        }
+        let mut pending = String::new();
+        let fast_limit = if !seen_kept {
+            0
+        } else if ends_fffd {
+            table.render_into(seed, skip_special_tokens, &mut pending);
+            0
+        } else {
+            active_limit(skip_special_tokens)
+        };
+        Self {
+            table,
+            pending,
+            fast_limit,
+            seen_kept,
+            skip_special_tokens,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_slow(&mut self, id: TokenIdType, out: &mut String) -> bool {
+        let Some(index) = self.table.kept(id, self.skip_special_tokens) else {
+            return false;
+        };
+        let piece = if self.seen_kept {
+            self.table.later_text(self.table.later[index])
+        } else {
+            self.seen_kept = true;
+            self.table.text_of(self.table.first[index])
+        };
+        if piece.is_empty() {
+            if self.pending.is_empty() {
+                self.fast_limit = active_limit(self.skip_special_tokens);
+            }
+            return false;
+        }
+        if piece.ends_with('\u{FFFD}') {
+            self.pending.push_str(piece);
+            self.fast_limit = 0;
+            return false;
+        }
+        if !self.pending.is_empty() {
+            out.push_str(&self.pending);
+            self.pending.clear();
+        }
+        out.push_str(piece);
+        self.fast_limit = active_limit(self.skip_special_tokens);
+        true
+    }
+}
+
+impl IncrementalDecoder for MetaspaceStream {
+    fn step(&mut self, token_id: TokenIdType) -> Result<String> {
+        let mut out = String::new();
+        self.step_into(token_id, &mut out)?;
+        Ok(out)
+    }
+
+    fn step_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
+        if let Some(&entry) = usize::try_from(token_id)
+            .ok()
+            .and_then(|index| self.table.later.get(index))
+        {
+            if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
+                out.push_str(self.table.later_text(entry));
+                return Ok(true);
+            }
+        }
+        Ok(self.step_slow(token_id, out))
+    }
+
+    fn finish_into(&mut self, out: &mut String) -> Result<bool> {
+        let had = !self.pending.is_empty();
+        if had {
+            out.push_str(&self.pending);
+        }
+        self.reset();
+        Ok(had)
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.seen_kept = false;
+        self.fast_limit = 0;
     }
 }
 

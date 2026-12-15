@@ -56,7 +56,7 @@ use crate::{
     factory::{discover_chat_template_in_dir, processor_chat_template},
     native::{Added, AddedTokens, NativeEncoder},
     python_chat::PythonChatRenderer,
-    token_text::TokenTextTable,
+    token_text::{MetaspaceStream, TokenTextTable},
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
         Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
@@ -134,6 +134,10 @@ pub struct HuggingFaceTokenizer {
     /// read it instead of running the `tokenizers` decode. `None` for
     /// another decoder.
     token_texts: Option<Arc<TokenTextTable>>,
+    /// Constructor for [`Decoder::sequence_decoder`], chosen once at load time
+    /// so every family dispatches in one indirect tail call without branching
+    /// on unrelated tables.
+    sequence_stream: SequenceStreamFn,
     /// The opt-in v1 pipeline, when the choice took it (then the core's
     /// `native` is `None`).
     #[cfg(feature = "tokenizers-v1")]
@@ -171,6 +175,50 @@ pub struct HuggingFaceTokenizer {
     /// the prompt: a renderer with an encoder of its own writes controls
     /// no template holds.
     kept: Option<Box<[u32]>>,
+}
+
+/// Load-time constructor for [`Decoder::sequence_decoder`].
+type SequenceStreamFn = fn(&HuggingFaceTokenizer, bool) -> Option<Box<dyn IncrementalDecoder>>;
+
+fn no_sequence_stream(_: &HuggingFaceTokenizer, _: bool) -> Option<Box<dyn IncrementalDecoder>> {
+    None
+}
+
+fn byte_level_sequence_stream(
+    tokenizer: &HuggingFaceTokenizer,
+    skip_special_tokens: bool,
+) -> Option<Box<dyn IncrementalDecoder>> {
+    let table = tokenizer.byte_level.as_ref()?;
+    Some(Box::new(ByteLevelIncremental::new(
+        Arc::clone(table),
+        skip_special_tokens,
+        UnknownId::Drop,
+    )))
+}
+
+#[cold]
+fn metaspace_sequence_stream(
+    tokenizer: &HuggingFaceTokenizer,
+    skip_special_tokens: bool,
+) -> Option<Box<dyn IncrementalDecoder>> {
+    let table = tokenizer.token_texts.as_ref()?;
+    Some(Box::new(MetaspaceStream::new(
+        Arc::clone(table),
+        skip_special_tokens,
+    )))
+}
+
+fn sequence_stream_for(
+    byte_level: Option<&Arc<ByteLevelTable>>,
+    token_texts: Option<&Arc<TokenTextTable>>,
+) -> SequenceStreamFn {
+    if byte_level.is_some() {
+        byte_level_sequence_stream
+    } else if token_texts.is_some_and(|table| table.is_metaspace()) {
+        metaspace_sequence_stream
+    } else {
+        no_sequence_stream
+    }
 }
 
 /// Logs, once per load, which path a tokenizer's full decode takes: the
@@ -1799,10 +1847,12 @@ impl HuggingFaceTokenizer {
         if let Some(native) = &core.native {
             native.rehearse(Some(core.tokenizer.get_model()));
         }
+        let sequence_stream = sequence_stream_for(byte_level.as_ref(), token_texts.as_ref());
         Ok(HuggingFaceTokenizer {
             byte_level,
             pieces,
             token_texts,
+            sequence_stream,
             #[cfg(feature = "tokenizers-v1")]
             v1: encoders.v1,
             core,
@@ -1951,6 +2001,16 @@ impl HuggingFaceTokenizer {
     /// not read.
     fn token_texts(&self) -> Option<&Arc<TokenTextTable>> {
         self.token_texts.as_ref()
+    }
+
+    /// The token-text table when the decoder is a standalone `Metaspace`,
+    /// which [`crate::Sequence`] streams through [`crate::token_text::MetaspaceStream`]
+    /// without a decode window.
+    pub(crate) fn metaspace_texts(&self) -> Option<Arc<TokenTextTable>> {
+        self.token_texts
+            .as_ref()
+            .filter(|table| table.is_metaspace())
+            .map(Arc::clone)
     }
 
     /// The byte table (see [`byte_fallback_values`]), for tests.
@@ -2519,10 +2579,12 @@ impl HuggingFaceTokenizer {
         if let Some(native) = &core.native {
             native.rehearse(Some(core.tokenizer.get_model()));
         }
+        let sequence_stream = sequence_stream_for(byte_level.as_ref(), token_texts.as_ref());
         HuggingFaceTokenizer {
             byte_level,
             pieces,
             token_texts,
+            sequence_stream,
             #[cfg(feature = "tokenizers-v1")]
             v1: encoders.v1,
             core: Arc::new(core),
@@ -3948,6 +4010,10 @@ impl Decoder for HuggingFaceTokenizer {
             skip_special_tokens,
             UnknownId::Drop,
         )))
+    }
+
+    fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
+        (self.sequence_stream)(self, skip_special_tokens)
     }
 
     fn finish_decode(

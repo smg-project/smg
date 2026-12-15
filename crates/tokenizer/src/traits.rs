@@ -887,6 +887,17 @@ pub trait Decoder: Send + Sync {
         let _ = skip_special_tokens;
         None
     }
+
+    /// A per-stream decoder for a whole-sequence stream such as
+    /// [`crate::Sequence`]. Unlike [`incremental_decoder`](Self::incremental_decoder),
+    /// this may return a position-dependent decoder (such as standalone
+    /// `Metaspace`) that does not keep a sliding token window for callers
+    /// that replay context boundaries. Defaults to
+    /// [`incremental_decoder`](Self::incremental_decoder).
+    #[inline]
+    fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
+        self.incremental_decoder(skip_special_tokens)
+    }
 }
 
 /// Combined tokenizer trait

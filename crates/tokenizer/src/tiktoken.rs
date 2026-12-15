@@ -1842,6 +1842,15 @@ impl Decoder for TiktokenTokenizer {
             UnknownId::Reject,
         )))
     }
+
+    fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
+        let table = self.byte_level.as_ref()?;
+        Some(Box::new(ByteLevelIncremental::new(
+            Arc::clone(table),
+            skip_special_tokens,
+            UnknownId::Reject,
+        )))
+    }
 }
 
 /// Detect tiktoken's "unknown token id" error so we can surface a clean error
