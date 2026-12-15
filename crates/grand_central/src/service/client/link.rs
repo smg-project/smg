@@ -52,6 +52,10 @@ const FRAME_QUEUE: usize = 65_536;
 /// Most reports kept with no session open: half a queue, so the next takes all and has room left.
 const LINE: usize = FRAME_QUEUE / 2;
 
+/// A report in a session's queue. The end of a single carries the instant it was made: left
+/// unread, it goes back to the line.
+type Queued = (gateway_frame::Frame, Option<Instant>);
+
 const UNANSWERED: usize = 4_096;
 
 const ID_KEPT: usize = 48;
@@ -551,7 +555,8 @@ struct State {
     session: u64,
     welcome: Arc<Welcome>,
     stopped: watch::Receiver<()>,
-    line: VecDeque<(Instant, gateway_frame::Frame)>,
+    // Each report with the instant it was made and whether it is the end of a single.
+    line: VecDeque<(Instant, gateway_frame::Frame, bool)>,
     dropped: usize,
     generation: u64,
     // Whether the last push answered was refused: the host runs its own spec then.
@@ -692,7 +697,8 @@ impl State {
     /// Takes the open session's queues and waiters, for the caller to drop outside the lock,
     /// and keeps the ids of asks with no answer read.
     fn close(&mut self, why: Error) -> Option<Open> {
-        let open = self.open.take()?;
+        let mut open = self.open.take()?;
+        self.hand_back(open.unread.as_mut());
         self.refused(&why);
         self.ended = Some(Arc::new(why));
         for (id, waiting) in &open.pending {
@@ -705,20 +711,51 @@ impl State {
 
     /// A report joins the line; a dropped end takes its lease out of the table. An end that
     /// joins the line ends its lease's eviction wait.
-    fn wait(&mut self, frame: gateway_frame::Frame) {
-        if self.line.len() == LINE {
-            let dropped = self.line.pop_front();
-            self.left(dropped.as_ref().and_then(|(_, frame)| ended(frame)));
-            self.dropped += 1;
-        }
+    fn wait(&mut self, frame: gateway_frame::Frame, single: bool) {
+        self.make_room();
         if let Some(wait) = ended(&frame).and_then(|(lease, _)| self.wait_of(lease)) {
             wait.ended();
+        }
+        self.line.push_back((Instant::now(), frame, single));
+    }
+
+    /// Drops the line's oldest report where it is full; a dropped end takes its lease out of the
+    /// table.
+    fn make_room(&mut self) {
+        if self.line.len() == LINE {
+            let dropped = self.line.pop_front();
+            self.left(dropped.as_ref().and_then(|(_, frame, _)| ended(frame)));
+            self.dropped += 1;
         }
         debug_assert!(
             self.line.len() < LINE,
             "the report line holds at most LINE reports"
         );
-        self.line.push_back((Instant::now(), frame));
+    }
+
+    /// The ends of singles a session's queue holds unread join the line in their order, each
+    /// with the instant it was made; the rest is dropped. Their leases left the table with the
+    /// queue. Every send to a queue holds the lock, so none is half made here. While a session
+    /// stands with its stream, its queue takes every report and the line is empty: these go
+    /// ahead of every report made after.
+    fn hand_back(&mut self, unread: Option<&mut mpsc::Receiver<Queued>>) {
+        let Some(unread) = unread else {
+            return;
+        };
+        while let Ok((frame, made)) = unread.try_recv() {
+            if let Some(made) = made {
+                self.make_room();
+                self.line.push_back((made, frame, true));
+            }
+        }
+    }
+
+    /// The seated or open session `session`, where it is the current one.
+    fn current(&mut self, session: u64) -> Option<&mut Open> {
+        if self.session != session {
+            return None;
+        }
+        self.open.as_mut().or(self.seated.as_mut())
     }
 
     /// Enters the sides a taken answer books under `lease`. A decode call's answer brings the
@@ -843,7 +880,11 @@ impl State {
 #[derive(Debug)]
 struct Open {
     stub: Stub,
-    reports: mpsc::Sender<gateway_frame::Frame>,
+    reports: mpsc::Sender<Queued>,
+    // The queue's reading end, polled by the session's stream: `None` until the stream is made
+    // and after it is dropped, when the queue refuses every report. Declared after `reports`:
+    // an `Open` dropped whole closes the queue first, which wakes the stream to end.
+    unread: Option<mpsc::Receiver<Queued>>,
     // Every queued request has spent credit, so the queue needs no bound of its own.
     requests: mpsc::UnboundedSender<DecideRequest>,
     credit: u32,
