@@ -1,8 +1,4 @@
-//! The cases of a binding that holds its workers to labels: the mask its
-//! entries make, what the validator refuses, and what one pick is answered
-//! of the binding's place. A catalog says that its host holds such a
-//! binding in a build with the engine over worker lists, so the cases are
-//! that build's.
+//! The stage registry can declare label support in builds with in-process worker lists.
 
 #![cfg(feature = "in-process")]
 
@@ -22,9 +18,6 @@ use crate::{
     },
 };
 
-/// A document whose view lists the selectors `tier=gold`, `zone` and
-/// `pool=fast`, in that order, with the one profile `turns` under
-/// `bindings`: a profile one pick decides.
 fn document(bindings: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1",
@@ -36,7 +29,6 @@ fn document(bindings: &str) -> PolicySpec {
     serde_json::from_str(&text).expect("a well-formed document")
 }
 
-/// The stock catalog of a host that holds a binding's labels.
 fn holding() -> StageRegistry {
     StageRegistry::builtin().holding_labels()
 }
@@ -49,11 +41,7 @@ fn engine_of(bindings: &str) -> Engine {
     checked(&document(bindings)).expect("the document validates")
 }
 
-/// A binding holds one mask: the bit of each selector it lists, which is
-/// the selector's place in the view's list, whatever order the binding
-/// writes them in. A binding that lists none holds no bit. The document's
-/// masks are named once each, ascending, for a list to cut its places by,
-/// and a document none of whose bindings lists a label names none.
+/// The view fixes each selector's bit. Worker lists use distinct nonzero masks in ascending order.
 #[test]
 fn a_binding_holds_the_bit_of_each_selector_it_lists() {
     let engine = engine_of(
@@ -66,8 +54,7 @@ fn a_binding_holds_the_bit_of_each_selector_it_lists() {
     assert_eq!(held, [0b101, 0b010, 0b101, 0, 0]);
     assert!(engine.holds_labels());
     assert_eq!(engine.label_masks(), [0b010, 0b101]);
-    // A mask's place among them is one search of the list the engine
-    // keeps: a mask that two bindings hold stands in it once.
+    // One search of the stored masks gives the index even when bindings share a mask.
     let places = [0b010, 0b101].map(|mask| engine.mask_place(mask));
     assert_eq!(places, [0, 1]);
     let twice_below = engine_of(
@@ -81,8 +68,6 @@ fn a_binding_holds_the_bit_of_each_selector_it_lists() {
     for (at, mask) in masks.into_iter().enumerate() {
         assert_eq!(twice_below.mask_place(mask), at, "mask {mask:#b}");
     }
-    // A model's requests can be held where the binding that takes them
-    // lists a label.
     let models = ["gold-1", "zoned-1", "other-1", "m"];
     let held = models.map(|model| engine.holds_labels_for(model, Phase::Single));
     assert_eq!(held, [true, true, true, false]);
@@ -93,11 +78,7 @@ fn a_binding_holds_the_bit_of_each_selector_it_lists() {
     assert!(!plain.holds_labels_for("m", Phase::Single));
 }
 
-/// Where a fact of the request chooses among a model's bindings, the
-/// model's requests can be held where any binding they can take lists a
-/// label. The walk goes from the model's first binding to the first that
-/// asks nothing: a labelled binding behind that one takes no request of
-/// the model.
+/// For a model and phase, the first unconditional match makes later labelled bindings unreachable.
 #[test]
 fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
     let engine = engine_of(
@@ -112,21 +93,7 @@ fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
     assert_eq!(held, [true, false, true]);
 }
 
-/// The labels' road asks a request's mask with the place of the binding
-/// found, and states that place for the decision it makes next. Where a
-/// fact of the request chooses among a model's bindings the place is that
-/// binding's, whether it lists a label or not: the lookup that reads the
-/// word answers the binding and the profile that the lookup by the
-/// request's own facts answers. So it is under a document of more
-/// bindings that name an id than the engine walks. A request no binding
-/// takes is lent the place past the last binding, which names none: its
-/// decision is declined by the word, as by its own lookup. Under a
-/// document the engine walks no request has a place.
-///
-/// The word stands for the very facts it was stated for, under the engine
-/// that stated it, for the span of its statement. A copy of the facts
-/// reads none, another engine reads none, and a word stated inside the
-/// span gives way to it again.
+/// A loan is scoped to its guard, the engine and facts addresses, and the phase.
 #[test]
 fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
     let sized = engine_of(
@@ -154,6 +121,7 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
         let (held, at) = engine.labels_lent(&facts);
         assert_eq!(held, mask, "{tokens} tokens");
         let at = at.expect("a place under a table of bindings");
+        // The loan must match direct lookup even for an unlabelled binding.
         let position = engine.binding_position_of(&facts, Phase::Single);
         assert_eq!(position, u32::try_from(at).ok(), "{tokens} tokens");
         let found = engine.resolve_of(&facts, Phase::Single);
@@ -170,8 +138,6 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
         let copy = facts;
         assert_eq!(engine.lent_place(&copy), None, "a copy stands elsewhere");
         assert_eq!(other.lent_place(&facts), None, "another engine");
-        // The unchanged copy under another document's engine: its own
-        // lookup's binding, by its own table.
         let theirs = other.resolve_of(&copy, Phase::Single);
         let (theirs, their_index, _) = theirs.expect("the other document takes the request");
         let (read, read_index, _) = other.resolve_lent(&copy).expect("its own binding");
@@ -188,7 +154,6 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
         drop(lending);
         assert_eq!(engine.lent_place(&facts), None, "the word ended");
 
-        // A decision that unwinds leaves the thread no word.
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _lending = engine.lend_binding(&facts, at);
             std::panic::resume_unwind(Box::new("a decision that unwinds"));
@@ -201,8 +166,7 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
         model: "other-1",
         ..RequestFacts::default()
     };
-    // The lookup's miss is lent too: the place past the last binding names
-    // none, and the decision it is stated for is declined by the binding.
+    // For a table lookup, `Engine::lend_of` lends one past the last binding on a miss.
     let (held, at) = sized.labels_lent(&stray);
     assert_eq!((held, at), (0, Some(2)), "no binding takes it");
     let lending = sized.lend_binding(&stray, 2);
@@ -215,13 +179,7 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
     assert!(held == 0b010 && at.is_none(), "a document the engine walks");
 }
 
-/// An entry is a selector the view lists, to the letter: one the view
-/// does not list is refused by the entry's own path, in the words of a
-/// header the view does not list. Under a host whose catalog does not say
-/// that it holds a binding's labels the field is refused as it was before
-/// the engine kept a mask, under every plan. Over a catalog that says so
-/// the field is taken under a pair's plan and under an encode request's:
-/// the binding holds its mask, which is its pair's a side at a time.
+/// On every plan, labels require registry support and exact matches in `view.labels`.
 #[test]
 fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
     let unlisted =
@@ -255,6 +213,7 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
         model: "m",
         ..RequestFacts::default()
     };
+    // Each side of the pair uses the same mask.
     let sides = [(r#""pd-pair""#, ""), (r#""epd""#, r#""encode":"turns","#)];
     for (plan, encode) in sides {
         let several = document(&format!(
@@ -268,22 +227,11 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
         assert_eq!((engine.labels_at(0), pair), (0b010, 0b010), "{plan}");
         assert!(engine.holds_labels_for("m", Phase::Prefill), "{plan}");
     }
-    // A model no pair binding takes is held to no mask as a pair.
     let single = engine_of(r#"{"match":{"model":"*"},"labels":["zone"],"profile":"turns"}"#);
     assert_eq!(single.pair_labels_lent(&request, &mut None), 0);
 }
 
-/// One pick is made over every worker its caller hands, and a labelled
-/// binding's requests are placed among the workers that carry its labels.
-/// So the place of such a binding is not one pick's, and both answers name
-/// the labels. A place of the same document whose binding lists none is
-/// still one pick's.
-///
-/// The engine's own short path is answered apart, and its word of the
-/// place is `None`, as before. Under the crate's own rotation, a binding
-/// that asks nothing but its labels names that path the place of its mask
-/// among the document's masks, ascending: the path cuts its list to the
-/// workers that carry the labels and picks among them.
+/// One pick sees the caller's whole list, so the caller must first select matching workers.
 #[test]
 fn the_place_of_a_labelled_binding_is_not_one_picks() {
     let engine = engine_of(
@@ -307,6 +255,7 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert_eq!(engine.not_alone(), Some(named));
     assert_eq!(in_the_way.to_string(), "the binding's match on labels");
     assert!(engine.alone_for("gold-1", Phase::Single).is_none());
+    // Here `labelled_for` gives the mask index where only labels constrain built-in round robin.
     let labelled = |engine: &Engine, model| {
         let place = engine.labelled_for(model, Phase::Single);
         place.map(|(_, at, _, _)| at)
@@ -328,9 +277,7 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert_eq!(labelled(&two, "chat-1"), None);
 }
 
-/// A host's picker that says it picks alone and answers the name it was
-/// made with. Every other word of the trait is the default's, and its
-/// `pick` names nobody: no case asks it.
+/// These cases ask about eligibility and never call `pick`.
 #[derive(Debug)]
 struct Named(&'static str);
 
@@ -356,25 +303,13 @@ impl Picker for Named {
         true
     }
 
-    // It places, and refuses nothing by a report: a stage that says
-    // nothing is taken as one that may, and stands in the way of one pick.
+    // The default assumes the picker may refuse based on reports, which blocks one pick.
     fn refuses_by_reports(&self) -> bool {
         false
     }
 }
 
-/// One pick decides a labelled place under a picker of one of three kinds,
-/// and the kind is the word of the builder that made the pickers: no word
-/// of a picker says it. An engine built in code holds whatever picker its
-/// host handed it. Here five pickers that say they pick alone answer the
-/// names of the crate's own four and a name of the host's, each under a
-/// binding held to a label.
-///
-/// Told nothing, the engine answers no labelled place: a host's own picker
-/// of any name is never asked over a part of a list. Told that a catalog
-/// made its pickers, it answers one kind for each of the four names, and
-/// none for the host's name. The caller of picks alone is named the labels
-/// at every one of the five places, told or not.
+/// The builder must confirm a picker can use a subset. A built-in name and `picks_alone` cannot.
 #[test]
 fn a_labelled_place_is_one_picks_by_the_kind_its_builder_says() {
     let names = ["round-robin", "passthrough", "random", "best", "mine"];
@@ -421,21 +356,12 @@ fn a_labelled_place_is_one_picks_by_the_kind_its_builder_says() {
     assert!(engine.picks_labelled());
 }
 
-/// A request that states no key is one pick's at two places whose profile
-/// holds a stage in the way: under a sessions rule of the assignment
-/// `random`, and under the plain ring. At a third no pick decides and no
-/// request is made for the whole decision: no stage of the profile reads
-/// the request. A fourth is a place one pick decides under a sessions rule:
-/// the rule places no request without a key. None of the four is answered
-/// of a labelled binding: its request is held to the workers that carry the
-/// labels as a request made. The caller of picks alone is named the stage
-/// or the rule, as it was.
+/// In these four cases labels require building the request, even with no key or only bare facts.
 #[test]
 fn a_labelled_binding_leaves_no_request_with_no_key_to_one_pick() {
-    // Whether a request with no key is one pick's, and what a caller of
-    // picks alone is named.
     let short = |document: &PolicySpec| {
         let engine = checked(document).expect("the document validates");
+        // The stage or sessions rule still takes precedence when reporting what blocks one pick.
         let named = match engine.place_for("model-a", Phase::Single) {
             Place::NotAlone { in_the_way, .. } => Some(in_the_way),
             _ => None,
@@ -460,7 +386,6 @@ fn a_labelled_binding_leaves_no_request_with_no_key_to_one_pick() {
         assert_eq!(held, (false, Some(stage)), "{preset}: held to its labels");
     }
 
-    // Round robin's place is one pick's, and the stock rule stands beside it.
     let mut ruled = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     ruled.view.headers.clone_from(&manual.view.headers);
@@ -474,8 +399,6 @@ fn a_labelled_binding_leaves_no_request_with_no_key_to_one_pick() {
         (false, Some(InTheWay::Sessions)),
         "a rule beside labels"
     );
-    // A caller of picks alone is named the rule too, as it was before the
-    // fourth answer stood: no public answer of a labelled binding moves.
     let engine = checked(&ruled).expect("the document validates");
     let named = engine.not_alone().map(|place| place.in_the_way);
     assert_eq!(named, Some(InTheWay::Sessions));
