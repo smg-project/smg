@@ -285,7 +285,7 @@ pub(crate) fn past_emitted(decoded: &str, prefix: &str) -> DecodeStep {
 
 /// Token boundaries survive only where the ordered decoder stages preserve them.
 pub struct DecoderChain<'a> {
-    tokenizer: &'a HfTokenizer,
+    tokens: Tokens<'a>,
     before: Vec<&'a DecoderWrapper>,
     bytes: Option<&'a DecoderWrapper>,
     after: Vec<&'a DecoderWrapper>,
@@ -295,12 +295,34 @@ pub struct DecoderChain<'a> {
     lone_strip_patterns: Option<String>,
 }
 
+/// Where a [`DecoderChain`] reads the token of an id.
+enum Tokens<'a> {
+    /// The tokenizer's `id_to_token`: its added vocabulary, then its model.
+    Tokenizer(&'a HfTokenizer),
+    /// A source that answers as that `id_to_token` does.
+    Source(Box<dyn Fn(TokenIdType) -> Option<String> + Send + Sync + 'a>),
+}
+
 impl<'a> DecoderChain<'a> {
     /// `None` without a decoder, or when a stage after the byte stage is not
     /// `Fuse`, a leading `Strip` or a `Replace` of nonempty literal runs. With
     /// no byte stage, the stages after the leading replacements may instead be
     /// one `WordPiece`, `CTC` or `Metaspace`. Scores cannot follow another chain.
     pub fn new(tokenizer: &'a HfTokenizer) -> Option<Self> {
+        Self::of_stages(tokenizer.get_decoder()?, Tokens::Tokenizer(tokenizer))
+    }
+
+    /// The chain of `decoder`, reading each id's token from `token_of`, which
+    /// answers as the library tokenizer's `id_to_token` does (the added
+    /// vocabulary first, then the model); `None` as [`Self::new`].
+    pub(crate) fn of_decoder(
+        decoder: &'a DecoderWrapper,
+        token_of: impl Fn(TokenIdType) -> Option<String> + Send + Sync + 'a,
+    ) -> Option<Self> {
+        Self::of_stages(decoder, Tokens::Source(Box::new(token_of)))
+    }
+
+    fn of_stages(decoder: &'a DecoderWrapper, tokens: Tokens<'a>) -> Option<Self> {
         fn flatten<'a>(step: &'a DecoderWrapper, steps: &mut Vec<&'a DecoderWrapper>) {
             if let DecoderWrapper::Sequence(sequence) = step {
                 for step in sequence.get_decoders() {
@@ -312,7 +334,7 @@ impl<'a> DecoderChain<'a> {
         }
 
         let mut before = Vec::new();
-        flatten(tokenizer.get_decoder()?, &mut before);
+        flatten(decoder, &mut before);
         let is_bytes = |step: &DecoderWrapper| {
             matches!(
                 step,
@@ -354,7 +376,7 @@ impl<'a> DecoderChain<'a> {
         }?;
         let lone_strip_patterns = Self::lone_strip_patterns(bytes, &after);
         Some(Self {
-            tokenizer,
+            tokens,
             before,
             bytes,
             after,
@@ -407,7 +429,10 @@ impl<'a> DecoderChain<'a> {
 
     /// The piece of `id` as it enters the byte stage.
     fn spelling(&self, id: TokenIdType, first: bool) -> Option<String> {
-        let mut piece = self.tokenizer.id_to_token(id)?;
+        let mut piece = match &self.tokens {
+            Tokens::Tokenizer(tokenizer) => tokenizer.id_to_token(id),
+            Tokens::Source(token_of) => token_of(id),
+        }?;
         for step in &self.before {
             let pieces = match step {
                 DecoderWrapper::Metaspace(_) if !first => vec![String::new(), piece],
