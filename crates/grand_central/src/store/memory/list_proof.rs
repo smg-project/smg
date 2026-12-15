@@ -171,17 +171,19 @@ impl MemoryStore {
     /// followed membership change that landed, or a followed term start
     /// that raised the term. It holds that leader's rows and their
     /// statuses, so a row that stands proves the list, as at a first take.
-    /// Not where its journal stands below `term`, leading it or following
-    /// it, unless this replica took `term` since: a write of its own took
-    /// the event's place, and a row may be its own lead's.
-    /// One load where the word is not unproven.
+    /// Not where a write of the store's own stands at its journal's head
+    /// below `term`: it took the event's place or landed after it, and a
+    /// row may be that write's. One load where the word is not unproven.
     pub(super) fn leader_followed(&self, term: u64) {
-        if self.list_word.load(Relaxed) > PROVEN
-            && (self.journal.is_none()
-                || self.followed().is_some_and(|followed| followed >= term)
-                || self.led() >= term)
-            && !self.workers.lock().rows.is_empty()
-        {
+        if self.list_word.load(Relaxed) <= PROVEN {
+            return;
+        }
+        // Under the membership lock, which every row's write holds while
+        // its journal places it: such a write stands at the head, under no
+        // term or a lower one.
+        let workers = self.workers.lock();
+        let head = self.journal.as_ref().map(|journal| journal.head());
+        if head.is_none_or(|head| head.term >= term) && !workers.rows.is_empty() {
             self.list_proven();
         }
     }
