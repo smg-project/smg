@@ -1,10 +1,7 @@
-//! The cases of a host's pair under a document whose pair bindings ask a
-//! fact of the request. The pair's first decision runs under the binding
-//! its request takes: by the engine's entry for a whole decision, by the
-//! guard's, and by the pair's draws. The decode a guard asks again runs the
-//! one decode profile the model's pair bindings name. A pair's rows rest
-//! by the word of the binding its request takes, and its sides ask the
-//! shadows that binding names.
+//! The request's binding governs a pair's first decision, whether the engine decides it
+//! whole, through a guard or by draws. A later decode call uses its own request's binding,
+//! falling back to the model's first pair binding if none matches. The bindings here share
+//! a decode profile, but their shadows and whether rows can rest may differ.
 
 use std::collections::BTreeMap;
 
@@ -21,24 +18,16 @@ use crate::{
 /// The fewest token ids of a prompt the document's first binding takes.
 const LONG: u32 = 4_096;
 
-/// The place of the decode profile among the document's three, which
-/// stand in the order of their names: `decode`, `long`, `prefill`.
+/// Trace IDs follow the alphabetical order of `decode`, `long` and `prefill`.
 const DECODE: u16 = 0;
 
-/// The place of the prefill profile of the first binding, `long`.
 const LONG_PREFILL: u16 = 1;
 
-/// The place of the prefill profile of the second binding, `prefill`.
 const PREFILL: u16 = 2;
 
-/// No standing veto of the host on either list.
 const UNMASKED: [[&[u32]; 2]; 2] = [[&[], &[]], [&[], &[]]];
 
-/// A host of `prefills` and `decodes` workers under the pair presets
-/// `prefill` and `decode`, stated by two bindings. A prompt of [`LONG`]
-/// token ids or more pairs under the prefill profile `long`, a copy of the
-/// preset's, and every other request under `prefill`. Both bindings name
-/// the one decode profile.
+/// Both prefill profiles copy the same preset. The trace identifies which binding ran.
 fn by_size(prefill: &str, decode: &str, prefills: usize, decodes: usize) -> Host {
     host_of(
         pairs_by_size(prefill, prefill, decode, LONG),
@@ -65,8 +54,6 @@ pub(super) fn pairs_by_size(long: &str, short: &str, decode: &str, least: u32) -
     document
 }
 
-/// The host's request of `tokens` token ids for a pair over its lists,
-/// every pair open, its decode sent `later` or with its prefill.
 fn sized<'a>(host: &'a Host, classes: &'a PartnerClasses, tokens: u32, later: bool) -> Asks<'a> {
     let mut stated = host.asks(classes, later);
     stated.0.facts = RequestFacts {
@@ -76,8 +63,6 @@ fn sized<'a>(host: &'a Host, classes: &'a PartnerClasses, tokens: u32, later: bo
     stated
 }
 
-/// The place of the profile that ran a decision's pick, as its trace
-/// names it.
 fn ran(decision: &Decision) -> u16 {
     decision.pick().expect("a pick").trace.profile
 }
@@ -216,9 +201,6 @@ fn a_pairs_decode_side_reads_its_holders_whatever_binding_its_request_takes() {
     }
 }
 
-/// A host's pair is decided under the binding its request takes, by the
-/// engine's entry for a whole decision: the pick's trace names that
-/// binding's prefill profile, and the pair names a worker of each list.
 #[test]
 fn a_hosts_pair_is_decided_under_the_binding_its_request_takes() {
     let host = by_size("round_robin", "round_robin", 2, 2);
@@ -237,12 +219,6 @@ fn a_hosts_pair_is_decided_under_the_binding_its_request_takes() {
     }
 }
 
-/// The decode a guard asks again behind its prefill runs under the binding
-/// the request its call makes takes. Whichever binding the first decision
-/// ran under, and whichever the call's request takes, the call runs the
-/// model's one decode profile: its trace names that profile, and its pick
-/// keeps the prefill the guard holds and the decode that prefill was paired
-/// with.
 #[test]
 fn the_guards_decode_call_runs_the_one_decode_profile_whatever_its_request_states() {
     let host = by_size("round_robin", "round_robin", 1, 2);
@@ -263,11 +239,7 @@ fn the_guards_decode_call_runs_the_one_decode_profile_whatever_its_request_state
     }
 }
 
-/// A pair whose two sides pick of two is decided by its draws under a
-/// match too, by the two profiles of the binding its request takes. Each
-/// seed's pair writes two records a side, its trace names that binding's
-/// prefill profile, and its answer is the one the whole pass gives the same
-/// request.
+/// Two records per side distinguish the draws from the whole pass for these lists.
 #[test]
 fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
     use crate::engine::records::RECORDS_WRITTEN;
@@ -293,8 +265,7 @@ fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
                 "{tokens} token ids, seed {seed}: the pair is decided by its draws"
             );
             assert_eq!(ran(&drawn), prefill, "{tokens} token ids, seed {seed}");
-            // A host that holds the request to every place of its prefill
-            // list narrows nothing, and its pair is decided whole.
+            // Listing every prefill forces a whole pass without narrowing the choice.
             let whole = decide([Some(&every_prefill[..]), None]);
             assert_eq!(
                 format!("{drawn:?}"),
@@ -305,29 +276,19 @@ fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
     }
 }
 
-/// The round-robin pair presets, and the document of two bindings made of
-/// them: its first binding takes the long prompts and scores its prefills
-/// by their load, and its second runs the round-robin profile on both
-/// sides.
+/// Only the long binding scores prefills by load. It forces a full read for the pair
+/// and a read of the decode workers when asked again. The short binding can rest.
 fn rests_by_size() -> [PolicySpec; 2] {
     let stock = PolicySpec::pair_presets("round_robin", "round_robin").expect("the presets");
     let sized = pairs_by_size("least_load", "round_robin", "round_robin", LONG);
     [stock, sized]
 }
 
-/// A pair's rows rest by the word of the binding its request takes. The
-/// document's first binding scores its prefills by their load, and its
-/// second runs the round-robin profile on both sides. A short prompt's
-/// pair is the second's: it is written with no read of a worker object,
-/// and each seed's pick names, target for target, the workers the same
-/// pair names under that binding alone. A long prompt's pair is the
-/// first's, whose stages score: it reads every worker object.
 #[test]
 fn a_pair_under_a_match_rests_by_the_binding_its_request_takes() {
     let [stock, sized] = rests_by_size();
     let documents = [stock, sized.clone(), sized];
     let hosts = documents.map(|document| host_of(document, 4, 4));
-    // What a worker object alone knows: a request in flight a side.
     for host in &hosts {
         host.prefills[1].increment_load();
         host.decodes[2].increment_load();
@@ -353,13 +314,7 @@ fn a_pair_under_a_match_rests_by_the_binding_its_request_takes() {
     }
 }
 
-/// A decode asked again rests by the word of the binding its request
-/// takes, as the pair's first decision does. A short prompt's pair is the
-/// second binding's, whose profiles read nothing of a worker object: its
-/// decode asked again reads none. A long prompt's pair is the first's,
-/// whose prefill profile scores: its decode asked again reads its decodes'
-/// objects. Each pair's two calls are read where no worker of the process
-/// published a state between them ([`kept_rows::at_rest`]).
+/// Reuse on the second call requires no intervening worker state publication in the process.
 #[test]
 fn a_decode_asked_again_under_a_match_rests_by_the_binding_its_request_takes() {
     let [_, sized] = rests_by_size();
@@ -386,13 +341,8 @@ fn a_decode_asked_again_under_a_match_rests_by_the_binding_its_request_takes() {
     assert_eq!(read, [[0, 0], [0, 1]]);
 }
 
-/// A host of two prefills and two decodes under a pair document stated by
-/// two bindings ([`shadowing`]). A prompt of [`LONG`] token ids or more
-/// pairs under the first, and a prompt within `rest` under the second:
-/// with no bounds, every other request. `named` says which of the two
-/// names its sides' shadows, the first then the second. Each side's live
-/// picker takes its list's first row and each shadow's the second, so a
-/// shadow that is asked takes another target.
+/// `named` selects shadows in binding order. With no `rest` bounds, the second binding
+/// takes every remaining request. Shadows pick row 1 so their choices differ from live picks.
 fn shadowed_by_size(named: [bool; 2], rest: Option<Bounds<u32>>) -> (Host, Seen) {
     let next = [Some(Rule::Place(1)); 2];
     shadowing((2, 2), [Rule::Place(0); 2], next, |document| {
@@ -411,11 +361,7 @@ fn shadowed_by_size(named: [bool; 2], rest: Option<Bounds<u32>>) -> (Host, Seen)
     })
 }
 
-/// A pair's sides ask the shadows of the binding its request takes. A
-/// pair of the binding that names them asks each side's once and counts
-/// each under that binding's place. A pair of the other binding asks none
-/// and counts none. So it is whichever of the two bindings names them,
-/// and the pair is the live profiles' own under both.
+/// Each shadow runs once under its binding's index when matched. Live picks decide the pair.
 #[test]
 fn a_pair_under_a_match_asks_the_shadows_of_the_binding_its_request_takes() {
     let classes = every(2, 2);
@@ -439,9 +385,6 @@ fn a_pair_under_a_match_asks_the_shadows_of_the_binding_its_request_takes() {
     }
 }
 
-/// Where both bindings name the shadows, a pair counts under the place of
-/// the binding its own request takes: a host tells the two bindings'
-/// counts apart.
 #[test]
 fn a_pair_under_a_match_counts_its_shadows_under_its_own_binding() {
     let (host, seen) = shadowed_by_size([true, true], None);
@@ -459,17 +402,10 @@ fn a_pair_under_a_match_counts_its_shadows_under_its_own_binding() {
     assert_eq!(seen.asks(), [3, 3]);
 }
 
-/// A decode decided again behind its prefill asks the decode's shadow of
-/// the binding its own call's request takes, as the call finds its decode
-/// profile there, whichever binding the pair's first decision ran under.
-/// Where no pair binding takes the call's request, the call runs under
-/// the first of them, and asks that one's shadow. The call's decode is
-/// the live profile's own in every row, and no call asks a prefill's
-/// shadow.
+/// Even on fallback, a decode call asks only the selected binding's decode shadow, if any.
 #[test]
 fn a_decode_call_under_a_match_asks_the_shadow_of_the_binding_its_own_request_takes() {
-    // The second binding takes the short prompts alone: a prompt of a
-    // size between the two is no binding's.
+    // A 1,000-token call falls between the two bindings.
     let short = Bounds {
         min: None,
         max: Some(99),
@@ -479,11 +415,9 @@ fn a_decode_call_under_a_match_asks_the_shadow_of_the_binding_its_own_request_ta
         ([true, false], LONG, LONG, 1),
         ([true, false], LONG, 9, 0),
         ([true, false], 9, LONG, 1),
-        // No binding's: the first one names the shadows.
         ([true, false], LONG, 1_000, 1),
         ([false, true], 9, 9, 1),
         ([false, true], 9, LONG, 0),
-        // No binding's: the first one names none.
         ([false, true], 9, 1_000, 0),
     ] {
         let row = format!("{named:?}: {first} then {call} token ids");
