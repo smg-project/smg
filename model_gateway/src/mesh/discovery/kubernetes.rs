@@ -123,11 +123,13 @@ struct WatchedPod {
     listed: bool,
     /// Seen with a deletion timestamp, and already reported deleted once.
     terminating: bool,
-    /// Seen at a socket since its UID was first seen.
-    has_socket: bool,
+    /// The latest socket seen since its UID was first seen.
+    socket: Option<SocketAddr>,
     /// Sights of pods of this name in other namespaces, in order: a new one at each
-    /// change of a pod's UID or socket, else the latest replaced.
+    /// change of a pod's UID or socket, else the latest replaced, as is one with no socket.
     namesakes: Vec<Pod>,
+    /// Namespaces of `namesakes` that a relist has not listed yet.
+    unlisted_namesakes: Vec<Option<String>>,
 }
 
 impl WatchedPod {
@@ -137,8 +139,9 @@ impl WatchedPod {
             namespace,
             listed: true,
             terminating: false,
-            has_socket: false,
+            socket: None,
             namesakes: Vec::new(),
+            unlisted_namesakes: Vec::new(),
         }
     }
 }
@@ -203,11 +206,20 @@ impl RouterPods {
             Event::Init => {
                 for pod in self.by_name.values_mut() {
                     pod.listed = false;
-                    pod.namesakes.clear();
+                    pod.unlisted_namesakes = pod
+                        .namesakes
+                        .iter()
+                        .map(|seen| seen.metadata.namespace.clone())
+                        .collect();
                 }
                 return;
             }
             Event::InitDone => {
+                for pod in self.by_name.values_mut() {
+                    let unlisted = std::mem::take(&mut pod.unlisted_namesakes);
+                    pod.namesakes
+                        .retain(|seen| !unlisted.contains(&seen.metadata.namespace));
+                }
                 let gone: Vec<String> = self
                     .by_name
                     .iter()
@@ -232,29 +244,15 @@ impl RouterPods {
             return;
         };
         let socket = pod_socket(pod, name, config, default_mesh_port);
-        let holder = self.by_name.get(name).filter(|held| held.uid == *uid);
-        // A pod first seen at this gateway's own socket, such as this gateway's own, takes
-        // no name and waits for none, and hands on a name it took before it had a socket.
-        // A pod seen first at another socket is followed there as anywhere.
-        if !holder.is_some_and(|held| held.has_socket)
-            && socket.is_some_and(|socket| members.is_own_address(&socket.to_string()))
-        {
-            if holder.is_some() {
-                log_pod_change(name, members.pod_replaced(name));
-                self.hand_on(name, config, members, default_mesh_port);
-            } else if let Some(holder) = self.by_name.get_mut(name) {
-                holder
-                    .namesakes
-                    .retain(|seen| seen.metadata.uid.as_ref() != Some(uid));
-            }
-            return;
-        }
+        let at_this_gateway =
+            socket.is_some_and(|socket| members.is_own_address(&socket.to_string()));
         let namespace = &pod.metadata.namespace;
         if let Some(holder) = self
             .by_name
             .get_mut(name)
             .filter(|held| held.namespace != *namespace)
         {
+            // Only the namespace's latest UID ends its wait.
             let latest = holder
                 .namesakes
                 .iter()
@@ -268,6 +266,23 @@ impl RouterPods {
                 }
                 return;
             }
+            if matches!(event, Event::InitApply(_)) {
+                holder
+                    .unlisted_namesakes
+                    .retain(|unlisted| unlisted != namespace);
+            }
+            let seen_elsewhere = holder.namesakes.iter().any(|seen| {
+                seen.metadata.uid.as_ref() == Some(uid)
+                    && pod_socket(seen, name, config, default_mesh_port).is_some()
+            });
+            // First seen at this gateway's socket, the pod waits for no name, as below,
+            // and its namespace's earlier sights go with it.
+            if at_this_gateway && !seen_elsewhere {
+                holder
+                    .namesakes
+                    .retain(|seen| seen.metadata.namespace != *namespace);
+                return;
+            }
             warn!(
                 "Router pod {name} in namespace {} waits: mesh discovery follows the pod \
                  of that name in namespace {} until it is gone",
@@ -277,11 +292,23 @@ impl RouterPods {
             // Replayed when the name is handed on, so the pod's end at each socket and its
             // replacements reach the mesh as if it had held the name.
             let same_sight = latest.filter(|&at| {
-                pod_socket(&holder.namesakes[at], name, config, default_mesh_port) == socket
+                pod_socket(&holder.namesakes[at], name, config, default_mesh_port)
+                    .is_none_or(|seen| Some(seen) == socket)
             });
             match same_sight {
                 Some(at) => holder.namesakes[at].clone_from(pod),
                 None => holder.namesakes.push(pod.clone()),
+            }
+            return;
+        }
+        let holder = self.by_name.get(name).filter(|held| held.uid == *uid);
+        // A pod first seen at this gateway's own socket, such as this gateway's own, takes
+        // no name and waits for none, and hands on a name it took before it had a socket.
+        // A pod seen first at another socket is followed there as anywhere.
+        if at_this_gateway && !holder.is_some_and(|held| held.socket.is_some()) {
+            if holder.is_some() {
+                log_pod_change(name, members.pod_replaced(name));
+                self.hand_on(name, config, members, default_mesh_port);
             }
             return;
         }
@@ -304,14 +331,17 @@ impl RouterPods {
                 .by_name
                 .entry(name.to_owned())
                 .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
-            ending.has_socket = (ending.has_socket && !replaced) || socket.is_some();
             if replaced {
                 log_pod_change(name, members.pod_replaced(name));
                 ending.uid.clone_from(uid);
                 ending.terminating = false;
+                ending.socket = None;
             }
+            // A socket first seen while it terminates is reported too, so its end reaches it.
+            let moved = socket.is_some() && socket != ending.socket;
+            ending.socket = socket.or(ending.socket);
             ending.listed = true;
-            if !std::mem::replace(&mut ending.terminating, true) {
+            if !std::mem::replace(&mut ending.terminating, true) || moved {
                 let socket = socket.map(|socket| socket.to_string());
                 log_pod_change(name, members.pod_terminating(name, socket));
             }
@@ -324,7 +354,7 @@ impl RouterPods {
             .by_name
             .entry(name.to_owned())
             .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
-        held.has_socket = (held.has_socket && !replaced) || socket.is_some();
+        held.socket = socket.or(held.socket.filter(|_| !replaced));
         held.uid.clone_from(uid);
         held.listed = true;
         held.terminating = false;
@@ -356,13 +386,28 @@ impl RouterPods {
         members: &MemberTable,
         default_mesh_port: u16,
     ) {
-        let namesakes = self
+        let (mut namesakes, unlisted) = self
             .by_name
             .remove(name)
-            .map(|pod| pod.namesakes)
+            .map(|pod| (pod.namesakes, pod.unlisted_namesakes))
             .unwrap_or_default();
+        // Only a namespace's latest sight carries its readiness: an earlier one is replayed
+        // for the socket its pod's end reaches.
+        let mut latest_seen = HashSet::new();
+        for pod in namesakes.iter_mut().rev() {
+            if !latest_seen.insert(pod.metadata.namespace.clone()) {
+                if let Some(status) = pod.status.as_mut() {
+                    status.phase = None;
+                }
+            }
+        }
         for pod in namesakes {
             self.apply_router_event(&Event::Apply(pod), config, members, default_mesh_port);
+        }
+        // A relist under way still has to list the namespaces it had not listed.
+        if let Some(holder) = self.by_name.get_mut(name) {
+            holder.listed &= !unlisted.contains(&holder.namespace);
+            holder.unlisted_namesakes = unlisted;
         }
     }
 }

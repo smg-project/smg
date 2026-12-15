@@ -187,7 +187,7 @@ fn an_answer_cannot_move_a_member_that_changed_during_the_dial() {
                         state.write().insert("r1".into(), before.clone());
                     }
                     let probe = if join {
-                        Probe::join(&seed, &state.read())
+                        Probe::join(&seed, &state.read(), "m")
                     } else {
                         Probe::start(&pod, &state.read(), "m")
                     };
@@ -338,7 +338,7 @@ fn only_a_probe_started_after_the_departure_can_restore_a_member() {
             let early = if held.is_some() {
                 Probe::start(&earlier, &state.read(), "m")
             } else {
-                Probe::join(&earlier, &state.read())
+                Probe::join(&earlier, &state.read(), "m")
             };
             if let Some(status) = held {
                 gossip(&state, "m").merge_state(vec![word(status)]);
@@ -512,7 +512,7 @@ fn each_writer_moves_only_the_held_entries_its_row_names() {
             }
             let probe = match held {
                 Some(member) if member.status() != Down => Probe::start(member, &state.read(), "m"),
-                _ => Probe::join(&seed, &state.read()),
+                _ => Probe::join(&seed, &state.read(), "m"),
             };
             GossipController::record_in_table(state, "m", &probe, &answer(name, POD, status));
         }
@@ -732,7 +732,7 @@ fn a_pods_end_voids_a_join_reply_while_its_discovery_is_down() {
         let (state, members, _) = watched_pod();
         members.pod_deleted("r1");
         let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
-        let pending = Probe::join(&seed, &state.read());
+        let pending = Probe::join(&seed, &state.read(), "m");
         end(&members);
         let old = answer("r1", POD, NodeStatus::Alive);
         let late = GossipController::record_in_table(&state, "m", &pending, &old);
@@ -751,7 +751,7 @@ fn a_pods_end_leaves_the_replies_of_probes_at_other_sockets() {
             let (state, members, pod) = watched_pod();
             members.pod_ready("r2", ELSEWHERE.into());
             let pending = if join {
-                Probe::join(&pod, &state.read())
+                Probe::join(&pod, &state.read(), "m")
             } else {
                 Probe::start(&pod, &state.read(), "m")
             };
@@ -809,7 +809,7 @@ fn a_pods_end_voids_the_replies_of_probes_at_its_members_address() {
         let seed = entry("init_peer", POD, Suspected, None);
         let pending = if join {
             members.pod_terminating("r1", Some(POD.into()));
-            let pending = Probe::join(&seed, &state.read());
+            let pending = Probe::join(&seed, &state.read(), "m");
             members.pod_deleted("r1");
             pending
         } else {
@@ -860,7 +860,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         members.pod_deleted("r1");
         members.pod_not_ready("r1", Some(POD.into()));
         let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
-        let pending = Probe::join(&seed, &state.read());
+        let pending = Probe::join(&seed, &state.read(), "m");
         members.pod_deleted("r1");
         let old = answer("r1", POD, NodeStatus::Alive);
         GossipController::record_in_table(&state, "m", &pending, &old).is_none()
@@ -917,7 +917,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         let members = MemberTable::new(Arc::clone(&state), "m");
         members.pod_not_ready("r1", Some(POD.into()));
         let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
-        let join = Probe::join(&seed, &state.read());
+        let join = Probe::join(&seed, &state.read(), "m");
         let joined = answer("r1", ELSEWHERE, NodeStatus::Alive);
         GossipController::record_in_table(&state, "m", &join, &joined).expect("joined");
         let member = state.read()["r1"].clone();
@@ -936,7 +936,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         gossip(&state, "m").merge_state(vec![member]);
         members.pod_terminating("r1", Some(POD.into()));
         let seed = entry("init_peer", ELSEWHERE, NodeStatus::Suspected, None);
-        let pending = Probe::join(&seed, &state.read());
+        let pending = Probe::join(&seed, &state.read(), "m");
         members.pod_deleted("r1");
         let old = answer("r1", ELSEWHERE, NodeStatus::Alive);
         GossipController::record_in_table(&state, "m", &pending, &old).is_none()
@@ -1077,16 +1077,37 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         members.pod_terminating("r1", Some(POD.into()));
         let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
         let joined = answer("r2", ELSEWHERE, NodeStatus::Alive);
-        let join = Probe::join(&seed, &state.read());
+        let join = Probe::join(&seed, &state.read(), "m");
         GossipController::record_in_table(&state, "m", &join, &joined).expect("joined");
         members.pod_ready("r2", POD.into());
-        let join = Probe::join(&seed, &state.read());
+        let join = Probe::join(&seed, &state.read(), "m");
         GossipController::record_in_table(&state, "m", &join, &joined).expect("rejoined");
         let r2 = state.read()["r2"].clone();
         let pending = Probe::start(&r2, &state.read(), "m");
         members.pod_deleted("r1");
         let reply = answer("r2", ELSEWHERE, NodeStatus::Leaving);
         GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let name_answered_before_a_successor_stays: Row = || {
+        let (state, members, pod) = watched_pod();
+        confirm(&state, &pod, "a", ELSEWHERE);
+        members.pod_terminating("r1", Some(POD.into()));
+        let newer = NodeState {
+            version: 9,
+            ..entry("r1", POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![newer.clone()]);
+        let reprobe = Probe::start(&newer, &state.read(), "m");
+        members.pod_not_ready("r2", Some(POD.into()));
+        let again = answer("a", ELSEWHERE, NodeStatus::Alive);
+        if GossipController::record_in_table(&state, "m", &reprobe, &again).is_none() {
+            return false;
+        }
+        let a = state.read()["a"].clone();
+        let pending = Probe::start(&a, &state.read(), "m");
+        members.pod_deleted("r1");
+        let late = answer("a", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &late).is_none()
     };
     let pod_report_of_name_answered_as_stands: Row = || {
         let (state, members, pod) = watched_pod();
@@ -1119,7 +1140,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         let (state, members, _) = watched_pod();
         members.pod_terminating("r1", Some(POD.into()));
         let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
-        let join = Probe::join(&seed, &state.read());
+        let join = Probe::join(&seed, &state.read(), "m");
         let joined = answer("a", ELSEWHERE, NodeStatus::Alive);
         GossipController::record_in_table(&state, "m", &join, &joined).expect("joined");
         let a = state.read()["a"].clone();
@@ -1215,6 +1236,10 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
             name_its_successor_answers_as_counts,
         ),
         (
+            "a name answered before a successor was seen",
+            name_answered_before_a_successor_stays,
+        ),
+        (
             "another member's leave at its discovery elsewhere",
             another_members_leave_at_its_discovery_counts,
         ),
@@ -1246,7 +1271,7 @@ fn a_reply_is_checked_against_the_pod_ends_kept_across_their_wrap_and_refused_pa
         };
         end_pods(0, ends_before);
         let seed = entry("init_peer", JOINED, NodeStatus::Suspected, None);
-        let pending = Probe::join(&seed, &state.read());
+        let pending = Probe::join(&seed, &state.read(), "m");
         end_pods(ends_before, ends_after);
         if last_at_joined {
             members.pod_ready("x", JOINED.into());
@@ -1415,6 +1440,23 @@ fn a_pods_end_voids_a_restart_probe_of_the_member_it_answered_as() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A pod's end voids the probes of the member its discovery answered as before the watch
+/// saw the pod.
+#[test]
+fn a_pods_end_voids_probes_of_the_member_its_discovery_answered_as_before_its_watch() {
+    let discovery = entry("r1", POD, NodeStatus::Alive, Some(""));
+    let state = table(&[&entry("m", OWN, NodeStatus::Alive, None), &discovery]);
+    let members = MemberTable::new(Arc::clone(&state), "m");
+    confirm(&state, &discovery, "Mesh_a", ELSEWHERE);
+    members.pod_ready("r1", POD.into());
+    let member = state.read()["Mesh_a"].clone();
+    let pending = Probe::start(&member, &state.read(), "m");
+    members.pod_deleted("r1");
+    let late = answer("Mesh_a", ELSEWHERE, NodeStatus::Leaving);
+    let recorded = GossipController::record_in_table(&state, "m", &pending, &late);
+    assert!(recorded.is_none());
 }
 
 /// Gossip carries no pod UID, so only this node's own probe binds an alias.

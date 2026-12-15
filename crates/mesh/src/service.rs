@@ -609,29 +609,36 @@ impl PodSight {
         self.trace.sockets.first().map_or("", String::as_str)
     }
 
-    /// Adds `member`, which answered at `dialed`, to the names of each pod the watch saw
-    /// there last. A terminating pod yields to one there that is not, its successor, and
-    /// gives up the name to it.
-    fn answered(own: &mut NodeState, dialed: &str, member: &str) {
-        let seen_there: Vec<(String, Self)> = own
-            .metadata
+    /// Each pod the watch saw last at `socket`, in its phase then.
+    fn seen_at(own: &NodeState, socket: &str) -> Vec<(String, PodPhase)> {
+        own.metadata
             .keys()
             .filter_map(|key| key.strip_prefix(POD_SEEN))
             .filter_map(|pod| Some((pod.to_owned(), Self::read(own, pod)?)))
-            .filter(|(_, sight)| sight.socket() == dialed)
-            .collect();
-        let succeeded = seen_there
+            .filter(|(_, sight)| sight.socket() == socket)
+            .map(|(pod, sight)| (pod, sight.phase))
+            .collect()
+    }
+
+    /// Adds `member`, which answered a probe, to the names of each pod seen at the dialed
+    /// socket when it was dialed. A terminating pod yields to one seen there then that
+    /// was not, its successor, and gives up the name to it.
+    fn answered(own: &mut NodeState, seen_at_dial: &[(String, PodPhase)], member: &str) {
+        let succeeded = seen_at_dial
             .iter()
-            .any(|(_, sight)| sight.phase != PodPhase::Terminating);
-        for (pod, mut sight) in seen_there {
-            let yields = succeeded && sight.phase == PodPhase::Terminating;
+            .any(|(_, phase)| *phase != PodPhase::Terminating);
+        for (pod, phase) in seen_at_dial {
+            let Some(mut sight) = Self::read(own, pod) else {
+                continue;
+            };
+            let yields = succeeded && *phase == PodPhase::Terminating;
             let claims = pod != member && !yields;
             if sight.trace.has_name(member) != claims {
                 sight.trace.names.retain(|named| named != member);
                 if claims {
                     sight.trace.names.push(member.to_owned());
                 }
-                sight.write(own, &pod);
+                sight.write(own, pod);
             }
         }
     }
@@ -654,16 +661,21 @@ impl PodSight {
     }
 
     /// The pod `name` at its end: its sight's sockets, else the held entry's address, and
-    /// every name it answered under.
-    fn ends_at(own: &NodeState, name: &str, held_at: Option<&str>) -> PodTrace {
+    /// every name it answered under, the member of a held alias at one of those sockets too.
+    fn ends_at(own: &NodeState, name: &str, held: Option<(String, Option<String>)>) -> PodTrace {
         let sight = Self::read(own, name);
+        let (held_at, alias) = held.unzip();
         let sockets = match &sight {
             Some(sight) => sight.trace.sockets.clone(),
-            None => held_at.map(str::to_owned).into_iter().collect(),
+            None => held_at.clone().into_iter().collect(),
         };
-        let names = std::iter::once(name.to_owned())
+        let alias = alias
+            .flatten()
+            .filter(|_| held_at.is_some_and(|at| sockets.contains(&at)));
+        let mut names: Vec<String> = std::iter::once(name.to_owned())
             .chain(sight.into_iter().flat_map(|sight| sight.trace.names))
             .collect();
+        names.extend(alias.filter(|alias| !names.contains(alias)));
         PodTrace { sockets, names }
     }
 }
@@ -763,8 +775,9 @@ fn note_probe_address(
         if held.is_some_and(|member| is_confirmed(member) && member.address != *address));
     let held_at = write
         .ends_pod()
-        .then(|| held.map(|held| held.address.clone()))
-        .flatten();
+        .then_some(held)
+        .flatten()
+        .map(|held| (held.address.clone(), alias_member(held)));
     let Some(own) = table
         .get_mut(self_name)
         .filter(|own| status_of(own) == NodeStatus::Alive)
@@ -793,7 +806,7 @@ fn note_probe_address(
                     SocketReports::checked(own, key);
                 }
             }
-            PodSight::answered(own, &probe.target.address, &answer.name);
+            PodSight::answered(own, &probe.pods_at_dial, &answer.name);
         }
         // A ready pod at this node's own address ends its pod's report, not the sight
         // its end comes to.
@@ -823,7 +836,7 @@ fn note_probe_address(
                 PodSight::seen(own, name, PodPhase::Terminating, socket.as_deref())
                     .write(own, name);
             }
-            let ended = PodSight::ends_at(own, name, held_at.as_deref());
+            let ended = PodSight::ends_at(own, name, held_at);
             note_pod_end(own, &ended);
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             if !matches!(write, Write::Terminating { .. }) {
@@ -839,6 +852,12 @@ fn note_probe_address(
         }
         Write::Leave | Write::Peer(_) | Write::Retire { .. } | Write::Answer { .. } => {}
     }
+}
+
+/// The member a retired alias names.
+fn alias_member(held: &NodeState) -> Option<String> {
+    let name = held.metadata.get(DISCOVERED)?;
+    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
 }
 
 /// A retired alias names its member. A discovery alone has no member yet.
@@ -933,6 +952,7 @@ pub(crate) struct Probe<'a> {
     target: &'a NodeState,
     source: ProbeSource,
     members: HashMap<String, MemberAtDial>,
+    pods_at_dial: Vec<(String, PodPhase)>,
 }
 
 impl<'a> Probe<'a> {
@@ -951,16 +971,21 @@ impl<'a> Probe<'a> {
                 }
             })
         };
-        Self::new(target, table, source)
+        Self::new(target, table, self_name, source)
     }
 
-    pub(crate) fn join(target: &'a NodeState, table: &BTreeMap<String, NodeState>) -> Self {
-        Self::new(target, table, ProbeSource::Join)
+    pub(crate) fn join(
+        target: &'a NodeState,
+        table: &BTreeMap<String, NodeState>,
+        self_name: &str,
+    ) -> Self {
+        Self::new(target, table, self_name, ProbeSource::Join)
     }
 
     fn new(
         target: &'a NodeState,
         table: &BTreeMap<String, NodeState>,
+        self_name: &str,
         source: ProbeSource,
     ) -> Self {
         let members = table
@@ -976,10 +1001,15 @@ impl<'a> Probe<'a> {
                 (member.name.clone(), seen)
             })
             .collect();
+        let pods_at_dial = table
+            .get(self_name)
+            .map(|own| PodSight::seen_at(own, &target.address))
+            .unwrap_or_default();
         Self {
             target,
             source,
             members,
+            pods_at_dial,
         }
     }
 

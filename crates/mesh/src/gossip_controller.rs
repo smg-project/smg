@@ -100,7 +100,7 @@ impl DialTarget {
 
     fn probe(&self, table: &BTreeMap<String, NodeState>, self_name: &str) -> Probe<'_> {
         match self.key {
-            PeerKey::Join(_) => Probe::join(&self.node, table),
+            PeerKey::Join(_) => Probe::join(&self.node, table, self_name),
             PeerKey::Member(_) => Probe::start(&self.node, table, self_name),
         }
     }

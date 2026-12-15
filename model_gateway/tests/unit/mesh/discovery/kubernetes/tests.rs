@@ -1116,6 +1116,135 @@ fn a_namesake_takes_the_name_with_each_sight_it_had_while_waiting() {
     }
 }
 
+/// A waiting namespace takes the name with its latest pod's readiness: a pod that pod
+/// replaced is replayed only as ended, and a sight with no socket merges into the next.
+#[test]
+fn a_namesake_takes_the_name_with_its_latest_pods_readiness_only() {
+    use Event::{Apply, Delete, Init, InitApply, InitDone};
+
+    let (config, blue, green) = router_namesakes();
+    let mut green_before = green.clone();
+    green_before.metadata.uid = Some("uid-green-before".into());
+    let mut without_ip = green.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let mut at_this_gateway = green.clone();
+    at_this_gateway.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let mut green_elsewhere = green.clone();
+    green_elsewhere.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.5".into());
+    let mut before_at_this_gateway = at_this_gateway.clone();
+    before_at_this_gateway.metadata.uid = Some("uid-green-before".into());
+    let rows = [
+        (
+            "a ready sight at a socket it left",
+            vec![
+                Apply(green_elsewhere.clone()),
+                Apply(not_ready(green.clone())),
+            ],
+            Some("10.1.0.9:7100"),
+            (NodeStatus::Alive, "10.1.0.9:7100"),
+        ),
+        (
+            "a socket it left before a relist",
+            vec![
+                Apply(green_elsewhere),
+                Init,
+                InitApply(not_ready(green.clone())),
+                InitDone,
+            ],
+            Some("10.1.0.5:7100"),
+            (NodeStatus::Down, "10.1.0.5:7100"),
+        ),
+        (
+            "a late delete of a pod it replaced at this gateway's socket",
+            vec![
+                Apply(before_at_this_gateway.clone()),
+                Apply(green.clone()),
+                Delete(before_at_this_gateway),
+            ],
+            None,
+            (NodeStatus::Down, "10.1.0.2:7100"),
+        ),
+        (
+            "a ready pod it replaced",
+            vec![Apply(green_before.clone()), Apply(not_ready(green.clone()))],
+            Some("10.1.0.9:7100"),
+            (NodeStatus::Alive, "10.1.0.9:7100"),
+        ),
+        (
+            "a deleted pod before one at this gateway's socket",
+            vec![
+                Apply(green_before.clone()),
+                Apply(without_ip.clone()),
+                Delete(green_before),
+                Apply(at_this_gateway),
+            ],
+            None,
+            (NodeStatus::Down, "10.1.0.1:7100"),
+        ),
+        (
+            "a terminating sight with no socket",
+            vec![
+                Apply(terminating(without_ip)),
+                Apply(terminating(green.clone())),
+            ],
+            Some("10.1.0.2:7100"),
+            (NodeStatus::Down, "10.1.0.2:7100"),
+        ),
+    ];
+    for (what, waiting, discovered_at, expected) in rows {
+        let state = table_with_this_gateway_at("10.1.0.3:7100");
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        routers.apply_router_event(&Apply(blue.clone()), &config, &table, 7000);
+        if let Some(address) = discovered_at {
+            discover_r1(&state, address);
+        }
+        let ending = [Delete(blue.clone()), Delete(green.clone())];
+        for event in waiting.into_iter().chain(ending) {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        let held = state.read()["r1"].clone();
+        assert_eq!(
+            (status_of(&held), held.address.as_str()),
+            expected,
+            "{what}"
+        );
+    }
+}
+
+/// A peer's ready discovery of `r1` at `address`.
+fn discover_r1(state: &ClusterState, address: &str) {
+    let discovery = NodeState {
+        name: "r1".into(),
+        address: address.into(),
+        status: NodeStatus::Alive as i32,
+        version: 9,
+        metadata: HashMap::from([("discovered".to_owned(), Vec::new())]),
+    };
+    state.write().insert(discovery.name.clone(), discovery);
+}
+
+/// A pod that terminates before it has a socket ends at the one it is seen at next.
+#[test]
+fn a_terminating_pods_end_reaches_a_socket_first_seen_while_it_terminates() {
+    let (config, blue, _) = router_namesakes();
+    let mut without_ip = blue.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    let first = Event::Apply(terminating(without_ip));
+    routers.apply_router_event(&first, &config, &table, 7000);
+    discover_r1(&state, "10.1.0.1:7100");
+    let next = Event::Apply(terminating(blue));
+    routers.apply_router_event(&next, &config, &table, 7000);
+    let held = state.read()["r1"].clone();
+    assert_eq!(
+        (status_of(&held), held.address.as_str()),
+        (NodeStatus::Down, "10.1.0.1:7100")
+    );
+}
+
 /// This gateway's own pod is never written, so it holds no name a namesake waits for,
 /// also when first listed before it has an IP.
 #[test]
