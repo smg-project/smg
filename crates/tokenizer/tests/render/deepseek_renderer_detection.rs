@@ -703,6 +703,84 @@ DEFAULT_REASONING_EFFORT = "high""#;
         )
     }
 
+    /// The request's `response_format` is written as DeepSeek's API writes
+    /// it (its adapter, measured against the API's prompt token counts): V4.1
+    /// appends the `## Response Format:` block to the first system message,
+    /// one put ahead of the conversation when none leads it; V4 writes its
+    /// JSON system prompt for `json_object` and the schema block for
+    /// `json_schema` as a system message after the leading ones. A `text`
+    /// format writes nothing. Before, both renderers ignored the field.
+    #[test]
+    fn the_request_response_format_is_written_as_deepseeks_api_writes_it() {
+        let schema =
+            json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]});
+        let render = |tokenizer: &HuggingFaceTokenizer, format: serde_json::Value, system: bool| {
+            let mut messages = vec![json!({"role": "user", "content": "json please"})];
+            if system {
+                messages.insert(0, json!({"role": "system", "content": "Be terse."}));
+            }
+            let kwargs = HashMap::from([("response_format".to_string(), format)]);
+            tokenizer
+                .apply_chat_template(
+                    &messages,
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        template_kwargs: Some(&kwargs),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let block = |schema: &str| {
+            format!("## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}")
+        };
+
+        let (_tmp, tok) = write_v41_model_dir(None);
+        let v41 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = render(&v41, json!({"type": "json_object"}), false);
+        assert!(
+            out.contains(&format!(
+                "(range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n{}<｜User｜>",
+                block(r#"{"type": "json_object"}"#)
+            )),
+            "{out}"
+        );
+        let out = render(
+            &v41,
+            json!({"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}),
+            true,
+        );
+        assert!(
+            out.contains(&format!(
+                "Be terse.\n\n{}<｜User｜>",
+                block(r#"{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}"#)
+            )),
+            "{out}"
+        );
+        assert!(!render(&v41, json!({"type": "text"}), true).contains("Response Format"));
+
+        let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Pro", None);
+        let v4 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = render(&v4, json!({"type": "json_object"}), true);
+        assert!(
+            out.contains("Be terse.\n\nYou are a helpful assistant designed to output JSON.\n## Response Format:\n\nReply with JSON object ONLY.<｜User｜>"),
+            "{out}"
+        );
+        let out = render(
+            &v4,
+            json!({"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}),
+            false,
+        );
+        assert!(
+            out.contains(&format!(
+                "\n\n{}<｜User｜>",
+                block(r#"{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}"#)
+            )),
+            "{out}"
+        );
+        assert!(!render(&v4, json!({"type": "text"}), false).contains("Response Format"));
+    }
+
     /// `medium` renders `high`'s budget, as DeepSeek's API maps it, whatever
     /// the checkpoint's chat template writes for it: DeepSeek-V4.1-Flash's
     /// template writes 62, its 1017 and 1214 releases' 75, and the encoder

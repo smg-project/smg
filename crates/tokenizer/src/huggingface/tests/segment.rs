@@ -83,13 +83,12 @@ fn v32_like(added: &[&str]) -> HuggingFaceTokenizer {
     wrapped
 }
 
-/// The engines' tokenizer wrappers attach the request's tools to a system
-/// message and hand the developer role to their encoders as written, so a
-/// request with both keeps its tools block and, the declared tools keeping
-/// the thinking-drop off, its developer message as the encoder's user turn
-/// (V4 and V4.1: the user token and the content, never the system-message
-/// twin; V3.2: a user turn under its heading, the tools on the system
-/// message the wrapper step inserts).
+/// A request with tools and a developer message keeps its tools block. V4
+/// and V4.1 read the developer message as DeepSeek's API does, a system
+/// message, so the request renders exactly as its system-message twin
+/// (before, the developer role reached their encoders as written and became
+/// a user turn); V3.2 hands it to its encoder as written: a user turn under
+/// its heading, the tools on the system message the wrapper step inserts.
 #[test]
 fn a_developer_message_with_request_tools_keeps_the_tools_block_on_the_gateway_path() {
     let tools = [
@@ -115,17 +114,14 @@ fn a_developer_message_with_request_tools_keeps_the_tools_block_on_the_gateway_p
             .apply_chat_template_with_encoding(&developer, params(), None)
             .expect("the renderer renders the conversation");
         assert!(
-            rendered.text.contains("lookup_weather")
-                && rendered.text.ends_with(
-                    "<｜User｜>Follow the policy.<｜User｜>Question?<｜Assistant｜><think>"
-                ),
+            rendered.text.contains("lookup_weather"),
             "{}",
             rendered.text
         );
         let twin = tok
             .apply_chat_template_with_encoding(&system, params(), None)
             .expect("the renderer renders the conversation");
-        assert_ne!(rendered.text, twin.text);
+        assert_eq!(rendered.text, twin.text);
     }
     let rendered = v32_like(&ADDED)
         .apply_chat_template_with_encoding(&developer, params(), None)
@@ -318,24 +314,35 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
         .expect("the renderer renders the conversation");
     assert!(rendered.text.ends_with("Be brief."), "{}", rendered.text);
     assert!(!rendered.generation_prompt);
-    // A developer message before a system message that ends the
-    // conversation goes with the thinking-drop (that system message is the
-    // last user-like turn under this encoder's rule), and the one system
-    // message left is the conversation's first: bare text, no header; the
-    // report reads the render, not the request's message list.
+    // A developer message is a system message, as DeepSeek's API reads it:
+    // before a system message that ends the conversation it renders as that
+    // system twin does, and the second system message is not the
+    // conversation's first, so the header follows it; the report reads the
+    // render, not the request's message list.
     let developer_then_system = [
         json!({"role": "developer", "content": "Be terse."}),
         json!({"role": "system", "content": "Answer in French."}),
     ];
-    let rendered = v41_like(&ADDED)
+    let system_then_system = [
+        json!({"role": "system", "content": "Be terse."}),
+        json!({"role": "system", "content": "Answer in French."}),
+    ];
+    let v41 = v41_like(&ADDED);
+    let rendered = v41
         .apply_chat_template_with_encoding(&developer_then_system, params(), None)
         .expect("the renderer renders the conversation");
+    let twin = v41
+        .apply_chat_template_with_encoding(&system_then_system, params(), None)
+        .expect("the renderer renders the conversation");
+    assert_eq!(rendered.text, twin.text);
     assert!(
-        rendered.text.ends_with("\n\nAnswer in French.") && !rendered.text.contains("Be terse."),
+        rendered
+            .text
+            .ends_with("Be terse.<｜System｜>Answer in French.<｜Assistant｜><think>"),
         "{}",
         rendered.text
     );
-    assert!(!rendered.generation_prompt);
+    assert!(rendered.generation_prompt);
 }
 
 fn render(tok: &HuggingFaceTokenizer, messages: &[Value]) -> ChatTemplateOutput {

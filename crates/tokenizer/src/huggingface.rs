@@ -4510,6 +4510,47 @@ fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
 /// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving path.
 /// Returns `None` when no rewrite is needed so callers can pass the input
 /// slice directly in the common path.
+/// The system prompt DeepSeek's API writes for a V4 request with
+/// `response_format: {"type": "json_object"}`.
+const DEEPSEEK_V4_JSON_OBJECT_PROMPT: &str = "You are a helpful assistant designed to output JSON.\n## Response Format:\n\nReply with JSON object ONLY.";
+
+/// A `response_format` DeepSeek's API writes into the prompt.
+enum DeepseekResponseFormat<'a> {
+    JsonObject,
+    /// A `json_schema` format's schema.
+    JsonSchema(&'a serde_json::Value),
+}
+
+/// The request's `response_format` (projected into `template_kwargs`) as
+/// DeepSeek's API writes it into the prompt: `json_object`, or a
+/// `json_schema` format's schema; `None` for text and for what the API does
+/// not write (a regex, the gateway's structural tag), which the decoding
+/// constraint enforces alone.
+fn deepseek_api_response_format<'a>(
+    params: &ChatTemplateParams<'a>,
+) -> Option<DeepseekResponseFormat<'a>> {
+    let format = params.template_kwargs?.get("response_format")?;
+    match format.get("type")?.as_str()? {
+        "json_object" => Some(DeepseekResponseFormat::JsonObject),
+        "json_schema" => format
+            .get("json_schema")
+            .and_then(|json_schema| json_schema.get("schema"))
+            .map(DeepseekResponseFormat::JsonSchema),
+        _ => None,
+    }
+}
+
+/// DeepSeek's API reads a `developer` message as a `system` message.
+fn developer_as_system(messages: &mut [serde_json::Value]) {
+    for message in messages {
+        if message.get("role").and_then(serde_json::Value::as_str) == Some("developer") {
+            if let Some(object) = message.as_object_mut() {
+                object.insert("role".into(), "system".into());
+            }
+        }
+    }
+}
+
 fn inject_tools_into_messages(
     messages: &[serde_json::Value],
     tools: Option<&[serde_json::Value]>,
@@ -4603,16 +4644,40 @@ fn apply_deepseek_v4(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
 ) -> Result<String> {
-    // A developer message reaches the encoder as written, as the engine's
-    // renderer hands it to its tokenizer wrapper (no developer-to-system
-    // rewrite on this path): the encoder drops one before the last user turn
-    // with the thinking and renders it as a user turn otherwise. The
-    // request's tools ride on the system message the wrapper step attaches
-    // them to. (The gateway's Responses path is unlike the chat path here: it
-    // folds a developer item into the system prompt before any renderer sees
-    // the conversation, so the drop is the chat path's alone.)
-    let owned = inject_tools_into_messages(messages, params.tools);
-    let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
+    // The request reaches the encoder as DeepSeek's API hands it there: a
+    // `developer` message is a system message, the request's tools ride on
+    // the first system message, and a JSON `response_format` is a system
+    // message of its own after the leading ones (`deepseek_api_request`).
+    let mut msgs: Vec<serde_json::Value> = messages.to_vec();
+    developer_as_system(&mut msgs);
+    if let Some(with_tools) = inject_tools_into_messages(&msgs, params.tools) {
+        msgs = with_tools;
+    }
+    if let Some(format) = deepseek_api_response_format(params) {
+        let text = match format {
+            DeepseekResponseFormat::JsonObject => DEEPSEEK_V4_JSON_OBJECT_PROMPT.to_string(),
+            DeepseekResponseFormat::JsonSchema(schema) => format!(
+                "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
+                crate::json_dumps::to_string(schema)
+            ),
+        };
+        let mut index = msgs
+            .iter()
+            .position(|m| m.get("role").and_then(serde_json::Value::as_str) != Some("system"))
+            .unwrap_or(msgs.len());
+        if index == 0 {
+            msgs.insert(0, serde_json::json!({ "role": "system", "content": "" }));
+            index = 1;
+        }
+        // The adapter joins each system message after the first with a blank
+        // line, an empty first one included; this encoder joins them with
+        // nothing, so the message carries the join itself.
+        msgs.insert(
+            index,
+            serde_json::json!({ "role": "system", "content": format!("\n\n{text}") }),
+        );
+    }
+    let msgs: &[serde_json::Value] = &msgs;
     // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
     // `low`, `high` and `max` are levels, and the names it accepts for
     // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`.
@@ -4766,17 +4831,31 @@ fn apply_deepseek_v41(
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
 ) -> Result<String> {
-    // `template_kwargs["response_format"]` is deliberately not attached to a
-    // message: the engine's Python renderer never renders V4.1's `## Response Format:` block
-    // (structured output is enforced by the constraint), so the gateway's
-    // projected kwarg is ignored here too. The encoder still renders a
-    // per-message `response_format` for direct callers.
-    // A developer message reaches the encoder as written, as the engine's
-    // renderer hands it to its tokenizer wrapper (no developer-to-system
-    // rewrite on this path, see `apply_deepseek_v4`); the request's tools
-    // go to the encoder as they stand, and it renders them on the first
-    // system message.
+    // The request reaches the encoder as DeepSeek's API hands it there: a
+    // `developer` message is a system message, and a JSON `response_format`
+    // rides on the first system message (one put ahead of the conversation
+    // when none leads it), where the encoder writes its `## Response Format:`
+    // block after the tools; the request's tools go to the encoder as they
+    // stand, and it renders them on that first system message.
     let mut msgs: Vec<serde_json::Value> = messages.to_vec();
+    developer_as_system(&mut msgs);
+    if let Some(format) = deepseek_api_response_format(params) {
+        let schema = match format {
+            DeepseekResponseFormat::JsonObject => serde_json::json!({"type": "json_object"}),
+            DeepseekResponseFormat::JsonSchema(schema) => schema.clone(),
+        };
+        if msgs
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(serde_json::Value::as_str)
+            != Some("system")
+        {
+            msgs.insert(0, serde_json::json!({ "role": "system", "content": "" }));
+        }
+        if let Some(first) = msgs[0].as_object_mut() {
+            first.insert("response_format".into(), schema);
+        }
+    }
 
     let effort_kwarg = params
         .template_kwargs
