@@ -6458,7 +6458,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             );
             assert!(
                 !room_rec.open() && room_rec.unbooking_closed(),
-                "PickedRollback must mark capacity stale on unwind"
+                "the rollback of `picked` must mark capacity stale on unwind"
             );
             drop(place(None).expect(
                 "rolled-back Since::picked must not leak the 1/1 slot on the next arrival",
