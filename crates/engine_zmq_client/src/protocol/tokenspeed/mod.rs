@@ -132,6 +132,10 @@ impl EngineProtocol for TokenSpeedProtocol {
         request.data_parallel_rank
     }
 
+    fn stats_count_finishing() -> bool {
+        true
+    }
+
     fn validate(_request: &Self::Request) -> Result<()> {
         // The tokenized text path has no fields this client cannot represent.
         Ok(())

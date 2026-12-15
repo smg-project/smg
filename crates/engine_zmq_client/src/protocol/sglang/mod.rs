@@ -139,6 +139,12 @@ impl EngineProtocol for SglangProtocol {
         Ok(())
     }
 
+    fn load_stats_cache_window() -> std::time::Duration {
+        // Covers SGLang's 50 ms `LOAD_TAIL_REFRESH_S` cached load tail so a
+        // cached snapshot cannot prematurely reconcile a fresh local abort.
+        std::time::Duration::from_millis(60)
+    }
+
     fn check_layouts(ready: &EngineCoreReadyResponse) -> Result<()> {
         // The plugin declares the scheduler's `__struct_fields__` of the three
         // structs this wire encodes (a tagged struct's tag, element 0, is not

@@ -10,6 +10,8 @@
 //! parameterized over the [`EngineProtocol`] trait and each engine family
 //! provides one implementation.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 
 use self::{handshake::EngineCoreReadyResponse, kv_transfer::KvTransferStats};
@@ -204,9 +206,22 @@ pub trait EngineProtocol: Send + Sync + 'static {
     fn data_parallel_rank(request: &Self::Request) -> Option<u32>;
     /// Whether `request` can leave KV blocks pinned in the engine past its
     /// terminal output (for example, vLLM disaggregated prefill with
-    /// `do_remote_decode: true`).
+    /// `do_remote_decode: true` or TensorRT-LLM `context_only` requests).
     fn retains_kv_on_finish(_request: &Self::Request) -> bool {
         false
+    }
+    /// Whether load snapshots attached to terminal output batches still count
+    /// requests finishing in that batch (pre-commit counts, such as TokenSpeed).
+    /// Backends that publish post-commit counts (vLLM v1) or cached load tails
+    /// (SGLang) return `false`, requiring explicit `(0, 0)` idle snapshots to
+    /// reconcile unacknowledged local aborts.
+    fn stats_count_finishing() -> bool {
+        false
+    }
+    /// Maximum staleness of a backend's cached load snapshot; aborts within
+    /// this window cannot be reconciled by `raw_counts` alone.
+    fn load_stats_cache_window() -> Duration {
+        Duration::ZERO
     }
     /// Reject fields this client cannot represent on the wire.
     fn validate(request: &Self::Request) -> Result<()>;

@@ -79,6 +79,13 @@ impl EngineProtocol for TrtllmProtocol {
         None
     }
 
+    fn retains_kv_on_finish(request: &Self::Request) -> bool {
+        request
+            .disaggregated
+            .as_ref()
+            .is_some_and(|params| params.request_type == "context_only")
+    }
+
     fn validate(request: &Self::Request) -> Result<()> {
         // The array announces how many image frames follow it; the frames
         // are the request's `images`. A count the frames do not match would
@@ -322,5 +329,25 @@ mod tests {
             error.contains("`TrtllmGenerateReqInput` has 9 fields on the engine's side"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn context_only_disaggregated_requests_retain_kv_on_finish() {
+        use crate::protocol::trtllm::request::TrtllmDisaggregated;
+
+        let mut request = TrtllmGenerateReqInput::default();
+        assert!(!TrtllmProtocol::retains_kv_on_finish(&request));
+
+        request.disaggregated = Some(TrtllmDisaggregated {
+            request_type: "generation_only".to_string(),
+            ..TrtllmDisaggregated::default()
+        });
+        assert!(!TrtllmProtocol::retains_kv_on_finish(&request));
+
+        request.disaggregated = Some(TrtllmDisaggregated {
+            request_type: "context_only".to_string(),
+            ..TrtllmDisaggregated::default()
+        });
+        assert!(TrtllmProtocol::retains_kv_on_finish(&request));
     }
 }
