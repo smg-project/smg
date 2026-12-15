@@ -4299,6 +4299,43 @@ mod tests {
             }
         }
 
+        // Mismatched batch shapes are refused before taking any pool storage,
+        // with the float path's exact `InvalidShape` error text.
+        static MISMATCH_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let big = lcg_rgb_image(512, 512, 85);
+        let smaller = lcg_rgb_image(448, 448, 86);
+        let huge_a = DynamicImage::ImageRgb8(RgbImage::new(2048, 2048));
+        let small_b = lcg_rgb_image(336, 336, 87);
+        buffer_pool::with_pool(&MISMATCH_POOL, || {
+            // Prime the pool with the exact 4 MiB class a 2-image 512x512 bf16
+            // batch (3 MiB) would take, and verify a mismatched batch leaves
+            // it untouched.
+            let primed = buffer_pool::take(2 * 3 * 512 * 512 * 2);
+            let primed_cap = primed.capacity();
+            buffer_pool::recycle(primed);
+            assert_eq!(MISMATCH_POOL.held(), primed_cap);
+            assert_llava_wire_matches_float_tensor(
+                &passthrough,
+                &[&big, &smaller],
+                "mismatched 512x512 + 448x448",
+            );
+            assert_eq!(
+                MISMATCH_POOL.held(),
+                primed_cap,
+                "mismatched batch took nothing from the pool"
+            );
+            assert_llava_wire_matches_float_tensor(
+                &passthrough,
+                &[&huge_a, &small_b],
+                "mismatched 2048x2048 + 336x336",
+            );
+            assert_eq!(
+                MISMATCH_POOL.held(),
+                primed_cap,
+                "large mismatched batch took nothing from the pool"
+            );
+        });
+
         // Batch byte length overflow refuses before taking any pool buffer.
         assert!(matches!(
             batch_len(&[usize::MAX, 3, 336, 336], 2, "LLaVA image output"),
