@@ -3,8 +3,6 @@ use smg_worker::kv_events::{batch_facts, batch_rank};
 
 use super::*;
 
-/// One stored block of sixteen tokens that start at `first_token`, as
-/// batch `sequence` of `rank`.
 fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
     KvEventBatch {
         sequence_number: sequence,
@@ -25,8 +23,6 @@ fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
     }
 }
 
-/// A sink over one fresh index, with a row open for a worker that
-/// stands for `rank`.
 fn opened(rank: Option<usize>) -> (Arc<KvIndex>, Arc<IndexSink>, OpenRow, RowId) {
     let index = Arc::new(KvIndex::chain());
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
@@ -37,7 +33,6 @@ fn opened(rank: Option<usize>) -> (Arc<KvIndex>, Arc<IndexSink>, OpenRow, RowId)
     (index, sink, row, id)
 }
 
-/// Say `batch` to the sink as the collector does.
 fn admit(sink: &IndexSink, id: RowId, batch: &KvEventBatch) -> BatchOutcome {
     let rank = batch_rank(batch).expect("the case's rank is a rank");
     sink.admit(id, rank, batch_facts(batch), batch)
@@ -47,10 +42,7 @@ fn applied(sink: &IndexSink, id: RowId, rank: u16) -> Option<u64> {
     sink.cursor(id, rank).map(|cursor| cursor.applied)
 }
 
-/// A worker that left leaves nothing under its id: no cursor, no block,
-/// no row. Added again it is a new row that starts from nothing: its
-/// first batch is taken wherever it stands, a sequence the old cursor
-/// had passed included.
+/// Reopening the same worker creates a new row that accepts any first sequence.
 #[test]
 fn a_removed_worker_leaves_no_cursor_and_starts_from_nothing_when_added_again() {
     let (index, sink, _row, id) = opened(None);
@@ -69,7 +61,6 @@ fn a_removed_worker_leaves_no_cursor_and_starts_from_nothing_when_added_again() 
     assert_eq!(sink.cursor(id, 0), None, "no cursor is left under the id");
     assert_eq!(sink.rows.len(), 0);
     assert_eq!(index.current_size(), 0, "its blocks left the index");
-    // What is said for the id after the worker left reaches nothing.
     assert_eq!(
         admit(&sink, id, &stored(9, 3_000, None)),
         BatchOutcome::Skipped
@@ -93,10 +84,7 @@ fn a_removed_worker_leaves_no_cursor_and_starts_from_nothing_when_added_again() 
     assert_eq!(applied(&sink, next, 0), Some(3));
 }
 
-/// The sink's cursor is what a subscription resumes from. It stands at
-/// the last sequence applied across a new connection, shows a replay
-/// asked for, and starts over, with the worker's blocks gone, when the
-/// server's history is lost.
+/// A subscription resumes from the last applied sequence even while replay is pending.
 #[test]
 fn the_cursor_stands_across_a_reconnect_and_starts_over_at_a_resync() {
     let (index, sink, _row, id) = opened(None);
@@ -132,9 +120,7 @@ fn the_cursor_stands_across_a_reconnect_and_starts_over_at_a_resync() {
     assert_eq!(index.current_size(), 0);
 }
 
-/// A resync names a rank as a check: for a rank the row does not stand
-/// for, it resets nothing. An abandoned snapshot starts the cursors over
-/// and keeps the blocks its chunks brought.
+/// A resync naming a different rank leaves a pinned row alone.
 #[test]
 fn a_resync_checks_its_rank_and_an_abandoned_snapshot_keeps_its_blocks() {
     let (index, sink, _row, id) = opened(Some(1));
@@ -166,8 +152,7 @@ fn a_resync_checks_its_rank_and_an_abandoned_snapshot_keeps_its_blocks() {
     assert_eq!(index.current_size(), 0);
 }
 
-/// Malformed-snapshot recovery starts every cursor over even when the
-/// sink already counted the preceding snapshot as complete.
+/// Abandoning a malformed snapshot resets every cursor even if the sink saw it as complete.
 #[test]
 fn an_abandoned_snapshot_resets_cursors_after_the_sink_closed_its_snapshot() {
     let (index, sink, _row, id) = opened(None);
@@ -194,8 +179,7 @@ fn an_abandoned_snapshot_resets_cursors_after_the_sink_closed_its_snapshot() {
     );
 }
 
-/// A snapshot's start said ahead of its first chunk changes nothing by
-/// itself: this sink clears in the chunk's own batch.
+/// The sink clears on the first chunk's batch.
 #[test]
 fn a_snapshots_start_said_ahead_changes_nothing_by_itself() {
     let (index, sink, _row, id) = opened(None);
@@ -210,8 +194,7 @@ fn a_snapshots_start_said_ahead_changes_nothing_by_itself() {
     assert_eq!(index.current_size(), blocks);
 }
 
-/// A row dropped without the worker's removal (its task panicked) takes
-/// its state with it and leaves the worker's blocks in the index.
+/// A task panic can drop the row without removing the worker.
 #[test]
 fn a_row_dropped_without_a_removal_leaves_its_blocks() {
     let (index, sink, row, id) = opened(None);
@@ -225,10 +208,8 @@ fn a_row_dropped_without_a_removal_leaves_its_blocks() {
     assert_ne!(index.current_size(), 0);
 }
 
-/// The job that says a worker left holds the row itself: a task aborted
-/// while the job is pending drops nothing the job needs, and the
-/// worker's blocks leave the index. A row the task alone held went with
-/// the task, ahead of the job, which then found nothing to remove.
+/// At dispatch, the removal job must take the collector's hold on the row so it can still
+/// remove the blocks if the task is aborted before the job runs.
 #[test]
 fn a_dispatched_removal_holds_its_row_past_its_task() {
     let (index, sink, row, id) = opened(None);
@@ -236,8 +217,6 @@ fn a_dispatched_removal_holds_its_row_past_its_task() {
         admit(&sink, id, &stored(1, 1_000, None)),
         BatchOutcome::Applied
     );
-    // The collector's hold moves into the job at its dispatch, and the
-    // task is gone before the job runs.
     let (feed, id) = row.into_feed();
     std::thread::spawn(move || feed.removed(id))
         .join()
@@ -246,10 +225,8 @@ fn a_dispatched_removal_holds_its_row_past_its_task() {
     assert_eq!(sink.rows.len(), 0, "the row went with the job's hold");
 }
 
-/// The outcome is read by the cursor. A batch of a rank the row does not
-/// index advances that rank's cursor: it is `Applied`, with nothing
-/// indexed, and a stored block of it confirms the model's block size. A
-/// duplicate below the cursor is `Skipped`.
+/// `Applied` means the cursor took the batch. Even an unindexed rank's stored block can
+/// confirm the model's block size.
 #[test]
 fn the_outcome_says_whether_the_cursor_took_the_batch() {
     let (index, sink, _row, id) = opened(Some(1));
@@ -261,8 +238,7 @@ fn the_outcome_says_whether_the_cursor_took_the_batch() {
     assert_eq!(admit(&sink, id, &other), BatchOutcome::Skipped);
 }
 
-/// A registration's block size stands until a stored block names one,
-/// and never replaces a size the events named.
+/// Registration can seed a size but cannot override one learned from stored blocks.
 #[test]
 fn a_registrations_block_size_is_provisional() {
     let (_index, sink, _row, id) = opened(None);

@@ -1,0 +1,15 @@
+# The key is the request's own id, the rid of its body.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ rid: true }]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  # The key comes from view.routing_key, so the rule names no header.
+  pin: {}
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: pin
