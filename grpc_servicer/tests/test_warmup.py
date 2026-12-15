@@ -1601,11 +1601,12 @@ def test_a_lone_legs_plan_marks_every_request_and_says_so():
 
 @pytest.mark.parametrize("level", ["fast", "full"])
 @pytest.mark.parametrize("ranks", [1, 2])
-def test_an_engine_that_runs_prefill_alone_plans_one_request(level, ranks):
+def test_an_engine_that_runs_prefill_alone_plans_one_small_request_by_default(level, ranks):
     # The prefill side of a disaggregated pair never decodes, and an engine
     # release that keeps every stand-in transfer's KV ran a side's pool dry
-    # under a ladder of them: its plan is one request of the smallest shape
-    # per rank, so at most a rank's worth of stand-in transfers is ever held.
+    # under a ladder of them: by default its plan is one request of the
+    # smallest shape per rank, so at most one small stand-in transfer per rank
+    # is held.
     lone = dataclasses.replace(SMALL, lone_leg_bootstrap="2.2.2.2", data_parallel_size=ranks)
     prefill_only = plan_warmup(dataclasses.replace(lone, prefill_only=True), level)
     both = plan_warmup(lone, level)
@@ -1613,7 +1614,7 @@ def test_an_engine_that_runs_prefill_alone_plans_one_request(level, ranks):
         both.steps
     ) > ranks + 1
     assert [s.kind for s in prefill_only.steps] == ["prefill"]
-    assert [s.name for s in prefill_only.steps] == ["one request on the prefill side"]
+    assert [s.name for s in prefill_only.steps] == ["prefill 8 tokens"]
     assert len(prefill_only.steps[0].requests) == ranks
     assert {r.prompt_tokens for r in prefill_only.steps[0].requests} == {
         warmup.STAIRCASE_PROMPT_TOKENS
@@ -1624,12 +1625,40 @@ def test_an_engine_that_runs_prefill_alone_plans_one_request(level, ranks):
         list(range(ranks)) if ranks > 1 else [None]
     )
     assert "0 decode staircases, 1 prefill shapes" in prefill_only.describe()
-    assert "one request: this engine runs prefill alone" in prefill_only.describe()
+    assert "this engine runs prefill alone" in prefill_only.describe()
     assert "runs prefill alone" not in both.describe()
     # A single engine and the decode side keep the whole plan: the flag alone
     # shrinks it, never the stand-in bootstrap.
     assert len(plan_warmup(dataclasses.replace(SMALL, prefill_only=True), level).steps) == 1
     assert plan_warmup(SMALL, level).steps[0].kind == "decode"
+
+
+@pytest.mark.parametrize("level", ["fast", "full"])
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_an_engine_that_runs_prefill_alone_adds_the_admission_step_when_opted_in(level, ranks):
+    # Opting into ``prefill_only_step`` adds one admission-step shape per rank
+    # after the small stand-in request (paying the step's own shape, including
+    # eager large-chunk prefill when above a graph-capture cap).
+    lone = dataclasses.replace(SMALL, lone_leg_bootstrap="2.2.2.2", data_parallel_size=ranks)
+    opted_in = plan_warmup(
+        dataclasses.replace(lone, prefill_only=True, prefill_only_step=True), level
+    )
+    assert [s.kind for s in opted_in.steps] == ["prefill", "prefill"]
+    assert [s.name for s in opted_in.steps] == ["prefill 8 tokens", "prefill 64 tokens"]
+    for step, expected_tokens in zip(
+        opted_in.steps,
+        (warmup.STAIRCASE_PROMPT_TOKENS, SMALL.max_num_batched_tokens),
+        strict=True,
+    ):
+        assert len(step.requests) == ranks
+        assert {r.prompt_tokens for r in step.requests} == {expected_tokens}
+        assert {r.max_tokens for r in step.requests} == {1}
+        assert {r.lone_leg_bootstrap for r in step.requests} == {"2.2.2.2"}
+        assert [r.data_parallel_rank for r in step.requests] == (
+            list(range(ranks)) if ranks > 1 else [None]
+        )
+    assert "0 decode staircases, 2 prefill shapes" in opted_in.describe()
+    assert "this engine runs prefill alone" in opted_in.describe()
 
 
 @pytest.mark.parametrize("level", ["fast", "full"])
@@ -1645,12 +1674,13 @@ def test_an_engine_that_runs_prefill_alone_keeps_the_media_step(level, ranks):
     plan = plan_warmup(dataclasses.replace(lone, media_leg=True), level)
     assert [s.kind for s in plan.steps] == ["prefill", "media"]
     assert [s.name for s in plan.steps] == [
-        "one request on the prefill side",
+        "prefill 8 tokens",
         "one media item through the engine's media path",
     ]
     text, media = plan.steps
     assert [len(text.requests), len(media.requests)] == [ranks, ranks]
     assert not any(r.media for r in text.requests) and all(r.media for r in media.requests)
+    assert {r.prompt_tokens for r in text.requests} == {warmup.STAIRCASE_PROMPT_TOKENS}
     assert {r.prompt_tokens for r in media.requests} == {warmup.STAIRCASE_PROMPT_TOKENS}
     assert {r.max_tokens for r in media.requests} == {1}
     assert {r.lone_leg_bootstrap for r in media.requests} == {"2.2.2.2"}
@@ -1658,11 +1688,118 @@ def test_an_engine_that_runs_prefill_alone_keeps_the_media_step(level, ranks):
         list(range(ranks)) if ranks > 1 else [None]
     )
     assert "one media item" in plan.describe()
-    assert "one request: this engine runs prefill alone" in plan.describe()
+    assert "this engine runs prefill alone" in plan.describe()
+    # Opting into the admission-step shape places it before the media step.
+    with_step = plan_warmup(
+        dataclasses.replace(lone, prefill_only_step=True, media_leg=True), level
+    )
+    assert [s.name for s in with_step.steps] == [
+        "prefill 8 tokens",
+        "prefill 64 tokens",
+        "one media item through the engine's media path",
+    ]
     # The media step is the same step a whole plan ends its shapes with.
     whole = plan_warmup(dataclasses.replace(SMALL, media_leg=True), level)
     assert [s.name for s in whole.steps if s.kind == "media"] == [media.name]
     assert not any(s.kind == "media" for s in plan_warmup(lone, level).steps)
+
+
+def test_a_prefill_only_plan_clamps_to_the_context_reserve_and_deduplicates_small_steps():
+    # On a 4,096-token context/step/KV-pool boundary, the default prefill-only
+    # plan sends only the 8-token request so stand-in KV stays at 8 slots;
+    # opting in adds the context-clamped admission step (4,089 tokens).
+    boundary = WarmupInputs(
+        max_num_seqs=8,
+        max_num_batched_tokens=4096,
+        max_model_len=4096,
+        vocab_size=32000,
+        context_reserve_tokens=6,
+        prefill_only=True,
+    )
+    default_plan = plan_warmup(boundary)
+    assert [s.requests[0].prompt_tokens for s in default_plan.steps] == [8]
+    assert default_plan.prompt_tokens == 8
+    opted_boundary = plan_warmup(dataclasses.replace(boundary, prefill_only_step=True))
+    assert [s.requests[0].prompt_tokens for s in opted_boundary.steps] == [8, 4089]
+    # A step larger than the usable context stops at context - 1 - reserve.
+    clamped = plan_warmup(
+        WarmupInputs(
+            max_num_seqs=8,
+            max_num_batched_tokens=16384,
+            max_model_len=8192,
+            vocab_size=32000,
+            context_reserve_tokens=6,
+            prefill_only=True,
+            prefill_only_step=True,
+        )
+    )
+    assert [s.requests[0].prompt_tokens for s in clamped.steps] == [8, 8185]
+    # A step at or below the smallest shape emits one step, never exceeding limit.
+    for step_tokens, max_model_len, reserve, expected in [
+        (8, 256, 0, [8]),
+        (4, 256, 0, [4]),
+        (64, 12, 6, [5]),
+    ]:
+        for prefill_only_step in (False, True):
+            plan = plan_warmup(
+                WarmupInputs(
+                    max_num_seqs=4,
+                    max_num_batched_tokens=step_tokens,
+                    max_model_len=max_model_len,
+                    vocab_size=32000,
+                    context_reserve_tokens=reserve,
+                    prefill_only=True,
+                    prefill_only_step=prefill_only_step,
+                )
+            )
+            assert [s.requests[0].prompt_tokens for s in plan.steps] == expected
+            assert all(
+                r.prompt_tokens + r.max_tokens <= max_model_len - reserve
+                for s in plan.steps
+                for r in s.requests
+            )
+
+
+def test_the_prefill_step_knob_reads_on_or_off_and_names_itself_on_anything_else(monkeypatch):
+    # SGLang prefill-step knob parses off/on and names the variable on error.
+    for off_text in (None, "", "off", "0", "false", "no", "none", "  OFF "):
+        assert sglang_warmup.parse_prefill_step(off_text) is False
+    for on_text in ("on", "1", "true", "yes", "  ON "):
+        assert sglang_warmup.parse_prefill_step(on_text) is True
+    for bad_text in ("auto", "4096", "step", "maybe"):
+        with pytest.raises(ValueError) as caught:
+            sglang_warmup.parse_prefill_step(bad_text)
+        assert sglang_warmup.PREFILL_STEP_ENV in str(caught.value) and repr(bad_text) in str(
+            caught.value
+        )
+    # SGLang prefill side defaults to the 8-token shape and adds the full chunk
+    # shape on every rank when ``prefill_step=True`` is opted in.
+    from smg_grpc_servicer.sglang import compat
+
+    monkeypatch.setattr(compat, "get_disaggregation_types", lambda: (object, "2.2.2.2"))
+    args = SimpleNamespace(
+        disaggregation_mode="prefill",
+        chunked_prefill_size=4096,
+        context_length=32768,
+        dp_size=2,
+    )
+    facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
+    default_sglang = plan_warmup(sglang_warmup.warmup_inputs(args, facts), "fast")
+    assert [s.name for s in default_sglang.steps] == ["prefill 8 tokens"]
+    sglang_plan = plan_warmup(sglang_warmup.warmup_inputs(args, facts, prefill_step=True), "fast")
+    assert [s.name for s in sglang_plan.steps] == ["prefill 8 tokens", "prefill 4096 tokens"]
+    for step, expected_tokens in zip(sglang_plan.steps, (8, 4096), strict=True):
+        assert [r.data_parallel_rank for r in step.requests] == [0, 1]
+        assert {r.prompt_tokens for r in step.requests} == {expected_tokens}
+        assert {r.lone_leg_bootstrap for r in step.requests} == {"2.2.2.2"}
+    # On decode or single roles, prefill_step leaves prefill_only_step False.
+    for role in ("decode", "null"):
+        other = sglang_warmup.warmup_inputs(
+            SimpleNamespace(disaggregation_mode=role, chunked_prefill_size=4096),
+            facts,
+            prefill_step=True,
+        )
+        assert other.prefill_only is False and other.prefill_only_step is False
 
 
 def test_the_sglang_inputs_come_from_the_server_arguments_and_the_facts(monkeypatch, caplog):
