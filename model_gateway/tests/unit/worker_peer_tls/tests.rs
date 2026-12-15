@@ -122,6 +122,8 @@ struct Script {
     let_go: Notify,
     /// Whether the next dial panics.
     panics: AtomicBool,
+    /// Whether the next look at the refusal clears it.
+    cleared_at_a_look: AtomicBool,
 }
 
 impl Engine {
@@ -171,6 +173,12 @@ impl Engine {
     fn panic_at_the_next_dial(&self) {
         self.0.panics.store(true, Ordering::Release);
     }
+
+    /// The next look at the refusal finds it, and the looks after it find
+    /// none: a handshake passes in the moment after that look.
+    fn admit_after_the_next_look(&self) {
+        self.0.cleared_at_a_look.store(true, Ordering::Release);
+    }
 }
 
 #[async_trait]
@@ -184,11 +192,16 @@ impl EngineConnection for Engine {
     }
 
     fn peer_refusal(&self) -> Option<&'static str> {
-        *self
+        let mut refusal = self
             .0
             .refusal
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.0.cleared_at_a_look.swap(false, Ordering::AcqRel) {
+            refusal.take()
+        } else {
+            *refusal
+        }
     }
 
     /// A health call dials. A handshake that passes clears the refusal, as
@@ -974,5 +987,31 @@ fn a_pool_refused_whole_answers_no_trusted_workers_under_any_miss() {
                 "{miss:?}, shedding={shedding}"
             );
         }
+    }
+}
+
+/// A miss is answered of one look at its pool. The pool's one worker is
+/// refused at that look, and its wait puts it back in the moment after. A
+/// second look would find a pool that is refused no more, and judge it by
+/// its load under the stage that emptied it: a miss at the health stage
+/// would be answered as an overload, with shedding off too.
+#[test]
+fn a_miss_is_answered_of_one_look_at_its_pool() {
+    for shedding in [false, true] {
+        let engine = Engine::refused();
+        engine.admit_after_the_next_look();
+        let pool = [unchecked_worker_stated(&engine, WorkerStatus::Ready)];
+        let failure = miss_failure(SingleMiss::Shed("healthy"), &pool, "model", shedding);
+        let code = match &failure {
+            PlacementFailure::Refused(answer) => {
+                Some(error::extract_error_code_from_response(answer))
+            }
+            _ => None,
+        };
+        assert_eq!(
+            code,
+            Some(NO_TRUSTED_WORKERS_CODE),
+            "shedding={shedding}: {failure:?}"
+        );
     }
 }

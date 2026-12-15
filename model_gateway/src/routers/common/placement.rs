@@ -2009,7 +2009,8 @@ pub(crate) fn miss_failure(
 
 /// Empty pools take precedence, then policy verdicts. Only an unnamed miss consults worker flags
 /// and `shedding`. A pool refused whole by its workers' certificates says so
-/// ([`no_trusted_workers`]), ahead of the stage that emptied it and of its load.
+/// ([`no_trusted_workers`]), ahead of the stage that emptied it and of its load, and a miss
+/// looks at it once.
 pub(crate) fn classify_miss(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
@@ -2024,35 +2025,38 @@ pub(crate) fn classify_miss(
     if candidates.is_empty() {
         return Other(NoCandidates);
     }
-    // Read here alone, where a placement placed nobody: the read is of each
-    // worker's connection, and no routing decision pays for it.
-    let refused = || {
-        candidates
-            .iter()
-            .all(|worker| worker.peer_refusal().is_some())
-    };
     let by_pool = |stage: Option<&'static str>| {
         let saturated = stage.is_some();
-        if refused() {
-            Other(Refused(no_trusted_workers(model_id)))
-        } else if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
+        if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
             AllOverloaded
         } else {
             Other(stage.map_or(Unavailable, ShedUnder))
         }
     };
+    // Read here alone, where a placement placed nobody: the read is of each
+    // worker's connection, and no routing decision pays for it. A miss reads
+    // it once. A worker put back between two reads would have its pool
+    // judged by load under a stage that says nothing of load.
+    let refused = || {
+        candidates
+            .iter()
+            .all(|worker| worker.peer_refusal().is_some())
+    };
+    let untrusted = || Other(Refused(no_trusted_workers(model_id)));
     match miss {
-        SingleMiss::Shed(name) if name != NotOverloaded.name() && !refused() => {
-            Other(ShedUnder(name))
-        }
+        SingleMiss::Shed(_) | SingleMiss::Unnamed(None) if refused() => untrusted(),
+        SingleMiss::Shed(name) if name != NotOverloaded.name() => Other(ShedUnder(name)),
         SingleMiss::Shed(name) => by_pool(Some(name)),
         SingleMiss::Unnamed(None) => by_pool(None),
         SingleMiss::Unnamed(Some(reason)) => match *reason {
             Unnamed::Unbound => Other(NoPlanBound(no_plan_bound(model_id, "single-request"))),
             Unnamed::Profile => Other(Refused(unknown_profile())),
             Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),
-            Unnamed::Typed(refusal, details) => refusal_answer(refusal, details.as_ref())
-                .map_or_else(|| by_pool(None), |answer| Other(Refused(answer))),
+            Unnamed::Typed(refusal, details) => match refusal_answer(refusal, details.as_ref()) {
+                Some(answer) => Other(Refused(answer)),
+                None if refused() => untrusted(),
+                None => by_pool(None),
+            },
         },
     }
 }
