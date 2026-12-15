@@ -1001,7 +1001,8 @@ pub(crate) mod tests {
 
     /// Every `Later` flag matches the token's kind and `later` text; `is_metaspace`
     /// separates standalone `Metaspace` from `WordPiece`; `incremental_decoder` stays
-    /// `None` so gateway logprob replay keeps its decode-window context.
+    /// `None` so gateway logprob replay keeps its decode-window context; a
+    /// `CachedTokenizer` hands out its inner tokenizer's stream decoder.
     #[test]
     fn the_packed_later_flags_classify_every_token_kind() {
         let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
@@ -1073,6 +1074,11 @@ pub(crate) mod tests {
         assert!(Decoder::incremental_decoder(&smg, true).is_none());
         assert!(Decoder::sequence_decoder(&smg, false).is_some());
         assert!(Decoder::sequence_decoder(&smg, true).is_some());
+        let cached =
+            crate::cache::CachedTokenizer::new(Arc::new(smg), crate::CacheConfig::default());
+        assert!(Decoder::incremental_decoder(&cached, false).is_none());
+        assert!(Decoder::sequence_decoder(&cached, false).is_some());
+        assert!(Decoder::sequence_decoder(&cached, true).is_some());
         let wp_smg = HuggingFaceTokenizer::from_tokenizer(word_piece(true));
         assert!(Decoder::incremental_decoder(&wp_smg, false).is_none());
         assert!(Decoder::sequence_decoder(&wp_smg, false).is_none());
