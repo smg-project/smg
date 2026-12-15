@@ -96,6 +96,7 @@ async def _cleanup_failed_startup(
     health_servicer,
     request_manager: GrpcRequestManager,
     scheduler_procs,
+    encode_dispatch=None,
 ):
     """Release resources retained by an incomplete gRPC startup."""
     if health_servicer is not None:
@@ -116,6 +117,9 @@ async def _cleanup_failed_startup(
         await request_manager.shutdown()
     except Exception:
         logger.exception("Failed to shut down request manager after startup failure")
+
+    if encode_dispatch is not None:
+        encode_dispatch.shutdown()
 
 
 def handshake_model_info(server_args: ServerArgs, scheduler_info: dict, facts: Any) -> dict:
@@ -282,6 +286,7 @@ async def serve_grpc(
 
     server = None
     health_servicer = None
+    servicer = None
     try:
         # Load model config to get HF config info (same as TokenizerManager does)
         model_config = ModelConfig.from_server_args(server_args)
@@ -463,6 +468,7 @@ async def serve_grpc(
             health_servicer,
             request_manager,
             scheduler_procs,
+            encode_dispatch=servicer.encode_dispatch if servicer is not None else None,
         )
         raise
 
