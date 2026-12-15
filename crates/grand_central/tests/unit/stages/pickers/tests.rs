@@ -1057,3 +1057,92 @@ fn best_picks_alone_by_the_draw_random_picks_alone_by() {
         assert_eq!(word.load(Ordering::Relaxed), 7, "{name}: no turn is taken");
     }
 }
+
+/// A sampled `best` over the whole pool, and count-first over equal
+/// counts, take over rows that tie the targets of the ranked draw, seed
+/// for seed.
+#[test]
+fn a_sampled_best_and_count_first_over_rows_that_tie_take_the_ranked_draws_rows() {
+    let pickers: [(&str, &dyn Picker); 2] = [
+        ("sampled best", &SampledBest::new(8)),
+        ("count-first", &CountFirst),
+    ];
+    for rows in 2..=600usize {
+        let pool: Vec<Candidate> = (0..rows as u32).map(|i| candidate(i, 3)).collect();
+        let (kept, scores) = (kept(rows as u32), vec![0.5f32; rows]);
+        for band in [TieBand(0.0), TieBand(0.1)] {
+            for seed in 0..64u64 {
+                let facts = RequestFacts {
+                    seed,
+                    ..RequestFacts::default()
+                };
+                for (name, picker) in pickers {
+                    let mut out = Targets::new();
+                    picker.pick(&facts, &pool, &kept, &scores, band, &mut out);
+                    let got: Vec<usize> = out.iter().map(|t| t.position as usize).collect();
+                    let said = format!("{name}: {rows} rows under {band:?}, seed {seed}");
+                    assert_eq!(got, ranked(&scores, band, seed), "{said}");
+                }
+            }
+        }
+    }
+}
+
+/// A tempered pick over a spread within the band takes the rows that
+/// keying each by its value of the stream takes, seed for seed.
+#[test]
+fn a_tempered_pick_within_the_band_takes_the_rows_the_keys_rank_first() {
+    // The keyed draw over rows whose spread lies within the band: every
+    // term is zero.
+    fn keyed(rows: usize, seed: u64) -> Vec<usize> {
+        let (mut draw, slots) = (Draw::new(seed), MAX_TARGETS.min(rows));
+        let mut keys = [f64::NEG_INFINITY; MAX_TARGETS];
+        let mut taken = [usize::MAX; MAX_TARGETS];
+        for row in 0..rows {
+            let key = tempered_key(0.0, draw.next_u64());
+            if key > keys[slots - 1] {
+                let mut at = slots - 1;
+                while at > 0 && key > keys[at - 1] {
+                    keys[at] = keys[at - 1];
+                    taken[at] = taken[at - 1];
+                    at -= 1;
+                }
+                keys[at] = key;
+                taken[at] = row;
+            }
+        }
+        taken[..slots].to_vec()
+    }
+    let pickers = [0.3f32, 2.0].map(BestWithTemperature::new);
+    for rows in 1..=600usize {
+        let pool: Vec<Candidate> = (0..rows as u32).map(|i| candidate(i, 0)).collect();
+        let kept = kept(rows as u32);
+        let alike = vec![0.5f32; rows];
+        let spread: Vec<f32> = (0..rows)
+            .map(|row| 0.5 + 0.025 * (row % 3) as f32)
+            .collect();
+        let pools = [
+            ("alike", &alike, TieBand(0.0)),
+            ("alike", &alike, TieBand(0.1)),
+            ("spread", &spread, TieBand(0.1)),
+        ];
+        for seed in 0..64u64 {
+            let facts = RequestFacts {
+                seed,
+                ..RequestFacts::default()
+            };
+            let want = keyed(rows, seed);
+            for (name, scores, band) in pools {
+                for picker in &pickers {
+                    let mut out = Targets::new();
+                    picker.pick(&facts, &pool, &kept, scores, band, &mut out);
+                    let got: Vec<usize> = out.iter().map(|t| t.position as usize).collect();
+                    assert_eq!(
+                        got, want,
+                        "{picker:?} over {rows} rows {name} under {band:?}, seed {seed}"
+                    );
+                }
+            }
+        }
+    }
+}

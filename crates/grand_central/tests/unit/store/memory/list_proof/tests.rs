@@ -10,6 +10,8 @@ use crate::{
     store::{MemoryStore, WorkerFacts, WorkerStatus},
 };
 
+mod after_following;
+
 const SECOND: Duration = Duration::from_secs(1);
 
 /// One step of the store's clock.
