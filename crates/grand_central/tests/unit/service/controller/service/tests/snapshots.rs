@@ -50,14 +50,23 @@ impl Pair {
         let (leading, led, leader) = electing(true);
         let candidate = Elector::alone("controller-2@10.0.0.9:30100", outlasting())
             .expect("the settings are in order");
-        let named = (STANDBY, "10.0.0.9:30100");
-        let (candidate, sight, standby, lag) = written_as(
-            named,
-            candidate,
-            &[Scope::Control],
-            StageRegistry::builtin(),
+        let (standing, stood) = watch::channel(ElectionObservation::default());
+        let (stood, stop, role, _) = bed::unserved(stood);
+        // A sync no case outlasts: the clock cannot add this bound to a frame.
+        let (lag, read) = Lag::new(Duration::MAX);
+        lag.of_one_take();
+        let standby = Shared::new(
+            STANDBY.to_owned(),
+            "10.0.0.9:30100".to_owned(),
+            &candidate,
+            (stood, stop, role, read),
+            bed::followed(journaled_at(&LeasePlace::Process, 0, 2)),
+            (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
+            2,
         );
-        sight.send_replace(saw("controller-1@10.0.0.8:30100", 4));
+        let standby = standby.expect("the deciders start");
+        let standby = Service::new(vec![Scope::Control], Arc::new(standby));
+        standing.send_replace(saw("controller-1@10.0.0.8:30100", 4));
         if sourced {
             for control in [&leader, &standby] {
                 let door = &control.shared.generations;
@@ -71,7 +80,7 @@ impl Pair {
             candidate,
             standby: Arc::new(standby),
             lag,
-            _sights: [led, sight],
+            _sights: [led, standing],
         }
     }
 

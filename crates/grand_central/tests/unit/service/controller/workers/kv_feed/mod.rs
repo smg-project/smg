@@ -362,8 +362,9 @@ mod tests {
         .expect("the replacement takes a new slot");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_receiver_that_lagged_reads_the_registry_whole() {
+        let _turn = REMOVAL_PERMITS_TURN.lock().await;
         let f = Fixture::new();
         f.check(async {
             let mut row = f.lay(facts(FIRST, WireModes::GRPC, true));
@@ -420,6 +421,11 @@ mod tests {
         }
     }
 
+    /// Taken before its timed case by a case that holds every removal permit,
+    /// and by a case on the paused clock that waits on removals: that clock,
+    /// waiting on permits held on the real clock, would jump to `WAIT`.
+    static REMOVAL_PERMITS_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Every removal permit of the process. Held, they hold a leaving task
     /// at its last word to the sink, so its removal does not end.
     async fn removals_held() -> tokio::sync::SemaphorePermit<'static> {
@@ -433,6 +439,7 @@ mod tests {
     /// worker's add is told and its slot opens while the removal waits.
     #[tokio::test]
     async fn a_slow_removal_holds_no_add_behind_it() {
+        let _turn = REMOVAL_PERMITS_TURN.lock().await;
         let f = Fixture::new();
         let row = f.lay(facts(FIRST, WireModes::GRPC, true));
         f.check(async {
@@ -459,6 +466,7 @@ mod tests {
     /// task's end, and the removal leaves it standing.
     #[tokio::test]
     async fn a_removal_and_a_later_add_of_one_address_keep_their_order() {
+        let _turn = REMOVAL_PERMITS_TURN.lock().await;
         let f = Fixture::new();
         let row = f.lay(facts(FIRST, WireModes::GRPC, true));
         f.check(async {
