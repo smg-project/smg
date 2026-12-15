@@ -27,10 +27,16 @@ logger = logging.getLogger(__name__)
 
 # SGLang 0.5.19 and 0.5.20 take the attention-CP and MoE ranks from the launcher,
 # computed by their engine's own helper; 0.5.21 dropped them and derives them itself.
+# 0.5.19's helper also takes `server_args` first; 0.5.20's reads the published config.
 if "attn_cp_rank" in inspect.signature(run_scheduler_process).parameters:
     from sglang.srt.entrypoints.engine import _compute_parallelism_ranks
+
+    _RANKS_NEED_SERVER_ARGS = (
+        "server_args" in inspect.signature(_compute_parallelism_ranks).parameters
+    )
 else:
     _compute_parallelism_ranks = None
+    _RANKS_NEED_SERVER_ARGS = False
 
 
 def _scheduler_process_args(server_args, port_args, gpu_id, tp_rank, pp_rank, writer) -> tuple:
@@ -38,7 +44,11 @@ def _scheduler_process_args(server_args, port_args, gpu_id, tp_rank, pp_rank, wr
     running release's order."""
     if _compute_parallelism_ranks is None:
         return (server_args, port_args, gpu_id, tp_rank, pp_rank, None, writer)
-    attn_cp_rank, moe_dp_rank, moe_ep_rank = _compute_parallelism_ranks(tp_rank)
+    if _RANKS_NEED_SERVER_ARGS:
+        ranks = _compute_parallelism_ranks(server_args, tp_rank)
+    else:
+        ranks = _compute_parallelism_ranks(tp_rank)
+    attn_cp_rank, moe_dp_rank, moe_ep_rank = ranks
     return (
         server_args,
         port_args,

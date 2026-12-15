@@ -391,8 +391,15 @@ def test_a_scheduler_process_that_dies_before_its_ready_report_fails_the_launch(
     assert Process.instances[0].terminated or not Process.instances[0].is_alive()
 
 
-def _start_ranks(monkeypatch, launcher, **overrides):
-    """Run the direct TP/PP launch with stub processes; return the args of each rank."""
+def _start_ranks(monkeypatch, launcher, writers=None, **overrides):
+    """Run the direct TP/PP launch with stub processes; return the args of each rank.
+    Each rank's ready-pipe writer is appended to `writers`."""
+    writers = [] if writers is None else writers
+
+    def pipe(**_kwargs):
+        writer = SimpleNamespace(close=lambda: None)
+        writers.append(writer)
+        return Reader(), writer
 
     class Reader:
         def poll(self, _timeout=None):
@@ -412,11 +419,7 @@ def _start_ranks(monkeypatch, launcher, **overrides):
             pass
 
     monkeypatch.setattr(launcher.mp, "set_start_method", lambda *_args, **_kw: None)
-    monkeypatch.setattr(
-        launcher.mp,
-        "Pipe",
-        lambda **_kwargs: (Reader(), SimpleNamespace(close=lambda: None)),
-    )
+    monkeypatch.setattr(launcher.mp, "Pipe", pipe)
     monkeypatch.setattr(launcher.mp, "Process", Process)
     server_args = SimpleNamespace(
         resolve_once=lambda: None,
@@ -437,38 +440,52 @@ def _start_ranks(monkeypatch, launcher, **overrides):
     return [proc.kwargs["args"] for proc in Process.instances]
 
 
-def test_sglang_0520_schedulers_get_the_attention_and_moe_ranks(monkeypatch):
-    # #12377: SGLang 0.5.19 and 0.5.20 declare attn_cp_rank, moe_dp_rank and
-    # moe_ep_rank before pp_rank. The launcher takes them from the release's
-    # own engine helper, per tp_rank.
-    computed = []
-
-    def compute_parallelism_ranks(tp_rank):
-        computed.append(tp_rank)
+def _ranks_0519(seen):
+    def compute_parallelism_ranks(server_args, tp_rank):  # v0.5.19 engine.py
+        seen.append(server_args)
         return (100 + tp_rank, 200 + tp_rank, 300 + tp_rank)
 
+    return compute_parallelism_ranks
+
+
+def _ranks_0520(_seen):
+    def compute_parallelism_ranks(tp_rank):  # v0.5.20 engine.py
+        return (100 + tp_rank, 200 + tp_rank, 300 + tp_rank)
+
+    return compute_parallelism_ranks
+
+
+@pytest.mark.parametrize("helper", [_ranks_0519, _ranks_0520], ids=["0.5.19", "0.5.20"])
+def test_sglang_0519_and_0520_schedulers_get_the_attention_and_moe_ranks(monkeypatch, helper):
+    # #12377: SGLang 0.5.19 and 0.5.20 declare attn_cp_rank, moe_dp_rank and
+    # moe_ep_rank before pp_rank. The launcher takes them from the release's
+    # own engine helper, whose signature differs between the two.
+    seen_server_args = []
     engine = _module(
         "sglang.srt.entrypoints.engine",
-        _compute_parallelism_ranks=compute_parallelism_ranks,
+        _compute_parallelism_ranks=helper(seen_server_args),
     )
     launcher = _load_scheduler_launcher(monkeypatch, _run_scheduler_process_0520, engine)
+    writers = []
 
-    rank_args = _start_ranks(monkeypatch, launcher, tp_size=2, pp_size=2)
+    rank_args = _start_ranks(monkeypatch, launcher, writers=writers, tp_size=2, pp_size=2)
 
     signature = inspect.signature(_run_scheduler_process_0520)
     placed = []
-    for args in rank_args:
+    for index, args in enumerate(rank_args):
         bound = signature.bind(*args).arguments
         tp_rank = bound["tp_rank"]
         assert bound["attn_cp_rank"] == 100 + tp_rank
         assert bound["moe_dp_rank"] == 200 + tp_rank
         assert bound["moe_ep_rank"] == 300 + tp_rank
         assert bound["dp_rank"] is None
-        assert bound["pipe_writer"] is not None
+        assert bound["pipe_writer"] is writers[index]
         assert not {"display_tp_rank", "display_dp_rank", "display_moe_ep_rank"} & bound.keys()
         placed.append((bound["pp_rank"], tp_rank, bound["gpu_id"]))
     assert placed == [(0, 0, 0), (0, 1, 1), (1, 0, 2), (1, 1, 3)]
-    assert computed == [0, 1, 0, 1]
+    assert len(writers) == len(rank_args)
+    if helper is _ranks_0519:
+        assert seen_server_args == [args[0] for args in rank_args]
 
 
 def test_sglang_0521_schedulers_do_not_reach_for_the_engine_helper(
