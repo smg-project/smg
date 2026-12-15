@@ -96,6 +96,8 @@ enum Step {
     Register,
     /// Its applier holds the place after the log's head for the next leader's term start.
     HoldStart,
+    /// Its applier holds the place after the log's head for a term start of a later leader.
+    HoldLaterStart,
     /// The term start is followed at the place held.
     FollowStart,
     /// Its applier holds the next place for that leader's registration of a worker.
@@ -109,13 +111,24 @@ enum Step {
 /// A followed event proves the list only where the replica then stands in its leader's history.
 #[test]
 fn a_followed_event_proves_the_list_only_where_the_replica_then_stands_in_its_leaders_history() {
-    use Step::{FollowStart, FollowWorker, HoldStart, HoldWorker, Register, Take};
+    use Step::{FollowStart, FollowWorker, HoldLaterStart, HoldStart, HoldWorker, Register, Take};
     const PROVEN: [bool; 3] = [false; 3];
     const UNPROVEN: [bool; 3] = [true, false, true];
-    let table: [(&[Step], _); 5] = [
+    let table: [(&[Step], _); 6] = [
         (&[Register, HoldStart, FollowStart], PROVEN),
         // Its own write took the start's place: the term start is let go.
         (&[HoldStart, Register, FollowStart], UNPROVEN),
+        // The log follows term 2 as its own write takes the later start's place.
+        (
+            &[
+                HoldStart,
+                FollowStart,
+                HoldLaterStart,
+                Register,
+                FollowStart,
+            ],
+            UNPROVEN,
+        ),
         (&[Register, HoldStart, Take, FollowStart], UNPROVEN),
         (&[HoldStart, FollowStart, HoldWorker, FollowWorker], PROVEN),
         // An overtaken registration stands as the replica's own write: its tables hold the row.
@@ -145,10 +158,10 @@ fn a_followed_event_proves_the_list_only_where_the_replica_then_stands_in_its_le
                 Register => {
                     standby.upsert(member("http://w1:8000"));
                 }
-                HoldStart | HoldWorker => {
+                HoldStart | HoldLaterStart | HoldWorker => {
                     let next = Position {
                         seq: log.head().seq + 1,
-                        term: 2,
+                        term: if step == HoldLaterStart { 3 } else { 2 },
                     };
                     held = Some((next, log.adopt(next).expect("the place after the head")));
                 }

@@ -171,12 +171,15 @@ impl MemoryStore {
     /// followed membership change that landed, or a followed term start
     /// that raised the term. It holds that leader's rows and their
     /// statuses, so a row that stands proves the list, as at a first take.
-    /// Not where its journal still leads a term below `term`: a write of
-    /// its own took the event's place, and a row may be its own lead's.
+    /// Not where its journal stands below `term`, leading it or following
+    /// it, unless this replica took `term` since: a write of its own took
+    /// the event's place, and a row may be its own lead's.
     /// One load where the word is not unproven.
     pub(super) fn leader_followed(&self, term: u64) {
         if self.list_word.load(Relaxed) > PROVEN
-            && (self.journal.is_none() || self.followed().is_some() || self.led() >= term)
+            && (self.journal.is_none()
+                || self.followed().is_some_and(|followed| followed >= term)
+                || self.led() >= term)
             && !self.workers.lock().rows.is_empty()
         {
             self.list_proven();
