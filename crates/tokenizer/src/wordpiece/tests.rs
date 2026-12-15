@@ -2016,6 +2016,49 @@ fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library(
 /// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture`
 /// and replace everything below the file's marker line with the lines the
 /// output holds between the lines `// BEGIN` and `// END`, not those two.
+/// A one-byte ASCII word that the whole-word lookup has just missed leaves
+/// the split no shorter prefix to try (`len == 0` in `pieces_from`): the word
+/// is the unknown token, as in the library. The arm is reached from the
+/// unchanged ASCII road (a control byte, which is a letter when `clean_text`
+/// is off) and from the lowering buffer (an upper-case letter whose lower
+/// form the vocabulary lacks).
+#[test]
+fn one_byte_word_missing_from_the_vocabulary_is_the_unknown_token() {
+    let def = definition(Flags {
+        clean_text: false,
+        ..UNCASED
+    });
+    let (lib, ours) = pair(&def);
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+    let unk = lib.token_to_id("[UNK]").expect("unk id");
+    assert_eq!(library_ids(&lib, "\u{1}", false), vec![unk]);
+    for text in ["\u{1}", "a \u{1}.", "\u{1} \u{1}", "\u{1}.", "b\u{1}"] {
+        assert_eq!(
+            direct_ids(&ours, text, false),
+            library_ids(&lib, text, false),
+            "{text:?}"
+        );
+    }
+
+    // Without `q` (its id handed to a filler so the ids stay dense), `Q` is
+    // lowered in the stack buffer, misses whole and has no shorter prefix.
+    let mut def = definition(UNCASED);
+    let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+    let id = vocab.remove("q").expect("the fixture holds q");
+    vocab.insert("qfiller".to_owned(), id);
+    let (lib, ours) = pair(&def);
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+    let unk = lib.token_to_id("[UNK]").expect("unk id");
+    assert_eq!(library_ids(&lib, "Q", false), vec![unk]);
+    for text in ["Q", "Q.", "q", "a Q b", "Q Q", "Qa"] {
+        assert_eq!(
+            direct_ids(&ours, text, false),
+            library_ids(&lib, text, false),
+            "{text:?}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "prints the lists of wordpiece/known.rs"]
 #[expect(clippy::print_stdout)]
