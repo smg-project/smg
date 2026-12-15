@@ -1,8 +1,4 @@
-//! The gateway's cases over the worker's health modules: each reads something
-//! of the gateway beside them (the gRPC client's transport question, the
-//! routers' retry rule, the gateway's own connector over an engine on the
-//! wire, the connector mode the request path mints), so it stays with the
-//! gateway.
+//! These worker health tests need the gateway's gRPC client, retry rule or connector logic.
 
 use axum::http::StatusCode;
 use openai_protocol::worker::{ResilienceUpdate, RuntimeType, WorkerType};
@@ -25,26 +21,20 @@ use crate::routers::{
     grpc::{backend_client::BasicWorkerBuilder, test_engine::mock_engine_on_wire},
 };
 
-/// The gRPC client's `is_transport_failure` answers another question
-/// (is this status the HTTP/2 layer's doing rather than the worker's
-/// answer?) from the status's source chain, and the two disagree by
-/// design in both directions.
+/// The liveness check uses the status code. The client looks for HTTP/2 errors in the source chain.
 #[test]
 fn a_connection_code_and_a_transport_failure_are_different_questions() {
-    // An Unavailable the worker answered with: unreachable for work, yet
-    // not the transport's doing.
+    // A worker can reply `Unavailable` when it cannot take work.
     let answered = tonic::Status::unavailable("shutting down");
     assert!(is_connection_code(answered.code()));
     assert!(!is_transport_failure(&answered));
 
-    // An Internal tonic made of a protocol fault: the transport's doing,
-    // yet its code is the one a worker's own failure carries.
+    // A protocol fault can share `Internal` with a worker failure.
     let fault = tonic::Status::from_error(Box::new(h2::Error::from(h2::Reason::PROTOCOL_ERROR)));
     assert_eq!(fault.code(), tonic::Code::Internal);
     assert!(is_transport_failure(&fault));
     assert!(!is_connection_code(fault.code()));
 
-    // A refused stream is both: an Unavailable with an HTTP/2 cause.
     let refused = tonic::Status::from_error(Box::new(h2::Error::from(h2::Reason::REFUSED_STREAM)));
     assert_eq!(refused.code(), tonic::Code::Unavailable);
     assert!(is_transport_failure(&refused));
@@ -53,9 +43,8 @@ fn a_connection_code_and_a_transport_failure_are_different_questions() {
 
 #[test]
 fn partial_retryable_override_leaves_capacity_pushback_retryable() {
-    // Pins why the capacity set is not merged into the retryable set: a
-    // per-worker retryable override that drops 429 cannot make pushback
-    // non-retryable, because the retry gate is router-global.
+    // A worker's retryable codes replace the defaults. Omitting 429 leaves it
+    // retryable because the router checks retryability globally.
     let overrides = ResilienceUpdate {
         retryable_status_codes: Some(vec![500, 502]),
         ..Default::default()
@@ -68,20 +57,13 @@ fn partial_retryable_override_leaves_capacity_pushback_retryable() {
         &overrides,
     );
 
-    // The override replaces the default set verbatim - 429 is not merged in.
     assert!(!resolved.retryable_status_codes.contains(&429));
-    // Yet 429 is still retried, because retryability never consults this set.
     assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
-    // And it still records no circuit-breaker sample, because
-    // `record_outcome` returns on the capacity set before it ever reads
-    // `retryable_status_codes`.
+    // `record_outcome` skips capacity responses before consulting retryable codes,
+    // so this 429 contributes no circuit-breaker sample.
     assert!(resolved.capacity_status_codes.contains(&429));
 }
 
-/// The manager's engine id read end to end, through the gateway's own
-/// connector, over a mock engine that reports an id: a plain row, a rank row
-/// and a worker registered under an HTTP scheme each read the reported id,
-/// and an id reported empty reads as none.
 #[tokio::test]
 async fn the_engine_id_read_answers_the_id_an_engine_reports() {
     let (url, engine) = mock_engine_on_wire("m", mock_worker::config::SchedulerWire::Vllm).await;
@@ -130,10 +112,7 @@ async fn the_engine_id_read_answers_the_id_an_engine_reports() {
     engine.abort();
 }
 
-/// For a prefill worker of the runtime that names a KV
-/// connector the probe's decision is the request path's: the
-/// default is probed exactly when the connector mode minted for the worker
-/// hands the decode worker a bootstrap address on that port.
+/// For vLLM prefill with no bootstrap port, probe the default exactly when decode gets it.
 #[test]
 fn the_default_port_decision_follows_the_connector_mode_the_request_path_mints() {
     for connector in [

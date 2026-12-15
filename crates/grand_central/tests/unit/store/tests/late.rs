@@ -1,15 +1,11 @@
-//! A dispatch said behind the end its lease's dispatch deadline gave: what
-//! a file remembers of such a lease, for how long and how many, how a
-//! remembered lease is filed again, and each way it leaves what the file
-//! remembers.
+//! A late dispatch can refile a remembered lease. If one side of a pair stays in flight,
+//! a valid late dispatch can revive the expired side on file.
 
 use super::*;
 use crate::tracking::lease::{REMEMBERED, REMEMBERED_FOR};
 
-/// The gateway of these cases' leases.
 const GATEWAY: GatewayId = GatewayId(1);
 
-/// A single's dispatch on the pick's first target.
 const SENT: Dispatch = Dispatch {
     target_index: 0,
     side: Side::Single,
@@ -24,9 +20,7 @@ fn bed() -> (MemoryStore, WorkerId) {
     (store, a)
 }
 
-/// Files the leases `ids` of [`GATEWAY`] on `a` at `t0`, each with one
-/// second for its dispatch, and ends every one by the sweep: the instant
-/// of that sweep, two seconds behind `t0`.
+/// Returns the sweep time, two seconds after `t0`, past the one-second dispatch deadline.
 fn ended(
     store: &MemoryStore,
     a: WorkerId,
@@ -48,9 +42,6 @@ fn ended(
     end
 }
 
-/// The count's bound: of 4,097 leases the deadline ended, a dispatch that
-/// names the first meets no lease, and one that names the second files it
-/// again and books its worker.
 #[test]
 fn a_dispatch_behind_4097_ends_meets_no_lease_for_the_first_and_files_the_second_again() {
     let (store, a) = bed();
@@ -68,10 +59,6 @@ fn a_dispatch_behind_4097_ends_meets_no_lease_for_the_first_and_files_the_second
     assert_eq!(store.live(GATEWAY), 2);
 }
 
-/// The age's bound, by the instants the case hands the store: a dispatch
-/// one second inside the age files its lease again, and one at the age
-/// meets none. The lease filed again stands dispatched at the instant its
-/// dispatch was read.
 #[test]
 fn a_dispatch_one_second_inside_the_age_files_its_lease_again_and_one_at_the_age_meets_none() {
     let (store, a) = bed();
@@ -86,16 +73,12 @@ fn a_dispatch_one_second_inside_the_age_files_its_lease_again_and_one_at_the_age
     let filed = store.get(GATEWAY, LeaseId(1)).expect("on file again");
     assert_eq!(filed.state, LeaseState::Dispatched { at: inside });
     assert_eq!(in_flight(&store), [(a, 1)]);
-    // From there it is a lease on file: its end gives the count back, and
-    // a dispatch behind that end names nothing the file remembers.
     assert!(store.completed(GATEWAY, LeaseId(1), &done(Side::Single)));
     assert_eq!(in_flight(&store), [(a, 0)]);
     assert!(!store.dispatched(GATEWAY, LeaseId(1), SENT, inside));
 }
 
-/// A dispatch that names no target of the pick files no lease again. Its
-/// teller would tell nothing of it, so the file writes nothing either: the
-/// lease stays remembered for a dispatch that names a target.
+/// An invalid index would give no notice for this late dispatch, so the lease stays remembered.
 #[test]
 fn a_late_dispatch_that_names_no_target_of_the_pick_files_nothing() {
     let (store, a) = bed();
@@ -111,8 +94,7 @@ fn a_late_dispatch_that_names_no_target_of_the_pick_files_nothing() {
     assert_eq!(in_flight(&store), [(a, 1)]);
 }
 
-/// No timer runs for the age: the sweep that ends due leases is asked for
-/// a file at its first remembered lease's age, and lets the aged ones go.
+/// The deadline sweep also handles retention. There is no separate timer.
 #[test]
 fn the_sweep_is_asked_at_the_first_remembered_leases_age_and_lets_the_aged_go() {
     let (store, a) = bed();
@@ -128,9 +110,7 @@ fn the_sweep_is_asked_at_the_first_remembered_leases_age_and_lets_the_aged_go() 
     assert_eq!(store.remembered(), (0, 0), "the sweep let them go");
 }
 
-/// A release, a release of one side and a completion that name a
-/// remembered lease find none, as they did, and the file remembers the
-/// lease no more: no send of it will come.
+/// For a remembered single no longer on file, release or completion rules out a later send.
 #[test]
 fn a_release_or_an_end_that_names_a_remembered_lease_finds_none_and_the_file_forgets_it() {
     let (store, a) = bed();
@@ -147,8 +127,7 @@ fn a_release_or_an_end_that_names_a_remembered_lease_finds_none_and_the_file_for
     assert_eq!(in_flight(&store), [(a, 1)]);
 }
 
-/// A gateway that is let go takes what the files remember of it, and of no
-/// other gateway. So does the restore of a gateway's own pages.
+/// Dropping a gateway or calling `restore` for it leaves other gateways' remembered leases intact.
 #[test]
 fn a_gateway_that_is_let_go_or_restored_takes_what_the_file_remembers_of_it() {
     let (store, a) = bed();
@@ -169,8 +148,7 @@ fn a_gateway_that_is_let_go_or_restored_takes_what_the_file_remembers_of_it() {
     assert!(store.dispatched(stays, LeaseId(1), SENT, end));
 }
 
-/// A file emptied remembers nothing: a standby's restore takes every lease
-/// off its files, and what the files remembered with them.
+/// A successful standby checkpoint restore clears remembered leases across gateways.
 #[test]
 fn a_file_emptied_by_a_restore_remembers_nothing() {
     let (store, a) = bed();
@@ -183,8 +161,6 @@ fn a_file_emptied_by_a_restore_remembers_nothing() {
     assert!(!store.dispatched(GATEWAY, LeaseId(1), SENT, end));
 }
 
-/// A record filed under a key the file remembers a lease under replaces
-/// that lease: behind the new record's end a dispatch names nothing.
 #[test]
 fn a_record_filed_under_a_remembered_key_replaces_what_the_file_remembers() {
     let (store, a) = bed();
@@ -199,9 +175,6 @@ fn a_record_filed_under_a_remembered_key_replaces_what_the_file_remembers() {
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// What a frame's late dispatch tells: the lease as its deadline's end left
-/// it, with the dispatch, once. A release and a completion that name a
-/// remembered lease tell nothing.
 #[test]
 fn a_late_dispatch_is_told_with_the_lease_as_its_deadlines_end_left_it() {
     let (store, a) = bed();
@@ -223,29 +196,21 @@ fn a_late_dispatch_is_told_with_the_lease_as_its_deadlines_end_left_it() {
         (LeaseId(1), left)
     );
     assert_eq!(in_flight(&store), [(a, 1)]);
-    // Its end is a lease's end, told once.
     let ended = Said::Completed(done(Side::Single));
     store.hand(&hand, LeaseId(1), ended);
     assert_eq!(told_ids(), [(1, ended)]);
     assert_eq!(in_flight(&store), [(a, 0)]);
-    // A word that names a remembered lease, and no send: nothing is told.
     store.hand(&hand, LeaseId(2), GONE);
     store.hand(&hand, LeaseId(3), ended);
     assert!(told_ids().is_empty());
     assert_eq!(store.remembered().0, 0);
-    // A dispatch said behind such a word meets no lease.
     store.hand(&hand, LeaseId(2), late);
     store.hand(&hand, LeaseId(3), late);
     assert!(told_ids().is_empty());
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
-/// A key can name a lease on file and one the file remembers: the store
-/// minted an id another door had filed before. A dispatch the lease on
-/// file takes nothing of files nothing over it. The lease on file stands
-/// as it stood, and the other stays remembered: the end of the lease on
-/// file asks the file nothing, and a dispatch said behind that end files
-/// the remembered lease again.
+/// Completing the newly minted single leaves the remembered lease with the same ID recoverable.
 #[test]
 fn a_dispatch_a_lease_on_file_took_nothing_of_files_no_remembered_lease_over_it() {
     let (store, a) = bed();
@@ -263,19 +228,16 @@ fn a_dispatch_a_lease_on_file_took_nothing_of_files_no_remembered_lease_over_it(
     let hand = Hand::new(GATEWAY);
     let sent = Said::Dispatched(SENT, end);
     store.hand(&hand, LeaseId(id), sent);
-    // The second dispatch moves nothing of the lease on file.
     store.hand(&hand, LeaseId(id), sent);
     assert_eq!(store.remembered(), (1, 1), "nothing is filed over it");
     let filed = store.get(GATEWAY, LeaseId(id)).expect("on file");
     assert_eq!(filed.state, LeaseState::Dispatched { at: end });
     assert_eq!(filed.request, record.request, "the minted lease's record");
     assert_eq!(in_flight(&store), [(a, 1)]);
-    // The lease on file ends: the other stays remembered.
     store.hand(&hand, LeaseId(id), Said::Completed(done(Side::Single)));
     assert!(store.get(GATEWAY, LeaseId(id)).is_none());
     assert_eq!(store.remembered(), (1, 1));
     assert_eq!(in_flight(&store), [(a, 0)]);
-    // A dispatch said behind that end files the remembered lease again.
     store.hand(&hand, LeaseId(id), sent);
     let filed = store.get(GATEWAY, LeaseId(id)).expect("filed again");
     assert_eq!(filed.state, LeaseState::Dispatched { at: end });
@@ -283,10 +245,7 @@ fn a_dispatch_a_lease_on_file_took_nothing_of_files_no_remembered_lease_over_it(
     assert_eq!(in_flight(&store), [(a, 1)]);
 }
 
-/// A pair the deadline took whole, each side waiting, is filed again by its
-/// prefill's dispatch: both sides book their workers again, the prefill
-/// stands dispatched and the decode side issued, under a deadline of its
-/// own. A decode said first meets no lease.
+/// To refile two waiting sides, prefill must dispatch first. Decode gets a fresh deadline.
 #[test]
 fn a_pair_the_deadline_took_whole_is_filed_again_by_its_prefills_dispatch() {
     let store = hosted(MemoryStore::new());
@@ -311,7 +270,6 @@ fn a_pair_the_deadline_took_whole_is_filed_again_by_its_prefills_dispatch() {
     let decode = sides.decode.expect("its decode side beside it");
     assert_eq!(decode.state, LeaseState::ISSUED);
 
-    // From there it is a pair on file.
     assert!(store.dispatched(GATEWAY, id, on(Side::Decode, 0), end));
     assert!(store.completed(GATEWAY, id, &done(Side::Prefill)));
     assert!(store.completed(GATEWAY, id, &done(Side::Decode)));
@@ -319,8 +277,7 @@ fn a_pair_the_deadline_took_whole_is_filed_again_by_its_prefills_dispatch() {
     assert_eq!((store.live(GATEWAY), store.remembered().0), (0, 0));
 }
 
-/// A decode side that stood chosen stands chosen in the pair filed again:
-/// it books nothing until a dispatch names it.
+/// Refiling preserves the choice without booking the decode worker.
 #[test]
 fn a_chosen_decode_stands_chosen_in_a_pair_filed_again() {
     let store = hosted(MemoryStore::new());
@@ -339,12 +296,7 @@ fn a_chosen_decode_stands_chosen_in_a_pair_filed_again() {
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
 }
 
-/// A pair filed again says its first decision's word of the canary: the
-/// deadline's end keeps the word with the pair it takes off the file, so
-/// the decode call behind a late dispatch follows the pair as it would
-/// have inside the deadline. A pair its canary left says none. That
-/// decision's word of its prefill's row is kept the same way, so the call
-/// behind a late dispatch is held to the row the pair was decided on.
+/// The later decode call must honor the original canary decision and prefill row.
 #[cfg(feature = "controller")]
 #[test]
 fn a_pair_filed_again_says_its_first_decisions_word_of_the_canary() {
@@ -370,13 +322,7 @@ fn a_pair_filed_again_says_its_first_decisions_word_of_the_canary() {
     assert_eq!([says(taken), says(left)], [Ok((true, 7)), Ok((false, 0))]);
 }
 
-/// A pair one side of which had ended leaves the file at the deadline's end
-/// of its other side, and is remembered. A decode issued with its prefill
-/// and ended by its own deadline behind that prefill's end is filed again
-/// by its own late dispatch. So is the prefill of a pair whose decode side
-/// its host had released alone. Each books its worker again, and the side
-/// that had ended stands as it ended. A dispatch on that side files
-/// nothing, and the lease stays remembered.
+/// A dispatch for a remembered pair's already completed or released side must not prevent recovery.
 #[test]
 fn a_pair_one_side_of_which_had_ended_is_filed_again_by_the_side_that_waited() {
     let store = hosted(MemoryStore::new());
@@ -390,8 +336,7 @@ fn a_pair_one_side_of_which_had_ended_is_filed_again_by_the_side_that_waited() {
     assert!(store.completed(GATEWAY, sent, &done(Side::Prefill)));
     let gone = ReleaseReason::ClientGone;
     assert!(store.released(GATEWAY, given_up, Some(Side::Decode), gone));
-    // The first pass ends the prefill that waited, and starts the deadline
-    // of the decode whose prefill ended. The pass behind ends that decode.
+    // The first sweep starts the decode's own deadline once its prefill has ended.
     let first = t0 + Duration::from_secs(2);
     let ended = store.expire(first);
     assert_eq!(ended.len(), 1, "the prefill whose decode was given up");
@@ -405,7 +350,6 @@ fn a_pair_one_side_of_which_had_ended_is_filed_again_by_the_side_that_waited() {
     assert_eq!((store.live(GATEWAY), store.remembered()), (0, (2, 2)));
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 
-    // The side that had ended takes no dispatch: nothing is filed.
     assert!(!store.dispatched(GATEWAY, sent, on(Side::Prefill, 0), second));
     assert!(!store.dispatched(GATEWAY, given_up, on(Side::Decode, 0), second));
     assert_eq!(booked(&store, &[p, d]), [0, 0], "nothing is booked");
@@ -425,18 +369,13 @@ fn a_pair_one_side_of_which_had_ended_is_filed_again_by_the_side_that_waited() {
     let decode = sides.decode.map(|decode| decode.state);
     assert_eq!(decode, Some(LeaseState::Released(gone)));
 
-    // From there each is a pair on file: its one side in flight ends it.
     assert!(store.completed(GATEWAY, sent, &done(Side::Decode)));
     assert!(store.completed(GATEWAY, given_up, &done(Side::Prefill)));
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
     assert_eq!((store.live(GATEWAY), store.remembered().0), (0, 0));
 }
 
-/// A decode a call issued, which its deadline ended behind its prefill's
-/// end, is filed again by its own late dispatch at a target of its own
-/// pick. The call's side holds one target where the pair's first pick
-/// holds two. A dispatch at the second index names no target of the side:
-/// it files nothing, and the lease stays remembered.
+/// Index 1 exists in the original pair, but the decode call supplied just one target.
 #[test]
 fn a_decodes_late_dispatch_names_a_target_of_the_decodes_own_pick() {
     let store = hosted(MemoryStore::new());
@@ -461,10 +400,6 @@ fn a_decodes_late_dispatch_names_a_target_of_the_decodes_own_pick() {
     assert_eq!(booked(&store, &[p, d, e]), [0, 0, 0]);
 }
 
-/// What a frame's late dispatch tells of a decode behind its prefill's end:
-/// the pair as the decode's deadline left it, its prefill completed and its
-/// decode released as abandoned, with the dispatch, once. Its end is a
-/// side's end, told once.
 #[test]
 fn a_decodes_late_dispatch_is_told_with_the_pair_as_its_deadlines_end_left_it() {
     let store = hosted(MemoryStore::new());
@@ -500,8 +435,7 @@ fn a_decodes_late_dispatch_is_told_with_the_pair_as_its_deadlines_end_left_it() 
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 }
 
-/// A store under term 1 with the cases' host, a prefill worker and a decode
-/// worker.
+/// Term 1 with the test host and two ready workers for prefill and decode.
 fn pair_bed() -> (MemoryStore, WorkerId, WorkerId) {
     let store = hosted(MemoryStore::new());
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
@@ -509,12 +443,8 @@ fn pair_bed() -> (MemoryStore, WorkerId, WorkerId) {
     (store, p, d)
 }
 
-/// Files two pairs of [`GATEWAY`] on `p` and `d`, and lets the deadline end
-/// a side of each while its other side is in flight: `called`, whose decode
-/// a call issued while its prefill is held, and `first`, whose decode was
-/// sent first. Their ids in that order, and the instant of the pass. Each
-/// lease stands on file by its side in flight, the side that waited gave
-/// its count back, and the file remembers both.
+/// Returns the IDs of two live, remembered pairs and the sweep time. In `called` the decode
+/// from a call expired with prefill in flight. In `first` prefill expired with decode in flight.
 fn ended_beside_a_side_in_flight(
     store: &MemoryStore,
     p: WorkerId,
@@ -536,13 +466,7 @@ fn ended_beside_a_side_in_flight(
     (called, first, end)
 }
 
-/// A pair with a side in flight at the deadline's end of its other side
-/// stays on file by that side, and the file remembers it too. The late
-/// dispatch of the side the deadline ended takes that side up again on
-/// file: it books its worker and stands dispatched, and the file remembers
-/// the lease no more. Both shapes: a decode a call issued while its prefill
-/// is held, and a prefill whose decode was sent first. A second dispatch of
-/// the side in flight moves nothing, and the lease stays remembered.
+/// Repeating the in-flight dispatch must leave the expired side recoverable.
 #[test]
 fn a_side_the_deadline_ends_beside_one_in_flight_is_taken_up_again_on_file() {
     let (store, p, d) = pair_bed();
@@ -564,7 +488,6 @@ fn a_side_the_deadline_ends_beside_one_in_flight_is_taken_up_again_on_file() {
     let sides = store.sides(GATEWAY, first).expect("on file");
     assert_eq!(sides.record.state, sent);
 
-    // From there each is a pair on file with both sides in flight.
     for id in [called, first] {
         assert!(store.completed(GATEWAY, id, &done(Side::Prefill)));
         assert!(store.completed(GATEWAY, id, &done(Side::Decode)));
@@ -573,10 +496,7 @@ fn a_side_the_deadline_ends_beside_one_in_flight_is_taken_up_again_on_file() {
     assert_eq!((store.live(GATEWAY), store.remembered().0), (0, 0));
 }
 
-/// Where the side in flight ends first, the lease leaves the file, and the
-/// file remembers it as it left: the side the deadline ended reads issued,
-/// and the other as it ended. The late dispatch then files the lease again
-/// on that one side, as it files any pair one side of which had ended.
+/// The file remembers the live side's completion or client release and the expired side as issued.
 #[test]
 fn a_side_the_deadline_ended_is_filed_again_behind_the_end_of_the_side_in_flight() {
     let (store, p, d) = pair_bed();
@@ -602,9 +522,7 @@ fn a_side_the_deadline_ended_is_filed_again_behind_the_end_of_the_side_in_flight
     assert_eq!((store.live(GATEWAY), store.remembered().0), (0, 0));
 }
 
-/// A completion or a release that names the side the deadline ended says no
-/// send of it will come: the file remembers the lease no more. A later
-/// dispatch of that side writes nothing, on file and behind the lease's end.
+/// Completing or releasing the expired side rules out revival even after the live side ends.
 #[test]
 fn a_word_on_the_side_the_deadline_ended_ends_what_the_file_remembers_of_it() {
     let (store, p, d) = pair_bed();
@@ -626,11 +544,7 @@ fn a_word_on_the_side_the_deadline_ended_ends_what_the_file_remembers_of_it() {
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 }
 
-/// A lease that leaves the file whole takes no late dispatch: what the file
-/// kept of it still reads a side in flight, and it leaves at the dispatch
-/// that names it. So a release that names no side ends the lease. A side in
-/// flight its gateway releases as abandoned takes the lease off the file
-/// too, and the file remembers no pair with such a side.
+/// After whole release, late dispatch discards a pair still remembered with a side in flight.
 #[test]
 fn a_lease_that_leaves_whole_or_by_an_abandoned_side_takes_no_late_dispatch() {
     let (store, p, d) = pair_bed();
@@ -648,10 +562,7 @@ fn a_lease_that_leaves_whole_or_by_an_abandoned_side_takes_no_late_dispatch() {
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 }
 
-/// The side the deadline ended is taken up at a target of its own pick and
-/// inside its age. A dispatch at an index the side's pick holds no target
-/// at writes nothing, and the lease stays remembered. A dispatch at the age
-/// writes nothing either: the side stays ended on file.
+/// Finding a live lease can return true even when the index or age prevents rebooking.
 #[test]
 fn a_side_is_taken_up_at_a_target_of_its_own_pick_and_inside_its_age() {
     let (store, p, d) = pair_bed();
@@ -670,17 +581,12 @@ fn a_side_is_taken_up_at_a_target_of_its_own_pick_and_inside_its_age() {
     assert_eq!(sides.record.state, left);
 }
 
-/// A lease on file that bears no mark takes up nothing, whatever the file
-/// remembers under its key: the store minted an id another door had filed
-/// before. The remembered pair's decode waited behind its prefill's end.
-/// The pair on file holds a decode its gateway released as abandoned beside
-/// its prefill in flight: a dispatch on that decode moves and books nothing.
+/// Reusing an ID cannot give a gateway-abandoned decode the mark required for deadline recovery.
 #[cfg(feature = "controller")]
 #[test]
 fn a_side_of_a_lease_on_file_that_bears_no_mark_is_not_taken_up() {
     let (store, p, d) = pair_bed();
     let t0 = Instant::now();
-    // The id of the store's first mint under its term, filed by hand first.
     let id = LeaseId(1 << 32 | 1);
     issue_pair(&store, pair(id.0, p, &[d], t0)).expect("the key is free");
     assert!(store.dispatched(GATEWAY, id, on(Side::Prefill, 0), t0));
@@ -707,11 +613,6 @@ fn a_side_of_a_lease_on_file_that_bears_no_mark_is_not_taken_up() {
     assert_eq!(decode.map(|decode| decode.state), Some(left));
 }
 
-/// What a frame's late dispatch tells of a side taken up again on file: the
-/// lease as it stood, that side released as abandoned and the other in
-/// flight, with the dispatch, once. A second dispatch of the side in flight
-/// takes up nothing and tells nothing: the other side stays ended, and the
-/// lease stays remembered.
 #[test]
 fn a_frames_late_dispatch_of_a_side_taken_up_is_told_with_the_lease_as_it_stood() {
     let (store, p, d) = pair_bed();
@@ -751,12 +652,7 @@ fn a_frames_late_dispatch_of_a_side_taken_up_is_told_with_the_lease_as_it_stood(
     assert_eq!((store.live(GATEWAY), store.remembered().0), (2, 0));
 }
 
-/// A decode a call issued, taken up again on file, stands as any side a
-/// call issued: a release that ends it tells the release of the chosen side
-/// that call replaced too, alone. A release that names the side while it
-/// stands ended tells no chosen side, and a dispatch behind it writes
-/// nothing. Filed again behind its prefill's end the side is a plain issued
-/// side: its release tells no chosen side.
+/// Only revival on file preserves the call's replaced choice for a separate release notice.
 #[cfg(feature = "controller")]
 #[test]
 fn a_calls_decode_taken_up_again_keeps_the_chosen_side_the_call_replaced() {
@@ -801,10 +697,7 @@ fn a_calls_decode_taken_up_again_keeps_the_chosen_side_the_call_replaced() {
     assert_eq!(booked(&store, &[p, d]), [2, 0]);
 }
 
-/// A pair a side of which its host released as abandoned is not remembered
-/// behind the deadline's end of its other side: a prefill whose decode was
-/// released so, and a decode whose prefill was. A lease filed again is told
-/// by that state: each side that reads so is told its issue again.
+/// A prior host abandonment rules out refiling, which would report that side as issued again.
 #[test]
 fn a_pair_with_a_side_its_host_released_as_abandoned_is_not_remembered() {
     let store = hosted(MemoryStore::new());
@@ -817,8 +710,6 @@ fn a_pair_with_a_side_its_host_released_as_abandoned_is_not_remembered() {
     let abandoned = ReleaseReason::Abandoned;
     assert!(store.released(GATEWAY, no_decode, Some(Side::Decode), abandoned));
     assert!(store.released(GATEWAY, no_prefill, Some(Side::Prefill), abandoned));
-    // The first pass ends the prefill that waited, and starts the deadline
-    // of the decode whose prefill ended. The pass behind ends that decode.
     let first = t0 + Duration::from_secs(2);
     assert_eq!(store.expire(first).len(), 1, "the prefill that waited");
     let second = first + DISPATCH_TTL;
@@ -829,17 +720,14 @@ fn a_pair_with_a_side_its_host_released_as_abandoned_is_not_remembered() {
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 }
 
-/// A lease a file remembers through a rise of the store's term is found in
-/// that file: the rise keeps the table of a term a remembered lease is of,
-/// as it keeps a filed lease's.
+/// A remembered lease keeps its term's table just as a live lease does.
 #[test]
 fn a_lease_remembered_through_a_rise_of_the_term_is_found_in_its_file() {
     let store = hosted(MemoryStore::new()).with_decision_slots(3);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     let t0 = Instant::now();
-    // The third decider claims the first block of term 1: its file is
-    // none the block's number names by itself.
+    // Slot 2 claims the first block so the block number alone cannot identify its file.
     let before = {
         let _acting = DecisionSlot::new(2).enter();
         let record = LeaseRecord {
