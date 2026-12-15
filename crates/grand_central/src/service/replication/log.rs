@@ -112,8 +112,12 @@ struct Kept {
     #[cfg(feature = "controller")]
     since: u64,
     /// Last copy or policy since limits first applied, even if removed before sampling.
+    /// The policy that removes the limits counts once; a later unlimited one does not.
     #[cfg(feature = "controller")]
     spending: Option<u64>,
+    /// Whether the latest policy has limits.
+    #[cfg(feature = "controller")]
+    limited: bool,
 }
 
 impl Kept {
@@ -125,6 +129,8 @@ impl Kept {
             since: 0,
             #[cfg(feature = "controller")]
             spending: None,
+            #[cfg(feature = "controller")]
+            limited: false,
         }
     }
 
@@ -161,8 +167,14 @@ impl Kept {
     #[cfg(feature = "controller")]
     fn record_spending(&mut self, entry: &Entry, limited: impl FnOnce(u64) -> bool) {
         let counts = match entry.event {
-            Event::RateLimits { .. } => true,
-            Event::Generation { generation } => self.spending.is_some() || limited(generation),
+            Event::RateLimits { .. } => {
+                self.limited = true;
+                true
+            }
+            Event::Generation { generation } => {
+                let before = mem::replace(&mut self.limited, limited(generation));
+                before || self.limited
+            }
             _ => false,
         };
         if counts {
@@ -188,6 +200,7 @@ impl Kept {
         {
             self.since = at.seq;
             self.spending = None;
+            self.limited = false;
         }
     }
 }

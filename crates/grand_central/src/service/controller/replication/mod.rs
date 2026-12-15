@@ -1672,13 +1672,16 @@ impl Feed {
         } else {
             None
         };
-        // A limit's entry goes out with its copy: one sent bare would credit a hand-off.
+        // A policy's entry and a limit's entry go out with the sample that
+        // counts them: sent bare, they would credit a hand-off.
         if self.rate_limit_copies
             && samples.is_none()
-            && self
-                .entries
-                .iter()
-                .any(|entry| matches!(entry.event, Written::RateLimits { .. }))
+            && self.entries.iter().any(|entry| {
+                matches!(
+                    entry.event,
+                    Written::Generation { .. } | Written::RateLimits { .. }
+                )
+            })
         {
             return self.idle_until(now + RECHECK);
         }

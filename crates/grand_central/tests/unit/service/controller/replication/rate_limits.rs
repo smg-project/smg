@@ -482,6 +482,30 @@ fn a_join_between_sampling_and_replay_needs_no_snapshot() {
 }
 
 #[test]
+fn a_new_policys_entry_waits_for_a_sample_released_after_the_look_sampled() {
+    let leader = Leader::leading();
+    let documents = policies(&leader.store);
+    documents
+        .apply(PLAIN.into(), Format::Yaml)
+        .expect("a policy with no limit");
+    let source = leader.replication().telling(Arc::clone(&documents));
+    let mut feed = follows_from(&source, &leader, START, true);
+    let _ = feed.look(leader.at);
+    documents
+        .apply(POLICY.into(), Format::Yaml)
+        .expect("the first limits");
+    source.release_old_samples();
+    assert!(source.samples.lock().is_none());
+    let placed = feed.place;
+    let step = feed.replay(leader.at, leader.at + BEAT, || leader.at);
+    assert!(
+        matches!(step, Step::Idle),
+        "the generation goes out with its counts: {step:?}"
+    );
+    assert_eq!(feed.place, placed);
+}
+
+#[test]
 fn the_snapshot_and_the_next_policy_each_carry_their_own_spending() {
     let leader = Leader::leading();
     let source = source(&leader);

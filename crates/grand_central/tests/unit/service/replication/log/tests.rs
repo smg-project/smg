@@ -597,6 +597,12 @@ fn a_limited_policy_and_its_replacement_count_even_if_no_sample_reached_the_log(
         let replaced = boundary.map(|_| log.head().seq);
         status(&log, 3);
         assert_eq!(log.spending_through(), replaced);
+        log.generation(None, 3);
+        assert_eq!(
+            log.spending_through(),
+            replaced,
+            "a later policy owes no copy"
+        );
         log.restart(at(1, 2)).expect("a new history");
         assert_eq!(log.spending_through(), None);
         log.term_rose(3);

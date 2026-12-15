@@ -55,7 +55,7 @@ async fn a_killed_leaders_exhausted_tenant_stays_limited_on_its_successor() {
         let lease = folder.path().join("lease");
         let spec = folder.path().join("policy.yaml");
         std::fs::write(&spec, LIMITED).expect("the policy");
-        let (mut leader, port) = first_of_the_pair(&lease, &flags(&spec));
+        let (mut leader, port) = first_under(slower(), &lease, &flags(&spec));
         let mut gateway = session_at(&leader).await.expect("the first replica leads");
         let term = gateway.term_floor();
         let mut door = GrandCentralClient::connect(format!("http://{}", leader.control))
@@ -69,7 +69,7 @@ async fn a_killed_leaders_exhausted_tenant_stays_limited_on_its_successor() {
             "fleet-standby",
             (STANDBY, port),
             Lease::File(&lease),
-            ElectionSettings::default(),
+            slower(),
             &flags(&spec),
         )
         .expect("the standby starts");
@@ -88,7 +88,7 @@ async fn a_killed_leaders_exhausted_tenant_stays_limited_on_its_successor() {
         leader.kill().expect("the kill");
         leader.exited().expect("the leader is gone");
 
-        let mut promoted = session_behind_a_kill(&standby, ElectionSettings::default())
+        let mut promoted = session_behind_a_kill(&standby, slower())
             .await
             .expect("the standby leads");
         assert!(promoted.term_floor() > term);
