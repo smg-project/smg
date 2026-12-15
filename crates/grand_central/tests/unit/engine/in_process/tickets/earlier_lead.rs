@@ -2,7 +2,10 @@
 //! next lead: one its gateway asks again keeps its place, and one nobody
 //! asks again stands ahead of no request that did nor fills the hold.
 
-use super::*;
+use super::{
+    aged::{ageing, entry, AGE},
+    *,
+};
 
 const NORTH: GatewayId = GatewayId(7);
 const SOUTH: GatewayId = GatewayId(8);
@@ -70,9 +73,53 @@ fn a_hold_an_earlier_lead_filled_takes_the_next_leads_arrivals() {
     for seed in 1..=3 {
         held(tickets.admit(&under(1, NORTH, seed), spec.pool(), &spec, now));
     }
+    let fourth = tickets.admit(&under(1, NORTH, 0), spec.pool(), &spec, now);
+    assert!(
+        matches!(fourth, Admitted::Full { .. }),
+        "the hold is full before the take: {fourth:?}"
+    );
     assert!(tickets.lead_taken(&spec, now));
 
     for seed in 4..=6 {
         held(tickets.admit(&under(3, SOUTH, seed), spec.pool(), &spec, now));
     }
+}
+
+/// The take drops the ticket whole: its request, asked again, is a new arrival to the limits'
+/// step, which charges it as it charges any request whose ticket is not on file.
+#[test]
+fn a_ticket_of_an_earlier_lead_is_not_on_file_after_the_take() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    assert!(tickets.own_for(id, NORTH, ADMISSION, MODEL, 1));
+    assert!(tickets.lead_taken(&spec, now));
+
+    assert!(tickets.waiter(id).is_none());
+    assert!(!tickets.own_for(id, NORTH, ADMISSION, MODEL, 1));
+    assert_eq!(tickets.held_blocks(id, NORTH, MODEL), None);
+}
+
+/// A dropped ticket's end is counted where its request ends, not by the take.
+#[test]
+fn a_take_of_the_lead_counts_no_end_of_the_tickets_it_drops() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    assert!(tickets.lead_taken(&spec, now));
+
+    assert!(ended(spec.pool()).is_empty());
+}
+
+/// A starved ticket the drain grants when the ticket ahead of it leaves is dropped too, and
+/// counts nothing either.
+#[test]
+fn a_take_of_the_lead_counts_no_end_of_a_starved_ticket_it_grants_on_the_way() {
+    let spec = ageing(&[entry((-100, -100), 500)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    for seed in 1..=2 {
+        held(tickets.admit(&under(1, NORTH, seed), spec.pool(), &spec, now));
+    }
+    spec.pool().free.set(1);
+
+    assert!(tickets.lead_taken(&spec, now + AGE));
+    assert!(ended(spec.pool()).is_empty());
 }

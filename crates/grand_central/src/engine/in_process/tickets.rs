@@ -1995,18 +1995,22 @@ impl File {
         self.tickets.iter().filter_map(theirs).collect()
     }
 
-    /// Removes each ticket of `gone` as given up ([`TicketEnd::Client`]): a booked turn is
-    /// released, and each order a ticket left is woken.
+    /// Removes each ticket of `gone` as given up: a booked turn is released, and each order a
+    /// ticket left is woken. The end counts as [`TicketEnd::Client`] if `counted`.
     #[cfg(any(test, feature = "controller"))]
     fn leave_as_given_up<'a, R: Rooms>(
         &mut self,
         gone: Vec<u64>,
+        counted: bool,
         rooms: &'a R,
         now: Instant,
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
         let mut deferred = Vec::new();
         for id in gone {
-            if let Some((ticket, emptied)) = self.leave(id) {
+            if let Some((mut ticket, emptied)) = self.leave(id) {
+                if !counted {
+                    ticket.counts = Counts::Nothing;
+                }
                 if let Some(seek) =
                     self.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now)
                 {
@@ -3245,7 +3249,7 @@ impl Tickets {
                 return false;
             }
             let gone = file.held_by(gateway);
-            let deferred = file.leave_as_given_up(gone, rooms, now);
+            let deferred = file.leave_as_given_up(gone, true, rooms, now);
             // The list goes last: a leaving ticket can give the next turn to another of the
             // gateway's tickets, which stays listed until it leaves too.
             file.turned.remove(&gateway);
@@ -3281,14 +3285,16 @@ impl Tickets {
             if replaced() {
                 return true;
             }
-            file.leave_as_given_up(gone, rooms, now)
+            file.leave_as_given_up(gone, true, rooms, now)
         };
         self.seek_all(deferred, now);
         true
     }
 
-    /// A take of the lead: every ticket on file leaves as given up, as a replica that never led
-    /// holds none; one asked again keeps its number ([`Self::admit`]). `false` as [`Self::let_go`].
+    /// A take of the lead: every ticket on file leaves, as a replica that never led holds none,
+    /// and counts nothing: its end is counted where its request ends. A request asked again
+    /// keeps its number ([`Self::admit`]) and is a new arrival to the rest of the decision,
+    /// charged as any request whose ticket is not on file. `false` as [`Self::let_go`].
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn lead_taken(&self, rooms: &impl Rooms, now: Instant) -> bool {
         let deferred = {
@@ -3297,7 +3303,7 @@ impl Tickets {
                 return false;
             }
             let earlier = file.tickets.keys().copied().collect();
-            file.leave_as_given_up(earlier, rooms, now)
+            file.leave_as_given_up(earlier, false, rooms, now)
         };
         self.seek_all(deferred, now);
         true
