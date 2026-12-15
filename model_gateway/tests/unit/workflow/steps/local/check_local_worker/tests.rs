@@ -1312,10 +1312,41 @@ fn tool_flag(tool: &str) -> Names {
     }
 }
 
-/// The warning on a gRPC worker's registration of `card` under `flags`.
+/// A worker at `url` that serves `card` over `connection_mode`.
+fn worker_of(url: &str, card: &ModelCard, connection_mode: ConnectionMode) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(card.clone())
+            .connection_mode(connection_mode)
+            .build(),
+    )
+}
+
+/// The warning on the registration of a gRPC worker of `card` under `flags`, alone in its model.
 fn plain_table_warning(card: &ModelCard, flags: &Names) -> Option<String> {
-    let table = symphony_table_of(card, ConnectionMode::Grpc, flags, &[]);
-    plain_reads_a_deepseek_v4_1_card(card, flags, table)
+    let joining = [worker_of("grpc://b:1", card, ConnectionMode::Grpc)];
+    plain_reads_a_deepseek_v4_1_model(&card.id, &joining, flags, &[])
+}
+
+/// `card` with a tool-parser label naming the DeepSeek-V4.1 table.
+fn labeled(card: &ModelCard) -> ModelCard {
+    let mut labeled = card.clone();
+    labeled.tool_parser = Some("deepseek_v4.1".to_string());
+    labeled
+}
+
+/// A worker's URL and the card it serves.
+type UrlAndCard<'a> = (&'a str, &'a ModelCard);
+
+/// A registry holding a gRPC worker of each `(url, card)`.
+fn registry_of(workers: &[UrlAndCard<'_>]) -> WorkerRegistry {
+    let registry = WorkerRegistry::new();
+    for (url, card) in workers {
+        registry
+            .register(worker_of(url, card, ConnectionMode::Grpc))
+            .expect("register");
+    }
+    registry
 }
 
 /// A DeepSeek-V4.1 card marks no table, so it reads with the table its name and the flags pick.
@@ -1335,26 +1366,123 @@ fn a_deepseek_v4_1_card_reads_with_the_table_its_name_and_the_flags_pick() {
 }
 
 /// A gRPC or ZMQ worker of a DeepSeek-V4.1 card under a name the gateway does not list, with no
-/// parser name, is warned about by name; an HTTP worker, whose output the gateway does not read,
-/// is not.
+/// parser name, is warned about by name, the labels named before the flags; an HTTP worker, whose
+/// output the gateway does not read, is not.
 #[test]
 fn a_deepseek_v4_1_card_read_as_plain_text_is_warned_about_at_registration() {
     for card in deepseek_v4_1_cards("my-model") {
         for connection_mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
-            let table = symphony_table_of(&card, connection_mode, &Names::default(), &[]);
-            let message = plain_reads_a_deepseek_v4_1_card(&card, &Names::default(), table);
+            let joining = [worker_of("grpc://b:1", &card, connection_mode)];
+            let message =
+                plain_reads_a_deepseek_v4_1_model(&card.id, &joining, &Names::default(), &[]);
             assert!(
-                message.is_some_and(|message| message.contains("'my-model'")
-                    && message.contains("plain text")
-                    && message.contains("'deepseek_v4.1'")),
-                "{connection_mode:?}"
+                message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("'my-model'")
+                        && message.contains("plain text")
+                        && message.contains("labels to 'deepseek_v4.1'")
+                        && message.contains("for every model the gateway serves")),
+                "{connection_mode:?}: {message:?}"
             );
         }
-        let table = symphony_table_of(&card, ConnectionMode::Http, &Names::default(), &[]);
+        let joining = [worker_of("http://b:1", &card, ConnectionMode::Http)];
         assert_eq!(
-            plain_reads_a_deepseek_v4_1_card(&card, &Names::default(), table),
+            plain_reads_a_deepseek_v4_1_model(&card.id, &joining, &Names::default(), &[]),
             None
         );
+    }
+}
+
+/// A registration reads its model's workers as requests will once it stands: a parser label on
+/// another worker of the model counts, one on the worker it replaces or on another model's worker
+/// does not, and a DeepSeek-V4.1 card on any worker of the model names the checkpoint.
+#[test]
+fn a_registration_is_warned_about_by_every_worker_of_its_model_once_it_stands() {
+    let [v4_1, _] = deepseek_v4_1_cards("my-model");
+    let provisional = ModelCard::new("my-model");
+    let labeled_here = labeled(&provisional);
+    let labeled_other = labeled(&ModelCard::new("other-model"));
+    let aliased = labeled(&ModelCard::new("other-model").with_alias("my-model"));
+    // The registered workers, the registering worker's card, and whether the model is warned of.
+    let rows: [(&[UrlAndCard<'_>], &ModelCard, bool); 7] = [
+        (&[], &v4_1, true),
+        (&[("grpc://a:1", &labeled_here)], &v4_1, false),
+        (&[("grpc://b:1", &labeled_here)], &v4_1, true),
+        (&[("grpc://a:1", &labeled_other)], &v4_1, true),
+        (&[("grpc://a:1", &aliased)], &v4_1, true),
+        (&[("grpc://a:1", &v4_1)], &provisional, true),
+        (&[("grpc://a:1", &provisional)], &provisional, false),
+    ];
+    for (row, (registered, card, warned)) in rows.into_iter().enumerate() {
+        let registry = registry_of(registered);
+        let joining = [worker_of("grpc://b:1", card, ConnectionMode::Grpc)];
+        let workers = workers_once_registered("my-model", &joining, &registry);
+        let warning =
+            plain_reads_a_deepseek_v4_1_model("my-model", &workers, &Names::default(), &[]);
+        assert_eq!(warning.is_some(), warned, "row {row}: {warning:?}");
+    }
+    assert_eq!(
+        registry_of(&[("grpc://a:1", &aliased)])
+            .get_by_model("my-model")
+            .len(),
+        1,
+        "the alias row reads another model's worker under the name"
+    );
+}
+
+/// An update warns where it makes the warning due, from the model's workers before it and once it
+/// stands: a refresh that first brings the DeepSeek-V4.1 card, or clearing the model's last parser
+/// label, warns; leaving the model as it was, or a label on another worker, does not.
+#[test]
+fn an_update_warns_where_it_first_makes_the_model_read_as_plain_text() {
+    let [v4_1, _] = deepseek_v4_1_cards("my-model");
+    let provisional = ModelCard::new("my-model");
+    let worker = |url: &str, card: &ModelCard| worker_of(url, card, ConnectionMode::Grpc);
+    // The workers before, the rebuilt worker, the workers once the update stands, and whether
+    // the model is warned of.
+    let rows: [(&[UrlAndCard<'_>], UrlAndCard<'_>, &[UrlAndCard<'_>], bool); 4] = [
+        (
+            &[("grpc://b:1", &provisional)],
+            ("grpc://b:1", &v4_1),
+            &[("grpc://b:1", &v4_1)],
+            true,
+        ),
+        (
+            &[("grpc://b:1", &v4_1)],
+            ("grpc://b:1", &v4_1),
+            &[("grpc://b:1", &v4_1)],
+            false,
+        ),
+        (
+            &[
+                ("grpc://a:1", &labeled(&v4_1)),
+                ("grpc://b:1", &labeled(&v4_1)),
+            ],
+            ("grpc://b:1", &v4_1),
+            &[("grpc://a:1", &labeled(&v4_1)), ("grpc://b:1", &v4_1)],
+            false,
+        ),
+        (
+            &[
+                ("grpc://a:1", &labeled(&provisional)),
+                ("grpc://b:1", &v4_1),
+            ],
+            ("grpc://a:1", &provisional),
+            &[("grpc://a:1", &provisional), ("grpc://b:1", &v4_1)],
+            true,
+        ),
+    ];
+    for (row, (before, (url, card), after, warned)) in rows.into_iter().enumerate() {
+        let before: Vec<Arc<dyn Worker>> =
+            before.iter().map(|(url, card)| worker(url, card)).collect();
+        let warning = plain_reads_a_deepseek_v4_1_model_after_update(
+            &before,
+            &[worker(url, card)],
+            &Names::default(),
+            &[],
+            &registry_of(after),
+        );
+        assert_eq!(warning.is_some(), warned, "row {row}: {warning:?}");
     }
 }
 

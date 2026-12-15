@@ -18,6 +18,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use crate::{
     admin::worker_service::{control_character_refusal, logged_strings},
+    config::RouterConfig,
     routers::{
         common::snapshot::WorkerRegistry,
         grpc::{
@@ -80,11 +81,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             &app_context.worker_registry,
         );
 
-        let flags = Names {
-            table: None,
-            tool: app_context.router_config.tool_call_parser.clone(),
-            reasoning: app_context.router_config.reasoning_parser.clone(),
-        };
+        let flags = parser_flags(&app_context.router_config);
         if let Some(message) = registry_reads_over_the_flags(
             &model_card,
             &config.url,
@@ -126,14 +123,17 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             message,
         })?;
 
-        let symphony_table =
-            symphony_table_of(&model_card, *connection_mode, &flags, &app_context.by_alias);
-        if let Some(message) = plain_reads_a_deepseek_v4_1_card(&model_card, &flags, symphony_table)
-        {
+        if let Some(message) = plain_reads_a_deepseek_v4_1_model(
+            &model_card.id,
+            &workers_once_registered(&model_card.id, workers, &app_context.worker_registry),
+            &flags,
+            &app_context.by_alias,
+        ) {
             warn!(model = %model_card.id, worker = %Endpoint::redacted_str(&config.url), "{message}");
         }
         // Publish the table's counters only after the worker is registered.
-        context.data.host_notes.symphony_table = symphony_table;
+        context.data.host_notes.symphony_table =
+            symphony_table_of(&model_card, *connection_mode, &flags, &app_context.by_alias);
 
         if mm_settings().processing.value == MmProcessingMode::Worker {
             warn_about_media_processing(workers, &app_context.worker_registry);
@@ -291,29 +291,100 @@ fn symphony_table_of(
     Some(table_label_read(&names, &card.id))
 }
 
-/// The warning for a DeepSeek-V4.1 card ([`is_deepseek_v4_1_card`]) that the plain table reads
-/// (`table`, as [`symphony_table_of`] resolved it) while no label or flag names a parser.
-fn plain_reads_a_deepseek_v4_1_card(
-    card: &ModelCard,
+/// The gateway's parser flags, which name a reader for every model.
+pub(super) fn parser_flags(router_config: &RouterConfig) -> Names {
+    Names {
+        table: None,
+        tool: router_config.tool_call_parser.clone(),
+        reasoning: router_config.reasoning_parser.clone(),
+    }
+}
+
+/// The workers requests read `model` with once `joining`, one worker's ranks, is registered: each
+/// rank takes the place of the registered worker at its address.
+fn workers_once_registered(
+    model: &str,
+    joining: &[Arc<dyn Worker>],
+    registry: &WorkerRegistry,
+) -> Vec<Arc<dyn Worker>> {
+    registry
+        .get_by_model(model)
+        .iter()
+        .filter(|registered| joining.iter().all(|rank| rank.url() != registered.url()))
+        .chain(joining)
+        .cloned()
+        .collect()
+}
+
+/// `worker`'s card of `model` under the model's own id. A worker that lists the id as an alias of
+/// another model gives way to the model's own workers when they register.
+fn own_card<'a>(worker: &'a dyn Worker, model: &str) -> Option<&'a ModelCard> {
+    worker
+        .metadata()
+        .spec
+        .models
+        .find(model)
+        .filter(|card| card.id == model)
+}
+
+/// The warning for `model` when `workers`, all of its workers, read it as plain text while a card
+/// of one the gateway reads names a DeepSeek-V4.1 checkpoint. Their labels count together, as
+/// requests read them (`ParserResolver::card_names_among`).
+fn plain_reads_a_deepseek_v4_1_model(
+    model: &str,
+    workers: &[Arc<dyn Worker>],
     flags: &Names,
-    table: Option<&str>,
+    by_alias: &[ByAlias],
 ) -> Option<String> {
-    if table != Some(Table::Plain.name())
-        || !labels_select_nothing(&card_names(card))
-        || !labels_select_nothing(flags)
-        || !is_deepseek_v4_1_card(&card.architectures, card.hf_model_type.as_deref())
+    let own: Vec<Arc<dyn Worker>> = workers
+        .iter()
+        .filter(|worker| own_card(worker.as_ref(), model).is_some())
+        .cloned()
+        .collect();
+    let names_the_checkpoint = own.iter().any(|worker| {
+        *worker.connection_mode() != ConnectionMode::Http
+            && own_card(worker.as_ref(), model).is_some_and(|card| {
+                is_deepseek_v4_1_card(&card.architectures, card.hf_model_type.as_deref())
+            })
+    });
+    if !names_the_checkpoint || !labels_select_nothing(flags) {
+        return None;
+    }
+    let names = ModelNames {
+        labels: ParserResolver::card_names_among(&own, model),
+        flags,
+        by_alias,
+    };
+    if !labels_select_nothing(&names.labels)
+        || table_label_read(&names, model) != Table::Plain.name()
     {
         return None;
     }
     Some(format!(
-        "model '{}' is a DeepSeek-V4.1 checkpoint served under a name the gateway does not list. \
-         Its output is read as plain text: no thinking and no tool calls are parsed. Serve it \
-         under a name listed for DeepSeek-V4.1 to read it with its own table. Or set \
-         --tool-call-parser and --reasoning-parser, or the worker's tool_parser and \
-         reasoning_parser labels, to '{}'.",
-        card.id,
-        Table::DeepSeekV4_1.name(),
+        "model '{model}' is a DeepSeek-V4.1 checkpoint read with the plain table: its thinking and \
+         tool calls arrive as plain text, unparsed. Serve it under a name listed for \
+         DeepSeek-V4.1, or set the worker's tool_parser and reasoning_parser labels to '{name}'. \
+         The gateway's --tool-call-parser and --reasoning-parser read it too, but name the table \
+         for every model the gateway serves.",
+        name = Table::DeepSeekV4_1.name(),
     ))
+}
+
+/// The warning of the model an update's rebuilt workers (`updated`) serve, said only where the
+/// update makes it due, as a refresh may where registration read no metadata: `before`, the
+/// model's workers as the update found them, owed none.
+pub(super) fn plain_reads_a_deepseek_v4_1_model_after_update(
+    before: &[Arc<dyn Worker>],
+    updated: &[Arc<dyn Worker>],
+    flags: &Names,
+    by_alias: &[ByAlias],
+    registry: &WorkerRegistry,
+) -> Option<String> {
+    let model = updated.first()?.models().into_iter().next()?.id;
+    if plain_reads_a_deepseek_v4_1_model(&model, before, flags, by_alias).is_some() {
+        return None;
+    }
+    plain_reads_a_deepseek_v4_1_model(&model, &registry.get_by_model(&model), flags, by_alias)
 }
 
 /// The gateway's flags read a model ahead of the registry for every

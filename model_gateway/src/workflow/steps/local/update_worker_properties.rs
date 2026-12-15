@@ -16,7 +16,10 @@ use smg_worker::{
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
-use super::check_local_worker::{validate_parser_overrides, warn_on_conflicting_parser_overrides};
+use super::check_local_worker::{
+    parser_flags, plain_reads_a_deepseek_v4_1_model_after_update, validate_parser_overrides,
+    warn_on_conflicting_parser_overrides,
+};
 use crate::{
     admin::worker_service::MAX_WORKER_LABELS,
     routers::grpc::backend_client::BasicWorkerBuilder,
@@ -66,6 +69,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers_to_update".to_string()))?
             .clone();
+        let model_before = workers_to_update
+            .first()
+            .map(|worker| app_context.worker_registry.get_by_model(worker.model_id()));
 
         debug!(
             "Updating properties for {} worker(s)",
@@ -426,6 +432,17 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     updated_workers = published.into_iter().map(|(_, rank)| rank).collect();
                 }
             }
+        }
+
+        // A rebuilt card may be the first to name a DeepSeek-V4.1 checkpoint, as at registration.
+        if let Some(message) = plain_reads_a_deepseek_v4_1_model_after_update(
+            model_before.as_deref().unwrap_or_default(),
+            &updated_workers,
+            &parser_flags(&app_context.router_config),
+            &app_context.by_alias,
+            &app_context.worker_registry,
+        ) {
+            warn!("{message}");
         }
 
         // Log result
