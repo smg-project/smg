@@ -176,8 +176,6 @@ async fn invalid_multimodal_input_maps_to_bad_request() {
     );
 }
 
-/// Fetch timeouts and origin 5xx responses can be transient. An unresolvable host is a request
-/// error even though all three share `media_fetch_failed`.
 #[tokio::test]
 async fn a_pipeline_failure_is_answered_by_the_connectors_verdict() {
     let finalize = |media: MediaConnectorError| {
@@ -201,6 +199,8 @@ async fn a_pipeline_failure_is_answered_by_the_connectors_verdict() {
         .await
         .expect_err("the task panicked");
     let died = anyhow::Error::new(died).context("Preprocessing task panicked");
+    // Fetch timeouts and origin 5xx responses can be transient. An origin 404 and an
+    // unresolvable host are request errors under the same `media_fetch_failed` code.
     let cases = [
         (
             finalize(MediaConnectorError::Timeout {
