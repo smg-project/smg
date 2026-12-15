@@ -1,0 +1,6 @@
+# One profile and no bindings: the profile serves every request that one
+# worker answers alone, and its picker takes the workers in turn.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin
