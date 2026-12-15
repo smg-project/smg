@@ -1,5 +1,4 @@
-//! The write calls: an enforce on file under the number it runs under,
-//! and the turn and the places the write calls take.
+//! Enforce and rollback share a bounded queue with one active writer.
 
 use std::{
     collections::BTreeSet,
@@ -27,9 +26,6 @@ use crate::{
     },
 };
 
-/// An enforce under a spec store: the document is on file under the
-/// number it runs under, as its caller sent it, and the read call
-/// answers those bytes.
 #[test]
 fn an_enforce_is_persisted_and_runs_as_the_next_generation() {
     let (dir, store, generations) = stored();
@@ -50,14 +46,12 @@ fn an_enforce_is_persisted_and_runs_as_the_next_generation() {
         (read.generation, read.document.as_slice()),
         (1, LEAST_LOAD.as_bytes())
     );
-    // The feed before and after: an enforce answers the diff a dry run
-    // does.
+    // Enforce must report the same change in needs as a dry run.
     let needs = first.needs.map(wire::needs_diff).expect("the diff");
     assert_eq!(needs.before, Some(proto::NeedsSummary::default()));
     let runs = wire::needs_summary(needs_rows(store.snapshot().spec().engine()));
     assert_eq!(needs.after, Some(runs));
 
-    // A JSON document is on file under its own form.
     let json = r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}}}"#;
     let second = generations
         .enforce("", json.into(), Format::Json)
@@ -68,8 +62,6 @@ fn an_enforce_is_persisted_and_runs_as_the_next_generation() {
     assert_eq!(generations.apply_counts(), applied(2, 0));
 }
 
-/// The bound of what waits: no more write calls are let in than the
-/// one that applies and the ones behind it.
 #[tokio::test]
 async fn a_write_call_past_the_waiting_ones_is_refused() {
     let (_dir, store, generations) = stored();
@@ -80,21 +72,18 @@ async fn a_write_call_past_the_waiting_ones_is_refused() {
 
     let refused = enforce().await;
     assert!(matches!(refused, Err(Unanswered::Waiting)), "{refused:?}");
-    // A rollback waits in the same turn.
     let refused = generations.roll_back_in_turn(1).await;
     assert!(matches!(refused, Err(Unanswered::Waiting)), "{refused:?}");
     assert_eq!(standing(&store), (0, None));
     drop(taken);
-    // A call gives its place back at its end: as many calls again as
-    // there are places each find one.
+    // If each completed call kept its place, the last call would be refused.
     for _ in 0..=places {
         let ran = enforce().await.expect("a place is free").ran;
         assert_eq!(ran.map(|(number, _)| number), Ok(1));
     }
 }
 
-/// A document over the bound and a guard longer than a digest's text
-/// take no place: each is refused though every place is taken.
+/// Size and guard length checks precede queue admission, even when the queue is full.
 #[tokio::test]
 async fn a_document_over_the_bound_and_a_long_guard_wait_on_no_apply() {
     let (dir, _store, generations) = stored();
@@ -125,9 +114,7 @@ async fn a_document_over_the_bound_and_a_long_guard_wait_on_no_apply() {
     assert_eq!(generations.apply_counts(), applied(0, 1));
 }
 
-/// Write calls take the door one at a time, in the order they came: a
-/// call awaits its turn before its thread starts, so while the turn is
-/// held none runs, and then each runs as the next number in its order.
+/// A writer waits for its turn before starting its thread.
 #[tokio::test]
 async fn write_calls_take_their_turn_in_the_order_they_came() {
     let (_dir, store, generations) = stored();
@@ -140,7 +127,7 @@ async fn write_calls_take_their_turn_in_the_order_they_came() {
             let call = door.enforce_in_turn(String::new(), document, Format::Yaml);
             (n, call.await)
         });
-        // The call reaches its wait before the next one is made.
+        // Give this call a chance to queue before spawning the next one.
         tokio::task::yield_now().await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -153,7 +140,6 @@ async fn write_calls_take_their_turn_in_the_order_they_came() {
     }
 }
 
-/// Waits until `free` of the write calls' places are free.
 async fn places_free(door: &Generations, free: usize) {
     let started = Instant::now();
     while door.write_turn.available() != free {
@@ -165,11 +151,7 @@ async fn places_free(door: &Generations, free: usize) {
     }
 }
 
-/// A call holds its place until its write ends, and the one whose
-/// thread started holds the turn as long. With the door's lock held, as
-/// a write in flight holds it, the calls that fill the places stay in
-/// them, the turn stays taken and one more call is refused; once the
-/// door is free each of them runs and gives its place back.
+/// The active writer retains the turn even while blocked on the apply lock.
 #[tokio::test]
 #[expect(
     clippy::await_holding_lock,
@@ -189,8 +171,6 @@ async fn a_write_call_holds_its_place_until_its_write_ends() {
         calls.spawn(enforce(Arc::clone(&generations), n));
     }
     places_free(&generations, 0).await;
-    // The call whose thread waits on the door holds the turn: no other
-    // call's thread starts behind it, however long the door is held.
     for _ in 0..50 {
         assert!(
             generations.write_turn.is_held(),
@@ -211,9 +191,7 @@ async fn a_write_call_holds_its_place_until_its_write_ends() {
     assert_eq!(generations.write_turn.available(), WRITES_WAITING + 1);
 }
 
-/// A caller that leaves while its call waits for the turn writes
-/// nothing and frees its place: the next call runs as the first
-/// generation, and its document alone is on file.
+/// Cancellation while waiting must free the caller's place.
 #[tokio::test]
 async fn a_write_call_whose_caller_left_while_it_waited_writes_nothing() {
     let (dir, store, generations) = stored();
