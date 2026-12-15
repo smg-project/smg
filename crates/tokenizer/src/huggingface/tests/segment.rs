@@ -500,9 +500,9 @@ fn grounding_tokens_of_an_assistant_turn_are_control_tokens_and_typed_ones_are_t
 }
 
 /// A tool call's parameter names and values keep grounding tokens as text, in
-/// string values and in the JSON text of other values alike, as DeepSeek's
-/// official API encodes them (DeepSeek-V4.1-Flash-1214's own encoder makes them
-/// control tokens). A tool result keeps them as text too.
+/// string values and in the JSON text of other values alike, as vLLM's port and
+/// DeepSeek's official API encode them (DeepSeek-V4.1-Flash-1214's own encoder
+/// makes them control tokens). A tool result keeps them as text too.
 #[test]
 fn grounding_tokens_in_a_tool_calls_arguments_stay_text() {
     let messages = [

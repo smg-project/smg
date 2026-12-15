@@ -59,9 +59,11 @@ pub(super) const LATEST_REMINDER: &str = control!("<｜latest_reminder｜>");
 /// The grounding tokens of the V4 family. The renderer makes them control
 /// tokens only in an assistant message's content or reasoning (a vision
 /// model's earlier answer quotes them), as the family's reference library
-/// says. Everywhere else they stay text, a tool call's parameters included:
-/// DeepSeek's official API encodes them there as text, although
-/// DeepSeek-V4.1-Flash-1214's own encoder makes them control tokens.
+/// says. Everywhere else they stay text, a tool call's parameters included.
+/// vLLM's port does both the same way. DeepSeek's official API keeps them
+/// text in parameters, content and reasoning alike, and
+/// DeepSeek-V4.1-Flash-1214's own encoder makes them control tokens in all
+/// three.
 const GROUNDING_TOKENS: [&str; 8] = [
     "<｜ref｜>",
     "<｜/ref｜>",
