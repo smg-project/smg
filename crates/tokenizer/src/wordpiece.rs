@@ -405,7 +405,7 @@ impl WordPieceEncoder {
     /// vocabulary where the load made one, else from the copy of its map
     /// the model hands out.
     /// The longest piece of each kind is measured on the way, with the
-    /// continuation prefix (see [`Self::pieces`]).
+    /// continuation prefix (see [`Self::pieces_from`]).
     fn short_vocab(read: Option<&ReadBpe>, model: &WordPiece) -> ShortVocab {
         let prefix = model.continuing_subword_prefix.as_str();
         match read.and_then(|read| read.tokens.as_deref()) {
@@ -629,6 +629,12 @@ impl WordPieceEncoder {
         let mut buf = [0u8; 32];
         let mut n = end - at;
         buf[..n].copy_from_slice(&bytes[at..end]);
+        // Every byte the buffer takes is an ASCII input byte or the lowered
+        // form of one, so the conversions below cannot fail.
+        debug_assert!(
+            buf[..n].is_ascii(),
+            "the scanned run of an ASCII word holds only ASCII bytes"
+        );
         while n < buf.len() {
             let Some(&b) = bytes.get(end) else {
                 break;
@@ -638,6 +644,7 @@ impl WordPieceEncoder {
             }
             match self.ascii[usize::from(b)] {
                 Ascii::Letter(lower) => {
+                    debug_assert!(lower.is_ascii(), "a lowered ASCII letter is ASCII");
                     buf[n] = lower;
                     n += 1;
                     end += 1;
@@ -1126,8 +1133,16 @@ impl WordPieceEncoder {
         self.pieces_from(model, probe, ids, word, false);
     }
 
-    /// Greedy longest-piece-first matching over `word`; skips the full-length
-    /// probe at offset 0 when `whole_missed` is true.
+    /// The model on `word`: the longest piece that starts the word, then the
+    /// longest piece that continues it (looked up behind the continuation
+    /// prefix), to the word's end; a rest no piece starts makes the whole
+    /// word the unknown token. Each lookup goes through `short`; the model's
+    /// map is asked only for a text no longer than the longest piece of its
+    /// kind (a continuation is a text that starts with the prefix): a longer
+    /// one is no piece, so a long word costs map asks only at lengths up to
+    /// the longest piece of its kind. With `whole_missed` the caller has
+    /// already looked the whole word up and missed, so the full-length probe
+    /// at the word's start is skipped.
     #[inline(always)]
     fn pieces_from(
         &self,
