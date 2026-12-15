@@ -1577,6 +1577,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         let rec = client.inner.release_one(&engine_id, &id, true);
         assert_eq!(rec, AbortRecorded::Tracked);
         client.inner.mark_abort_queued(&engine_id, &id, rec);
+        client.inner.mark_abort_admitted(&engine_id, &id, rec);
     }
     // Two concurrent overflow aborts recorded before either is queued.
     client.inner.select_engine(Some(0), "ovf-a", false).unwrap();
@@ -1613,9 +1614,10 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         "unrelated late abort must not stamp pending_aborts_overflow"
     );
 
-    // Queuing only the first of the two overflow aborts must keep overflow
-    // unqueued until the second overflow abort is also queued.
+    // Queuing and admitting only the first of the two overflow aborts must keep
+    // overflow blocked until the second overflow abort is also queued and admitted.
     client.inner.mark_abort_queued(&engine_id, "ovf-a", rec_a);
+    client.inner.mark_abort_admitted(&engine_id, "ovf-a", rec_a);
     let one_still_unqueued = send_batch_and_wait_kv(
         &mut engines[0],
         &client,
@@ -1637,8 +1639,10 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         "first of two concurrent overflow aborts must not stamp overflow while second is unqueued"
     );
 
-    // Once all overflow aborts are queued, an explicit `(0, 0)` snapshot clears them.
+    // Once all overflow aborts are queued and admitted by the writer, an
+    // explicit `(0, 0)` snapshot clears them.
     client.inner.mark_abort_queued(&engine_id, "ovf-b", rec_b);
+    client.inner.mark_abort_admitted(&engine_id, "ovf-b", rec_b);
     let after_ovf = send_batch_and_wait_kv(
         &mut engines[0],
         &client,
@@ -1690,6 +1694,16 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     );
     let _ = engines[0].recv_request().await.unwrap();
     drop(stalled);
+    // `stalled` never read a terminal output, so dropping it queues an
+    // auto-abort; drain it so the next `recv()` below observes `fast-race`'s Add.
+    match tokio::time::timeout(TIMEOUT, engines[0].recv())
+        .await
+        .expect("dropped stream auto-abort")
+        .unwrap()
+    {
+        EngineInbound::Abort(ids) => assert_eq!(ids, vec!["abort-timeout".to_string()]),
+        other => panic!("expected auto-abort for abort-timeout, got {other:?}"),
+    }
     let after_timeout_abort = send_batch_and_wait_kv(
         &mut engines[0],
         &client,
@@ -1712,46 +1726,65 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         "timed-out explicit abort still stamps abort_seq on FIFO enqueue and reconciles on (0, 0)"
     );
 
-    // Fast completion racing `submit`'s `await_writes`: engine receives the
-    // Add frame and immediately sends a terminal output before `submit`
-    // returns; `mark_handed` ran before enqueue, so `inflight` retires cleanly
-    // and `active_kv_usage` becomes `Some(0.0)` with zero leaked slots.
+    // Fast completion racing `submit`'s `await_writes`: keep `submit` pinned
+    // and unpolled after its first `Pending` (parked in `await_writes`) while
+    // the engine reads `fast-race`'s Add and sends its terminal output. Because
+    // `mark_handed` ran synchronously before enqueue, `release_finished` retires
+    // `inflight` while `submit` is still parked.
     let engine = &mut engines[0];
-    let (stream_res, ()) = tokio::join!(client.submit(request_for("fast-race", 0)), async {
-        engine.recv_request().await.unwrap();
-        let fast_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-            engine_index: 0,
-            outputs: vec![EngineCoreOutput {
-                request_id: "fast-race".into(),
-                new_token_ids: vec![42],
-                finish_reason: Some(EngineCoreFinishReason::Stop),
-                ..Default::default()
-            }],
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.41,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        engine
-            .send_output(vec![Bytes::from(encode_msgpack(&fast_done).unwrap())])
-            .await
-            .unwrap();
-    });
-    let mut fast_stream = stream_res.unwrap();
-    while fast_stream.next().await.is_some() {}
+    let submit_fut = client.submit(request_for("fast-race", 0));
+    tokio::pin!(submit_fut);
     assert!(
-        client
-            .inner
-            .routing
-            .lock()
-            .ranks
-            .get(&0)
-            .is_some_and(|r| r.inflight.is_empty()),
-        "fast completion racing await_writes must not leak an inflight entry"
+        submit_fut.as_mut().now_or_never().is_none(),
+        "submit must park in await_writes on first poll"
     );
+    match tokio::time::timeout(TIMEOUT, engine.recv())
+        .await
+        .expect("fast-race Add")
+        .unwrap()
+    {
+        EngineInbound::Add(req) => assert_eq!(req.request_id, "fast-race"),
+        other => panic!("expected Add for fast-race, got {other:?}"),
+    }
+    let fast_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "fast-race".into(),
+            new_token_ids: vec![42],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.41,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&fast_done).unwrap())])
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if client
+                .inner
+                .routing
+                .lock()
+                .ranks
+                .get(&0)
+                .is_some_and(|r| r.inflight.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("fast terminal output must retire inflight while submit is still parked");
+    let mut fast_stream = submit_fut.await.unwrap();
+    while fast_stream.next().await.is_some() {}
     assert_eq!(
         client
             .engine_load(0)
@@ -1872,6 +1905,20 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
         kv_total_tokens: 100,
         ..Default::default()
     };
+    let set_abort_timestamps = |at: Instant| {
+        let mut routing = sg_client.inner.routing.lock();
+        let pending = routing
+            .ranks
+            .get_mut(&0)
+            .unwrap()
+            .pending_aborts
+            .get_mut("sg-aborted")
+            .unwrap();
+        pending.aborted_at = at;
+        pending.admitted_at = Some(at);
+    };
+    // Deterministically inside SGLang's 60 ms cache window (no wall-clock race).
+    set_abort_timestamps(Instant::now() + Duration::from_secs(60));
     sg_engine
         .send_output(vec![Bytes::from(
             encode_msgpack(&sg_idle_batch(55)).unwrap(),
@@ -1900,7 +1947,12 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
         "cached (0, 0) tail within SGLang's 60 ms cache window must not reconcile"
     );
 
-    tokio::time::sleep(Duration::from_millis(75)).await;
+    // Deterministically past SGLang's 60 ms cache window.
+    set_abort_timestamps(
+        Instant::now()
+            .checked_sub(Duration::from_millis(61))
+            .unwrap(),
+    );
     sg_engine
         .send_output(vec![Bytes::from(
             encode_msgpack(&sg_idle_batch(52)).unwrap(),
@@ -1927,6 +1979,306 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
             .active_kv_usage,
         Some(0.0),
         "(0, 0) tail past SGLang's 60 ms cache window reconciles pending_aborts"
+    );
+}
+
+#[tokio::test]
+async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
+    use futures::FutureExt;
+
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let engine_id = client.engines()[0].engine_id.clone();
+
+    // 1. Late terminal output for a cancelled request must not route to or
+    // retire an unsent same-ID retry's registry entry or routing slot.
+    let orig = client.submit(request_for("retry-fence", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    client.abort(&engine_id, "retry-fence").await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    drop(orig);
+    let mut retry_rx = client
+        .inner
+        .registry
+        .lock()
+        .register("retry-fence".to_string(), 1, false)
+        .unwrap();
+    client
+        .inner
+        .select_engine(Some(0), "retry-fence", false)
+        .unwrap();
+    let late_old = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "retry-fence".into(),
+            new_token_ids: vec![7],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.31,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&late_old).unwrap())])
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if client
+                .engine_load(0)
+                .is_some_and(|l| (l.kv_cache_usage - 0.31).abs() < 1e-6)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(retry_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "late output for cancelled submission must not deliver to or close unsent retry"
+    );
+    assert!(
+        client
+            .inner
+            .registry
+            .lock()
+            .requests
+            .contains_key("retry-fence"),
+        "unsent retry must keep its registry entry"
+    );
+    // Handing the retry and sending its own terminal output now delivers cleanly.
+    client.inner.mark_handed(&engine_id, "retry-fence");
+    let retry_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "retry-fence".into(),
+            new_token_ids: vec![88],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&retry_done).unwrap())])
+        .await
+        .unwrap();
+    let delivered = tokio::time::timeout(TIMEOUT, retry_rx.recv())
+        .await
+        .expect("retry output")
+        .expect("retry stream open")
+        .expect("ok output");
+    assert_eq!(delivered.new_token_ids, vec![88]);
+    assert_eq!(
+        client.engine_load(0).unwrap().active_kv_usage,
+        Some(0.0),
+        "handed retry retires cleanly"
+    );
+
+    // 2. Ordinary retry (`retains_kv = false`) whose prior cancelled transfer
+    // prefill reconciles while the retry encodes must not pin KV on completion.
+    let cancelled_prefill = client
+        .submit(pd_prefill_request("reuse-plain", 0))
+        .await
+        .unwrap();
+    engines[0].recv_request().await.unwrap();
+    client.abort(&engine_id, "reuse-plain").await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    drop(cancelled_prefill);
+    let mut plain_rx = client
+        .inner
+        .registry
+        .lock()
+        .register("reuse-plain".to_string(), 1, false)
+        .unwrap();
+    client
+        .inner
+        .select_engine(Some(0), "reuse-plain", false)
+        .unwrap();
+    // Newer request completes with `(0, 0)` while `reuse-plain` is still encoding.
+    let mut reconciler = client.submit(request_for("reconciler", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let reconcile_batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "reconciler".into(),
+            new_token_ids: vec![1],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.35,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&reconcile_batch).unwrap())])
+        .await
+        .unwrap();
+    while reconciler.next().await.is_some() {}
+    // Now hand and finish the ordinary retry: KV must NOT be pinned.
+    client.inner.mark_handed(&engine_id, "reuse-plain");
+    let plain_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "reuse-plain".into(),
+            new_token_ids: vec![2],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.36,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&plain_done).unwrap())])
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(TIMEOUT, plain_rx.recv())
+        .await
+        .unwrap();
+    assert_eq!(
+        client.engine_load(0).unwrap().active_kv_usage,
+        Some(0.0),
+        "ordinary retry must not inherit a reconciled transfer-backed abort flag"
+    );
+
+    // 3. Out-of-order completion: older B runs while A is cancelled, post-abort
+    // C finishes before B, then B finishes with `(0, 0)`. `highest_finished_seq`
+    // retains C's sequence so B's final batch still reconciles A.
+    let mut req_b = client.submit(request_for("ooo-b", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let req_a = client.submit(request_for("ooo-a", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    client.abort(&engine_id, "ooo-a").await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    drop(req_a);
+    let mut req_c = client.submit(request_for("ooo-c", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let c_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "ooo-c".into(),
+            new_token_ids: vec![3],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.40,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&c_done).unwrap())])
+        .await
+        .unwrap();
+    while req_c.next().await.is_some() {}
+    let b_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "ooo-b".into(),
+            new_token_ids: vec![4],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.39,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&b_done).unwrap())])
+        .await
+        .unwrap();
+    while req_b.next().await.is_some() {}
+    assert_eq!(
+        client.engine_load(0).unwrap().active_kv_usage,
+        Some(0.0),
+        "earlier post-abort completion C must reconcile A once older B drains"
+    );
+
+    // 4. An explicit abort still blocked in the input writer (not yet admitted
+    // to zeromq) must NOT be reconciled by a stats-only `(0, 0)` snapshot; once
+    // the writer admits it, a subsequent `(0, 0)` snapshot reconciles cleanly.
+    let blocked_req = client
+        .submit(request_for("writer-blocked", 0))
+        .await
+        .unwrap();
+    engines[0].recv_request().await.unwrap();
+    client.set_input_queue_limit(1, 1);
+    let hold_writer = client.inner.reserve_input(1).await;
+    {
+        let abort_fut = client.abort(&engine_id, "writer-blocked");
+        tokio::pin!(abort_fut);
+        assert!(abort_fut.as_mut().now_or_never().is_none());
+    }
+    let pre_admit = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.45,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.45,
+    )
+    .await;
+    assert_eq!(
+        pre_admit.active_kv_usage, None,
+        "stats-only (0, 0) must not reconcile an abort still blocked in the writer"
+    );
+    drop(hold_writer);
+    let _ = engines[0].recv_request().await.unwrap();
+    drop(blocked_req);
+    let post_admit = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.46,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.46,
+    )
+    .await;
+    assert_eq!(
+        post_admit.active_kv_usage,
+        Some(0.0),
+        "stats-only (0, 0) after writer admission reconciles the cancelled abort"
     );
 }
 
