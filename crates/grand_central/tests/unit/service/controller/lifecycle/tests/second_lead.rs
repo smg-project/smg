@@ -4,6 +4,8 @@
 
 use std::{sync::Arc, time::Instant};
 
+use smg_worker::health::circuit_breaker::CircuitState;
+
 use super::{
     super::{dispatched, tells},
     a_completed, a_dispatched, completed, counting, issued_on, state, A, COUNTED,
@@ -32,10 +34,11 @@ fn leads(store: &MemoryStore, term: u64) {
     store.set_term(term);
 }
 
-/// Whether the breaker of `worker`'s object lets a request pass.
-fn passes(objects: &Objects<Members>, worker: WorkerId) -> bool {
+/// The state of the breaker on `worker`'s object: a breaker on trial lets
+/// a request pass too, so only the state tells closed from half open.
+fn breaker(objects: &Objects<Members>, worker: WorkerId) -> CircuitState {
     let object = objects.object_of(worker).expect("the worker's object");
-    object.routing_state().can_execute
+    object.circuit_breaker_state()
 }
 
 /// A ready worker on `store`, with five requests the controller placed
@@ -56,7 +59,11 @@ fn held_back(store: &MemoryStore, objects: &Objects<Members>) -> WorkerId {
         completed(store, &hand, &frame).expect("the frame reads");
         assert_eq!(state(store, A, id), None, "the lease {id} ended");
     }
-    assert!(!passes(objects, worker), "five failures in a row");
+    assert_eq!(
+        breaker(objects, worker),
+        CircuitState::Open,
+        "five failures in a row"
+    );
     worker
 }
 
@@ -69,7 +76,11 @@ fn a_breaker_opened_in_an_earlier_lead_starts_closed_at_the_next() {
     leads(&store, 1);
     let worker = held_back(&store, &objects);
     leads(&store, 3);
-    assert!(passes(&objects, worker), "a breaker of the earlier lead");
+    assert_eq!(
+        breaker(&objects, worker),
+        CircuitState::Closed,
+        "a breaker of the earlier lead"
+    );
 }
 
 /// A replica leads, a standby copies its list and takes over, and the
@@ -85,15 +96,17 @@ fn a_breaker_opened_before_a_restore_starts_closed_at_the_next_lead() {
     let (second, seconds) = replica();
     assert!(seconds.restore_from(&second, firsts.checkpoint(&first)));
     leads(&second, 2);
-    assert!(
-        passes(&seconds, worker),
+    assert_eq!(
+        breaker(&seconds, worker),
+        CircuitState::Closed,
         "the standby's breaker starts closed"
     );
 
     assert!(firsts.restore_from(&first, seconds.checkpoint(&second)));
     leads(&first, 3);
-    assert!(
-        passes(&firsts, worker),
+    assert_eq!(
+        breaker(&firsts, worker),
+        CircuitState::Closed,
         "a breaker kept through the restore"
     );
 }
