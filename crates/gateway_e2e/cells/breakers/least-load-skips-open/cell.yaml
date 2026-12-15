@@ -5,7 +5,7 @@ gateway:
 
 workers:
   - name: slow
-    args: [--gen-ms, "60000"]
+    args: [--context-length, "65536", --gen-ms, "60000"]
   - name: mid
   - name: busy
 
@@ -21,8 +21,9 @@ script:
       report_read: { worker: mid, running: 1, waiting: 4 }
   - until:
       report_read: { worker: busy, running: 1, waiting: 30 }
-  # The idlest takes it, and its timeout opens its breaker.
-  - send: { as: trip }
+  # Pinned to slow, as the engine may read the stated loads a moment after
+  # the list of workers shows them. Its timeout opens slow's breaker.
+  - send: { as: trip, headers: { x-pin: slow } }
   - send: { as: placed, count: 6 }
 
 expect:

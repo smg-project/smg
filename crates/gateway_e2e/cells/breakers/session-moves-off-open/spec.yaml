@@ -11,6 +11,7 @@ profiles:
 sessions:
   sticky:
     sticky_header: x-session-id
+    recovery: original
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [slow] } }
     labels: [max_model_len=65536]
