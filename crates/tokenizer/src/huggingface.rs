@@ -4334,6 +4334,10 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .renderer_capabilities(self.media_handling)
     }
 
+    fn messages_thinking_overrides_effort(&self) -> bool {
+        matches!(self.renderer, Renderer::DeepseekV41(_))
+    }
+
     fn native_thinking_mode(
         &self,
         template_kwargs: Option<&HashMap<String, serde_json::Value>>,
