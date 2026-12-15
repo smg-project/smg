@@ -1013,3 +1013,87 @@ fn a_tool_schema_reference_allocates_the_same_for_a_definition_of_any_size() {
         "64 more references made {small} allocator calls beside a definition of one field, {large} beside one of 256"
     );
 }
+
+/// A Unigram tokenizer of the common shape whose precompiled character map
+/// has no entry: a trie of the root's block alone, each of its units naming
+/// no byte.
+fn unigram_without_map_entries() -> HuggingFaceTokenizer {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut units = vec![0u32; 512];
+    units[0] = 256 << 10;
+    let mut charsmap = 2048u32.to_le_bytes().to_vec();
+    charsmap.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+    let metaspace = serde_json::json!({
+        "type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always", "split": true,
+    });
+    let definition = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": {"type": "Precompiled", "precompiled_charsmap": STANDARD.encode(charsmap)},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [{"type": "WhitespaceSplit"}, metaspace.clone()],
+        },
+        "post_processor": null,
+        "decoder": metaspace,
+        "model": {
+            "type": "Unigram",
+            "unk_id": 0,
+            "vocab": [
+                ["<unk>", 0.0], ["\u{2581}", -2.0], ["\u{4e2d}", -3.0], ["\u{6587}", -3.0],
+                ["a", -2.0], ["b", -2.0], ["c", -2.0],
+            ],
+        },
+    });
+    let tokenizer: HfTokenizer = definition
+        .to_string()
+        .parse()
+        .expect("the definition is a tokenizer");
+    HuggingFaceTokenizer::from_tokenizer(tokenizer)
+}
+
+/// Ideographs with bytes of ASCII on each side are clusters of their own,
+/// and the encoder asks the character map for each directly, without the
+/// library's string function, which allocates a string for every stretch
+/// it reads: 64 more stretches of them add fewer than 16 allocator calls.
+/// So do kana, whose first byte is 0xE3, ideographs from U+9000, whose
+/// first byte is 0xE9, and fullwidth forms, whose first byte is 0xEF.
+#[test]
+fn ideographs_beside_ascii_are_mapped_without_the_librarys_string() {
+    let tokenizer = unigram_without_map_entries();
+    let more_stretches = |stretch: &str| {
+        let encoded = |count| {
+            let text = stretch.repeat(count);
+            let (ids, calls) = allocations_during(|| {
+                tokenizer
+                    .encode(&text, false)
+                    .expect("the tokenizer encodes")
+            });
+            assert!(
+                matches!(ids, Encoding::Plain(_)),
+                "the direct encoder encodes {stretch:?}"
+            );
+            calls
+        };
+        encoded(65) - encoded(1)
+    };
+    let joined = more_stretches("\u{4e2d}\u{301}\u{6587}abc");
+    for stretch in [
+        "\u{4e2d}\u{6587}abc",
+        "\u{304b}\u{306a}abc",
+        "\u{9580}\u{9fa0}abc",
+        "\u{ff21}\u{ff22}\u{ff23}abc",
+    ] {
+        let alone = more_stretches(stretch);
+        assert!(
+            alone < 16,
+            "64 more stretches of {stretch:?} made {alone} more allocator calls ({joined} with a mark)"
+        );
+    }
+    assert!(
+        joined >= 64,
+        "64 more stretches of an ideograph and its mark made {joined} more allocator calls"
+    );
+}
