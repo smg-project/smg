@@ -28,6 +28,7 @@ mod exits;
 mod gateways;
 mod host_calls;
 mod leader_terms;
+mod new_leader_full;
 mod order;
 mod pass;
 mod put_out;
