@@ -14,9 +14,15 @@
 //! the vendor fetches the file itself and no self-hosted engine does, and
 //! validation runs before the backend is known; a pass-through for an
 //! upstream z.ai proxy would need the backend at validation time.
-//! Flash Chat caps explicit output budgets at the hosted API maximum (128K),
-//! also for self-hosted workers. An omitted budget stays unset so the backend
-//! can fit it to the remaining context window. Worker window checks still apply.
+//! The output budget is the backend's to bound. z.ai's hosted API takes at
+//! most 131,072 output tokens a call (docs.z.ai, `max_tokens`), the same for
+//! every GLM model it lists: a limit of that service, not of the model.
+//! GLM-5.3-Flash's window is 1,048,576 tokens and its model card reports HLE at
+//! a 163,840-token generation length. Validation runs before the backend is
+//! known, so the profile does not claim the hosted limit: a self-hosted worker
+//! bounds a budget by its window (the gateway's window check, else the
+//! engine), and the hosted API refuses a larger one by itself. An omitted
+//! budget stays unset so the backend can fit it to the remaining window.
 
 use serde_json::Value;
 
@@ -45,9 +51,6 @@ const GLM53_FLASH_MARKERS: [&str; 5] = [
     "glm-5-3-flash",
     "glm5-3-flash",
 ];
-
-// Hosted API budgets: https://docs.z.ai/guides/overview/concept-param#max-tokens
-const FLASH_MAX_OUTPUT_TOKENS: u32 = 131_072;
 
 /// The vendor switch that selects greedy decoding when explicitly false.
 const DO_SAMPLE: &str = "do_sample";
@@ -151,11 +154,10 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     req.other.remove(TOOL_STREAM);
 }
 
-/// Validate the GLM contract, including Flash's effective sampling and output limits.
+/// Validate the GLM contract, including Flash's effective sampling.
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if is_glm53_flash(&req.model) {
         validate_flash_sampling(req)?;
-        validate_flash_output_budget(req)?;
     }
     let glm53 = is_glm53(&req.model);
     validate_thinking_type(req, glm53)?;
@@ -199,27 +201,6 @@ fn validate_flash_sampling(req: &ChatCompletionRequest) -> Result<(), validator:
             "temperature_out_of_range",
             "temperature must be between 0 and 1 for this model",
         ));
-    }
-    Ok(())
-}
-
-/// Validate both output fields independently, including a shadowed legacy
-/// value. The shared Chat validator enforces the lower bound on both fields.
-fn validate_flash_output_budget(
-    req: &ChatCompletionRequest,
-) -> Result<(), validator::ValidationError> {
-    #[expect(deprecated, reason = "the hosted cap applies to both wire fields")]
-    for (field, value) in [
-        ("max_tokens", req.max_tokens),
-        ("max_completion_tokens", req.max_completion_tokens),
-    ] {
-        if value.is_some_and(|value| value > FLASH_MAX_OUTPUT_TOKENS) {
-            return Err(invalid_at(
-                field,
-                "max_tokens_out_of_range",
-                format!("{field} must not exceed {FLASH_MAX_OUTPUT_TOKENS} for this model"),
-            ));
-        }
     }
     Ok(())
 }
@@ -511,6 +492,20 @@ mod tests {
             validate(&request(tool("retrieval"))),
             Err("tool_type_not_supported".into())
         );
+    }
+
+    /// A Flash budget past z.ai's hosted maximum (131,072) passes the
+    /// profile in either wire field: the backend bounds it by its window.
+    #[test]
+    fn a_flash_budget_past_the_hosted_maximum_is_left_to_the_backend() {
+        for fields in [
+            json!({"max_tokens": 131_073}),
+            json!({"max_tokens": 262_144}),
+            json!({"max_completion_tokens": 262_144}),
+            json!({"max_tokens": 1, "max_completion_tokens": 1_048_576}),
+        ] {
+            assert_eq!(validate(&request(fields.clone())), Ok(()), "{fields}");
+        }
     }
 
     #[test]
