@@ -1,0 +1,10 @@
+# Every request goes to one of two workers in turn. The binding writes the
+# plan `single`, which is the plan a binding that writes none runs.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+    plan: single
