@@ -23,19 +23,23 @@ use gateway_perf::{
     report::{per_side, spread, thousands},
 };
 
-use crate::bars::{self, Bars};
+use crate::{
+    bars::{self, Bars},
+    scaling::{width, Scaling},
+};
 
 /// The gates this build of the harness carries.
 pub const GATES: &str = include_str!("../gates.toml");
 
 /// How a metric's table is titled and printed: its key in an id, its title, the
-/// decimals of a value, and whether the change prints as a percentage (else as a
-/// difference).
+/// decimals of a value, whether the change prints as a percentage (else as a
+/// difference), and the unit of its result line.
 pub struct Metric {
     pub key: &'static str,
     pub title: &'static str,
     pub decimals: usize,
     pub relative: bool,
+    pub unit: &'static str,
 }
 
 /// The metrics a table is made for, in the order of the tables. A metric of a results
@@ -46,72 +50,84 @@ pub const METRICS: [Metric; 12] = [
         title: "user instructions per decision",
         decimals: 1,
         relative: true,
+        unit: "count",
     },
     Metric {
         key: "user_instructions_added_per_decision",
         title: "user instructions a part adds to its control's decision",
         decimals: 1,
         relative: true,
+        unit: "count",
     },
     Metric {
         key: "valgrind_instructions_per_decision",
         title: "instructions per decision, counted under valgrind",
         decimals: 1,
         relative: true,
+        unit: "count",
     },
     Metric {
         key: "valgrind_instructions_added_per_decision",
         title: "instructions under valgrind a part adds to its control's decision",
         decimals: 1,
         relative: true,
+        unit: "count",
     },
     Metric {
         key: "allocation_calls_per_decision",
         title: "allocation calls per decision",
         decimals: 3,
         relative: false,
+        unit: "count",
     },
     Metric {
         key: "allocation_calls_added_per_decision",
         title: "allocation calls a part adds to its control's decision",
         decimals: 3,
         relative: false,
+        unit: "count",
     },
     Metric {
         key: "rss_anon_peak_mb",
         title: "anonymous resident memory, MB, the largest read of the long run",
         decimals: 2,
         relative: true,
+        unit: "MB",
     },
     Metric {
         key: "rss_anon_kb_per_10k_decisions",
         title: "anonymous resident memory that 10,000 more decisions add, kB",
         decimals: 1,
         relative: false,
+        unit: "kB",
     },
     Metric {
         key: "hwm_mb",
         title: "peak resident memory (VmHWM), MB",
         decimals: 2,
         relative: true,
+        unit: "MB",
     },
     Metric {
         key: "rss_file_mb",
         title: "file-backed resident memory, MB",
         decimals: 2,
         relative: true,
+        unit: "MB",
     },
     Metric {
         key: "ns_per_decision",
         title: "nanoseconds per decision (a time: it follows the machine's load)",
         decimals: 1,
         relative: true,
+        unit: "ns",
     },
     Metric {
         key: "ns_added_per_decision",
         title: "nanoseconds a part adds to its control's decision (a time)",
         decimals: 1,
         relative: true,
+        unit: "ns",
     },
 ];
 
@@ -230,6 +246,31 @@ pub fn numbers(results: &Results, order: &[&str]) -> String {
         format!("\n\nSetup: {}.", results.note)
     };
     format!("## Numbers\n\n{}{setup}\n", pages.join("\n\n"))
+}
+
+/// The result lines of a run, a figure each: every id of the head by its middle and the
+/// width of its repeats, rounded as the tables round, then each cell's growth with its
+/// pool.
+fn result_lines(results: &Results, scaling: &Scaling) -> String {
+    let sides = per_side(results);
+    let mut lines = Vec::new();
+    for (id, values) in sides.get("pr").into_iter().flatten() {
+        let (Some((cell, size, key)), Some(middle)) = (parts(id), median(values)) else {
+            continue;
+        };
+        let named = METRICS.iter().find(|metric| metric.key == key);
+        let (decimals, unit) = named.map_or((1, "count"), |metric| (metric.decimals, metric.unit));
+        let mut line = format!(
+            "RESULT metric=gc_perf.{cell}.{size}.{key} value={:.decimals$} unit={unit}",
+            shown(middle, decimals)
+        );
+        if let Some(spread) = width(values) {
+            line.push_str(&format!(" spread={:.decimals$}", shown(spread, decimals)));
+        }
+        lines.push(line);
+    }
+    lines.extend(scaling.lines());
+    lines.join("\n") + "\n"
 }
 
 /// The gates of a file, or the harness's own. Its `repeats` is a run's repeats where
@@ -567,11 +608,32 @@ fn failures(rows: &[Row], failing: &FailingMetrics, bar_missed: bool) -> String 
 pub struct Pages {
     pub summary: String,
     pub numbers: String,
+    pub scaling: String,
     pub gate: String,
     pub bars: String,
     pub failures: String,
+    /// The result lines, for `results.txt`.
+    pub results: String,
     /// 1 where a row fails the run or a bar is missed, else 0.
     pub code: i32,
+}
+
+impl Pages {
+    /// The pages as a run and `report` print them: the result lines first, so the
+    /// print ends on what fails the run.
+    pub fn printed(&self) -> String {
+        [
+            &self.results,
+            &self.numbers,
+            &self.scaling,
+            &self.gate,
+            &self.bars,
+            &self.summary,
+            &self.failures,
+        ]
+        .map(String::as_str)
+        .join("\n")
+    }
 }
 
 /// The pages of a run's results: `gates` and `bars` name files in the place of the
@@ -607,9 +669,11 @@ pub fn pages(
     } else {
         format!("\nSetup: {}.\n", results.note)
     };
+    let scaling = Scaling::of(results);
     Ok(Pages {
         summary: summary(order, &rows) + &setup + &turned,
         numbers: numbers(results, order) + &turned,
+        scaling: scaling.page(),
         gate: format!(
             "{gate}{}{turned}\n{}\n",
             fewer_runs(results, &rows),
@@ -617,6 +681,7 @@ pub fn pages(
         ),
         bars,
         failures: failures(&rows, failing, bars_code == 1),
+        results: result_lines(results, &scaling),
         code: gate_code.max(bars_code),
     })
 }

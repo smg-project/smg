@@ -91,7 +91,7 @@ impl Elector {
     /// What the sync read handed to this candidate says at `at`, or `None`
     /// where none was handed.
     #[cfg(feature = "controller")]
-    pub(crate) fn reads_unsynced(&self, at: Instant) -> Option<bool> {
+    pub(crate) fn reads_unsynced(&self, at: Instant) -> Option<Option<bool>> {
         self.unsynced.as_ref().map(|unsynced| unsynced(at))
     }
 }
