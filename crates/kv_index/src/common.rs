@@ -83,19 +83,13 @@ pub trait MatchResult {
     }
 }
 
-/// Candidate cap for a match result's `matched_tenants`: enough for
-/// pressure selection to discriminate, small enough to bound the per-match
-/// allocation.
+/// Candidate cap per match result's `matched_tenants`.
 pub const MATCHED_TENANTS_CAP: usize = 8;
 
-/// Re-iterable candidate URL visitor passed to ancestor-probing lookups.
-/// Returning `false` from the inner callback stops iteration early.
+/// Re-iterable candidate URL visitor (returning `false` stops iteration early).
 pub(super) type CandidateVisitor<'a> = dyn FnMut(&mut dyn FnMut(&str) -> bool) + 'a;
 
-/// Up to `MATCHED_TENANTS_CAP` tenants of a node drawn from `visit_candidates`,
-/// probing `tenants` directly per candidate URL and stopping once the cap
-/// (or node tenant count) is reached. Taking a visitor closure lets callers
-/// walk up ancestors without allocating or cloning candidate slices.
+/// Collect up to `MATCHED_TENANTS_CAP` eligible tenants of a node drawn from `visit_candidates`.
 pub(super) fn matched_tenants_for_candidates(
     tenants: &DashMap<TenantId, u64, FxBuildHasher>,
     visit_candidates: &mut CandidateVisitor<'_>,

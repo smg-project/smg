@@ -1991,47 +1991,66 @@ impl PolicyRegistry {
         }
     }
 
+    fn with_mesh_purge_guard<R>(
+        &self,
+        model_id: Option<&str>,
+        matches_worker: impl Fn(&str) -> bool,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
+            adapter.with_repair_purge_guard(model_id, matches_worker, f)
+        } else {
+            f()
+        }
+    }
+
     /// Remove a worker from cache-aware policy if applicable
     /// This should be called when a worker is being removed
     pub fn remove_worker_from_cache_aware(&self, model_id: &str, worker_url: &str) {
-        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
-            adapter.invalidate_buffered_worker(Some(model_id), worker_url);
-        }
-        // Get the policy for this model
-        if let Some(policy) = self.get_policy(model_id) {
-            if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                cache_aware.remove_worker_by_url_local(worker_url);
-                debug!(
-                    "Removed worker {} from cache-aware policy for model {}",
-                    Endpoint::redacted_url(worker_url),
-                    model_id
-                );
-            }
-        }
+        self.with_mesh_purge_guard(
+            Some(model_id),
+            |w| w == worker_url,
+            || {
+                // Get the policy for this model
+                if let Some(policy) = self.get_policy(model_id) {
+                    if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
+                        cache_aware.remove_worker_by_url_local(worker_url);
+                        debug!(
+                            "Removed worker {} from cache-aware policy for model {}",
+                            Endpoint::redacted_url(worker_url),
+                            model_id
+                        );
+                    }
+                }
+            },
+        );
     }
 
     /// Remove a worker from PD cache-aware policies if applicable
     /// This should be called when a prefill or decode worker is being removed
     pub fn remove_worker_from_pd_cache_aware(&self, worker_url: &str) {
-        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
-            adapter.invalidate_buffered_worker(None, worker_url);
-        }
-        for (worker_type, policy) in [
-            ("prefill", self.prefill_policy.get()),
-            ("decode", self.decode_policy.get()),
-            ("encode", self.encode_policy.get()),
-        ] {
-            if let Some(policy) = policy {
-                if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                    cache_aware.remove_worker_by_url_local(worker_url);
-                    debug!(
-                        "Removed worker {} from {} cache-aware policy",
-                        Endpoint::redacted_url(worker_url),
-                        worker_type
-                    );
+        self.with_mesh_purge_guard(
+            None,
+            |w| w == worker_url,
+            || {
+                for (worker_type, policy) in [
+                    ("prefill", self.prefill_policy.get()),
+                    ("decode", self.decode_policy.get()),
+                    ("encode", self.encode_policy.get()),
+                ] {
+                    if let Some(policy) = policy {
+                        if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
+                            cache_aware.remove_worker_by_url_local(worker_url);
+                            debug!(
+                                "Removed worker {} from {} cache-aware policy",
+                                Endpoint::redacted_url(worker_url),
+                                worker_type
+                            );
+                        }
+                    }
                 }
-            }
-        }
+            },
+        );
     }
 
     /// Remove a batch of workers from every cache-aware policy that may route
@@ -2041,22 +2060,28 @@ impl PolicyRegistry {
         model_id: &str,
         worker_urls: &HashSet<String>,
     ) {
-        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
-            adapter.invalidate_buffered_workers(model_id, worker_urls);
+        if worker_urls.is_empty() {
+            return;
         }
-        // A model can route through its explicit, default, or PD/EPD policy.
-        // `policies_for_model` deduplicates shared policy instances so each
-        // tree is cleaned at most once.
-        for policy in self.policies_for_model(model_id) {
-            if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                cache_aware.remove_workers_from_model(model_id, worker_urls);
-                debug!(
-                    "Removed {} workers from cache-aware policy for model {}",
-                    worker_urls.len(),
-                    model_id
-                );
-            }
-        }
+        self.with_mesh_purge_guard(
+            Some(model_id),
+            |w| worker_urls.contains(w),
+            || {
+                // A model can route through its explicit, default, or PD/EPD policy.
+                // `policies_for_model` deduplicates shared policy instances so each
+                // tree is cleaned at most once.
+                for policy in self.policies_for_model(model_id) {
+                    if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
+                        cache_aware.remove_workers_from_model(model_id, worker_urls);
+                        debug!(
+                            "Removed {} workers from cache-aware policy for model {}",
+                            worker_urls.len(),
+                            model_id
+                        );
+                    }
+                }
+            },
+        );
     }
 
     /// Drop the state every policy keeps on a removed worker (a load-aware

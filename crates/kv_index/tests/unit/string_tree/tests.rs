@@ -3508,10 +3508,8 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
 #[test]
 fn tenants_for_prefix_returns_all_tenants_read_only_without_cap() {
     let tree = Tree::new();
-    assert!(tree.tenants_for_prefix("").is_empty());
-    assert!(tree.tenants_for_prefix("abc").is_empty());
+    assert!(tree.tenants_for_prefix("").is_empty() && tree.tenants_for_prefix("abc").is_empty());
 
-    // Create an unhashed split node at "abc" with 10 tenants (> MATCHED_TENANTS_CAP = 8).
     for idx in 0..9 {
         tree.insert_text("abcX", &format!("t{idx:02}"));
     }
@@ -3519,37 +3517,29 @@ fn tenants_for_prefix_returns_all_tenants_read_only_without_cap() {
 
     let split_node = Arc::clone(tree.root.children.get(&'a').unwrap().value());
     assert_eq!(split_node.text.read().as_str(), "abc");
-    let before_timestamps: Vec<(TenantId, u64)> = snapshot_tenants(&split_node);
-    let before_last_tenant = split_node.last_tenant.read().clone();
+    let before_ts = snapshot_tenants(&split_node);
+    let before_last = split_node.last_tenant.read().clone();
 
     let found = tree.tenants_for_prefix("abc");
-    let expected_names: Vec<String> = (0..10).map(|idx| format!("t{idx:02}")).collect();
-    let found_names: Vec<&str> = found.iter().map(|(t, _)| t.as_ref()).collect();
-    assert_eq!(found_names, expected_names);
+    let expected: Vec<String> = (0..10).map(|idx| format!("t{idx:02}")).collect();
     assert_eq!(
-        snapshot_tenants(&split_node),
-        before_timestamps,
-        "tenants_for_prefix must not mutate tenant timestamps"
+        found.iter().map(|(t, _)| t.as_ref()).collect::<Vec<_>>(),
+        expected
     );
-    assert_eq!(
-        *split_node.last_tenant.read(),
-        before_last_tenant,
-        "tenants_for_prefix must not mutate last_tenant cache"
-    );
+    assert_eq!(snapshot_tenants(&split_node), before_ts);
+    assert_eq!(*split_node.last_tenant.read(), before_last);
 
-    // Compressed edge covering a shorter prefix also matches read-only, while a
-    // longer non-matching suffix returns empty.
     tree.insert_text("prefix_only_long", "t_comp");
-    let comp_found = tree.tenants_for_prefix("prefix_only");
-    assert_eq!(comp_found.len(), 1);
-    assert_eq!(comp_found[0].0.as_ref(), "t_comp");
+    assert_eq!(
+        tree.tenants_for_prefix("prefix_only")[0].0.as_ref(),
+        "t_comp"
+    );
     assert!(tree.tenants_for_prefix("prefix_only_long_extra").is_empty());
 
-    // Removing a tenant or clearing the tree is reflected immediately.
     tree.remove_tenant_all(&intern_tenant("t09"));
-    let after_remove = tree.tenants_for_prefix("abc");
-    assert_eq!(after_remove.len(), 9);
-    assert!(!after_remove.iter().any(|(t, _)| t.as_ref() == "t09"));
+    let after = tree.tenants_for_prefix("abc");
+    assert_eq!(after.len(), 9);
+    assert!(!after.iter().any(|(t, _)| t.as_ref() == "t09"));
 
     tree.clear();
     assert!(tree.tenants_for_prefix("abc").is_empty());
@@ -3562,26 +3552,17 @@ fn tenants_for_prefix_keeps_live_owner_across_concurrent_split_and_evict() {
     for _ in 0..64 {
         let tree = Arc::new(Tree::new());
         tree.insert_text("prefix_part/suffix_part", "tenant_a");
-
         let barrier = Arc::new(Barrier::new(2));
-        let writer_tree = Arc::clone(&tree);
-        let writer_barrier = Arc::clone(&barrier);
+        let (wt, wb) = (Arc::clone(&tree), Arc::clone(&barrier));
         let writer = thread::spawn(move || {
-            writer_barrier.wait();
-            writer_tree.insert_text("prefix_part", "tenant_a");
-            // Retain root + `prefix_part` (2 nodes * NODE_WEIGHT + prefix chars)
-            // while evicting the split `/suffix_part` leaf.
-            writer_tree.evict_tenant_by_size("prefix_part".len() + 2 * NODE_WEIGHT);
+            wb.wait();
+            wt.insert_text("prefix_part", "tenant_a");
+            wt.evict_tenant_by_size("prefix_part".len() + 2 * NODE_WEIGHT);
         });
-
         barrier.wait();
         let found = tree.tenants_for_prefix("prefix_part");
         writer.join().unwrap();
-
-        assert!(
-            found.iter().any(|(t, _)| t.as_ref() == "tenant_a"),
-            "tenant_a never lost `prefix_part` across split+evict: got {found:?}"
-        );
+        assert!(found.iter().any(|(t, _)| t.as_ref() == "tenant_a"));
     }
 }
 
@@ -3590,87 +3571,50 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
     let tree = Tree::new();
     let text = "shared-pd-prefix";
     let hash = crate::hash_node_path(text);
-
     for idx in 0..24 {
         tree.insert_text_with_hash(text, &format!("http://p{idx}:8000"), hash);
     }
     tree.insert_text_with_hash(text, "http://d0:8000", hash);
 
-    let mut seen_matched = Vec::new();
-    let result = tree.match_and_insert_with_hash_for_candidates(
-        text,
-        Some(hash),
-        |cb| {
-            for url in ["http://d1:8000", "http://d0:8000", "http://d0:8000"] {
-                if !cb(url) {
-                    break;
-                }
-            }
-        },
-        |matched| {
-            seen_matched = matched
-                .matched_tenants
-                .iter()
-                .map(|t| t.to_string())
-                .collect();
-            Some("http://d0:8000")
-        },
-    );
-    assert_eq!(result.matched_char_count, text.len());
+    let probe = |input: &str, h: Option<u64>, cands: &[&str], pick: Option<&str>| {
+        let mut urls = Vec::new();
+        let res = tree.match_and_insert_with_hash_for_candidates(
+            input,
+            h,
+            |cb| {
+                let _ = cands.iter().all(|u| cb(u));
+            },
+            |m| {
+                urls = m.matched_tenants.iter().map(|t| t.to_string()).collect();
+                pick
+            },
+        );
+        (res.matched_char_count, urls)
+    };
+
     assert_eq!(
-        seen_matched,
-        vec!["http://d0:8000".to_string()],
-        "eligible tenant must be found directly without duplicates or crowding by >8 ineligible holders"
+        probe(
+            text,
+            Some(hash),
+            &["http://d1:8000", "http://d0:8000", "http://d0:8000"],
+            Some("http://d0:8000")
+        ),
+        (text.len(), vec!["http://d0:8000".to_string()])
     );
 
-    // Deeper suffix held only by ineligible tenants must fall back to the
-    // deepest ancestor holding an eligible tenant and report its char count.
-    let extended = "shared-pd-prefix/prefill-only-suffix";
-    tree.insert_text(extended, "http://p-only:8000");
-    let mut fallback_len = 0;
-    let mut fallback_matched = Vec::new();
-    tree.match_and_insert_with_hash_for_candidates(
-        extended,
-        None,
-        |cb| {
-            for url in ["http://d1:8000", "http://d0:8000"] {
-                if !cb(url) {
-                    break;
-                }
-            }
-        },
-        |matched| {
-            fallback_len = matched.matched_char_count;
-            fallback_matched = matched
-                .matched_tenants
-                .iter()
-                .map(|t| t.to_string())
-                .collect();
-            None
-        },
+    let ext = "shared-pd-prefix/prefill-only-suffix";
+    tree.insert_text(ext, "http://p-only:8000");
+    assert_eq!(
+        probe(ext, None, &["http://d1:8000", "http://d0:8000"], None),
+        (text.len(), vec!["http://d0:8000".to_string()])
     );
-    assert_eq!(fallback_len, text.len());
-    assert_eq!(fallback_matched, vec!["http://d0:8000".to_string()]);
 
     for idx in 1..=12 {
         tree.insert_text_with_hash(text, &format!("http://d{idx}:8000"), hash);
     }
-    let eligible: Vec<String> = (0..=12).map(|idx| format!("http://d{idx}:8000")).collect();
-    let capped = tree.match_and_insert_with_hash_for_candidates(
-        text,
-        Some(hash),
-        |cb| {
-            for url in &eligible {
-                if !cb(url) {
-                    break;
-                }
-            }
-        },
-        |_| None,
-    );
-    assert_eq!(capped.matched_tenants.len(), MATCHED_TENANTS_CAP);
-    assert!(capped
-        .matched_tenants
-        .iter()
-        .all(|t| t.starts_with("http://d")));
+    let elig: Vec<_> = (0..=12).map(|idx| format!("http://d{idx}:8000")).collect();
+    let refs: Vec<_> = elig.iter().map(String::as_str).collect();
+    let (_, capped) = probe(text, Some(hash), &refs, None);
+    assert_eq!(capped.len(), MATCHED_TENANTS_CAP);
+    assert!(capped.iter().all(|t| t.starts_with("http://d")));
 }

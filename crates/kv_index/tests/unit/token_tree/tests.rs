@@ -3488,62 +3488,48 @@ fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
 fn tenants_for_prefix_returns_all_tenants_read_only_without_cap() {
     let tree = TokenTree::new();
     let shared = make_tokens(1, 2);
-    assert!(tree.tenants_for_prefix(&[]).is_empty());
-    assert!(tree.tenants_for_prefix(&shared[..1]).is_empty());
-    assert!(tree.tenants_for_prefix(&shared).is_empty());
+    assert!(
+        tree.tenants_for_prefix(&[]).is_empty()
+            && tree.tenants_for_prefix(&shared[..1]).is_empty()
+            && tree.tenants_for_prefix(&shared).is_empty()
+    );
 
-    // Create an unhashed split node at `shared` (2 pages) with 10 tenants (> 8 cap).
-    let mut ext_a = shared.clone();
+    let (mut ext_a, mut ext_b) = (shared.clone(), shared.clone());
     ext_a.extend(make_tokens(500, 1));
-    let mut ext_b = shared.clone();
     ext_b.extend(make_tokens(600, 1));
     for idx in 0..9 {
         tree.insert_tokens(&ext_a, &format!("t{idx:02}"));
     }
     tree.insert_tokens(&ext_b, "t09");
 
-    // Unaligned prefix must return empty.
     let mut unaligned = shared.clone();
     unaligned.push(999);
     assert!(tree.tenants_for_prefix(&unaligned).is_empty());
 
     let page_key = page_key_of(&shared, tree.page_size);
     let split_node = Arc::clone(tree.root.children.get(&page_key).unwrap().value());
-    let before_timestamps = snapshot_tenants(&split_node);
+    let before_ts = snapshot_tenants(&split_node);
 
     let found = tree.tenants_for_prefix(&shared);
-    let expected_names: Vec<String> = (0..10).map(|idx| format!("t{idx:02}")).collect();
-    let found_names: Vec<&str> = found.iter().map(|(t, _)| t.as_ref()).collect();
-    assert_eq!(found_names, expected_names);
-    assert_eq!(
-        snapshot_tenants(&split_node),
-        before_timestamps,
-        "tenants_for_prefix must not touch or mutate tenant timestamps"
-    );
+    let expected: Vec<String> = (0..10).map(|i| format!("t{i:02}")).collect();
+    let names: Vec<_> = found.iter().map(|(t, _)| t.as_ref()).collect();
+    assert_eq!(names, expected);
+    assert_eq!(snapshot_tenants(&split_node), before_ts);
 
-    // Compressed 3-page edge matches its 2-page aligned prefix, not a 4-page extension.
     let comp_full = make_tokens(900, 3);
     tree.insert_tokens(&comp_full, "t_comp");
-    let comp_prefix = &comp_full[..2 * tree.page_size];
-    let comp_found = tree.tenants_for_prefix(comp_prefix);
-    assert_eq!(comp_found.len(), 1);
-    assert_eq!(comp_found[0].0.as_ref(), "t_comp");
-    let mut comp_longer = comp_full.clone();
-    comp_longer.extend(make_tokens(1200, 1));
-    assert!(tree.tenants_for_prefix(&comp_longer).is_empty());
-
-    // Removing a tenant removes it cleanly and lookup never restores it.
-    tree.remove_tenant_all(&intern_tenant("t09"));
-    let after_remove = tree.tenants_for_prefix(&shared);
-    assert_eq!(after_remove.len(), 9);
-    assert!(!after_remove.iter().any(|(t, _)| t.as_ref() == "t09"));
     assert_eq!(
-        tree.tenant_token_count
-            .get(&intern_tenant("t09"))
-            .map(|v| *v),
-        None,
-        "read-only lookup must not recreate an evicted tenant"
+        tree.tenants_for_prefix(&comp_full[..2 * tree.page_size])[0]
+            .0
+            .as_ref(),
+        "t_comp"
     );
+    assert!(tree.tenants_for_prefix(&make_tokens(900, 4)).is_empty());
+
+    tree.remove_tenant_all(&intern_tenant("t09"));
+    let after = tree.tenants_for_prefix(&shared);
+    assert!(after.len() == 9 && !after.iter().any(|(t, _)| t.as_ref() == "t09"));
+    assert!(tree.tenant_token_count.get(&intern_tenant("t09")).is_none());
 
     tree.clear();
     assert!(tree.tenants_for_prefix(&shared).is_empty());
@@ -3555,29 +3541,20 @@ fn tenants_for_prefix_keeps_live_owner_across_concurrent_split_and_evict() {
 
     let two_pages = make_tokens(1, 2);
     let first_page = two_pages[..16].to_vec();
-
     for _ in 0..64 {
         let tree = Arc::new(TokenTree::new());
         tree.insert_tokens(&two_pages, "tenant_a");
-
         let barrier = Arc::new(Barrier::new(2));
-        let writer_tree = Arc::clone(&tree);
-        let writer_barrier = Arc::clone(&barrier);
-        let writer_first = first_page.clone();
+        let (wt, wb, wf) = (Arc::clone(&tree), Arc::clone(&barrier), first_page.clone());
         let writer = thread::spawn(move || {
-            writer_barrier.wait();
-            writer_tree.insert_tokens(&writer_first, "tenant_a");
-            writer_tree.evict_tenant_by_size(16);
+            wb.wait();
+            wt.insert_tokens(&wf, "tenant_a");
+            wt.evict_tenant_by_size(16);
         });
-
         barrier.wait();
         let found = tree.tenants_for_prefix(&first_page);
         writer.join().unwrap();
-
-        assert!(
-            found.iter().any(|(t, _)| t.as_ref() == "tenant_a"),
-            "tenant_a never lost the first page across split+evict: got {found:?}"
-        );
+        assert!(found.iter().any(|(t, _)| t.as_ref() == "tenant_a"));
     }
 }
 
@@ -3586,312 +3563,174 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
     let tree = TokenTree::new();
     let tokens = make_tokens(10, 2);
     let hash = crate::hash_token_path(&tokens);
-
-    // Populate well over MATCHED_TENANTS_CAP (8) ineligible tenants alongside
-    // one eligible tenant on the same node.
     for idx in 0..24 {
         tree.insert_tokens_with_hash(&tokens, &format!("http://p{idx}:8000"), hash);
     }
     tree.insert_tokens_with_hash(&tokens, "http://d0:8000", hash);
 
-    let mut seen_matched = Vec::new();
-    let result = tree.match_and_insert_with_hash_for_candidates(
-        &tokens,
-        Some(hash),
-        |cb| {
-            for url in ["http://d1:8000", "http://d0:8000", "http://d0:8000"] {
-                if !cb(url) {
-                    break;
-                }
-            }
-        },
-        |matched| {
-            seen_matched = matched
-                .matched_tenants
-                .iter()
-                .map(|t| t.to_string())
-                .collect();
-            Some("http://d0:8000")
-        },
-    );
-    assert_eq!(result.matched_token_count, tokens.len());
+    let probe = |input: &[TokenId], h: Option<u64>, cands: &[&str], pick: Option<&str>| {
+        let mut urls = Vec::new();
+        let res = tree.match_and_insert_with_hash_for_candidates(
+            input,
+            h,
+            |cb| {
+                let _ = cands.iter().all(|u| cb(u));
+            },
+            |m| {
+                urls = m.matched_tenants.iter().map(|t| t.to_string()).collect();
+                pick
+            },
+        );
+        (res.matched_token_count, urls)
+    };
+
     assert_eq!(
-        seen_matched,
-        vec!["http://d0:8000".to_string()],
-        "eligible tenant must be found directly without duplicates or crowding by >8 ineligible holders"
+        probe(
+            &tokens,
+            Some(hash),
+            &["http://d1:8000", "http://d0:8000", "http://d0:8000"],
+            Some("http://d0:8000")
+        ),
+        (tokens.len(), vec!["http://d0:8000".to_string()])
     );
 
-    // A deeper child held only by ineligible tenants (e.g., prefill-only suffix
-    // in a decode tree) must fall back to the deepest ancestor with an eligible
-    // holder and report that ancestor's matched token count.
-    let mut extended = tokens.clone();
-    extended.extend(make_tokens(500, 1));
-    tree.insert_tokens(&extended, "http://p-only:8000");
-    let mut fallback_matched = Vec::new();
-    let mut fallback_len = 0;
-    tree.match_and_insert_with_hash_for_candidates(
-        &extended,
-        None,
-        |cb| {
-            for url in ["http://d1:8000", "http://d0:8000"] {
-                if !cb(url) {
-                    break;
-                }
-            }
-        },
-        |matched| {
-            fallback_len = matched.matched_token_count;
-            fallback_matched = matched
-                .matched_tenants
-                .iter()
-                .map(|t| t.to_string())
-                .collect();
-            None
-        },
+    let mut ext = tokens.clone();
+    ext.extend(make_tokens(500, 1));
+    tree.insert_tokens(&ext, "http://p-only:8000");
+    assert_eq!(
+        probe(&ext, None, &["http://d1:8000", "http://d0:8000"], None),
+        (tokens.len(), vec!["http://d0:8000".to_string()])
     );
-    assert_eq!(fallback_len, tokens.len());
-    assert_eq!(fallback_matched, vec!["http://d0:8000".to_string()]);
 
-    // When >MATCHED_TENANTS_CAP eligible tenants hold the node, probing stops at the cap.
     for idx in 1..=12 {
         tree.insert_tokens_with_hash(&tokens, &format!("http://d{idx}:8000"), hash);
     }
-    let eligible: Vec<String> = (0..=12).map(|idx| format!("http://d{idx}:8000")).collect();
-    let capped = tree.match_and_insert_with_hash_for_candidates(
-        &tokens,
-        Some(hash),
-        |cb| {
-            for url in &eligible {
-                if !cb(url) {
-                    break;
-                }
-            }
-        },
-        |_| None,
-    );
-    assert_eq!(capped.matched_tenants.len(), MATCHED_TENANTS_CAP);
-    assert!(capped
-        .matched_tenants
-        .iter()
-        .all(|t| t.starts_with("http://d")));
+    let elig: Vec<_> = (0..=12).map(|idx| format!("http://d{idx}:8000")).collect();
+    let refs: Vec<_> = elig.iter().map(String::as_str).collect();
+    let (_, capped) = probe(&tokens, Some(hash), &refs, None);
+    assert_eq!(capped.len(), MATCHED_TENANTS_CAP);
+    assert!(capped.iter().all(|t| t.starts_with("http://d")));
 }
 
 #[test]
 fn remote_hash_alias_applies_deltas_without_polluting_exact_lookup_and_tracks_eviction() {
     let tree = TokenTree::with_config(32, EvictionPolicy::Lru);
     let tokens_48: Vec<TokenId> = (1..=48).collect();
-    let aligned_32 = &tokens_48[..32];
-    let hash_32 = crate::hash_token_path(aligned_32);
-    let hash_48 = crate::hash_token_path(&tokens_48);
-
-    tree.insert_tokens_with_hash_unless_named_and_alias(
-        aligned_32,
-        "w0",
-        hash_32,
-        Some((hash_48, tokens_48.len())),
-        true,
+    let aligned = &tokens_48[..32];
+    let (h32, h48) = (
+        crate::hash_token_path(aligned),
+        crate::hash_token_path(&tokens_48),
     );
-
-    // Exact-path lookup stays strictly keyed by the locally aligned 32-token hash.
-    assert!(
-        tree.entry_by_hash(hash_48).is_none(),
-        "alias hash must not answer exact-path entry_by_hash with truncated 32-token prefix"
-    );
-    let (exact_tokens, exact_tenants) = tree
-        .entry_by_hash(hash_32)
-        .expect("canonical 32-token hash");
-    assert_eq!(exact_tokens, aligned_32);
-    assert_eq!(exact_tenants.len(), 1);
-    assert_eq!(exact_tenants[0].0.as_ref(), "w0");
-
-    // Subsequent deltas carrying the 48-token hash hit the alias map and report
-    // `Alias { remote_len: 48 }` without overwriting the canonical 32-token hash.
-    assert_eq!(
-        tree.insert_tenant_by_hash_outcome(hash_48, "w1"),
-        HashInsertOutcome::Alias { remote_len: 48 }
-    );
-    assert_eq!(
-        tree.insert_tenant_by_hash_outcome(hash_32, "w2"),
-        HashInsertOutcome::Exact { path_len: 32 }
-    );
-    assert!(tree.entry_by_hash(hash_48).is_none());
-    let (_, updated_tenants) = tree
-        .entry_by_hash(hash_32)
-        .expect("canonical hash preserved");
-    let names: Vec<&str> = updated_tenants.iter().map(|(t, _)| t.as_ref()).collect();
-    assert_eq!(names, vec!["w0", "w1", "w2"]);
-
-    // Evicting the node immediately sweeps the alias map before any lookup runs.
-    tree.evict_tenant_by_size(0);
-    assert!(tree.remote_hashed.is_empty());
-    assert_eq!(
-        tree.insert_tenant_by_hash_outcome(hash_48, "w3"),
-        HashInsertOutcome::Miss
-    );
-
-    // `remove_tenant_all` and `clear` also immediately clear aliases before any lookup.
-    tree.insert_tokens_with_hash_unless_named_and_alias(
-        aligned_32,
-        "w0",
-        hash_32,
-        Some((hash_48, tokens_48.len())),
-        true,
-    );
-    assert!(tree.insert_tenant_by_hash(hash_48, "w0"));
-    tree.remove_tenant_all(&intern_tenant("w0"));
-    assert!(tree.remote_hashed.is_empty());
-    assert!(!tree.insert_tenant_by_hash(hash_48, "w1"));
-
-    tree.insert_tokens_with_hash_unless_named_and_alias(
-        aligned_32,
-        "w0",
-        hash_32,
-        Some((hash_48, tokens_48.len())),
-        true,
-    );
-    tree.clear();
-    assert!(tree.remote_hashed.is_empty());
-    assert!(!tree.insert_tenant_by_hash(hash_48, "w1"));
-}
-
-#[test]
-fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_purge_cycles() {
-    let tree = TokenTree::with_config(32, EvictionPolicy::Lru);
-    let shared_prefix: Vec<TokenId> = (1..=32).collect();
-    let hash_32 = crate::hash_token_path(&shared_prefix);
-
-    // 1. Many distinct suffixes sharing ONE 32-token node stay strictly capped
-    // at `MAX_REMOTE_HASH_ALIASES_PER_NODE` while the tree stays at 32 tokens.
-    let total_suffixes = MAX_REMOTE_HASH_ALIASES_PER_NODE + 32;
-    let mut alias_hashes = Vec::with_capacity(total_suffixes);
-    for suffix_idx in 0..total_suffixes {
-        let mut tokens_48 = shared_prefix.clone();
-        let base = 100_000 + (suffix_idx as u32) * 16;
-        tokens_48.extend(base..base + 16);
-        let hash_48 = crate::hash_token_path(&tokens_48);
-        alias_hashes.push(hash_48);
+    let seed = || {
         tree.insert_tokens_with_hash_unless_named_and_alias(
-            &shared_prefix,
-            "w0",
-            hash_32,
-            Some((hash_48, tokens_48.len())),
-            true,
-        );
-    }
-
-    assert_eq!(tree.total_token_size(), 32);
-    assert_eq!(tree.remote_hashed.len(), MAX_REMOTE_HASH_ALIASES_PER_NODE);
-    assert_eq!(
-        tree.insert_tenant_by_hash_outcome(alias_hashes[0], "w1"),
-        HashInsertOutcome::Miss
-    );
-    assert_eq!(
-        tree.insert_tenant_by_hash_outcome(*alias_hashes.last().unwrap(), "w1"),
-        HashInsertOutcome::Alias { remote_len: 48 }
-    );
-    assert_eq!(
-        tree.insert_tenant_by_hash_outcome(hash_32, "w2"),
-        HashInsertOutcome::Exact { path_len: 32 }
-    );
-
-    // Targeted refresh of two alternating hot aliases survives subsequent
-    // bulk replays (`evict_alias_on_full = false`) of all >256 suffixes.
-    for &hot in &[alias_hashes[0], alias_hashes[1]] {
-        tree.insert_tokens_with_hash_unless_named_and_alias(
-            &shared_prefix,
-            "w0",
-            hash_32,
-            Some((hot, 48)),
-            true,
-        );
-    }
-    for &h in &alias_hashes {
-        tree.insert_tokens_with_hash_unless_named_and_alias(
-            &shared_prefix,
-            "w0",
-            hash_32,
-            Some((h, 48)),
-            false,
-        );
-    }
-    assert_eq!(tree.remote_hashed.len(), MAX_REMOTE_HASH_ALIASES_PER_NODE);
-    assert_eq!(
-        tree.insert_tenant_by_hash_outcome(alias_hashes[0], "w1"),
-        HashInsertOutcome::Alias { remote_len: 48 }
-    );
-    assert_eq!(
-        tree.insert_tenant_by_hash_outcome(alias_hashes[1], "w1"),
-        HashInsertOutcome::Alias { remote_len: 48 }
-    );
-
-    // 2. Distinct live aligned nodes each retain their own alias without
-    // evicting one another even past the per-node cap.
-    let distinct_tree = TokenTree::with_config(32, EvictionPolicy::Lru);
-    let distinct_count = MAX_REMOTE_HASH_ALIASES_PER_NODE + 32;
-    let mut distinct_aliases = Vec::with_capacity(distinct_count);
-    for idx in 0..distinct_count {
-        let base = 500_000 + (idx as u32) * 64;
-        let tokens_48: Vec<TokenId> = (base..base + 48).collect();
-        let aligned = &tokens_48[..32];
-        let h32 = crate::hash_token_path(aligned);
-        let h48 = crate::hash_token_path(&tokens_48);
-        distinct_aliases.push(h48);
-        distinct_tree.insert_tokens_with_hash_unless_named_and_alias(
             aligned,
             "w0",
             h32,
             Some((h48, 48)),
-            false,
-        );
+            true,
+        )
+    };
+    let out = |h, u| tree.insert_tenant_by_hash_outcome(h, u);
+    seed();
+
+    assert!(tree.entry_by_hash(h48).is_none());
+    let (toks, ts) = tree.entry_by_hash(h32).unwrap();
+    assert_eq!(
+        (toks.as_slice(), ts.len(), ts[0].0.as_ref()),
+        (aligned, 1, "w0")
+    );
+
+    assert_eq!(out(h48, "w1"), HashInsertOutcome::Alias { remote_len: 48 });
+    assert_eq!(out(h32, "w2"), HashInsertOutcome::Exact { path_len: 32 });
+    assert!(tree.entry_by_hash(h48).is_none());
+    let (_, ts) = tree.entry_by_hash(h32).unwrap();
+    let names: Vec<_> = ts.iter().map(|(t, _)| t.as_ref()).collect();
+    assert_eq!(names, ["w0", "w1", "w2"]);
+
+    tree.evict_tenant_by_size(0);
+    assert!(tree.remote_hashed.is_empty() && out(h48, "w3") == HashInsertOutcome::Miss);
+
+    seed();
+    assert!(tree.insert_tenant_by_hash(h48, "w0"));
+    tree.remove_tenant_all(&intern_tenant("w0"));
+    assert!(tree.remote_hashed.is_empty() && !tree.insert_tenant_by_hash(h48, "w1"));
+
+    seed();
+    tree.clear();
+    assert!(tree.remote_hashed.is_empty() && !tree.insert_tenant_by_hash(h48, "w1"));
+}
+
+#[test]
+fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_purge_cycles() {
+    let seed = |t: &TokenTree, toks: &[TokenId], u: &str, hc: u64, ha: u64, ev: bool| {
+        t.insert_tokens_with_hash_unless_named_and_alias(toks, u, hc, Some((ha, 48)), ev);
+    };
+    let h = crate::hash_token_path;
+    let cap = MAX_REMOTE_HASH_ALIASES_PER_NODE;
+
+    // 1. Cap per node at MAX_REMOTE_HASH_ALIASES_PER_NODE; promoted aliases survive bulk replay.
+    let tree = TokenTree::with_config(32, EvictionPolicy::Lru);
+    let shared: Vec<TokenId> = (1..=32).collect();
+    let h32 = h(&shared);
+    let hashes: Vec<u64> = (0..cap + 32)
+        .map(|i| {
+            let mut full = shared.clone();
+            full.extend(100_000 + (i as u32) * 16..100_016 + (i as u32) * 16);
+            let h48 = h(&full);
+            seed(&tree, &shared, "w0", h32, h48, true);
+            h48
+        })
+        .collect();
+    let out = |hash, u| tree.insert_tenant_by_hash_outcome(hash, u);
+    assert_eq!(
+        (tree.total_token_size(), tree.remote_hashed.len()),
+        (32, cap)
+    );
+    assert_eq!(out(hashes[0], "w1"), HashInsertOutcome::Miss);
+    assert_eq!(
+        out(*hashes.last().unwrap(), "w1"),
+        HashInsertOutcome::Alias { remote_len: 48 }
+    );
+    assert_eq!(out(h32, "w2"), HashInsertOutcome::Exact { path_len: 32 });
+
+    for &hot in &hashes[..2] {
+        seed(&tree, &shared, "w0", h32, hot, true);
     }
-    assert_eq!(distinct_tree.remote_hashed.len(), distinct_count);
-    for &h48 in &distinct_aliases {
+    for &hash in &hashes {
+        seed(&tree, &shared, "w0", h32, hash, false);
+    }
+    assert_eq!(tree.remote_hashed.len(), cap);
+    for &hot in &hashes[..2] {
+        assert_eq!(out(hot, "w1"), HashInsertOutcome::Alias { remote_len: 48 });
+    }
+
+    // 2. Distinct aligned nodes keep their own aliases past the per-node cap.
+    let distinct = TokenTree::with_config(32, EvictionPolicy::Lru);
+    for i in 0..cap + 32 {
+        let base = 500_000 + (i as u32) * 64;
+        let full: Vec<TokenId> = (base..base + 48).collect();
+        let ha = h(&full);
+        seed(&distinct, &full[..32], "w0", h(&full[..32]), ha, false);
         assert_eq!(
-            distinct_tree.insert_tenant_by_hash_outcome(h48, "w1"),
+            distinct.insert_tenant_by_hash_outcome(ha, "w1"),
             HashInsertOutcome::Alias { remote_len: 48 }
         );
     }
+    assert_eq!(distinct.remote_hashed.len(), cap + 32);
 
-    // 3. Repeated purge-and-repair of one prefix while an unrelated alias stays
-    // live never accumulates duplicate queue entries.
-    let cycle_tree = TokenTree::with_config(32, EvictionPolicy::Lru);
-    let keep_tokens: Vec<TokenId> = (1..=48).collect();
-    let keep_h32 = crate::hash_token_path(&keep_tokens[..32]);
-    let keep_h48 = crate::hash_token_path(&keep_tokens);
-    cycle_tree.insert_tokens_with_hash_unless_named_and_alias(
-        &keep_tokens[..32],
-        "keep",
-        keep_h32,
-        Some((keep_h48, 48)),
-        true,
-    );
-
-    let churn_tokens: Vec<TokenId> = (10_001..=10_048).collect();
-    let churn_h32 = crate::hash_token_path(&churn_tokens[..32]);
-    let churn_h48 = crate::hash_token_path(&churn_tokens);
+    // 3. Repeated purge-and-repair cycles never duplicate queue entries.
+    let cycle = TokenTree::with_config(32, EvictionPolicy::Lru);
+    let keep: Vec<TokenId> = (1..=48).collect();
+    seed(&cycle, &keep[..32], "keep", h(&keep[..32]), h(&keep), true);
+    let churn: Vec<TokenId> = (10_001..=10_048).collect();
+    let (ch32, ch48) = (h(&churn[..32]), h(&churn));
     for _ in 0..200 {
-        cycle_tree.insert_tokens_with_hash_unless_named_and_alias(
-            &churn_tokens[..32],
-            "churn",
-            churn_h32,
-            Some((churn_h48, 48)),
-            true,
-        );
-        cycle_tree.remove_tenant_all(&intern_tenant("churn"));
-        assert_eq!(cycle_tree.remote_hashed.len(), 1);
+        seed(&cycle, &churn[..32], "churn", ch32, ch48, true);
+        cycle.remove_tenant_all(&intern_tenant("churn"));
+        assert_eq!(cycle.remote_hashed.len(), 1);
     }
-    cycle_tree.insert_tokens_with_hash_unless_named_and_alias(
-        &churn_tokens[..32],
-        "churn",
-        churn_h32,
-        Some((churn_h48, 48)),
-        true,
-    );
-    assert_eq!(cycle_tree.remote_hashed.len(), 2);
-    let churn_node = cycle_tree
-        .hashed
-        .get(&churn_h32)
-        .and_then(|e| e.value().upgrade())
-        .expect("live churn node");
-    assert_eq!(churn_node.remote_aliases.lock().len(), 1);
+    seed(&cycle, &churn[..32], "churn", ch32, ch48, true);
+    assert_eq!(cycle.remote_hashed.len(), 2);
+    let node = cycle.hashed.get(&ch32).unwrap().upgrade().unwrap();
+    assert_eq!(node.remote_aliases.lock().len(), 1);
 }

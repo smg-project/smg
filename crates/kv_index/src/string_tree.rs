@@ -600,34 +600,17 @@ impl Tree {
         self.insert_text_hashed(text, tenant, Naming::None);
     }
 
-    /// [`Self::insert_text`], and the node the path ends at remembers
-    /// `path_hash` (the caller's [`crate::hash_node_path`] of `text`) so
-    /// that [`Self::insert_tenant_by_hash`] finds it later. The hash lives
-    /// and dies with the node under the tree's own eviction. The caller
-    /// hashes, so a tree never asked by hash never pays for one.
+    /// Like [`Self::insert_text`], recording `path_hash` on the terminal node for [`Self::insert_tenant_by_hash`].
     pub fn insert_text_with_hash(&self, text: &str, tenant: &str, path_hash: u64) {
         self.insert_text_hashed(text, tenant, Naming::Newest(path_hash));
     }
 
-    /// [`Self::insert_text_with_hash`] for a path a peer repaired: the node
-    /// takes `path_hash` only when it carries none, so a repair never
-    /// displaces the hash this tree recorded from its own request; a node the
-    /// tree never named itself answers to the repair's hash. (Here a request
-    /// and a repair name one text by one hash; the rule is the token tree's,
-    /// kept in the twin.)
+    /// Repair variant of [`Self::insert_text_with_hash`]: sets `path_hash` only if the node is unnamed.
     pub fn insert_text_with_hash_unless_named(&self, text: &str, tenant: &str, path_hash: u64) {
         self.insert_text_hashed(text, tenant, Naming::UnlessNamed(path_hash));
     }
 
-    /// Attach `tenant` to the path an earlier hashed insert recorded under
-    /// `path_hash`, as [`Self::insert_text`] of that text would: along the
-    /// whole path, with the end node's LRU stamp. `false` when no live node
-    /// carries the hash, the shape of a path the tree evicted or never
-    /// held; the caller then asks a peer for the text. The text is read
-    /// back from the node's parent chain, each edge with its parent under
-    /// the node's text guard (the pair a split rewrites in one section),
-    /// and inserted through the same descent as any other text, so the
-    /// attach meets every split and eviction rule once, there.
+    /// Attach `tenant` to the live path recorded under `path_hash`; returns `false` if evicted or unknown.
     pub fn insert_tenant_by_hash(&self, path_hash: u64, tenant: &str) -> bool {
         let Some(node) = self
             .hashed
@@ -643,12 +626,11 @@ impl Tree {
         true
     }
 
-    /// Look up the live root-to-node text path and sorted `(tenant, epoch)`
-    /// pairs for `path_hash` without walking the tree from the root. Returns
-    /// `None` if no live node currently owns `path_hash`, its ancestor chain
-    /// was detached or cleared, it holds no active tenants, or an active
-    /// `merge_tree` exhausts the bounded merge-transition retries.
-    pub fn entry_by_hash(&self, path_hash: u64) -> Option<(String, Vec<(TenantId, u64)>)> {
+    fn lookup_hashed_node(
+        &self,
+        path_hash: u64,
+        with_tenants: bool,
+    ) -> Option<(String, Vec<(TenantId, u64)>)> {
         if path_hash == 0 {
             return None;
         }
@@ -662,10 +644,17 @@ impl Tree {
         }
         // Snapshot tenants before the final reachability check so a tenant
         // attached to a detached leaf after path validation can never be returned.
-        let tenants = snapshot_tenants(&node);
-        if tenants.is_empty() {
+        let tenants = if with_tenants {
+            let t = snapshot_tenants(&node);
+            if t.is_empty() {
+                return None;
+            }
+            t
+        } else if node.tenant_last_access_time.is_empty() {
             return None;
-        }
+        } else {
+            Vec::new()
+        };
         let path = self.path_of(&node)?;
         if node.path_hash.load(Ordering::Relaxed) != path_hash
             || self.clear_epoch.load(Ordering::Acquire) != epoch
@@ -675,29 +664,15 @@ impl Tree {
         Some((path, tenants))
     }
 
-    /// Look up the live root-to-node string path for canonical `path_hash`
-    /// without snapshotting or sorting tenants.
+    /// Look up live `(text, sorted tenants)` for `path_hash` without walking from root.
+    pub fn entry_by_hash(&self, path_hash: u64) -> Option<(String, Vec<(TenantId, u64)>)> {
+        self.lookup_hashed_node(path_hash, true)
+    }
+
+    /// Look up the live string path for canonical `path_hash` without snapshotting tenants.
     pub fn path_by_hash(&self, path_hash: u64) -> Option<String> {
-        if path_hash == 0 {
-            return None;
-        }
-        let epoch = self.clear_epoch.load(Ordering::Acquire);
-        let node = self
-            .hashed
-            .get(&path_hash)
-            .and_then(|entry| entry.value().upgrade())?;
-        if node.path_hash.load(Ordering::Relaxed) != path_hash
-            || node.tenant_last_access_time.is_empty()
-        {
-            return None;
-        }
-        let path = self.path_of(&node)?;
-        if node.path_hash.load(Ordering::Relaxed) != path_hash
-            || self.clear_epoch.load(Ordering::Acquire) != epoch
-        {
-            return None;
-        }
-        Some(path)
+        self.lookup_hashed_node(path_hash, false)
+            .map(|(path, _)| path)
     }
 
     /// Whether a live node in this tree currently owns canonical `path_hash`.
@@ -713,17 +688,7 @@ impl Tree {
                 })
     }
 
-    /// Read-only, uncapped lookup of live `(tenant, epoch)` pairs holding the
-    /// full prefix `text` (either on a node ending at `text` or on a compressed
-    /// edge whose prefix covers `text`), sorted by tenant id.
-    ///
-    /// Unlike [`Self::match_prefix_with_counts`], this never mutates access
-    /// timestamps or `last_tenant` caches and does not truncate at
-    /// `MATCHED_TENANTS_CAP`. If a concurrent split or eviction moves/detaches
-    /// the selected node after descent, retries from the root up to a bounded
-    /// budget so a live prefix owner on the new split parent is not missed.
-    /// Returns an empty `Vec` if `text` is empty, no live node covers `text`,
-    /// or the tree is cleared concurrently.
+    /// Read-only, uncapped lookup of live `(tenant, epoch)` pairs covering `text`.
     pub fn tenants_for_prefix(&self, text: &str) -> Vec<(TenantId, u64)> {
         const MAX_RETRIES: usize = 8;
         if text.is_empty() {
@@ -731,7 +696,7 @@ impl Tree {
         }
         let clear_epoch = self.clear_epoch.load(Ordering::Acquire);
 
-        for attempt in 0..=MAX_RETRIES {
+        'retry: for attempt in 0..=MAX_RETRIES {
             let mut remaining = text;
             let mut parent = Arc::clone(&self.root);
             let mut prev = Arc::clone(&self.root);
@@ -749,11 +714,13 @@ impl Tree {
                 let matched_text_guard = matched_node.text.read();
                 if !node_parent_is(&matched_node, &prev) {
                     drop(matched_text_guard);
-                    if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+                    if self.clear_epoch.load(Ordering::Acquire) != clear_epoch
+                        || attempt == MAX_RETRIES
+                    {
                         return Vec::new();
                     }
                     std::hint::spin_loop();
-                    continue;
+                    continue 'retry;
                 }
                 let edge_char_count = matched_text_guard.char_count();
                 let (shared_count, shared_bytes) =
@@ -765,8 +732,6 @@ impl Tree {
                     parent = prev;
                     prev = matched_node;
                 } else if shared_bytes == remaining.len() {
-                    // `remaining` is a strict prefix of this compressed edge:
-                    // every tenant on `matched_node` holds all of `text`.
                     parent = prev;
                     prev = matched_node;
                     compressed_prefix = true;
@@ -777,8 +742,7 @@ impl Tree {
             }
 
             // Snapshot tenants before reachability validation so a tenant
-            // attached to a detached node after path validation is never
-            // returned.
+            // attached to a detached node after path validation is never returned.
             let tenants = snapshot_tenants(&prev);
             let parent_unchanged = node_parent_is(&prev, &parent);
             let full_path = self.path_of(&prev);
@@ -786,33 +750,22 @@ impl Tree {
                 return Vec::new();
             }
 
-            if tenants.is_empty() {
-                if (!parent_unchanged || full_path.is_none()) && attempt < MAX_RETRIES {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                return Vec::new();
+            let valid = !tenants.is_empty()
+                && full_path.as_deref().is_some_and(|p| p.starts_with(text))
+                && (!compressed_prefix || parent_unchanged);
+            if valid {
+                return tenants;
             }
-
-            let Some(full_path) = full_path else {
-                if attempt < MAX_RETRIES {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                return Vec::new();
-            };
-            if !full_path.starts_with(text) {
-                if attempt < MAX_RETRIES {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                return Vec::new();
-            }
-            if compressed_prefix && !parent_unchanged && attempt < MAX_RETRIES {
+            if (!parent_unchanged
+                || full_path.is_none()
+                || (!tenants.is_empty()
+                    && full_path.as_deref().is_some_and(|p| !p.starts_with(text))))
+                && attempt < MAX_RETRIES
+            {
                 std::hint::spin_loop();
                 continue;
             }
-            return tenants;
+            return Vec::new();
         }
         Vec::new()
     }
@@ -1199,6 +1152,7 @@ impl Tree {
             took_slow_path,
             matched_chars,
             input_char_count,
+            None,
         )
     }
 
@@ -1417,13 +1371,13 @@ impl Tree {
             }
             if let Some((node, chars, matched_tenants)) = resolved {
                 let match_tenant = Arc::clone(&matched_tenants[0]);
-                self.finish_match_with_tenants(
+                self.finish_match(
                     node,
                     match_tenant,
                     false,
                     chars,
                     input_char_count,
-                    matched_tenants,
+                    Some(matched_tenants),
                 )
             } else {
                 PrefixMatchResult {
@@ -1446,6 +1400,7 @@ impl Tree {
                 match_slow,
                 matched_chars,
                 input_char_count,
+                None,
             )
         };
 
@@ -1565,6 +1520,10 @@ impl Tree {
     /// timestamp touch on the resolved final node, and build the match result,
     /// which takes `tenant` as it is (the callers hand over the id they
     /// resolved, so the tail costs what the inline one did).
+    #[expect(
+        clippy::unused_self,
+        reason = "method logically belongs to the tree; the match's tail"
+    )]
     fn finish_match(
         &self,
         match_node: &NodeRef,
@@ -1572,34 +1531,7 @@ impl Tree {
         took_slow_path: bool,
         matched_chars: usize,
         input_char_count: usize,
-    ) -> PrefixMatchResult {
-        let matched_tenants = if matched_chars > 0 {
-            match_node.matched_tenants()
-        } else {
-            Vec::new()
-        };
-        self.finish_match_with_tenants(
-            match_node,
-            tenant,
-            took_slow_path,
-            matched_chars,
-            input_char_count,
-            matched_tenants,
-        )
-    }
-
-    #[expect(
-        clippy::unused_self,
-        reason = "method logically belongs to the tree; the match's tail"
-    )]
-    fn finish_match_with_tenants(
-        &self,
-        match_node: &NodeRef,
-        tenant: TenantId,
-        took_slow_path: bool,
-        matched_chars: usize,
-        input_char_count: usize,
-        matched_tenants: Vec<TenantId>,
+        matched_tenants: Option<Vec<TenantId>>,
     ) -> PrefixMatchResult {
         // On the slow path the original resolution populates the cache.
         if took_slow_path {
@@ -1617,6 +1549,13 @@ impl Tree {
                 .insert(Arc::clone(&tenant), epoch);
         }
 
+        let matched_tenants = matched_tenants.unwrap_or_else(|| {
+            if matched_chars > 0 {
+                match_node.matched_tenants()
+            } else {
+                Vec::new()
+            }
+        });
         PrefixMatchResult {
             tenant,
             matched_char_count: matched_chars,

@@ -150,10 +150,7 @@ impl CacheNamespace {
         format!("{d}{:016x}{d}", self.marker, d = TEXT_MARKER_DELIM)
     }
 
-    /// Length of the token-tree marker for a tree with `page_size`-token
-    /// pages: the marker fills whole pages, so the prompt's own page grid is
-    /// exactly what it is without a namespace and the match count for a given
-    /// prompt is unchanged.
+    /// Length of the padded token-tree namespace marker for `page_size`.
     pub fn token_marker_len(page_size: usize) -> usize {
         let page_size = page_size.max(1);
         TOKEN_MARKER_LEN.div_ceil(page_size) * page_size
@@ -169,8 +166,7 @@ impl CacheNamespace {
         keyed
     }
 
-    /// Parse a token-tree key into `(prompt_start, prompt)` when valid, or
-    /// `None` if `tokens` is empty or starts with a malformed namespace marker.
+    /// Parse a token-tree key into `(prompt_start, prompt)` if well-formed.
     fn split_keyed_tokens(tokens: &[u32]) -> Option<(usize, &[u32])> {
         let &first = tokens.first()?;
         if first & MARKER_TOKEN_BIT == 0 {
@@ -187,21 +183,14 @@ impl CacheNamespace {
         Some((prompt_start, &tokens[prompt_start..]))
     }
 
-    /// Effective prompt token length of a token-tree key (excluding any
-    /// namespace marker prefix and its padding). Returns `0` for empty,
-    /// marker-only, or malformed keys.
+    /// Prompt token length excluding any namespace marker prefix and padding (`0` if malformed).
     pub fn prompt_token_len(tokens: &[u32]) -> usize {
         Self::split_keyed_tokens(tokens).map_or(0, |(_, prompt)| prompt.len())
     }
 
-    /// Re-align a token-tree key received from another policy or mesh peer to
-    /// `target_page_size`. Unpartitioned keys are truncated to a whole multiple
-    /// of `target_page_size` without allocating; namespaced keys have their
-    /// marker padding rebuilt to `token_marker_len(target_page_size)` before
-    /// aligning the prompt tail, returning `None` when a non-empty prompt tail
-    /// is shorter than one target page (marker-only keys from legacy peers are
-    /// preserved with `prompt_len == 0` so homogeneous/heterogeneous meshes do
-    /// not repair-loop).
+    /// Re-align a remote token key to `target_page_size` (rebuilding marker padding if needed).
+    /// Returns `None` when a non-empty prompt tail is shorter than one target page, while preserving
+    /// marker-only keys (`prompt_len == 0`) so meshes do not repair-loop.
     pub fn realign_keyed_tokens(
         tokens: &[u32],
         target_page_size: usize,

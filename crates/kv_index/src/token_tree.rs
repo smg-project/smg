@@ -634,16 +634,9 @@ impl TokenTree {
         self.insert_tokens_hashed(tokens, tenant, Naming::UnlessNamed(path_hash));
     }
 
-    /// [`Self::insert_tokens_with_hash_unless_named`], and when `alias`
-    /// names a distinct non-zero remote `(hash, remote_len)` pair (such as a
-    /// longer prefix hash received from a peer with a smaller `page_size`),
-    /// records a bounded, eviction-aware alias for
-    /// [`Self::insert_tenant_by_hash`] without altering the node's canonical
-    /// [`Self::entry_by_hash`] key. When `evict_alias_on_full` is `false`
-    /// (bulk repair replay), an already-full per-node alias table keeps its
-    /// existing hot/triggered aliases rather than evicting them in tree walk
-    /// order; when `true` (targeted trigger refresh or exact-hit propagation),
-    /// the alias is promoted to the hot back and evicts the coldest front entry.
+    /// Like [`Self::insert_tokens_with_hash_unless_named`], plus a bounded alias from `alias`
+    /// when `alias_hash != path_hash`. `evict_alias_on_full` promotes to hot back (evicting cold
+    /// front) on targeted triggers, or inserts cold on bulk repair so hot aliases survive.
     pub fn insert_tokens_with_hash_unless_named_and_alias(
         &self,
         tokens: &[TokenId],
@@ -671,17 +664,7 @@ impl TokenTree {
     ) {
         let mut aliases = end.remote_aliases.lock();
         if evict_on_full {
-            if let Some(pos) = aliases.iter().position(|&h| h == alias_hash) {
-                aliases.remove(pos);
-            }
-            aliases.push_back(alias_hash);
-            self.remote_hashed.insert(
-                alias_hash,
-                RemoteHashAlias {
-                    node: Arc::downgrade(end),
-                    remote_len,
-                },
-            );
+            promote_alias_slot(&mut aliases, alias_hash);
             while aliases.len() > MAX_REMOTE_HASH_ALIASES_PER_NODE {
                 if let Some(victim) = aliases.pop_front() {
                     self.remote_hashed.remove_if(&victim, |_, alias| {
@@ -689,83 +672,64 @@ impl TokenTree {
                     });
                 }
             }
-        } else if aliases.contains(&alias_hash) {
-            // Bulk replay of an already-tracked alias keeps its current LRU position.
-            self.remote_hashed.insert(
-                alias_hash,
-                RemoteHashAlias {
-                    node: Arc::downgrade(end),
-                    remote_len,
-                },
-            );
-        } else if aliases.len() < MAX_REMOTE_HASH_ALIASES_PER_NODE {
-            // Bulk replay inserts into the cold front so hot/targeted aliases at
-            // the back are protected when capacity is later reached.
+        } else if !aliases.contains(&alias_hash) {
+            if aliases.len() >= MAX_REMOTE_HASH_ALIASES_PER_NODE {
+                return;
+            }
+            // Bulk replay inserts at the cold front so hot aliases at the back survive.
             aliases.push_front(alias_hash);
-            self.remote_hashed.insert(
-                alias_hash,
-                RemoteHashAlias {
-                    node: Arc::downgrade(end),
-                    remote_len,
-                },
-            );
         }
+        self.remote_hashed.insert(
+            alias_hash,
+            RemoteHashAlias {
+                node: Arc::downgrade(end),
+                remote_len,
+            },
+        );
     }
 
     fn touch_remote_hash_alias(node: &NodeRef, alias_hash: u64) {
         let mut aliases = node.remote_aliases.lock();
-        if aliases.back() == Some(&alias_hash) {
-            return;
-        }
-        if let Some(pos) = aliases.iter().position(|&h| h == alias_hash) {
-            aliases.remove(pos);
-            aliases.push_back(alias_hash);
-        }
+        promote_alias_slot(&mut aliases, alias_hash);
     }
 
-    /// Promote `alias_hash` to the hot end of the existing live node matching
-    /// aligned `tokens`, without creating nodes or attaching any tenants.
-    /// Returns `true` when the exact aligned node is still live and owns at
-    /// least one tenant, `false` if the node is absent or already purged.
-    pub fn promote_remote_hash_alias(
+    /// Resolve the live node covering page-aligned `tokens`, retrying across splits/evictions.
+    /// When `allow_compressed`, also matches prefixes ending inside a compressed edge.
+    fn resolve_prefix_node(
         &self,
         tokens: &[TokenId],
-        alias_hash: u64,
-        remote_len: usize,
-    ) -> bool {
+        allow_compressed: bool,
+    ) -> Option<(NodeRef, Vec<(TenantId, u64)>)> {
         const MAX_RETRIES: usize = 8;
         let page_size = self.page_size;
-        if alias_hash == 0
-            || tokens.is_empty()
-            || align_to_page(tokens.len(), page_size) != tokens.len()
-        {
-            return false;
+        if tokens.is_empty() || align_to_page(tokens.len(), page_size) != tokens.len() {
+            return None;
         }
         let clear_epoch = self.clear_epoch.load(Ordering::Acquire);
 
-        for attempt in 0..=MAX_RETRIES {
+        'retry: for attempt in 0..=MAX_RETRIES {
             let mut remaining = tokens;
             let mut parent = Arc::clone(&self.root);
             let mut current = Arc::clone(&self.root);
+            let mut compressed_prefix = false;
 
             while remaining.len() >= page_size {
                 let page_key = page_key_of(remaining, page_size);
-                let Some(child) = current
+                let child = current
                     .children
                     .get(&page_key)
-                    .map(|e| Arc::clone(e.value()))
-                else {
-                    return false;
-                };
+                    .map(|e| Arc::clone(e.value()))?;
 
                 let child_tokens = child.tokens.read();
                 if !std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(&current)) {
                     drop(child_tokens);
-                    if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
-                        return false;
+                    if self.clear_epoch.load(Ordering::Acquire) != clear_epoch
+                        || attempt == MAX_RETRIES
+                    {
+                        return None;
                     }
                     std::hint::spin_loop();
-                    continue;
+                    continue 'retry;
                 }
                 let child_len = child_tokens.len();
                 let match_len = common_page_prefix(remaining, &child_tokens, page_size);
@@ -775,40 +739,74 @@ impl TokenTree {
                     remaining = &remaining[match_len..];
                     parent = current;
                     current = child;
+                } else if allow_compressed && match_len == remaining.len() {
+                    parent = current;
+                    current = child;
+                    compressed_prefix = true;
+                    break;
                 } else {
-                    return false;
+                    return None;
                 }
             }
 
-            let has_tenants = !current.tenant_last_access_time.is_empty();
+            // Snapshot tenants before reachability validation so a tenant
+            // attached to a detached node after validation is never returned.
+            let tenants = if allow_compressed {
+                snapshot_tenants(&current)
+            } else {
+                Vec::new()
+            };
+            let has_tenants = if allow_compressed {
+                !tenants.is_empty()
+            } else {
+                !current.tenant_last_access_time.is_empty()
+            };
             let parent_unchanged =
                 std::ptr::eq(current.parent.read().as_ptr(), Arc::as_ptr(&parent));
             let full_path = self.path_of(&current);
             if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
-                return false;
-            }
-            if !has_tenants {
-                if (!parent_unchanged || full_path.is_none()) && attempt < MAX_RETRIES {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                return false;
-            }
-            if full_path.as_deref() != Some(tokens) || !parent_unchanged {
-                if attempt < MAX_RETRIES {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                return false;
+                return None;
             }
 
-            if current.path_hash.load(Ordering::Relaxed) == alias_hash {
-                return true;
+            let path_matches = full_path.as_deref().is_some_and(|p| {
+                if allow_compressed {
+                    p.starts_with(tokens)
+                } else {
+                    p == tokens
+                }
+            });
+            if has_tenants && path_matches && (!compressed_prefix || parent_unchanged) {
+                return Some((current, tenants));
             }
-            self.record_remote_hash_alias(alias_hash, &current, remote_len, true);
-            return true;
+            if attempt < MAX_RETRIES
+                && (!parent_unchanged || full_path.is_none() || (has_tenants && !path_matches))
+            {
+                std::hint::spin_loop();
+                continue;
+            }
+            return None;
         }
-        false
+        None
+    }
+
+    /// Promote `alias_hash` to the hot end of the existing live node matching
+    /// aligned `tokens`, without creating nodes or attaching any tenants.
+    pub fn promote_remote_hash_alias(
+        &self,
+        tokens: &[TokenId],
+        alias_hash: u64,
+        remote_len: usize,
+    ) -> bool {
+        if alias_hash == 0 {
+            return false;
+        }
+        let Some((current, _)) = self.resolve_prefix_node(tokens, false) else {
+            return false;
+        };
+        if current.path_hash.load(Ordering::Relaxed) != alias_hash {
+            self.record_remote_hash_alias(alias_hash, &current, remote_len, true);
+        }
+        true
     }
 
     fn retain_live_remote_hashes(&self) {
@@ -831,9 +829,11 @@ impl TokenTree {
                 })
     }
 
-    /// Look up the live root-to-node token path for canonical `path_hash`
-    /// without snapshotting or sorting tenants.
-    pub fn path_by_hash(&self, path_hash: u64) -> Option<Vec<TokenId>> {
+    fn lookup_hashed_node(
+        &self,
+        path_hash: u64,
+        with_tenants: bool,
+    ) -> Option<(Vec<TokenId>, Vec<(TenantId, u64)>)> {
         if path_hash == 0 {
             return None;
         }
@@ -842,36 +842,43 @@ impl TokenTree {
             .hashed
             .get(&path_hash)
             .and_then(|entry| entry.value().upgrade())?;
-        if node.path_hash.load(Ordering::Relaxed) != path_hash
-            || node.tenant_last_access_time.is_empty()
-        {
+        if node.path_hash.load(Ordering::Relaxed) != path_hash {
             return None;
         }
+        let tenants = if with_tenants {
+            let t = snapshot_tenants(&node);
+            if t.is_empty() {
+                return None;
+            }
+            t
+        } else if node.tenant_last_access_time.is_empty() {
+            return None;
+        } else {
+            Vec::new()
+        };
         let path = self.path_of(&node)?;
         if node.path_hash.load(Ordering::Relaxed) != path_hash
             || self.clear_epoch.load(Ordering::Acquire) != epoch
         {
             return None;
         }
-        Some(path)
+        Some((path, tenants))
     }
 
-    /// Attach `tenant` to the path an earlier hashed insert recorded under
-    /// `path_hash`, as [`Self::insert_tokens`] of those tokens would: along
-    /// the whole path. `false` when no live node carries the hash, the shape
-    /// of a path the tree evicted or never held; the caller then asks a peer
-    /// for the tokens. The path is read back from the node's parent chain,
-    /// each edge with its parent under the node's tokens guard (the pair a
-    /// split rewrites in one section), and inserted through the same descent
-    /// as any other sequence, so the attach meets every split and eviction
-    /// rule once, there.
+    /// Look up the live root-to-node token path for canonical `path_hash`
+    /// without snapshotting or sorting tenants.
+    pub fn path_by_hash(&self, path_hash: u64) -> Option<Vec<TokenId>> {
+        self.lookup_hashed_node(path_hash, false)
+            .map(|(path, _)| path)
+    }
+
+    /// Attach `tenant` to the live node recorded under `path_hash`.
+    /// Returns `false` if evicted or unknown so callers can request tree repair.
     pub fn insert_tenant_by_hash(&self, path_hash: u64, tenant: &str) -> bool {
         self.insert_tenant_by_hash_outcome(path_hash, tenant) != HashInsertOutcome::Miss
     }
 
-    /// [`Self::insert_tenant_by_hash`], returning whether the delta resolved
-    /// against the node's canonical aligned hash ([`HashInsertOutcome::Exact`])
-    /// or an unaligned remote alias ([`HashInsertOutcome::Alias`]).
+    /// Like [`Self::insert_tenant_by_hash`], distinguishing exact matches from remote aliases.
     pub fn insert_tenant_by_hash_outcome(&self, path_hash: u64, tenant: &str) -> HashInsertOutcome {
         if let Some(node) = self
             .hashed
@@ -910,147 +917,22 @@ impl TokenTree {
         HashInsertOutcome::Alias { remote_len }
     }
 
-    /// Look up the live root-to-node tokens and sorted `(tenant, epoch)` pairs
-    /// for `path_hash` without walking the tree from the root. Returns `None`
-    /// if no live node currently owns `path_hash`, its ancestor chain was
-    /// detached or cleared, or it holds no active tenants.
+    /// Look up live `(tokens, sorted tenants)` for `path_hash` without walking from root.
     #[expect(
         clippy::type_complexity,
         reason = "matches EntriesIter::Item tuple shape directly without adding a public alias"
     )]
     pub fn entry_by_hash(&self, path_hash: u64) -> Option<(Vec<TokenId>, Vec<(TenantId, u64)>)> {
-        if path_hash == 0 {
-            return None;
-        }
-        let epoch = self.clear_epoch.load(Ordering::Acquire);
-        let node = self
-            .hashed
-            .get(&path_hash)
-            .and_then(|entry| entry.value().upgrade())?;
-        if node.path_hash.load(Ordering::Relaxed) != path_hash {
-            return None;
-        }
-        // Snapshot tenants before the final reachability check so a tenant
-        // attached to a detached leaf after path validation can never be returned.
-        let tenants = snapshot_tenants(&node);
-        if tenants.is_empty() {
-            return None;
-        }
-        let path = self.path_of(&node)?;
-        if node.path_hash.load(Ordering::Relaxed) != path_hash
-            || self.clear_epoch.load(Ordering::Acquire) != epoch
-        {
-            return None;
-        }
-        Some((path, tenants))
+        self.lookup_hashed_node(path_hash, true)
     }
 
     /// Read-only, uncapped lookup of live `(tenant, epoch)` pairs holding the
-    /// full page-aligned prefix `tokens` (either on a node ending at `tokens`
-    /// or on a compressed edge whose prefix covers `tokens`), sorted by tenant
-    /// id.
-    ///
-    /// Unlike [`Self::match_prefix_with_counts`], this never calls
-    /// `touch_tenant` (so it cannot restore a concurrently evicted tenant) and
-    /// does not truncate at `MATCHED_TENANTS_CAP`. If a concurrent split or
-    /// eviction moves/detaches the selected node after descent, retries from
-    /// the root up to a bounded budget so a live prefix owner on the new split
-    /// parent is not missed. Returns an empty `Vec` if `tokens` is empty, not
-    /// aligned to `self.page_size`, not covered by any live node, or cleared
-    /// concurrently.
+    /// full page-aligned prefix `tokens`, sorted by tenant id.
+    /// Never calls `touch_tenant` or truncates at `MATCHED_TENANTS_CAP`.
     pub fn tenants_for_prefix(&self, tokens: &[TokenId]) -> Vec<(TenantId, u64)> {
-        const MAX_RETRIES: usize = 8;
-        let page_size = self.page_size;
-        if tokens.is_empty() || align_to_page(tokens.len(), page_size) != tokens.len() {
-            return Vec::new();
-        }
-        let clear_epoch = self.clear_epoch.load(Ordering::Acquire);
-
-        for attempt in 0..=MAX_RETRIES {
-            let mut remaining = tokens;
-            let mut parent = Arc::clone(&self.root);
-            let mut current = Arc::clone(&self.root);
-            let mut compressed_prefix = false;
-
-            while remaining.len() >= page_size {
-                let page_key = page_key_of(remaining, page_size);
-                let Some(child) = current
-                    .children
-                    .get(&page_key)
-                    .map(|e| Arc::clone(e.value()))
-                else {
-                    return Vec::new();
-                };
-
-                let child_tokens = child.tokens.read();
-                if !std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(&current)) {
-                    drop(child_tokens);
-                    if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
-                        return Vec::new();
-                    }
-                    std::hint::spin_loop();
-                    continue;
-                }
-                let child_len = child_tokens.len();
-                let match_len = common_page_prefix(remaining, &child_tokens, page_size);
-                drop(child_tokens);
-
-                if match_len == child_len {
-                    remaining = &remaining[match_len..];
-                    parent = current;
-                    current = child;
-                } else if match_len == remaining.len() {
-                    // `remaining` is a page-aligned prefix of this compressed
-                    // edge: every tenant on `child` holds all of `tokens`.
-                    parent = current;
-                    current = child;
-                    compressed_prefix = true;
-                    break;
-                } else {
-                    return Vec::new();
-                }
-            }
-
-            // Snapshot tenants before reachability validation so a tenant
-            // attached to a detached node after path validation is never
-            // returned.
-            let tenants = snapshot_tenants(&current);
-            let parent_unchanged =
-                std::ptr::eq(current.parent.read().as_ptr(), Arc::as_ptr(&parent));
-            let full_path = self.path_of(&current);
-            if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
-                return Vec::new();
-            }
-
-            if tenants.is_empty() {
-                if (!parent_unchanged || full_path.is_none()) && attempt < MAX_RETRIES {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                return Vec::new();
-            }
-
-            let Some(full_path) = full_path else {
-                if attempt < MAX_RETRIES {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                return Vec::new();
-            };
-            if !full_path.starts_with(tokens) {
-                if attempt < MAX_RETRIES {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                return Vec::new();
-            }
-            if compressed_prefix && !parent_unchanged && attempt < MAX_RETRIES {
-                std::hint::spin_loop();
-                continue;
-            }
-            return tenants;
-        }
-        Vec::new()
+        self.resolve_prefix_node(tokens, true)
+            .map(|(_, tenants)| tenants)
+            .unwrap_or_default()
     }
 
     /// How many paths a hash names (the size of the mesh lookup).
@@ -1063,13 +945,8 @@ impl TokenTree {
         path_from_root(&self.root, node)
     }
 
-    /// Apply `naming` at `node`, the end of an inserted path. The two named
-    /// arms may race on one node (a repair page streams while requests
-    /// route); their orders are chosen so that every interleaving ends with
-    /// the request's hash on the node and one entry in the map: a request
-    /// inserts its entry, swaps the node's hash and removes the earlier
-    /// entry (`record_hash`); a repair that has read the node as unnamed
-    /// claims it through [`Self::claim_unless_named`].
+    /// Apply `naming` at `node`; request writes swap hash and evict old entries (`record_hash`),
+    /// while repair uses `claim_unless_named` so concurrent requests always win.
     fn record(&self, node: &NodeRef, naming: Naming) {
         match naming {
             Naming::None => {}
@@ -1082,13 +959,7 @@ impl TokenTree {
         }
     }
 
-    /// A repair's claim of a node it read as unnamed: insert the entry,
-    /// compare-exchange the node's hash from 0, and take the entry back only
-    /// when the exchange lost to a different hash. A request that named the
-    /// node with this same hash in between wrote this same entry (the request
-    /// path and a repair page hash a node's page-aligned path alike), so the
-    /// entry is the request's as much as the repair's and stays; removing it
-    /// would leave a named node that no lookup reaches until its eviction.
+    /// Claim an unnamed node for repair via CAS from `0`; drops our map entry only on loss.
     fn claim_unless_named(&self, node: &NodeRef, path_hash: u64) {
         self.hashed.insert(path_hash, Arc::downgrade(node));
         if let Err(current) =
@@ -1103,14 +974,7 @@ impl TokenTree {
         }
     }
 
-    /// Remember `node` as the end of the path hashed `path_hash`: the node
-    /// carries the hash and the map names the node. A node that already
-    /// carries it costs one load; a hash moving to another node (its earlier
-    /// node was detached and the tokens re-inserted) replaces the entry; a
-    /// node handed a second hash (two sequences that differ only inside
-    /// their last, unaligned page end at one node) keeps the newer one and
-    /// its earlier entry leaves the map, so a node is named once and the
-    /// map holds at most one entry per hashed node.
+    /// Point `path_hash` at `node` and retire any prior hash on the same node so each node keeps at most one canonical key.
     fn record_hash(&self, node: &NodeRef, path_hash: Option<u64>) {
         let Some(path_hash) = path_hash else {
             return;
@@ -2909,6 +2773,17 @@ impl RadixTree for TokenTree {
     fn reset(&self) {
         self.clear();
     }
+}
+
+#[inline]
+fn promote_alias_slot(aliases: &mut VecDeque<u64>, alias_hash: u64) {
+    if aliases.back() == Some(&alias_hash) {
+        return;
+    }
+    if let Some(pos) = aliases.iter().position(|&h| h == alias_hash) {
+        aliases.remove(pos);
+    }
+    aliases.push_back(alias_hash);
 }
 
 #[cfg(test)]

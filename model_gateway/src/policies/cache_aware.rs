@@ -114,8 +114,7 @@ use arc_swap::ArcSwap;
 use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
     compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
-    ContentHash, ModelPlacements, ModelTrees, OverlapScores, PrefixMatchResult, TenantId,
-    TokenTree, Tree,
+    ContentHash, ModelPlacements, ModelTrees, OverlapScores, TenantId, TokenTree, Tree,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
@@ -771,22 +770,17 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Unique identifier for this policy instance, used by mesh wiring to
-    /// detect mid-repair policy replacement.
+    /// Unique policy instance id, used to detect mid-repair policy replacement.
     pub(crate) fn instance_id(&self) -> u64 {
         self.instance_id
     }
 
-    /// Configured KV cache block size (clamped to at least 1), used by mesh
-    /// wiring to detect when a finer-grained policy can store more of an
-    /// aliased remote token prefix than a coarser policy that only hit via alias.
+    /// Configured KV cache block size (clamped to at least 1).
     pub(crate) fn block_size(&self) -> usize {
         self.config.block_size.max(1)
     }
 
-    /// Apply a remote tenant delta and report whether it resolved against a
-    /// canonical aligned node ([`kv_index::HashInsertOutcome::Exact`]) or an
-    /// unaligned remote alias ([`kv_index::HashInsertOutcome::Alias`]).
+    /// Apply a remote tenant delta and report whether it matched an exact node or remote alias.
     pub(crate) fn apply_known_remote_insert_outcome(
         &self,
         model_id: &str,
@@ -819,15 +813,12 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Whether this policy stores prefix state in radix trees (`Tree` mode)
-    /// rather than the TTL'd `placement_index` (`Hash` mode). Hash-mode
-    /// policies never sweep `self.trees`, so mesh tree sync skips them.
+    /// Whether this policy uses radix trees (`Tree` mode) rather than `Hash` mode.
     pub(crate) fn uses_prefix_tree(&self) -> bool {
         self.config.cache_index != CacheIndexKind::Hash
     }
 
-    /// Whether this policy currently holds a live canonical node for
-    /// `node_hash` in `(model_id, tree_kind)`.
+    /// Whether this policy holds a live canonical node for `(model_id, tree_kind, node_hash)`.
     pub(crate) fn has_canonical_hash(
         &self,
         model_id: &str,
@@ -850,8 +841,7 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Lightweight path-only lookup by canonical `node_hash` without
-    /// snapshotting or sorting tenants.
+    /// Path-only lookup by canonical `node_hash` without snapshotting tenants.
     pub(crate) fn lookup_path_by_hash(
         &self,
         model_id: &str,
@@ -876,10 +866,7 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Apply a remote tenant delta along an already-resolved path into this
-    /// policy, rebuilding namespaced token markers at this policy's
-    /// `block_size`, naming any unnamed/split node, and promoting an unaligned
-    /// remote alias when the local key differs from the sender's key.
+    /// Apply a remote delta along a resolved path, realigning token markers and recording aliases.
     pub(crate) fn apply_remote_insert_for_path(
         &self,
         model_id: &str,
@@ -916,12 +903,7 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Look up live `(tenant, epoch)` pairs holding the exact path named by
-    /// `entry` when a policy missed hash lookup (for example, an unhashed split
-    /// prefix node). Read-only and uncapped: delegates to
-    /// [`kv_index::StringTree::tenants_for_prefix`] and
-    /// [`kv_index::TokenTree::tenants_for_prefix`] without updating access
-    /// timestamps or capping results at routing's tenant limit.
+    /// Read-only, uncapped tenant lookup for the exact path named by `entry`.
     pub(crate) fn lookup_tenants_for_entry(
         &self,
         model_id: &str,
@@ -945,10 +927,7 @@ impl CacheAwarePolicy {
         }
     }
 
-    /// Test-only: the mesh flag without an adapter, so tests of the hashed
-    /// inserts and of a delta's resolution need no mesh wiring; production
-    /// code goes through [`Self::set_mesh_tree_sync`], which flips both
-    /// fields together.
+    /// Test-only: set the mesh-attached flag without wiring an adapter.
     #[cfg(test)]
     pub fn set_mesh_attached_for_test(&self, attached: bool) {
         self.mesh_attached.store(attached, Ordering::Relaxed);
@@ -1234,9 +1213,16 @@ impl CacheAwarePolicy {
     /// size-based eviction alone would retain its subtree forever.
     pub fn remove_worker_by_url(&self, url: &str) {
         if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
-            adapter.invalidate_buffered_worker(None, url);
+            adapter.with_repair_purge_guard(
+                None,
+                |w| w == url,
+                || {
+                    self.remove_worker_by_url_local(url);
+                },
+            );
+        } else {
+            self.remove_worker_by_url_local(url);
         }
-        self.remove_worker_by_url_local(url);
     }
 
     pub(crate) fn remove_worker_by_url_local(&self, url: &str) {
@@ -1373,38 +1359,19 @@ pub(crate) enum RepairPath {
 /// Local seeding status for a `(model_id, tree_kind)` tree in a [`TreeHandle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeSeedState {
-    /// No local tree-mode cache-aware policy serves this model (for example a
-    /// Random or RoundRobin policy, or a cache-aware policy with
-    /// `cache_index = hash`); repair requests should be skipped rather than
-    /// pulling pages that nothing can apply.
+    /// No local tree-mode policy serves this model; skip repair requests.
     NoPolicy,
-    /// At least one local tree-mode cache-aware policy serves this model and
-    /// has not yet completed a cold-start full repair. Carries the current
-    /// policy-set generation token so mid-sync policy replacement can be
-    /// detected.
+    /// At least one tree-mode policy has not completed a cold-start repair.
     Unseeded(u64),
-    /// Every local tree-mode cache-aware policy serving this model has
-    /// completed a cold-start full repair.
+    /// Every tree-mode policy for this model completed a cold-start repair.
     Seeded(u64),
 }
 
-/// Handle the policy exposes so mesh-adjacent consumers can apply
-/// remote tenant inserts against the local tree without reaching
-/// into private fields. Defined here (not in the adapter) to keep
-/// the dependency direction `adapter → policy`.
+/// Handle exposed so mesh sync can inspect and update gateway prefix trees
+/// without depending on policy internals (`adapter → policy`).
 pub trait TreeHandle: Send + Sync + std::fmt::Debug {
-    /// If the local tree holds the node that ends the path `node_hash`
-    /// names (a path this gateway inserted with its hash: a request it
-    /// routed while the mesh was attached, or a repaired entry), record
-    /// `worker_url` as a tenant of that whole path and return `true`.
-    /// Returns `false` when it does not — the path was evicted or never
-    /// seen — and the caller is expected to request repair so the path
-    /// can be reconstructed from a peer.
-    ///
-    /// This subsumes "is the hash known?" plus "apply the
-    /// insert": the adapter doesn't need separate read+write
-    /// trips, and the text never crosses the trait boundary (the
-    /// tree that owns the node owns the lookup and its eviction).
+    /// Attach `worker_url` if `node_hash` resolves locally; returns `false` on
+    /// miss so the adapter triggers repair.
     fn apply_known_remote_insert(
         &self,
         model_id: &str,
@@ -1413,31 +1380,20 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         worker_url: &str,
     ) -> bool;
 
-    /// Inspect whether a local tree-mode cache-aware policy exists for
-    /// `(model_id, tree_kind)` and whether its tree instance has completed a
-    /// cold-start full repair. Defaults to [`TreeSeedState::Unseeded`] with
-    /// generation `1` so mock handles without policy lifecycle tracking still
-    /// exercise full syncs.
+    /// Local seeding status for `(model_id, tree_kind)` with policy-set generation.
     fn tree_seed_state(&self, _model_id: &str, _tree_kind: TreeKind) -> TreeSeedState {
         TreeSeedState::Unseeded(1)
     }
 
-    /// Record that the local `(model_id, tree_kind)` tree instance has
-    /// completed a cold-start full repair, provided its current policy-set
-    /// generation still matches `expected_generation`.
+    /// Mark `(model_id, tree_kind)` seeded when `expected_generation` still matches.
     fn mark_tree_seeded(&self, _model_id: &str, _tree_kind: TreeKind, _expected_generation: u64) {}
 
-    /// Whether this handle maintains a hash-indexed prefix tree for `model_id`,
-    /// distinguishing "no hash index available" from "hash missing or evicted"
-    /// when [`Self::lookup_repair_entry`] returns `None`.
+    /// Whether this handle maintains a hash-indexed prefix tree for `model_id`.
     fn supports_hash_lookup(&self, _model_id: &str) -> bool {
         false
     }
 
-    /// Resolve one [`RepairEntry`] by its `node_hash` via the hash index,
-    /// reconstructing the root-to-node path in `O(depth)` without scanning the
-    /// full tree. Returns `None` when the hash is absent/evicted or when
-    /// [`Self::supports_hash_lookup`] is `false`.
+    /// Resolve one [`RepairEntry`] by `node_hash` in `O(depth)` without a full scan.
     fn lookup_repair_entry(
         &self,
         _model_id: &str,
@@ -1447,26 +1403,15 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         None
     }
 
-    /// Open a stream of `RepairEntry` for one `(model_id,
-    /// tree_kind)`, in the deterministic pre-order produced by
-    /// the underlying tree's `iter_entries`. Returns `None` if
-    /// no tree exists locally for that model. Paging is wire
-    /// shape and lives in the adapter, not on this trait — the
-    /// stream just yields entries one at a time.
+    /// Open a pre-order [`RepairEntry`] stream for `(model_id, tree_kind)`.
     fn open_repair_stream(
         &self,
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>>;
 
-    /// Open a repair stream together with an opaque policy-instance token
-    /// identifying which local policy tree backs it, or reopen that specific
-    /// policy when `preferred_policy_id` is `Some(id)`. When
-    /// `preferred_policy_id` is `None` and `preferred_hash` is `Some(hash)`,
-    /// prefer a policy that canonically holds `hash` (for example a finer-
-    /// grained decode tree holding a 48-token prefix while a 32-token prefill
-    /// tree precedes it). Returns `None` when no matching tree exists or the
-    /// pinned policy was replaced.
+    /// Open a stream plus policy-instance id, reopening `preferred_policy_id` on
+    /// retry or preferring the policy holding `preferred_hash` canonically.
     fn open_repair_stream_bound(
         &self,
         model_id: &str,
@@ -1481,22 +1426,10 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
             .map(|stream| (0, stream))
     }
 
-    /// Apply every entry in `page` to the local `(model_id,
-    /// tree_kind)` tree, creating the tree if it doesn't yet
-    /// exist locally. Returns the number of entries successfully
-    /// applied (entries whose variant doesn't match `tree_kind`
-    /// are logged and skipped, not applied). Idempotent —
-    /// reapplying the same page is a no-op on the tree state
-    /// because the underlying radix tree's `insert_text` /
-    /// `insert_tokens` are themselves idempotent for the same
-    /// `(path, tenant)` pair.
+    /// Idempotently apply every matching entry in `page` to local trees.
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize;
 
-    /// Promote a remote token hash alias on any live aligned node matching
-    /// `tokens` at each local policy's `block_size`, without creating nodes or
-    /// reinserting tenants. Used during repair page ingestion so triggering and
-    /// coalesced hashes stay hot across bulk replay without resurrecting
-    /// workers purged mid-repair. Default no-op for mock handles.
+    /// Promote a remote token alias on live aligned nodes without inserting tenants.
     fn promote_remote_alias(
         &self,
         _model_id: &str,
@@ -4258,6 +4191,44 @@ impl CacheAwarePolicy {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards directly to select_matched_candidate and resolve_selection"
+    )]
+    fn select_by_match_rate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        healthy_indices: &[usize],
+        matched_tenants: &[kv_index::TenantId],
+        matched: usize,
+        input: usize,
+        request_len: usize,
+        unit: PrefixUnit,
+        spill: SpillPoolContext<'_>,
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        let match_rate = if input == 0 {
+            0.0
+        } else {
+            matched as f32 / input as f32
+        };
+        let request = self.tree_request(request_len, spill.summary_avg_load());
+        if match_rate > self.config.cache_threshold {
+            self.select_matched_candidate(
+                workers,
+                healthy_indices,
+                matched_tenants,
+                matched,
+                &request,
+                unit,
+                spill,
+                info,
+            )
+        } else {
+            self.resolve_selection(workers, healthy_indices, &[], &request, unit, spill, info)
+        }
+    }
+
     /// Select worker using token-based tree (requests routed by token ids)
     fn select_worker_with_tokens(
         &self,
@@ -4269,68 +4240,36 @@ impl CacheAwarePolicy {
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
         let tree = self.trees.token_tree_or_new(model_id);
-
-        // The namespaced key (see `keyed_tokens`); a match count read from
-        // the tree has `marker_len` subtracted.
         let (keyed, marker_len) = self.keyed_tokens(info, tokens);
         let keyed: &[u32] = &keyed;
 
-        // With the mesh attached the path's hash rides on the insert (the tree
-        // remembers the node that ends this path, so a peer's delta naming the
-        // hash resolves there) and on the delta published below. The hash is of
-        // the page-aligned prefix, the path the tree stores, so every prompt
-        // that ends at a node names it by the one hash a repair page's entry
-        // (an aligned path) names it by; a prompt under one page is never
-        // inserted, so there is no node to name and no delta.
+        // Hash the page-aligned prefix so requests and repair entries share one key;
+        // sub-page prompts end at root with no node or delta.
         let aligned = tree.aligned_len(keyed.len());
         let path_hash = (self.mesh_attached() && aligned > marker_len)
             .then(|| kv_index::hash_token_path(&keyed[..aligned]));
 
-        // One fused descent: match first, choose and credit the final worker
-        // from the affinity/spill candidate set in one LeastLoad call, then
-        // insert only that worker before the closure returns. Probe eligible
-        // healthy workers directly against the matched node before capping so
-        // cross-role or unhealthy holders cannot crowd out cached workers and
-        // no per-request HashSet allocation is needed.
         let mut selected_idx: Option<usize> = None;
-        let select_candidate = |result: &PrefixMatchResult| {
-            let matched = result.matched_token_count.saturating_sub(marker_len);
-            let input = result.input_token_count.saturating_sub(marker_len);
-            let match_rate = if input == 0 {
-                0.0
-            } else {
-                matched as f32 / input as f32
-            };
-            let request = self.tree_request(tokens.len(), spill.summary_avg_load());
-            selected_idx = if match_rate > self.config.cache_threshold {
-                self.select_matched_candidate(
-                    workers,
-                    healthy_indices,
-                    &result.matched_tenants,
-                    matched,
-                    &request,
-                    PrefixUnit::Tokens,
-                    spill,
-                    info,
-                )
-            } else {
-                self.resolve_selection(
-                    workers,
-                    healthy_indices,
-                    &[],
-                    &request,
-                    PrefixUnit::Tokens,
-                    spill,
-                    info,
-                )
-            };
-            selected_idx.map(|idx| workers[idx].url())
-        };
         let result = tree.match_and_insert_with_hash_for_candidates(
             keyed,
             path_hash,
             |cb| Self::visit_healthy_urls(workers, healthy_indices, cb),
-            select_candidate,
+            |result| {
+                let matched = result.matched_token_count.saturating_sub(marker_len);
+                let input = result.input_token_count.saturating_sub(marker_len);
+                selected_idx = self.select_by_match_rate(
+                    workers,
+                    healthy_indices,
+                    &result.matched_tenants,
+                    matched,
+                    input,
+                    tokens.len(),
+                    PrefixUnit::Tokens,
+                    spill,
+                    info,
+                );
+                selected_idx.map(|idx| workers[idx].url())
+            },
         );
 
         self.log_tree_decision(
@@ -4368,72 +4307,46 @@ impl CacheAwarePolicy {
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
         let tree = self.trees.string_tree_or_new(model_id);
-
-        // Same partition rule as the token tree, in chars.
         let (keyed, marker_len) = Self::keyed_text(info, text);
         let keyed: &str = &keyed;
 
-        // The hash rides on the insert and the delta while the mesh is
-        // attached (see `select_worker_with_tokens`); the empty text ends at
-        // the root, which no hash names.
         let path_hash =
             (self.mesh_attached() && !keyed.is_empty()).then(|| kv_index::hash_node_path(keyed));
 
-        // Unpartitioned keys strip leading marker delimiters; size the exact
-        // text slice the tree matched against.
+        // Unpartitioned keys strip leading marker delimiters; size the exact text slice matched.
         let body = if marker_len == 0 { keyed } else { text };
         let input_bytes = body.len();
         let mut matched_bytes_out = 0usize;
         let mut selected_idx: Option<usize> = None;
-        let select_candidate = |result: &PrefixMatchResult| {
-            let matched_chars = result.matched_char_count.saturating_sub(marker_len);
-            // Fast paths avoid scanning `body` on misses, full hits, and pure-ASCII inputs.
-            let matched = if matched_chars == 0 {
-                0
-            } else if result.matched_char_count == result.input_char_count {
-                input_bytes
-            } else if result.input_char_count.saturating_sub(marker_len) == input_bytes {
-                matched_chars
-            } else {
-                body.chars().take(matched_chars).map(char::len_utf8).sum()
-            };
-            matched_bytes_out = matched;
-            let input = input_bytes;
-            let match_rate = if input == 0 {
-                0.0
-            } else {
-                matched as f32 / input as f32
-            };
-            let request = self.tree_request(input, spill.summary_avg_load());
-            selected_idx = if match_rate > self.config.cache_threshold {
-                self.select_matched_candidate(
-                    workers,
-                    healthy_indices,
-                    &result.matched_tenants,
-                    matched,
-                    &request,
-                    PrefixUnit::Bytes,
-                    spill,
-                    info,
-                )
-            } else {
-                self.resolve_selection(
-                    workers,
-                    healthy_indices,
-                    &[],
-                    &request,
-                    PrefixUnit::Bytes,
-                    spill,
-                    info,
-                )
-            };
-            selected_idx.map(|idx| workers[idx].url())
-        };
         let result = tree.match_and_insert_with_hash_for_candidates(
             keyed,
             path_hash,
             |cb| Self::visit_healthy_urls(workers, healthy_indices, cb),
-            select_candidate,
+            |result| {
+                let matched_chars = result.matched_char_count.saturating_sub(marker_len);
+                let matched = if matched_chars == 0 {
+                    0
+                } else if result.matched_char_count == result.input_char_count {
+                    input_bytes
+                } else if result.input_char_count.saturating_sub(marker_len) == input_bytes {
+                    matched_chars
+                } else {
+                    body.chars().take(matched_chars).map(char::len_utf8).sum()
+                };
+                matched_bytes_out = matched;
+                selected_idx = self.select_by_match_rate(
+                    workers,
+                    healthy_indices,
+                    &result.matched_tenants,
+                    matched,
+                    input_bytes,
+                    input_bytes,
+                    PrefixUnit::Bytes,
+                    spill,
+                    info,
+                );
+                selected_idx.map(|idx| workers[idx].url())
+            },
         );
 
         self.log_tree_decision(

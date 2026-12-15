@@ -19,7 +19,7 @@
 //! reach into the gossip controller directly.
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -218,13 +218,7 @@ struct PagingIter {
 }
 
 impl PagingIter {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "production responders call new_for_policy; tests exercise unbound cursors via new"
-        )
-    )]
+    #[cfg(test)]
     fn new(
         stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
         session_id: Uuid,
@@ -426,12 +420,8 @@ fn repair_entry_size(entry: &RepairEntry) -> usize {
 /// Magic tag identifying a policy-bound repair cursor (`"SMGCURS1"`).
 const BOUND_CURSOR_MAGIC: u64 = 0x534d_4743_5552_5331;
 
-/// Encode an opaque resume cursor. Unbound streams (`policy_id == 0`) keep the
-/// legacy 8-byte `u64` wire shape; policy-bound streams encode
-/// `(0u64, BOUND_CURSOR_MAGIC, responder_instance_id, policy_id, skip)` (40
-/// bytes). Placing `0u64` first ensures older responders decoding a legacy
-/// `u64` skip count safely restart at `0` during rolling upgrades instead of
-/// applying another peer's or policy's skip count.
+/// Encode a resume cursor. Bound streams pack a 40B `(0, magic, responder_id, policy_id, skip)`
+/// tuple whose leading zero forces legacy responders to restart cleanly at `0`.
 fn encode_cursor(skip: u64, policy_id: u64, responder_instance_id: u64) -> Vec<u8> {
     if policy_id == 0 {
         bincode::serialize(&skip).unwrap_or_default()
@@ -450,14 +440,13 @@ fn encode_cursor(skip: u64, policy_id: u64, responder_instance_id: u64) -> Vec<u
 /// Decoded repair resume cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodedCursor {
-    /// Start from entry `0` (no cursor, malformed bytes, or a bound cursor
-    /// from another peer or earlier responder process).
     Fresh,
-    /// Legacy 8-byte unbound `u64` skip count (applied only to unbound handles
-    /// with `policy_id == 0`; bound policy streams restart at `0`).
+    /// Legacy 8-byte skip count (applied only when `policy_id == 0`).
     LegacySkip(u64),
-    /// Bound cursor matching this responder process's `responder_instance_id`.
-    Bound { skip: u64, policy_id: u64 },
+    Bound {
+        skip: u64,
+        policy_id: u64,
+    },
 }
 
 /// Decode a [`TreeRepairRequest::cursor`] against `local_responder_instance_id`.
@@ -488,33 +477,15 @@ fn decode_cursor(cursor: Option<&[u8]>, local_responder_instance_id: u64) -> Dec
     DecodedCursor::Fresh
 }
 
-/// Hard cap on unknown-hash deltas buffered while a repair session is in flight
-/// for a `(model_id, tree_kind)`, preventing unbounded memory growth during a
-/// prolonged repair burst while still replaying coalesced misses on completion.
+/// Cap on unknown-hash deltas coalesced per `(model_id, tree_kind)` while repair is in flight.
 const MAX_COALESCED_DELTAS_PER_REPAIR: usize = 256;
 
-/// Maximum number of follow-up repair hops a coalesced unknown-hash delta may
-/// trigger after being deferred behind an earlier in-flight repair. Three hops
-/// covers distinct Encode / Prefill / Decode role trees on a single model while
-/// preventing a burst of unresolvable hashes (for example, sub-page prompts from
-/// a finer-grained peer or hashes absent from the chosen responder) from
-/// cascading into sequential full-tree repairs.
+/// Max follow-up repair hops a coalesced miss may trigger (covers Encode/Prefill/Decode roles).
 const MAX_COALESCED_REPLAY_HOPS: u8 = 3;
-
-/// Maximum number of recent worker purges retained for guarding in-flight
-/// coalesced-delta replay against a concurrent worker removal.
-const MAX_RECENT_WORKER_PURGES: usize = 256;
 
 struct CoalescedDelta {
     delta: TreeDelta,
     replay_hops: u8,
-    buffered_at_purge_seq: u64,
-}
-
-struct WorkerPurgeEvent {
-    seq: u64,
-    model_key: Option<String>,
-    worker_url: String,
 }
 
 /// Per-session bookkeeping for an in-flight repair request.
@@ -542,16 +513,11 @@ struct RepairProgress {
     /// is complete only when every page through this index has
     /// been applied.
     terminal_page_index: Option<u32>,
-    /// Unknown-hash trigger carried across retries and peer failovers so
-    /// responders keep selecting the matching policy.
+    /// Trigger hash carried across retries so responders pick the matching policy.
     trigger_hash: u64,
-    /// Initiating and coalesced unknown-hash deltas buffered while this
-    /// session is in flight, replayed on completion so the initiating worker
-    /// and misses from other role policies are applied or repaired instead of
-    /// silently discarded.
+    /// Unknown-hash deltas buffered while this repair is in flight, replayed on completion.
     coalesced_deltas: Vec<CoalescedDelta>,
-    /// Exact set of `node_hash` values present in `coalesced_deltas` for O(1)
-    /// page-arrival alias promotion lookups.
+    /// `node_hash` index into `coalesced_deltas` for O(1) page-arrival checks.
     coalesced_hashes: HashSet<u64>,
 }
 
@@ -587,27 +553,19 @@ impl RepairProgress {
         now: Instant,
         delta: &TreeDelta,
         replay_hops: u8,
-        buffered_at_purge_seq: u64,
     ) -> Self {
         let mut progress =
             Self::with_trigger_hash(session_id, target_peer_id, now, delta.node_hash);
-        progress.push_coalesced_delta(delta, replay_hops, buffered_at_purge_seq);
+        progress.push_coalesced_delta(delta, replay_hops);
         progress
     }
 
-    fn push_coalesced_delta(
-        &mut self,
-        delta: &TreeDelta,
-        replay_hops: u8,
-        buffered_at_purge_seq: u64,
-    ) {
+    fn push_coalesced_delta(&mut self, delta: &TreeDelta, replay_hops: u8) {
         if let Some(existing) = self.coalesced_deltas.iter_mut().find(|existing| {
             existing.delta.node_hash == delta.node_hash
                 && existing.delta.worker_url == delta.worker_url
         }) {
             existing.replay_hops = existing.replay_hops.min(replay_hops);
-            existing.buffered_at_purge_seq =
-                existing.buffered_at_purge_seq.max(buffered_at_purge_seq);
             return;
         }
         if self.coalesced_deltas.len() >= MAX_COALESCED_DELTAS_PER_REPAIR {
@@ -617,7 +575,6 @@ impl RepairProgress {
         self.coalesced_deltas.push(CoalescedDelta {
             delta: delta.clone(),
             replay_hops,
-            buffered_at_purge_seq,
         });
     }
 
@@ -629,6 +586,26 @@ impl RepairProgress {
             self.coalesced_hashes
                 .extend(self.coalesced_deltas.iter().map(|q| q.delta.node_hash));
         }
+    }
+
+    fn take_matching_coalesced(&mut self, matched_hashes: &HashSet<u64>) -> Vec<CoalescedDelta> {
+        if matched_hashes.is_empty() || self.coalesced_deltas.is_empty() {
+            return Vec::new();
+        }
+        let mut matched = Vec::new();
+        let mut kept = Vec::with_capacity(self.coalesced_deltas.len());
+        for queued in std::mem::take(&mut self.coalesced_deltas) {
+            if matched_hashes.contains(&queued.delta.node_hash) {
+                matched.push(queued);
+            } else {
+                kept.push(queued);
+            }
+        }
+        self.coalesced_deltas = kept;
+        self.coalesced_hashes.clear();
+        self.coalesced_hashes
+            .extend(self.coalesced_deltas.iter().map(|q| q.delta.node_hash));
+        matched
     }
 
     /// Cursor at the end of the highest contiguous applied
@@ -690,11 +667,10 @@ pub struct TreeSyncAdapter {
     /// so a restarted responder process (even with the same pod/node name)
     /// never accepts a cursor issued by an earlier run.
     responder_instance_id: u64,
-    /// Monotonic counter bumped on worker removal so buffered coalesced deltas
-    /// drained just before a purge skip replaying the purged worker without
-    /// locking on the uncontended fast path.
-    purge_seq: AtomicU64,
-    recent_purges: Mutex<VecDeque<WorkerPurgeEvent>>,
+    /// Serializes worker purges against repair-page application and
+    /// buffered-delta replay so neither a pre-purge snapshot nor a
+    /// concurrently completing repair can resurrect a removed worker.
+    replay_purge_lock: Mutex<()>,
     node_name: String,
     /// Keeps the drain registration alive; dropping it unregisters
     /// from the mesh. `OnceLock` guards against a second `start`.
@@ -794,8 +770,7 @@ impl TreeSyncAdapter {
                 0 => 1,
                 id => id,
             },
-            purge_seq: AtomicU64::new(0),
-            recent_purges: Mutex::new(VecDeque::new()),
+            replay_purge_lock: Mutex::new(()),
             node_name,
             drain_handle: OnceLock::new(),
         })
@@ -1110,56 +1085,28 @@ impl TreeSyncAdapter {
         let requested_hash = match request.reason {
             RepairReason::UnknownHash(node_hash) => (node_hash != 0).then_some(node_hash),
         };
-        let decoded = decode_cursor(request.cursor.as_deref(), self.responder_instance_id);
-        let (policy_id, stream, start_skip): (
-            u64,
-            Box<dyn Iterator<Item = RepairEntry> + Send>,
-            u64,
-        ) = match decoded {
-            DecodedCursor::Bound {
-                skip,
-                policy_id: target_pid,
-            } => match self.tree.open_repair_stream_bound(
+        let open = |pid| {
+            self.tree.open_repair_stream_bound(
                 &request.model_id,
                 request.tree_kind,
-                Some(target_pid),
+                pid,
                 requested_hash,
-            ) {
-                Some((pid, stream)) => (pid, stream, skip),
-                None => match self.tree.open_repair_stream_bound(
-                    &request.model_id,
-                    request.tree_kind,
-                    None,
-                    requested_hash,
-                ) {
-                    Some((pid, stream)) => (pid, stream, 0),
-                    None => (0, Box::new(std::iter::empty()), 0),
-                },
-            },
-            DecodedCursor::LegacySkip(skip) => match self.tree.open_repair_stream_bound(
-                &request.model_id,
-                request.tree_kind,
-                None,
-                requested_hash,
-            ) {
-                // Only apply an unbound legacy skip to unbound handles
-                // (`pid == 0`); bound policy streams restart from `0` during
-                // rolling upgrades because the legacy cursor carries no peer
-                // or policy identity.
-                Some((0, stream)) => (0, stream, skip),
-                Some((pid, stream)) => (pid, stream, 0),
-                None => (0, Box::new(std::iter::empty()), 0),
-            },
-            DecodedCursor::Fresh => match self.tree.open_repair_stream_bound(
-                &request.model_id,
-                request.tree_kind,
-                None,
-                requested_hash,
-            ) {
-                Some((pid, stream)) => (pid, stream, 0),
-                None => (0, Box::new(std::iter::empty()), 0),
-            },
+            )
         };
+        let (policy_id, stream, start_skip) =
+            match decode_cursor(request.cursor.as_deref(), self.responder_instance_id) {
+                DecodedCursor::Bound {
+                    skip,
+                    policy_id: target_pid,
+                } => open(Some(target_pid))
+                    .map(|(pid, stream)| (pid, stream, skip))
+                    .or_else(|| open(None).map(|(pid, stream)| (pid, stream, 0))),
+                DecodedCursor::LegacySkip(skip) => open(None)
+                    // Only apply an unbound legacy skip to unbound handles (`pid == 0`).
+                    .map(|(pid, stream)| (pid, stream, if pid == 0 { skip } else { 0 })),
+                DecodedCursor::Fresh => open(None).map(|(pid, stream)| (pid, stream, 0)),
+            }
+            .unwrap_or_else(|| (0, Box::new(std::iter::empty()), 0));
 
         let mut pager = PagingIter::new_for_policy(
             stream,
@@ -1223,103 +1170,69 @@ impl TreeSyncAdapter {
         );
     }
 
-    fn record_purge_events(
+    /// Serialize worker removal from local trees against repair-page
+    /// application and buffered-delta replay, stripping any buffered deltas
+    /// matching `matches_worker` for `model_id` (or all models when `None`)
+    /// before running `remove_from_trees`.
+    pub fn with_repair_purge_guard<R>(
         &self,
-        model_key: Option<&str>,
-        worker_urls: impl IntoIterator<Item = impl AsRef<str>>,
-    ) {
-        let mut purges = self.recent_purges.lock();
-        let mut seq = self.purge_seq.load(Ordering::Relaxed);
-        for worker_url in worker_urls {
-            seq += 1;
-            if purges.len() >= MAX_RECENT_WORKER_PURGES {
-                purges.pop_front();
-            }
-            purges.push_back(WorkerPurgeEvent {
-                seq,
-                model_key: model_key.map(str::to_string),
-                worker_url: worker_url.as_ref().to_string(),
-            });
-        }
-        // Publish the updated sequence with Release ordering only after every
-        // event is in `recent_purges`, so `worker_purged_since` never observes
-        // a bumped sequence ahead of its event or an out-of-order deque.
-        self.purge_seq.store(seq, Ordering::Release);
+        model_id: Option<&str>,
+        matches_worker: impl Fn(&str) -> bool,
+        remove_from_trees: impl FnOnce() -> R,
+    ) -> R {
+        let _guard = self.replay_purge_lock.lock();
+        self.strip_buffered_workers(model_id, matches_worker);
+        remove_from_trees()
     }
 
-    /// Drop any buffered coalesced deltas targeting `worker_url` for `model_id`
-    /// (or all models when `model_id` is `None`) and record the purge sequence
-    /// so an in-flight repair completing concurrently cannot reinsert the purged
-    /// worker.
-    pub fn invalidate_buffered_worker(&self, model_id: Option<&str>, worker_url: &str) {
-        let model_key = model_id.map(normalize_model_key);
-        self.record_purge_events(model_key, [worker_url]);
+    fn strip_buffered_workers(
+        &self,
+        model_id: Option<&str>,
+        matches_worker: impl Fn(&str) -> bool,
+    ) {
         if self.outstanding_repairs.is_empty() {
             return;
         }
+        let model_key = model_id.map(normalize_model_key);
         for mut entry in self.outstanding_repairs.iter_mut() {
             if model_key.is_none_or(|m| normalize_model_key(&entry.key().0) == m) {
                 entry
                     .value_mut()
-                    .retain_coalesced_deltas(|queued| queued.delta.worker_url != worker_url);
+                    .retain_coalesced_deltas(|queued| !matches_worker(&queued.delta.worker_url));
             }
         }
     }
 
-    /// Batch variant of [`Self::invalidate_buffered_worker`] for a set of
-    /// removed workers on `model_id`.
-    pub fn invalidate_buffered_workers(&self, model_id: &str, worker_urls: &HashSet<String>) {
-        if worker_urls.is_empty() {
-            return;
-        }
-        let model_key = normalize_model_key(model_id);
-        self.record_purge_events(Some(model_key), worker_urls);
-        if self.outstanding_repairs.is_empty() {
-            return;
-        }
-        for mut entry in self.outstanding_repairs.iter_mut() {
-            if normalize_model_key(&entry.key().0) == model_key {
-                entry.value_mut().retain_coalesced_deltas(|queued| {
-                    !worker_urls.contains(&queued.delta.worker_url)
-                });
+    fn apply_coalesced_deltas(
+        &self,
+        model_id: &str,
+        deltas: Vec<CoalescedDelta>,
+    ) -> (usize, Vec<CoalescedDelta>) {
+        let mut applied = 0usize;
+        let mut missed = Vec::new();
+        for queued in deltas {
+            if self.tree.apply_known_remote_insert(
+                model_id,
+                queued.delta.tree_kind,
+                queued.delta.node_hash,
+                &queued.delta.worker_url,
+            ) {
+                applied += 1;
+            } else {
+                missed.push(queued);
             }
         }
+        (applied, missed)
     }
 
-    fn worker_purged_since(&self, model_id: &str, worker_url: &str, since_seq: u64) -> bool {
-        if self.purge_seq.load(Ordering::Acquire) == since_seq {
-            return false;
-        }
-        let model_key = normalize_model_key(model_id);
-        let purges = self.recent_purges.lock();
-        if let Some(oldest) = purges.front() {
-            if oldest.seq > since_seq + 1 {
-                // Purge log wrapped past `since_seq`; conservatively skip
-                // replaying this pre-purge buffered delta.
-                return true;
-            }
-        }
-        purges.iter().any(|event| {
-            event.seq > since_seq
-                && event.worker_url == worker_url
-                && event.model_key.as_deref().is_none_or(|m| m == model_key)
-        })
-    }
-
-    /// Issue a `tree:req:{session_id}` repair request for an
-    /// unknown hash, targeted at a random ALIVE peer. Coalesces
-    /// duplicates: while a session is already in flight for the
-    /// same `(model_id, tree_kind)`, subsequent unknown-hash
-    /// deltas are buffered (bounded) and replayed once the
-    /// session completes so misses belonging to another role
-    /// tree are not silently lost.
+    /// Issue a `tree:req:` repair for an unknown hash, coalescing in-flight
+    /// misses per `(model_id, tree_kind)` for completion replay.
     fn request_repair_for_unknown_hash(&self, model_id: &str, delta: &TreeDelta, replay_hops: u8) {
         let tree_kind = delta.tree_kind;
         let node_hash = delta.node_hash;
-        let buffered_at_purge_seq = self.purge_seq.load(Ordering::Acquire);
         let key = (model_id.to_string(), tree_kind);
         if let Some(mut progress) = self.outstanding_repairs.get_mut(&key) {
-            progress.push_coalesced_delta(delta, replay_hops, buffered_at_purge_seq);
+            progress.push_coalesced_delta(delta, replay_hops);
             trace!(
                 model_id,
                 kind = ?tree_kind,
@@ -1357,17 +1270,12 @@ impl TreeSyncAdapter {
             return;
         };
 
-        // Atomically claim the `(model_id, tree_kind)` slot before publishing
-        // so concurrent `td:` and `tree:page:` tasks cannot both publish and
-        // clobber each other's `RepairProgress` or buffered coalesced deltas.
-        // Buffer the initiating delta itself so if the responder serves a
-        // sibling policy's stream that lacks this delta's worker, completion
-        // replays the worker onto the newly resolved path.
+        // Claim the `(model_id, tree_kind)` slot before publishing so concurrent
+        // tasks cannot overwrite each other's buffered deltas (including the
+        // initiating delta in case the responder only holds a sibling policy).
         match self.outstanding_repairs.entry(key) {
             Entry::Occupied(mut occupied) => {
-                occupied
-                    .get_mut()
-                    .push_coalesced_delta(delta, replay_hops, buffered_at_purge_seq);
+                occupied.get_mut().push_coalesced_delta(delta, replay_hops);
                 trace!(
                     model_id,
                     kind = ?tree_kind,
@@ -1383,7 +1291,6 @@ impl TreeSyncAdapter {
                     Instant::now(),
                     delta,
                     replay_hops,
-                    buffered_at_purge_seq,
                 ));
             }
         }
@@ -1402,16 +1309,8 @@ impl TreeSyncAdapter {
         );
     }
 
-    /// Decode an incoming `tree:page:` payload, validate it
-    /// against the in-flight session, dedupe by `page_index`,
-    /// apply via [`TreeHandle::apply_repair_page`], and clean up
-    /// on terminal page. Stale pages (no matching session, or
-    /// session_id / target peer mismatch) are dropped at debug
-    /// level — the wire layer does not provide authenticated
-    /// sender identity, so the (session_id, target_peer_id) tuple
-    /// stored at request time is the strongest defense available
-    /// against a delayed retry response from a different peer
-    /// stomping on a fresh session.
+    /// Decode an incoming `tree:page:`, validate against `(session_id, model_id, tree_kind)`,
+    /// dedupe by `page_index`, and apply/complete under `replay_purge_lock`.
     fn handle_incoming_repair_page(&self, fragments: &[Bytes]) {
         let Some(page) = decode::<TreeRepairPage>(fragments, |err| {
             warn!(%err, "failed to decode TreeRepairPage");
@@ -1419,76 +1318,62 @@ impl TreeSyncAdapter {
             return;
         };
 
+        // Serialize page application, alias promotion, and coalesced replay against worker purges.
+        let _purge_guard = self.replay_purge_lock.lock();
         let key = (page.model_id.clone(), page.tree_kind);
-        let Some(mut entry) = self.outstanding_repairs.get_mut(&key) else {
-            debug!(
-                model_id = %page.model_id,
-                kind = ?page.tree_kind,
-                session_id = %page.session_id,
-                page_index = page.page_index,
-                "received tree:page: with no matching outstanding session; dropping",
-            );
-            return;
+        let (matched_deltas, token_promotions, is_complete) = {
+            let Some(mut entry) = self.outstanding_repairs.get_mut(&key) else {
+                debug!(
+                    model_id = %page.model_id,
+                    kind = ?page.tree_kind,
+                    session_id = %page.session_id,
+                    page_index = page.page_index,
+                    "received tree:page: with no matching outstanding session; dropping",
+                );
+                return;
+            };
+
+            if entry.session_id != page.session_id {
+                debug!(
+                    model_id = %page.model_id,
+                    kind = ?page.tree_kind,
+                    page_session_id = %page.session_id,
+                    live_session_id = %entry.session_id,
+                    page_index = page.page_index,
+                    "tree:page: session_id does not match the live session; dropping (likely a stale retry response)",
+                );
+                return;
+            }
+
+            if entry.applied.contains_key(&page.page_index) {
+                trace!(
+                    model_id = %page.model_id,
+                    kind = ?page.tree_kind,
+                    session_id = %page.session_id,
+                    page_index = page.page_index,
+                    "duplicate tree:page: already applied; ignoring",
+                );
+                return;
+            }
+
+            let (matched_hashes, token_promotions) = collect_matched_page_entries(&page, &entry);
+            let matched_deltas = entry.take_matching_coalesced(&matched_hashes);
+            entry
+                .applied
+                .insert(page.page_index, page.next_cursor.clone());
+            entry.last_activity_at = Instant::now();
+            if page.is_last {
+                entry.terminal_page_index = Some(page.page_index);
+            }
+            let is_complete = entry.is_contiguously_complete();
+            (matched_deltas, token_promotions, is_complete)
         };
 
-        if entry.session_id != page.session_id {
-            debug!(
-                model_id = %page.model_id,
-                kind = ?page.tree_kind,
-                page_session_id = %page.session_id,
-                live_session_id = %entry.session_id,
-                page_index = page.page_index,
-                "tree:page: session_id does not match the live session; dropping (likely a stale retry response)",
-            );
-            return;
-        }
-
-        if entry.applied.contains_key(&page.page_index) {
-            trace!(
-                model_id = %page.model_id,
-                kind = ?page.tree_kind,
-                session_id = %page.session_id,
-                page_index = page.page_index,
-                "duplicate tree:page: already applied; ignoring",
-            );
-            return;
-        }
-
         let applied = self.tree.apply_repair_page(&page);
-        // Promote aliases for the triggering hash and any buffered coalesced
-        // hashes as soon as their entries arrive. Because bulk repair replay
-        // never evicts resident aliases, promoting immediately keeps them hot
-        // even under out-of-order page delivery without saving stale tenant
-        // snapshots across the session.
-        if page.tree_kind == TreeKind::Token
-            && (entry.trigger_hash != 0 || !entry.coalesced_hashes.is_empty())
-        {
-            for candidate in &page.entries {
-                if let RepairEntry::Token { tokens, .. } = candidate {
-                    let candidate_hash = kv_index::hash_token_path(tokens);
-                    if candidate_hash != 0
-                        && (candidate_hash == entry.trigger_hash
-                            || entry.coalesced_hashes.contains(&candidate_hash))
-                    {
-                        self.tree.promote_remote_alias(
-                            &page.model_id,
-                            page.tree_kind,
-                            tokens,
-                            candidate_hash,
-                        );
-                    }
-                }
-            }
+        for (hash, tokens) in token_promotions {
+            self.tree
+                .promote_remote_alias(&page.model_id, page.tree_kind, tokens, hash);
         }
-        entry
-            .applied
-            .insert(page.page_index, page.next_cursor.clone());
-        entry.last_activity_at = Instant::now();
-        let is_last = page.is_last;
-        if is_last {
-            entry.terminal_page_index = Some(page.page_index);
-        }
-        let is_complete = entry.is_contiguously_complete();
 
         debug!(
             model_id = %page.model_id,
@@ -1497,43 +1382,29 @@ impl TreeSyncAdapter {
             page_index = page.page_index,
             entries_in_page = page.entries.len(),
             entries_applied = applied,
-            is_last,
+            is_last = page.is_last,
             is_complete,
             "applied tree:page:",
         );
 
-        // Drop the entry guard before mutating the map, otherwise
-        // `remove()` would deadlock on the held shard write lock.
-        drop(entry);
-
+        let (_, mut missed) = self.apply_coalesced_deltas(&page.model_id, matched_deltas);
         if is_complete {
             if let Some((_, completed)) = self
                 .outstanding_repairs
                 .remove_if(&key, |_, progress| progress.session_id == page.session_id)
             {
+                let total_coalesced = missed.len() + completed.coalesced_deltas.len();
                 debug!(
                     model_id = %page.model_id,
                     kind = ?page.tree_kind,
                     session_id = %page.session_id,
-                    coalesced = completed.coalesced_deltas.len(),
+                    coalesced = total_coalesced,
                     "repair session complete",
                 );
-                for queued in completed.coalesced_deltas {
-                    if self.worker_purged_since(
-                        &page.model_id,
-                        &queued.delta.worker_url,
-                        queued.buffered_at_purge_seq,
-                    ) {
-                        continue;
-                    }
-                    if self.tree.apply_known_remote_insert(
-                        &page.model_id,
-                        queued.delta.tree_kind,
-                        queued.delta.node_hash,
-                        &queued.delta.worker_url,
-                    ) {
-                        continue;
-                    }
+                let (_, rest_missed) =
+                    self.apply_coalesced_deltas(&page.model_id, completed.coalesced_deltas);
+                missed.extend(rest_missed);
+                for queued in missed {
                     if queued.delta.node_hash == completed.trigger_hash
                         || queued.replay_hops >= MAX_COALESCED_REPLAY_HOPS
                         || matches!(
@@ -1557,6 +1428,14 @@ impl TreeSyncAdapter {
                     session_id = %page.session_id,
                     "repair session completed but current progress changed before cleanup",
                 );
+            }
+        } else if !missed.is_empty() {
+            if let Some(mut entry) = self.outstanding_repairs.get_mut(&key) {
+                if entry.session_id == page.session_id {
+                    for queued in missed {
+                        entry.push_coalesced_delta(&queued.delta, queued.replay_hops);
+                    }
+                }
             }
         }
     }
@@ -1613,6 +1492,7 @@ impl TreeSyncAdapter {
             let session_age_ms = now.duration_since(started_at).as_millis();
 
             if retry_count >= max_retries {
+                let _purge_guard = self.replay_purge_lock.lock();
                 if let Some((_, abandoned)) =
                     self.outstanding_repairs.remove_if(&key, |_, progress| {
                         progress.session_id == session_id
@@ -1621,24 +1501,8 @@ impl TreeSyncAdapter {
                     })
                 {
                     let buffered_deltas = abandoned.coalesced_deltas.len();
-                    let mut replayed_deltas = 0usize;
-                    for queued in abandoned.coalesced_deltas {
-                        if self.worker_purged_since(
-                            &key.0,
-                            &queued.delta.worker_url,
-                            queued.buffered_at_purge_seq,
-                        ) {
-                            continue;
-                        }
-                        if self.tree.apply_known_remote_insert(
-                            &key.0,
-                            queued.delta.tree_kind,
-                            queued.delta.node_hash,
-                            &queued.delta.worker_url,
-                        ) {
-                            replayed_deltas += 1;
-                        }
-                    }
+                    let (replayed_deltas, _) =
+                        self.apply_coalesced_deltas(&key.0, abandoned.coalesced_deltas);
                     error!(
                         model_id = %key.0,
                         kind = ?key.1,
@@ -1755,6 +1619,36 @@ impl TreeSyncAdapter {
             }
         }
     }
+}
+
+fn collect_matched_page_entries<'a>(
+    page: &'a TreeRepairPage,
+    progress: &RepairProgress,
+) -> (HashSet<u64>, Vec<(u64, &'a [u32])>) {
+    if progress.trigger_hash == 0 && progress.coalesced_hashes.is_empty() {
+        return (HashSet::new(), Vec::new());
+    }
+    let mut matched_hashes = HashSet::new();
+    let mut token_promotions = Vec::new();
+    for candidate in &page.entries {
+        let (hash, tokens) = match candidate {
+            RepairEntry::String { path, .. } if !path.is_empty() => {
+                (kv_index::hash_node_path(path), None)
+            }
+            RepairEntry::Token { tokens, .. } if !tokens.is_empty() => {
+                (kv_index::hash_token_path(tokens), Some(tokens.as_slice()))
+            }
+            _ => continue,
+        };
+        if hash != 0 && (hash == progress.trigger_hash || progress.coalesced_hashes.contains(&hash))
+        {
+            matched_hashes.insert(hash);
+            if let Some(tokens) = tokens {
+                token_promotions.push((hash, tokens));
+            }
+        }
+    }
+    (matched_hashes, token_promotions)
 }
 
 /// The walk a repair ask admits: it takes the key of its requester and

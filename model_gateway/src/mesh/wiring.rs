@@ -13,7 +13,6 @@ use std::{
     sync::Arc,
 };
 
-use dashmap::DashMap;
 use parking_lot::Mutex;
 use smg_mesh::{
     gossip::NodeStatus, ClusterState, MergeStrategy, MeshKV, StreamConfig, StreamRouting,
@@ -183,75 +182,77 @@ impl PeerList for ClusterStatePeerList {
     }
 }
 
-/// Per-model cap on cached `(token_path_hash -> effective prompt_len)` entries
-/// learned from repair pages and namespaced exact-hit propagation. Bounded and
-/// scoped to `policy_set_generation` so installing a finer-grained policy
-/// immediately invalidates stale entries without crediting any prompt overlap.
-const MAX_CACHED_TOKEN_PROMPT_LENS_PER_MODEL: usize = 4096;
+/// Global cap on cached `(model_key, token_path_hash) -> effective prompt_len` entries.
+/// Bounded globally to avoid model-churn leaks and scoped by `policy_set_generation`
+/// so policy changes invalidate stale prompt lengths immediately.
+const MAX_CACHED_TOKEN_PROMPT_LENS: usize = 4096;
 
-struct TokenPromptLenCache {
-    generation: u64,
-    prompt_lens: HashMap<u64, usize>,
-    order: VecDeque<u64>,
+#[derive(Default)]
+struct PromptLenCache {
+    entries: HashMap<(String, u64), (u64, usize)>,
+    order: VecDeque<(String, u64)>,
 }
 
-impl TokenPromptLenCache {
-    fn new(generation: u64) -> Self {
-        Self {
-            generation,
-            prompt_lens: HashMap::new(),
-            order: VecDeque::new(),
+impl PromptLenCache {
+    fn get(&mut self, model_key: &str, generation: u64, node_hash: u64) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
         }
-    }
-
-    fn reset_if_stale(&mut self, generation: u64) {
-        if self.generation != generation {
-            self.generation = generation;
-            self.prompt_lens.clear();
-            self.order.clear();
+        let key = (model_key.to_string(), node_hash);
+        let &(entry_gen, prompt_len) = self.entries.get(&key)?;
+        if entry_gen == generation {
+            return Some(prompt_len);
         }
+        self.entries.remove(&key);
+        self.order.retain(|queued| queued != &key);
+        None
     }
 
-    fn get(&mut self, generation: u64, node_hash: u64) -> Option<usize> {
-        self.reset_if_stale(generation);
-        self.prompt_lens.get(&node_hash).copied()
-    }
-
-    fn insert(&mut self, generation: u64, node_hash: u64, prompt_len: usize) {
-        self.reset_if_stale(generation);
-        if let Some(existing) = self.prompt_lens.get_mut(&node_hash) {
-            *existing = prompt_len;
+    fn insert(
+        &mut self,
+        model_key: &str,
+        generation: u64,
+        node_hash: u64,
+        prompt_len: usize,
+        evict_on_full: bool,
+    ) {
+        let key = (model_key.to_string(), node_hash);
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = (generation, prompt_len);
+            if evict_on_full && self.order.back() != Some(&key) {
+                self.order.retain(|queued| queued != &key);
+                self.order.push_back(key);
+            }
             return;
         }
-        while self.prompt_lens.len() >= MAX_CACHED_TOKEN_PROMPT_LENS_PER_MODEL {
+        if self.entries.len() >= MAX_CACHED_TOKEN_PROMPT_LENS {
+            if !evict_on_full {
+                return;
+            }
             if let Some(oldest) = self.order.pop_front() {
-                self.prompt_lens.remove(&oldest);
-            } else {
-                break;
+                self.entries.remove(&oldest);
             }
         }
-        self.prompt_lens.insert(node_hash, prompt_len);
-        self.order.push_back(node_hash);
+        self.entries.insert(key.clone(), (generation, prompt_len));
+        if evict_on_full {
+            self.order.push_back(key);
+        } else {
+            self.order.push_front(key);
+        }
     }
 }
 
-/// [`TreeHandle`] that dispatches per-`model_id` to whichever
-/// [`CacheAwarePolicy`] the registry has for that model. Non-cache-aware
-/// policies (or absent models) return the "unknown hash / no local tree"
-/// defaults so the adapter can request repair or skip the update.
+/// [`TreeHandle`] dispatching per-`model_id` across active [`CacheAwarePolicy`] instances.
 pub(crate) struct PolicyRegistryTreeHandle {
     registry: Arc<PolicyRegistry>,
-    /// Bounded, policy-generation-scoped cache of effective prompt lengths for
-    /// token hashes confirmed unrepresentable by all (or coarser) local
-    /// policies. Empty until a heterogeneous short/namespaced key is observed.
-    token_prompt_lens: DashMap<String, Mutex<TokenPromptLenCache>>,
+    prompt_lens: Mutex<PromptLenCache>,
 }
 
 impl PolicyRegistryTreeHandle {
     pub(crate) fn new(registry: Arc<PolicyRegistry>) -> Self {
         Self {
             registry,
-            token_prompt_lens: DashMap::new(),
+            prompt_lens: Mutex::new(PromptLenCache::default()),
         }
     }
 
@@ -262,9 +263,9 @@ impl PolicyRegistryTreeHandle {
         node_hash: u64,
     ) -> Option<usize> {
         let model_key = normalize_model_key(model_id);
-        let entry = self.token_prompt_lens.get(model_key)?;
-        let mut guard = entry.lock();
-        guard.get(generation, node_hash)
+        self.prompt_lens
+            .lock()
+            .get(model_key, generation, node_hash)
     }
 
     fn record_token_prompt_len(
@@ -273,20 +274,15 @@ impl PolicyRegistryTreeHandle {
         generation: u64,
         node_hash: u64,
         prompt_len: usize,
+        evict_on_full: bool,
     ) {
         if node_hash == 0 {
             return;
         }
         let model_key = normalize_model_key(model_id);
-        if let Some(entry) = self.token_prompt_lens.get(model_key) {
-            entry.lock().insert(generation, node_hash, prompt_len);
-            return;
-        }
-        let entry = self
-            .token_prompt_lens
-            .entry(model_key.to_string())
-            .or_insert_with(|| Mutex::new(TokenPromptLenCache::new(generation)));
-        entry.lock().insert(generation, node_hash, prompt_len);
+        self.prompt_lens
+            .lock()
+            .insert(model_key, generation, node_hash, prompt_len, evict_on_full);
     }
 
     /// Visit all distinct tree-mode [`CacheAwarePolicy`] instances reachable for
@@ -329,15 +325,9 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         node_hash: u64,
         worker_url: &str,
     ) -> bool {
-        // Apply the delta to every tree-mode cache-aware policy in the chain
-        // that knows this hash so PD/EPD deployments keep both prefill and
-        // decode trees updated when a shared or decode-only prefix gains a
-        // new worker. When one policy hits canonically (`Exact`), propagate
-        // the resolved path and worker to every missed policy (updating
-        // evicted, replaced, unhashed-split, or alias-evicted siblings without
-        // a network repair). If only an unaligned alias matched while any
-        // missed token policy can store at least one page of `remote_len`,
-        // return `false` so repair restores that sibling.
+        // Apply to every tree-mode policy holding this hash. On canonical Exact hit, propagate
+        // the path to missed policies; on Alias-only hit, trigger repair if a finer missed
+        // token policy can represent at least one page of `remote_len`.
         self.with_tree_policies(model_id, true, |policies| {
             let mut exact_policy: Option<(&CacheAwarePolicy, usize)> = None;
             let mut alias_remote_len: Option<usize> = None;
@@ -381,7 +371,7 @@ impl TreeHandle for PolicyRegistryTreeHandle {
                     if let (RepairPath::Token(tokens), Some(pg)) = (&path, policy_gen) {
                         let prompt_len = CacheNamespace::prompt_token_len(tokens);
                         if prompt_len < tokens.len() {
-                            self.record_token_prompt_len(model_id, pg, node_hash, prompt_len);
+                            self.record_token_prompt_len(model_id, pg, node_hash, prompt_len, true);
                         }
                     }
                     for policy in capable_missed {
@@ -498,37 +488,29 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         preferred_policy_id: Option<u64>,
         preferred_hash: Option<u64>,
     ) -> Option<(u64, Box<dyn Iterator<Item = RepairEntry> + Send>)> {
-        // Defer multi-policy stream merging until bounded repair-page windows
-        // land in the downstream `tree_sync` responder PR; meanwhile, reopen
-        // the exact pinned policy on cursor-resumed retries, prefer the policy
-        // canonically holding `preferred_hash` on `UnknownHash` repairs, or
-        // skip non-tree, empty, and root-only trees so the first populated
-        // tree stream is served.
+        // Reopen the pinned policy on cursor retry, prefer the canonical holder of `preferred_hash`
+        // for `UnknownHash` repairs, or fall back to the first populated stream.
         self.with_tree_policies(model_id, true, |policies| {
+            let open_populated = |policy: &CacheAwarePolicy| {
+                let stream = policy.open_repair_stream(model_id, tree_kind)?;
+                match probe_repair_stream(stream) {
+                    ProbedRepairStream::Populated(stream) => Some((policy.instance_id(), stream)),
+                    ProbedRepairStream::RootOnly(_) | ProbedRepairStream::Empty => None,
+                }
+            };
             if let Some(target_id) = preferred_policy_id {
                 return policies
                     .iter()
                     .find(|policy| policy.instance_id() == target_id)
-                    .and_then(|policy| policy.open_repair_stream(model_id, tree_kind))
-                    .and_then(|stream| match probe_repair_stream(stream) {
-                        // Keep resuming the pinned policy only while it still
-                        // holds cached prefixes; if it became empty or
-                        // root-only, return `None` so the responder restarts
-                        // from entry 0 against any populated sibling policy.
-                        ProbedRepairStream::Populated(stream) => Some((target_id, stream)),
-                        ProbedRepairStream::RootOnly(_) | ProbedRepairStream::Empty => None,
-                    });
+                    .and_then(|policy| open_populated(policy));
             }
             if let Some(target_hash) = preferred_hash {
-                for &policy in policies {
-                    if !policy.has_canonical_hash(model_id, tree_kind, target_hash) {
-                        continue;
-                    }
-                    if let Some(stream) = policy.open_repair_stream(model_id, tree_kind) {
-                        if let ProbedRepairStream::Populated(stream) = probe_repair_stream(stream) {
-                            return Some((policy.instance_id(), stream));
-                        }
-                    }
+                if let Some(hit) = policies
+                    .iter()
+                    .filter(|policy| policy.has_canonical_hash(model_id, tree_kind, target_hash))
+                    .find_map(|policy| open_populated(policy))
+                {
+                    return Some(hit);
                 }
             }
             let mut first_root_only: Option<(u64, RepairEntry)> = None;
@@ -577,24 +559,19 @@ impl TreeHandle for PolicyRegistryTreeHandle {
             for policy in policies {
                 total = total.saturating_add(policy.apply_repair_page(page));
             }
-            if page.tree_kind == TreeKind::Token {
-                if let Some(min_block_size) = policies.iter().map(|p| p.block_size()).min() {
-                    let generation = policy_set_generation(policies);
-                    for entry in &page.entries {
-                        if let RepairEntry::Token { tokens, .. } = entry {
-                            if !tokens.is_empty()
-                                && CacheNamespace::realign_keyed_tokens(tokens, min_block_size)
-                                    .is_none()
-                            {
-                                let hash = kv_index::hash_token_path(tokens);
-                                let prompt_len = CacheNamespace::prompt_token_len(tokens);
-                                self.record_token_prompt_len(
-                                    &page.model_id,
-                                    generation,
-                                    hash,
-                                    prompt_len,
-                                );
-                            }
+            if page.tree_kind == TreeKind::Token && !policies.is_empty() {
+                let generation = policy_set_generation(policies);
+                for entry in &page.entries {
+                    if let RepairEntry::Token { tokens, .. } = entry {
+                        if let Some(prompt_len) = unrepresentable_prompt_len(policies, tokens) {
+                            let hash = kv_index::hash_token_path(tokens);
+                            self.record_token_prompt_len(
+                                &page.model_id,
+                                generation,
+                                hash,
+                                prompt_len,
+                                false,
+                            );
                         }
                     }
                 }
@@ -617,8 +594,22 @@ impl TreeHandle for PolicyRegistryTreeHandle {
             for policy in policies {
                 policy.promote_remote_alias(model_id, tree_kind, tokens, remote_hash);
             }
+            if let Some(prompt_len) = unrepresentable_prompt_len(policies, tokens) {
+                let generation = policy_set_generation(policies);
+                self.record_token_prompt_len(model_id, generation, remote_hash, prompt_len, true);
+            }
         });
     }
+}
+
+fn unrepresentable_prompt_len(policies: &[&CacheAwarePolicy], tokens: &[u32]) -> Option<usize> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let min_block_size = policies.iter().map(|p| p.block_size()).min()?;
+    CacheNamespace::realign_keyed_tokens(tokens, min_block_size)
+        .is_none()
+        .then(|| CacheNamespace::prompt_token_len(tokens))
 }
 
 fn policy_set_generation(policies: &[&CacheAwarePolicy]) -> u64 {
@@ -674,15 +665,17 @@ enum ProbedRepairStream {
 fn probe_repair_stream(
     mut stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
 ) -> ProbedRepairStream {
+    let is_root = |e: &RepairEntry| match e {
+        RepairEntry::String { path, .. } => path.is_empty(),
+        RepairEntry::Token { tokens, .. } => tokens.is_empty(),
+    };
     match stream.next() {
         None => ProbedRepairStream::Empty,
-        Some(first) if !is_root_repair_entry(&first) => {
+        Some(first) if !is_root(&first) => {
             ProbedRepairStream::Populated(Box::new(std::iter::once(first).chain(stream)))
         }
         Some(root_entry) => {
-            // `EntriesIter` always emits at most one root entry (`""` / `[]`)
-            // first (e.g. from `add_worker` on string trees or after evicting
-            // all token paths). Peek one further item to check for real paths.
+            // `EntriesIter` always emits at most one root entry (`""` / `[]`) first.
             if let Some(second) = stream.next() {
                 ProbedRepairStream::Populated(Box::new(
                     [root_entry, second].into_iter().chain(stream),
@@ -694,61 +687,20 @@ fn probe_repair_stream(
     }
 }
 
-fn is_root_repair_entry(entry: &RepairEntry) -> bool {
-    match entry {
-        RepairEntry::String { path, .. } => path.is_empty(),
-        RepairEntry::Token { tokens, .. } => tokens.is_empty(),
-    }
-}
-
-fn merge_repair_tenants(dst: &mut Vec<(Arc<str>, u64)>, mut src: Vec<(Arc<str>, u64)>) {
+fn merge_repair_tenants(dst: &mut Vec<(Arc<str>, u64)>, src: Vec<(Arc<str>, u64)>) {
     if src.is_empty() {
         return;
     }
-    if !dst.is_sorted_by(|a, b| a.0 <= b.0) {
-        dst.sort_by(|a, b| a.0.cmp(&b.0));
-    }
-    if !src.is_sorted_by(|a, b| a.0 <= b.0) {
-        src.sort_by(|a, b| a.0.cmp(&b.0));
-    }
-    let mut merged = Vec::with_capacity(dst.len() + src.len());
-    let mut left = std::mem::take(dst).into_iter();
-    let mut right = src.into_iter();
-    let mut next_l = left.next();
-    let mut next_r = right.next();
-    loop {
-        match (next_l, next_r) {
-            (Some((lt, le)), Some((rt, re))) => match lt.cmp(&rt) {
-                std::cmp::Ordering::Less => {
-                    merged.push((lt, le));
-                    next_l = left.next();
-                    next_r = Some((rt, re));
-                }
-                std::cmp::Ordering::Greater => {
-                    merged.push((rt, re));
-                    next_l = Some((lt, le));
-                    next_r = right.next();
-                }
-                std::cmp::Ordering::Equal => {
-                    merged.push((lt, le.max(re)));
-                    next_l = left.next();
-                    next_r = right.next();
-                }
-            },
-            (Some(item), None) => {
-                merged.push(item);
-                merged.extend(left);
-                break;
-            }
-            (None, Some(item)) => {
-                merged.push(item);
-                merged.extend(right);
-                break;
-            }
-            (None, None) => break,
+    dst.extend(src);
+    dst.sort_by(|a, b| a.0.cmp(&b.0));
+    dst.dedup_by(|later, kept| {
+        if later.0 == kept.0 {
+            kept.1 = kept.1.max(later.1);
+            true
+        } else {
+            false
         }
-    }
-    *dst = merged;
+    });
 }
 
 fn repair_entry_tenants_mut(entry: &mut RepairEntry) -> &mut Vec<(Arc<str>, u64)> {
