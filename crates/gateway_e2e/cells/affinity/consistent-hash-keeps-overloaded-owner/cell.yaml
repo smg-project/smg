@@ -1,0 +1,29 @@
+shows: Under consistent-hash with session_key_keeps_overloaded_owner, a keyed request stays on its overloaded owner while a request with no key passes it.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests reach the gateway's default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  # Sixteen keys, one request each: about half of them hash to `a`.
+  - send:
+      as: keyed
+      count: 16
+      headers: { x-session-id: "key-${n}" }
+  - send: { as: unkeyed, count: 6 }
+
+expect:
+  # Without the word the overload filter sends every key to `b`. A worker
+  # owns none of sixteen keys with a chance of one in 32,768.
+  - answers:
+      of: keyed
+      status: 200
+      worker: { a: { min: 1 }, b: { min: 1 } }
+  - answers:
+      of: unkeyed
+      status: 200
+      worker: { b: 6 }

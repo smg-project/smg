@@ -1,0 +1,65 @@
+shows: Under prefix-affinity with spill.rel and prefix_margin_tokens, a short held prompt spills past twice the mean while a deep one stays home.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+  - name: c
+
+# Mock workers send no cache events: prefix affinity reads the gateway's
+# record of the prompts it sent.
+script:
+  # The first ask of each prompt goes to `a`, the one worker not busy.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: c, running: 1, waiting: 4 }
+  - send:
+      as: short-first
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "Name three birds of the coast and say where each one nests in spring." }]
+  - send:
+      as: deep-first
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay. A baker opens a shop on the corner of the market square. She bakes bread before dawn, cakes by mid morning and pies for the lunch crowd. Two ovens run all day, and a third is lit on Saturdays for the market. Flour comes on Mondays, butter and eggs every other day, and fruit from the farm up the valley when it is in season. She has one helper in the week and two at the weekend. Rent is due on the first of the month, and the bank wants a plan for the next two years before it lends her the money for a fourth oven. Write that plan, month by month, and say which goods pay for the oven first, and what she should stop baking if the flour price doubles." }]
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 0 }
+  # 6,000 passes each: 8 requests stay in flight on `a` for the
+  # cell's whole length.
+  - send:
+      as: hold
+      count: 8
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send:
+      as: short-again
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "Name three birds of the coast and say where each one nests in spring." }]
+  - send:
+      as: deep-again
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay. A baker opens a shop on the corner of the market square. She bakes bread before dawn, cakes by mid morning and pies for the lunch crowd. Two ovens run all day, and a third is lit on Saturdays for the market. Flour comes on Mondays, butter and eggs every other day, and fruit from the farm up the valley when it is in season. She has one helper in the week and two at the weekend. Rent is due on the first of the month, and the bank wants a plan for the next two years before it lends her the money for a fourth oven. Write that plan, month by month, and say which goods pay for the oven first, and what she should stop baking if the flour price doubles." }]
+
+expect:
+  - answers: { of: short-first, status: 200, worker: { a: 1 } }
+  - answers: { of: deep-first, status: 200, worker: { a: 1 } }
+  # `a` holds 8 in flight over a mean near 3. A rel of 3 would keep the short prompt on `a`.
+  - answers: { of: short-again, status: 200, worker: { a: 0 } }
+  # The deep prompt's held tokens raise the margin past `a`'s lead.
+  - answers: { of: deep-again, status: 200, worker: { a: 1 } }

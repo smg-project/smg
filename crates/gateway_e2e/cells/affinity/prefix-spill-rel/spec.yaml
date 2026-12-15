@@ -1,0 +1,23 @@
+# Prefix affinity whose spill gate needs a holder at twice the mean in flight, and prices a held prefix at one request for each 50 tokens of margin.
+# A request carrying `x-pin: a` is held to `a` by the context it alone is
+# labelled with.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4, spill: { rel: 2, prefix_margin_tokens: 50 } }
+      - least-load
+    pick: best
+  pinned:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: pinned
+  - match: { model: "*" }
+    profile: cache

@@ -1,0 +1,19 @@
+# A lone ring keyed by the sessions rule's header, under bare `best`, that
+# lets a session key keep its overloaded owner. The binding does not shed,
+# so it steers when the overload filter vetoes a worker.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  ring:
+    filter: [healthy, not-overloaded]
+    score:
+      - consistent-hash: { session_key_keeps_overloaded_owner: true }
+    pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: { model: "*" }
+    profile: ring
+    sessions: sticky
