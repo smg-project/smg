@@ -1,0 +1,34 @@
+shows: Under passthrough the overloaded worker is passed over, so the other worker serves every request whichever of the two heads the list.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Each worker is overloaded alone in turn, so the first of the list is
+  # overloaded in one of the two phases, whatever order the list holds.
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: a-over, count: 10 }
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: b-over, count: 10 }
+  - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - send: { as: none-over, count: 10 }
+
+expect:
+  - answers: { of: a-over, status: 200, worker: { b: 10 } }
+  - answers: { of: b-over, status: 200, worker: { a: 10 } }
+  - answers: { of: none-over, status: 200, one_worker: true }
+  - received: { a: { min: 10, max: 20 }, b: { min: 10, max: 20 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: first }
+      is: 30
