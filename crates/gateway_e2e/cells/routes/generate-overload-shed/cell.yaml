@@ -1,0 +1,50 @@
+shows: On the native generate route, streamed and not, a request that finds every worker overloaded under shed_when_all_vetoed is refused as chat is, with 503 worker_overload_protection_shed.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests reach the gateway's default threshold of
+  # --worker-overload-waiting-requests: each worker states it is overloaded.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 8 }
+  - send:
+      as: plain
+      count: 2
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4 } }
+  - send:
+      as: streamed
+      count: 2
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4 }, stream: true }
+  # The same refusal on chat, the route it was first shown on.
+  - send: { as: chat }
+
+expect:
+  - answers:
+      of: plain
+      status: 503
+      code: worker_overload_protection_shed
+      headers:
+        # The load-poll interval, 100 ms under the harness, in whole seconds.
+        retry-after: "1"
+  - answers:
+      of: streamed
+      status: 503
+      code: worker_overload_protection_shed
+      headers:
+        retry-after: "1"
+        content-type: "application/json"
+  - answers:
+      of: chat
+      status: 503
+      code: worker_overload_protection_shed
+      headers:
+        retry-after: "1"
+  - received: { a: 0, b: 0 }
