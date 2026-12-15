@@ -539,7 +539,7 @@ fn a_rollback_that_reaches_the_standby_first_runs_at_the_take() {
     assert_eq!(file.poll(), Look::Same);
 }
 
-/// A standby defers rejection until takeover if the file stays missing or unparseable.
+/// A standby defers rejection until takeover if the file stays missing or unparsable.
 #[test]
 fn a_file_a_standby_cannot_read_or_parse_is_told_once_at_the_take() {
     for gone in [false, true] {
@@ -631,7 +631,7 @@ fn a_restless_file_is_told_by_no_look_of_a_replica_that_follows() {
     assert_eq!((bed.rejected(), bed.generation()), (1, 1));
 }
 
-/// Recheck a missing or unparseable file at each takeover, even if the same replica leads again.
+/// Recheck a missing or unparsable file at each takeover, even if the same replica leads again.
 #[test]
 fn a_file_a_leader_cannot_run_is_told_once_under_each_lead() {
     for gone in [false, true] {
