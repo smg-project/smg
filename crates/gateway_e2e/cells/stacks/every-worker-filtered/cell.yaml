@@ -25,3 +25,9 @@ expect:
       name: smg_worker_selection_total
       labels: { policy: default }
       is: 6
+  # has-capacity is a hard filter: it empties the pool, and the binding's
+  # default lifts the overload veto, counting each request placed so.
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 6
