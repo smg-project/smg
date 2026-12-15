@@ -1,0 +1,19 @@
+# Each request goes to the worker that reports the least queued work, among
+# those under the host's overload thresholds, with a sessions rule: the first
+# request of a key is placed by the profile, and the key is pinned to that
+# worker.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  least:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: { model: "*" }
+    profile: least
+    sessions: sticky

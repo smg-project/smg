@@ -1,0 +1,18 @@
+# A ring keyed by the sessions rule's header. The rule's cap of one request
+# in flight hands every overlapping request of a key back to the ring.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  ring:
+    filter: [healthy]
+    score: [consistent-hash]
+    pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    inflight_cap: 1
+bindings:
+  - match: { model: "*" }
+    profile: ring
+    sessions: sticky
