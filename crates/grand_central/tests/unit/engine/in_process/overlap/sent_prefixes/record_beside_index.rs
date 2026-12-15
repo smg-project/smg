@@ -1,7 +1,8 @@
 //! For single requests hashed by token IDs here, one prefix stage reading events suffices to
 //! skip record reads and writes once the table sees a nonempty index, even for workers with
-//! no blocks. In hash mode the record covers every worker for text hashes or a profile reading
-//! only sent prefixes. The writing thread can see its own pending write in either case.
+//! no blocks. Text skips the event index, so the record covers every worker in a full tree-mode
+//! column. In hash mode it covers every worker for token hashes when the profile reads only sent
+//! prefixes. The writing thread can see its own pending write in either case.
 
 use super::*;
 
