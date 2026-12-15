@@ -2328,15 +2328,15 @@ mod avx2 {
         let mut pairs = band.chunks_exact_mut(2 * row_out);
         let mut y = y0;
         for pair in pairs.by_ref() {
-            spread::<C>(&src[y * row_in..(y + 1) * row_in], first);
-            spread::<C>(&src[(y + 1) * row_in..(y + 2) * row_in], second);
+            spread(&src[y * row_in..(y + 1) * row_in], first);
+            spread(&src[(y + 1) * row_in..(y + 2) * row_in], second);
             let (out_a, out_b) = pair.split_at_mut(row_out);
             h_outputs::<C>(first, second, kernel, split, out_a, Some(out_b));
             y += 2;
         }
         let rest = pairs.into_remainder();
         if !rest.is_empty() {
-            spread::<C>(&src[y * row_in..(y + 1) * row_in], first);
+            spread(&src[y * row_in..(y + 1) * row_in], first);
             h_outputs::<C>(first, first, kernel, split, rest, None);
         }
     }
@@ -3329,49 +3329,18 @@ mod avx2 {
         sums
     }
 
-    /// `row` (`C`-channel pixels) as four bytes per pixel at the start of
-    /// `rgbx`, the bytes a pixel lacks zero (the fourth for three channels,
-    /// the last three for one); the bytes past the row keep the scratch's
-    /// zeros.
-    #[target_feature(enable = "avx2")]
+    /// `row` (one-channel pixels) as four bytes per pixel at the start of
+    /// `rgbx`, the last three bytes of each word zero; the bytes past the row
+    /// keep the scratch's zeros.
     #[inline]
-    fn spread<const C: usize>(row: &[u8], rgbx: &mut [u8]) {
-        if C == 4 {
-            rgbx[..row.len()].copy_from_slice(row);
-            return;
-        }
-        if C == 1 {
-            // A level leads its word and the lanes of the channels a grey
-            // row lacks sum zeros; the scratch is resliced to the stores'
-            // exact length first, as below.
-            let (wide, _) = rgbx.split_at_mut(4 * row.len());
-            for (wide, &level) in wide.as_chunks_mut::<4>().0.iter_mut().zip(row) {
-                *wide = u32::from(level).to_le_bytes();
-            }
-            return;
-        }
-        // Four pixels (12 bytes) spread to 16 per step; the step reads 16
-        // bytes, so every group whose read ends inside the row is done here
-        // (`12 * groups + 4 <= row.len()`, which is what `first_chunk` finds)
-        // and the last pixels one by one. The scratch is resliced to the
-        // stores' exact length first, so a short one panics on the bound
-        // instead of being written past.
-        let spread = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
-        let groups = row.len().saturating_sub(4) / 12;
-        let (wide, rest) = rgbx.split_at_mut(16 * groups);
-        for (group, wide) in wide.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            if let Some(bytes) = row[12 * group..].first_chunk::<16>() {
-                store16(wide, _mm_shuffle_epi8(load16(bytes), spread));
-            }
-        }
-        for (pixel, wide) in row[12 * groups..]
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(rest.as_chunks_mut::<4>().0.iter_mut())
-        {
-            wide[..3].copy_from_slice(pixel);
-            wide[3] = 0;
+    fn spread(row: &[u8], rgbx: &mut [u8]) {
+        // A level leads its word and the lanes of the channels a gray row
+        // lacks sum zeros; the scratch is resliced to the stores' exact length
+        // first, so a short one panics on the bound instead of being written
+        // past.
+        let (wide, _) = rgbx.split_at_mut(4 * row.len());
+        for (wide, &level) in wide.as_chunks_mut::<4>().0.iter_mut().zip(row) {
+            *wide = u32::from(level).to_le_bytes();
         }
     }
 
@@ -3383,8 +3352,9 @@ mod avx2 {
         unsafe { _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), bytes) }
     }
 
-    /// Every output of the two spread rows `row_a` (the low halves) and
-    /// `row_b` (the high halves) into `out_a` and, when given, `out_b`.
+    /// Every output of the two spread one-channel rows `row_a` (the low
+    /// halves) and `row_b` (the high halves) into `out_a` and, when given,
+    /// `out_b`.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn h_outputs<const C: usize>(
