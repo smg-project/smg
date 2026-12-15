@@ -243,7 +243,9 @@ def git(repository: Path, *args: str, stdin: bytes | None = None) -> bytes:
 
 
 def blobs(repository: Path, ids: list[str]) -> list[bytes]:
-    """The content of each blob, by its id, read by one git process."""
+    """The content of each blob, by its id, read by one git process; none starts for no id."""
+    if not ids:
+        return []
     args = ["cat-file", "--batch"]
     out = git(repository, *args, stdin="".join(f"{blob}\n" for blob in ids).encode())
     contents, at = [], 0
@@ -280,19 +282,12 @@ def decoded(data: bytes) -> str:
 PARSED: dict[tuple[Path, str], Code] = {}
 
 
-def sources(repository: Path, ids: list[str], names: list[str] | None = None) -> list[Code]:
+def sources(repository: Path, ids: list[str]) -> list[Code]:
     """The code of each blob. A blob is read and lexed once however many passes ask for it, and
-    the blobs not yet read are fetched by one git process. ``names``, one for each blob, put a
-    file's name before the reason an Unlexed gives."""
+    the blobs not yet read are fetched by one git process."""
     unread = list(dict.fromkeys(blob for blob in ids if (repository, blob) not in PARSED))
-    labels = dict(zip(ids, names or []))
     for blob, content in zip(unread, blobs(repository, unread)):
-        try:
-            PARSED[repository, blob] = read(decoded(content))
-        except Unlexed as error:
-            if blob not in labels:
-                raise
-            raise Unlexed(f"{labels[blob]} is not readable as Rust: {error}") from error
+        PARSED[repository, blob] = read(decoded(content))
     return [PARSED[repository, blob] for blob in ids]
 
 
@@ -309,7 +304,20 @@ def doc_readers(repository: Path, head: str) -> dict[str, str]:
         if path.endswith(b".rs") and mode.decode() in REGULAR_FILE:
             paths.append(path.decode("utf-8", "replace"))
             ids.append(blob.decode())
-    renames = {pair for code in sources(repository, ids, paths) for pair in code.renames}
+    # blobs a pass already read give their renames; the rest are lexed and only the renames kept
+    renames = {
+        pair
+        for blob in ids
+        if (repository, blob) in PARSED
+        for pair in PARSED[repository, blob].renames
+    }
+    where = dict(zip(ids, paths))
+    unread = list(dict.fromkeys(blob for blob in ids if (repository, blob) not in PARSED))
+    for blob, content in zip(unread, blobs(repository, unread)):
+        try:
+            renames |= read(decoded(content)).renames
+        except Unlexed as error:
+            raise Unlexed(f"{where[blob]} is not readable as Rust: {error}") from error
     # a name two files give to different readers keeps both, so the reason names each
     readers = {name: {what} for name, what in DOC_READERS.items()}
     while new := [

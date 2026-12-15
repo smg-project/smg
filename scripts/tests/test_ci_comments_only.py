@@ -439,7 +439,9 @@ def test_a_blob_is_read_once_however_many_passes_judge_its_file(
         if args[:2] == ("cat-file", "blob"):
             reads.append(args[2])
         elif args[:2] == ("cat-file", "--batch"):
-            reads.extend(kwargs["stdin"].decode().split())
+            batch = kwargs["stdin"].decode().split()
+            assert batch, "a git process started with nothing to read"
+            reads.extend(batch)
         elif args[:2] == ("ls-tree", "-r"):
             scans.append(args)
         return real(repository, *args, **kwargs)
@@ -450,6 +452,8 @@ def test_a_blob_is_read_once_however_many_passes_judge_its_file(
     edited_head = tree.git("rev-parse", f"{head}:src/lib.rs")
     assert reads.count(edited_head) == 1, reads
     assert len(reads) == len(set(reads)), reads
+    kept = {blob for repository, blob in mod.PARSED if repository == tree.root}
+    assert kept == {tree.git("rev-parse", f"{rev}:src/lib.rs") for rev in (tree.base, head)}, kept
 
 
 def test_a_doc_edit_is_judged_by_the_cheap_rules_before_the_scan_of_every_file(
