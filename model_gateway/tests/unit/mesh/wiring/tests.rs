@@ -753,18 +753,18 @@ async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
         ns.prefixed_tokens(&prompt_32, 32),
     );
     let (h16, h32) = (hash_token_path(&keyed_16), hash_token_path(&keyed_32));
-    assert_eq!(seed1_t(&handle, &keyed_16, "http://d-cached:8000"), 2);
+    let dc = "http://d-cached:8000";
+    assert_eq!(seed1_t(&handle, &keyed_16, dc), 2);
     assert!(l_tok(d32.as_ref(), h32).is_some() && l_tok(p16.as_ref(), h16).is_some());
-    let workers = vec![dw("http://d-cold:8000"), dw("http://d-cached:8000")];
+    assert_eq!(seed1_t(d32.as_ref(), &keyed_32, "http://d-ns-only:8000"), 1);
+    assert_eq!(urls_tok(&handle, h16), vec![dc, "http://d-ns-only:8000"]);
+    let w = vec![dw("http://d-cold:8000"), dw(dc)];
     let info = SelectWorkerInfo {
         tokens: Some(&prompt_32),
         cache_namespace: Some(ns),
         ..Default::default()
     };
-    assert_eq!(
-        workers[d32.select_worker(&workers, &info).unwrap()].url(),
-        "http://d-cached:8000"
-    );
+    assert_eq!(w[d32.select_worker(&w, &info).unwrap()].url(), dc);
     let (mh, mp64, md16) = pd_handle(64, 16);
     assert_eq!(seed1_t(&mh, &keyed_32, "http://w0:8000"), 2);
     assert!(l_tok(md16.as_ref(), h16).is_some() && l_tok(mp64.as_ref(), h32).is_none());
@@ -811,4 +811,8 @@ async fn heterogeneous_namespaced_tokens_and_short_prompt_cache() {
     }
     let cache = sh.prompt_lens.lock();
     assert!(cache.entries.len() <= cap && cache.entries.len() == cache.order.len());
+    drop(cache);
+    let (sh16, p16a, _) = pd_handle(16, 16);
+    assert_eq!(seed1_t(p16a.as_ref(), &keyed_16, "http://p0:8000"), 1);
+    assert!(ins_t(&sh16, h16, "http://p1:8000") && sh16.prompt_lens.lock().entries.is_empty());
 }

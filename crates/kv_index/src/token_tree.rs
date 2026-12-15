@@ -1534,15 +1534,15 @@ impl TokenTree {
 
         let aligned_len = align_to_page(tokens.len(), page_size);
         if aligned_len == 0 {
-            // Too short to cache: `insert_tokens` is a no-op regardless of the
-            // selected tenant, so just resolve + return the match result. We
-            // still invoke `select` so the caller's routing side effects (if
-            // any) run, matching a separate match-then-(skipped)-insert.
-            let result = PrefixMatchResult {
-                tenant: self
-                    .root
+            let tenant = if visit_candidates.is_some() {
+                intern_tenant("empty")
+            } else {
+                self.root
                     .get_any_tenant()
-                    .unwrap_or_else(|| intern_tenant("empty")),
+                    .unwrap_or_else(|| intern_tenant("empty"))
+            };
+            let result = PrefixMatchResult {
+                tenant,
                 matched_token_count: 0,
                 input_token_count,
                 matched_tenants: Vec::new(),

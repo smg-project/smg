@@ -2277,23 +2277,24 @@ async fn out_of_order_repair_promotes_trigger_and_coalesced_aliases_past_cap() {
     }
 
     let env = pd_ad(32, None);
+    let e256 = entries[..256].to_vec();
     let init = make_page(
         Uuid::now_v7(),
         "glm-5",
         TreeKind::Token,
         0,
-        entries[..256].to_vec(),
+        e256,
         None,
         true,
     );
     assert_eq!(env.h.apply_repair_page(&init), 256);
-    let (t0, t1, w0) = (hashes[260], hashes[261], "http://w0:8000");
-    assert!(!ins_tok(env.h.as_ref(), t0, w0) && !ins_tok(env.h.as_ref(), t1, w0));
+    let (t0, t1, w0, h) = (hashes[260], hashes[261], "http://w0:8000", env.h.as_ref());
+    assert!(!ins_tok(h, t0, w0) && !ins_tok(h, t1, w0));
     let ins_prog = |sid, th| {
-        env.a.outstanding_repairs.insert(
-            ("glm-5".into(), TreeKind::Token),
-            RepairProgress::with_trigger_hash(sid, "node-a".into(), Instant::now(), th),
-        )
+        let p = RepairProgress::with_trigger_hash(sid, "node-a".into(), Instant::now(), th);
+        env.a
+            .outstanding_repairs
+            .insert(("glm-5".into(), TreeKind::Token), p)
     };
     let (sid_a, sid_b) = (Uuid::now_v7(), Uuid::now_v7());
     ins_prog(sid_a, t0);
@@ -2301,10 +2302,9 @@ async fn out_of_order_repair_promotes_trigger_and_coalesced_aliases_past_cap() {
     let mut p0 = entries[..260].to_vec();
     p0.extend_from_slice(&entries[261..]);
     deliv(&env.a, sid_a, 0, p0, false);
-    assert!(ins_tok(env.h.as_ref(), t0, "http://w1:8000"));
+    assert!(ins_tok(h, t0, "http://w1:8000"));
     ins_prog(sid_b, t1);
     deliv(&env.a, sid_b, 0, entries.clone(), true);
-    let h = env.h.as_ref();
     assert!(ins_tok(h, t1, "http://w2:8000") && ins_tok(h, t0, "http://w3:8000"));
     let c = pd_ad(32, None);
     let tail: Vec<_> = (256..261)
@@ -2327,22 +2327,21 @@ async fn out_of_order_repair_promotes_trigger_and_coalesced_aliases_past_cap() {
 async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_sibling() {
     use kv_index::hash_token_path;
 
-    let d1 = deliv1;
+    let (d1, tk) = (deliv1, TreeKind::Token);
+    let rm = |r: &PolicyRegistry, w: &str| {
+        r.remove_workers_from_cache_aware("glm-5", &HashSet::from([w.into()]));
+    };
+    let dec_tok = |p: &PdEnv, h| tok_entry(p.dec.as_deref().unwrap(), h).unwrap();
     let (purge_p, other_p): (Vec<u32>, Vec<u32>) = ((1200..1248).collect(), (1300..1332).collect());
     let (purge_h, purged_w) = (hash_token_path(&purge_p), "http://w-purged:8000");
     let e = pd_ad(32, None);
     send_t(&e.a, &[(purge_h, purged_w)]);
     let sid = next_repair_req(&e.m).unwrap().session_id;
     d1(&e.a, sid, 0, &purge_p, purged_w, false);
-    e.reg
-        .remove_workers_from_cache_aware("glm-5", &HashSet::from([purged_w.into()]));
+    rm(&e.reg, purged_w);
     d1(&e.a, sid, 1, &other_p, "http://w-live:8000", true);
     let root_h = hash_token_path(&purge_p[..32]);
-    assert!(e
-        .pre
-        .lookup_repair_entry("glm-5", TreeKind::Token, root_h)
-        .is_none());
-    // (H, P) trigger + (H, D) coalesced: Page 0 attaches D before P is purged mid-repair.
+    assert!(e.pre.lookup_repair_entry("glm-5", tk, root_h).is_none());
     let shared: Vec<u32> = (1400..1432).collect();
     let shared_h = hash_token_path(&shared);
     let pd = pd_ad(16, Some(16));
@@ -2350,54 +2349,39 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
     send_t(&pd.a, &[(shared_h, pw), (shared_h, dw)]);
     let pd_sid = next_repair_req(&pd.m).unwrap().session_id;
     d1(&pd.a, pd_sid, 0, &shared, pw, false);
-    pd.reg
-        .remove_workers_from_cache_aware("glm-5", &HashSet::from([pw.into()]));
+    rm(&pd.reg, pw);
     d1(&pd.a, pd_sid, 1, &other_p, "http://p-other:8000", true);
-    assert!(next_repair_req(&pd.m).is_none());
-    assert_eq!(
-        tok_entry(pd.dec.as_deref().unwrap(), shared_h).unwrap(),
-        vec![dw]
-    );
-    // Cross-block-size sibling: Page 0 delivers 48 tokens (wire hash h48) while
-    // (h32, dw) is buffered under dec's 32-token page size before pw is purged.
+    assert!(next_repair_req(&pd.m).is_none() && dec_tok(&pd, shared_h) == vec![dw]);
     let full: Vec<u32> = (1500..1548).collect();
     let (h32, h48) = (hash_token_path(&full[..32]), hash_token_path(&full));
     let pd2 = pd_ad(16, Some(32));
     send_t(&pd2.a, &[(h48, pw), (h32, dw)]);
     let pd2_sid = next_repair_req(&pd2.m).unwrap().session_id;
     d1(&pd2.a, pd2_sid, 0, &full, pw, false);
-    pd2.reg
-        .remove_workers_from_cache_aware("glm-5", &HashSet::from([pw.into()]));
+    rm(&pd2.reg, pw);
     d1(&pd2.a, pd2_sid, 1, &other_p, "http://p-other:8000", true);
-    assert!(next_repair_req(&pd2.m).is_none());
-    assert_eq!(
-        tok_entry(pd2.dec.as_deref().unwrap(), h32).unwrap(),
-        vec![dw]
-    );
-    // Retry exhaustion replays live workers, skips purged ones, and ignores >256 unrelated purges.
+    assert!(next_repair_req(&pd2.m).is_none() && dec_tok(&pd2, h32) == vec![dw]);
     let mock = empty_handle();
     let (live_h, purged_h, other_h) = (0xA001, 0xA002, 0xB001);
-    mock.mark_known("glm-5", TreeKind::Token, live_h);
-    mock.mark_known("glm-5", TreeKind::Token, purged_h);
-    mock.mark_known("other-model", TreeKind::Token, other_h);
+    mock.mark_known("glm-5", tk, live_h);
+    mock.mark_known("glm-5", tk, purged_h);
+    mock.mark_known("other-model", tk, other_h);
     let ex_a = adapter_over(&MeshKV::new("node-b".into()), mock.clone(), empty_peers());
     let add = |sid, model: &str, th, age: Duration, items: &[(u64, &str)]| {
-        let mut p =
-            RepairProgress::with_trigger_hash(sid, "node-a".into(), Instant::now() - age, th);
+        let mut p = RepairProgress::with_trigger_hash(sid, "n".into(), Instant::now() - age, th);
         if !age.is_zero() {
             p.retry_count = TREE_REPAIR_MAX_RETRIES;
         }
         for &(h, w) in items {
             let td = TreeDelta {
-                tree_kind: TreeKind::Token,
+                tree_kind: tk,
                 node_hash: h,
                 worker_url: w.into(),
                 epoch: 1,
             };
             p.push_coalesced_delta(&td, 0);
         }
-        ex_a.outstanding_repairs
-            .insert((model.into(), TreeKind::Token), p);
+        ex_a.outstanding_repairs.insert((model.into(), tk), p);
     };
     let live_w = "http://w-live:8000";
     let g_items = [(live_h, live_w), (purged_h, purged_w)];
@@ -2408,23 +2392,40 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
         Duration::from_secs(10),
         &g_items,
     );
-    let other_sid = Uuid::now_v7();
-    let (om, ow) = ("other-model", "http://w-other:8000");
+    let (other_sid, om, ow) = (Uuid::now_v7(), "other-model", "http://w-other:8000");
     add(other_sid, om, other_h, Duration::ZERO, &[(other_h, ow)]);
     ex_a.with_repair_purge_guard(Some("glm-5"), |w| w == purged_w, || {});
     for idx in 0..260u32 {
         let u = format!("http://c-{idx}:8000");
         ex_a.with_repair_purge_guard(Some("churn-model"), |w| w == u, || {});
     }
-    ex_a.scan_for_retries(
-        Instant::now(),
-        TREE_REPAIR_RETRY_TIMEOUT,
-        TREE_REPAIR_MAX_RETRIES,
-    );
+    let now = Instant::now();
+    ex_a.scan_for_retries(now, TREE_REPAIR_RETRY_TIMEOUT, TREE_REPAIR_MAX_RETRIES);
     let end = make_page(other_sid, om, TreeKind::Token, 0, vec![], None, true);
     ex_a.handle_incoming_repair_page(&[page_bytes(&end)]);
     let applied = mock.applied_calls();
     assert!(applied.contains(&("glm-5".into(), TreeKind::Token, live_h, live_w.into())));
     assert!(applied.contains(&(om.into(), TreeKind::Token, other_h, ow.into())));
     assert!(!applied.iter().any(|(_, _, _, w)| w == purged_w));
+    let (cap, tk, id) = (
+        MAX_COALESCED_DELTAS_PER_REPAIR,
+        TreeKind::Token,
+        Uuid::now_v7(),
+    );
+    let td = |h| TreeDelta {
+        tree_kind: tk,
+        node_hash: h,
+        worker_url: "t".into(),
+        epoch: 1,
+    };
+    let mut rp = RepairProgress::with_trigger_delta(id, "n".into(), now, &td(0xBEEF), 0);
+    rp.reserved_coalesced = std::mem::take(&mut rp.coalesced_deltas).len();
+    rp.coalesced_hashes.clear();
+    for i in 0..cap as u64 {
+        rp.push_coalesced_delta(&td(0xC000 + i), 0);
+    }
+    assert_eq!(rp.coalesced_deltas.len(), cap - 1);
+    rp.reserved_coalesced = 0;
+    rp.push_coalesced_delta(&td(0xBEEF), 0);
+    assert!(rp.coalesced_hashes.contains(&0xBEEF) && rp.coalesced_deltas.len() == cap);
 }

@@ -922,7 +922,14 @@ impl CacheAwarePolicy {
             RepairEntry::Token { tokens, .. } => self
                 .trees
                 .token_tree(model_id)
-                .map(|tree| tree.tenants_for_prefix(tokens))
+                .and_then(|tree| {
+                    let realigned =
+                        CacheNamespace::realign_keyed_tokens(tokens, self.block_size())?;
+                    realigned
+                        .prompt_len
+                        .is_multiple_of(self.block_size().max(1))
+                        .then(|| tree.tenants_for_prefix(&realigned.tokens))
+                })
                 .unwrap_or_default(),
         }
     }
@@ -1349,9 +1356,7 @@ pub enum TreeKind {
     Token,
 }
 
-/// Path-only payload resolved by [`CacheAwarePolicy::lookup_path_by_hash`] for
-/// propagating an exact delta hit to missed sibling policies without
-/// snapshotting or sorting tenants.
+/// Resolved path payload for propagating exact hits without snapshotting tenants.
 pub(crate) enum RepairPath {
     String(String),
     Token(Vec<u32>),
@@ -1368,11 +1373,9 @@ pub enum TreeSeedState {
     Seeded(u64),
 }
 
-/// Handle exposed so mesh sync can inspect and update gateway prefix trees
-/// without depending on policy internals (`adapter → policy`).
+/// Handle exposed for mesh sync to inspect and update gateway prefix trees (`adapter -> policy`).
 pub trait TreeHandle: Send + Sync + std::fmt::Debug {
-    /// Attach `worker_url` if `node_hash` resolves locally; returns `false` on
-    /// miss so the adapter triggers repair.
+    /// Attach `worker_url` if `node_hash` resolves locally; returns `false` on miss.
     fn apply_known_remote_insert(
         &self,
         model_id: &str,

@@ -3599,6 +3599,11 @@ fn match_and_insert_with_hash_for_candidates_probes_before_cap() {
     let (_, capped) = probe(&tokens, Some(hash), &refs, None);
     assert_eq!(capped.len(), MATCHED_TENANTS_CAP);
     assert!(capped.iter().all(|t| t.starts_with("http://d")));
+    let short = tree.match_and_insert_with_hash_for_candidates(&[1], None, |_| {}, |_| None);
+    assert_eq!(
+        (short.matched_token_count, short.tenant.as_ref()),
+        (0, "empty")
+    );
 }
 
 #[test]

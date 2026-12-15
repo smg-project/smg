@@ -499,19 +499,12 @@ struct RepairProgress {
     /// Time the *current* request was issued. Reset on retry.
     started_at: Instant,
     /// Time the current session last made receiver-side progress.
-    /// Refreshed on every accepted repair page so long-running
-    /// transfers do not retry while actively advancing.
     last_activity_at: Instant,
-    /// Number of times this (model_id, tree_kind) session has
-    /// been retried. New session_id is generated on each retry.
+    /// Number of times this `(model_id, tree_kind)` session has been retried.
     retry_count: u32,
-    /// Pages received and applied, with their `next_cursor`.
-    /// BTreeMap so iteration order = page-index order — used
-    /// to compute the contiguous-prefix cursor for retry.
+    /// Applied pages keyed by index -> `next_cursor` for contiguous-prefix retry.
     applied: BTreeMap<u32, Option<Vec<u8>>>,
-    /// Page index of the terminal page once observed. The repair
-    /// is complete only when every page through this index has
-    /// been applied.
+    /// Terminal page index once observed; completion requires contiguous `0..=terminal`.
     terminal_page_index: Option<u32>,
     /// Trigger hash carried across retries so responders pick the matching policy.
     trigger_hash: u64,
@@ -519,6 +512,8 @@ struct RepairProgress {
     coalesced_deltas: Vec<CoalescedDelta>,
     /// `node_hash` index into `coalesced_deltas` for O(1) page-arrival checks.
     coalesced_hashes: HashSet<u64>,
+    /// Slots temporarily detached during non-terminal page replay to preserve cap room.
+    reserved_coalesced: usize,
 }
 
 impl RepairProgress {
@@ -544,6 +539,7 @@ impl RepairProgress {
             trigger_hash,
             coalesced_deltas: Vec::new(),
             coalesced_hashes: HashSet::new(),
+            reserved_coalesced: 0,
         }
     }
 
@@ -568,7 +564,8 @@ impl RepairProgress {
             existing.replay_hops = existing.replay_hops.min(replay_hops);
             return;
         }
-        if self.coalesced_deltas.len() >= MAX_COALESCED_DELTAS_PER_REPAIR {
+        if self.coalesced_deltas.len() + self.reserved_coalesced >= MAX_COALESCED_DELTAS_PER_REPAIR
+        {
             return;
         }
         self.coalesced_hashes.insert(delta.node_hash);
@@ -1343,7 +1340,9 @@ impl TreeSyncAdapter {
                 Vec::new()
             } else {
                 entry.coalesced_hashes.clear();
-                std::mem::take(&mut entry.coalesced_deltas)
+                let detached = std::mem::take(&mut entry.coalesced_deltas);
+                entry.reserved_coalesced = detached.len();
+                detached
             };
             entry
                 .applied
@@ -1421,12 +1420,12 @@ impl TreeSyncAdapter {
                     "repair session completed but current progress changed before cleanup",
                 );
             }
-        } else if !missed.is_empty() {
-            if let Some(mut entry) = self.outstanding_repairs.get_mut(&key) {
-                if entry.session_id == page.session_id {
-                    for queued in missed {
-                        entry.push_coalesced_delta(&queued.delta, queued.replay_hops);
-                    }
+        } else if let Some(mut entry) = self.outstanding_repairs.get_mut(&key) {
+            if entry.session_id == page.session_id {
+                entry.reserved_coalesced = 0;
+                entry.last_activity_at = Instant::now();
+                for queued in missed {
+                    entry.push_coalesced_delta(&queued.delta, queued.replay_hops);
                 }
             }
         }
@@ -1458,6 +1457,7 @@ impl TreeSyncAdapter {
             .collect();
 
         for key in stale_keys {
+            let mut purge_guard = Some(self.replay_purge_lock.lock());
             let (
                 session_id,
                 cursor,
@@ -1484,7 +1484,6 @@ impl TreeSyncAdapter {
             let session_age_ms = now.duration_since(started_at).as_millis();
 
             if retry_count >= max_retries {
-                let _purge_guard = self.replay_purge_lock.lock();
                 if let Some((_, abandoned)) =
                     self.outstanding_repairs.remove_if(&key, |_, progress| {
                         progress.session_id == session_id
@@ -1584,11 +1583,13 @@ impl TreeSyncAdapter {
                         trigger_hash,
                         coalesced_deltas,
                         coalesced_hashes,
+                        reserved_coalesced: 0,
                     };
                     true
                 });
 
             if replaced {
+                drop(purge_guard.take());
                 let stream_key = format!("{REPAIR_REQUEST_PREFIX}{new_session_id}");
                 self.tree_repair_requests
                     .publish_to(&target, &stream_key, bytes);

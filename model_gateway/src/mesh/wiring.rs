@@ -370,7 +370,11 @@ impl TreeHandle for PolicyRegistryTreeHandle {
                     };
                     if let (RepairPath::Token(tokens), Some(pg)) = (&path, policy_gen) {
                         let prompt_len = CacheNamespace::prompt_token_len(tokens);
-                        if prompt_len < tokens.len() {
+                        if prompt_len < tokens.len()
+                            && capable_missed
+                                .iter()
+                                .any(|policy| policy.block_size() > prompt_len)
+                        {
                             self.record_token_prompt_len(model_id, pg, node_hash, prompt_len, true);
                         }
                     }

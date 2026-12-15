@@ -1561,9 +1561,9 @@ impl Tree {
         // insert ever named does not enter the tree.
         let epoch = get_epoch();
         if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
-            match_node
-                .tenant_last_access_time
-                .insert(Arc::clone(&tenant), epoch);
+            if let Some(mut ts) = match_node.tenant_last_access_time.get_mut(tenant.as_ref()) {
+                *ts = epoch;
+            }
         }
 
         let matched_tenants = matched_tenants.unwrap_or_else(|| {
