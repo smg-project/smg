@@ -46,7 +46,8 @@ const TJPF_GRAY: c_int = 6;
 const TJPF_CMYK: c_int = 11;
 /// TurboJPEG JPEG colorspaces (`enum TJCS`) as `tjDecompressHeader3` reports
 /// them; a CMYK or YCCK JPEG can only be decompressed to CMYK pixels, and a
-/// grayscale one (one component) is decompressed to its levels.
+/// grayscale one (one component) is decompressed to its levels where the
+/// spread pays (`levels_pay`).
 const TJCS_GRAY: c_int = 2;
 const TJCS_CMYK: c_int = 3;
 const TJCS_YCCK: c_int = 4;
@@ -929,7 +930,8 @@ fn fallback_frame(w: c_int, h: c_int, frame: Option<FrameHeader>) -> Option<(c_i
 /// Decode a JPEG to an RGB8 `DynamicImage` via libjpeg-turbo (PIL-compatible
 /// defaults). A CMYK or YCCK JPEG is decompressed to CMYK, the only output
 /// TurboJPEG offers for it, and converted with [`pil_cmyk_to_rgb`]. A
-/// grayscale JPEG whose header the library read with no warning is
+/// grayscale JPEG whose header the library read with no warning, and whose
+/// frame is wide enough for the spread to pay (`levels_pay`), is
 /// decompressed to its levels, which are spread to RGB as the library's own
 /// gray-to-RGB step spreads them; a frame of levels is kept by the same rule
 /// as an RGB frame, and one that rule cannot settle from its levels is made
@@ -978,7 +980,8 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
     //   after a warning in the same call keeps it, and leaves by a long jump
     //   before the write reaches the end of the frame, so the sentinel
     //   written into the last row before the call stays there.
-    // - A grayscale frame is first decompressed to `TJPF_GRAY` (one byte a
+    // - A grayscale frame that `levels_pay` admits (any other takes only the
+    //   `TJPF_RGB` call above) is first decompressed to `TJPF_GRAY` (one byte a
     //   pixel) into the same buffer, sized for RGB as above (`channels` is
     //   3), at `buf.as_mut_ptr() + 2*w*h` with `pitch = w`: row `r` of the
     //   `h` rows is written at `2*w*h + r*w`, `w` bytes, so the decoder
@@ -1079,12 +1082,13 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
         // longer ones (`take_kept`): the library writes every byte of it on
         // the same road, so nothing in it has to be zero.
         let mut buf = buffer_pool::take_kept(nbytes);
-        // The levels of a gray frame go to the buffer's last third, from
-        // which `spread_levels` writes the pixels. Their last row carries the
-        // sentinel into the call, and a warned frame of levels is kept by the
-        // RGB call's rule below; one whose last row still reads as the
-        // sentinel takes that call.
-        if gray {
+        // The levels of a gray frame that `levels_pay` admits go to the
+        // buffer's last third, from which `spread_levels` writes the pixels
+        // (any other gray frame takes the RGB call below). Their last row
+        // carries the sentinel into the call, and a warned frame of levels is
+        // kept by the RGB call's rule below; one whose last row still reads as
+        // the sentinel takes that call.
+        if gray && levels_pay(w, h) {
             let last_levels = nbytes - wu;
             write_levels_sentinel(&mut buf[last_levels..]);
             let rc = (tj.decompress)(
@@ -1161,6 +1165,14 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
         let rgb = if cmyk { cmyk_to_rgb_like_pil(buf) } else { buf };
         RgbImage::from_raw(w as u32, h as u32, rgb).map(DynamicImage::ImageRgb8)
     }
+}
+
+/// Whether a gray frame of `w` x `h` is decoded to its levels: when it is
+/// at least fourteen pixels wide, or at least four wide with at least 96
+/// pixels, the crossover counted with cachegrind on x86-64 with AVX2. Any
+/// other gray frame takes the `TJPF_RGB` call.
+fn levels_pay(w: c_int, h: c_int) -> bool {
+    w >= 14 || (w >= 4 && i64::from(w) * i64::from(h) >= 96)
 }
 
 /// What the decode does after the call for a gray frame's levels.
@@ -2513,9 +2525,10 @@ mod gray_tests {
         jpeg
     }
 
-    /// The sizes the gray road is held to: one pixel, one column, one row,
+    /// The sizes a gray JPEG is held to: one pixel, one column, one row,
     /// two columns, sizes off the sixteen pixels of a vector step and the 64
-    /// of a block, and a row past 4096.
+    /// of a block, and a row past 4096. Those `levels_pay` turns away take
+    /// the `TJPF_RGB` call, which is then held to its twin.
     const SIZES: [(u32, u32); 14] = [
         (1, 1),
         (1, 37),
@@ -2593,6 +2606,56 @@ mod gray_tests {
         }
     }
 
+    /// The border of `levels_pay`: on the `TJPF_RGB` road, three pixels
+    /// wide at any height, and thirteen wide or less with fewer than 96
+    /// pixels; on the level road, fourteen wide at any height, and four to
+    /// thirteen wide from 96 pixels.
+    const RGB_SIDE: [(u32, u32); 6] = [(3, 1), (3, 1001), (13, 7), (4, 23), (5, 19), (13, 1)];
+    const LEVEL_SIDE: [(u32, u32); 6] = [(14, 1), (13, 8), (4, 24), (12, 8), (6, 16), (4, 1001)];
+
+    #[test]
+    fn levels_pay_from_fourteen_wide_or_four_wide_and_96_pixels() {
+        for (w, h) in RGB_SIDE {
+            assert!(!levels_pay(w as c_int, h as c_int), "{w}x{h}");
+        }
+        for (w, h) in LEVEL_SIDE {
+            assert!(levels_pay(w as c_int, h as c_int), "{w}x{h}");
+        }
+        assert!(levels_pay(65_535, 1), "the widest frame");
+        assert!(levels_pay(4, 65_535), "the tallest frame on the level road");
+        assert!(!levels_pay(3, 65_535), "the tallest narrow frame");
+    }
+
+    /// Either side of the border, the decode makes the call its road names
+    /// (read through the calls seam) and gives the `TJPF_RGB` call's pixels
+    /// (read live from the twin).
+    #[test]
+    fn either_side_of_the_border_takes_its_road_with_the_rgb_roads_pixels() {
+        if !warned_decode_or_skip("the border test") {
+            return;
+        }
+        for (side, want) in [(RGB_SIDE, TJPF_RGB), (LEVEL_SIDE, TJPF_GRAY)] {
+            for (w, h) in side {
+                let jpeg = gray_jpeg(w, h);
+                let (asked, _) = calls(&jpeg, 0);
+                assert_eq!(
+                    asked
+                        .iter()
+                        .map(|asked| asked.pixel_format)
+                        .collect::<Vec<_>>(),
+                    [want],
+                    "{w}x{h}"
+                );
+                let image = decode_jpeg_rgb(&jpeg).expect("a gray JPEG decodes");
+                let rgb = rgb_road(&jpeg).expect("the twin decodes");
+                assert!(
+                    image.as_bytes() == rgb.as_bytes(),
+                    "{w}x{h}: not the RGB road's pixels"
+                );
+            }
+        }
+    }
+
     thread_local! {
         /// What each call of [`standing_in`] was asked for, on this thread.
         static ASKED: RefCell<Vec<Asked>> = const { RefCell::new(Vec::new()) };
@@ -2651,7 +2714,9 @@ mod gray_tests {
     /// with no second call; a gray decode that fails with no warning is
     /// refused after that one call, as the RGB call refuses it; every other
     /// frame asks for RGB (or CMYK) alone. A gray header the library warned
-    /// about is `a_warned_gray_header_goes_to_the_rgb_call_at_once`'s.
+    /// about is `a_warned_gray_header_goes_to_the_rgb_call_at_once`'s, and a
+    /// gray frame `levels_pay` turns away is
+    /// `either_side_of_the_border_takes_its_road_with_the_rgb_roads_pixels`'s.
     #[test]
     fn a_gray_jpeg_asks_for_its_levels_and_every_other_frame_for_rgb() {
         if !turbojpeg_or_skip("the gray road's calls test") {
@@ -2864,35 +2929,37 @@ mod gray_tests {
     /// fatal error after a warning does. Its RGB call writes nothing either,
     /// so the frame is refused. A decode that asks for RGB alone, or that
     /// makes the second call without reading the first call's warning,
-    /// fails it.
+    /// fails it, at the level road's narrowest frame as well.
     #[test]
     fn a_warned_gray_frame_whose_last_row_reads_as_the_sentinel_takes_the_rgb_call() {
         if !turbojpeg_or_skip("the sentinel road's calls test") {
             return;
         }
-        let (w, h) = (17, 9);
-        let mut tj = load_turbojpeg_from(CANDIDATES).expect("the library loads");
-        tj.decompress = standing_in;
-        tj.error_code = Some(warning);
-        ASKED.with_borrow_mut(Vec::clear);
-        ANSWER.with_borrow_mut(|held| *held = -1);
-        READINGS.set(0);
-        let decoded = decode_with(&tj, &gray_jpeg(w, h), 0);
-        let asked = ASKED.with_borrow(Vec::clone);
-        assert!(decoded.is_none(), "neither call wrote a frame");
-        assert_eq!(READINGS.get(), 2, "one reading after each call");
-        assert_eq!(asked.len(), 2, "the levels, then RGB: {asked:?}");
-        assert_eq!(asked[0].pixel_format, TJPF_GRAY);
-        assert_eq!(
-            asked[1],
-            Asked {
-                pixel_format: TJPF_RGB,
-                pitch: 0,
-                flags: TJFLAG_LIMITSCANS,
-                dst: asked[0].dst - 2 * (w * h) as usize,
-            },
-            "RGB into the same buffer"
-        );
+        // A frame well inside the level road, and its narrowest frame.
+        for (w, h) in [(17, 9), (4, 24)] {
+            let mut tj = load_turbojpeg_from(CANDIDATES).expect("the library loads");
+            tj.decompress = standing_in;
+            tj.error_code = Some(warning);
+            ASKED.with_borrow_mut(Vec::clear);
+            ANSWER.with_borrow_mut(|held| *held = -1);
+            READINGS.set(0);
+            let decoded = decode_with(&tj, &gray_jpeg(w, h), 0);
+            let asked = ASKED.with_borrow(Vec::clone);
+            assert!(decoded.is_none(), "neither call wrote a frame");
+            assert_eq!(READINGS.get(), 2, "one reading after each call");
+            assert_eq!(asked.len(), 2, "the levels, then RGB: {asked:?}");
+            assert_eq!(asked[0].pixel_format, TJPF_GRAY);
+            assert_eq!(
+                asked[1],
+                Asked {
+                    pixel_format: TJPF_RGB,
+                    pitch: 0,
+                    flags: TJFLAG_LIMITSCANS,
+                    dst: asked[0].dst - 2 * (w * h) as usize,
+                },
+                "{w}x{h}: RGB into the same buffer"
+            );
+        }
     }
 
     /// A progressive gray frame with a warning in its decode (two stray
@@ -2909,18 +2976,18 @@ mod gray_tests {
         }
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
         jpeg.extend([1_u8; 64]);
-        // SOF2: 8 x 8, one component (id 1, sampling 1x1, table 0).
+        // SOF2: 16 x 8 (on the level road), one component (id 1, sampling 1x1, table 0).
         jpeg.extend([
-            0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+            0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
         ]);
         // DC table 0: one code of one bit, for a difference of zero.
         jpeg.extend([0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01]);
         jpeg.extend([0_u8; 15]);
         jpeg.push(0x00);
-        // The DC scan: one block, the code 0 padded with ones; then stray
+        // The DC scan: two blocks, the code 0 twice padded with ones; then stray
         // bytes, more than the entropy decoder reads ahead.
         jpeg.extend([
-            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x7F,
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3F,
         ]);
         jpeg.extend([0x12; 32]);
         // An AC scan naming AC table 1, which is not defined.
@@ -2928,7 +2995,7 @@ mod gray_tests {
         jpeg.extend([0xFF, 0xD9]);
         assert_eq!(
             frame_header(&jpeg).map(|frame| (frame.width, frame.height, frame.components)),
-            Some((8, 8, 1))
+            Some((16, 8, 1))
         );
         static MINE: BufferPool = BufferPool::new();
         let (calls, decoded) = buffer_pool::with_pool(&MINE, || readings(&jpeg));
