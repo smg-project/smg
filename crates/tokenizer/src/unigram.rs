@@ -8,7 +8,8 @@
 //! pass over its bytes: it asks the model's own map for every text that may
 //! be a piece, and keeps the library's rule for paths of equal score and
 //! for characters no piece covers. The character map is applied by the
-//! library's own string function, to the stretches of a text it can change.
+//! library's own string function, to the stretches of a text it can change,
+//! and asked directly for a character that is a cluster of its own.
 //!
 //! It takes a `Precompiled` normalizer alone, a `WhitespaceSplit` followed
 //! by a `Metaspace` that marks every word and splits at the marker, a
@@ -44,6 +45,51 @@ struct Best {
     start: u32,
     id: u32,
 }
+
+/// CJK Symbols and Punctuation, up to the tone marks U+302A to U+302F
+/// (class Extend).
+const CJK_PUNCTUATION_FIRST: u32 = 0x3000;
+const CJK_PUNCTUATION_LAST: u32 = 0x3029;
+
+/// CJK Symbols and Punctuation after the tone marks, without the wavy dash
+/// U+3030 (pictographic).
+const CJK_PUNCTUATION_MIDDLE_FIRST: u32 = 0x3031;
+const CJK_PUNCTUATION_MIDDLE_LAST: u32 = 0x303C;
+
+/// CJK Symbols and Punctuation after the part alternation mark U+303D
+/// (pictographic), to the end of the block.
+const CJK_PUNCTUATION_END_FIRST: u32 = 0x303E;
+const CJK_PUNCTUATION_END_LAST: u32 = 0x303F;
+
+/// Hiragana, its assigned letters, up to the voicing marks U+3099 and
+/// U+309A (class Extend).
+const HIRAGANA_FIRST: u32 = 0x3041;
+const HIRAGANA_LAST: u32 = 0x3096;
+
+/// Hiragana after the voicing marks, and Katakana.
+const KANA_FIRST: u32 = 0x309B;
+const KANA_LAST: u32 = 0x30FF;
+
+/// Katakana Phonetic Extensions.
+const KATAKANA_EXTENSIONS_FIRST: u32 = 0x31F0;
+const KATAKANA_EXTENSIONS_LAST: u32 = 0x31FF;
+
+/// CJK Unified Ideographs Extension A.
+const IDEOGRAPHS_EXTENSION_A_FIRST: u32 = 0x3400;
+const IDEOGRAPHS_EXTENSION_A_LAST: u32 = 0x4DBF;
+
+/// CJK Unified Ideographs.
+const IDEOGRAPHS_FIRST: u32 = 0x4E00;
+const IDEOGRAPHS_LAST: u32 = 0x9FFF;
+
+/// CJK Compatibility Ideographs.
+const COMPATIBILITY_IDEOGRAPHS_FIRST: u32 = 0xF900;
+const COMPATIBILITY_IDEOGRAPHS_LAST: u32 = 0xFAFF;
+
+/// Halfwidth and Fullwidth Forms, the fullwidth ones: up to the halfwidth
+/// forms from U+FF61, whose kana voicing marks are of class Extend.
+const FULLWIDTH_FORMS_FIRST: u32 = 0xFF01;
+const FULLWIDTH_FORMS_LAST: u32 = 0xFF60;
 
 /// Which texts may be pieces. A text is asked of the model only where some
 /// piece has its first byte and its length and, for a text of more than one
@@ -279,33 +325,42 @@ impl UnigramEncoder {
         kept
     }
 
+    /// Whether the map leaves `byte` as it is, so that it is copied as it
+    /// is: a byte of ASCII of [`Self::kept`].
+    fn keeps(&self, byte: u8) -> bool {
+        byte < 0x80 && self.kept[usize::from(byte)]
+    }
+
     /// `text` as the character map leaves it. The map works one cluster at
     /// a time, and between two bytes of ASCII there is always a cluster
     /// boundary (a carriage return before a line feed apart). So a run of
-    /// bytes the map keeps is copied as it is, and the map reads the rest;
-    /// a kept byte beside a character beyond ASCII goes to the map with
-    /// that character, for the two may be one cluster.
-    fn normalized<'a>(
-        &self,
-        map: impl Fn(&str) -> String,
-        text: &'a str,
-        out: &'a mut String,
-    ) -> &'a str {
-        let bytes = text.as_bytes();
-        let fast = |at: usize| bytes[at] < 0x80 && self.kept[usize::from(bytes[at])];
-        if (0..bytes.len()).all(fast) {
+    /// bytes the map keeps is copied as it is, and the rest is mapped by
+    /// [`Self::stretch`]; a kept byte beside a character beyond ASCII goes
+    /// with that character, for the two may be one cluster.
+    fn normalized<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
+        if text.bytes().all(|byte| self.keeps(byte)) {
             return text;
         }
+        self.mapped(map, text, out)
+    }
+
+    /// `text`, which holds a byte the map may change, as the map leaves it:
+    /// each run of bytes the map keeps copied, and [`Self::stretch`]
+    /// writing the rest. `#[inline(never)]`: a text the map keeps whole
+    /// pays its check in [`Self::normalized`] and nothing of this function.
+    #[inline(never)]
+    fn mapped<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
+        let bytes = text.as_bytes();
         out.clear();
         let mut done = 0;
         let mut at = 0;
         while at < bytes.len() {
-            if !fast(at) {
+            if !self.keeps(bytes[at]) {
                 at += 1;
                 continue;
             }
             let mut start = at;
-            while at < bytes.len() && fast(at) {
+            while at < bytes.len() && self.keeps(bytes[at]) {
                 at += 1;
             }
             let mut end = at;
@@ -317,16 +372,130 @@ impl UnigramEncoder {
             }
             if start < end {
                 if done < start {
-                    out.push_str(&map(&text[done..start]));
+                    Self::stretch(map, &text[done..start], out);
                 }
                 out.push_str(&text[start..end]);
                 done = end;
             }
         }
         if done < bytes.len() {
-            out.push_str(&map(&text[done..]));
+            Self::stretch(map, &text[done..], out);
         }
         out
+    }
+
+    /// `stretch` as the character map leaves it, written to `out`. The
+    /// stretch starts at the start of a text or at a byte of ASCII, and
+    /// ends so too. The library maps a stretch one grapheme cluster at a
+    /// time. The map is asked for each character of the prefix
+    /// [`Self::taken`] gives, as the library asks it for a cluster of one
+    /// character, and the rest of the stretch goes to the library whole, in
+    /// one call; a stretch with no such prefix goes to the library whole.
+    fn stretch(map: &Precompiled, stretch: &str, out: &mut String) {
+        let bytes = stretch.as_bytes();
+        let taken = Self::taken(bytes);
+        if taken == 0 {
+            out.push_str(&map.normalize_string(stretch));
+            return;
+        }
+        let mut at = 0;
+        while at < taken {
+            let end = if bytes[at] < 0x80 { at + 1 } else { at + 3 };
+            let character = &stretch[at..end];
+            out.push_str(map.transform(character).unwrap_or(character));
+            at = end;
+        }
+        if taken < bytes.len() {
+            out.push_str(&map.normalize_string(&stretch[taken..]));
+        }
+    }
+
+    /// How many bytes from the start of `bytes`, a stretch, are taken one
+    /// character at a time. A byte of ASCII other than a carriage return,
+    /// or a character of three bytes for which [`Self::unit`] holds, is
+    /// taken where the character after it is one for which [`Self::unit`]
+    /// holds or the stretch ends; a line feed is taken whatever follows it,
+    /// for the segmenter cuts after every line feed. The walk stops at the
+    /// first character it does not take and does not go on past it. Each
+    /// character taken has the stretch's start or a character taken before
+    /// it on its left, and neither is a carriage return: a stretch never
+    /// starts right after one, for [`Self::kept`] holds no carriage return
+    /// and so a run copied as it is never ends with one. So, under the
+    /// property [`Self::unit`] states and the test
+    /// `every_character_of_the_ranges_is_cut_from_its_neighbors` checks,
+    /// each character taken is a cluster of its own, and the end of the
+    /// prefix is a place no cluster spans.
+    fn taken(bytes: &[u8]) -> usize {
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            let end = if byte < 0x80 {
+                if byte == b'\r' {
+                    break;
+                }
+                at + 1
+            } else if Self::unit(bytes, at) {
+                at + 3
+            } else {
+                break;
+            };
+            if end < bytes.len() && !Self::unit(bytes, end) && byte != b'\n' {
+                break;
+            }
+            at = end;
+        }
+        at
+    }
+
+    /// Whether the character that starts at `at` of `bytes`, valid UTF-8,
+    /// is a byte of ASCII or a character of the ranges from
+    /// [`CJK_PUNCTUATION_FIRST`] to [`FULLWIDTH_FORMS_LAST`], each a part of
+    /// the Unicode block its constant names: two such characters side by
+    /// side are two clusters, a carriage return before a line feed apart.
+    /// Characters of two and four bytes are not, planes 2 and 3 among them.
+    /// The encoder relies on one property of the characters of the ranges:
+    /// the library's grapheme segmenter cuts each of them from a byte of
+    /// ASCII on either side and from a character of the ranges on either
+    /// side, so one with such neighbors, or a stretch's edge, is a cluster
+    /// of its own. Under the segmentation rules of Unicode that holds for
+    /// the class Other, which every one of them has in the data of
+    /// `unicode-segmentation` 1.13 (Unicode 17). The crate does not depend
+    /// on `unicode-segmentation` and cannot read the version the library is
+    /// built with: the test
+    /// `every_character_of_the_ranges_is_cut_from_its_neighbors` holds every
+    /// code point of the ranges to the property in every build. Hangul is
+    /// not taken: its syllables join the jamo after them, and the ranges
+    /// hold characters of the class Other only.
+    fn unit(bytes: &[u8], at: usize) -> bool {
+        let first = bytes[at];
+        match first {
+            ..0x80 => true,
+            0xE3..=0xE9 | 0xEF => {
+                let code = u32::from(first & 0x0F) << 12
+                    | u32::from(bytes[at + 1] & 0x3F) << 6
+                    | u32::from(bytes[at + 2] & 0x3F);
+                Self::alone(code)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `code`, a code point of three bytes in UTF-8, is of the
+    /// ranges [`Self::unit`] takes alone. The ideographs are asked first.
+    fn alone(code: u32) -> bool {
+        matches!(code, IDEOGRAPHS_FIRST..=IDEOGRAPHS_LAST)
+            || matches!(
+                code,
+                IDEOGRAPHS_EXTENSION_A_FIRST..=IDEOGRAPHS_EXTENSION_A_LAST
+                    | CJK_PUNCTUATION_FIRST..=CJK_PUNCTUATION_LAST
+                    | CJK_PUNCTUATION_MIDDLE_FIRST..=CJK_PUNCTUATION_MIDDLE_LAST
+                    | CJK_PUNCTUATION_END_FIRST..=CJK_PUNCTUATION_END_LAST
+                    | HIRAGANA_FIRST..=HIRAGANA_LAST
+                    | KANA_FIRST..=KANA_LAST
+                    | KATAKANA_EXTENSIONS_FIRST..=KATAKANA_EXTENSIONS_LAST
+                    | COMPATIBILITY_IDEOGRAPHS_FIRST..=COMPATIBILITY_IDEOGRAPHS_LAST
+                    | FULLWIDTH_FORMS_FIRST..=FULLWIDTH_FORMS_LAST
+            )
     }
 
     /// The id the model gives a character no piece covers: the model is
@@ -389,8 +558,7 @@ impl UnigramEncoder {
         let mut best = Vec::new();
         let mut mapped = String::new();
         let mut span = |text: &str, ids: &mut Vec<u32>| {
-            let normalized =
-                self.normalized(|part| normalizer.normalize_string(part), text, &mut mapped);
+            let normalized = self.normalized(normalizer, text, &mut mapped);
             self.words(model, normalized, &mut piece, &mut best, ids);
         };
         let mut from = 0;
