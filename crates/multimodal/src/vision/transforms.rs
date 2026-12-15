@@ -2570,14 +2570,19 @@ mod avx2 {
         {
             let mut rows = [_mm256_setzero_si256(); 4];
             for k in 0..4 {
-                let at = bounds[k].0 * C;
-                let (wa, wb) = (&row_a[at..at + reach], &row_b[at..at + reach]);
-                let t = &taps_four[k * stride..(k + 1) * stride];
-                rows[k] = if G == 0 {
-                    split_two_rows::<C>(wa, wb, t, shuffles, half, shift)
+                let (x0, n) = bounds[k];
+                let at = x0 * C;
+                if G == 0 {
+                    let g = n.div_ceil(4);
+                    let span = if g == 0 { 0 } else { 4 * C * (g - 1) + 16 };
+                    let (wa, wb) = (&row_a[at..at + span], &row_b[at..at + span]);
+                    let t = &taps_four[k * stride..k * stride + 4 * g];
+                    rows[k] = split_two_rows::<C>(wa, wb, t, shuffles, half, shift);
                 } else {
-                    split_two_rows_of::<C, G>(wa, wb, t, shuffles, half, shift)
-                };
+                    let (wa, wb) = (&row_a[at..at + reach], &row_b[at..at + reach]);
+                    let t = &taps_four[k * stride..(k + 1) * stride];
+                    rows[k] = split_two_rows_of::<C, G>(wa, wb, t, shuffles, half, shift);
+                }
             }
             let (bytes_a, bytes_b) = two_rows_of_four::<C>(rows);
             place_a = put_four::<C>(place_a, bytes_a);
@@ -2640,34 +2645,89 @@ mod avx2 {
         recombined(sum_hi, sum_lo, shift)
     }
 
+    /// One group of four split taps accumulated into `sum_hi` and `sum_lo`
+    /// across two rows (`a` low half, `b` high half).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn split_group_madd(
+        a: &[u8; 16],
+        b: &[u8; 16],
+        taps: &[i32; 4],
+        (first, second): (__m256i, __m256i),
+        sum_hi: &mut __m256i,
+        sum_lo: &mut __m256i,
+    ) {
+        let pixels = _mm256_set_m128i(load16(b), load16(a));
+        let p01 = _mm256_shuffle_epi8(pixels, first);
+        let p23 = _mm256_shuffle_epi8(pixels, second);
+        *sum_hi = _mm256_add_epi32(*sum_hi, _mm256_madd_epi16(p01, _mm256_set1_epi32(taps[0])));
+        *sum_lo = _mm256_add_epi32(*sum_lo, _mm256_madd_epi16(p01, _mm256_set1_epi32(taps[1])));
+        *sum_hi = _mm256_add_epi32(*sum_hi, _mm256_madd_epi16(p23, _mm256_set1_epi32(taps[2])));
+        *sum_lo = _mm256_add_epi32(*sum_lo, _mm256_madd_epi16(p23, _mm256_set1_epi32(taps[3])));
+    }
+
     /// Shifted channel sums of one output across two rows over interleaved
     /// split taps `[h0, l0, h1, l1]` whose group count is read from `taps`
-    /// (low half `window_a`, high half `window_b`).
+    /// (low half `window_a`, high half `window_b`). Four-channel rows walk
+    /// sixteen-byte chunks directly; three-channel rows walk 48-byte chunks
+    /// (four groups, sixteen pixels) so every sixteen-byte load sits at a
+    /// fixed offset inside its chunk with no per-group length check.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn split_two_rows<const C: usize>(
         window_a: &[u8],
         window_b: &[u8],
         taps: &[i32],
-        (first, second): (__m256i, __m256i),
+        shuffles: (__m256i, __m256i),
         half: __m256i,
         shift: __m128i,
     ) -> __m256i {
         let (mut sum_hi, mut sum_lo) = (_mm256_setzero_si256(), half);
-        for (group, &[h0, l0, h1, l1]) in taps.as_chunks::<4>().0.iter().enumerate() {
+        if C == 4 {
+            for ((a, b), t) in window_a
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(window_b.as_chunks::<16>().0)
+                .zip(taps.as_chunks::<4>().0)
+            {
+                split_group_madd(a, b, t, shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            return recombined(sum_hi, sum_lo, shift);
+        }
+        let shuffles_hi = (paired_shifted::<3>(0, 4), paired_shifted::<3>(1, 4));
+        let (a_quads, a_rem) = window_a.as_chunks::<48>();
+        let (b_quads, b_rem) = window_b.as_chunks::<48>();
+        let (t_quads, t_rem) = taps.as_chunks::<16>();
+        for ((a48, b48), t16) in a_quads.iter().zip(b_quads).zip(t_quads) {
+            let tg = t16.as_chunks::<4>().0;
+            if let (Some(a), Some(b)) = (a48.first_chunk::<16>(), b48.first_chunk::<16>()) {
+                split_group_madd(a, b, &tg[0], shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            if let (Some(a), Some(b)) =
+                (a48[12..].first_chunk::<16>(), b48[12..].first_chunk::<16>())
+            {
+                split_group_madd(a, b, &tg[1], shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            if let (Some(a), Some(b)) =
+                (a48[24..].first_chunk::<16>(), b48[24..].first_chunk::<16>())
+            {
+                split_group_madd(a, b, &tg[2], shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            if let (Some(a), Some(b)) =
+                (a48[32..].first_chunk::<16>(), b48[32..].first_chunk::<16>())
+            {
+                split_group_madd(a, b, &tg[3], shuffles_hi, &mut sum_hi, &mut sum_lo);
+            }
+        }
+        for (group, t) in t_rem.as_chunks::<4>().0.iter().enumerate() {
             let (Some(a), Some(b)) = (
-                window_a[group * 4 * C..].first_chunk::<16>(),
-                window_b[group * 4 * C..].first_chunk::<16>(),
+                a_rem[group * 12..].first_chunk::<16>(),
+                b_rem[group * 12..].first_chunk::<16>(),
             ) else {
                 break;
             };
-            let pixels = _mm256_set_m128i(load16(b), load16(a));
-            let p01 = _mm256_shuffle_epi8(pixels, first);
-            let p23 = _mm256_shuffle_epi8(pixels, second);
-            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p01, _mm256_set1_epi32(h0)));
-            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p01, _mm256_set1_epi32(l0)));
-            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p23, _mm256_set1_epi32(h1)));
-            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p23, _mm256_set1_epi32(l1)));
+            split_group_madd(a, b, t, shuffles, &mut sum_hi, &mut sum_lo);
         }
         recombined(sum_hi, sum_lo, shift)
     }
@@ -2844,10 +2904,17 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline]
     fn paired<const C: usize>(pair: usize) -> __m256i {
+        paired_shifted::<C>(pair, 0)
+    }
+
+    /// [`paired`] starting at byte `offset` of the sixteen-byte load.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn paired_shifted<const C: usize>(pair: usize, offset: usize) -> __m256i {
         let mut b = [-1_i8; 16];
         for channel in 0..C {
-            b[4 * channel] = (2 * pair * C + channel) as i8;
-            b[4 * channel + 2] = ((2 * pair + 1) * C + channel) as i8;
+            b[4 * channel] = (offset + 2 * pair * C + channel) as i8;
+            b[4 * channel + 2] = (offset + (2 * pair + 1) * C + channel) as i8;
         }
         let half = _mm_setr_epi8(
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
