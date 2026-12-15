@@ -5,8 +5,8 @@
 //! Each program is a process of its own on free loopback ports, with its
 //! output in a file of the cell's run folder. The workers start first, then
 //! the controller with their addresses and the cell's spec, then the
-//! gateways: under the controller with its address, or else with the
-//! workers' addresses and the cell's spec. The bed is up once
+//! gateways with the cell's spec and the controller's address, or the
+//! workers' addresses where no controller runs. The bed is up once
 //! each gateway reads every worker as healthy. A worker stated for later
 //! starts when the bed is told, and every program ends when the bed is
 //! stopped or dropped.
@@ -93,8 +93,8 @@ pub struct Programs {
     pub gateway: PathBuf,
     /// The mock worker.
     pub mock_worker: PathBuf,
-    /// The controller.
-    pub controller: PathBuf,
+    /// The controller, where a cell to run states one.
+    pub controller: Option<PathBuf>,
 }
 
 /// The whole path of the program file that stands at `path`. A bare name
@@ -171,7 +171,7 @@ impl Bed {
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
-        for program in Topology::programs(&cell.cell)? {
+        for program in cell.cell.programs()? {
             make_way(&dir.join(format!("{program}.log")))?;
         }
         files::publish(&dir.join(SPEC_FILE), &cell.spec_text)?;

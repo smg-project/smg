@@ -155,6 +155,29 @@ pub struct Cell {
     pub expect: Vec<Entry>,
 }
 
+/// The gateway of a cell that names none.
+const DEFAULT_GATEWAY: &str = "gateway";
+
+/// The program of the worker named `name`, its log's name in the run folder.
+pub(crate) fn worker_program(name: &str) -> String {
+    format!("worker-{name}")
+}
+
+/// The first step a gateway under a controller cannot run, with its word: the
+/// controller, not the gateway, reads the workers' load and holds requests.
+fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)> {
+    script.iter().enumerate().find_map(|(index, step)| {
+        let word = match step {
+            Step::Send(send) if send.held => "a held `send`",
+            Step::Until(until) if matches!(until.condition, Condition::ReportRead(_)) => {
+                "`until.report_read`"
+            }
+            _ => return None,
+        };
+        Some((index, word))
+    })
+}
+
 /// The refusal of a word of the format that the harness does not run.
 fn not_supported_yet(word: &str) -> anyhow::Error {
     anyhow!("{word} is not supported yet")
@@ -374,13 +397,62 @@ impl Cell {
         .filter_map(|(sets, flag)| sets.then_some(flag))
     }
 
+    /// Whether the cell writes `controller`.
+    pub fn states_controller(&self) -> bool {
+        self.controller.is_some()
+    }
+
+    /// The replica that leads at the start: the first the cell names.
+    pub(crate) fn leader(&self) -> Option<&str> {
+        let controller = self.controller.as_ref()?.as_ref()?;
+        controller.replicas.first().map(String::as_str)
+    }
+
+    /// The gateways' names, the default one first.
+    pub(crate) fn gateway_names(&self) -> Vec<String> {
+        let stated = self.gateways.clone().flatten();
+        stated.unwrap_or_else(|| vec![DEFAULT_GATEWAY.to_string()])
+    }
+
+    /// The name of each program of the cell, its log's in the run folder:
+    /// plain, and no other program's.
+    pub(crate) fn programs(&self) -> Result<Vec<String>> {
+        let gateways = self.gateway_names();
+        ensure!(!gateways.is_empty(), "`gateways` names no gateway");
+        let workers = self
+            .workers
+            .iter()
+            .map(|worker| worker_program(&worker.name));
+        let programs: Vec<String> = (self.leader().map(str::to_string).into_iter())
+            .chain(gateways)
+            .chain(workers)
+            .collect();
+        let mut named = BTreeSet::new();
+        for name in &programs {
+            ensure!(
+                is_plain_name(name),
+                "the program name `{name}` is not small letters, digits and dashes"
+            );
+            let new = named.insert(name);
+            ensure!(new, "two programs of the cell are named `{name}`");
+        }
+        Ok(programs)
+    }
+
     /// The cell held against itself: every name it uses is one it defines.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
         let controller = self.controller.clone().flatten();
         let replicas = controller.as_ref().map_or(0, |c| c.replicas.len());
+        ensure!(
+            self.controller != Some(None),
+            "`controller` is null: name its replica, or leave the key out"
+        );
+        ensure!(
+            self.gateways != Some(None),
+            "`gateways` is null: name the gateways, or leave the key out"
+        );
         let unsupported = first_written([
-            (self.controller == Some(None), "`controller`"),
             (replicas > 1, "`controller.replicas` beyond one"),
             (
                 controller.as_ref().is_some_and(|c| c.copies.is_some()),
@@ -390,7 +462,6 @@ impl Cell {
                 controller.as_ref().is_some_and(|c| c.dial.is_some()),
                 "`controller.dial`",
             ),
-            (self.gateways == Some(None), "`gateways`"),
             (self.not_under.is_some(), "`not_under`"),
         ]);
         if let Some(word) = unsupported {
@@ -400,11 +471,12 @@ impl Cell {
             controller.is_none() || replicas == 1,
             "`controller.replicas` names no replica"
         );
-        let gateways = self.gateways.clone().flatten();
-        ensure!(
-            gateways.as_ref().is_none_or(|names| !names.is_empty()),
-            "`gateways` names no gateway"
-        );
+        let under_controller =
+            (controller.as_ref()).and_then(|_| unsupported_under_controller(&self.script));
+        if let Some((index, word)) = under_controller {
+            let at = format!("step {} of the script", index + 1);
+            return Err(not_supported_yet(&format!("{word} under `controller`"))).context(at);
+        }
         for flag in self.harness_flags() {
             let words = iter::once(flag.word()).chain(flag.gateway_aliases().iter().copied());
             if let Some(word) = first_named(&self.gateway.args, words) {
@@ -419,6 +491,8 @@ impl Cell {
         for worker in &self.workers {
             worker.check(&mut workers, self.harness_flags())?;
         }
+        self.programs()?;
+        let gateways = self.gateway_names();
         if let Some(word) = worker::unsupported_over_grpc(&self.workers, &self.script) {
             return Err(not_supported_yet(word));
         }
@@ -448,7 +522,7 @@ impl Cell {
             match step {
                 Step::Send(send) => {
                     if let Some(via) = send.via.clone().flatten() {
-                        let named = gateways.as_ref().is_some_and(|names| names.contains(&via));
+                        let named = gateways.contains(&via);
                         ensure!(named, "{}: no gateway is named `{via}`", at());
                     }
                     send.check(&known, &filled).with_context(at)?;

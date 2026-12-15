@@ -3,7 +3,7 @@
 
 use std::{path::Path, time::Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::json;
 use tokio::process::Command;
 
@@ -29,7 +29,9 @@ impl Bed {
             .collect();
         let manifest = json!({ "version": 1, "workers": workers }).to_string();
         files::publish(&dir.join(WORKERS_FILE), manifest.as_bytes())?;
-        let command = controller_command(&self.paths.controller, &dir, place);
+        let program =
+            (self.paths.controller.as_deref()).context("no controller program is named")?;
+        let command = controller_command(program, &dir, place);
         self.spawn(place.name.clone(), command, &dir)?;
         self.controller = Some(format!("{HOST}:{}", place.gateway_port));
         let readiness = format!("http://{HOST}:{}/readiness", place.admin_port);

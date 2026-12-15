@@ -39,7 +39,7 @@ fn a_topology_places_two_gateways_and_keeps_a_later_worker_apart() {
     assert_eq!(topology.controller, None);
     // A log for every program, the later worker's among them.
     assert_eq!(
-        Topology::programs(&cell).unwrap(),
+        cell.programs().unwrap(),
         ["g1", "g2", "worker-a", "worker-c"]
     );
     // One port short of the count places no topology.
@@ -64,7 +64,7 @@ fn a_cell_that_names_no_gateway_has_one_called_gateway() {
     assert_eq!(placed(&topology.workers), workers);
     assert!(topology.later.is_empty());
     assert_eq!(
-        Topology::programs(&cell).unwrap(),
+        cell.programs().unwrap(),
         ["gateway", "worker-idle", "worker-busy"]
     );
 }
@@ -84,13 +84,11 @@ fn a_topology_places_the_leading_replica_first_on_four_ports() {
     };
     assert_eq!(topology.controller, Some(leader));
     assert_eq!(topology.gateways[0].ports, (7004, 7005));
-    assert_eq!(
-        Topology::programs(&cell).unwrap(),
-        ["lead", "gateway", "worker-a"]
-    );
+    assert_eq!(cell.programs().unwrap(), ["lead", "gateway", "worker-a"]);
 }
 
-/// A program's name is its log's in the run folder.
+/// A program's name is its log's in the run folder: the check refuses it
+/// before a run folder is touched.
 #[test]
 fn a_program_whose_name_is_no_log_name_of_its_own_gets_no_place() {
     let plain =
@@ -119,14 +117,25 @@ fn a_program_whose_name_is_no_log_name_of_its_own_gets_no_place() {
         ("gateways: [g1, g1]\nworkers: [{ name: a }]", twice("g1")),
         ("workers: [{ name: a }, { name: a }]", twice("worker-a")),
         (
+            "controller: { replicas: [worker-a] }\nworkers: [{ name: a }]",
+            twice("worker-a"),
+        ),
+        (
+            "controller: { replicas: [g1] }\ngateways: [g1]\nworkers: [{ name: a }]",
+            twice("g1"),
+        ),
+        (
             "gateways: []\nworkers: [{ name: a }]",
-            "the cell names no gateway".to_string(),
+            "`gateways` names no gateway".to_string(),
         ),
     ];
+    // The rest of the cell passes the check: a row is refused for its names.
+    stating("workers: [{ name: a }]").check().unwrap();
     let numbers: Vec<u16> = (7000..7008).collect();
     for (words, refusal) in cases {
         let cell = stating(words);
-        let named = Topology::programs(&cell).map(drop);
+        assert!(cell.check().is_err(), "{words}: the check passes it");
+        let named = cell.programs().map(drop);
         let placed = Topology::of(&cell, &numbers).map(drop);
         for refused in [named, placed] {
             let refused = refused.err().map(|refused| refused.to_string());

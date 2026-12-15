@@ -1,12 +1,9 @@
 //! The topology of a bed: every program a cell states, by name, on ports of its own.
 
-use std::collections::BTreeSet;
+use anyhow::{anyhow, Result};
 
-use anyhow::{anyhow, ensure, Result};
+use crate::cell::{worker_program, Cell, Joins, Worker};
 
-use crate::cell::{is_plain_name, Cell, Joins, Worker};
-
-const DEFAULT_GATEWAY: &str = "gateway";
 /// The ports of a controller replica: its gateway, control, replication and
 /// admin listeners.
 const CONTROLLER_PORTS: usize = 4;
@@ -47,38 +44,15 @@ pub(super) struct Topology {
 
 impl Topology {
     pub(super) fn ports(cell: &Cell) -> usize {
-        let controller = leader(cell).map_or(0, |_| CONTROLLER_PORTS);
-        2 * (gateway_names(cell).len() + cell.workers.len()) + controller
-    }
-
-    /// The name of each program of `cell`, its log's in the run folder: plain,
-    /// and no other program's. A cell that names no gateway is refused.
-    pub(super) fn programs(cell: &Cell) -> Result<Vec<String>> {
-        let gateways = gateway_names(cell);
-        ensure!(!gateways.is_empty(), "the cell names no gateway");
-        let workers = cell.workers.iter().map(|worker| program_of(&worker.name));
-        let controller = leader(cell).map(str::to_string);
-        let programs: Vec<String> = (controller.into_iter())
-            .chain(gateways)
-            .chain(workers)
-            .collect();
-        let mut named = BTreeSet::new();
-        for name in &programs {
-            ensure!(
-                is_plain_name(name),
-                "the program name `{name}` is not small letters, digits and dashes"
-            );
-            let new = named.insert(name);
-            ensure!(new, "two programs of the cell are named `{name}`");
-        }
-        Ok(programs)
+        let controller = cell.leader().map_or(0, |_| CONTROLLER_PORTS);
+        2 * (cell.gateway_names().len() + cell.workers.len()) + controller
     }
 
     /// The programs of `cell`, each on two of `numbers`.
     pub(super) fn of(cell: &Cell, numbers: &[u16]) -> Result<Self> {
-        Self::programs(cell)?;
+        cell.programs()?;
         let mut numbers = numbers.iter().copied();
-        let controller = match leader(cell) {
+        let controller = match cell.leader() {
             Some(name) => {
                 let mut next = || numbers.next().ok_or_else(|| anyhow!("too few free ports"));
                 Some(ControllerPlace {
@@ -96,7 +70,7 @@ impl Topology {
             _ => Err(anyhow!("too few free ports")),
         };
         let mut gateways = Vec::new();
-        for name in gateway_names(cell) {
+        for name in cell.gateway_names() {
             let ports = ports()?;
             gateways.push(GatewayPlace { name, ports });
         }
@@ -124,23 +98,8 @@ impl Topology {
 
 impl WorkerPlace {
     pub(super) fn program(&self) -> String {
-        program_of(&self.spec.name)
+        worker_program(&self.spec.name)
     }
-}
-
-/// The replica that leads at the start: the first the cell names.
-fn leader(cell: &Cell) -> Option<&str> {
-    let controller = cell.controller.as_ref()?.as_ref()?;
-    controller.replicas.first().map(String::as_str)
-}
-
-fn gateway_names(cell: &Cell) -> Vec<String> {
-    let stated = cell.gateways.clone().flatten();
-    stated.unwrap_or_else(|| vec![DEFAULT_GATEWAY.to_string()])
-}
-
-fn program_of(name: &str) -> String {
-    format!("worker-{name}")
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 
 The harness starts the gateway with the cell's spec and the workers' addresses.
 It also asks the gateway to name the worker of each answer in a header, and to read the workers' load reports every 100 ms.
+Under a controller, the gateway gets the controller's address in place of the workers' addresses, and the controller reads the load.
 For a cell that leaves requests to the gateway open, it also holds the gateway to one attempt a request, with `--retry-max-retries 1`: such a cell cannot read what a gateway does at a second try.
 With no retry, the gateway streams each request's body to the worker unread, where it reads the body whole otherwise.
 A cell holds which path it takes with the metric `smg_router_request_body_path_total` and its label `path`.
