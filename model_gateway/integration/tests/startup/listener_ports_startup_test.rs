@@ -1,6 +1,6 @@
 //! The CLI must reject duplicate router ports before starting the runtime. The server checks
 //! the mesh port separately because it sits outside `RouterConfig`. After validation, a missing
-//! storage hook or a `--tls-key-path` file without a key must still fail before any bind.
+//! storage hook or an empty file for both TLS paths must still fail before any bind.
 //! In the held-port cases, metrics bind first, then optional probes, mesh and HTTP.
 //! The mesh must wait for all binds before serving so a port conflict cannot cause a brief join.
 #![allow(
