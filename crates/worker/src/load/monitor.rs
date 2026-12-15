@@ -1305,14 +1305,18 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             Err(at) => {
                 report.loads.insert(at, fresh);
-                report.dp_rank_count =
-                    i32::try_from(report.loads.len().max(file.expected_dp_ranks))
-                        .unwrap_or(i32::MAX);
                 // A row that is new on the file has had nothing stated.
                 file.samples.insert(at, RankSample::default());
                 at
             }
         };
+        if file.pusher.dp_rank().is_none() {
+            if let Some(count) = record.dp_rank_count().and_then(|n| usize::try_from(n).ok()) {
+                file.expected_dp_ranks = file.expected_dp_ranks.max(count);
+            }
+        }
+        report.dp_rank_count =
+            i32::try_from(report.loads.len().max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
         if let Some(stated) = file.samples.get_mut(at) {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
         }
@@ -3334,13 +3338,12 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(answer) = report {
                 let one_engine = answer.ranks_are_dp_ranks();
                 let before = answer.loads.len();
-                let left =
-                    value_bounds::bound_ranks(&mut answer.loads, member.dp_rank(), one_engine);
+                value_bounds::bound_ranks(&mut answer.loads, member.dp_rank(), one_engine);
                 if member.dp_rank().is_some() {
                     // `for_dp_rank` counted the scoped rows, a repeated one
                     // among them: a pinned member's count is its rows kept.
                     answer.dp_rank_count = i32::try_from(answer.loads.len()).unwrap_or(i32::MAX);
-                } else if one_engine && (left != 0 || answer.loads.len() != before) {
+                } else if one_engine && answer.loads.len() != before {
                     answer.dp_rank_count_unverified = true;
                 }
             }
@@ -5215,23 +5218,56 @@ mod native_loads_tests {
             monitor.apply_pushed_load(&worker, rank, &PushedRecord::requests(3, 0), Instant::now());
         }
         monitor.apply_pushed_load(&ranked, 64, &PushedRecord::requests(3, 0), Instant::now());
-        let pushed = monitor.pushed_reports.lock();
-        let filed = &pushed[ranked.url()].report.loads;
-        let pushed = &pushed[worker.url()].report.loads;
+        {
+            let pushed = monitor.pushed_reports.lock();
+            let filed = &pushed[ranked.url()].report.loads;
+            let pushed = &pushed[worker.url()].report.loads;
 
-        let last = |loads: &[SchedulerLoadSnapshot]| loads.last().map(|load| load.dp_rank);
-        assert_eq!(
-            (polled.loads.len(), polled.dp_rank_count, pushed.len()),
-            (64, 65, 64)
+            let last = |loads: &[SchedulerLoadSnapshot]| loads.last().map(|load| load.dp_rank);
+            assert_eq!(
+                (polled.loads.len(), polled.dp_rank_count, pushed.len()),
+                (64, 65, 64)
+            );
+            assert_eq!(
+                polled.verified_dp_rank_count(),
+                None,
+                "truncating rank 64 must not certify the remaining 64 rows as a complete total"
+            );
+            assert_eq!((last(&polled.loads), last(pushed)), (Some(63), Some(63)));
+            assert_eq!((kept.loads.len(), kept.dp_rank_count), (1, 1));
+            assert_eq!((last(&kept.loads), last(filed)), (Some(64), Some(64)));
+        }
+
+        // First push advertising width 2 on an unpinned worker without declared width
+        // must floor `dp_rank_count` to 2 so `lists_every_rank()` stays false.
+        let unpinned_dp2 = reg_worker(&registry, "grpc://advertised-dp2.invalid:9000", |b| b);
+        monitor.apply_pushed_load(
+            &unpinned_dp2,
+            0,
+            &crate::common_proto::EngineLoad {
+                running_requests: 1,
+                dp_rank_count: Some(2),
+                ..Default::default()
+            },
+            Instant::now(),
         );
+        monitor.flush_pushed();
+        let advertised = monitor
+            .load_state
+            .snapshot()
+            .get(unpinned_dp2.url())
+            .expect("published partial push")
+            .clone();
         assert_eq!(
-            polled.verified_dp_rank_count(),
-            None,
-            "truncating rank 64 must not certify the remaining 64 rows as a complete total"
+            (
+                advertised.loads.len(),
+                advertised.dp_rank_count,
+                advertised.lists_every_rank(),
+                advertised.verified_dp_rank_count(),
+            ),
+            (1, 2, false, None),
+            "first push advertising dp_rank_count=2 must publish 1/2 (!lists_every_rank)"
         );
-        assert_eq!((last(&polled.loads), last(pushed)), (Some(63), Some(63)));
-        assert_eq!((kept.loads.len(), kept.dp_rank_count), (1, 1));
-        assert_eq!((last(&kept.loads), last(filed)), (Some(64), Some(64)));
 
         // Duplicate-only removal (no out-of-range rank) must also invalidate verification.
         let mut dup_only = host_answer(2);

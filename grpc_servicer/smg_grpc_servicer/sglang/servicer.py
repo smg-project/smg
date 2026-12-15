@@ -822,9 +822,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         engine release (see `ServerArgsSection.attention_dp_width`: the pinned
         release's ``dp_size`` under ``--enable-dp-attention``, the newer
         releases' resolved ``attn_dp_size``)."""
-        return EngineConfigView(
-            resolved_server_args(self.server_args)
-        ).server_args.attention_dp_width
+        return EngineConfigView(self.server_args).server_args.attention_dp_width
 
     def _rank_count(self) -> int:
         """How many schedulers publish a load snapshot, on either engine
