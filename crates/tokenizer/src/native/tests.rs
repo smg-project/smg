@@ -8602,8 +8602,17 @@ fn sentencepiece_shapes_outside_the_path_are_declined() {
         );
     }
     for token in ["<s>", "<", "<0", "x<0", "a<b", "<0X41>", "0x41>", "<<"] {
+        let tokenizer = small(&[token], "");
         assert!(
-            NativeEncoder::from_tokenizer(&small(&[token], "")).is_ok(),
+            NativeEncoder::from_tokenizer(&tokenizer).is_ok(),
+            "{token:?}"
+        );
+        // The walk that notes `<0` bridges every pair of the token, those
+        // after the note too: a kept token has no cut inside it.
+        let chars = CharSymbols::from_model(tokenizer.get_model(), Marker::Never, None)
+            .expect("the path takes it");
+        assert!(
+            (1..token.len()).all(|p| !chars.cuts_at(token.as_bytes(), p)),
             "{token:?}"
         );
     }
