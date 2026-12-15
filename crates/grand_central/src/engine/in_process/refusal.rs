@@ -1,36 +1,11 @@
-//! What a host answers a refusal of the spec in force with: the `refusal`
-//! block of the place that refused ([`RefusalBlock`]), and the blocks of
-//! one document by its bindings ([`Refusals`]).
+//! Prepare admission refusal blocks once when applying the spec. Writing a handle to
+//! [`PlaceRequest::refusal_block_kept`] needs no allocation.
 //!
-//! Two places of an admission refuse a request, each by its own block: a
-//! rate limit, and the scheduler. A block is prepared once, where its
-//! document is applied: its status is the place's own where it states
-//! none, and its headers are parsed into the forms that an HTTP server's
-//! map of headers takes. A refusal hands its host a shared handle to that
-//! block, in the cell the request lends
-//! ([`PlaceRequest::refusal_block_kept`]): no header is copied there and
-//! nothing is allocated.
-//!
-//! A rate limit's refusal names the amount that had no room, and no
-//! limit: the block is found by that amount. So the limits in `enforce`
-//! of one admission that state one amount answer alike, which the
-//! validator holds, and the first of them answers.
-//!
-//! The step that refuses names the block, by what it holds of its
-//! admission. The limits' step holds the place of the request's binding
-//! ([`told_at`]), or the facts that found it ([`told_by`]). The
-//! scheduler's step holds its admission's name ([`told_scheduler`]).
-//!
-//! No other answer writes in the cell, and none clears it, as the cell of
-//! a refusal's amount is left ([`PlaceRequest::refusal_amount_kept`]): a
-//! host lends each call a cell that holds none, and reads it beside the
-//! refusal that a block answers. So a request that is placed pays nothing
-//! for the cell. The call that asks a controller writes no block of its
-//! controller's answer: no step of the host's own engine refused that
-//! request. Where its controller gives no answer, the host holds the
-//! request on a ticket of its own, or sheds it at the admission's cap:
-//! those are the host's own answers, and each names the scheduler's block
-//! as its own step does.
+//! If lending a cell, supply an empty one per call and read it alongside the refusal.
+//! Local rate limit refusals, scheduler holds and full queues write it. Other answers
+//! leave it untouched. Controller responses supply no block here. If the controller
+//! gives no answer, a local ticket or shed at the admission cap uses the scheduler's
+//! block (see [`PlaceRequest::refusal_block`]).
 
 use std::{cell::Cell, sync::Arc};
 
@@ -42,18 +17,12 @@ use crate::{
     engine::{decision::LimitAmount, framework::limits::AMOUNTS, view::RequestFacts},
 };
 
-/// What a host answers a request with where a place of the spec in force
-/// refuses it: the status and the headers of that place's `refusal` block.
-/// The status is the place's own where the block states none: 429 for a
-/// rate limit and for a scheduler. The retry hint is no part of it:
-/// the refusal itself states that.
-///
-/// A host reads it off the request ([`PlaceRequest::refusal_block`]). The
-/// value is a shared handle: a copy of it copies no header.
+/// Shared HTTP status and headers for a rate limit or scheduler refusal. The status
+/// defaults to 429 in either case. The refusal itself supplies any retry hint.
+/// Cloning this handle copies no headers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusalBlock(Arc<Stated>);
 
-/// A block as its document's start prepared it.
 #[derive(Debug, PartialEq, Eq)]
 struct Stated {
     status: StatusCode,
@@ -61,12 +30,8 @@ struct Stated {
 }
 
 impl RefusalBlock {
-    /// The block `stated` prepares at a place whose own status is
-    /// `unstated`. The validator held the status to a client's or a
-    /// server's error and each header to a name and a text that a map of
-    /// headers takes. A block it never saw keeps what it holds of them: a
-    /// status that is neither error reads as the place's own, and a header
-    /// that parses as none is left out.
+    /// Validation checks any stated status and headers. For unchecked input, use
+    /// `unstated` for a status outside 400–599 and omit headers that fail to parse.
     fn of(stated: &RefusalSpec, unstated: u16) -> Self {
         let errors = RefusalSpec::LEAST_STATUS..=RefusalSpec::MOST_STATUS;
         let status = stated.status.filter(|status| errors.contains(status));
@@ -82,28 +47,23 @@ impl RefusalBlock {
         }))
     }
 
-    /// The status of the answer.
     #[must_use]
     pub fn status(&self) -> StatusCode {
         self.0.status
     }
 
-    /// The headers that the block adds to the answer, in the order of
-    /// their names. Each is in the form a map of headers takes: a host
-    /// that inserts a copy of it copies no byte of it.
+    /// Headers in name order, ready to clone into a header map without copying bytes.
     #[must_use]
     pub fn headers(&self) -> &[(HeaderName, HeaderValue)] {
         &self.0.headers
     }
 }
 
-/// The amounts that one rate limit can refuse with, a bit an amount in
-/// the order a refusal names them ([`AMOUNTS`]).
+/// One bit per amount. `AdmissionRateLimit::amounts` must follow [`AMOUNTS`] order.
 #[derive(Clone, Copy, Debug)]
 struct Amounts(u8);
 
 impl Amounts {
-    /// Every amount that `limit` states.
     fn of(limit: &AdmissionRateLimit) -> Self {
         let stated = limit.amounts().into_iter().enumerate();
         let bits = stated.filter(|(_, (_, amount))| amount.is_some());
@@ -116,43 +76,29 @@ impl Amounts {
     }
 }
 
-/// The blocks of one admission.
 #[derive(Debug)]
 struct OfAdmission {
-    /// The block of each rate limit in `enforce`, beside the amounts it
-    /// can refuse with, in the document's order. A limit in `count-only`
-    /// refuses nobody, and is left out.
+    /// In spec order. `count-only` limits cannot refuse a request.
     limits: Box<[(Amounts, RefusalBlock)]>,
-    /// The scheduler's block.
     scheduler: RefusalBlock,
 }
 
-/// The `refusal` blocks of one document, by the place of a binding in it:
-/// the blocks of the admission that the binding names. Made once, where
-/// the document is applied ([`Self::of`]).
+/// Bindings naming the same admission share its blocks. Unstated blocks share the
+/// default for their kind.
 #[derive(Debug)]
 pub(crate) struct Refusals {
     /// `None` where the binding names no admission.
     by_binding: Box<[Option<Arc<OfAdmission>>]>,
-    /// The blocks of each admission that a binding names, by its name:
-    /// the scheduler's step knows the admission it holds a request for by
-    /// that.
+    /// Only admissions named by a binding appear here.
     by_name: Box<[(Box<str>, Arc<OfAdmission>)]>,
-    /// The answer of a rate limit that writes no block. It answers too
-    /// where a refusal's binding names no admission, and where its amount
-    /// names no limit in `enforce` of that admission.
+    /// Default when the binding names no admission or no enforced limit matches.
     limit: RefusalBlock,
-    /// The same of a scheduler.
     scheduler: RefusalBlock,
-    /// Whether a place of the document writes a block. Under a document
-    /// that writes none every refusal is answered by its kind's own, and
-    /// no binding is looked up for it.
+    /// Without custom blocks, skip binding resolution by facts and scheduler name searches.
     written: bool,
 }
 
 impl Default for Refusals {
-    /// The blocks of no document: the answer of each kind of place that
-    /// writes no block.
     fn default() -> Self {
         let unwritten = RefusalSpec::default();
         Self {
@@ -166,9 +112,6 @@ impl Default for Refusals {
 }
 
 impl Refusals {
-    /// The blocks of `spec`, each prepared here: the bindings that name
-    /// one admission share its blocks, and a place that writes no block
-    /// shares the one answer of its kind.
     pub(crate) fn of(spec: &PolicySpec) -> Self {
         let unwritten = RefusalSpec::default();
         let Self {
@@ -220,15 +163,12 @@ impl Refusals {
         }
     }
 
-    /// The blocks of the admission that the binding at `binding` names.
     fn at(&self, binding: Option<u32>) -> Option<&OfAdmission> {
         let named = self.by_binding.get(usize::try_from(binding?).ok()?)?;
         named.as_deref()
     }
 
-    /// The scheduler's block of the admission `name`: the kind's own
-    /// where no binding of the document names such an admission. Under a
-    /// document that writes no block no name is compared.
+    /// Use the scheduler default if no binding names this admission.
     fn of_named(&self, name: &str) -> RefusalBlock {
         if !self.written {
             return self.scheduler.clone();
@@ -240,11 +180,10 @@ impl Refusals {
         )
     }
 
-    /// The block that answers a rate limit's refusal which names
-    /// `amount`, for a request of the binding at `binding`: the block of
-    /// the first limit that can refuse with the amount. A refusal that
-    /// names none reads the limits' one block, where they all answer by
-    /// one.
+    /// A rate limit refusal may name an amount but identifies no specific limit.
+    /// Validation requires enforced limits in one admission to agree on status and
+    /// headers for a shared amount, so the first match suffices. Without an amount,
+    /// use a common block only if all enforced limits in that admission agree.
     fn of_limit(&self, binding: Option<u32>, amount: Option<LimitAmount>) -> RefusalBlock {
         let limits = self.at(binding).map_or(&[][..], |blocks| &blocks.limits);
         let found = match amount {
@@ -258,11 +197,8 @@ impl Refusals {
     }
 }
 
-/// Writes the scheduler's block of the admission `admission` in the cell
-/// that `request` lends: the step that holds a made request, or finds
-/// its queue full, knows the admission by its name, so the block costs
-/// no lookup of a binding. A request that lends no cell pays one test of
-/// that, in line.
+/// On a hold or full queue, the scheduler knows the admission by name and can
+/// record its block without resolving the binding.
 #[inline(always)]
 pub(super) fn told_scheduler(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, admission: &str) {
     if request.refusal_block_kept.is_some() {
@@ -270,7 +206,6 @@ pub(super) fn told_scheduler(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, ad
     }
 }
 
-/// [`told_scheduler`] for a request that lends a cell.
 #[cold]
 #[inline(never)]
 fn scheduler_written_in(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, admission: &str) {
@@ -279,13 +214,8 @@ fn scheduler_written_in(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, admissi
     }
 }
 
-/// Writes in the cell that `request` lends the block that answers a rate
-/// limit's refusal of it which names `amount`
-/// ([`PlaceRequest::refusal_block_kept`]), under the document `own`
-/// reads: the block of the admission that the request's binding names
-/// there, by the `facts` that found that binding. A limits' step that
-/// refuses a request ahead of its making holds them. A request that lends
-/// no cell pays one test of that, in line.
+/// Before making the request, use the facts that selected its binding under `own`
+/// to record the rate limit block.
 #[inline(always)]
 pub(super) fn told_by(
     own: Loaded<'_, '_>,
@@ -298,8 +228,6 @@ pub(super) fn told_by(
     }
 }
 
-/// [`told_by`] for a request that lends a cell. Under a document that
-/// writes no block the binding is not looked up: the kind's own answers.
 #[cold]
 #[inline(never)]
 fn told_by_lent(
@@ -314,9 +242,7 @@ fn told_by_lent(
     written_in(own, request, binding.flatten(), amount);
 }
 
-/// [`told_by`] for a request whose binding stands at `binding` of the
-/// document: the limits' step that refuses a made request found the
-/// admission's limits by that place, and the block costs no lookup.
+/// For a made request, reuse the binding position that selected its limits.
 #[inline(always)]
 pub(super) fn told_at(
     own: Loaded<'_, '_>,
@@ -329,10 +255,6 @@ pub(super) fn told_at(
     }
 }
 
-/// Writes the block that answers a rate limit's refusal which names
-/// `amount`, of a request of the binding at `binding`, in the cell that
-/// `request` lends. It allocates nothing and copies no header: the
-/// block's handle is counted once more.
 #[cold]
 #[inline(never)]
 fn written_in(
