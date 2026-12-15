@@ -196,7 +196,7 @@ pub(crate) struct Discovery {
 }
 
 impl Discovery {
-    /// The host reads the registry in `objects`. At each write `door` checks which
+    /// The host reads the registry and its rows in `objects`. At each write `door` checks which
     /// term this replica leads. Registration objects use its default `overload` thresholds.
     /// Each registration uses the worker key, client identity and private CAs supplied
     /// at startup, if any (see [`DiscoverySettings::found_dial`] for worker objects).
@@ -212,7 +212,7 @@ impl Discovery {
         (store, entered): (&Arc<MemoryStore>, watch::Receiver<u64>),
     ) -> Result<Self, ConfigError> {
         let host = Arc::new(Host::new(
-            Arc::clone(objects.registry()),
+            Arc::clone(objects),
             settings.credential().cloned(),
         ));
         // Reject an invalid identity under the certificate flag before the first pass.
