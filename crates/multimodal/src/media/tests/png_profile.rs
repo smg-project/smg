@@ -62,6 +62,7 @@ fn header_parts(bytes: &[u8]) -> impl PartialEq + std::fmt::Debug {
         coefficient_bytes,
         decode_frame,
         four_components,
+        heif_peak_decode_bytes,
     } = header_of(bytes).expect("header");
     (
         size,
@@ -70,6 +71,7 @@ fn header_parts(bytes: &[u8]) -> impl PartialEq + std::fmt::Debug {
         coefficient_bytes,
         decode_frame,
         four_components,
+        heif_peak_decode_bytes,
     )
 }
 

@@ -453,6 +453,32 @@ pub enum MediaSource {
     File(PathBuf),
 }
 
+/// Inline byte payload with its original `Vec` allocation capacity so admission charges
+/// retained backing capacity without duplicating buffers held by `FetchSource`.
+#[derive(Debug, Clone)]
+pub(crate) struct InlineBytesBuf {
+    bytes: Bytes,
+    capacity: usize,
+}
+
+impl InlineBytesBuf {
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        let capacity = bytes.capacity();
+        Self {
+            bytes: Bytes::from(bytes),
+            capacity,
+        }
+    }
+}
+
+impl PartialEq for InlineBytesBuf {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for InlineBytesBuf {}
+
 /// A `MediaSource` as a fetch task holds it. The tracker keeps one `Arc` of
 /// it per fetch so later parts of the same request can be compared against
 /// it for deduplication, while the task reads it in place; inline bytes
@@ -467,7 +493,7 @@ pub(crate) enum FetchSource {
         media_type: String,
         data: Arc<String>,
     },
-    InlineBytes(Bytes),
+    InlineBytes(InlineBytesBuf),
     File(PathBuf),
 }
 
@@ -519,7 +545,7 @@ impl From<MediaSource> for FetchSource {
             MediaSource::Url(url) => Self::Url(url),
             MediaSource::DataUrl(url) => Self::DataUrl(url),
             MediaSource::Base64 { media_type, data } => Self::Base64 { media_type, data },
-            MediaSource::InlineBytes(bytes) => Self::InlineBytes(Bytes::from(bytes)),
+            MediaSource::InlineBytes(bytes) => Self::InlineBytes(InlineBytesBuf::from_vec(bytes)),
             MediaSource::File(path) => Self::File(path),
         }
     }
@@ -548,7 +574,7 @@ impl FetchSource {
             Self::Base64 { media_type, data } => {
                 DATA_URL_HEAD.len() + media_type.len() + DATA_URL_BASE64.len() + data.len()
             }
-            Self::InlineBytes(bytes) => bytes.len(),
+            Self::InlineBytes(buf) => buf.bytes.len(),
             Self::File(path) => path.as_os_str().len(),
         }
     }
@@ -567,8 +593,8 @@ impl FetchSource {
                 hasher.update(DATA_URL_BASE64.as_bytes());
                 hasher.update(data.as_bytes());
             }
-            Self::InlineBytes(bytes) => {
-                hasher.update(bytes);
+            Self::InlineBytes(buf) => {
+                hasher.update(&buf.bytes);
             }
             Self::File(path) => {
                 hasher.update(path.as_os_str().as_encoded_bytes());
@@ -754,7 +780,7 @@ impl MediaConnector {
             }
             MediaSource::InlineBytes(bytes) => {
                 ensure_input_byte_limit(bytes.len(), limit, media)?;
-                Ok((bytes.into(), RawFetchSource::InlineBytes))
+                Ok((compact_vec(bytes).0, RawFetchSource::InlineBytes))
             }
             MediaSource::File(path) => {
                 let canonical = self.allowed_local_path(&path).await?;
@@ -769,7 +795,46 @@ impl MediaConnector {
         source: MediaSource,
         cfg: ImageFetchConfig,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
+        if let MediaSource::InlineBytes(bytes) = source {
+            return self.fetch_inline_image(bytes, cfg, compact_vec);
+        }
         self.fetch_image_from(&source.into(), cfg).await
+    }
+
+    fn fetch_inline_image(
+        &self,
+        bytes: Vec<u8>,
+        cfg: ImageFetchConfig,
+        compact: impl FnOnce(Vec<u8>) -> (Bytes, usize),
+    ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
+        validate_max_long_side_pixel(cfg.max_long_side_pixel)?;
+        ensure_input_byte_limit(bytes.len(), image_max_input_bytes(), "image")?;
+        let reserve = self.byte_reservation("image");
+        #[cfg(feature = "heif")]
+        let (bytes, retained_capacity, precharged_retained) = if heif::is_heif_container(&bytes)
+            && should_compact_bytes(bytes.len(), bytes.capacity())
+        {
+            let len = bytes.len();
+            reserve_input_bytes(reserve, len)?;
+            let (bytes, cap) = compact(bytes);
+            (bytes, cap, len)
+        } else {
+            let cap = bytes.capacity();
+            (Bytes::from(bytes), cap, 0)
+        };
+        #[cfg(not(feature = "heif"))]
+        let (bytes, retained_capacity, precharged_retained) = {
+            let _ = compact;
+            let cap = bytes.capacity();
+            (Bytes::from(bytes), cap, 0)
+        };
+        Self::image_frame(
+            bytes,
+            cfg,
+            ImageSource::InlineBytes,
+            reserve,
+            Some((retained_capacity, precharged_retained)),
+        )
     }
 
     pub(crate) async fn fetch_image_from(
@@ -781,11 +846,12 @@ impl MediaConnector {
             FetchSource::Url(url) => self.fetch_http_image(url, cfg).await,
             FetchSource::DataUrl(data_url) => self.fetch_data_url(data_url, cfg),
             FetchSource::Base64 { data, .. } => self.fetch_base64(data, cfg),
-            FetchSource::InlineBytes(bytes) => Self::image_frame(
-                bytes.clone(),
+            FetchSource::InlineBytes(buf) => Self::image_frame(
+                buf.bytes.clone(),
                 cfg,
                 ImageSource::InlineBytes,
                 self.byte_reservation("image"),
+                Some((buf.capacity, 0)),
             ),
             FetchSource::File(path) => self.fetch_file(path, cfg).await,
         }
@@ -808,8 +874,8 @@ impl MediaConnector {
             FetchSource::Url(url) => self.fetch_http_video(url, cfg).await,
             FetchSource::DataUrl(data_url) => self.fetch_video_data_url(data_url, cfg).await,
             FetchSource::Base64 { data, .. } => self.fetch_video_base64(data, cfg).await,
-            FetchSource::InlineBytes(bytes) => {
-                self.decode_video(bytes.clone(), cfg, VideoSource::InlineBytes)
+            FetchSource::InlineBytes(buf) => {
+                self.decode_video(buf.bytes.clone(), cfg, VideoSource::InlineBytes)
                     .await
             }
             FetchSource::File(path) => self.fetch_video_file(path, cfg).await,
@@ -831,8 +897,8 @@ impl MediaConnector {
             FetchSource::Url(url) => self.fetch_http_audio(url).await,
             FetchSource::DataUrl(data_url) => self.fetch_audio_data_url(data_url).await,
             FetchSource::Base64 { data, .. } => self.fetch_audio_base64(data).await,
-            FetchSource::InlineBytes(bytes) => {
-                self.decode_audio(bytes.clone(), AudioSource::InlineBytes)
+            FetchSource::InlineBytes(buf) => {
+                self.decode_audio(buf.bytes.clone(), AudioSource::InlineBytes)
                     .await
             }
             FetchSource::File(path) => self.fetch_audio_file(path).await,
@@ -862,6 +928,7 @@ impl MediaConnector {
                 url: parsed.to_string(),
             },
             self.byte_reservation("image"),
+            None,
         )
     }
 
@@ -887,7 +954,7 @@ impl MediaConnector {
             "image",
             reserve,
         )?;
-        Self::image_frame(decoded.into(), cfg, ImageSource::DataUrl, reserve)
+        Self::image_frame(decoded.into(), cfg, ImageSource::DataUrl, reserve, None)
     }
 
     async fn fetch_video_data_url(
@@ -938,12 +1005,14 @@ impl MediaConnector {
         cfg: ImageFetchConfig,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
         let canonical = self.allowed_local_path(path).await?;
-        let bytes = read_file_with_limit(&canonical, image_max_input_bytes(), "image").await?;
+        let (bytes, retained_capacity) =
+            read_file_with_limit_and_capacity(&canonical, image_max_input_bytes(), "image").await?;
         Self::image_frame(
             bytes,
             cfg,
             ImageSource::File { path: canonical },
             self.byte_reservation("image"),
+            Some((retained_capacity, 0)),
         )
     }
 
@@ -1167,6 +1236,15 @@ impl MediaConnector {
             .await
     }
 
+    /// Validate and wrap encoded image bytes into an [`ImageFrame`] for lazy pixel decoding.
+    ///
+    /// Supports the `image` crate formats enabled by default, plus HEIF, HEIC, and AVIF when
+    /// built with the optional `heif` feature (see `crates/multimodal/README.md` for system
+    /// codec dependencies and licensing). When built without `heif`, HEIF/HEIC/AVIF inputs
+    /// cleanly return [`MediaConnectorError::Image`] during header inspection. When built with
+    /// `heif` enabled but without a matching codec library (for example, HEVC or AV1), valid
+    /// container headers may still succeed in `decode_image` and report
+    /// [`MediaConnectorError::Image`] when the caller invokes [`ImageFrame::image`].
     pub fn decode_image(
         bytes: Bytes,
         detail: ImageDetail,
@@ -1183,15 +1261,19 @@ impl MediaConnector {
             },
             source,
             None,
+            None,
         )
     }
 
     /// Plan an image's decode and check its reservation before any pixels are materialized.
+    /// `retained_input` is `Some((backing_capacity, already_charged))` when the fetch path did not
+    /// charge the retained container buffer itself.
     fn image_frame(
         bytes: Bytes,
         cfg: ImageFetchConfig,
         source: ImageSource,
         reserve: Option<&ByteReservation<'_>>,
+        retained_input: Option<(usize, usize)>,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
         let ImageFetchConfig {
             detail,
@@ -1207,8 +1289,13 @@ impl MediaConnector {
         // The header is enough to plan the request by; the pixels are decoded
         // when preprocessing first asks for them, which a pixel-cache hit
         // never does.
-        let (size, orientation) =
-            read_image_header(&bytes, max_long_side_pixel, transparency, reserve)?;
+        let (size, orientation) = read_image_header_with_source(
+            &bytes,
+            max_long_side_pixel,
+            transparency,
+            reserve,
+            retained_input,
+        )?;
 
         Ok(Arc::new(
             ImageFrame::encoded(bytes, detail, source, hash, size, max_long_side_pixel)
@@ -1364,6 +1451,16 @@ async fn read_file_with_limit(
     limit: usize,
     media: &'static str,
 ) -> Result<Bytes, MediaConnectorError> {
+    read_file_with_limit_and_capacity(path, limit, media)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+async fn read_file_with_limit_and_capacity(
+    path: &Path,
+    limit: usize,
+    media: &'static str,
+) -> Result<(Bytes, usize), MediaConnectorError> {
     let file = fs::File::open(path)
         .await
         .map_err(MediaConnectorError::Io)?;
@@ -1381,12 +1478,36 @@ async fn read_file_with_limit(
     // covers a file growing after the metadata check.
     let mut reader = file.take(limit_u64.saturating_add(1));
     let mut bytes = Vec::new();
+    let _ = bytes.try_reserve_exact(usize::try_from(len.saturating_add(1)).unwrap_or(usize::MAX));
     reader
         .read_to_end(&mut bytes)
         .await
         .map_err(MediaConnectorError::Io)?;
     ensure_input_byte_limit(bytes.len(), limit, media)?;
-    Ok(Bytes::from(bytes))
+    Ok(compact_vec(bytes))
+}
+
+/// Minimum spare capacity before copying a buffer to reclaim slack.
+const COMPACT_MIN_SPARE_BYTES: usize = 4096;
+
+fn should_compact_bytes(len: usize, capacity: usize) -> bool {
+    let spare = capacity.saturating_sub(len);
+    spare >= COMPACT_MIN_SPARE_BYTES && spare > len / 8
+}
+
+/// Drops substantial spare capacity without calling `Vec::shrink_to_fit()` (which aborts on OOM),
+/// returning `(bytes, retained_capacity)`.
+fn compact_vec(bytes: Vec<u8>) -> (Bytes, usize) {
+    let capacity = bytes.capacity();
+    if should_compact_bytes(bytes.len(), capacity) {
+        let mut compact = Vec::new();
+        if compact.try_reserve_exact(bytes.len()).is_ok() {
+            compact.extend_from_slice(&bytes);
+            let cap = compact.capacity();
+            return (Bytes::from(compact), cap);
+        }
+    }
+    (Bytes::from(bytes), capacity)
 }
 
 fn ensure_input_byte_limit(
@@ -6291,6 +6412,9 @@ fn skip_ppm_whitespace_and_comments(bytes: &[u8], pos: &mut usize) {
     }
 }
 
+#[cfg(feature = "heif")]
+mod heif;
+
 #[cfg(test)]
 mod tests;
 
@@ -6309,6 +6433,24 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
             value,
             factor: MAX_LONG_SIDE_PIXEL_FACTOR,
         });
+    }
+    Ok(())
+}
+
+/// Rejects degenerate zero-dimension images before allocating or invoking `read_image`.
+fn reject_zero_dimensions(
+    width: u32,
+    height: u32,
+    format: Option<image::ImageFormat>,
+) -> Result<(), MediaConnectorError> {
+    if width == 0 || height == 0 {
+        let hint = format.map_or(
+            image::error::ImageFormatHint::Unknown,
+            image::error::ImageFormatHint::Exact,
+        );
+        return Err(MediaConnectorError::Image(image::ImageError::Decoding(
+            image::error::DecodingError::new(hint, "image has zero width or height"),
+        )));
     }
     Ok(())
 }
@@ -6342,12 +6484,13 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
 /// the JPEG class of cost); without it, or for an animation, the `image`
 /// crate's decoder takes it, with the same pixels on the files checked.
 /// An icon file is read as the PNG its chosen entry holds, when it holds one
-/// (`ico_png_entry`). AVIF is not decoded: no decoder for it is among the
-/// crate's dependencies, and such a file is refused with a typed error that
-/// names the format. OpenEXR, Radiance HDR and farbfeld are refused the same
-/// way: their decoders are left out of the build.
+/// (`ico_png_entry`). HEIF/HEIC/AVIF decoding requires the optional `heif`
+/// feature (and matching system codec libraries at build time); otherwise such
+/// files are refused with [`MediaConnectorError::Image`]. OpenEXR, Radiance
+/// HDR and farbfeld are refused the same way: their decoders are left out of
+/// the build.
 ///
-/// `header_orientation` is the tag [`read_image_header`] read from these
+/// `header_orientation` is the tag `read_image_header_with_source` read from these
 /// bytes, when the caller holds it: the JPEG path then applies it without
 /// parsing the header again.
 pub(crate) fn decode_frame_bytes(
@@ -6357,9 +6500,9 @@ pub(crate) fn decode_frame_bytes(
     header_orientation: Option<image::metadata::Orientation>,
 ) -> Result<image::DynamicImage, MediaConnectorError> {
     // An icon file whose chosen entry is a PNG is that PNG from here on
-    // (`ico_png_entry`): the entry's own colour type and chunks then drive
-    // the rules below, as they do for a PNG on its own.
-    let bytes = ico_png_entry(bytes).unwrap_or(bytes);
+    // (`ico_png_entry`); HEIF containers with a 256-byte `ftyp` box start with
+    // `ICO_SIGNATURE` and must not be scanned as ICO directories.
+    let bytes = container_input_bytes(bytes);
     // Either decoder holds a JPEG's coefficients beside its pixels where it
     // decodes the frame whole, and holds both to its limit.
     let held = decode_coefficients(bytes);
@@ -6407,6 +6550,8 @@ pub(crate) fn decode_frame_bytes(
                     // (`PngInput`), reserved and decoded as by the arm below.
                     let mut decoder =
                         PngDecoder::with_limits(PngInput::new(bytes), image::Limits::default())?;
+                    let (width, height) = decoder.dimensions();
+                    reject_zero_dimensions(width, height, Some(image::ImageFormat::Png))?;
                     let mut limits = image::Limits::default();
                     limits.reserve(decoder.total_bytes())?;
                     decoder.set_limits(limits)?;
@@ -6415,10 +6560,15 @@ pub(crate) fn decode_frame_bytes(
                         .unwrap_or(image::metadata::Orientation::NoTransforms);
                     oriented(eight_bit_into_pool(decoder, false)?, orientation)
                 }
+                #[cfg(feature = "heif")]
+                None if heif::is_heif_container(bytes) => {
+                    heif::decode_into_pool(bytes).map_err(MediaConnectorError::Image)?
+                }
                 None if bytes.starts_with(&ICO_SIGNATURE) => {
                     // An icon goes to the crate's decoder as it reads it
                     // (`PngInput::icon`), or as a cursor where nothing of it
-                    // is left out.
+                    // is left out. Checked after HEIF because a 256-byte `ftyp`
+                    // box starts with `00 00 01 00`, matching `ICO_SIGNATURE`.
                     let input = PngInput::icon(bytes);
                     if input.entry.is_some() {
                         decoded_icon(input)?
@@ -6430,16 +6580,19 @@ pub(crate) fn decode_frame_bytes(
                     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
                         .with_guessed_format()
                         .map_err(MediaConnectorError::Io)?;
+                    let format = reader.format();
                     // A GIF is read by its palette indices, or by the
                     // decoder below where `gif_by_palette_indices` hands it
                     // back.
-                    if reader.format() == Some(image::ImageFormat::Gif) {
+                    if format == Some(image::ImageFormat::Gif) {
                         if let Some(image) = gif_by_palette_indices(bytes, transparency)? {
                             break 'general image;
                         }
                     }
-                    let is_bmp = reader.format() == Some(image::ImageFormat::Bmp);
+                    let is_bmp = format == Some(image::ImageFormat::Bmp);
                     let mut decoder = reader.into_decoder()?;
+                    let (width, height) = decoder.dimensions();
+                    reject_zero_dimensions(width, height, format)?;
                     // `ImageReader::decode` reserves the decoded buffer against the
                     // crate's allocation limit (512 MiB by default) before it
                     // decodes; `into_decoder` does not, so the reservation is made
@@ -6458,7 +6611,7 @@ pub(crate) fn decode_frame_bytes(
                     // decoder's own reading of the header and the reservation
                     // above; any other one stays with the decoder.
                     let plain_bmp = if is_bmp {
-                        plain_bmp_into_pool(bytes, decoder.dimensions())
+                        plain_bmp_into_pool(bytes, (width, height))
                     } else {
                         None
                     };
@@ -6824,6 +6977,8 @@ fn decoded_icon<R: std::io::BufRead + std::io::Seek>(
 ) -> Result<image::DynamicImage, MediaConnectorError> {
     let mut decoder =
         image::ImageReader::with_format(input, image::ImageFormat::Ico).into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    reject_zero_dimensions(width, height, Some(image::ImageFormat::Ico))?;
     let mut limits = image::Limits::default();
     limits.reserve(decoder.total_bytes())?;
     decoder.set_limits(limits)?;
@@ -7754,15 +7909,73 @@ pub(crate) fn decode_image_bytes(
     decode_frame_bytes(bytes, max_long_side_pixel, transparency, None)
 }
 
+/// Returns the image container bytes to decode, unwrapping a PNG ICO entry unless the
+/// buffer already begins with a HEIF/HEIC/AVIF `ftyp` container (whose 256-byte `ftyp`
+/// box starts with `00 00 01 00`, matching `ICO_SIGNATURE`).
+fn container_input_bytes(bytes: &[u8]) -> &[u8] {
+    #[cfg(feature = "heif")]
+    if heif::is_heif_container(bytes) {
+        return bytes;
+    }
+    ico_png_entry(bytes).unwrap_or(bytes)
+}
+
+/// Capacity retained by a HEIF pooled allocation (`heif::pooled_destination_charge`) when
+/// `heif` is enabled, or `len` otherwise.
+fn heif_pooled_capacity(len: usize) -> usize {
+    #[cfg(feature = "heif")]
+    {
+        heif::pooled_destination_charge(len)
+    }
+    #[cfg(not(feature = "heif"))]
+    {
+        len
+    }
+}
+
 /// Read the header once to plan the oriented size, cap and working pixels.
+#[cfg(test)]
 fn read_image_header(
     bytes: &[u8],
     max_long_side_pixel: Option<u32>,
     transparency: TransparencyPolicy,
     reserve: Option<&ByteReservation<'_>>,
 ) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
+    read_image_header_with_source(bytes, max_long_side_pixel, transparency, reserve, None)
+}
+
+/// Read the header once to plan the oriented size, cap and working pixels. When the fetch path did
+/// not charge the retained `ImageFrame` container buffer, `retained_input` carries
+/// `(backing_capacity, already_charged)` so admission charges it separately from decode memory.
+fn read_image_header_with_source(
+    bytes: &[u8],
+    max_long_side_pixel: Option<u32>,
+    transparency: TransparencyPolicy,
+    reserve: Option<&ByteReservation<'_>>,
+    retained_input: Option<(usize, usize)>,
+) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
     // The same entry the decode reads, so the two agree on an icon.
-    let bytes = ico_png_entry(bytes).unwrap_or(bytes);
+    let bytes = container_input_bytes(bytes);
+    // Reserve any uncharged retained backing capacity plus `libheif`'s pre-open header work
+    // (`bytes.len()` for box allocations such as `Box_other`/`av1C`, plus derived/ICC/`mini`
+    // scratch) before opening a HEIF/HEIC/AVIF header.
+    #[cfg(feature = "heif")]
+    let pre_decode_bytes = if reserve.is_some() && heif::is_heif_container(bytes) {
+        let (derived_scratch, header_scratch) = heif::pre_open_scratch_bytes(bytes);
+        let pre_decode = bytes
+            .len()
+            .saturating_add(derived_scratch)
+            .saturating_add(header_scratch);
+        let retained_delta = retained_input.map_or(0, |(cap, charged)| {
+            cap.max(bytes.len()).saturating_sub(charged)
+        });
+        reserve_input_bytes(reserve, retained_delta.saturating_add(pre_decode))?;
+        pre_decode
+    } else {
+        0
+    };
+    #[cfg(not(feature = "heif"))]
+    let (_, pre_decode_bytes) = (retained_input, 0usize);
     // The JPEG decoder copies all it is handed before it reads the header,
     // so it is handed the part before the first scan, which holds the size
     // and the orientation tag. Where that part does not read, the whole file
@@ -7775,6 +7988,7 @@ fn read_image_header(
         coefficient_bytes,
         decode_frame,
         four_components,
+        heif_peak_decode_bytes,
     } = match header {
         Some(header) => header,
         None => header_of(bytes)?,
@@ -7798,8 +8012,13 @@ fn read_image_header(
                 .map_or(0, term)
                 .max(term((stored_width, stored_height)))
         };
-        // Native JPEG can emit RGB from a grayscale header.
-        let bytes_per_pixel = usize::from(color.bytes_per_pixel()).max(3);
+        // Native JPEG can emit RGB from a grayscale header; HEIF emits the exact channels of
+        // its reported `OutputFormat::color_type()` (`L8`, `Rgb8`, or `Rgba8`).
+        let bytes_per_pixel = if heif_peak_decode_bytes.is_some() {
+            usize::from(color.bytes_per_pixel())
+        } else {
+            usize::from(color.bytes_per_pixel()).max(3)
+        };
         let pixels = |bytes_per_pixel: usize| larger(&|(w, h)| pixel_bytes(w, h, bytes_per_pixel));
         // The pixels of the frame the decode reads, which libjpeg-turbo writes
         // four bytes a pixel for a frame of four components before it narrows
@@ -7832,6 +8051,11 @@ fn read_image_header(
                         .saturating_add(scratch)
                 })
         });
+        let retained_source_bytes = if heif_peak_decode_bytes.is_some() {
+            heif_pooled_capacity(source_bytes)
+        } else {
+            source_bytes
+        };
         let orientation_bytes = if orientation == image::metadata::Orientation::NoTransforms {
             0
         } else {
@@ -7845,7 +8069,14 @@ fn read_image_header(
             // Other alpha layouts first expand to RGBA8 before compositing.
             pixel_bytes(width, height, 7)
         } else {
-            pixel_bytes(width, height, 3)
+            let output_bytes = pixel_bytes(width, height, 3);
+            if heif_peak_decode_bytes.is_some()
+                && transparency == TransparencyPolicy::CompositeOverWhite
+            {
+                heif_pooled_capacity(output_bytes)
+            } else {
+                output_bytes
+            }
         };
         let narrow_bytes = if color.bytes_per_pixel() > color.channel_count() {
             pixel_bytes(width, height, usize::from(color.channel_count()))
@@ -7858,10 +8089,15 @@ fn read_image_header(
             (stored_width, stored_height),
             decode_frame,
         );
-        reserve_input_bytes(
-            reserve,
-            source_bytes.saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes)),
-        )?;
+        let post_decode_bytes = retained_source_bytes
+            .saturating_add(resize_bytes.max(transform_bytes).max(coefficient_bytes));
+        let peak_bytes = heif_peak_decode_bytes.map_or(post_decode_bytes, |decode_peak| {
+            decode_peak.max(post_decode_bytes)
+        });
+        let remaining_bytes = peak_bytes.saturating_sub(pre_decode_bytes);
+        if remaining_bytes > 0 {
+            reserve_input_bytes(reserve, remaining_bytes)?;
+        }
     }
     let (width, height) = resized.unwrap_or((width, height));
     Ok((ImageSize::new(width, height), orientation))
@@ -7880,8 +8116,9 @@ pub(crate) fn encoded_image_size(
     )
 }
 
-/// What the image decoder reads of an encoded image's header, and what its
-/// decode holds beside the pixels.
+/// What the image decoder reads of an encoded image's header, what its
+/// decode holds beside the pixels, and the optional HEIF decode-peak estimate
+/// returned by [`header_of`].
 struct ImageHeader {
     /// The stored width and height.
     size: (u32, u32),
@@ -7900,6 +8137,9 @@ struct ImageHeader {
     /// Whether the frame the JPEG decode reads holds four components, which
     /// libjpeg-turbo writes four bytes a pixel before it narrows them.
     four_components: bool,
+    /// Peak live pixel-buffer bytes across `libheif` decoding and pooled row copy,
+    /// or `None` for formats decoded outside `heif`.
+    heif_peak_decode_bytes: Option<usize>,
 }
 
 /// The coefficients a JPEG decode holds for its whole frame beside the pixels
@@ -7936,20 +8176,36 @@ fn decode_coefficients(bytes: &[u8]) -> usize {
 
 /// The [`ImageHeader`] of an encoded image.
 fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
+    #[cfg(feature = "heif")]
+    if heif::is_heif_container(bytes) {
+        let info = heif::read_header_info(bytes)?;
+        return Ok(ImageHeader {
+            size: info.dimensions,
+            orientation: image::metadata::Orientation::NoTransforms,
+            color: info.color_type,
+            coefficient_bytes: Some(0),
+            decode_frame: None,
+            four_components: false,
+            heif_peak_decode_bytes: Some(info.peak_decode_bytes),
+        });
+    }
     // A PNG goes to its decoder directly, as it reads it (`PngInput`), with
     // the limits the image reader gives it.
     if bytes.starts_with(&PNG_SIGNATURE) {
         let mut decoder = PngDecoder::with_limits(PngInput::new(bytes), image::Limits::default())?;
+        let (width, height) = decoder.dimensions();
+        reject_zero_dimensions(width, height, Some(image::ImageFormat::Png))?;
         let orientation = decoder
             .orientation()
             .unwrap_or(image::metadata::Orientation::NoTransforms);
         return Ok(ImageHeader {
-            size: decoder.dimensions(),
+            size: (width, height),
             orientation,
             color: decoder.color_type(),
             coefficient_bytes: Some(0),
             decode_frame: None,
             four_components: false,
+            heif_peak_decode_bytes: None,
         });
     }
     // An icon goes to the crate's decoder as it reads it (`PngInput::icon`),
@@ -7965,11 +8221,12 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(MediaConnectorError::Io)?;
+    let format = reader.format();
     // A JPEG's header is walked first. Where every segment of it keeps the
     // rules its decoder parses by, the walk states what that decoder would
     // and the decoder is not built: it copies what it is handed and builds a
     // lookup table for each Huffman definition, which no decode here reads.
-    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let jpeg = format == Some(image::ImageFormat::Jpeg);
     let walked = if jpeg {
         walked_jpeg_header(bytes)
     } else {
@@ -8015,23 +8272,26 @@ fn header_of(bytes: &[u8]) -> Result<ImageHeader, MediaConnectorError> {
             coefficient_bytes,
             decode_frame: decode_frame(size),
             four_components: walked_four_components || four_components,
+            heif_peak_decode_bytes: None,
         });
     }
     let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    reject_zero_dimensions(width, height, format)?;
     // The decoder has parsed a JPEG's header by now; its own orientation call
     // would parse every table of it a second time.
     let orientation = walked
         .map(|header| header.orientation)
         .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let size = decoder.dimensions();
     Ok(ImageHeader {
-        size,
+        size: (width, height),
         orientation,
         color: decoder.color_type(),
         coefficient_bytes,
-        decode_frame: decode_frame(size),
+        decode_frame: decode_frame((width, height)),
         four_components,
+        heif_peak_decode_bytes: None,
     })
 }
 
@@ -8042,16 +8302,19 @@ fn icon_header<R: std::io::BufRead + std::io::Seek>(
 ) -> Result<ImageHeader, MediaConnectorError> {
     let mut decoder =
         image::ImageReader::with_format(input, image::ImageFormat::Ico).into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    reject_zero_dimensions(width, height, Some(image::ImageFormat::Ico))?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     Ok(ImageHeader {
-        size: decoder.dimensions(),
+        size: (width, height),
         orientation,
         color: decoder.color_type(),
         coefficient_bytes: Some(0),
         decode_frame: None,
         four_components: false,
+        heif_peak_decode_bytes: None,
     })
 }
 
