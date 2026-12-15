@@ -1,0 +1,59 @@
+shows: Under a tree index the later turns of a conversation return to the worker of its first turn, though another is less loaded, and a new conversation follows load.
+
+workers:
+  - name: a
+  - name: b
+
+# A request's head names its conversation, so two conversations share
+# only the head's first words, under the default threshold of 0.3.
+script:
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, waiting: 4 }
+  - send:
+      as: first-turn
+      count: 2
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages:
+          - &head { role: system, content: "You answer the questions of conversation alpha ${n}." }
+          - &question
+            role: user
+            content: >-
+              A walking group plans a day on the coast path. They start at the harbour at
+              eight, walk north past the lighthouse, and stop for lunch at the village with
+              the stone bridge. In the afternoon they follow the cliff top to the bay, where
+              a bus takes them back. Plan the day hour by hour and say where to rest.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: second-turn
+      count: 2
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages:
+          - *head
+          - *question
+          - { role: assistant, content: mock }
+          - { role: user, content: "Which rest stop has shelter if it rains?" }
+  - send:
+      as: new-conversation
+      count: 2
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages:
+          - { role: system, content: "You answer the questions of conversation beta ${n}." }
+          - *question
+
+expect:
+  - answers: { of: first-turn, status: 200, worker: { a: 2 } }
+  # Least load alone would send them to `b`.
+  - answers: { of: second-turn, status: 200, worker: { a: 2 } }
+  - answers: { of: new-conversation, status: 200, worker: { b: 2 } }

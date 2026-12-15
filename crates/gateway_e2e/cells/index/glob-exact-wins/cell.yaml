@@ -1,0 +1,36 @@
+shows: Of two index keys that match the model, the exact id's TTL of sixty seconds holds, so a prefix idle for two returns to its holder.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, waiting: 4 }
+  - send:
+      as: first
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  # Within the TTL the holder is named.
+  - send:
+      as: before
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  # Two seconds idle: past a TTL of one second, short of sixty.
+  - wait: { ms: 2500 }
+  - send:
+      as: after
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: before, status: 200, worker: { a: 1 } }
+  - answers: { of: after, status: 200, worker: { a: 1 } }

@@ -1,0 +1,30 @@
+shows: At a block size of 4 two prompts that share their first eight tokens of twelve match, so the second returns to the first one's worker.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, waiting: 4 }
+  - send:
+      as: first
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12" }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  # Two blocks of three held: over the default threshold of 0.3.
+  - send:
+      as: shares-eight
+      count: 2
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,7${n}1,7${n}2,7${n}3,7${n}4" }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  # Least load alone would send them to `b`.
+  - answers: { of: shares-eight, status: 200, worker: { a: 2 } }

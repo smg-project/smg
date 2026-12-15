@@ -1,0 +1,35 @@
+shows: A hash index keyed at tokens 8 and 64 returns a prompt that shares 64 tokens to the holder and places one that shares only 8 afresh.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, waiting: 4 }
+  - send:
+      as: first
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70" }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  # Held at 64 of 70 tokens: over the default threshold of 0.3.
+  - send:
+      as: shares-64
+      count: 2
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,8${n}1,8${n}2,8${n}3,8${n}4,8${n}5,8${n}6" }
+  # Held at 8 of 70 tokens alone: under it, so placed by load.
+  - send:
+      as: shares-8
+      count: 2
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9${n}0,9${n}1,9${n}2,9${n}3,9${n}4,9${n}5,9${n}6,9${n}7,9${n}8,9${n}9,9${n}10,9${n}11,9${n}12,9${n}13,9${n}14,9${n}15,9${n}16,9${n}17,9${n}18,9${n}19,9${n}20,9${n}21,9${n}22,9${n}23,9${n}24,9${n}25,9${n}26,9${n}27,9${n}28,9${n}29,9${n}30,9${n}31,9${n}32,9${n}33,9${n}34,9${n}35,9${n}36,9${n}37,9${n}38,9${n}39,9${n}40,9${n}41,9${n}42,9${n}43,9${n}44,9${n}45,9${n}46,9${n}47,9${n}48,9${n}49,9${n}50,9${n}51,9${n}52,9${n}53,9${n}54,9${n}55,9${n}56,9${n}57,9${n}58,9${n}59,9${n}60,9${n}61" }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: shares-64, status: 200, worker: { a: 2 } }
+  - answers: { of: shares-8, status: 200, worker: { b: 2 } }
