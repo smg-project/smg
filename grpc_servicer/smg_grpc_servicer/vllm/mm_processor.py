@@ -666,20 +666,26 @@ def resolved_mm_limits(mm_config) -> dict[str, dict[str, Any]]:
     plus its sibling options, omitting entries that only spell out the default,
     so equivalent --limit-mm-per-prompt spellings match and a real skew fails
     closed. A sibling option set to its declared default is dropped first, so an
-    option a vLLM version adds does not tell a spelled-out default from unset."""
+    option a vLLM version adds does not tell a spelled-out default from unset. A
+    count spelled away from its declared default stays, as it can differ from unset."""
     unset = {"count": mm_config.get_limit_per_prompt(_UNSET_MODALITY)}
     limits: dict[str, dict[str, Any]] = {"*": unset}
     configured = getattr(mm_config, "limit_per_prompt", None) or {}
     for modality in sorted(configured):
         options = configured[modality]
         defaults = _option_defaults(options)
+        spelled = _limit_options(options)
         extra = {
             name: value
-            for name, value in _limit_options(options).items()
+            for name, value in spelled.items()
             if name != "count" and (name not in defaults or value != defaults[name])
         }
         entry = {"count": mm_config.get_limit_per_prompt(modality), **extra}
-        if entry != unset:
+        # vLLM 0.35 caps a modality whose count is unset by the model's
+        # default_mm_limits, and a spelled count lifts that cap even at 999.
+        count = spelled.get("count")
+        count_spelled = count is not None and "count" in defaults and count != defaults["count"]
+        if entry != unset or count_spelled:
             limits[modality] = entry
     return limits
 
