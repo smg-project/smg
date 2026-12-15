@@ -106,11 +106,11 @@ fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
 
 #[test]
 fn the_requests_sent_past_the_gateway_add_up_by_worker() -> Result<()> {
-    let cell: Cell = serde_yaml::from_str(
+    let cell = crate::cell::parse(
         "shows: A cell.\nworkers: [{ name: a }, { name: b }]\n\
          script:\n\
-         - send: { as: one, to: a, count: 2 }\n\
-         - send: { as: two, to: a }\n\
+         - send: { as: one, to: a, count: 2, open: true }\n\
+         - send: { as: two, to: a, open: true }\n\
          - send: { as: three, count: 4 }\n\
          expect: [{ answers: { of: three, status: 200 } }]\n",
     )?;
@@ -202,7 +202,7 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
     let findings = settle(ready(()), never, rules).await;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
-        findings[0].starts_with("the rules read no metrics page"),
+        findings[0].starts_with("the rules finished no reading at rest"),
         "{findings:?}"
     );
 }

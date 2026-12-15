@@ -94,7 +94,8 @@ async fn settle<T, F: Future<Output = Result<T>>>(
     settled.unwrap_or_else(|| {
         last.unwrap_or_else(|| {
             vec![format!(
-                "the rules read no metrics page within {REST_WITHIN:?}"
+                "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
+                 count or the metrics page did not answer"
             )]
         })
     })
