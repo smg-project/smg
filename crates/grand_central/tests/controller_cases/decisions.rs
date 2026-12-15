@@ -163,13 +163,15 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
         // The answers in the requests' order, a Credit frame of half the
         // window behind each half of them.
         let (mut decided, mut credit) = (0u32, 0u32);
+        let mut term = None;
         while credit < window {
             let answer = timeout(Duration::from_secs(20), answers.message())
                 .await
                 .expect("an answer within the case's patience")
                 .expect("an answer, not a status")
                 .expect("an answer, not the stream's end");
-            assert_eq!(answer.term, 1, "the first take's term: {answer:?}");
+            let first = *term.get_or_insert(answer.term);
+            assert_eq!(answer.term, first, "the first take's term: {answer:?}");
             match answer.answer {
                 Some(decide_answer::Answer::Decision(Decision {
                     outcome: Some(decision::Outcome::Pick(pick)),
@@ -1166,7 +1168,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         let lease = row.lease.as_ref().expect("the side's lease");
         assert_eq!(
             (lease.id, lease.side(), lease.term),
-            (lease_id, Side::Single, 1),
+            (lease_id, Side::Single, lease_id >> 32),
             "{row:?}"
         );
         assert!(lease.dispatch_ttl_ms > 0, "it waits for its dispatch");

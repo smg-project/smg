@@ -1,38 +1,13 @@
-//! A cell whose callers hold conversations.
+//! Conversation cells share a prompt head across callers. Set `--decisions` explicitly.
+//! Each caller prepares prompts before timing at about half a kilobyte per decision. Since
+//! setup grows with the run, count instructions by function in both profiles, including the
+//! engine entry, guard calls and their callees.
 //!
-//! A turn carries the conversation so far and 64 tokens more, from 1,024
-//! tokens up to 2,048, and then the caller begins another behind the head
-//! every prompt shares. The cell's host keeps a token tree of the prompts it
-//! sent and lends it to the engine, as a gateway lends the one its own
-//! policy keeps ([`CacheIndexes::token_tree`]). A turn has its host state
-//! the prompt's block hashes and hand its token ids, in the request the
-//! runner states for it. Under `--entry place` a turn is asked by the one
-//! call instead, which is handed the token ids and the turn's entry, and
-//! under `--entry place_ruled` a route's rule too.
-//!
-//! The host of the cell named `recorded` lends no tree and no placement
-//! map, and its document sets a hash index. The engine then names a turn's
-//! holders by its own record of the prefixes it sent, and writes the record
-//! behind the pick: under a tree index it reads and writes none for such a
-//! turn. The host of the cell named `indexed` keeps an index of cache
-//! events that holds a block (`indexed.rs`): the index then names a turn
-//! alone, and the record is neither read nor written. The index of the
-//! cell named `held` holds every conversation whole, each for one worker,
-//! and the head for every worker, ahead of the list's first request
-//! ([`held`]): it names a turn its conversation's worker and holders of
-//! the head beside it. Under `--holders N` it holds the head alone, for
-//! the list's first `N` workers: a turn is named those workers alone.
-//!
-//! A caller makes its prompts before its first turn, about half a kilobyte
-//! a decision, so such a cell is run with a stated `--decisions`, and stops
-//! at its start where the callers' prompts outgrow the token ids. Its line
-//! ends with the turns that carried a conversation on (`turns`), those
-//! placed on the worker of the turn before (`returned`) and their share
-//! (`return_rate`).
-//!
-//! Such a cell makes more prompts for more decisions: its count of
-//! instructions is the engine's entry and the guard's calls with all they
-//! call, read from the two profiles by function.
+//! The runner supplies block hashes and token IDs. `place` takes IDs and a prompt entry,
+//! and `place_ruled` adds the route rule. The host can lend its sent-prompt tree like the
+//! gateway (`lends`). `recorded` lends neither tree nor placement map. Its hash index lets
+//! the engine read its sent-prefix record for holders and update it after picking. With a
+//! tree index such a turn would do neither. See `indexed` for the cache-event cells.
 
 use std::{
     borrow::Cow,
@@ -51,51 +26,38 @@ use smg_grand_central::engine::{
 
 use super::{indexed, mix, place, ruled, stretch, Host, Run, CALLER_WARM, MODEL};
 
-/// A conversation's sizes in tokens: the head every prompt begins with, a
-/// conversation's first prompt, what a turn adds, and its last prompt.
+/// Token counts for the shared head, first prompt, increment per turn and final prompt.
 const HEAD: usize = 32;
 const BEGINS: usize = 1_024;
 const GROWS: usize = 64;
 pub(super) const FULL: usize = 2_048;
 
-/// The turns of one conversation.
 const TURNS: u64 = ((FULL - BEGINS) / GROWS + 1) as u64;
 
-/// The run's timed turns that carried a conversation on, and those of them
-/// placed on the worker of the turn before. Each caller adds its own at its
-/// end.
 static CARRIED: AtomicU64 = AtomicU64::new(0);
 static RETURNED: AtomicU64 = AtomicU64::new(0);
 
-/// One turn's prompt: the conversation so far as token ids, and the hashes
-/// of its full prompt.
+/// Tokens cover the conversation so far. Hashes cover its full prompt.
 pub(super) struct Turn<'a> {
     pub(super) tokens: &'a [u32],
     pub(super) hashes: &'a PromptHashes,
 }
 
-/// A turn's entry in its host's token tree: its token ids, under no cache
-/// partition. The runner's maker and the one call's request state the same.
+/// The runner and placement call must use the same token key without a cache partition.
 impl PromptEntry for Turn<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         Some(TokenKey::of(Cow::Borrowed(self.tokens), 0))
     }
 }
 
-/// A caller's conversations, made before its first turn: each one's full
-/// prompt, as token ids and as the block hashes its host states. A turn
-/// borrows the first tokens of one.
 pub(super) struct Said {
     tokens: Vec<u32>,
     hashes: Vec<PromptHashes>,
 }
 
 impl Said {
-    /// The conversations that `turns` turns of `caller` go through. Behind
-    /// the head a token is one more than the last, from a start no other
-    /// caller's reach, so no two conversations hold the same block there.
-    /// The ids fit: the run was held to that ahead of its callers
-    /// ([`fits`]).
+    /// After the common head, disjoint ID ranges prevent conversations from sharing blocks.
+    /// Check the range with `fits` before starting callers.
     pub(super) fn by(engine: &InProcess, caller: u64, turns: u64) -> Self {
         let conversations = turns.div_ceil(TURNS);
         let first = HEAD as u64 + caller * ids_of(turns);
@@ -114,8 +76,7 @@ impl Said {
         Self { tokens, hashes }
     }
 
-    /// The prompt of the caller's turn `at`, and whether the turn carries a
-    /// conversation on: a conversation's first turn does not.
+    /// The flag excludes the first turn of each conversation from the return rate.
     pub(super) fn turn(&self, at: u64) -> (Turn<'_>, bool) {
         let (conversation, step) = ((at / TURNS) as usize, (at % TURNS) as usize);
         let prompt = Turn {
@@ -126,15 +87,12 @@ impl Said {
     }
 }
 
-/// The token ids one caller's `turns` turns take behind the head.
 fn ids_of(turns: u64) -> u64 {
     turns.div_ceil(TURNS) * (FULL - HEAD) as u64
 }
 
-/// What the cell asks of a run ahead of its callers: it asks the engine's
-/// entry or the one call, which its callers ask, and every caller's prompts
-/// fit the token ids. A caller that stopped alone would leave the others,
-/// and the runner, at their start.
+/// Check all callers together. A caller that stops alone strands the others and the runner
+/// at the start barrier.
 pub(super) fn fits(run: &Run) {
     assert!(
         matches!(run.entry.as_str(), "decide_at" | "place" | ruled::ENTRY),
@@ -147,8 +105,7 @@ pub(super) fn fits(run: &Run) {
     );
 }
 
-/// What the cell's host lends the engine: its own token tree of the prompts
-/// it sent, a page the document's block. It keeps no index of cache events.
+/// The sent-prompt tree uses one spec block per page and has no cache-event index.
 struct Lends(Arc<TokenTree>);
 
 impl CacheIndexes for Lends {
@@ -165,8 +122,7 @@ impl CacheIndexes for Lends {
     }
 }
 
-/// What the cell makes behind its engine: the host's own tree, lent once,
-/// at its start.
+/// Install once at engine startup.
 pub(super) fn lends(engine: &InProcess) {
     let page = engine.spec().block_size().max(1) as usize;
     let tree = TokenTree::with_config(page, Default::default());
@@ -175,12 +131,9 @@ pub(super) fn lends(engine: &InProcess) {
         .set_indexes(Arc::new(Lends(Arc::new(tree))));
 }
 
-/// What the cell named `held` stores in its host's index for a run's
-/// callers, ahead of the list's first request ([`indexed::hold`]): each
-/// caller's conversations whole, one worker a conversation, round the list,
-/// then the head alone for a worker no conversation reached. Under
-/// `--holders N` it stores the head alone, for the list's first `N`
-/// workers: every turn is then named those `N` workers.
+/// Before the first request, distribute full conversations round-robin, one worker per
+/// conversation, and give all workers the head. For `--holders N` with N positive, store
+/// only the head on the first N workers, capped at the list length.
 pub(super) fn held(run: &Run, engine: &InProcess) {
     let block = engine.spec().block_size().max(1) as usize;
     assert!(block <= HEAD, "the head the prompts share holds a block");
@@ -204,17 +157,11 @@ pub(super) fn held(run: &Run, engine: &InProcess) {
     }
 }
 
-/// One caller's turns: each carries one of the caller's conversations on,
-/// by the engine's own entry, under the seed the runner gives that caller's
-/// turn, or by the one call where the run asks it ([`place::turn`]). Timed
-/// as every caller's turns are ([`stretch`]).
 pub(super) fn caller(host: &Host, start: &Barrier, decisions: u64, caller: u64) -> (u64, u64, u64) {
     turns::<false>(host, start, decisions, caller)
 }
 
-/// [`caller`] for a cell whose turns each state the size of their body
-/// ([`place::turn_sized`]): the one call alone takes that word, so the
-/// cell's runs ask it.
+/// Body size requires the placement call (`place::turn_sized`).
 pub(super) fn caller_sized(
     host: &Host,
     start: &Barrier,
@@ -224,9 +171,6 @@ pub(super) fn caller_sized(
     turns::<true>(host, start, decisions, caller)
 }
 
-/// The one body of a caller's turns ([`caller`], [`caller_sized`]): under
-/// `SIZED` a turn by the one call states its body's size. In line at both,
-/// each compiled with its own word.
 #[inline(always)]
 fn turns<const SIZED: bool>(
     host: &Host,
@@ -258,9 +202,7 @@ fn turns<const SIZED: bool>(
     timed
 }
 
-/// The words the cell adds at the end of its result line: how many timed
-/// turns carried a conversation on, how many of them went back to their
-/// worker, and their share.
+/// `return_rate` is the fraction of timed continuations placed on the previous worker.
 pub(super) fn words() -> String {
     let (carried, returned) = (
         CARRIED.load(Ordering::Relaxed),

@@ -723,7 +723,7 @@ pub(crate) fn stated_role(spec: &WorkerSpec) -> Role {
 /// A worker's rank as its record states it, by its registration, and the
 /// first where it states none: one reading for a list's record and for the
 /// report a stage is told.
-pub(super) fn stated_rank(spec: &WorkerSpec) -> u16 {
+pub(crate) fn stated_rank(spec: &WorkerSpec) -> u16 {
     u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX)
 }
 

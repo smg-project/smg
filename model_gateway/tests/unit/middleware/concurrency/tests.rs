@@ -53,7 +53,7 @@ fn test_app_state(
             .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
             .worker_monitor(None)
             .worker_job_queue(Arc::new(OnceLock::new()))
-            .workflow_engines(Arc::new(OnceLock::new()))
+            .workflow_engines(Arc::default())
             .mcp_orchestrator(Arc::new(OnceLock::new()))
             .build()
             .unwrap(),

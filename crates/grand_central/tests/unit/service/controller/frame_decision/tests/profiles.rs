@@ -1,6 +1,5 @@
-//! The cases of a frame whose request names its profile
-//! (`DecideRequest.named_profile`), under a spec a stock controller takes:
-//! the catalog a controller serves says that it hands the engine the name.
+//! The controller catalog declares support for `DecideRequest.named_profile`.
+//! The controller matches each frame before resolving its override and ring lending.
 
 use super::{encode::served_encode, *};
 use crate::{
@@ -11,10 +10,6 @@ use crate::{
     },
 };
 
-/// A spec of two profiles under the generation `number`, its one binding
-/// written as `binding` says, as a controller's store applies it. `first`
-/// takes the first worker its filters keep, and `turns` the next worker in
-/// rotation.
 fn served_spec(binding: &str, number: u64) -> AppliedSpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":{number},
@@ -30,7 +25,6 @@ fn served_spec(binding: &str, number: u64) -> AppliedSpec {
     )
 }
 
-/// The frame of [`MODEL`] under `id` whose request names `name`.
 fn naming(id: u8, name: &[u8]) -> proto::DecideRequest {
     proto::DecideRequest {
         named_profile: name.to_vec(),
@@ -38,13 +32,6 @@ fn naming(id: u8, name: &[u8]) -> proto::DecideRequest {
     }
 }
 
-/// A stock controller takes a spec whose binding says `override: allowed`,
-/// and decides a frame by the profile its request names: the rotation's
-/// turns over the fleet's three single workers, where the binding's own
-/// profile takes one worker each time. A frame that names none, or the
-/// binding's own profile, is decided by that profile. A name the binding
-/// cannot take declines the frame under the engine's name for it. Under a
-/// next spec whose binding is locked, a name is ignored.
 #[test]
 fn a_frame_is_decided_by_the_profile_its_request_names() {
     let store = Arc::new(MemoryStore::new());
@@ -81,9 +68,6 @@ fn a_frame_is_decided_by_the_profile_its_request_names() {
     assert_eq!(ignored.len(), 1, "a locked binding's own profile decides");
 }
 
-/// The spec of [`served_spec`]'s two profiles under one pair binding that
-/// runs `own` on both sides and lets a request name its profile, as a
-/// controller's store applies it.
 fn served_pair_spec(own: &str) -> AppliedSpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -102,18 +86,8 @@ fn served_pair_spec(own: &str) -> AppliedSpec {
     )
 }
 
-/// A pair's two frames are decided by the profile their request names: its
-/// first frame, and the decode call that states the name again.
-///
-/// The controller's binding runs `turns` on both sides, and the gateway's
-/// runs `first`. A gateway states its binding's own profile as any other
-/// name, on both frames, so both are decided by `first`: one decode each
-/// time. A frame that states no name, or the controller's own, is decided
-/// by `turns` over the fleet's three. So a decode call that stated none
-/// would be decided by another profile than its pair's first frame.
-///
-/// A name the binding cannot take declines either frame under the engine's
-/// name for it.
+/// A gateway whose own profile differs names it on both frames: a decode call that named none
+/// would run the controller's own profile, not its pair's first frame's.
 #[test]
 fn a_pairs_frames_are_decided_by_the_profile_their_request_names() {
     let store = Arc::new(MemoryStore::new());
@@ -134,7 +108,7 @@ fn a_pairs_frames_are_decided_by_the_profile_their_request_names() {
         };
         served_pair(&store, &objects, frame, GATEWAY, now)
     };
-    // The decode call behind the pair's prefill, which was sent.
+    // This fixture calls decode as if prefill was already dispatched.
     let call = |n: u8, name: &[u8]| {
         let frame = proto::DecideRequest {
             named_profile: name.to_vec(),
@@ -171,10 +145,6 @@ fn a_pairs_frames_are_decided_by_the_profile_their_request_names() {
     assert_eq!(shed_of(&call(9, b"nobody")), declined, "a decode call");
 }
 
-/// The spec of [`served_spec`]'s two profiles under two bindings of every
-/// model. The first asks a fact of the request, the header `x-tier` with
-/// the value `gold`, and lets a request name its profile. The second takes
-/// the rest and is locked.
 fn served_matching_spec() -> AppliedSpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-tier"]},
@@ -192,12 +162,8 @@ fn served_matching_spec() -> AppliedSpec {
     )
 }
 
-/// No one binding answers for a model whose first binding asks a fact of
-/// the request: the binding of a frame that names a profile is found by
-/// the request the frame makes. A frame that carries the header the first
-/// binding asks is decided by the profile it names, and declined under a
-/// name that binding cannot take. A frame that carries another value, or
-/// no such header, falls to the locked binding, which ignores its name.
+/// Request matching precedes profile override validation, so the locked fallback
+/// ignores even unknown names.
 #[test]
 fn a_named_frames_binding_is_found_by_the_fact_its_match_reads() {
     let store = Arc::new(MemoryStore::new());
@@ -232,10 +198,6 @@ fn a_named_frames_binding_is_found_by_the_fact_its_match_reads() {
     assert_eq!(shed_of(&decided(9, &[(0, "gold")], b"nobody")), declined);
 }
 
-/// The spec of [`served_spec`]'s two profiles under two pair bindings told
-/// apart by a prompt's size. The first takes a prompt of 1,024 tokens and
-/// more and lets a request name its profile. The second takes the rest and
-/// is locked. Both run `turns` on both sides.
 fn served_matching_pair_spec() -> AppliedSpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{
@@ -255,14 +217,7 @@ fn served_matching_pair_spec() -> AppliedSpec {
     )
 }
 
-/// A pair's binding beside a match on the request is found by the facts
-/// its frames state, for a frame that names a profile too: the pair's
-/// first frame, and the decode call that states the size and the name
-/// again. A long prompt is the first binding's: a frame that names `first`
-/// is decided by it on both frames, one decode each time, and a frame that
-/// names none by the binding's own `turns`, over the three decodes. A name
-/// that binding cannot take declines either frame. A short prompt is the
-/// locked binding's, which ignores a name on both frames.
+/// The decode frame repeats the prompt size and override because it resolves the binding itself.
 #[test]
 fn a_named_pairs_binding_is_found_by_the_fact_its_match_reads() {
     let store = Arc::new(MemoryStore::new());
@@ -276,19 +231,16 @@ fn a_named_pairs_binding_is_found_by_the_fact_its_match_reads() {
     }
     let now = Instant::now();
     let unread = Arc::new(LoadSnapshot::default());
-    // A frame that states its prompt's size and the name of a profile.
     let stating = |mut frame: proto::DecideRequest, tokens: u32, name: &[u8]| {
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
         facts.prompt_tokens = tokens;
         frame.named_profile = name.to_vec();
         frame
     };
-    // The decode a pair's first frame is given.
     let pair = |n: u8, tokens: u32, name: &[u8]| {
         let frame = stating(at_prefill(n, WireModes::NONE, None), tokens, name);
         served_pair(&store, &objects, frame, GATEWAY, now)
     };
-    // The decode of the call behind the pair's prefill, which was sent.
     let call = |n: u8, tokens: u32, name: &[u8]| {
         let lease = at_call(n, LeaseId(1), WireModes::NONE, None);
         let frame = stating(lease, tokens, name);
@@ -320,12 +272,6 @@ fn a_named_pairs_binding_is_found_by_the_fact_its_match_reads() {
     assert_eq!(shed_of(&call(9, 1023, b"nobody")), None, "a short call");
 }
 
-/// The spec of [`served_spec`]'s two profiles under two `epd` bindings told
-/// apart by a prompt's size, with a decode profile each. The first takes a
-/// prompt of 1,024 tokens and more, runs `turns` on its pair's two sides
-/// and lets a request name its profile. The second takes the rest, runs
-/// `first` on both sides and is locked. Each item's encoder goes by
-/// `first` under both.
 fn served_matching_encode_spec() -> AppliedSpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{
@@ -344,15 +290,7 @@ fn served_matching_encode_spec() -> AppliedSpec {
     )
 }
 
-/// An encode request's binding beside a match on the request is found by
-/// the facts its frames state: the frame that carries its items, and the
-/// decode call that states the size and the name again. Each frame runs
-/// the decode profile of the binding it finds. A long prompt is the first
-/// binding's: a frame that names none is decided by the binding's own
-/// `turns`, over the three decodes, and one that names `first` by it, one
-/// decode each time. A name that binding cannot take declines either
-/// frame. A short prompt is the locked binding's: its decode goes by that
-/// binding's `first` on both frames, and a name is ignored.
+/// Each encode and decode frame uses the decode profile of its own matched binding.
 #[test]
 fn a_named_encode_requests_binding_is_found_by_the_fact_its_match_reads() {
     let store = Arc::new(MemoryStore::new());
@@ -368,21 +306,16 @@ fn a_named_encode_requests_binding_is_found_by_the_fact_its_match_reads() {
     }
     let now = Instant::now();
     let unread = Arc::new(LoadSnapshot::default());
-    // A frame that states its prompt's size and the name of a profile.
     let stating = |mut frame: proto::DecideRequest, tokens: u32, name: &[u8]| {
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
         facts.prompt_tokens = tokens;
         frame.named_profile = name.to_vec();
         frame
     };
-    // The decode an encode request's frame is given, beside its item's
-    // encoder.
     let pair = |n: u8, tokens: u32, name: &[u8]| {
         let frame = frame_of(ENCODED, n, 1, WireModes::NONE, None);
         served_encode(&store, &objects, stating(frame, tokens, name), GATEWAY, now).0
     };
-    // The decode of the call behind the pair's prefill, which was sent. The
-    // call's frame is the request's own, less its item.
     let call = |n: u8, tokens: u32, name: &[u8]| {
         let mut frame = frame_of(ENCODED, n, 1, WireModes::NONE, None);
         frame.encode = None;
@@ -424,12 +357,7 @@ fn a_named_encode_requests_binding_is_found_by_the_fact_its_match_reads() {
     assert_eq!(shed_of(&call(9, 1023, b"nobody")), None, "a short call");
 }
 
-/// A stock controller takes a spec that matches by a prompt's size and
-/// holds one profile whose hash ring places by the routing key. A long
-/// frame is the ring's: every frame of one key goes to one worker, the
-/// worker that key takes under the ring's profile alone, and the keys have
-/// more than one owner. A short frame is the other binding's: its key
-/// places nothing, and its requests take the fleet's turns.
+/// Compare with the ring-only spec to pin each key to its expected owner.
 #[test]
 fn a_ring_by_the_routing_key_decides_a_matched_frame_by_its_key() {
     let spec = |bindings: &str| {
@@ -494,12 +422,7 @@ fn a_ring_by_the_routing_key_decides_a_matched_frame_by_its_key() {
     assert_eq!(turned.len(), 3, "a short frame's key places nothing");
 }
 
-/// A stock controller takes the profile whose hash ring places by the
-/// routing key on a pair's side, beside a match on the request. A long
-/// prompt's pair is the first binding's, whose decode side names that
-/// profile: every pair of one key takes one decode, and the keys have more
-/// than one. A short prompt's pair is the other binding's: its key places
-/// nothing, and its decodes take the turns.
+/// The prompt-size binding can select the routing-key ring for the decode side alone.
 #[test]
 fn a_ring_on_a_pairs_decode_side_decides_a_matched_pairs_decode_by_its_key() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -525,8 +448,6 @@ fn a_ring_on_a_pairs_decode_side_decides_a_matched_pairs_decode_by_its_key() {
         side_member(&store, &objects, &format!("d{n}"), Role::Decode, None);
     }
     let now = Instant::now();
-    // The decode of a pair whose first frame states a key and its prompt's
-    // size.
     let decode = |n: u8, key: u64, tokens: u32| {
         let mut frame = keyed(at_prefill(n, WireModes::NONE, None), key);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -552,13 +473,7 @@ fn a_ring_on_a_pairs_decode_side_decides_a_matched_pairs_decode_by_its_key() {
     assert_eq!(turned.len(), 3, "a short pair's key places nothing");
 }
 
-/// A stock controller takes a spec that matches by a prompt's size and
-/// holds two profiles whose hash rings place by the routing key, for one
-/// model's requests: one rule, the key's own text. A long frame is the
-/// first profile's and a short frame the second's. Every frame of one key
-/// goes to one worker whichever binding takes it, the worker that key
-/// takes under the first profile alone, and the keys have more than one
-/// owner.
+/// With the same eligible workers, both routing-key profiles should agree with the standalone ring.
 #[test]
 fn two_rings_by_the_routing_key_decide_a_matched_models_frames_alike() {
     let spec = |bindings: &str| {
@@ -590,8 +505,6 @@ fn two_rings_by_the_routing_key_decide_a_matched_models_frames_alike() {
     let alone = fleet_under(r#"{"profile":"ring"}"#);
     let now = Instant::now();
     type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
-    // Where the `id`th frame of `key` and `tokens` is sent, with `place`
-    // stated as where its key stands on its gateway's ring.
     let placed = |(store, objects): &Fleet, id: u8, key: u64, tokens: u32, place: Option<u64>| {
         let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), key);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -606,7 +519,6 @@ fn two_rings_by_the_routing_key_decide_a_matched_models_frames_alike() {
         let id = u8::try_from(key).expect("a small key");
         let owner = decided(&alone, id, key, 4_096);
         assert!(owner.is_some(), "key {key}");
-        // A long frame is `ring`'s and a short one `zone`'s: one owner.
         assert_eq!(decided(&matched, id, key, 4_096), owner, "key {key}: long");
         assert_eq!(
             decided(&matched, id + 16, key, 8),
@@ -616,10 +528,7 @@ fn two_rings_by_the_routing_key_decide_a_matched_models_frames_alike() {
         owners.insert(owner);
     }
     assert!(owners.len() > 1, "the keys have more than one owner");
-    // A frame that states where its key stands on its gateway's ring is
-    // sent by that place and not by its key, under either profile as
-    // under the first alone: two places the wire contract records, under
-    // one key, go to two workers.
+    // Use two positions from the wire contract that reach different workers with the same key.
     let places = [
         (40_u8, 0xf73b_ad05_1bc2_1359_u64),
         (50, 0xdda2_2bac_6f8c_d08f),
@@ -637,20 +546,7 @@ fn two_rings_by_the_routing_key_decide_a_matched_models_frames_alike() {
     );
 }
 
-/// A stock controller takes a spec whose two bindings read a hash ring by
-/// two rules for one model's frames: `ring` places by the routing key's
-/// own text, and `near` by a prompt's first two blocks. Each frame is
-/// decided by the rule of its own binding's profile, whichever of the two
-/// the model's first binding names.
-///
-/// A frame of `ring`'s binding goes where its key sends it under `ring`
-/// alone. One that states where its key stands on its gateway's ring is
-/// sent by that place: two places the wire contract records, under one
-/// key, go to two workers. A frame of `near`'s binding that states its
-/// heads' places is sent by the first of them too, as under `near` alone:
-/// its gateway cut them by that binding's rule. One that states none is
-/// placed by the stage's own ring: its key leads its prompt there, and a
-/// frame that carries no key goes where its first blocks send it.
+/// `near` places by a frame's first stated position, else by its prompt led by the routing key.
 #[test]
 fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
     let spec = |bindings: &str| {
@@ -681,8 +577,6 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
     let by_heads = fleet_under(r#"{"profile":"near"}"#);
     let now = Instant::now();
     type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
-    // Where the `id`th frame of `key` and `tokens` is sent, with `place`
-    // stated as where its key stands on its gateway's ring.
     let placed = |fleet: &Fleet, id: u8, key: u64, tokens: u32, place: Option<u64>| {
         let (store, objects) = fleet;
         let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), key);
@@ -691,8 +585,6 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
         facts.ring_positions = place.into_iter().collect();
         first(&served(store, objects, frame, GATEWAY, (now, now), None))
     };
-    // Where the `id`th frame that carries no key is sent: a short one, of
-    // eight blocks from `lead` on.
     let unkeyed = |fleet: &Fleet, id: u8, lead: u64| {
         let (store, objects) = fleet;
         let mut frame = frame_for(MODEL, id, u64::from(id));
@@ -702,9 +594,7 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
         facts.hash_kind = proto::HashKind::Token.into();
         first(&served(store, objects, frame, GATEWAY, (now, now), None))
     };
-    // Each profile alone, under one binding that asks nothing: where eight
-    // keys go under either, and where two places the wire contract records
-    // go under `ring`.
+    // Use each profile alone as the baseline. The positions come from the wire contract.
     let places = [
         (10_u8, 0xf73b_ad05_1bc2_1359_u64),
         (20, 0xdda2_2bac_6f8c_d08f),
@@ -724,15 +614,13 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
         stated[0].is_some() && stated[0] != stated[1],
         "two places, two workers"
     );
-    // The same two places as a frame of `near` alone states them: the
-    // first of its heads' places.
+    // The same positions, as `near` alone reads them: the first of its head positions.
     let headed_at = places.map(|(n, place)| placed(&by_heads, 120 + n, 17, 8, Some(place)));
     assert!(
         headed_at[0].is_some() && headed_at[0] != headed_at[1],
         "two heads' places, two workers"
     );
-    // The key's ring on the long frames, then on the short ones: the size
-    // of a frame of the key's binding, and of one of the heads'.
+    // Swap the long and short profiles to catch choosing the ring by the model's first binding.
     for (long, short, by_text, by_head) in [("ring", "near", 4_096, 8), ("near", "ring", 8, 4_096)]
     {
         let bindings = format!(
@@ -741,24 +629,18 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
         );
         let matched = fleet_under(&bindings);
         for (at, key) in (1..=8_u8).enumerate() {
-            // A frame of the key's binding that states no place: its key.
             let own = placed(&matched, key, u64::from(key), by_text, None);
             assert_eq!(own, ringed[at], "{long}: key {key}");
-            // A frame of the heads' binding that states no place: its key
-            // leads its prompt on the stage's own ring.
             let own = placed(&matched, 30 + key, u64::from(key), by_head, None);
             assert_eq!(own, headed[at], "{long}: key {key} under the heads");
         }
-        // A frame of either binding that states a place: that place, as
-        // under its own binding's profile alone.
         for (at, (n, place)) in places.into_iter().enumerate() {
             let own = placed(&matched, 100 + n, 17, by_text, Some(place));
             assert_eq!(own, stated[at], "{long}: a stated place");
             let own = placed(&matched, 120 + n, 17, by_head, Some(place));
             assert_eq!(own, headed_at[at], "{long}: a head's stated place");
         }
-        // A short frame of the heads' binding that carries no key: its
-        // first blocks, whatever seed it carries.
+        // Vary the seed to check that an unkeyed short request follows its first blocks.
         if short == "near" {
             let mut owners = BTreeSet::new();
             for turn in 1..=8_u8 {
@@ -776,18 +658,8 @@ fn two_ring_rules_decide_a_matched_models_frames_each_by_its_own() {
     }
 }
 
-/// A stock controller takes a spec whose two bindings place by a prompt's
-/// heads at two depths for one model's frames: `near` by its first two
-/// blocks and `far` by its first four. Each frame is decided by the depth
-/// of its own binding's profile, whichever of the two the model's first
-/// binding names.
-///
-/// A frame that states no place goes where its blocks send it on the
-/// stage's own ring, as under its own profile alone. The case's frames
-/// begin with the same two blocks and part behind them: under `near` they
-/// share one worker, and under `far` they have more than one. A frame that
-/// states its heads' places is sent by the first of them under either
-/// binding: its gateway cut them by that binding's rule.
+/// A gateway computes head positions at its binding's depth, so either binding uses the
+/// first supplied position.
 #[test]
 fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
     let near = r#""near":{"score":[{"consistent-hash":{"prefix_tokens":32}}],"pick":"best"}"#;
@@ -812,9 +684,7 @@ fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
     let by_far = fleet_under(far, r#"{"profile":"far"}"#);
     let now = Instant::now();
     type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
-    // Where the `id`th frame of `blocks` blocks is sent, with no key and no
-    // place: its first two blocks are every frame's, and the rest count up
-    // from `lead`.
+    // Keep two leading blocks common and vary later blocks to distinguish the two depths.
     let unkeyed = |fleet: &Fleet, id: u8, lead: u64, blocks: usize| {
         let (store, objects) = fleet;
         let mut frame = frame_for(MODEL, id, u64::from(id));
@@ -825,7 +695,6 @@ fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
         facts.hash_kind = proto::HashKind::Token.into();
         first(&served(store, objects, frame, GATEWAY, (now, now), None))
     };
-    // Eight such frames of one length, under ids from `base` on.
     let eight = |fleet: &Fleet, base: u8, blocks: usize| -> Vec<_> {
         let owner = |turn: u8| unkeyed(fleet, base + turn, u64::from(turn) * 100, blocks);
         (1..=8_u8).map(owner).collect()
@@ -843,8 +712,6 @@ fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
         let distinct: BTreeSet<_> = owners.iter().collect();
         assert!(distinct.len() > 1, "eight heads on one worker: {owners:?}");
     }
-    // Where the `id`th frame of `tokens` tokens is sent that states `place`
-    // as the first of its heads' places on its gateway's ring.
     let placed = |fleet: &Fleet, id: u8, tokens: u32, place: u64| {
         let (store, objects) = fleet;
         let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), 17);
@@ -864,7 +731,6 @@ fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
     );
     let under_far = places.map(|(n, place)| placed(&by_far, 100 + n, 8, place));
     assert_eq!(under_far, stated, "one lay of the ring under either depth");
-    // `far` on the long frames, then on the short ones.
     for (of_long, of_short) in [("far", "near"), ("near", "far")] {
         let bindings = format!(
             r#"{{"match":{{"prompt_tokens":{{"min":1024}}}},"profile":"{of_long}"}},
@@ -876,10 +742,8 @@ fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
         } else {
             (&near_alone[1], &far_alone[0])
         };
-        // A frame that states no place: its own binding's depth.
         assert_eq!(&eight(&matched, 10, long), long_alone, "{of_long}: long");
         assert_eq!(&eight(&matched, 0, short), short_alone, "{of_long}: short");
-        // A frame of either binding that states a place: that place.
         for (at, (n, place)) in places.into_iter().enumerate() {
             let own = placed(&matched, 100 + n, 4_096, place);
             assert_eq!(own, stated[at], "{of_long}: a long frame's place");
@@ -889,19 +753,7 @@ fn two_head_rules_decide_a_matched_models_frames_each_by_its_own_depth() {
     }
 }
 
-/// A frame is lent the replica's ring by the word of its own binding's
-/// profile, and not by the model's first: a stock controller takes a spec
-/// one of whose two bindings names `both`, a profile whose two scorers cut
-/// a prompt's heads at two depths, and the other `ring`, which places by
-/// the routing key's own text. A profile of two depths is stated no place,
-/// so a frame of its binding is lent no ring.
-///
-/// With `both` on the long frames, a short frame that states where its
-/// key stands on its gateway's ring is sent by that place, as under
-/// `ring` alone: two places the wire contract records, under one key, go
-/// to two workers. With `ring` on the long frames a short frame is
-/// `both`'s: it is lent no ring whatever place it states, and goes where
-/// its key sends it under `both` alone.
+/// A two-depth profile cannot share one list of positions, so only its frames are lent no ring.
 #[test]
 fn a_frame_beside_a_profile_of_two_depths_is_lent_its_own_bindings_ring() {
     let fleet_under = |bindings: &str| {
@@ -927,8 +779,6 @@ fn a_frame_beside_a_profile_of_two_depths_is_lent_its_own_bindings_ring() {
     };
     let now = Instant::now();
     type Fleet = (Arc<MemoryStore>, Arc<Objects<Members>>);
-    // Where the `id`th short frame of key 17 is sent, with `place` stated
-    // as where its key stands on its gateway's ring.
     let placed = |(store, objects): &Fleet, id: u8, place: u64| {
         let mut frame = keyed(frame_for(MODEL, id, u64::from(id)), 17);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -941,8 +791,8 @@ fn a_frame_beside_a_profile_of_two_depths_is_lent_its_own_bindings_ring() {
         (20, 0xdda2_2bac_6f8c_d08f),
     ];
     let under = |fleet: &Fleet, base: u8| places.map(|(n, place)| placed(fleet, base + n, place));
-    // `ring` alone sends the two places to two workers, and `both` alone
-    // sends the one key to one worker whatever place its frame states.
+    // The single-profile baselines make a wrongly lent ring visible with the same
+    // key at two positions.
     let by_ring = under(&fleet_under(r#"{"profile":"ring"}"#), 0);
     assert!(
         by_ring[0].is_some() && by_ring[0] != by_ring[1],
@@ -959,8 +809,7 @@ fn a_frame_beside_a_profile_of_two_depths_is_lent_its_own_bindings_ring() {
                {{"profile":"{of_short}"}}"#
         ))
     };
-    // A short frame of `ring`'s binding behind `both`: the place it states.
-    // A short frame of `both`'s binding behind `ring`: no ring is lent.
+    // Swap the first binding to check that ring lending follows the matched profile.
     let of_ring = under(&long("both", "ring"), 100);
     let of_both = under(&long("ring", "both"), 100);
     assert_eq!((of_ring, of_both), (by_ring, by_both), "ring's, both's");

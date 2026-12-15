@@ -1091,7 +1091,7 @@ impl InProcess {
     /// too, starts empty and hears no word of a lease issued under the standing document; a plugin
     /// hears on through its stage built anew ([`say`]). A list keeps its value under each document
     /// until it falls ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads
-    /// the one before; a list first asked then reads that in its load limits till another is told.
+    /// the one before. A joining list reads each worker's latest publication, including withdrawals.
     /// # Invariants
     /// - On return, on this thread, the stages built new have heard every worker standing in the
     ///   registry the program handed ([`Self::set_registry`]): the first decision finds them told.
@@ -1131,6 +1131,14 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
+        if let Some(admitted) = next.spec.engine().admitted() {
+            if admitted.reads_in_flight() {
+                admitted.share_in_flight_wake(
+                    self.in_flight_wake_id(),
+                    Arc::clone(&self.in_flight_wake.0),
+                );
+            }
+        }
         Self::warn_of_start(&next.spec);
         // The stages built new hear the standing workers before a decision reads them, each as
         // joined, then the list. A count built new takes over between the two: a join told here
@@ -1198,6 +1206,14 @@ impl InProcess {
         {
             *digest = next.spec.digest();
         }
+        let reads_in_flight = next
+            .spec
+            .engine()
+            .admitted()
+            .is_some_and(|admitted| admitted.reads_in_flight());
+        if reads_in_flight {
+            self.reads_in_flight.store(true, Ordering::Release);
+        }
         self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
@@ -1210,6 +1226,8 @@ impl InProcess {
         if !number_first {
             self.applied.store(number, Ordering::Release);
         }
+        self.reads_in_flight
+            .store(reads_in_flight, Ordering::Release);
         // The words a host reads by one load, behind the number: an
         // entry made behind a read of the next word finds the next
         // document.

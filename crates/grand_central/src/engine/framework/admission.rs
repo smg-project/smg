@@ -189,20 +189,27 @@
 //! ([`Admitted::swept`]).
 
 use std::{
+    cell::{Cell, RefCell},
+    fmt, hint,
     sync::{
         atomic::{
-            AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+            fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc, OnceLock, Weak,
     },
+    thread,
     time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::LoadSnapshot,
+    runtime::{LoadObserverGuard, WorkerLoadObserver},
+};
 
 use super::{
     limits::{self, Limit, SLACK},
@@ -215,7 +222,7 @@ use crate::{
             object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
             DecisionClock,
         },
-        view::{Candidate, LoadRow, Phase, RequestFacts, Role, WorkerId},
+        view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
     load::{
         load_report::{report_samples, ReportSample},
@@ -569,6 +576,8 @@ impl LoadLimitRule {
             (&self.left, false, true),
             (&self.untold, true, own),
         ];
+        // A starting record, which no engine stated, ends no send.
+        let stated = report.filter(|(row, _)| row.source != SignalSource::None);
         for (sent, whole, left) in counts {
             let Some(sent) = sent else {
                 continue;
@@ -581,9 +590,8 @@ impl LoadLimitRule {
             let ends = sent.takes_ends();
             let mut row = Candidate {
                 id,
-                load: report.map(|(row, _)| *row),
-                load_sampled_at_micros: report
-                    .map_or(0, |(_, sampled_at_micros)| *sampled_at_micros),
+                load: stated.map(|(row, _)| *row),
+                load_sampled_at_micros: stated.map_or(0, |(_, at)| *at),
                 ..Candidate::default()
             };
             for rank in ranks.0..ranks.0.saturating_add(ranks.1) {
@@ -680,7 +688,10 @@ impl LoadLimitRule {
     /// to prefill among them: a request on a worker moves that worker's
     /// load under such a load limit, and under no other.
     pub(super) fn reads_sends(&self) -> bool {
-        self.terms.sent_requests != 0.0 || self.terms.sent_tokens != 0.0 || self.uncached != 0.0
+        self.terms.sent_requests != 0.0
+            || self.terms.sent_tokens != 0.0
+            || self.terms.in_flight != 0.0
+            || self.uncached != 0.0
     }
 
     /// What the requests that the host put on a worker add to its load
@@ -688,12 +699,34 @@ impl LoadLimitRule {
     /// which `left` are left to prefill.
     #[inline(always)]
     fn added(&self, (requests, tokens, left): (i64, i64, i64)) -> f64 {
-        self.weighed([requests as f64, tokens as f64, left as f64])
+        self.weighed_units([requests as f64, tokens as f64, left as f64, requests as f64])
     }
 
+    /// [`Self::added`] on `load` as it stands now: `load.on` for
+    /// `sent.requests`, `sent.tokens`, and `sent.uncached_tokens`, and the live
+    /// `worker.load() + unsent_in_flight` of the member for `sent.in_flight`
+    /// ([`WorkerLoad::in_flight`]). Reads no extra word where the rule does not
+    /// name `sent.in_flight`.
     #[inline(always)]
-    fn weighed(&self, [requests, tokens, left]: [f64; 3]) -> f64 {
-        requests * self.terms.sent_requests + tokens * self.terms.sent_tokens + left * self.uncached
+    fn added_on(&self, load: &WorkerLoad) -> f64 {
+        let (requests, tokens, left) = load.on.read();
+        let in_flight = if self.terms.in_flight == 0.0 {
+            0.0
+        } else {
+            load.in_flight() as f64
+        };
+        self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
+    }
+
+    /// Weighs the four restated send units (`sent.requests`, `sent.tokens`,
+    /// `sent.uncached_tokens`, `sent.in_flight`) independently, for eviction
+    /// lookahead ([`put_out::Restated`]).
+    #[inline(always)]
+    pub(super) fn weighed_units(&self, [requests, tokens, left, in_flight]: [f64; 4]) -> f64 {
+        requests * self.terms.sent_requests
+            + tokens * self.terms.sent_tokens
+            + left * self.uncached
+            + in_flight * self.terms.in_flight
     }
 
     /// Lowers `most`, the counts of a member's tally at which a pick or a
@@ -709,7 +742,7 @@ impl LoadLimitRule {
     /// every count has each part judged.
     fn nears(&self, near: f64, most: &mut (i64, i64, i64)) {
         let weights = [
-            self.terms.sent_requests,
+            self.terms.sent_requests + self.terms.in_flight,
             self.terms.sent_tokens,
             self.uncached,
         ];
@@ -978,6 +1011,20 @@ pub(crate) struct LoadLimits {
     /// (`can_preempt`), and `None` under any other.
     outs: Option<Box<put_out::List>>,
     listing: Weak<Self>,
+    /// Number of first-pool `sent.in_flight` members whose `Worker` returns
+    /// `runtime_state() == None` (no `WorkerRuntime` load observer). Zero
+    /// for all `BasicWorker`s, so the admission fast path pays one `Acquire`
+    /// load and rechecks only when unobservable custom workers are staffed.
+    unobservable_in_flight: AtomicU32,
+    /// Number of in-flight turn releases on unobservable `sent.in_flight`
+    /// rooms waiting for their post-unbook refresh before the latch or room
+    /// capacity may reopen. Zero whenever all workers have a `WorkerRuntime`.
+    unbooking: AtomicU32,
+    /// Nonzero stale generation set when a refresh unwinds during turn release
+    /// or booking rollback on an unobservable `sent.in_flight` room; keeps the
+    /// latch and room capacity closed until a subsequent full recheck or whole
+    /// restate succeeds and clears the matching generation.
+    unobservable_stale: AtomicU64,
 }
 
 impl LoadLimits {
@@ -1046,7 +1093,93 @@ impl LoadLimits {
             hears_no_report: AtomicBool::new(false),
             outs: put_out::List::of(&hold.entries, of.0),
             listing: Weak::clone(of.1),
+            unobservable_in_flight: AtomicU32::new(0),
+            unbooking: AtomicU32::new(0),
+            unobservable_stale: AtomicU64::new(0),
         }
+    }
+
+    /// Keeps the latch and room capacity closed across an unobservable
+    /// `sent.in_flight` turn release until the post-unbook refresh completes.
+    /// Returns `true` when a hold was acquired and must be paired with
+    /// [`Self::end_unbook_hold`]. Zero cost when all workers have a
+    /// `WorkerRuntime` observer and no rollback recovery is pending.
+    pub(crate) fn begin_unbook_hold(&self) -> bool {
+        if !self.needs_unobservable_recheck() {
+            return false;
+        }
+        self.unbooking.fetch_add(1, SeqCst);
+        self.latched();
+        true
+    }
+
+    /// Releases a hold taken by [`Self::begin_unbook_hold`], republishing the
+    /// latch and waking waiters once the last concurrent hold finishes.
+    pub(crate) fn end_unbook_hold(&self) {
+        if self.unbooking.fetch_sub(1, SeqCst) == 1 {
+            self.latched();
+            self.owe();
+        }
+    }
+
+    /// Invalidates cached capacity on unwind so admission cannot reopen with
+    /// stale counts or uncleared overload marks until a later recheck or whole
+    /// restate succeeds.
+    pub(crate) fn mark_unobservable_stale(&self) {
+        let mut cur = self.unobservable_stale.load(SeqCst);
+        loop {
+            let next = cur.wrapping_add(1);
+            let next = if next == 0 { 1 } else { next };
+            match self
+                .unobservable_stale
+                .compare_exchange_weak(cur, next, SeqCst, SeqCst)
+            {
+                Ok(_) => break,
+                Err(now) => cur = now,
+            }
+        }
+        self.latched();
+    }
+
+    #[inline(always)]
+    pub(crate) fn unbooking_closed(&self) -> bool {
+        self.unbooking.load(SeqCst) != 0 || self.unobservable_stale.load(SeqCst) != 0
+    }
+
+    #[inline(always)]
+    fn unobservable_stale_gen(&self) -> u64 {
+        self.unobservable_stale.load(SeqCst)
+    }
+
+    /// Clears `expected` stale generation after a full recheck or whole restate
+    /// succeeds, republishing the latch and waking waiters if it changed.
+    fn clear_unobservable_stale(&self, expected: u64) -> bool {
+        if self
+            .unobservable_stale
+            .compare_exchange(expected, 0, SeqCst, SeqCst)
+            .is_ok()
+        {
+            self.latched();
+            self.owe();
+            return true;
+        }
+        false
+    }
+
+    /// Whether any first-pool `sent.in_flight` member of these load limits is
+    /// backed by a worker without a `WorkerRuntime` load observer, or a prior
+    /// unwind left stale capacity / rolled-back marks awaiting recovery.
+    #[inline]
+    pub(crate) fn needs_unobservable_recheck(&self) -> bool {
+        self.unobservable_in_flight.load(Acquire) != 0 || self.unobservable_stale.load(Acquire) != 0
+    }
+
+    fn unobservable_joined(&self) {
+        self.unobservable_in_flight.fetch_add(1, Release);
+    }
+
+    fn unobservable_left(&self) {
+        self.unobservable_in_flight.fetch_sub(1, Release);
     }
 
     /// Whether a load limit of these reads the tokens left to prefill
@@ -1177,30 +1310,47 @@ impl LoadLimits {
         let mut closed = 0;
         for (pool, room) in self.pools.iter().enumerate() {
             if self.enforced_queue_pools() & (1 << pool) != 0 {
-                closed |= self.closed_by(room);
+                closed |= self.closed_by_pool(room, true);
             }
         }
         closed
     }
 
     /// The pools in which no worker has room for a band of `level` now,
-    /// one bit a pool: the pools that close the level ([`Self::closed`]).
-    /// An arrival of that band waits for a worker of each, and may put a
-    /// placed request out for one ([`Self::put_out`]).
-    pub(super) fn lacking(&self, level: usize) -> u8 {
+    /// one bit a pool, paired with whether an unobservable `sent.in_flight`
+    /// unbook hold or stale refresh was active during the read.
+    ///
+    /// Uses the `SeqCst` three-load order (`turns_out` -> `unbooking_closed` ->
+    /// `free`) so any read that pairs a decremented `turns_out` with a stale
+    /// pre-refresh `free` is guaranteed to observe `saw_unbooking == true`,
+    /// letting [`Self::put_out_checked`] defer the eviction decision until the
+    /// refresh finishes.
+    pub(super) fn lacking_checked(&self, level: usize) -> (u8, bool) {
         let mut lacking = 0;
+        let mut saw_unbooking = false;
         for (pool, room) in self.pools.iter().enumerate() {
-            let read = self.enforced_queue_pools() & (1 << pool) != 0;
-            if read && self.closed_by(room) & crossed_for(level) != 0 {
+            if self.enforced_queue_pools() & (1 << pool) == 0 {
+                continue;
+            }
+            let (closed, unbooking) = self.closed_by_pool_checked(room);
+            saw_unbooking |= unbooking;
+            if closed & crossed_for(level) != 0 {
                 lacking |= 1 << pool;
             }
         }
-        lacking
+        (lacking, saw_unbooking)
     }
 
     /// The levels that one pool closes ([`Self::closed`]).
     fn closed_by(&self, room: &PoolRoom) -> u64 {
+        self.closed_by_pool(room, true)
+    }
+
+    fn closed_by_pool(&self, room: &PoolRoom, honor_unbook_hold: bool) -> u64 {
         let out = i64::from(room.turns_out.load(SeqCst));
+        if honor_unbook_hold && self.unbooking_closed() {
+            return self.hold.entries.every_level();
+        }
         let free = room.free.iter().take(self.hold.entries.levels());
         let closed = |(level, free): (usize, &AtomicI32)| {
             if i64::from(free.load(SeqCst)) <= out {
@@ -1210,6 +1360,23 @@ impl LoadLimits {
             }
         };
         free.enumerate().map(closed).fold(0, |all, bit| all | bit)
+    }
+
+    fn closed_by_pool_checked(&self, room: &PoolRoom) -> (u64, bool) {
+        let out = i64::from(room.turns_out.load(SeqCst));
+        let unbooking = self.unbooking_closed();
+        let free = room.free.iter().take(self.hold.entries.levels());
+        let closed = |(level, free): (usize, &AtomicI32)| {
+            if i64::from(free.load(SeqCst)) <= out {
+                crossed_for(level)
+            } else {
+                0
+            }
+        };
+        (
+            free.enumerate().map(closed).fold(0, |all, bit| all | bit),
+            unbooking,
+        )
     }
 
     /// Closes the levels that `pool` closes now ([`Self::closed_by`]): the
@@ -1259,14 +1426,18 @@ impl LoadLimits {
         }
     }
 
-    fn resized(&self, pool: usize) {
-        if self
-            .pools
+    fn sized_pool(&self, pool: usize) -> bool {
+        self.pools
             .get(pool)
             .is_some_and(|room| room.sizing.is_some())
-        {
-            self.owe();
+    }
+
+    fn resized(&self, pool: usize) -> bool {
+        if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
+            self.owes.store(true, SeqCst);
+            return true;
         }
+        false
     }
 
     /// What each load limit states of a member ahead of its first restate
@@ -1332,6 +1503,14 @@ pub(super) struct Since {
     /// Updated before publishing the senders table. Zero retires this member permanently.
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
+    /// True when this first-pool `sent.in_flight` member has no
+    /// `WorkerRuntime` observer and must be rechecked synchronously before
+    /// admitting on its load limits.
+    unobservable: bool,
+    /// Last `sent.in_flight` count observed under `Admitted::kept` for an
+    /// unobservable member, so steady-state sizing rechecks skip wake passes
+    /// when no load fell.
+    last_unobservable_in_flight: AtomicI64,
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -1366,9 +1545,514 @@ struct WorkerLoad {
     /// Odd while the worker's restate holds its sends in neither [`Self::on`]
     /// nor what it states: a look for a request to put out says no there.
     restating: AtomicU32,
+    /// The worker object this member counts, where its load limits name
+    /// `sent.in_flight` on the first pool: [`Self::in_flight`] reads its live
+    /// `load()`. Weak, so a booking that outlives its worker keeps no departed
+    /// worker alive.
+    live_worker: Option<Weak<dyn Worker>>,
+    /// This member's unsent bookings that no `WorkerLoadGuard` carries yet.
+    /// [`Self::in_flight`] adds them to the worker's live guards: a pick adds
+    /// one, and the primary guard, the send, or the end takes it off.
+    unsent_in_flight: AtomicI64,
+    /// Transfers between `worker.load()` and [`Self::unsent_in_flight`] under
+    /// way ([`Self::begin_in_flight_tx`]): a read of [`Self::in_flight`] waits
+    /// them out.
+    tx_active: AtomicU32,
+    /// Advanced at the end of each such transfer, so a read that overlapped one
+    /// reads again.
+    tx_epoch: AtomicU64,
     /// Set by a recheck that met a restate under way and left the worker
     /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
     rejudge: AtomicBool,
+}
+
+type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
+
+thread_local! {
+    /// Nesting depth of open [`defer_in_flight_observers`] scopes on this
+    /// thread. While nonzero, [`InFlightMemberObserver`] defers callbacks
+    /// instead of reading `in_flight()` or invoking host wakeups inside a lock
+    /// or transfer.
+    static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Fast-path flag indicating whether `DEFERRED_IN_FLIGHT_OBSERVERS` has any
+    /// queued events so `ObserverDeferGuard::drop` avoids touching the
+    /// `RefCell` when no observer fired inside the scope.
+    static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
+    /// Observer callbacks deferred while `OBSERVER_DEFER_DEPTH > 0` on this
+    /// thread, drained when the outermost [`defer_in_flight_observers`] scope
+    /// closes. That scope must outlive any [`InFlightTx`] it wraps: a drain
+    /// inside an open change spins in [`WorkerLoad::in_flight`].
+    static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
+    /// `InProcess` wake ids whose `GuardHold::release_with` is currently
+    /// running `worker.decrement_load()` on this thread, deferring observer
+    /// wakeups to `GuardHold::drop`'s single eviction handoff / restate.
+    static IN_FLIGHT_DECREMENT_SUPPRESSED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII guard suppressing [`InFlightMemberObserver::on_load_decremented`] for
+/// `wake_id` on the current thread while `GuardHold::release_with` runs
+/// `worker.decrement_load()` ahead of `GuardHold::drop`.
+pub(crate) struct DecrementObserverGuard(usize);
+
+impl Drop for DecrementObserverGuard {
+    fn drop(&mut self) {
+        let id = self.0;
+        IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&entry| entry == id) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+/// Suppresses `WorkerRuntime` load-decrement observer wakeups for `wake_id` on
+/// the current thread until the returned guard drops.
+pub(crate) fn suppress_in_flight_decrement(wake_id: usize) -> DecrementObserverGuard {
+    IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| stack.borrow_mut().push(wake_id));
+    DecrementObserverGuard(wake_id)
+}
+
+fn in_flight_decrement_suppressed(wake_id: usize) -> bool {
+    IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| stack.borrow().contains(&wake_id))
+}
+
+/// RAII guard deferring [`InFlightMemberObserver`] callbacks on the current
+/// thread until the scope (and any locks held inside it) exits.
+pub(super) struct ObserverDeferGuard;
+
+impl Drop for ObserverDeferGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let should_drain = OBSERVER_DEFER_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next == 0 && OBSERVER_HAS_DEFERRED.with(|has| has.replace(false))
+        });
+        if should_drain {
+            drain_deferred_in_flight_observers();
+        }
+    }
+}
+
+/// Defers [`InFlightMemberObserver`] execution on the current thread until the
+/// returned guard drops. Open it before, and drop it after, any [`InFlightTx`]
+/// it wraps.
+#[inline(always)]
+pub(super) fn defer_in_flight_observers() -> ObserverDeferGuard {
+    OBSERVER_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    ObserverDeferGuard
+}
+
+#[inline(always)]
+fn observer_deferred() -> bool {
+    OBSERVER_DEFER_DEPTH.with(|depth| depth.get() != 0)
+}
+
+#[cold]
+#[inline(never)]
+fn defer_in_flight_observer(since: Weak<Since>, wake: Option<InFlightWake>, incremented: bool) {
+    OBSERVER_HAS_DEFERRED.with(|has| has.set(true));
+    DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| queue.borrow_mut().push((since, wake, incremented)));
+}
+
+#[cold]
+#[inline(never)]
+fn drain_deferred_in_flight_observers() {
+    loop {
+        OBSERVER_HAS_DEFERRED.with(|has| has.set(false));
+        let pending = DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            if queue.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *queue)
+            }
+        });
+        if pending.is_empty() {
+            return;
+        }
+        for (since, wake, incremented) in pending {
+            run_observer_event(&since, wake.as_ref(), incremented);
+        }
+    }
+}
+
+fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremented: bool) {
+    let Some(since) = since.upgrade() else {
+        return;
+    };
+    if incremented {
+        if since.judged() {
+            let Some(w) = wake else {
+                return;
+            };
+            (w.wake)();
+        }
+        return;
+    }
+    if wake.is_some_and(|w| in_flight_decrement_suppressed(w.id)) {
+        return;
+    }
+    let _ = since.rejudged();
+    if let Some(w) = wake {
+        (w.wake)();
+    }
+}
+
+/// One change of `unsent_in_flight` under way, alone or beside one move of
+/// `worker.load()` ([`WorkerLoad::begin_in_flight_tx`]). Its drop ends the
+/// change, on unwind too.
+pub(super) struct InFlightTx<'a>(&'a WorkerLoad);
+
+impl Drop for InFlightTx<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.tx_epoch.fetch_add(1, SeqCst);
+        self.0.tx_active.fetch_sub(1, SeqCst);
+    }
+}
+
+impl WorkerLoad {
+    /// Opens a change of `unsent_in_flight`, alone or beside one move of
+    /// `worker.load()`: no read of [`Self::in_flight`] that overlaps it
+    /// returns. A caller that moves `worker.load()` inside it holds a
+    /// [`defer_in_flight_observers`] scope around it, so no
+    /// [`WorkerLoadObserver`] reads [`Self::in_flight`] on this thread first.
+    #[inline(always)]
+    pub(super) fn begin_in_flight_tx(&self) -> InFlightTx<'_> {
+        self.tx_active.fetch_add(1, SeqCst);
+        // A read that sees a move of `worker.load()` made behind this, a
+        // relaxed write, sees the open change too ([`Self::in_flight`]).
+        fence(Release);
+        InFlightTx(self)
+    }
+
+    /// Moves `by` unsent units on or off this member, inside a change that no
+    /// read of [`Self::in_flight`] returns across.
+    #[inline(always)]
+    pub(super) fn add_unsent(&self, by: i64) {
+        let _tx = self.begin_in_flight_tx();
+        self.unsent_in_flight.fetch_add(by, SeqCst);
+    }
+
+    /// What `sent.in_flight` reads of this member now: the worker's live
+    /// guards (`worker.load()`) and this member's unsent bookings, as both
+    /// stood at the read of the guards. Every change of the unsent count, and
+    /// every move between the two, runs inside a change
+    /// ([`Self::begin_in_flight_tx`]): a read that overlaps one reads again,
+    /// so no read counts one request twice, counts two that never stood
+    /// together, or misses one.
+    #[inline(always)]
+    pub(super) fn in_flight(&self) -> i64 {
+        let Some(worker) = self.live_worker.as_ref().and_then(Weak::upgrade) else {
+            return self.unsent_in_flight.load(SeqCst);
+        };
+        let mut spins = 0_u32;
+        loop {
+            let epoch = self.tx_epoch.load(SeqCst);
+            if self.tx_active.load(SeqCst) == 0 {
+                let guards = i64::try_from(worker.load()).unwrap_or(i64::MAX);
+                #[cfg(test)]
+                run_the_in_flight_step();
+                let unsent = self.unsent_in_flight.load(SeqCst);
+                // Behind both reads: no change open now, then none closed
+                // since `epoch`. In the other order, a change that closed
+                // between the two tests would pass both.
+                fence(Acquire);
+                if self.tx_active.load(SeqCst) == 0 && self.tx_epoch.load(SeqCst) == epoch {
+                    return guards + unsent;
+                }
+            }
+            // A change is under way: wait it out, and give the thread up
+            // now and then, should the change's own thread be off its core.
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) {
+                thread::yield_now();
+            } else {
+                hint::spin_loop();
+            }
+        }
+    }
+
+    /// Whether the live `sent.in_flight` reaches the count at which a pick or
+    /// a send has the worker judged ([`Since::judged`]). One test of no word
+    /// where the member's load limits read no `sent.in_flight`.
+    #[inline(always)]
+    pub(super) fn in_flight_past_near(&self) -> bool {
+        self.live_worker.is_some() && self.in_flight() >= self.near.requests.load(SeqCst)
+    }
+}
+
+#[cfg(test)]
+type AheadReleaseStep = Box<dyn FnOnce(&dyn Fn() -> bool)>;
+#[cfg(test)]
+type UnobservableRecheckStep = Box<dyn FnOnce(bool)>;
+
+#[cfg(test)]
+thread_local! {
+    /// A case's step, run once inside the next read of a member's live
+    /// `sent.in_flight` on this thread, between its read of the guards and
+    /// its read of the unsent count ([`WorkerLoad::in_flight`]).
+    static IN_FLIGHT_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// A case's step, run once after a later `ahead()` guard joins a standing
+    /// booking's [`AheadState`] and before its guard raises `worker.load()`.
+    static AHEAD_JOIN_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// A case's step, run once inside [`AheadState::release_guard`] after
+    /// `worker.load()` decrements and before the booking's unit is restored;
+    /// receives a probe reporting whether a racing booking end or takeover has
+    /// flipped the state to `AHEAD_BOOKING_ENDING_DURING_RELEASE`.
+    static AHEAD_RELEASE_STEP: RefCell<Option<AheadReleaseStep>> = const { RefCell::new(None) };
+    /// A case's step, run once at the start of
+    /// [`Admitted::recheck_unobservable_in_flight`] right before it acquires
+    /// `self.kept`; receives whether `self.kept` is already locked (contended).
+    static UNOBSERVABLE_RECHECK_STEP: RefCell<Option<UnobservableRecheckStep>> = const { RefCell::new(None) };
+}
+
+/// Runs `step` once, inside the next read of a member's live `sent.in_flight`
+/// on this thread ([`WorkerLoad::in_flight`]).
+#[cfg(test)]
+pub(crate) fn at_the_in_flight_read(step: impl FnOnce() + 'static) {
+    IN_FLIGHT_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+fn run_the_in_flight_step() {
+    if let Some(step) = IN_FLIGHT_STEP.with(|slot| slot.borrow_mut().take()) {
+        step();
+    }
+}
+
+/// Runs `step` once, after a later `ahead()` guard joins a standing booking's
+/// [`AheadState`] and before it acquires its `WorkerLoadGuard`.
+#[cfg(test)]
+pub(crate) fn at_the_ahead_join(step: impl FnOnce() + 'static) {
+    AHEAD_JOIN_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+pub(super) fn run_the_ahead_join_step() {
+    if let Some(step) = AHEAD_JOIN_STEP.with(|slot| slot.borrow_mut().take()) {
+        step();
+    }
+}
+
+/// Runs `step` once, inside [`AheadState::release_guard`] after the last
+/// `ahead()` guard decrements `worker.load()` and before it restores the
+/// booking's unsent unit.
+#[cfg(test)]
+pub(crate) fn at_the_ahead_release(step: impl FnOnce(&dyn Fn() -> bool) + 'static) {
+    AHEAD_RELEASE_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+fn run_the_ahead_release_step(ended: &dyn Fn() -> bool) {
+    if let Some(step) = AHEAD_RELEASE_STEP.with(|slot| slot.borrow_mut().take()) {
+        step(ended);
+    }
+}
+
+/// Runs `step` once at the start of [`Admitted::recheck_unobservable_in_flight`]
+/// right before it acquires `self.kept`, passing whether `self.kept` is already
+/// locked by a concurrent restate.
+#[cfg(test)]
+pub(crate) fn at_the_unobservable_recheck(step: impl FnOnce(bool) + 'static) {
+    UNOBSERVABLE_RECHECK_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+fn run_the_unobservable_recheck_step(contended: bool) {
+    if let Some(step) = UNOBSERVABLE_RECHECK_STEP.with(|slot| slot.borrow_mut().take()) {
+        step(contended);
+    }
+}
+
+/// Runs `step` once inside the next preemption look (`holds` re-check in
+/// `LoadLimits::put_out_checked`).
+#[cfg(test)]
+pub(crate) fn at_the_put_out_look(step: impl FnOnce() + 'static) {
+    tests::look::at_the_look(step);
+}
+
+const AHEAD_ACTIVE: u8 = 0;
+const AHEAD_GUARD_RELEASING: u8 = 1;
+const AHEAD_GUARD_RELEASED: u8 = 2;
+const AHEAD_BOOKING_SENT: u8 = 3;
+const AHEAD_BOOKING_CANCELLED: u8 = 4;
+const AHEAD_BOOKING_ENDING_DURING_RELEASE: u8 = 5;
+
+/// What became of a single booking's unsent `sent.in_flight` unit.
+#[derive(Debug)]
+pub(super) enum UnsentInFlight {
+    /// A synchronous `Placed::guard` moved the unit into `worker.load()`.
+    Taken,
+    /// The booking's `Placed::ahead` guards carry the unit ahead of the send.
+    Ahead(AheadState),
+}
+
+/// The pairing of the [`Placed::ahead`](crate::tracking::Placed::ahead)
+/// guards of one unsent single booking with that booking, on one member.
+///
+/// The first guard moved the booking's unit from `unsent_in_flight` into
+/// `worker.load()`, and each later `ahead()` guard of the booking joins the
+/// pairing as an extra guard. Where the last of them drops unsent while the
+/// booking stands, its release moves the unit back in the same change as its
+/// load decrement, ahead of any completion sink: an earlier guard's drop moves
+/// nothing back, since a guard that lives on carries the unit. Where the
+/// booking is sent or ends first, no drop moves anything back.
+#[derive(Clone, Debug)]
+pub(crate) struct AheadState(Arc<AheadInner>);
+
+#[derive(Debug)]
+struct AheadInner {
+    member: Arc<Since>,
+    state: AtomicU8,
+    /// The live `ahead()` guards of the booking that share the pairing.
+    outstanding: AtomicU32,
+}
+
+impl AheadState {
+    pub(super) fn new(member: Arc<Since>) -> Self {
+        Self(Arc::new(AheadInner {
+            member,
+            state: AtomicU8::new(AHEAD_ACTIVE),
+            outstanding: AtomicU32::new(1),
+        }))
+    }
+
+    /// Joins one more `ahead()` guard of the booking to the pairing, where a
+    /// guard of it still lives to carry the booking's unit.
+    pub(super) fn join(&self) -> bool {
+        self.0
+            .outstanding
+            .try_update(SeqCst, SeqCst, |guards| (guards > 0).then_some(guards + 1))
+            .is_ok()
+    }
+
+    /// The booking was sent (`cancelled` false), taken over by a newer guard,
+    /// or ended unsent (`cancelled` true). Answers whether the caller takes
+    /// the unit off `unsent_in_flight`: only where the last guard had already
+    /// moved it back.
+    pub(super) fn finish_booking(&self, cancelled: bool) -> bool {
+        let target = if cancelled {
+            AHEAD_BOOKING_CANCELLED
+        } else {
+            AHEAD_BOOKING_SENT
+        };
+        loop {
+            let (from, to, takes_unit) = match self.0.state.load(SeqCst) {
+                AHEAD_ACTIVE => (AHEAD_ACTIVE, target, false),
+                AHEAD_GUARD_RELEASED => (AHEAD_GUARD_RELEASED, target, true),
+                AHEAD_GUARD_RELEASING => (
+                    AHEAD_GUARD_RELEASING,
+                    AHEAD_BOOKING_ENDING_DURING_RELEASE,
+                    false,
+                ),
+                _ => return false,
+            };
+            if self
+                .0
+                .state
+                .compare_exchange(from, to, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return takes_unit;
+            }
+        }
+    }
+
+    /// Runs one guard's load decrement (`decrement`) ahead of any completion
+    /// sink. Where it is the pairing's last guard and the booking still stands
+    /// unsent, moves the booking's unit back to `unsent_in_flight` in the same
+    /// change, so no read sees the request in neither.
+    pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
+        let load = &self.0.member.load;
+        let ended = {
+            let _defer = defer_in_flight_observers();
+            let _tx = load.begin_in_flight_tx();
+            let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
+            if last
+                && self
+                    .0
+                    .state
+                    .compare_exchange(AHEAD_ACTIVE, AHEAD_GUARD_RELEASING, SeqCst, SeqCst)
+                    .is_ok()
+            {
+                decrement();
+                #[cfg(test)]
+                run_the_ahead_release_step(&|| {
+                    self.0.state.load(SeqCst) == AHEAD_BOOKING_ENDING_DURING_RELEASE
+                });
+                load.unsent_in_flight.fetch_add(1, SeqCst);
+                let ended = self.0.state.swap(AHEAD_GUARD_RELEASED, SeqCst)
+                    == AHEAD_BOOKING_ENDING_DURING_RELEASE;
+                if ended {
+                    // The booking ended inside the release: its unit leaves.
+                    load.unsent_in_flight.fetch_sub(1, SeqCst);
+                }
+                ended
+            } else {
+                decrement();
+                false
+            }
+        };
+        if ended {
+            self.0.member.rejudged();
+        }
+    }
+}
+
+/// Host wakeup handle shared from `InProcess` to `Admitted` so
+/// `WorkerRuntime` load-observer decrements can wake waiting tickets directly
+/// even when the dropping `WorkerLoadGuard` was created before a reload
+/// enabled `sent.in_flight` (e.g. `Placement::alone` or classic routes).
+#[derive(Clone)]
+struct InFlightWake {
+    id: usize,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl fmt::Debug for InFlightWake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InFlightWake")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`WorkerLoadObserver`] registered on a worker's `WorkerRuntime` while a
+/// `sent.in_flight` admission staffs that worker. Updates the member's latch
+/// immediately on any live load increment and rejudges + wakes waiters on any
+/// live load decrement (including bare `Placement::alone` and classic guards).
+#[derive(Debug)]
+struct InFlightMemberObserver {
+    since: Weak<Since>,
+    wake: Option<InFlightWake>,
+}
+
+impl WorkerLoadObserver for InFlightMemberObserver {
+    fn on_load_incremented(&self) {
+        if observer_deferred() {
+            defer_in_flight_observer(self.since.clone(), self.wake.clone(), true);
+            return;
+        }
+        run_observer_event(&self.since, self.wake.as_ref(), true);
+    }
+
+    fn on_load_decremented(&self) {
+        if self
+            .wake
+            .as_ref()
+            .is_some_and(|w| in_flight_decrement_suppressed(w.id))
+        {
+            return;
+        }
+        if observer_deferred() {
+            defer_in_flight_observer(self.since.clone(), self.wake.clone(), false);
+            return;
+        }
+        run_observer_event(&self.since, self.wake.as_ref(), false);
+    }
 }
 
 /// One pool a worker stands in: the load limits that count it, its sends since
@@ -1379,8 +2063,25 @@ struct Member {
     pool: usize,
     since: Arc<Since>,
     parts: Vec<Option<(f64, f64, f64)>>,
+    /// The member's live `sent.in_flight` as its last restate read it: a
+    /// sized pool's restate tells by it whether the worker gained room.
+    last_in_flight: i64,
     /// A bit a load limit that warned of this worker's missing window, once.
     warned: u8,
+    /// True while this member contributes to `load_limits.unobservable_in_flight`.
+    unobservable: bool,
+    /// RAII unregistration of this member's [`WorkerLoadObserver`] on the
+    /// worker's shared runtime (`Some` only for `sent.in_flight` first-pool
+    /// members backed by a `WorkerRuntime`).
+    _observer: Option<LoadObserverGuard>,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        if self.unobservable {
+            self.load_limits.unobservable_left();
+        }
+    }
 }
 
 /// A worker object as a count of sends names its first row: its id and its
@@ -1433,13 +2134,12 @@ impl Held {
 
     fn forget_report(&mut self) {
         self.report = None;
+        self.samples.clear();
         self.cells = SignalCells::default();
         self.valid_through = 0;
     }
 
-    /// Reads each new report of this worker and its named values as a
-    /// decision does. A publication that holds none changes nothing: the
-    /// report kept ages out by its sample.
+    /// Only an explicit withdrawal clears the report. A gap leaves it to age.
     fn read(
         &mut self,
         given: Option<&LoadSnapshot>,
@@ -1447,22 +2147,28 @@ impl Held {
         clock: &DecisionClock,
         columns: &[SignalColumn],
     ) -> bool {
-        let newest = [given, published]
-            .into_iter()
-            .flatten()
-            .filter_map(|loads| loads.sample_for(&self.worker))
-            .max_by_key(|&(_, _, publication)| publication);
-        let Some((report, sampled_at, publication)) = newest else {
+        let snapshots = [given, published].into_iter().flatten();
+        let updates = snapshots.filter_map(|loads| loads.update_for(&self.worker));
+        let newest = updates.max_by_key(|update| update.publication());
+        let Some(update) = newest.filter(|u| u.publication() > self.publication) else {
             return false;
         };
-        if publication <= self.publication {
+        self.publication = update.publication();
+        let Some(sample) = update.sample() else {
+            self.forget_report();
+            return true;
+        };
+        let (report, sampled_at) = (sample.load, sample.sampled_at);
+        if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) {
             return false;
         }
-        self.publication = publication;
-        if !report_samples(report, sampled_at, &mut self.samples) {
-            return false;
+        let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
+        if sample.starting {
+            // A start supersedes previous rank samples and acknowledges no sends.
+            self.samples.clear();
+            row.source = SignalSource::None;
         }
-        self.report = Some(stated_report(report, sampled_at, self.role, clock));
+        self.report = Some((row, at));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
@@ -1488,27 +2194,51 @@ impl Held {
     /// came behind the take, and judged with the part; the word is
     /// written over the one read ([`Since::restated`]). A send between
     /// the take and the part's read is read twice, and never in neither.
-    fn restate(&mut self, (id, first): Key, now_micros: u64, max_age_micros: u64) {
-        let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
+    fn restate(
+        &mut self,
+        (id, first): Key,
+        now_micros: u64,
+        max_age_micros: u64,
+        wake_sized: bool,
+    ) -> bool {
         let worker = &self.worker;
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
+        let mut reopened_for_waiters = false;
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
             let entries = &load_limits.hold.entries;
             let load = &since.load;
             let was = load.over.load(SeqCst);
+            let sized_pool = load_limits.sized_pool(pool);
             load.restating.fetch_add(1, SeqCst);
+            let prev_on = load.on.read();
+            let prev_in_flight = if sized_pool && load.live_worker.is_some() {
+                member
+                    .last_in_flight
+                    .max(since.last_unobservable_in_flight.load(SeqCst))
+                    .max(load.in_flight())
+            } else {
+                0
+            };
             load.on.less(load.sent.take());
             #[cfg(test)]
             tests::look::run_the_look_step();
+            // `sent.in_flight` is read live, beside the part, at each judgment
+            // ([`LoadLimitRule::added_on`]): the restate states none of it.
+            let (health, _) = object_stated(&**worker);
+            let ready = health.routable_ignoring_overload();
             let mut is = if ready { 0 } else { NOT_READY };
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
+            let mut prev_parts = [None; put_out::RULES];
             let rules = load_limits.readings(load);
             for (at, ((rule, stated), part)) in rules.zip(&mut member.parts).enumerate() {
                 if rule.pool != pool {
                     continue;
+                }
+                if at < prev_parts.len() {
+                    prev_parts[at] = part.map(|(u, c, _)| (u, c));
                 }
                 *part = rule.part(
                     id,
@@ -1539,6 +2269,7 @@ impl Held {
             }
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
+            let mut freed_sized_room = false;
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
                 let Some((used, cap, sends)) = *part else {
@@ -1548,8 +2279,39 @@ impl Held {
                 tests::run_the_set_step();
                 // What the host put on the worker is read behind the
                 // stores: a pick or a send that read an earlier word of
-                // them is read here.
-                let added = rule.added(load.on.read());
+                // them is read here, and the live `sent.in_flight` beside it.
+                let on = load.on.read();
+                let in_flight = if rule.terms.in_flight == 0.0 {
+                    0
+                } else {
+                    let live = load.in_flight();
+                    member.last_in_flight = live;
+                    if since.unobservable {
+                        since.last_unobservable_in_flight.store(live, SeqCst);
+                    }
+                    live
+                };
+                let added =
+                    rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_flight as f64]);
+                if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
+                    let new_total = used + added;
+                    let more_room = match prev_parts[at] {
+                        None => true,
+                        Some((prev_used, prev_cap)) => {
+                            let prev_total = prev_used
+                                + rule.weighed_units([
+                                    prev_on.0 as f64,
+                                    prev_on.1 as f64,
+                                    prev_on.2 as f64,
+                                    prev_in_flight as f64,
+                                ]);
+                            cap - new_total > prev_cap - prev_total || new_total < prev_total
+                        }
+                    };
+                    if more_room {
+                        freed_sized_room = true;
+                    }
+                }
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
@@ -1567,12 +2329,18 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            since.restated(was, is);
+            let mut cleared = since.restated(was, is);
             load.restating.fetch_add(1, SeqCst);
             if load.rejudge.swap(false, SeqCst) {
-                since.rejudged();
+                cleared |= since.rejudged();
+            }
+            if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
+                && load_limits.latch.load(SeqCst) & WAITS != 0
+            {
+                reopened_for_waiters = true;
             }
         }
+        reopened_for_waiters
     }
 
     /// Whether the entry holds the object `worker`.
@@ -1587,17 +2355,23 @@ impl Held {
 
     /// Takes the object `worker` in the place of the one held, in the same
     /// pools: its report is read anew.
-    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key) {
+    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key, wake: Option<&InFlightWake>) {
         let old = std::mem::replace(self, Self::of(worker));
         for member in old.of {
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key);
+            self.join(&member.load_limits, member.pool, key, wake);
         }
     }
 
     /// Joins `pool` of `load_limits` where the worker stands in it not
     /// yet: with no send counted since and no part in a load limit.
-    fn join(&mut self, load_limits: &Arc<LoadLimits>, pool: usize, (id, first): Key) {
+    fn join(
+        &mut self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        (id, first): Key,
+        wake: Option<&InFlightWake>,
+    ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
@@ -1608,23 +2382,46 @@ impl Held {
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
+                live_worker: (pool == 0 && load_limits.reads_in_flight())
+                    .then(|| Arc::downgrade(&self.worker)),
+                unsent_in_flight: AtomicI64::new(0),
+                tx_active: AtomicU32::new(0),
+                tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
+            let reads_if = pool == 0 && load_limits.reads_in_flight();
+            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
+            let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
                 pool,
                 worker: (id, first, self.ranks),
                 memberships: AtomicUsize::new(1),
                 load,
+                unobservable,
+                last_unobservable_in_flight: AtomicI64::new(0),
             });
+            let observer = runtime.map(|runtime| {
+                let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
+                    since: Arc::downgrade(&since),
+                    wake: wake.cloned(),
+                });
+                runtime.register_load_observer(obs)
+            });
+            if unobservable {
+                load_limits.unobservable_joined();
+            }
             self.of.push(Member {
                 load_limits: Arc::clone(load_limits),
                 pool,
                 since,
                 parts: load_limits.no_parts(),
+                last_in_flight: 0,
                 warned: 0,
+                unobservable,
+                _observer: observer,
             });
         }
     }
@@ -1662,7 +2459,7 @@ impl Held {
                 if rule.unbound(*cap) {
                     held.2 += 1;
                 } else {
-                    held.0 += used + rule.added(member.since.load.on.read());
+                    held.0 += used + rule.added_on(&member.since.load);
                     held.1 += cap;
                 }
             }
@@ -1806,6 +2603,13 @@ pub(crate) struct Admitted {
     /// Whether a load limit of an admission reads the tokens left to prefill
     /// ([`LoadLimitRule::left`]): said once, where the admission is turned on.
     sized: bool,
+    /// Whether any load limit of an admission reads a `sent.` metric
+    /// ([`LoadLimitRule::reads_sends`]): report-only load limits do not need
+    /// send tracking on the dispatch path.
+    reads_sends: bool,
+    /// Whether any load limit of an admission reads `sent.in_flight`: extra
+    /// guards on a single placement notify admission only when this holds.
+    reads_in_flight: bool,
     /// The workers that a pool ever took of a list ([`Self::staffed`]), by
     /// their ids: a list's workers, or its cut where the admission's
     /// bindings hold their workers to labels. They are the ones a load limit
@@ -1861,6 +2665,9 @@ pub(crate) struct Admitted {
     /// Whether an order of tickets is owed a wake ([`Self::takes_owed`]):
     /// each load limits of the admissions say it here ([`LoadLimits::owe`]).
     owes: Arc<AtomicBool>,
+    /// Wakeup callback handed in by `InProcess` so `WorkerRuntime` load
+    /// observers wake waiting tickets immediately when any live guard drops.
+    in_flight_wake: OnceLock<InFlightWake>,
 }
 
 impl Admitted {
@@ -1881,6 +2688,8 @@ impl Admitted {
             columns: Box::default(),
             untold: Vec::new(),
             sized: false,
+            reads_sends: false,
+            reads_in_flight: false,
             listed: ArcSwap::default(),
             listed_born: AtomicU64::new(0),
             keeps: false,
@@ -1892,7 +2701,14 @@ impl Admitted {
             waits: (AtomicU64::new(u64::MAX), AtomicU64::new(0)),
             turning: Mutex::default(),
             owes: Arc::default(),
+            in_flight_wake: OnceLock::new(),
         }
+    }
+
+    /// Shares the host engine's wakeup callback with `sent.in_flight` member
+    /// observers registered on worker runtimes.
+    pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.in_flight_wake.set(InFlightWake { id, wake });
     }
 
     /// Whether a load limit of an admission reads the tokens left to
@@ -1902,6 +2718,16 @@ impl Admitted {
     /// test for this word where a count of its profile credits a remainder.
     pub(crate) const fn sized(&self) -> bool {
         self.sized
+    }
+
+    /// Whether any load limit of an admission reads a `sent.` metric.
+    pub(crate) const fn reads_sends(&self) -> bool {
+        self.reads_sends
+    }
+
+    /// Whether any load limit of an admission reads `sent.in_flight`.
+    pub(crate) const fn reads_in_flight(&self) -> bool {
+        self.reads_in_flight
     }
 
     /// The number of the last worker a pool took among those it ever took
@@ -2185,6 +3011,8 @@ impl Admitted {
             }
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
+        self.reads_sends |= rules.iter().any(LoadLimitRule::reads_sends);
+        self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
         self.keeps |= hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
@@ -2343,17 +3171,13 @@ impl Admitted {
         Some(load_limits)
     }
 
-    /// A list of `load_limits`' pool `pool` was asked first: its workers, known
-    /// to decisions by the ids beside them, stand in the pool from here
-    /// on, beside those of every other list of the pool that still stands.
-    /// Each is read its report of `loads` and restated, so the request
-    /// that asked first is judged over the pool it reads.
+    /// A list's first request adds its workers and ids beside the pool's
+    /// other standing lists. It sees each worker's latest publication across
+    /// the request, the admission task and the pool.
     ///
-    /// `cut` are the places of the list that stand in the pool, ascending,
-    /// where the admission's bindings hold their workers to labels: the
-    /// workers a decision of theirs can take. No other worker of the list
-    /// is a member, so no report and no send of one moves a load limit. `None`
-    /// is the whole list.
+    /// Only workers matching the binding's labels contribute reports and
+    /// sends. `cut` gives their positions in ascending order, or `None`
+    /// for the whole list.
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -2362,7 +3186,7 @@ impl Admitted {
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
-    ) {
+    ) -> bool {
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2373,7 +3197,7 @@ impl Admitted {
             .iter_mut()
             .find(|known| Arc::ptr_eq(&known.load_limits, load_limits))
         else {
-            return;
+            return false;
         };
         let ranks = workers
             .iter()
@@ -2383,6 +3207,7 @@ impl Admitted {
         let listed = keys.zip(workers.iter());
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
+        let wake = self.in_flight_wake.get();
         for ((_, key), worker) in members {
             let held = held.entry(key).or_insert_with(|| Held::of(worker));
             if !held.holds(worker) {
@@ -2391,23 +3216,58 @@ impl Admitted {
                 // list asked behind its successor holds it only while it
                 // stands: a whole pass gives the entry of a list that fell
                 // the object a standing list names.
-                held.stand_as(worker, key);
+                held.stand_as(worker, key, wake);
             }
-            held.join(load_limits, pool, key);
+            held.join(load_limits, pool, key, wake);
         }
         // The pool's members are listed ahead of the pass that reads their
         // counts of sends: a place over a list that names one of them
         // owes its send from the next number on ([`Self::lists_one`]).
         self.list(keys.iter().map(|(_, (id, _))| *id));
         known.lists[pool].push((Arc::downgrade(workers), keys));
-        self.restated(&mut kept, Update::Join(loads), clock, now);
+        self.restated(&mut kept, Update::Join(loads), clock, now)
     }
 
-    /// A publication updates workers with a new sample or a measurement that expired.
+    /// Rechecks every first-pool `sent.in_flight` member of `load_limits`
+    /// whose worker has no `WorkerRuntime` load observer, serialized under
+    /// `self.kept` with restates through publication of both counts and
+    /// `load_limits.latch` (only called when `load_limits.needs_unobservable_recheck()`
+    /// is true; zero cost for `BasicWorker`s). When a prior unwind marked
+    /// capacity stale (`unobservable_stale != 0`), also rejudges every
+    /// observable member of `load_limits` before clearing the stale generation
+    /// so rolled-back picks on observable workers in mixed pools reopen
+    /// immediately. Returns whether this recheck reopened capacity (cleared an
+    /// overload mark, flushed restored room, recovered from a stale refresh, or
+    /// observed a load drop on a sized pool with waiting tickets).
+    pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
+        #[cfg(test)]
+        run_the_unobservable_recheck_step(self.kept.is_locked());
+        let _kept = self.kept.lock();
+        let stale_gen = load_limits.unobservable_stale_gen();
+        let mut reopened = false;
+        for members in self.senders.load().values() {
+            for since in &**members {
+                if !std::ptr::eq(&*since.load_limits, load_limits) {
+                    continue;
+                }
+                if since.unobservable {
+                    reopened |= since.recheck_unobservable();
+                } else if stale_gen != 0 {
+                    reopened |= since.rejudged();
+                }
+            }
+        }
+        if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
+            reopened = true;
+        }
+        reopened
+    }
+
+    /// A new sample, a withdrawal or an expired measurement changes the count.
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
-        self.restated(&mut kept, Update::Publication, clock, now);
+        let _ = self.restated(&mut kept, Update::Publication, clock, now);
     }
 
     /// The upkeep's pass, once a second: every worker is restated, so a
@@ -2424,7 +3284,7 @@ impl Admitted {
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) {
         {
             let mut kept = self.kept.lock();
-            self.restated(&mut kept, Update::Sweep, clock, now);
+            let _ = self.restated(&mut kept, Update::Sweep, clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
@@ -2547,17 +3407,22 @@ impl Admitted {
         }
     }
 
-    /// A whole pass settles membership first. Otherwise only new reports change a sum.
-    fn restated(&self, kept: &mut Kept, update: Update<'_>, clock: &DecisionClock, now: Instant) {
+    /// A whole pass settles membership first. Other passes apply updates and expiries.
+    /// Returns whether any worker reopened for waiting tickets (including deferred
+    /// guard-release rechecks drained during restate).
+    fn restated(
+        &self,
+        kept: &mut Kept,
+        update: Update<'_>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
         let now_micros = clock.micros(now);
-        let Kept {
-            known,
-            workers,
-            latest,
-        } = kept;
+        let (known, workers) = (&mut kept.known, &mut kept.workers);
+        let latest = kept.latest.as_deref();
         let (whole, given, published) = match update {
-            Update::Join(loads) => (true, loads, latest.as_deref()),
-            Update::Publication => (false, None, latest.as_deref()),
+            Update::Join(loads) => (true, loads, latest),
+            Update::Publication => (false, None, latest),
             Update::Refresh => (false, None, None),
             Update::Sweep => (true, None, None),
         };
@@ -2612,7 +3477,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        held.stand_as(stands, *key);
+                        held.stand_as(stands, *key, self.in_flight_wake.get());
                     }
                 }
                 // A member that leaves is counted by no load limit from
@@ -2644,9 +3509,22 @@ impl Admitted {
             (given, published)
         };
         let mut through = u64::MAX;
+        let mut reopened = false;
+        let stale_gens: Vec<u64> = if whole
+            && known
+                .iter()
+                .any(|k| k.load_limits.unobservable_stale_gen() != 0)
+        {
+            known
+                .iter()
+                .map(|k| k.load_limits.unobservable_stale_gen())
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (key, held) in workers.iter_mut() {
             let new = held.read(given, published, clock, &self.columns);
-            let until = held.refresh_until(
+            let (until, woke) = held.refresh_until(
                 *key,
                 now_micros,
                 self.max_age_micros,
@@ -2654,9 +3532,16 @@ impl Admitted {
                 new || whole,
             );
             through = through.min(until);
+            reopened |= woke;
+        }
+        for (known, stale_gen) in known.iter().zip(stale_gens) {
+            if stale_gen != 0 && known.load_limits.clear_unobservable_stale(stale_gen) {
+                reopened = true;
+            }
         }
         self.latched(known);
         self.valid_through.store(through, Release);
+        reopened | self.takes_owed()
     }
 
     /// Where every restate ends: each load limits' latch is set by the
@@ -2672,33 +3557,67 @@ impl Admitted {
         }
     }
 
-    /// Restates the workers that `went` names and no other: the target of
-    /// a request that an arrival put out, at an end of its placement. A
-    /// single names one worker, and a pair its two.
+    /// Restates the workers that `went` names and no other: a single names one
+    /// worker, and a pair its two.
     ///
-    /// The end of a send moves no worker's load by itself: the send stands
-    /// in its worker's part until that worker is restated, by a report or
-    /// by the upkeep's pass. A request that was put out leaves its room to
-    /// a ticket in the call that ends it. So that call restates the
-    /// request's own workers first, and the ticket takes its turn by
-    /// workers that hold the request no more.
+    /// Called on three paths:
+    /// 1. At the end of a request that an arrival put out, so the waiting
+    ///    ticket sees the vacated worker before taking its turn.
+    /// 2. On a normal guard drop for a listed `sent.in_flight` request, so
+    ///    releasing a guard reopens capacity without waiting for the next
+    ///    report or sweep.
+    /// 3. Via [`Self::restated_of_added`] when an extra guard (2..N) is
+    ///    registered on an already-sent `sent.in_flight` single placement
+    ///    (such as a multi-guard batch), reconciling `worker.load()`
+    ///    idempotently against any intervening load report and waking
+    ///    sized-pool waiters only when an overload bit cleared or a sized pool
+    ///    gained room (never for the added load alone).
     ///
-    /// It takes the restates' lock and lets it go, as a report and the
-    /// upkeep's pass do, ahead of the lock of the file of tickets: none of
-    /// the three holds both. Out of line and cold: no other request runs
-    /// it.
-    #[cold]
+    /// A dropped `Placed::ahead` guard and a single's end need no restate:
+    /// they rejudge the worker's live `sent.in_flight` members at once
+    /// ([`Self::rejudge_in_flight`]).
+    ///
+    /// Takes the restates lock (`self.kept`) and releases it ahead of the
+    /// tickets lock, matching reports and the upkeep pass so none of them hold
+    /// both.
     #[inline(never)]
+    #[must_use]
     pub(crate) fn restated_of(
         &self,
         went: &crate::engine::Target,
         clock: &DecisionClock,
         now: Instant,
-    ) {
+    ) -> bool {
+        self.restated_of_with(went, clock, now, true)
+    }
+
+    /// [`Self::restated_of`] for an added `sent.in_flight` guard: reports a
+    /// waiter wake only where an overload bit cleared or a sized pool gained
+    /// room (completed dispatch credits drained), never for the added load
+    /// alone.
+    #[inline(never)]
+    #[must_use]
+    pub(crate) fn restated_of_added(
+        &self,
+        went: &crate::engine::Target,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
+        self.restated_of_with(went, clock, now, false)
+    }
+
+    fn restated_of_with(
+        &self,
+        went: &crate::engine::Target,
+        clock: &DecisionClock,
+        now: Instant,
+        wake_sized: bool,
+    ) -> bool {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
         let mut kept = self.kept.lock();
         let Kept { known, workers, .. } = &mut *kept;
+        let mut reopened_for_waiters = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
@@ -2710,11 +3629,14 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    held.restate(key, now_micros, self.max_age_micros);
+                    reopened_for_waiters |=
+                        held.restate(key, now_micros, self.max_age_micros, wake_sized);
                 }
             }
         }
         self.latched(known);
+        drop(kept);
+        reopened_for_waiters | self.takes_owed()
     }
 
     /// Counts one send to the rank `rank` of `worker`: its part goes on

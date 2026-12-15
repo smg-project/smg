@@ -260,8 +260,8 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
   The spec's load limits read the newest at the task's next step: the next publication, or the next upkeep.
 
 - The task tells a new snapshot to a spec's load limits first, and keeps it then.
-  Load limits over a list of workers first named between the two read the snapshot before until the next publication.
-  A spec that stands has this window at every publication.
+  When a list joins, admission compares the request's snapshot, the task's publication and the pool's records.
+  It uses each worker's latest publication, including withdrawals.
 
 - An engine whose task was never spawned keeps no snapshot, and reads no report but one its request gives (`RequestMaker::loads`).
 

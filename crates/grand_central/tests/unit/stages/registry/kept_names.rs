@@ -1,10 +1,7 @@
-//! The stage registry's cases of the names the engine keeps for its own
-//! refusals: the list itself and the public test of a name against it,
-//! what the registry takes under such a name, what a document's check
-//! answers for one and for a name near one, and the check's refusal of
-//! a plain factory's build that answers another name than its own. One
-//! case counts how often the lookup asks a plain factory's build its
-//! name, whichever name the build answers.
+//! A host may register an unused name reserved for engine refusals. If a spec names that stage,
+//! validation rejects the name before checking its parameters or calling its factory.
+//! A reserved name absent from the requested kind is unknown, even if another kind has it.
+//! Validation and `refuses_under` match the whole name, including case.
 
 use std::{cell::Cell, sync::atomic::AtomicBool};
 
@@ -16,15 +13,11 @@ thread_local! {
     static ASKED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// `name`, counted as one call of an [`Under`]'s `name` on this thread.
 fn asked(name: &'static str) -> &'static str {
     ASKED.with(|calls| calls.set(calls.get() + 1));
     name
 }
 
-/// A stage of each kind that answers the name it is made with: a host's
-/// stage under whatever name a case tries. Each call of its `name` is
-/// counted on the calling thread ([`ASKED`]).
 #[derive(Debug)]
 struct Under(&'static str);
 
@@ -77,10 +70,7 @@ impl Picker for Under {
     }
 }
 
-/// One of the six ways to register, by its place in the order `filter`,
-/// `filter_with`, `scorer`, `scorer_with`, `picker`, `picker_with`: a
-/// stage that answers `name` is registered under it. Its factory counts
-/// its runs in `built`.
+/// Ways 0 through 5 pair each plain factory (even) with its `_with` counterpart (odd).
 fn by_way(
     way: usize,
     catalog: &mut StageRegistry,
@@ -118,9 +108,7 @@ fn by_way(
     .map(|_| ())
 }
 
-/// The kind of stage the way at `way` registers ([`by_way`]), a document
-/// of one profile that names `name` as a stage of that kind, bare or with
-/// a map written under it, and the path a refusal of that stage names.
+/// `way / 2` must match the stage kind in [`by_way`] so the refusal path names the right entry.
 fn naming(way: usize, name: &str, written: bool) -> (StageKind, PolicySpec, String) {
     let entry = if written {
         format!(r#"{{"{name}":{{"weight":2}}}}"#)
@@ -148,8 +136,6 @@ fn naming(way: usize, name: &str, written: bool) -> (StageKind, PolicySpec, Stri
     }
 }
 
-/// The check's refusal of a document that names a host's stage of `kind`
-/// under `name`, a name the engine keeps, at `path`.
 fn kept_name(path: String, kind: StageKind, name: &str) -> SpecError {
     SpecError::BadStage {
         path,
@@ -159,10 +145,7 @@ fn kept_name(path: String, kind: StageKind, name: &str) -> SpecError {
     }
 }
 
-/// One of the three plain ways to register (`way` 0, 2 or 4: `filter`,
-/// `scorer`, `picker`): a factory registered under `name` whose stage
-/// answers `name` until the switch returned is set, and `later` at each
-/// build while it is.
+/// Use the plain ways (0, 2, 4). Each build answers `later` while the switch is set.
 fn turning(
     way: usize,
     catalog: &mut StageRegistry,
@@ -187,8 +170,6 @@ fn turning(
     turned
 }
 
-/// The check's refusal of a document that names a stage of `kind`
-/// registered under `name` whose build answers `answers`, at `path`.
 fn misnamed(path: String, kind: StageKind, name: &str, answers: &str) -> SpecError {
     SpecError::BadStage {
         path,
@@ -196,11 +177,7 @@ fn misnamed(path: String, kind: StageKind, name: &str, answers: &str) -> SpecErr
     }
 }
 
-/// The registry takes a host's stage under a name the engine refuses
-/// under ([`KEPT`]) as it takes any free name, by each of the six ways:
-/// the name's test stands where a document names the stage. A factory
-/// that takes no parameter runs once at its registration, for its
-/// stage's name.
+/// For a free name, registration builds a plain stage once to check its name.
 #[test]
 fn each_way_to_register_takes_a_name_the_engine_keeps() {
     for name in KEPT {
@@ -221,11 +198,6 @@ fn each_way_to_register_takes_a_name_the_engine_keeps() {
     }
 }
 
-/// A document that names a host's stage under a name the engine keeps is
-/// refused at its check, and at the name the refusal is by the profile,
-/// the stage and why, whichever of the six ways registered the stage and
-/// whatever the document writes under the name. No factory runs for the
-/// stage there. The same table validates a document that does not name it.
 #[test]
 fn a_document_that_names_a_stage_under_a_name_the_engine_keeps_is_refused() {
     let free = spec(r#"{"score":["least-requests"],"pick":"best"}"#);
@@ -256,9 +228,6 @@ fn a_document_that_names_a_stage_under_a_name_the_engine_keeps_is_refused() {
     }
 }
 
-/// A name the engine keeps that no stage of the kind holds is unknown, as
-/// any other name is: under the stock table, and under a table whose one
-/// stage of that name is of another kind.
 #[test]
 fn a_name_the_engine_keeps_that_no_stage_of_the_kind_holds_is_unknown() {
     let refused = |way: usize, catalog: &StageRegistry| {
@@ -277,7 +246,6 @@ fn a_name_the_engine_keeps_that_no_stage_of_the_kind_holds_is_unknown() {
     for way in [0, 2, 4] {
         assert_eq!(refused(way, &stock), unknown(way), "the stock table");
     }
-    // A host's scorer under the name: no filter and no picker bears it.
     let mut scorers = StageRegistry::builtin();
     let built = Arc::new(AtomicUsize::new(0));
     by_way(2, &mut scorers, BINDING, &built).expect("the registry takes the name");
@@ -286,9 +254,6 @@ fn a_name_the_engine_keeps_that_no_stage_of_the_kind_holds_is_unknown() {
     }
 }
 
-/// The check's test of a name is of the whole name: a host's stage under a
-/// name that only begins or ends as one the engine keeps is named by a
-/// document as any other, by each of the six ways to register.
 #[test]
 fn a_name_that_only_resembles_one_the_engine_keeps_is_named_as_any_other() {
     let mut catalog = StageRegistry::builtin();
@@ -312,9 +277,7 @@ fn a_name_that_only_resembles_one_the_engine_keeps_is_named_as_any_other() {
     }
 }
 
-/// The engine declines a request under `binding` where its spec binds no
-/// plan, and a caller answers by that name. A host's picker of that name
-/// is taken by the registry, and a document that names it is refused.
+/// The engine declines under `binding` when the spec binds no plan for the request.
 #[test]
 fn a_document_that_names_a_hosts_picker_under_binding_is_refused() {
     let mut catalog = StageRegistry::builtin();
@@ -333,9 +296,7 @@ fn a_document_that_names_a_hosts_picker_under_binding_is_refused() {
     );
 }
 
-/// The list holds each of the engine's own names once, the two a caller
-/// answers by among them, and none that a stock stage holds: the public
-/// test of a name answers no for each stock stage's.
+/// Callers rely on `BINDING` and `TARGET_WORKER` identifying engine refusals unambiguously.
 #[test]
 fn the_engines_names_are_distinct_and_no_stock_stage_holds_one() {
     let mut sorted = KEPT;
@@ -355,10 +316,6 @@ fn the_engines_names_are_distinct_and_no_stock_stage_holds_one() {
     }
 }
 
-/// The public test of a name answers yes for each name of the list, the
-/// two public ones among them. It reads the name whole and by case: it
-/// answers no for each name in capitals, for a name that only begins as
-/// one, and for one with a space around it.
 #[test]
 fn the_public_test_of_a_name_answers_yes_for_the_lists_names_alone() {
     for name in KEPT {
@@ -380,9 +337,6 @@ fn the_public_test_of_a_name_answers_yes_for_the_lists_names_alone() {
     }
 }
 
-/// The check's test of a name is by case too: a host's stage under a name
-/// that differs from a kept one in a capital alone is named by a document
-/// as any other, by each of the six ways to register.
 #[test]
 fn a_name_that_differs_from_a_kept_one_by_case_is_named_as_any_other() {
     for way in 0..6 {
@@ -395,9 +349,6 @@ fn a_name_that_differs_from_a_kept_one_by_case_is_named_as_any_other() {
     }
 }
 
-/// The refusal names the entry's own place: a host's filter under a kept
-/// name that stands second in its profile's list is refused at that
-/// index.
 #[test]
 fn a_kept_filter_behind_another_is_refused_at_its_own_index() {
     let mut catalog = StageRegistry::builtin();
@@ -414,9 +365,6 @@ fn a_kept_filter_behind_another_is_refused_at_its_own_index() {
     );
 }
 
-/// The name's test stands ahead of the map's: a picker that reads a map,
-/// registered under a kept name and written with `null` under it, is
-/// refused for its name, and its factory runs at no step.
 #[test]
 fn a_kept_picker_that_reads_a_map_is_refused_for_its_name_under_null() {
     let mut catalog = StageRegistry::builtin();
@@ -433,16 +381,7 @@ fn a_kept_picker_that_reads_a_map_is_refused_for_its_name_under_null() {
     assert_eq!(built.load(Ordering::Relaxed), 0, "no factory runs");
 }
 
-/// The check holds a plain factory's every build to the name it is
-/// registered under, as it holds a build from a document's map. A filter,
-/// a scorer or a picker whose factory answers another name at a later
-/// build has its document refused at that validation, by both names:
-/// where the other name is one the engine keeps, where a stock stage of
-/// the kind holds it, where it is free and where it differs from the
-/// stage's own in a capital alone, and whether the document writes the
-/// name bare or a map under it. The engine an earlier validation built
-/// still decides, and the document validates again once the factory
-/// answers its name again.
+/// Every stage built by a plain or map factory must report the registered name.
 #[test]
 fn a_plain_factory_whose_later_build_answers_another_name_is_refused() {
     for way in [0, 2, 4] {
@@ -471,9 +410,6 @@ fn a_plain_factory_whose_later_build_answers_another_name_is_refused() {
     }
 }
 
-/// The refusal of a build that answers another name names the entry's
-/// own place too: a filter and a scorer that stand second in their lists
-/// are refused at that index.
 #[test]
 fn a_build_behind_another_entry_that_answers_another_name_is_refused_at_its_own_index() {
     let mut catalog = StageRegistry::builtin();
@@ -498,9 +434,7 @@ fn a_build_behind_another_entry_that_answers_another_name_is_refused_at_its_own_
     );
 }
 
-/// What a lookup handed on, where that is a stage it built: the calls
-/// counted when the lookup returned, and the name that stage answers the
-/// case, which is one call more.
+/// Read the count before asking the returned stage for its name, which adds another call.
 fn handed_on<T: ?Sized, F>(
     found: Option<Found<T, F>>,
     name: impl FnOnce(&T) -> &'static str,
@@ -511,8 +445,6 @@ fn handed_on<T: ?Sized, F>(
     }
 }
 
-/// The name the build a lookup dropped had answered, where the lookup
-/// dropped one for its name.
 fn dropped_as<T: ?Sized, F>(found: Option<Found<T, F>>) -> Option<&'static str> {
     match found {
         Some(Found::Misnamed(said)) => Some(said),
@@ -520,13 +452,7 @@ fn dropped_as<T: ?Sized, F>(found: Option<Found<T, F>>) -> Option<&'static str> 
     }
 }
 
-/// The lookup asks a plain factory's build its name once, as the
-/// registration did: a filter, a scorer and a picker that count the calls
-/// of their `name` read one call more for each lookup, and one build
-/// more. The stage the lookup hands on answers the case that name and
-/// counts the case's call too: it is a build of that factory, and the
-/// lookup made one. A build that answers another name is asked once as
-/// well, where the lookup drops it.
+/// Even a plain build discarded for a name mismatch gets one `name` call per lookup.
 #[test]
 fn the_lookup_asks_a_plain_factorys_build_its_name_once() {
     for way in [0, 2, 4] {
@@ -545,14 +471,11 @@ fn the_lookup_asks_a_plain_factorys_build_its_name_once() {
                 2 => handed_on(catalog.find_scorer("counted"), Scorer::name),
                 _ => handed_on(catalog.find_picker("counted"), Picker::name),
             };
-            // One call by the lookup, of a stage that answers the name.
             let asked_once = Some((before + 1, "counted"));
             assert_eq!(handed, asked_once, "way {way}: lookup {lookups}");
-            // The case's own call is counted too: the stage is the factory's.
             assert_eq!(calls(), before + 2, "way {way}: the case's call");
             assert_eq!(builds(), 1 + lookups, "way {way}: a build a lookup");
         }
-        // A build that answers another name is asked once too.
         let turned = turning(way, &mut catalog, "turns", "another");
         turned.store(true, Ordering::Relaxed);
         let before = calls();

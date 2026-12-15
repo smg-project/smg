@@ -347,7 +347,7 @@ fn each_sides_number_counts_the_workers_its_gateway_can_be_sent_to() {
 /// its hold and is decided as one that names no worker, whatever its
 /// number. Over prefills that are all over their thresholds the frame is
 /// answered as the same frame is with no number, and that answer names the
-/// prefill with the fewest leases on file. The leases of its pick take the
+/// prefill its profile places on. The leases of its pick take the
 /// frame's sessions, as those of the frame that names none do.
 ///
 /// The one call: `where_no_prefill_is_counted_the_pair_leaves_its_hold`
@@ -369,8 +369,7 @@ fn where_no_prefill_is_counted_the_pair_leaves_its_hold() {
     for key in 1..=6_u64 {
         let unnamed = keyed(pair_frame(1, None), key);
         let (pairs, keyless) = asked(unnamed.clone());
-        let least = pairs.first().map(|&(prefill, _)| prefill);
-        assert_eq!(least, Some(ahead[0]), "key {key}: the fewest leases");
+        assert!(!pairs.is_empty(), "key {key}: a pair");
         assert_eq!(keyless, [false; 2], "key {key}: its leases count for it");
         for number in [0, 1, 7, u32::MAX] {
             let named = asked(naming(unnamed.clone(), number));
@@ -816,12 +815,10 @@ fn a_decode_named_alone_is_counted_behind_the_prefill_the_decision_picks() {
 
 /// Where no decode can be sent to, the decode's number is not read: the
 /// frame is decided as one that names no worker. Over decodes that are all
-/// over their thresholds the binding's rule takes the one with the fewest
-/// leases on file, whatever the number. So is it where no prefill opens
-/// the pair. Here no prefill is available: the pair's default for such a
-/// pool pairs by load, and the frame is answered the prefill with the
-/// fewest leases beside the decode the same frame is answered with no
-/// number.
+/// over their thresholds the decode profile places it, whatever the
+/// number. So is it where no prefill opens the pair: here no prefill is
+/// available, the prefills take their turns, and the frame is answered the
+/// decode the same frame is answered with no number.
 ///
 /// The one call:
 /// `where_no_decode_can_be_sent_to_the_decodes_number_is_not_read` and
@@ -839,26 +836,26 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     };
     let numbers = [0, 1, 9, u32::MAX].map(Some);
 
-    // No decode can be sent to: the decode of the least load, and the
+    // No decode can be sent to: the decode of the unnamed frame, and the
     // prefills take their turns.
     for name in ["d0", "d1"] {
         overload(&objects, name, true);
     }
-    for number in [None].into_iter().chain(numbers) {
-        assert_eq!(asked(number).1, behind[1], "{number:?}: the fewest leases");
+    let decode = asked(None).1;
+    for number in numbers {
+        assert_eq!(asked(number).1, decode, "{number:?}: as with none");
     }
     for name in ["d0", "d1"] {
         overload(&objects, name, false);
     }
 
-    // No prefill opens the pair: the prefill of the least load.
+    // No prefill opens the pair: the prefills take their turns.
     for name in ["p0", "p1"] {
         overload(&objects, name, true);
     }
-    let unnamed = asked(None);
-    assert_eq!(unnamed.0, ahead[0], "the fewest leases");
+    let decode = asked(None).1;
     for number in numbers {
-        assert_eq!(asked(number), unnamed, "{number:?}");
+        assert_eq!(asked(number).1, decode, "{number:?}");
     }
 }
 

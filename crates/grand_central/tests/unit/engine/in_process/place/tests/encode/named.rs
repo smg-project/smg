@@ -291,8 +291,8 @@ fn an_encode_request_whose_number_reaches_no_worker_is_shed_on_that_side() {
 /// Where no prefill is counted there is nobody to name: the request leaves
 /// its hold and is placed as an encode request that names no worker,
 /// whatever its header's text. Over prefills that are all over their
-/// thresholds it goes to the one that holds the fewest requests, with its
-/// item on an encoder, as the same request does with no named worker. The
+/// thresholds it goes where its profile places it, with its item on an
+/// encoder, as the same request does with no named worker. The
 /// header is read all the same, once a call: the count is what finds
 /// nobody. The request is placed as it states its items: one that holds
 /// its decode to images, over decodes that take none, is answered the gap
@@ -316,18 +316,15 @@ fn where_no_prefill_is_counted_an_encode_request_leaves_its_hold() {
         (headers.reads.get(), prefill)
     };
     for number in ["1", "7", "one"] {
-        let read = prefill_of(&[(TARGET, number)]);
-        assert_eq!(
-            read,
-            (1, 0),
-            "names {number}: the prefill of the least load"
-        );
+        let (read, _) = prefill_of(&[(TARGET, number)]);
+        assert_eq!(read, 1, "names {number}: read once");
     }
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         let keyed = (MANUAL_SESSION_HEADER, key);
-        assert_eq!(prefill_of(&[keyed]), (1, 0), "{key}, no named worker");
+        let (read, alone) = prefill_of(&[keyed]);
+        assert_eq!(read, 1, "{key}, no named worker");
         let named = prefill_of(&[keyed, (TARGET, "1")]);
-        assert_eq!(named, (1, 0), "{key}, names 1");
+        assert_eq!(named, (1, alone), "{key}, names 1");
     }
     // The gap a request that holds its decode to images is answered.
     let to_images = EncodeItems {
