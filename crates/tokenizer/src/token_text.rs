@@ -199,9 +199,6 @@ pub(crate) struct TokenTextTable {
     /// whose store end passes `u32::MAX`; empty (0 bytes allocated) for all
     /// ordinary vocabularies.
     overflow: Box<[(usize, usize)]>,
-    /// Whether the vocabulary's decoder is `Metaspace` (which streams through
-    /// [`MetaspaceStream`] without a decode window).
-    metaspace: bool,
 }
 
 /// How a decoder renders one token.
@@ -376,14 +373,7 @@ impl TokenTextTable {
             first,
             text,
             overflow: overflow.into_boxed_slice(),
-            metaspace: matches!(rule, Rule::Metaspace { .. }),
         }))
-    }
-
-    /// Whether this table describes a standalone `Metaspace` decoder.
-    #[inline]
-    pub(crate) fn is_metaspace(&self) -> bool {
-        self.metaspace
     }
 
     /// Reads an oversized entry's slice from [`Self::overflow`] out of line so
@@ -628,22 +618,25 @@ fn pack_later(
     Later::overflow(kind, idx)
 }
 
-/// Per-stream state for a standalone `Metaspace` decoder, over its
-/// [`TokenTextTable`], with no decode window.
+/// Per-stream state for a standalone `WordPiece` or `Metaspace` decoder over
+/// its [`TokenTextTable`], with no decode window.
 ///
-/// Under `Metaspace`, any slice of ids renders as the `first` text of its
-/// first kept token followed by the `later` text of every subsequent kept
-/// token. A stream therefore depends only on whether a kept token has been
-/// seen and on any text held back while the latest non-empty piece ended in
-/// U+FFFD (`pending`, which stays empty and unallocated on vocabularies with
-/// no U+FFFD-ending pieces). On every plain token after the first kept one,
+/// Under both standalone `Metaspace` and standalone `WordPiece` (where
+/// `tokenizers` runs `cleanup` per token before joining, never across token
+/// borders), any slice of ids renders as the `first` text of its first kept
+/// token followed by the `later` text of every subsequent kept token. A stream
+/// therefore depends only on whether a kept token has been seen and on any
+/// text held back while the latest non-empty piece ended in U+FFFD (`pending`,
+/// which stays empty and unallocated on vocabularies with no U+FFFD-ending
+/// pieces). On every plain token after the first kept one,
 /// `entry.flag.wrapping_sub(TEXT_PLAIN) < self.fast_limit` succeeds in one
 /// entry load and appends `later` straight to `out`.
 ///
 /// Returned only from [`crate::traits::Decoder::sequence_decoder`] (used by
 /// [`crate::Sequence`]), not from [`crate::traits::Decoder::incremental_decoder`],
-/// so callers that expect a decode window for context replay keep `main`'s road.
-pub(crate) struct MetaspaceStream {
+/// so callers that expect a decode window for context replay keep the window
+/// path.
+pub(crate) struct TokenTextStream {
     table: Arc<TokenTextTable>,
     /// Held text while the latest non-empty piece ended in U+FFFD (or while a
     /// seed ending in U+FFFD awaits a settling generated token).
@@ -658,7 +651,7 @@ pub(crate) struct MetaspaceStream {
     seed_held: bool,
 }
 
-impl MetaspaceStream {
+impl TokenTextStream {
     pub(crate) fn new(table: Arc<TokenTextTable>, skip_special_tokens: bool) -> Self {
         Self {
             table,
@@ -726,7 +719,7 @@ impl MetaspaceStream {
     }
 }
 
-impl IncrementalDecoder for MetaspaceStream {
+impl IncrementalDecoder for TokenTextStream {
     fn step(&mut self, token_id: TokenIdType) -> Result<String> {
         let mut out = String::new();
         self.step_into(token_id, &mut out)?;
@@ -1388,15 +1381,15 @@ pub(crate) mod tests {
         (steps, tail.into_text())
     }
 
-    /// Every `Later` flag matches the token's kind and `later` text; `is_metaspace`
-    /// separates standalone `Metaspace` from `WordPiece`; `incremental_decoder` stays
-    /// `None` so gateway logprob replay keeps its decode-window context; a
-    /// `CachedTokenizer` hands out its inner tokenizer's stream decoder.
+    /// Every `Later` flag matches the token's kind and `later` text;
+    /// `incremental_decoder` stays `None` for both standalone `Metaspace` and
+    /// standalone `WordPiece` so gateway logprob replay keeps its decode-window
+    /// context; both standalone decoders and their `CachedTokenizer` wrappers
+    /// hand out `sequence_decoder`.
     #[test]
     fn the_packed_later_flags_classify_every_token_kind() {
         let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
         let table = TokenTextTable::build(&hf).expect("table");
-        assert!(table.is_metaspace());
         assert_eq!(table.later[5].flag(), TEXT_PLAIN, "plain marked word");
         assert_eq!(
             table.later[3].flag(),
@@ -1454,7 +1447,6 @@ pub(crate) mod tests {
             assert_eq!(seq.finish().expect("gap finish"), want_tail);
         }
         let wp_table = TokenTextTable::build(&word_piece(true)).expect("wp table");
-        assert!(!wp_table.is_metaspace());
         assert_eq!(wp_table.later[19].flag(), TEXT_ODD, "WordPiece empty ##");
         assert_eq!(wp_table.later[20].flag(), TEXT_ODD, "WordPiece x+U+FFFD");
         assert_eq!(wp_table.later[1].flag(), SPECIAL_PLAIN, "WordPiece [CLS]");
@@ -1470,7 +1462,7 @@ pub(crate) mod tests {
         assert!(Decoder::sequence_decoder(&cached, true).is_some());
         let wp_smg = HuggingFaceTokenizer::from_tokenizer(word_piece(true));
         assert!(Decoder::incremental_decoder(&wp_smg, false).is_none());
-        assert!(Decoder::sequence_decoder(&wp_smg, false).is_none());
+        assert!(Decoder::sequence_decoder(&wp_smg, false).is_some());
     }
 
     /// `Sequence` (direct, wrapped in `CachedTokenizer`, and inside
@@ -1702,7 +1694,7 @@ pub(crate) mod tests {
     }
 
     /// A wrapper that forwards `sequence_decoder` and returns itself from
-    /// `as_any` seeds `MetaspaceStream` identically to the direct tokenizer
+    /// `as_any` seeds `TokenTextStream` identically to the direct tokenizer
     /// and window step, including when the seed renders ending in U+FFFD.
     #[test]
     fn forwarding_wrapper_seeds_metaspace_without_downcasting() {
@@ -1821,7 +1813,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Direct `MetaspaceStream::seed` suppresses seed-held U+FFFD text on an
+    /// Direct `TokenTextStream::seed` suppresses seed-held U+FFFD text on an
     /// immediate `finish_into`, leaves the stream clean afterward, rebuilds
     /// from `ids` alone if called after stepping, clears its guard on a slow
     /// step so a generated held tail still flushes, and keeps `main`'s window
@@ -1921,7 +1913,7 @@ pub(crate) mod tests {
     }
 
     /// The original forward walk over every seed id, kept as the oracle for
-    /// the backward tail read in [`MetaspaceStream::seed`].
+    /// the backward tail read in [`TokenTextStream::seed`].
     fn seed_forward_oracle(
         table: &TokenTextTable,
         skip_special_tokens: bool,
@@ -1956,7 +1948,7 @@ pub(crate) mod tests {
         (seen_kept, pending, fast_limit, seed_held)
     }
 
-    /// The backward tail read in [`MetaspaceStream::seed`] leaves the exact
+    /// The backward tail read in [`TokenTextStream::seed`] leaves the exact
     /// same `(seen_kept, pending, fast_limit, seed_held)` state as the
     /// forward walk over three Metaspace vocabularies (`Always`, `First`,
     /// `Never`) across every piece kind (lone marker whose `first` is empty
@@ -2024,7 +2016,7 @@ pub(crate) mod tests {
 
             let check_seed = |seed: &[u32], skip: bool, check_window: bool| {
                 let want = seed_forward_oracle(&table, skip, seed);
-                let mut stream = MetaspaceStream::new(Arc::clone(&table), skip);
+                let mut stream = TokenTextStream::new(Arc::clone(&table), skip);
                 stream.seed(seed).expect("tail seed");
                 let got = (
                     stream.seen_kept,
@@ -2090,7 +2082,7 @@ pub(crate) mod tests {
     /// A standalone Metaspace vocabulary carrying an oversized plain token, an
     /// oversized U+FFFD-ending token, an oversized special token, and tokens
     /// past the store-offset bound keeps `TokenTextTable` via `overflow` spans:
-    /// direct `MetaspaceStream`, `Sequence`, `StopSequenceDecoder`, `render`,
+    /// direct `TokenTextStream`, `Sequence`, `StopSequenceDecoder`, `render`,
     /// `step_texts`, `ends_in_replacement`, and `skips` match `window_stream`
     /// (seeded and unseeded, kept and skipped specials).
     #[test]
@@ -2119,7 +2111,7 @@ pub(crate) mod tests {
                 Ok(self.table.render(ids, skip))
             }
             fn sequence_decoder(&self, skip: bool) -> Option<Box<dyn IncrementalDecoder>> {
-                Some(Box::new(MetaspaceStream::new(
+                Some(Box::new(TokenTextStream::new(
                     Arc::clone(&self.table),
                     skip,
                 )))
@@ -2231,9 +2223,9 @@ pub(crate) mod tests {
 
                 let (want_steps, want_tail) = window_stream(&*inner, seed, ids, skip);
 
-                // 1. Direct MetaspaceStream (`step_into` + owned `step`).
-                let mut d_into = MetaspaceStream::new(Arc::clone(&table), skip);
-                let mut d_own = MetaspaceStream::new(Arc::clone(&table), skip);
+                // 1. Direct TokenTextStream (`step_into` + owned `step`).
+                let mut d_into = TokenTextStream::new(Arc::clone(&table), skip);
+                let mut d_own = TokenTextStream::new(Arc::clone(&table), skip);
                 if !seed.is_empty() {
                     d_into.seed(seed).expect("seed into");
                     d_own.seed(seed).expect("seed own");
@@ -2302,7 +2294,7 @@ pub(crate) mod tests {
     }
 
     /// A standalone Metaspace WordLevel vocabulary with an unused 16 MiB entry
-    /// keeps `TokenTextTable` and `MetaspaceStream`: streaming `a` followed by
+    /// keeps `TokenTextTable` and `TokenTextStream`: streaming `a` followed by
     /// repeated U+FFFD-ending tokens retains zero window ids (linear holds
     /// instead of quadratic window renders), and the 16 MiB token itself
     /// decodes and streams cleanly.

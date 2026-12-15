@@ -2199,11 +2199,18 @@ fn skipped_special_run_costs_each_token_no_render() {
                 let rendered = rendered_ids() - before;
                 let case = format!("{name} text_first={text_first} stop_matching={stop_matching}");
                 assert_eq!(emitted, tokenizer.decode(&ids, true).unwrap(), "{case}");
-                assert!(
-                    rendered > 0 && rendered <= 8 * ids.len() as u64,
-                    "{case}: the renders read {rendered} ids for {} tokens",
-                    ids.len()
-                );
+                if tokenizer.sequence_decoder(true).is_some() {
+                    assert_eq!(
+                        rendered, 0,
+                        "{case}: direct stream should perform no window renders"
+                    );
+                } else {
+                    assert!(
+                        rendered > 0 && rendered <= 8 * ids.len() as u64,
+                        "{case}: the renders read {rendered} ids for {} tokens",
+                        ids.len()
+                    );
+                }
             }
         }
     }
@@ -2438,11 +2445,18 @@ fn unknown_id_run_costs_each_token_no_render() {
                     "{name} id={unknown} first={text_first} matching={stop_matching} skip={skip}"
                 );
                 assert_eq!(emitted, tokenizer.decode(&ids, skip).unwrap(), "{case}");
-                assert!(
-                    rendered > 0 && rendered <= 8 * ids.len() as u64,
-                    "{case}: the renders read {rendered} ids for {} tokens",
-                    ids.len()
-                );
+                if tokenizer.sequence_decoder(skip).is_some() {
+                    assert_eq!(
+                        rendered, 0,
+                        "{case}: direct stream should perform no window renders"
+                    );
+                } else {
+                    assert!(
+                        rendered > 0 && rendered <= 8 * ids.len() as u64,
+                        "{case}: the renders read {rendered} ids for {} tokens",
+                        ids.len()
+                    );
+                }
             }
         }
     }
@@ -2717,11 +2731,18 @@ fn replacement_token_run_costs_each_token_no_render() {
                 tokenizer.decode(&ids, true).unwrap(),
                 "{case}"
             );
-            assert!(
-                rendered > 0 && rendered <= 8 * ids.len() as u64,
-                "{case}: the renders read {rendered} ids for {} tokens",
-                ids.len()
-            );
+            if tokenizer.sequence_decoder(true).is_some() {
+                assert_eq!(
+                    rendered, 0,
+                    "{case}: direct stream should perform no window renders"
+                );
+            } else {
+                assert!(
+                    rendered > 0 && rendered <= 8 * ids.len() as u64,
+                    "{case}: the renders read {rendered} ids for {} tokens",
+                    ids.len()
+                );
+            }
         }
     }
 }
