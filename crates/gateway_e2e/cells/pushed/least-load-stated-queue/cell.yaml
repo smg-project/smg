@@ -1,0 +1,26 @@
+shows: Under a least-load profile a gRPC worker whose load reports state five waiting requests is passed over for the whole burst.
+
+workers:
+  - name: idle
+    wire: grpc
+  - name: busy
+    wire: grpc
+
+script:
+  # Five waiting prompts of 16,000 tokens: their 80,000 tokens outweigh the
+  # one-word prompts of the burst, which the gateway counts exactly.
+  - state_load: { worker: busy, load: { num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
+  - until:
+      report_read: { worker: busy, waiting: 5 }
+  - send: { as: burst, count: 10 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { idle: 10 }
+  - received: { idle: 10, busy: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 10
