@@ -643,7 +643,7 @@ fn a_decodes_dispatch_on_an_alternate_moves_the_decodes_booking_alone() {
     leases.set_term(1);
     issue_pair(leases, pair(1, p, &[d0, d1], now)).expect("the key is free");
     assert_eq!(booked(&store, &[p, d0, d1]), [1, 1, 0]);
-    // All targets of a pair share one prefill, so changing its index moves no booking.
+    // All targets of a pair share one prefill, so dispatching it at index 1 moves no booking.
     assert!(leases.dispatched(gateway, key, on(Side::Prefill, 1), now));
     assert_eq!(booked(&store, &[p, d0, d1]), [1, 1, 0]);
     assert!(leases.dispatched(gateway, key, on(Side::Decode, 1), now));
