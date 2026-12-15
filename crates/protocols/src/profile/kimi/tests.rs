@@ -470,15 +470,18 @@ fn a_walk_that_outgrows_its_parameters_stops_proving_only_its_cycles() {
     );
 }
 
-/// A finite schema that outgrows what its values buy is served: one with no
-/// reference is not walked, and one with a reference runs on the request's work.
+/// A finite schema that outgrows what its values buy is served: one whose
+/// references close no cycle is not walked, and one with a cycle runs on the
+/// request's work.
 #[test]
 fn a_finite_schema_outgrowing_what_its_values_buy_is_served() {
     let groups = vec![json!({"anyOf": [{}, {}]}); 12];
     let plain = json!({"type": "object", "allOf": groups});
-    let referencing = json!({"type": "object", "allOf": groups[..4],
+    let referencing = json!({"type": "object", "allOf": groups,
                              "properties": {"a": {"$ref": "#/$defs/A"}}, "$defs": {"A": {}}});
-    for schema in [plain, referencing] {
+    let recursive = json!({"type": "object", "allOf": groups[..4],
+                           "properties": {"a": {"$ref": "#"}}});
+    for schema in [plain, referencing, recursive] {
         assert!(read(&schema).stopped, "{schema}");
         let verdict = judge(&schema, &mut WORK_PER_REQUEST.clone());
         assert_eq!(verdict, Verdict::Finite, "{schema}");
@@ -1035,7 +1038,7 @@ fn finite_schemas_are_served_on_the_work_they_need() {
         ),
         (
             "one forced alias many times",
-            json!({"type": "object", "$defs": {"A": {}},
+            json!({"type": "object", "$defs": {"A": {"properties": {"next": {"$ref": "#"}}}},
                    "allOf": vec![json!({"anyOf": [{"$ref": "#/$defs/A"}, false]}); 9_000]}),
         ),
         (
@@ -1060,6 +1063,36 @@ fn finite_schemas_are_served_on_the_work_they_need() {
         .map(|(shape, _)| *shape)
         .collect();
     assert!(refused.is_empty(), "refused: {refused:?}");
+}
+
+/// A miss its kinds do not settle declares nothing optional below it, also
+/// under a property the miss keeps empty.
+#[test]
+fn a_miss_its_kinds_do_not_settle_declares_nothing_below_it() {
+    let boxes = |rules: &[Value]| {
+        json!({"type": "array", "minItems": 2, "maxItems": 2,
+               "items": {"$ref": "#/$defs/Box"},
+               "contains": {"type": "null"}, "maxContains": 1, "allOf": rules,
+               "$defs": {
+                   "NullOrList": {"type": ["null", "array"], "items": {"$ref": "#/$defs/NullOrList"}},
+                   "FlagOrList": {"type": ["boolean", "array"], "minItems": 1,
+                                  "items": {"$ref": "#/$defs/FlagOrList"}},
+                   "Box": {"type": ["null", "object"], "required": ["v"],
+                           "properties": {"v": {"type": "array",
+                                                "items": {"$ref": "#/$defs/NullOrList"}}}}}})
+    };
+    let mut rules = vec![
+        json!({"items": {"properties": {"v": {"items": {"$ref": "#/$defs/FlagOrList"}}}},
+               "contains": {"type": "null"}, "maxContains": 1}),
+    ];
+    let reachable = judge(&boxes(&rules), &mut WORK_PER_REQUEST.clone());
+    assert_eq!(reachable, Verdict::Endless);
+    rules.push(
+        json!({"contains": {"type": "object", "properties": {"v": {"minItems": 1}}},
+               "minContains": 0, "maxContains": 0}),
+    );
+    let kept_empty = judge(&boxes(&rules), &mut WORK_PER_REQUEST.clone());
+    assert_eq!(kept_empty, Verdict::Finite);
 }
 
 /// Each finite alone, two such tools outgrow the request's work together.

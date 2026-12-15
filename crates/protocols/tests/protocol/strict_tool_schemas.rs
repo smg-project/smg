@@ -382,6 +382,14 @@ fn k3_refuses_a_strict_tool_schema_no_finite_value_satisfies() {
 #[test]
 fn k3_serves_strict_tool_schemas_whose_recursion_ends() {
     let link = endless_link();
+    let mut names: serde_json::Map<String, Value> = (0..8)
+        .flat_map(|i| [format!("a{i}"), format!("b{i}")])
+        .map(|name| (name, json!({"type": "string"})))
+        .collect();
+    names.insert("meta".to_owned(), json!({"$ref": "#/$defs/Meta"}));
+    let either_name: Vec<_> = (0..8)
+        .map(|i| json!({"anyOf": [{"required": [format!("a{i}")]}, {"required": [format!("b{i}")]}]}))
+        .collect();
     let finite = [
         (
             "an optional self reference",
@@ -655,6 +663,11 @@ fn k3_serves_strict_tool_schemas_whose_recursion_ends() {
                        "type": "object", "required": ["children"],
                        "properties": {"children": {
                            "type": "array", "items": {"$ref": "#/$defs/Tree"}}}}}}),
+        ),
+        (
+            "choice lists beside a reference that closes no cycle",
+            json!({"type": "object", "properties": names, "allOf": either_name,
+                   "$defs": {"Meta": {"type": "object", "properties": {"note": {"type": "string"}}}}}),
         ),
     ];
     let refused: Vec<&str> = finite

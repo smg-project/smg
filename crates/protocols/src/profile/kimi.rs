@@ -305,15 +305,23 @@ enum Verdict {
     Unchecked,
 }
 
-/// Only a schema with a reference can recurse. Its walk runs on all the work
-/// the request has `left`, and one that runs out refuses its tool, so whether
-/// a request is served depends neither on which work a walk reached first nor
-/// on the order of its tools.
+/// Only a schema whose references close a cycle can recurse. Its walk runs on
+/// all the work the request has `left`, and one that runs out refuses its
+/// tool, so whether a request is served depends neither on which work a walk
+/// reached first nor on the order of its tools.
 fn judge(schema: &Value, left: &mut usize) -> Verdict {
     if !holds_a_reference(schema) {
         return Verdict::Finite;
     }
     let mut graph = SchemaGraph::new(Resources::new(schema));
+    graph.left = *left;
+    let cycle = graph.closes_a_reference_cycle();
+    *left = graph.left;
+    match cycle {
+        Ok(true) => {}
+        Ok(false) => return Verdict::Finite,
+        Err(WorkLimit) => return Verdict::Unchecked,
+    }
     *left -= graph.read(*left);
     match (graph.has_endless_schema(), graph.stopped) {
         (true, _) => Verdict::Endless,
@@ -1684,6 +1692,44 @@ impl<'a> SchemaGraph<'a> {
         Ok(())
     }
 
+    /// Whether schema keywords and references lead from the root back to a
+    /// schema on the way. Without such a cycle every path through the schema
+    /// ends, so no value has to nest without end.
+    fn closes_a_reference_cycle(&mut self) -> WalkResult<bool> {
+        let root = self.root;
+        // Whether every path from a schema has ended.
+        let mut ended = HashMap::from([(from_ref(root), false)]);
+        let mut path = vec![(root, self.subschemas_and_targets(root)?)];
+        while let Some((schema, next)) = path.last_mut() {
+            let Some(child) = next.pop() else {
+                ended.insert(from_ref(*schema), true);
+                path.pop();
+                continue;
+            };
+            match ended.entry(from_ref(child)) {
+                Entry::Occupied(entry) if !*entry.get() => return Ok(true),
+                Entry::Occupied(_) => {}
+                Entry::Vacant(entry) => {
+                    entry.insert(false);
+                    let next = self.subschemas_and_targets(child)?;
+                    path.push((child, next));
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Every schema a value holds, also in ignored siblings, so no edge the
+    /// walk could follow is missed.
+    fn subschemas_and_targets(&mut self, value: &'a Value) -> WalkResult<Vec<&'a Value>> {
+        let (targets, _) = self.reference_and_keywords(value)?;
+        let mut next: Vec<_> = targets.into_iter().flatten().collect();
+        if let Value::Object(schema) = value {
+            self.dialect.push_subschemas(schema, &mut next);
+        }
+        Ok(next)
+    }
+
     /// Only references without sibling constraints share their target's identity.
     /// Each link of a chain ends where the chain does, so it is followed once.
     /// Where a cycle closes depends on its start, so a cycle is not remembered.
@@ -2122,10 +2168,13 @@ impl<'a> SchemaGraph<'a> {
         if self.stopped {
             return gates.first().is_some_and(|gate| gate.outcome().is_none());
         }
-        let mut seen = vec![false; self.nodes.len()];
-        let mut declared = vec![0];
-        while let Some(index) = declared.pop() {
-            if std::mem::replace(&mut seen[index], true) {
+        // Below a miss its kinds do not settle, nothing is declared optional:
+        // the miss may rule out what the node needs as well. A node is read at
+        // most twice, once in each state.
+        let mut seen = vec![[false; 2]; self.nodes.len()];
+        let mut declared = vec![(0, true)];
+        while let Some((index, declares)) = declared.pop() {
+            if seen[index][1] || std::mem::replace(&mut seen[index][usize::from(declares)], true) {
                 continue;
             }
             match gates[index].outcome() {
@@ -2134,9 +2183,10 @@ impl<'a> SchemaGraph<'a> {
                 Some(true) => {}
             }
             let node = &self.nodes[index];
-            declared.extend(&node.needs);
-            if !node.unsettled_miss {
-                declared.extend(&node.optional);
+            let declares = declares && !node.unsettled_miss;
+            declared.extend(node.needs.iter().map(|&id| (id, declares)));
+            if declares {
+                declared.extend(node.optional.iter().map(|&id| (id, true)));
             }
             for (minimum, choices) in &node.alternatives {
                 let possible = choices
@@ -2146,7 +2196,7 @@ impl<'a> SchemaGraph<'a> {
                 let available: u128 = possible.clone().map(|(_, weight)| u128::from(weight)).sum();
                 for (id, weight) in possible {
                     if available - u128::from(weight) < u128::from(*minimum) {
-                        declared.push(id);
+                        declared.push((id, declares));
                     }
                 }
             }
