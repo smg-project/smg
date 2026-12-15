@@ -574,6 +574,85 @@ struct Fixtures {
     cases: Vec<Case>,
 }
 
+/// A V4.1 chat template's effort map, as the checkpoint's revisions write
+/// it, around a budget line in the encoder's spelling.
+fn effort_template(map: &str) -> String {
+    format!(
+        "{{%- if reasoning_effort is not defined or reasoning_effort is none -%}}\
+         {{%- set reasoning_effort = 'high' -%}}{{%- endif -%}}\
+         {{%- set effort_map = {map} -%}}\
+         {{%- if reasoning_effort is string -%}}{{%- set budget = effort_map[reasoning_effort] -%}}\
+         {{%- else -%}}{{%- set budget = reasoning_effort -%}}{{%- endif -%}}\
+         <｜System｜>Reasoning Effort: {{{{ budget }}}} (range 1-100)\n\n\
+         {{%- for m in messages -%}}<｜User｜>{{{{ m.content }}}}{{%- endfor -%}}<｜Assistant｜>"
+    )
+}
+
+/// The budget the V4.1 renderer writes for `reasoning_effort`.
+fn budget_written(tok: &HuggingFaceTokenizer, effort: Value) -> u8 {
+    let kwargs = HashMap::from([("reasoning_effort".to_string(), effort)]);
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        template_kwargs: Some(&kwargs),
+        ..Default::default()
+    };
+    let text = tok
+        .apply_chat_template_with_encoding(&[json!({"role": "user", "content": "q"})], params, None)
+        .expect("the V4.1 renderer renders the conversation")
+        .text;
+    let after = text
+        .split_once("Reasoning Effort: ")
+        .expect("a thinking-mode prompt writes the budget")
+        .1;
+    after[..after.find(' ').expect("the budget ends")]
+        .parse()
+        .expect("a budget")
+}
+
+/// `medium`, which no V4.1 encoder maps, renders the budget the active chat
+/// template writes for it, read again when the template is replaced; every
+/// other name keeps the effort table's budget. A template that writes no
+/// budget, or no template, leaves the table's.
+#[test]
+fn medium_renders_the_budget_the_active_v41_template_writes() {
+    let mut tok = v41_like(&ADDED);
+    assert_eq!(budget_written(&tok, json!("medium")), 62, "no template");
+    tok.set_chat_template(effort_template(
+        r#"{"low": 50, "medium": 75, "high": 75, "max": 100}"#,
+    ))
+    .unwrap();
+    assert_eq!(budget_written(&tok, json!("medium")), 75, "1214's map");
+    tok.set_chat_template(effort_template(r#"{"low": 50, "medium": 9, "high": 75}"#))
+        .unwrap();
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        9,
+        "a one-digit budget"
+    );
+    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Original);
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        9,
+        "under the original table"
+    );
+    assert_eq!(budget_written(&tok, json!("low")), 25);
+    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled);
+    tok.set_chat_template("{%- for m in messages -%}{{ m.content }}{%- endfor -%}".to_string())
+        .unwrap();
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        62,
+        "no budget written"
+    );
+    tok.set_chat_template(effort_template(r#"{"low": 50, "high": 75}"#))
+        .unwrap();
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        62,
+        "no medium in the map"
+    );
+}
+
 /// The effort table a recorded tier map is, by the rule
 /// [`deepseek_v41::EffortTable::detect_from_encoder_source`] applies to
 /// the encoder source: `low` at 25 is the first published table.

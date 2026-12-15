@@ -121,8 +121,9 @@ const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 ///
 /// The first published encoder mapped low/high/xhigh/max to 25/50/75/100.
 /// The refresh that followed maps low/high/max to 50/75/100 and has no
-/// `xhigh`; the chat template the checkpoint ships since carries the same
-/// numbers and a `medium` of its own at 62. A checkpoint directory without
+/// `xhigh`; the chat templates the checkpoint ships since carry the same
+/// numbers and a `medium` of their own, which the tokenizer reads from the
+/// active template. A checkpoint directory without
 /// its encoder (a tokenizer directory streamed from a worker carries none)
 /// gets the rescaled table, the one the checkpoint carries today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -130,8 +131,9 @@ pub enum EffortTable {
     /// low 25, high 50, xhigh 75, max 100; `medium`, which this encoder
     /// has no budget for, renders `high`'s.
     Original,
-    /// low 50, medium 62, high 75, max 100 (the chat template's numbers);
-    /// `xhigh` renders `high`'s budget.
+    /// low 50, medium 62, high 75, max 100; `medium` renders 62 where the
+    /// active chat template writes no budget of its own, and `xhigh` renders
+    /// `high`'s budget.
     #[default]
     Rescaled,
 }

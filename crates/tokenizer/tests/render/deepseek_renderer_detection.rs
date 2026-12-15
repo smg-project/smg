@@ -672,6 +672,32 @@ DEFAULT_REASONING_EFFORT = "high""#;
         )
     }
 
+    /// `medium` renders the budget the checkpoint's own chat template writes
+    /// for it, read when the model directory loads: 75 here, where a directory
+    /// without the template renders the effort table's 62.
+    #[test]
+    fn v41_medium_renders_the_budget_of_the_checkpoints_chat_template() {
+        let kwargs = HashMap::from([("reasoning_effort".to_string(), json!("medium"))]);
+        let (tmp, tok) = write_v41_model_dir(None);
+        fs::write(
+            tmp.path().join("chat_template.jinja"),
+            "{%- set effort_map = {'low': 50, 'medium': 75, 'high': 75, 'max': 100} -%}\
+             {%- set effort = reasoning_effort if reasoning_effort is defined else 'high' -%}\
+             {%- set budget = effort_map[effort] if effort is string else effort -%}\
+             Reasoning Effort: {{ budget }} (range 1-100)\n\n\
+             {%- for m in messages -%}{{ m.content }}{%- endfor -%}",
+        )
+        .unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
+        assert!(out.contains("Reasoning Effort: 75 (range"), "{out}");
+
+        let (_tmp, tok) = write_v41_model_dir(None);
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = render_v41_turn(&tokenizer, Some(&kwargs), None).unwrap();
+        assert!(out.contains("Reasoning Effort: 62 (range"), "{out}");
+    }
+
     #[test]
     fn v41_architecture_selects_the_v41_renderer_with_thinking_on_by_default() {
         let (_tmp, tok) = write_dir(Some(&["DeepseekV41ForCausalLM"]));

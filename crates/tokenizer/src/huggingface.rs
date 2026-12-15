@@ -119,6 +119,9 @@ pub struct HuggingFaceTokenizer {
     /// `deepseek_v31`); resolved with the template and refreshed when the
     /// template is replaced.
     tools_block: bool,
+    /// V4.1's `medium` budget from the active template
+    /// ([`template_medium_budget`]); refreshed when the template is replaced.
+    medium_budget: Option<u8>,
     /// What that renderer answers around a render when it has an encoder of
     /// its own ([`Renderer::profile`]), built once with it.
     profile: Option<RendererProfile>,
@@ -1714,6 +1717,9 @@ impl HuggingFaceTokenizer {
             .and_then(deepseek_v31::Checkpoint::load);
         let tools_block =
             deepseek_v31.is_some() && deepseek_v31::Checkpoint::renders_tools_block(&chat_template);
+        let medium_budget = matches!(renderer, Renderer::DeepseekV41(_))
+            .then(|| template_medium_budget(&chat_template))
+            .flatten();
         let byte_level =
             ByteLevelTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
         let pieces = PieceTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
@@ -1807,6 +1813,7 @@ impl HuggingFaceTokenizer {
             media_handling,
             deepseek_v31,
             tools_block,
+            medium_budget,
             response_template,
             eos_token_ids,
             profile: renderer.profile(),
@@ -2530,6 +2537,7 @@ impl HuggingFaceTokenizer {
             media_handling: Default::default(),
             deepseek_v31: None,
             tools_block: false,
+            medium_budget: None,
             profile: None,
             has_byte_fallback,
             byte_fallback_values,
@@ -3990,7 +3998,8 @@ impl HuggingFaceTokenizer {
                 apply_deepseek_v4(messages, &params).map(|marked| (marked, false))
             }
             Renderer::DeepseekV41(table) => {
-                apply_deepseek_v41(messages, &params, table).map(|marked| (marked, false))
+                apply_deepseek_v41(messages, &params, table, self.medium_budget)
+                    .map(|marked| (marked, false))
             }
         }
     }
@@ -4325,8 +4334,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.template_answers().template_reads(name)
     }
 
-    /// Refresh media handling and the tools block only after a replacement
-    /// template compiles successfully.
+    /// Refresh media handling, the tools block and V4.1's `medium` budget
+    /// only after a replacement template compiles successfully.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
         let glm_renderer = self
             .glm
@@ -4367,6 +4376,9 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             });
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
+        self.medium_budget = matches!(self.renderer, Renderer::DeepseekV41(_))
+            .then(|| template_medium_budget(&self.chat_template))
+            .flatten();
         Ok(())
     }
 }
@@ -4450,6 +4462,44 @@ fn detect_dsv41_effort_table(dir: &Path) -> deepseek_v41::EffortTable {
         Ok(source) => deepseek_v41::EffortTable::detect_from_encoder_source(&source),
         Err(_) => deepseek_v41::EffortTable::Rescaled,
     }
+}
+
+/// The budget `template` writes for `reasoning_effort: "medium"`, found by
+/// rendering it rather than by matching its source: the budget whose render
+/// equals the `medium` render. No V4.1 encoder maps `medium` (DeepSeek's
+/// own refuses it), so the checkpoint's chat template is the one reference
+/// for it, and its revisions differ: 62 in DeepSeek-V4.1-Flash's, 75 in its
+/// 1017 and 1214 releases'. `None` (the effort table's budget stands) when
+/// the template writes no budget, refuses `medium` or is absent.
+fn template_medium_budget(template: &ChatTemplateState) -> Option<u8> {
+    let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+    let render = |effort: serde_json::Value| {
+        let kwargs = HashMap::from([("reasoning_effort".to_string(), effort)]);
+        template
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    ..Default::default()
+                },
+            )
+            .ok()
+    };
+    let medium = render("medium".into())?;
+    let (one, two) = (render(1.into())?, render(2.into())?);
+    // Budgets 1 and 2 differ first where the template writes the budget.
+    let at = one.bytes().zip(two.bytes()).position(|(a, b)| a != b)?;
+    let digits: String = medium
+        .get(at..)?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let budget = digits
+        .parse::<u8>()
+        .ok()
+        .filter(|b| (1..=100).contains(b))?;
+    (render(budget.into())? == medium).then_some(budget)
 }
 
 // ---------------------------------------------------------------------------
@@ -4751,6 +4801,7 @@ fn apply_deepseek_v41(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
+    medium_budget: Option<u8>,
 ) -> Result<String> {
     // `template_kwargs["response_format"]` is deliberately not attached to a
     // message: the engine's Python renderer never renders V4.1's `## Response Format:` block
@@ -4782,6 +4833,13 @@ fn apply_deepseek_v41(
             .transpose()
             .map_err(|e| Error::msg(format!("DeepSeek V4.1 reasoning_effort invalid: {e}")))?
             .flatten()
+            // `medium` is the active template's budget where it writes one.
+            .map(|effort| match (effort, medium_budget) {
+                (deepseek_v41::ReasoningEffort::Medium, Some(budget)) => {
+                    deepseek_v41::ReasoningEffort::Budget(budget)
+                }
+                (effort, _) => effort,
+            })
     };
     // The effort kwarg's opinion on the mode (step 2 above). Only the names
     // advertised through `native_reasoning_effort_values()` switch thinking
