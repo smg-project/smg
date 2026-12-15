@@ -56,11 +56,12 @@ pub(super) const USER: &str = control!("<｜User｜>");
 pub(super) const ASSISTANT: &str = control!("<｜Assistant｜>");
 pub(super) const LATEST_REMINDER: &str = control!("<｜latest_reminder｜>");
 
-/// The grounding tokens of the V4 family. These are the only spellings in
-/// request text that the family's reference library turns into control
-/// tokens: in an assistant message's content or reasoning (a vision model's
-/// earlier answer quotes them), and under V4.1 also in a tool call's
-/// parameters ([`DsmlTags::marks_grounding`]). Every other spelling stays text.
+/// The grounding tokens of the V4 family, the only spellings in request text
+/// that become control tokens: in an assistant message's content or reasoning
+/// (a vision model's earlier answer quotes them), as the family's reference
+/// library states, and under V4.1 also in a tool call's parameters, as
+/// DeepSeek-V4.1-Flash-1214's encoder does ([`DsmlTags::marks_grounding`]).
+/// Every other spelling stays text.
 const GROUNDING_TOKENS: [&str; 8] = [
     "<｜ref｜>",
     "<｜/ref｜>",

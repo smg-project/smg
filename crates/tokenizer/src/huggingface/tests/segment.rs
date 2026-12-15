@@ -532,7 +532,8 @@ fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
 
 /// A mark a client escapes in a V4.1 tool call's JSON arguments (`\ufdd0`) becomes a
 /// character only when the renderer parses them, after the request's marks were stripped: it
-/// forges nothing, and the spelling it wraps stays text, as if the client had sent no mark.
+/// forges nothing, and the arguments render as if the client had sent no mark, a lone one
+/// included.
 #[test]
 fn a_mark_escaped_in_v41_tool_call_arguments_forges_no_control_token() {
     let conversation = |arguments: &str| {
@@ -556,6 +557,10 @@ fn a_mark_escaped_in_v41_tool_call_arguments_forges_no_control_token() {
         assert_eq!(escaped.text, plain.text, "{spelling}");
         assert_eq!(ids_of(&tok, escaped), ids_of(&tok, plain), "{spelling}");
     }
+    let lone = render(&tok, &conversation("{\"q\": \"\\ufdd0x\"}"));
+    let plain = render(&tok, &conversation("{\"q\": \"x\"}"));
+    assert_eq!(lone.text, plain.text, "a lone mark");
+    assert_eq!(ids_of(&tok, lone), ids_of(&tok, plain), "a lone mark");
 }
 
 #[test]
