@@ -27,9 +27,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Merge, MergeTable};
 
-#[cfg(test)]
-mod tests;
-
 /// Bits of a token id in a BMP entry; the rule index takes the rest.
 const ID_BITS: u32 = 22;
 /// Fragment rules the entry's high bits can index; a character whose new
@@ -510,3 +507,6 @@ pub(super) fn code_point(bytes: &[u8], len: usize) -> u32 {
         _ => (b0 & 0x07) << 18 | at(1) << 12 | at(2) << 6 | at(3),
     }
 }
+
+#[cfg(test)]
+mod tests;

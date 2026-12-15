@@ -17,12 +17,14 @@ fn whole_char_by_from_utf8(bytes: &[u8]) -> Option<(u32, usize)> {
     Some((u32::from(c), len))
 }
 
-/// Every sequence of one and two bytes, every three-byte sequence after a
-/// lead of three, and every four-byte sequence after a lead of four whose
-/// last two bytes are at the edges of the continuation range: each decodes
-/// as `str::from_utf8` reads it, so an overlong form, a surrogate, a code
-/// point past U+10FFFF, a lead the bytes after it do not continue and a cut
-/// character are refused, and every character is taken with its length.
+/// Every sequence of one and two bytes and every three-byte sequence after
+/// a lead of three; after each byte from F0 to FF (the leads of four and
+/// the bytes past them), every three continuation bytes, and every second
+/// byte with the last two at ten edge values in and around the
+/// continuation range. Each decodes as `str::from_utf8` reads it, so an
+/// overlong form, a surrogate, a code point past U+10FFFF, a lead the bytes
+/// after it do not continue and a cut character are refused, and every
+/// character is taken with its length.
 #[test]
 fn a_whole_character_is_what_from_utf8_reads() {
     let edges = [0x00u8, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF];
@@ -36,6 +38,15 @@ fn a_whole_character_is_what_from_utf8_reads() {
         checked += 1;
     };
     check(&[]);
+    for a in 0xF0..=0xFFu8 {
+        for b in 0x80..=0xBFu8 {
+            for c in 0x80..=0xBFu8 {
+                for d in 0x80..=0xBFu8 {
+                    check(&[a, b, c, d]);
+                }
+            }
+        }
+    }
     for a in 0..=255u8 {
         check(&[a]);
         for b in 0..=255u8 {
@@ -55,7 +66,11 @@ fn a_whole_character_is_what_from_utf8_reads() {
             }
         }
     }
-    assert!(checked > 1 << 20, "{checked}");
+    assert_eq!(
+        checked,
+        1 + 16 * (1 << 18) + 256 + (1 << 16) + 16 * (1 << 16) + 16 * 256 * 200,
+        "{checked}"
+    );
     // The highest code point, the replacement character, planes 1 to 16.
     for c in [
         '\u{10FFFF}',
