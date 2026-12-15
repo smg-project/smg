@@ -722,6 +722,16 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         &self.target
     }
 
+    /// The engine door, the `(worker, dp_rank)` the handle names and its
+    /// lease's id: where a guard beside it counts toward `sent.in_flight`.
+    /// `None` for a handle over a link alone.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn in_flight_target(&self) -> Option<(&D, (WorkerId, u16), Option<u64>)> {
+        let lease = self.lease().map(|leased| leased.lease.id.0);
+        Some((self.door()?, (self.target.id, self.target.dp_rank), lease))
+    }
+
     /// Whether the target that the handle names is a pair's: it names a
     /// decode beside its prefill.
     #[cfg(feature = "in-process")]

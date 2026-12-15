@@ -104,7 +104,6 @@ profiles.{}.score[].prefix-affinity.proportional
 profiles.{}.score[].prefix-affinity.source = index
 profiles.{}.score[].prefix-affinity.spill.uncached_credit
 profiles.{}.score[].prefix-affinity.temperature
-profiles.{}.score[].resident-work.weight
 profiles.{}.score[].session-affinity
 profiles.{}.score[].session-affinity.weight
 profiles.{}.score[].warmup-slice.blocks
@@ -113,21 +112,17 @@ profiles.{}.score[].warmup-slice.miss_share
 profiles.{}.score[].warmup-slice.secs
 profiles.{}.score[].warmup-slice.share
 profiles.{}.score[].warmup-slice.thin_ratio
-profiles.{}.sent_ttl_ms
 sessions.{}.rule_placed
 sessions.{}.rule_placed = told
 sessions.{}.rule_placed = untold
 sessions.{}.sides
 sessions.{}.sides[] = decode
 sessions.{}.sides[] = prefill
-signals
 signals.{}.across_ranks
 signals.{}.across_ranks = max
 signals.{}.across_ranks = mean
 signals.{}.across_ranks = min
 signals.{}.across_ranks = sum
-signals.{}.max_age_ms
-signals.{}.unit
 tenants.{}.priority
 view.block_size
 view.boundaries

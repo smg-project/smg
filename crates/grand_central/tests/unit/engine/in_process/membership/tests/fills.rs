@@ -1,7 +1,4 @@
-//! The cases of the fill of a model's cells ahead of its requests: under an
-//! engine handed its program's lists, the follow asks the lists of a word's
-//! models and the engine fills their cells, off the path of a request, as
-//! the engine's task runs it.
+//! The engine task fills the program's list cells off the request path.
 
 use std::{
     mem,
@@ -36,12 +33,9 @@ use crate::{
     store::GatewayId,
 };
 
-/// A second model, of workers registered under it.
 const OTHER: &str = "model-b";
 
-/// A program's value of one generation of a model: the list its registry
-/// published and a list the program derived from it, the published one
-/// less its first worker, each with the cell the program keeps beside it.
+/// Each generation pairs the published list and its derived tail with separate cells.
 #[derive(Debug)]
 pub(in crate::engine::in_process) struct Celled {
     all: Arc<[Arc<dyn Worker>]>,
@@ -66,11 +60,8 @@ impl Generation for Celled {
     }
 }
 
-/// A program whose lists live in the worker crate's registry. It keeps the
-/// models it was asked for, in the order asked. `short` makes it lend each
-/// list with two facts, whatever the list's count. `derived` makes it hand
-/// a model's derived list behind its published one. `panics` makes its own
-/// code panic where it is asked for the model.
+/// Registration helpers require a free `url(at)`. `short` lends two facts per list regardless
+/// of length. `derived` adds the tail after the published list. `panics` targets `MODEL`.
 #[derive(Debug)]
 pub(in crate::engine::in_process) struct Program {
     pub(in crate::engine::in_process) registry: Arc<WorkerRegistry<Celled>>,
@@ -82,8 +73,6 @@ pub(in crate::engine::in_process) struct Program {
 }
 
 impl Program {
-    /// A program in whose registry the workers at `url(0)` to
-    /// `url(workers - 1)` stand.
     pub(in crate::engine::in_process) fn of(workers: usize) -> Arc<Self> {
         let program = Self {
             registry: Arc::new(WorkerRegistry::new()),
@@ -99,18 +88,15 @@ impl Program {
         Arc::new(program)
     }
 
-    /// Registers a worker of the model at `url(at)`, which holds none.
     pub(in crate::engine::in_process) fn register(&self, at: usize) {
         self.register_under(at, MODEL);
     }
 
-    /// Registers a worker of `model` at `url(at)`, which holds none.
     fn register_under(&self, at: usize, model: &str) {
         let registered = self.registry.register(ready_worker(&url(at), model));
         registered.expect("a free address");
     }
 
-    /// Registers one worker of both models at `url(at)`, which holds none.
     fn register_both(&self, at: usize) {
         let worker = <BasicWorkerBuilder>::new(url(at))
             .models(vec![ModelCard::new(MODEL), ModelCard::new(OTHER)])
@@ -121,14 +107,12 @@ impl Program {
         registered.expect("a free address");
     }
 
-    /// Removes the worker at `url(at)`.
     fn remove(&self, at: usize) {
         let removed = self.registry.remove_by_url(&url(at));
         removed.expect("the worker was removed");
     }
 
-    /// Replaces the object of the worker at `url(at)` under its id, by one
-    /// that serves `model`.
+    /// The replacement keeps the worker's id even when its model changes.
     fn replace(&self, at: usize, model: &str) {
         let standing = self.registry.get_id_by_url(&url(at));
         let standing = standing.expect("a worker there");
@@ -136,14 +120,11 @@ impl Program {
         assert!(self.registry.replace(&standing, next));
     }
 
-    /// The model's generation as the registry holds it now.
     pub(in crate::engine::in_process) fn published(&self) -> Arc<Celled> {
         let published = self.registry.model_generation(MODEL);
         published.expect("the model has workers")
     }
 
-    /// `lists`' published list, lent with its cell: with no fact, or with
-    /// two where the program lends short.
     fn lent<'a>(&'a self, lists: &'a Celled) -> LentList<'a> {
         let short = self.short.load(Ordering::Relaxed);
         LentList {
@@ -153,7 +134,6 @@ impl Program {
         }
     }
 
-    /// `lists`' derived list, lent as the published one is.
     fn lent_rest<'a>(&'a self, lists: &'a Celled) -> LentList<'a> {
         LentList {
             workers: &lists.rest,
@@ -173,8 +153,7 @@ impl ModelLists for Program {
         self.asked.lock().push(model.to_owned());
         let panics = self.panics.load(Ordering::Relaxed) && model == MODEL;
         assert!(!panics, "the program's own code panics for the model");
-        // The generation is taken out of the registry first: no guard of
-        // the registry stands while a cell is filled.
+        // Release the registry guard before filling any cell.
         let Some(lists) = self.registry.model_generation(model) else {
             return;
         };
@@ -185,7 +164,6 @@ impl ModelLists for Program {
     }
 }
 
-/// A request that lends one list, as a program lends its model's.
 struct Lends<'a>(Request<'a>, LentList<'a>);
 
 impl RequestMaker for Lends<'_> {
@@ -204,8 +182,7 @@ impl LendsLists for Lends<'_> {
     }
 }
 
-/// An engine that keeps what its stages are told, handed `program`'s
-/// registry and its lists, and the follow its task starts at an upkeep.
+/// Start the follow as the task would at upkeep and record what the stages hear.
 fn filling(program: &Arc<Program>) -> (InProcess, Heard, Option<Follow>) {
     let (engine, heard) = hearing(false);
     engine.set_registry(handed(&program.registry));
@@ -215,8 +192,7 @@ fn filling(program: &Arc<Program>) -> (InProcess, Heard, Option<Follow>) {
     (engine, heard, follow)
 }
 
-/// Whether a request over `lists`' list, lent as the program lends it, is
-/// answered at both of the engine's entries for a single request.
+/// Results are in leased, then unleased order. Only faults may replace an answer here.
 pub(in crate::engine::in_process) fn answered(
     engine: &InProcess,
     program: &Program,
@@ -233,26 +209,19 @@ pub(in crate::engine::in_process) fn answered(
     [leased.is_ok(), bare.is_ok()]
 }
 
-/// The follow's start reads the registry whole and fills the cell of each
-/// list that stands, and a word of a registration fills the cell of the
-/// model's newer list: the program is asked for the word's model once, and
-/// the engine makes the list's value there. A request over a list filled
-/// so makes no value: it reads the cell. Lists handed a second time are
-/// ignored: the program handed first is the one asked.
+/// Startup reads the whole registry. Only the first program handed to `set_lists` is asked.
 #[test]
 fn the_start_and_each_word_of_a_registration_fill_a_models_cell_ahead_of_its_requests() {
     let program = Program::of(2);
     let (engine, _heard, mut follow) = filling(&program);
     let later = Program::of(0);
     engine.set_lists(Arc::clone(&later) as Arc<dyn ModelLists>);
-    // Two workers of one model stand: the model is asked for once.
     assert_eq!(program.asked(), [MODEL]);
     assert_eq!(engine.values_made(), 1);
     let standing = program.published();
     assert_eq!(answered(&engine, &program, &standing), [true; 2]);
     assert_eq!(engine.values_made(), 1, "the requests read the cell");
 
-    // A registration publishes the model's next list, with an empty cell.
     program.register(2);
     let newer = program.published();
     assert!(!Arc::ptr_eq(&standing, &newer));
@@ -265,10 +234,7 @@ fn the_start_and_each_word_of_a_registration_fill_a_models_cell_ahead_of_its_req
     assert!(later.asked().is_empty(), "the first hand-over stands");
 }
 
-/// A new document's value of each list that stands is made ahead of the
-/// list's requests too. The follow owes a whole read behind the document,
-/// and that read fills the cells under it: the program is asked for the
-/// model again, and a request over the list then makes no value.
+/// A new document requires another full registry read, even for unchanged lists.
 #[test]
 fn a_new_documents_lists_are_filled_at_the_follows_next_upkeep() {
     let program = Program::of(2);
@@ -288,12 +254,8 @@ fn a_new_documents_lists_are_filled_at_the_follows_next_upkeep() {
     assert_eq!(engine.upkeep_faults(), 0);
 }
 
-/// A removal and a replacement publish the model's list again, and each
-/// word fills the new list's cell. A replacement's two objects serve one
-/// model: it is asked for once. Where the new object serves another model,
-/// both models' lists were published again, and both are asked. The
-/// removal of a model's last worker leaves no list: the program is asked
-/// and hands nothing. A model that no word names is not asked again.
+/// Ask only affected models, once each, including both sides of a model change.
+/// A model losing its last worker is still asked but hands back no list.
 #[test]
 fn a_removal_and_a_replacement_fill_the_cell_of_the_list_they_publish() {
     let program = Program::of(3);
@@ -313,8 +275,6 @@ fn a_removal_and_a_replacement_fill_the_cell_of_the_list_they_publish() {
     assert_eq!(answered(&engine, &program, &lists), [true; 2]);
     assert_eq!(engine.values_made(), 3, "the requests read the cell");
 
-    // The worker at `url(2)` serves the other model from here on: the
-    // model's list lost it, and the other model's list came with it.
     program.replace(2, OTHER);
     engine.follow_so_far(&mut follow);
     assert_eq!(program.asked(), [MODEL, OTHER]);
@@ -327,8 +287,6 @@ fn a_removal_and_a_replacement_fill_the_cell_of_the_list_they_publish() {
     assert!(program.registry.model_generation(MODEL).is_none());
 }
 
-/// A worker that serves two models stands in a list of each: its word asks
-/// both models' lists.
 #[test]
 fn a_word_of_a_worker_of_two_models_asks_both_models_lists() {
     let program = Program::of(1);
@@ -341,11 +299,8 @@ fn a_word_of_a_worker_of_two_models_asks_both_models_lists() {
     assert_eq!(engine.values_made(), 3, "a value a model");
 }
 
-/// Words that stand ready together are heard first, and each of their
-/// models' lists is asked once, behind the last of them, whatever the
-/// order the models came in: a list published and replaced inside the run
-/// is never filled, and a second model's list is filled beside the
-/// first's.
+/// Process all ready words before asking for lists. Fill only the last list for each model,
+/// even if another model's word intervenes.
 #[test]
 fn words_that_stand_ready_together_ask_each_models_lists_once() {
     let program = Program::of(1);
@@ -353,21 +308,17 @@ fn words_that_stand_ready_together_ask_each_models_lists_once() {
     assert_eq!((program.asked().len(), engine.values_made()), (1, 1));
     drop(told(&heard));
 
-    // The model, the other model, the model again.
     program.register(1);
     program.register_under(2, OTHER);
     program.register(3);
     engine.follow_so_far(&mut follow);
     assert_eq!(program.asked(), [MODEL, OTHER], "an ask a model");
     assert_eq!(engine.values_made(), 3, "each model's last list was filled");
-    // Each word was told all the same.
     let joined: Vec<_> = (1..4).map(|at| ("joined", id(at))).collect();
     assert_eq!(told(&heard), joined);
 }
 
-/// The task's upkeep pays what the follow owes with words still standing:
-/// a model that a word heard owes is asked there, and asked again behind
-/// the last word, where the ask reads the cell the upkeep filled.
+/// Upkeep fills the pending model before the last word here. The final ask reuses that value.
 #[test]
 fn the_upkeep_pays_what_is_owed_with_words_still_standing() {
     let program = Program::of(1);
@@ -376,26 +327,21 @@ fn the_upkeep_pays_what_is_owed_with_words_still_standing() {
 
     program.register(1);
     program.register(2);
-    // The first of two words is heard: one still stands, so nothing is
-    // asked behind it.
     let first = follow.as_mut().and_then(Follow::ready).expect("a word");
     engine.heard(follow.as_mut(), first);
     assert!(program.asked().is_empty(), "a word still stands");
     assert_eq!(engine.values_made(), 1);
 
-    // The upkeep pays: the list that stands holds both workers.
     engine.follow_registry(&mut follow);
     assert_eq!(program.asked(), [MODEL]);
     assert_eq!(engine.values_made(), 2);
 
-    // The last word asks the model again, and makes no second value.
     engine.follow_so_far(&mut follow);
     assert_eq!(program.asked(), [MODEL]);
     assert_eq!(engine.values_made(), 2, "the ask read the cell");
 }
 
-/// An engine handed a registry and no lists asks for no model: a word owes
-/// no fill, and each list's first request fills its cell.
+/// Without program lists, words owe no fill and the first request fills the cell.
 #[test]
 fn an_engine_handed_no_lists_fills_no_cell_ahead() {
     let program = Program::of(2);
@@ -403,7 +349,6 @@ fn an_engine_handed_no_lists_fills_no_cell_ahead() {
     engine.set_registry(handed(&program.registry));
     let mut follow = started(&engine).expect("a registry was handed");
     program.register(2);
-    // The word is told with no payment behind it: it owes nothing.
     let word = follow.ready().expect("a word");
     assert!(engine.tells(&mut follow, word));
     assert!(follow.owed.is_empty());
@@ -414,9 +359,8 @@ fn an_engine_handed_no_lists_fills_no_cell_ahead() {
     assert_eq!(engine.values_made(), 1, "the first request filled the cell");
 }
 
-/// Lists a program hands behind the task's first step are taken all the
-/// same: at its next upkeep the follow owes every list that stands a
-/// fill, once, and from then on each word owes its own.
+/// A late handover requires one full fill at the next upkeep. Subsequent words owe fills
+/// for their own models.
 #[test]
 fn lists_handed_behind_the_follows_start_fill_the_standing_lists_at_the_next_upkeep() {
     let program = Program::of(2);
@@ -429,7 +373,6 @@ fn lists_handed_behind_the_follows_start_fill_the_standing_lists_at_the_next_upk
     engine.follow_registry(&mut follow);
     assert_eq!(program.asked(), [MODEL]);
     assert_eq!(engine.values_made(), 1);
-    // Owed once: the next upkeep asks for nothing.
     engine.follow_registry(&mut follow);
     assert!(program.asked().is_empty());
 
@@ -439,22 +382,15 @@ fn lists_handed_behind_the_follows_start_fill_the_standing_lists_at_the_next_upk
     assert_eq!(engine.values_made(), 2);
 }
 
-/// A list lent with facts of another count than its workers is refused
-/// where its value is made. The fill ahead holds the panic and counts it
-/// with the task's faults, and it costs that list's fill alone: the
-/// program's code goes on, and the list it hands next is filled. The
-/// stages are told each join, and the follow owes no whole read. The
-/// refused cell takes no value, so a decision through either entry over
-/// the list lent so is answered a fault and counted with the engine's. The
-/// list lent right is filled at the next word and decided.
+/// A bad facts count causes an upkeep fault without forcing a full reread or losing joins.
+/// The cell stays empty, so either decision entry counts its own fault on the same bad list.
 #[test]
 fn a_fill_refused_for_its_facts_is_held_and_counted_and_costs_the_fill_alone() {
     let program = Program::of(3);
     program.short.store(true, Ordering::Relaxed);
     program.derived.store(true, Ordering::Relaxed);
     let (engine, heard, mut follow) = filling(&program);
-    // Two facts: refused over the three workers published, and right over
-    // the two of the derived list, which is handed behind it.
+    // Two facts fit only the derived list, which must still be filled after the first panic.
     assert_eq!(program.asked(), [MODEL]);
     assert_eq!((engine.upkeep_faults(), engine.values_made()), (1, 1));
     let joined = [("joined", id(0)), ("joined", id(1)), ("joined", id(2))];
@@ -466,15 +402,13 @@ fn a_fill_refused_for_its_facts_is_held_and_counted_and_costs_the_fill_alone() {
     assert_eq!(engine.faults(), 2, "one fault a call");
     assert_eq!(engine.values_made(), 1, "the refused cell took no value");
 
-    // A word's fills are refused too, the four workers' and the derived
-    // three's, and the word is told.
+    // After registration neither list fits the two facts.
     program.register(3);
     engine.follow_so_far(&mut follow);
     assert_eq!((engine.upkeep_faults(), engine.values_made()), (3, 1));
     assert_eq!(told(&heard), [("joined", id(3))]);
     assert!(!follow.as_ref().expect("a follow").unread);
 
-    // Lent right, the lists that stand are filled behind the next word.
     program.short.store(false, Ordering::Relaxed);
     program.register(4);
     engine.follow_so_far(&mut follow);
@@ -484,10 +418,8 @@ fn a_fill_refused_for_its_facts_is_held_and_counted_and_costs_the_fill_alone() {
     assert_eq!((engine.faults(), engine.values_made()), (2, 3));
 }
 
-/// A panic of the program's own code where it is asked for a model's lists
-/// is held and counted with the task's faults, and costs that model's
-/// fills alone: the other model owed with it is asked and filled, and the
-/// stages are told each join.
+/// A panic fetching one model's lists counts as an upkeep fault. Other pending models still
+/// fill and stages hear each join.
 #[test]
 fn a_panic_of_the_programs_own_code_costs_its_models_fills_alone() {
     let program = Program::of(1);
