@@ -25,7 +25,7 @@ use gateway_perf::{
 
 use crate::{
     bars::{self, Bars},
-    scaling::{width, Scaling},
+    scaling::{shown, width, Scaling},
 };
 
 /// The gates this build of the harness carries.
@@ -136,13 +136,6 @@ pub fn parts(id: &str) -> Option<(&str, u32, &str)> {
     let mut words = id.splitn(3, '/');
     let (cell, size, metric) = (words.next()?, words.next()?, words.next()?);
     Some((cell, size.parse().ok()?, metric))
-}
-
-/// A figure as a table prints it: rounded to the table's decimals, a zero with no minus
-/// sign.
-fn shown(value: f64, decimals: usize) -> f64 {
-    let scale = 10_f64.powi(i32::try_from(decimals).unwrap_or(0));
-    (value * scale).round() / scale + 0.0
 }
 
 /// One entry of a table: the base's middle, the head's and the change, a percentage

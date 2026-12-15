@@ -140,3 +140,10 @@ fn a_failed_repeat_leaves_the_ratio_to_the_counted_ones() {
         "RESULT metric=gc_perf.plain.instructions_a_candidate_512_over_64 value=1.1250 unit=ratio"
     );
 }
+
+#[test]
+fn the_page_rounds_a_halfway_count_as_the_other_tables_do() {
+    let head: &[(&str, &[f64])] = &[(SMALL, &[1000.25]), (LARGE, &[8002.0])];
+    let page = Scaling::of(&results(&[], head)).page();
+    assert!(page.contains("| plain | 1,000.3 | 8,002.0 |"), "{page}");
+}

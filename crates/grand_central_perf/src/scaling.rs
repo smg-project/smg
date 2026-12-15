@@ -38,6 +38,13 @@ pub fn width(values: &[f64]) -> Option<f64> {
     Some(largest - smallest)
 }
 
+/// A figure as a table prints it: rounded to the table's decimals, a zero with no minus
+/// sign.
+pub fn shown(value: f64, decimals: usize) -> f64 {
+    let scale = 10_f64.powi(i32::try_from(decimals).unwrap_or(0));
+    (value * scale).round() / scale + 0.0
+}
+
 /// One cell's ratio, and the head's middle instructions a decision at each size.
 struct Ratio {
     cell: String,
@@ -118,8 +125,8 @@ impl Scaling {
                 lines.push(format!(
                     "| {} | {} | {} | {:.4} | {spread} |",
                     row.cell,
-                    thousands(row.small, 1, false),
-                    thousands(row.large, 1, false),
+                    thousands(shown(row.small, 1), 1, false),
+                    thousands(shown(row.large, 1), 1, false),
                     row.value,
                 ));
             }
