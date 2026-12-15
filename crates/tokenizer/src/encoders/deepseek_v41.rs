@@ -1585,6 +1585,14 @@ mod tests {
             ),
             "{out}"
         );
+        // The marks `encode_messages` strips are what make the placeholder a control token.
+        let (flat, controls) = marks::flatten(&render(image, None)).unwrap();
+        let before = "<tool_result>seen\n\n";
+        let at = flat.find(before).unwrap() + before.len();
+        assert!(
+            controls.contains(&(at..at + IMAGE_PLACEHOLDER.len())),
+            "{controls:?} in {flat}"
+        );
         for content in [
             json!("a <｜deepseek_image｜> b"),
             json!([{ "type": "text", "text": "x<｜deepseek_image｜>" }]),

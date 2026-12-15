@@ -3,6 +3,7 @@
 //! wire layout.
 
 use image::{DynamicImage, RgbImage};
+use llm_multimodal::registry::Tokenizer;
 
 mod audio_mel_parity;
 mod decoded_rgb_reference;
@@ -63,4 +64,22 @@ pub(super) fn fnv1a_f32(values: &[f32]) -> String {
         hash = fnv1a_update(hash, &value.to_le_bytes());
     }
     format!("{hash:016x}")
+}
+
+/// A tokenizer that knows no token, for specs that read their ids from the
+/// model config.
+pub(super) struct NoVocabulary;
+
+impl Tokenizer for NoVocabulary {
+    fn token_to_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+
+    fn id_to_token(&self, _id: u32) -> Option<String> {
+        None
+    }
+
+    fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
+        None
+    }
 }

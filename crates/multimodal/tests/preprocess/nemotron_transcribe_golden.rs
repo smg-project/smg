@@ -16,13 +16,15 @@ use llm_multimodal::{
         decode_audio_mono_f32, AudioPreProcessor, DecodedAudio, NemotronTranscribeAudioProcessor,
         NEMOTRON_AUDIO_LENGTH_KEY,
     },
-    registry::{ModelMetadata, ModelRegistry, Tokenizer},
+    registry::{ModelMetadata, ModelRegistry},
     types::{AudioClip, AudioSource, Modality},
     vision::PreProcessorConfig,
     EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+use super::NoVocabulary;
 
 const GOLDEN: &str = include_str!("../fixtures/nemotron_transcribe_native.json");
 
@@ -480,19 +482,6 @@ async fn every_clip_matches_the_native_waveform_oracle() {
     }
 }
 
-struct NoTokenizer;
-impl Tokenizer for NoTokenizer {
-    fn token_to_id(&self, _token: &str) -> Option<u32> {
-        None
-    }
-    fn id_to_token(&self, _id: u32) -> Option<String> {
-        None
-    }
-    fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
-        None
-    }
-}
-
 #[tokio::test]
 async fn native_batches_preserve_every_row_length_order_and_padding() {
     let golden = fixture();
@@ -500,7 +489,7 @@ async fn native_batches_preserve_every_row_length_order_and_padding() {
     let registry = ModelRegistry::new();
     let metadata = ModelMetadata {
         model_id: "native-transcribe",
-        tokenizer: &NoTokenizer,
+        tokenizer: &NoVocabulary,
         config: &config,
     };
     let spec = registry

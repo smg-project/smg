@@ -9,7 +9,7 @@
 //! bits the engine receives. This test reproduces every one of them.
 
 use llm_multimodal::{
-    registry::{ModelMetadata, ModelRegistry, Tokenizer},
+    registry::{ModelMetadata, ModelRegistry},
     types::Modality,
     vision::{
         preprocessor_config::PreProcessorConfig, processor::ModelSpecificValue,
@@ -19,7 +19,7 @@ use llm_multimodal::{
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{fnv1a, make_seeded_image};
+use super::{fnv1a, make_seeded_image, NoVocabulary};
 
 /// SHA-256 of the reference `inference/image_processor.py` the fixtures were
 /// recorded from; a regeneration against a different file fails here.
@@ -86,27 +86,11 @@ fn preprocess_matches_the_reference_fingerprints() {
     assert_reproduces_the_golden(&DeepseekV41Processor::new());
 }
 
-/// A tokenizer that knows no token: the DeepSeek-V4.1 spec reads its ids from
-/// the config.
-struct NoVocabulary;
-
-impl Tokenizer for NoVocabulary {
-    fn token_to_id(&self, _token: &str) -> Option<u32> {
-        None
-    }
-
-    fn id_to_token(&self, _id: u32) -> Option<String> {
-        None
-    }
-
-    fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
-        None
-    }
-}
-
-/// The 1214 checkpoint's processor differs from the golden's reference only in
-/// how `prepare_vl_inputs` tokenizes the prompt, and its config is the same
-/// file, so the processor the registry picks for it reproduces the golden.
+/// The 1214 checkpoint's `inference/image_processor.py` differs from the
+/// golden's reference only in how `prepare_vl_inputs` tokenizes the prompt. The
+/// checkpoint ships no image preprocessor file, so the gateway hands the spec
+/// `PreProcessorConfig::default()`, as this test does, and the processor the
+/// registry picks reproduces the golden.
 #[test]
 fn the_processor_picked_for_v41_flash_1214_matches_the_reference_fingerprints() {
     let config = json!({
