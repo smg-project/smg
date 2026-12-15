@@ -388,14 +388,8 @@ impl SplitSubPatch for SplitShortRows {
         patch_size: usize,
         [red, green, blue]: [&mut [u8]; 3],
     ) {
-        splitter.split_rows_short(
-            sub_patch_rows(raw, width, first, patch_size),
-            width,
-            red,
-            green,
-            blue,
-            patch_size,
-        );
+        debug_assert!(raw.len() >= (first + (patch_size - 1) * width + patch_size) * 3);
+        splitter.split_rows_short(&raw[first * 3..], width, red, green, blue, patch_size);
     }
 }
 
@@ -1594,11 +1588,13 @@ impl QwenVLProcessorBase {
                         let raw = frame.data.as_ref();
                         // The patch's rows lie a frame width apart.
                         let first = (y0 + mh * patch_size) * width + x0 + mw * patch_size;
-                        let end = first + (patch_size - 1) * width + patch_size;
+                        debug_assert!(
+                            raw.len() >= (first + (patch_size - 1) * width + patch_size) * 3
+                        );
                         let at = tp * patch_size * patch_size;
                         let plane = at..at + patch_size * patch_size;
                         splitter.split_rows_short(
-                            &raw[first * 3..end * 3],
+                            &raw[first * 3..],
                             width,
                             &mut red[plane.clone()],
                             &mut green[plane.clone()],
@@ -3807,7 +3803,14 @@ mod layout_tests {
             let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
                 && RgbSplitter::detect().is_vector();
             let steps = if kernels && image == SubPatchSplit::Short {
-                short * patch * if patch > SHORT_RUN { 2 } else { 1 }
+                if patch == 14 {
+                    // Only the final row of each frame's bottom-right sub-patch
+                    // has fewer than 48 bytes left and takes the two 8-pixel steps
+                    // (image bytes: 2 copies, image wire: 1, video: 2 frames = 5).
+                    5 * 2
+                } else {
+                    short * patch * if patch > SHORT_RUN { 2 } else { 1 }
+                }
             } else {
                 // A row of eight to fifteen pixels split a call a row
                 // takes the same steps inside `split`; none here.

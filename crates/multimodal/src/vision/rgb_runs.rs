@@ -376,10 +376,34 @@ pub(crate) mod avx2 {
         );
     }
 
-    /// Each run of eight to fifteen pixels as the eight-pixel steps
-    /// [`split_avx2`] takes for it: one at its start and, past eight pixels,
-    /// one ending at its end, which rewrites the pixels the two share with
-    /// the same bytes.
+    /// Writes the first fourteen bytes of one deinterleaved sixteen-byte plane
+    /// into `dst` as two overlapping eight-byte stores (`0..8` and `6..14`),
+    /// avoiding the three-store (`8 + 4 + 2`) sequence of a fourteen-byte copy.
+    #[inline]
+    fn store14_two8(dst: &mut [u8; 14], src: &[u8; 16]) {
+        dst[..8].copy_from_slice(&src[..8]);
+        dst[6..14].copy_from_slice(&src[6..14]);
+    }
+
+    /// Out-of-line cold fallback for a fourteen-pixel row with fewer than 48
+    /// bytes remaining in `pixels`: kept out of `split_rows_short_avx2` so the
+    /// six eight-pixel shuffle masks do not occupy registers alongside the nine
+    /// sixteen-pixel masks of the hot loop.
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    fn split14_tail(pixels: &[u8], r: &mut [u8; 14], g: &mut [u8; 14], b: &mut [u8; 14]) {
+        split8_at(pixels, r, g, b, 0);
+        split8_at(pixels, r, g, b, 6);
+    }
+
+    /// Each run of eight to fifteen pixels in place on AVX2. A run of fourteen
+    /// (the rows of a 14x14 vision patch) takes one sixteen-pixel
+    /// [`deinterleave16`] step whenever 48 bytes remain from the row's start
+    /// and writes each plane with two overlapping eight-byte stores; only a row
+    /// with fewer than 48 bytes left falls back to the cold two-step
+    /// [`split14_tail`]. Every other run of eight to fifteen keeps the one or
+    /// two eight-pixel steps.
     #[target_feature(enable = "avx2")]
     fn split_rows_short_avx2(
         pixels: &[u8],
@@ -389,6 +413,27 @@ pub(crate) mod avx2 {
         b: &mut [u8],
         run: usize,
     ) {
+        if run == 14 {
+            for (k, ((r, g), b)) in r
+                .as_chunks_mut::<14>()
+                .0
+                .iter_mut()
+                .zip(g.as_chunks_mut::<14>().0)
+                .zip(b.as_chunks_mut::<14>().0)
+                .enumerate()
+            {
+                let at = 3 * k * stride;
+                if let Some(chunk) = pixels[at..].first_chunk::<48>() {
+                    let [rp, gp, bp] = deinterleave16(*chunk);
+                    store14_two8(r, &rp);
+                    store14_two8(g, &gp);
+                    store14_two8(b, &bp);
+                } else {
+                    split14_tail(&pixels[at..at + 42], r, g, b);
+                }
+            }
+            return;
+        }
         for (k, ((r, g), b)) in r
             .chunks_exact_mut(run)
             .zip(g.chunks_exact_mut(run))

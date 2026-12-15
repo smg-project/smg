@@ -829,13 +829,23 @@ fn write_wire_blocks<const SHORT_ROWS: bool>(
             let (red, rest) = planes.split_at_mut(plane);
             let (green, blue) = rest.split_at_mut(plane);
             if run == patch && rows == patch {
-                // The patch's rows lie a content row apart.
+                // The patch's rows lie a content row apart; leaving the rest of
+                // the frame in view on SHORT_ROWS lets the last row of a 14-pixel
+                // patch take the 16-pixel step except at the bottom-right corner.
                 let first = top * content_w + left;
-                let end = first + (patch - 1) * content_w + patch;
-                let source = &rgb[first * 3..end * 3];
+                debug_assert!(rgb.len() >= (first + (patch - 1) * content_w + patch) * 3);
                 if SHORT_ROWS {
-                    splitter.split_rows_short(source, content_w, red, green, blue, patch);
+                    splitter.split_rows_short(
+                        &rgb[first * 3..],
+                        content_w,
+                        red,
+                        green,
+                        blue,
+                        patch,
+                    );
                 } else {
+                    let end = first + (patch - 1) * content_w + patch;
+                    let source = &rgb[first * 3..end * 3];
                     splitter.split_rows(source, content_w, red, green, blue, patch);
                 }
             } else {

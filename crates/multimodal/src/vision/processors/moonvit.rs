@@ -460,10 +460,11 @@ fn write_patch_planes(
         let (green, blue) = rest.split_at_mut(plane);
         let first = row * patch * image_w + left;
         if inside == patch {
-            // The patch's rows lie an image row apart.
-            let end = first + (patch - 1) * image_w + patch;
-            let pixels = &rgb[first * 3..end * 3];
-            splitter.split_rows_short(pixels, image_w, red, green, blue, patch);
+            // The patch's rows lie an image row apart; leaving the rest of the
+            // frame in view lets the last row of a 14-pixel patch take the
+            // 16-pixel step on every patch except the frame's bottom-right one.
+            debug_assert!(rgb.len() >= (first + (patch - 1) * image_w + patch) * 3);
+            splitter.split_rows_short(&rgb[first * 3..], image_w, red, green, blue, patch);
         } else {
             for plane in [&mut *red, &mut *green, &mut *blue] {
                 plane.fill(0);
