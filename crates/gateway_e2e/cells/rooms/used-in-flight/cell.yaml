@@ -1,0 +1,32 @@
+shows: A has-room rule on requests in flight passes over the worker the gateway holds two open requests on, at a room of one.
+
+workers:
+  # One decode pass every 100 ms: a request of 6000 output tokens stays
+  # open past the cell's end.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+
+script:
+  # a's stated load stays idle while it runs, so only the gateway's own
+  # count of open requests fills its room. b's queue makes a the pick.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 3 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 3 }
+  # Each finds a with at most one in flight, which is room.
+  - send:
+      as: held-open
+      count: 2
+      open: true
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send: { as: burst, count: 4 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 4 }
+  - received: { a: 2, b: 4 }

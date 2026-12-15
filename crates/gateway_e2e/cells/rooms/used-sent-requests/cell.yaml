@@ -1,0 +1,23 @@
+shows: A has-room rule on the gateway's count of sends fills the preferred worker's room of two after three sends.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # b's queue makes a the pick while a has room.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 3 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 3 }
+  # a takes the sends that find 0, 1 and 2 sent to it; b the next two.
+  - send: { as: burst, count: 5 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { a: 3, b: 2 }
+  - received: { a: 3, b: 2 }

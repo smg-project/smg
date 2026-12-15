@@ -1,0 +1,11 @@
+# A worker has room while the gateway holds at most one request open on it.
+# Among workers with room, the shorter queue wins.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { candidate.in_flight: 1 }
+          capacity_per_worker: 1
+    score: [{ least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero } }]
+    pick: best

@@ -60,23 +60,6 @@ plugins
 plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
-profiles.{}.filter[] = has-capacity
-profiles.{}.filter[] = has-room
-profiles.{}.filter[].has-room
-profiles.{}.filter[].has-room.capacity_per_worker
-profiles.{}.filter[].has-room.headroom
-profiles.{}.filter[].has-room.used
-profiles.{}.filter[].has-room.used.{candidate.in_flight}
-profiles.{}.filter[].has-room.used.{load.active_kv_permille}
-profiles.{}.filter[].has-room.used.{load.kv_usage_permille}
-profiles.{}.filter[].has-room.used.{load.queued}
-profiles.{}.filter[].has-room.used.{load.resident_tokens}
-profiles.{}.filter[].has-room.used.{load.running}
-profiles.{}.filter[].has-room.used.{load.waiting_uncached_tokens}
-profiles.{}.filter[].has-room.used.{request.max_output_tokens}
-profiles.{}.filter[].has-room.used.{request.prompt_tokens}
-profiles.{}.filter[].has-room.used.{sent.requests}
-profiles.{}.filter[].has-room.used.{sent.tokens}
 profiles.{}.score[] = bucket
 profiles.{}.score[] = consistent-hash
 profiles.{}.score[] = prefix-affinity
