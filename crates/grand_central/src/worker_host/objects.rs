@@ -1144,26 +1144,26 @@ impl<G: Generation> Objects<G> {
         } else {
             rows.iter().map(|row| row.facts.key.as_str()).collect()
         };
-        let replaced = |id: &WorkerId| {
-            let object = self.object_of(*id);
-            object.is_some_and(|object| taken.contains(object.url()))
-        };
-        let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
-        for id in gone {
-            self.end(id);
-        }
-        for row in rows {
-            if self.stands(row) {
-                if self.remade(row) {
-                    self.restate(row);
-                }
-            } else {
-                self.lay(row, old);
+        let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
+        self.registry.batch_membership(rows.len() + gone.len(), || {
+            let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
+
+            for id in gone {
+                self.end(id);
             }
-        }
-        for id in replaced {
-            self.end(id);
-        }
+            for row in rows {
+                if self.stands(row) {
+                    if self.remade(row) {
+                        self.restate(row);
+                    }
+                } else {
+                    self.lay(row, old);
+                }
+            }
+            for id in replaced {
+                self.end(id);
+            }
+        });
     }
 
     /// Whether `row`'s object states the row as it is now: its revision,
