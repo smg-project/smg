@@ -48,10 +48,12 @@ fn bound_by(binding: serde_json::Value) -> AppliedSpec {
     spec.expect("the gateway's check takes the spec")
 }
 
-/// Reads `answer` as a refusal of the spec: its status, its code, no hint
-/// and no retry by the gateway.
+/// Reads `answer` as a refusal of the spec: its status, the code the client
+/// reads in `X-SMG-Error-Code` and the metric label, no hint and no retry by
+/// the gateway.
 fn refused_for_good(answer: &Response, status: StatusCode, code: &str) {
     assert_eq!(answer.status(), status);
+    assert_eq!(answer.headers()[error::HEADER_X_SMG_ERROR_CODE], code);
     assert_eq!(error::extract_error_code_from_response(answer), code);
     assert!(answer.headers().get(RETRY_AFTER).is_none(), "no hint");
     assert!(!is_retryable_response(answer), "no retry");
@@ -139,6 +141,18 @@ async fn routed(binding: serde_json::Value, profile: Option<&str>) -> (Response,
     (answer, hits.load(Ordering::SeqCst))
 }
 
+/// The `error.code` of `answer`'s JSON body.
+async fn body_code(answer: Response) -> String {
+    let bytes = axum::body::to_bytes(answer.into_body(), 100_000)
+        .await
+        .expect("the body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("a JSON body");
+    body["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// A chat of a model the spec binds no plan for is answered 501 at the
 /// route, and no worker sees it.
 #[tokio::test]
@@ -146,6 +160,7 @@ async fn a_routed_request_no_binding_takes_reaches_no_worker() {
     let binding = serde_json::json!({"match": {"model": "other"}, "profile": "p"});
     let (answer, hits) = routed(binding, None).await;
     refused_for_good(&answer, StatusCode::NOT_IMPLEMENTED, NO_PLAN_BOUND_CODE);
+    assert_eq!(body_code(answer).await, NO_PLAN_BOUND_CODE);
     assert_eq!(hits, 0, "no worker saw the request");
 }
 
@@ -156,5 +171,6 @@ async fn a_routed_request_naming_an_unknown_profile_reaches_no_worker() {
     let binding = serde_json::json!({"profile": "p", "override": "allowed"});
     let (answer, hits) = routed(binding, Some("nobody")).await;
     refused_for_good(&answer, StatusCode::BAD_REQUEST, UNKNOWN_PROFILE_CODE);
+    assert_eq!(body_code(answer).await, UNKNOWN_PROFILE_CODE);
     assert_eq!(hits, 0, "no worker saw the request");
 }

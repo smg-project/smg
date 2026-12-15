@@ -94,8 +94,9 @@ fn a_retry_that_tried_every_worker_is_placed_on_one_of_them() {
     assert!(URLS.contains(&placed.as_str()), "{placed}");
 }
 
-/// One request a minute passes: its retry is placed, unjudged by the
-/// limit, and the next request is answered the limit's 429.
+/// One request a minute passes: the next request is answered the limit's
+/// 429, and the first one's retry, asked behind that refusal, is placed
+/// all the same, unjudged by the limit.
 #[test]
 fn a_retry_is_not_refused_by_the_limit_its_first_attempt_passed() {
     let limits = serde_json::json!([
@@ -103,7 +104,6 @@ fn a_retry_is_not_refused_by_the_limit_its_first_attempt_passed() {
     ]);
     let gateway = drawing(Some(limits));
     let first = attempt(&gateway, &[]).expect("the first request passes the limit");
-    attempt(&gateway, &[first.as_str()]).expect("its retry is not judged by the limit");
     let next = attempt(&gateway, &[]).expect_err("the next request is over the limit");
     match *next {
         PlacementFailure::Refused(answer) => {
@@ -111,6 +111,7 @@ fn a_retry_is_not_refused_by_the_limit_its_first_attempt_passed() {
         }
         other => panic!("{other:?}"),
     }
+    attempt(&gateway, &[first.as_str()]).expect("its retry is not judged by the limit");
 }
 
 /// A loopback worker that answers its first request 503 and every later
@@ -137,19 +138,21 @@ async fn failing_once() -> (String, Arc<AtomicUsize>) {
     (format!("http://{address}"), hits)
 }
 
-/// Over two workers that each fail their first request, the route's
-/// second attempt goes to the worker the first did not try, and its third,
-/// every worker tried, is placed all the same.
+/// Over three workers that each fail their first request, the route's
+/// attempts go to each worker once before any again, and the fourth, every
+/// worker tried, is placed all the same. A route that kept only the last
+/// worker tried would send its third attempt back to the first.
 #[tokio::test]
-async fn the_routes_retry_tries_each_worker_before_either_again() {
+async fn the_routes_retry_tries_each_worker_before_any_again() {
     let (first, first_hits) = failing_once().await;
     let (second, second_hits) = failing_once().await;
+    let (third, third_hits) = failing_once().await;
     let config = RouterConfig {
         policy: PolicyConfig::RoundRobin,
-        retry: fast_retry_config(3),
+        retry: fast_retry_config(4),
         ..RouterConfig::default()
     };
-    let registry = http_registry(&[first.as_str(), second.as_str()]);
+    let registry = http_registry(&[first.as_str(), second.as_str(), third.as_str()]);
     let app = app_context_for_tests(config, Arc::new(registry));
     let document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -171,7 +174,7 @@ async fn the_routes_retry_tries_each_worker_before_either_again() {
         .route_chat(None, &caller, Arc::new(chat), MODEL)
         .await;
     assert_eq!(answer.status(), StatusCode::OK);
-    let mut hits = [first_hits, second_hits].map(|hits| hits.load(Ordering::SeqCst));
+    let mut hits = [first_hits, second_hits, third_hits].map(|hits| hits.load(Ordering::SeqCst));
     hits.sort_unstable();
-    assert_eq!(hits, [1, 2], "each worker tried before either again");
+    assert_eq!(hits, [1, 1, 2], "each worker tried before either again");
 }
