@@ -267,133 +267,62 @@ fn validate_thinking(req: &ChatCompletionRequest) -> Result<(), validator::Valid
     Ok(())
 }
 
-/// Only required cycles are protocol errors. Other conflicts stay with the engine.
+/// Only required cycles, and schemas too costly to check for one, are protocol
+/// errors. Other conflicts stay with the engine.
 fn validate_strict_tool_schemas(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
     let root = (None, req.tools.as_deref().unwrap_or_default());
     let messages = req.messages.iter().enumerate();
     let messages = messages.map(|(i, msg)| (Some(i), message_tools(msg)));
-    let mut strict = Vec::new();
+    let mut left = WORK_PER_REQUEST;
     for (message, tools) in std::iter::once(root).chain(messages) {
         for (index, tool) in tools.iter().enumerate() {
             let function = &tool.function;
-            if let (Some(true), Some(parameters)) = (function.strict, &function.parameters) {
-                strict.push((message, index, &function.name, parameters));
-            }
+            let (Some(true), Some(parameters)) = (function.strict, &function.parameters) else {
+                continue;
+            };
+            let reason = match judge(parameters, &mut left) {
+                Verdict::Finite => continue,
+                Verdict::Endless => "a schema it declares recurses without end, so no finite value satisfies it",
+                Verdict::Unchecked => "checking that a finite value satisfies it takes more work than the strict tools of one request may",
+            };
+            let prefix = message.map_or_else(String::new, |i| format!("messages[{i}]."));
+            let field = format!("{prefix}tools[{index}].function.parameters");
+            let name = &function.name;
+            let message = format!("Invalid schema for function '{name}' ({field}): {reason}");
+            return Err(invalid_at(field, "invalid_function_parameters", message));
         }
-    }
-    let parameters: Vec<_> = strict.iter().map(|&(.., parameters)| parameters).collect();
-    let verdicts = endless_schemas(&parameters);
-    let first = strict
-        .into_iter()
-        .zip(verdicts)
-        .find(|&(_, endless)| endless);
-    if let Some(((message, index, name, _), _)) = first {
-        let prefix = message.map_or_else(String::new, |i| format!("messages[{i}]."));
-        let field = format!("{prefix}tools[{index}].function.parameters");
-        let message = format!(
-            "Invalid schema for function '{name}' ({field}): a schema it declares recurses without \
-             end, so no finite value satisfies it"
-        );
-        return Err(invalid_at(field, "invalid_function_parameters", message));
     }
     Ok(())
 }
 
-/// Phase by phase, so no tool's later work spends what another's requirements
-/// need. In each phase only tools with work left share it, in rounds: smallest
-/// remaining demand first, each walk adds an equal share of what is left to its
-/// grant, capped at what its values buy. Equal demands share one cut, so no
-/// verdict depends on the order of tools. A walk its grant stopped holds that
-/// grant and reads the phase again from its start in the next round, so it
-/// stays unchecked only when no round can add to its grant. Each step a walk
-/// runs is charged once, to the request or, when read again, to one more
-/// request's work, where each restart also costs a step so rounds end. A walk
-/// stopped in its first phase keeps nothing, so its restart also pays for
-/// indexing its schema again.
-fn endless_schemas(schemas: &[&Value]) -> Vec<bool> {
-    fn finish(graph: &mut Option<Box<SchemaGraph>>, verdict: &mut Option<bool>) {
-        if let Some(graph) = graph.take_if(|graph| graph.stopped || !graph.has_work(PHASES)) {
-            *verdict = Some(graph.has_endless_schema());
-        }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Finite,
+    Endless,
+    /// The walk ran out of work before it could tell.
+    Unchecked,
+}
+
+/// Only a schema with a reference can recurse. Its walk runs on all the work
+/// the request has `left`, and one that runs out refuses its tool, so whether
+/// a request is served depends neither on which work a walk reached first nor
+/// on the order of its tools.
+fn judge(schema: &Value, left: &mut usize) -> Verdict {
+    let referencing = values_in(schema)
+        .filter_map(Value::as_object)
+        .any(|map| map.keys().any(|key| reference(key)));
+    if !referencing {
+        return Verdict::Finite;
     }
-    let demands: Vec<_> = schemas
-        .iter()
-        .map(|schema| WORK_PER_VALUE * values_in(schema).count())
-        .collect();
-    let mut graphs: Vec<Option<Box<SchemaGraph>>> = schemas.iter().map(|_| None).collect();
-    let mut verdicts = vec![None; schemas.len()];
-    let mut spent = vec![0; schemas.len()];
-    let mut left = WORK_PER_REQUEST;
-    let mut rereads = WORK_PER_REQUEST;
-    for phases in 0..=PHASES {
-        let mut waiting: Vec<_> = (0..schemas.len())
-            .filter(|&at| verdicts[at].is_none())
-            .filter(|&at| {
-                graphs[at]
-                    .as_ref()
-                    .is_none_or(|graph| graph.has_work(phases))
-            })
-            .map(|at| (demands[at] - spent[at], at, 0, 0, 0))
-            .collect();
-        waiting.sort_unstable();
-        while !waiting.is_empty() {
-            let mut cut = Vec::new();
-            let mut count = waiting.len();
-            for equal in waiting.chunk_by(|a, b| (a.0, a.2) == (b.0, b.2)) {
-                let (demand, _, granted, ..) = equal[0];
-                let budget = demand.min(granted + left / count);
-                let reread: usize = equal
-                    .iter()
-                    .map(|&(.., used, indexing)| used + indexing + 1)
-                    .sum();
-                count -= equal.len();
-                if budget == granted || (granted > 0 && reread > rereads) {
-                    for &(_, at, granted, used, _) in equal {
-                        left += granted - used;
-                        let graph = graphs[at].take();
-                        verdicts[at] = Some(graph.is_some_and(|graph| graph.has_endless_schema()));
-                    }
-                    continue;
-                }
-                if granted > 0 {
-                    rereads -= reread;
-                }
-                for &(_, at, granted, ..) in equal {
-                    left += granted;
-                    let start = if budget < demand {
-                        graphs[at].clone()
-                    } else {
-                        None
-                    };
-                    let graph = graphs[at].get_or_insert_with(|| {
-                        Box::new(SchemaGraph::new(Resources::new(schemas[at]).into()))
-                    });
-                    let used = graph.read(phases, budget);
-                    if budget < demand && graph.stopped && !graph.has_endless_schema() {
-                        let indexing = if start.is_none() {
-                            graph.resources.indexing
-                        } else {
-                            0
-                        };
-                        graphs[at] = start;
-                        left -= budget;
-                        cut.push((demand, at, budget, used, indexing));
-                    } else {
-                        spent[at] += used;
-                        left -= used;
-                        finish(&mut graphs[at], &mut verdicts[at]);
-                    }
-                }
-            }
-            waiting = cut;
-        }
+    let mut graph = SchemaGraph::new(Resources::new(schema));
+    *left -= graph.read(*left);
+    match (graph.has_endless_schema(), graph.stopped) {
+        (true, _) => Verdict::Endless,
+        (false, true) => Verdict::Unchecked,
+        (false, false) => Verdict::Finite,
     }
-    verdicts
-        .into_iter()
-        .map(|endless| endless == Some(true))
-        .collect()
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -482,24 +411,26 @@ fn annotation(key: &str) -> bool {
         || matches!(key, "deprecated" | "readOnly" | "writeOnly")
 }
 
-fn reference_or_annotation(key: &str) -> bool {
-    matches!(key, "$ref" | "$dynamicRef" | "$recursiveRef") || annotation(key)
+fn reference(key: &str) -> bool {
+    matches!(key, "$ref" | "$dynamicRef" | "$recursiveRef")
 }
 
-/// Shared schemas can otherwise be expanded once for every combination of branches.
-const WORK_PER_VALUE: usize = 32;
-/// Padding raises a schema's own budget, so this bounds a request's time and memory.
+fn reference_or_annotation(key: &str) -> bool {
+    reference(key) || annotation(key)
+}
+
+/// Bounds a request's time and memory: its strict schemas share this work.
 const WORK_PER_REQUEST: usize = 1 << 18;
 const BYTES_PER_STEP: usize = 64;
 
 /// Intersect all constraints on one value before expanding its container kind.
 /// Unsupported assertions may hide a cycle but cannot prove one.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct SchemaGraph<'a> {
     root: &'a Value,
     local_bases: HashMap<&'a str, bool>,
     dialect: Dialect,
-    resources: Rc<Resources<'a>>,
+    resources: Resources<'a>,
     ids: HashMap<IdKey, usize>,
     property_names: IndexSet<&'a str>,
     property_ids: HashMap<*const str, usize>,
@@ -518,14 +449,11 @@ struct SchemaGraph<'a> {
 }
 
 /// Where a root's schemas, embedded resources and anchors sit, and its base
-/// URI. Clones of a walk share it.
+/// URI.
 #[derive(Default)]
 struct Resources<'a> {
     root: &'a Value,
     root_id: Option<Url>,
-    /// Steps building it took: one per value and keyword read, one per 64 bytes
-    /// of a URI or anchor read.
-    indexing: usize,
     dialect: Dialect,
     anchors: IndexMap<&'a str, Option<&'a Value>>,
     schema_objects: HashSet<*const Value>,
@@ -537,25 +465,21 @@ impl<'a> Resources<'a> {
     /// to the engine without losing the rest of the root resource.
     fn new(root: &'a Value) -> Self {
         let dialect = Dialect::declared(root);
-        let declared = root.get("$schema").and_then(Value::as_str);
         let id = root.as_object().and_then(|map| dialect.resource_id(map));
         let mut resources = Self {
             root,
             root_id: id.and_then(|uri| Url::parse(without_empty_fragment(uri)).ok()),
-            indexing: (declared.map_or(0, str::len) + id.map_or(0, str::len)) / BYTES_PER_STEP,
             dialect,
             ..Self::default()
         };
         let modern = !dialect.ignores_ref_siblings();
         let mut pending = vec![root];
         while let Some(value) = pending.pop() {
-            resources.indexing += 1;
             let Value::Object(schema) = value else {
                 continue;
             };
             if !std::ptr::eq(value, root) && dialect.resource_id(schema).is_some() {
                 for nested in values_in(value) {
-                    resources.indexing += 1;
                     if nested.is_object() {
                         resources.embedded.insert(from_ref(nested));
                     }
@@ -563,7 +487,6 @@ impl<'a> Resources<'a> {
                 continue;
             }
             resources.schema_objects.insert(from_ref(value));
-            resources.indexing += schema.len();
             // A pointer can still reach a resource inside an ignored sibling.
             let (prefix, items) = dialect.array_schemas(schema);
             pending.extend(prefix.iter().chain(items));
@@ -572,7 +495,6 @@ impl<'a> Resources<'a> {
                     "$dynamicAnchor" if dialect != Dialect::Draft2020 => {}
                     "$anchor" | "$dynamicAnchor" if modern => {
                         if let Some(name) = child.as_str() {
-                            resources.indexing += name.len() / BYTES_PER_STEP;
                             let entry = resources.anchors.entry(name);
                             entry.and_modify(|slot| *slot = None).or_insert(Some(value));
                         }
@@ -759,7 +681,7 @@ fn joins(schema: &Keywords) -> impl Iterator<Item = (Join, &[Value])> {
 }
 
 impl<'a> SchemaGraph<'a> {
-    fn new(resources: Rc<Resources<'a>>) -> Self {
+    fn new(resources: Resources<'a>) -> Self {
         let (root, dialect) = (resources.root, resources.dialect);
         Self {
             root,
@@ -769,33 +691,21 @@ impl<'a> SchemaGraph<'a> {
         }
     }
 
-    /// Reads what the first `phases` phases queue on `budget` more steps and
-    /// returns the steps spent. A walk that ran out stays stopped.
-    fn read(&mut self, phases: usize, budget: usize) -> usize {
-        if self.stopped {
-            return 0;
-        }
+    /// Reads the schema, phase by phase, on `budget` steps and returns the
+    /// steps spent.
+    fn read(&mut self, budget: usize) -> usize {
         self.left = budget;
-        self.stopped = self.read_nodes(phases).is_err();
+        self.stopped = self.read_nodes().is_err();
         budget - self.left
     }
 
-    /// The first `phases` phases hold queued work, read once funded.
-    fn has_work(&self, phases: usize) -> bool {
-        self.deferred[..phases]
-            .iter()
-            .any(|queue| !queue.is_empty())
-    }
-
-    fn read_nodes(&mut self, phases: usize) -> WalkResult {
-        if self.nodes.is_empty() {
-            self.id(&[self.root], ANY, &[])?;
-        }
+    fn read_nodes(&mut self) -> WalkResult {
+        self.id(&[self.root], ANY, &[])?;
         loop {
             while let Some(next) = self.required.pop_front() {
                 self.read_node(next)?;
             }
-            let mut queued = self.deferred[..phases].iter_mut();
+            let mut queued = self.deferred.iter_mut();
             let Some(task) = queued.find_map(VecDeque::pop_front) else {
                 return Ok(());
             };
@@ -941,14 +851,15 @@ impl<'a> SchemaGraph<'a> {
     }
 
     /// A list the value already meets asks nothing more, and one with no branch
-    /// or a single branch of the value's kinds is no choice: it is recorded
-    /// now. The lists left are choices.
+    /// or a single branch of the value's kinds is no choice: the single
+    /// branches are needed together, by one child. The lists left are choices.
     fn record_forced_branches(
         &mut self,
         node: &NodeToRead<'a>,
         lists: Vec<Rc<Branches<'a>>>,
     ) -> WalkResult<Vec<Rc<Branches<'a>>>> {
         let mut choices = Vec::with_capacity(lists.len());
+        let mut forced = node.schemas.clone();
         for list in lists {
             self.spend(node.schemas.len())?;
             if node
@@ -970,14 +881,13 @@ impl<'a> SchemaGraph<'a> {
             }
             match fitting.as_slice() {
                 [] => self.nodes[node.index].impossible = true,
-                &[branch] => {
-                    let mut schemas = node.schemas.clone();
-                    schemas.push(branch);
-                    let child = self.id(&schemas, node.named, &node.excluded)?;
-                    self.nodes[node.index].needs.push(child);
-                }
+                &[branch] => forced.push(branch),
                 _ => choices.push(list),
             }
+        }
+        if forced.len() > node.schemas.len() {
+            let child = self.id(&forced, node.named, &node.excluded)?;
+            self.nodes[node.index].needs.push(child);
         }
         Ok(choices)
     }
@@ -2145,7 +2055,7 @@ impl<'a> SchemaGraph<'a> {
             }
         }
         // A partial set of optional declarations would depend on key order.
-        if self.stopped || self.has_work(PHASES) {
+        if self.stopped {
             return gates.first().is_some_and(|gate| gate.outcome().is_none());
         }
         let mut seen = vec![false; self.nodes.len()];

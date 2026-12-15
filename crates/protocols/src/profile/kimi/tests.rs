@@ -2,11 +2,15 @@ use serde_json::json;
 
 use super::*;
 
-/// Reads a schema as the only strict tool of its request.
+/// Steps per value of a schema a test walk runs on, so a walk that expands
+/// shared schemas for every combination of branches runs out.
+const WORK_PER_VALUE: usize = 32;
+
+/// Reads a schema on what its values buy, at most the request's work.
 fn read(schema: &Value) -> SchemaGraph<'_> {
     let demand = WORK_PER_VALUE * values_in(schema).count();
-    let mut graph = SchemaGraph::new(Resources::new(schema).into());
-    graph.read(PHASES, demand.min(WORK_PER_REQUEST));
+    let mut graph = SchemaGraph::new(Resources::new(schema));
+    graph.read(demand.min(WORK_PER_REQUEST));
     graph
 }
 
@@ -295,8 +299,8 @@ fn a_reference_costs_its_length() {
         let schema = json!({"type": "object", "required": ["next"],
                             "properties": {"next": {"$ref": format!("#/$defs/{name}")}},
                             "$defs": {(name): {"$ref": "#"}}});
-        let mut graph = SchemaGraph::new(Resources::new(&schema).into());
-        let used = graph.read(PHASES, WORK_PER_REQUEST);
+        let mut graph = SchemaGraph::new(Resources::new(&schema));
+        let used = graph.read(WORK_PER_REQUEST);
         assert!(graph.has_endless_schema());
         used
     };
@@ -439,7 +443,7 @@ fn kind_intersection_and_shared_type_lists_fit_the_work_budget() {
 
 /// Each of 3,000 positions would have to read all 3,000 `items` schemas.
 #[test]
-fn a_walk_that_outgrows_its_parameters_stops_and_serves_them() {
+fn a_walk_that_outgrows_its_parameters_stops_proving_only_its_cycles() {
     const MANY: usize = 3_000;
     let schema = json!({
         "type": "array", "minItems": MANY, "prefixItems": vec![json!({}); MANY],
@@ -459,6 +463,44 @@ fn a_walk_that_outgrows_its_parameters_stops_and_serves_them() {
     assert!(graph.has_endless_schema());
     let plain = json!({"type": "object", "properties": {"a": {"type": "string"}}});
     assert!(!read(&plain).stopped);
+    let verdicts = [&schema, &cycle, &plain].map(|tool| judge(tool, &mut WORK_PER_REQUEST.clone()));
+    assert_eq!(
+        verdicts,
+        [Verdict::Finite, Verdict::Endless, Verdict::Finite]
+    );
+}
+
+/// A finite schema that outgrows what its values buy is served: one with no
+/// reference is not walked, and one with a reference runs on the request's work.
+#[test]
+fn a_finite_schema_outgrowing_what_its_values_buy_is_served() {
+    let groups = vec![json!({"anyOf": [{}, {}]}); 12];
+    let plain = json!({"type": "object", "allOf": groups});
+    let referencing = json!({"type": "object", "allOf": groups[..4],
+                             "properties": {"a": {"$ref": "#/$defs/A"}}, "$defs": {"A": {}}});
+    for schema in [plain, referencing] {
+        assert!(read(&schema).stopped, "{schema}");
+        let verdict = judge(&schema, &mut WORK_PER_REQUEST.clone());
+        assert_eq!(verdict, Verdict::Finite, "{schema}");
+    }
+}
+
+/// Lists with one possible branch each are needed together, not subset by subset.
+#[test]
+fn single_branch_lists_are_needed_by_one_child() {
+    let forced = vec![json!({"anyOf": [{}, false]}); 20];
+    for (schema, endless) in [
+        (json!({"type": "object", "allOf": forced}), false),
+        (
+            json!({"type": "object", "minProperties": 1, "properties": {"next": {"$ref": "#"}},
+                   "additionalProperties": false, "allOf": forced}),
+            true,
+        ),
+    ] {
+        let graph = read(&schema);
+        assert!(!graph.stopped, "{schema}");
+        assert_eq!(graph.has_endless_schema(), endless, "{schema}");
+    }
 }
 
 /// An annotation on a reference does not change its target's constraints.
@@ -630,7 +672,7 @@ fn a_mandatory_cycle_is_found_beside_costly_work() {
                    "additionalProperties": {"$ref": "#"}}),
         ),
     ] {
-        if endless_schemas(&[&schema]) != [true] {
+        if judge(&schema, &mut WORK_PER_REQUEST.clone()) != Verdict::Endless {
             served.push(shape);
         }
     }
@@ -662,7 +704,7 @@ fn a_position_every_placement_holds_declares_its_schema() {
             one_null(json!({"contains": {"const": null}, "maxContains": 1})),
         ),
     ] {
-        if endless_schemas(&[&schema]) != [true] {
+        if judge(&schema, &mut WORK_PER_REQUEST.clone()) != Verdict::Endless {
             served.push(shape);
         }
     }
@@ -703,10 +745,10 @@ fn a_ruled_out_empty_container_needs_one_entry() {
     }
 }
 
-/// Every tool's requirements are read before any tool's optional work, and work
-/// a tool leaves unspent passes to the others, also to one its share cut short.
+/// A cycle is refused in any order of tools, also beside tools that spend the
+/// request's work, and a tool the work cannot check is refused as unchecked.
 #[test]
-fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
+fn a_request_is_refused_alike_in_any_order_of_its_tools() {
     let heavy = json!({"type": "object", "allOf": vec![json!({}); 43_689]});
     let idle = json!({"type": "object", "examples": vec![json!({}); 4_096]});
     let fields: Map<String, Value> = (0..32).map(|i| (format!("p{i}"), json!({}))).collect();
@@ -735,7 +777,10 @@ fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
     let needs_wide_either = json!({"type": "object", "required": ["x"],
                                    "properties": {"x": wide_either},
                                    "allOf": vec![json!({}); 22_000]});
+    let mut seven = vec![cycle(6_000); 6];
+    seven.push(json!({"type": "object", "examples": vec![json!({}); 7_000]}));
     for (others, cycle) in [
+        (seven, cycle(6_000)),
         (vec![heavy], cycle(0)),
         (vec![idle], cycle(22_000)),
         (vec![optional], cycle(42_500)),
@@ -761,45 +806,25 @@ fn a_tool_is_judged_alike_before_and_after_one_that_spends_the_work() {
                 "model": "kimi-k3", "tools": tools,
                 "messages": [{"role": "user", "content": "hi"}]}))
             .unwrap();
-            let field = format!("tools[{at}].function.parameters");
-            let Err(error) = validate_strict_tool_schemas(&request) else {
-                panic!("served the cycle at {field}");
-            };
-            assert_eq!(error.params["field"], field.as_str(), "{cycle}");
+            assert!(
+                validate_strict_tool_schemas(&request).is_err(),
+                "served the cycle at tools[{at}]"
+            );
         }
     }
 }
 
-/// A walk no round could fund again is judged by its proven cycles alone.
+/// A walk that runs out declares nothing, so a finite schema is refused unchecked.
 #[test]
-fn an_abandoned_reread_declares_nothing() {
+fn a_walk_that_runs_out_declares_nothing() {
     let item = json!({"type": "object", "minProperties": 1, "properties": {"x": {"$ref": "#/items"}},
                       "allOf": [{"additionalProperties": false}]});
     let finite = json!({"type": "array", "contains": {"type": "null"}, "minContains": 0,
                         "maxContains": 1, "items": item, "allOf": vec![json!({}); 43_685]});
-    assert_eq!(endless_schemas(&[&finite]), [false]);
-}
-
-/// A first-phase restart pays again for each value, keyword, URI and anchor it indexes.
-#[test]
-fn indexing_costs_each_value_keyword_uri_and_anchor() {
-    let long = "a".repeat(100 * BYTES_PER_STEP);
-    let keywords: Map<String, Value> = (0..4_096).map(|i| (format!("k{i}"), json!(0))).collect();
-    let cases = [
-        (json!({}), 1),
-        (json!({"allOf": vec![json!({}); 4_096]}), 4_098),
-        (Value::Object(keywords), 4_097),
-        (json!({"$id": format!("urn:{long}")}), 102),
-        (json!({"$schema": format!("urn:{long}")}), 102),
-        (json!({"$anchor": long}), 102),
-        (
-            json!({"$defs": {"a": {"$id": "urn:a", "allOf": [{}, {}]}}}),
-            8,
-        ),
-    ];
-    for (schema, steps) in cases {
-        assert_eq!(Resources::new(&schema).indexing, steps, "{schema}");
-    }
+    assert_eq!(
+        judge(&finite, &mut WORK_PER_REQUEST.clone()),
+        Verdict::Unchecked
+    );
 }
 
 /// Each match clause alone bounds the tail before any clauses combine: its
