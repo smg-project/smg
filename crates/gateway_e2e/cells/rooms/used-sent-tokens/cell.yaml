@@ -1,7 +1,9 @@
 shows: A has-room rule on the tokens the gateway sent passes over the worker that took one prompt of 1000 tokens.
 
 workers:
+  # a serves its own context length: the label `x-pin` requests are held to.
   - name: a
+    args: [--context-length, "65536"]
   - name: b
 
 script:
@@ -12,8 +14,8 @@ script:
       report_read: { worker: a, running: 0, waiting: 0 }
   - until:
       report_read: { worker: b, running: 0, waiting: 3 }
-  # a has sent nothing, so it takes the long prompt, which fills its room.
-  - send: { as: long, prompt_tokens: 1000 }
+  # The long prompt, held to a, fills a's room.
+  - send: { as: long, prompt_tokens: 1000, headers: { x-pin: a } }
   # Three prompts of one word stay well under b's room of 400.
   - send: { as: short, count: 3 }
 

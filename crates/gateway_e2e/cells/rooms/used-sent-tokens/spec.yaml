@@ -2,7 +2,11 @@
 # since its last load report. A report sampled 192 s after a send ends it,
 # so no report ends a send within the cell. Among workers with room, the
 # shorter queue wins.
+# A request with the header x-pin: a is held to a.
 apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
 profiles:
   default:
     filter:
@@ -12,3 +16,9 @@ profiles:
     score: [{ least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero } }]
     pick: best
     sent_report_delay_ms: 192000
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*" }
+    profile: default

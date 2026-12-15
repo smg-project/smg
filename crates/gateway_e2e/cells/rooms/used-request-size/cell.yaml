@@ -16,7 +16,7 @@ script:
   - send:
       as: short
       body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
-  # 800 prompt tokens, with no output limit, do not.
+  # 800 prompt tokens, with the harness chat's output limit of 4, do not.
   - send: { as: long-prompt, prompt_tokens: 800 }
   # Nor do 600 output tokens behind a prompt of one word.
   - send:

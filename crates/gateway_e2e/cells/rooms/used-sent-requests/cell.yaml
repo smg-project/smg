@@ -1,7 +1,9 @@
 shows: A has-room rule on the gateway's count of sends fills the preferred worker's room of two after three sends.
 
 workers:
+  # a serves its own context length: the label `x-pin` requests are held to.
   - name: a
+    args: [--context-length, "65536"]
   - name: b
 
 script:
@@ -12,12 +14,23 @@ script:
       report_read: { worker: a, running: 0, waiting: 0 }
   - until:
       report_read: { worker: b, running: 0, waiting: 3 }
-  # a takes the sends that find 0, 1 and 2 sent to it; b the next two.
-  - send: { as: burst, count: 5 }
+  # The first send is held to a. a takes the next two, which find 1 and 2
+  # sent to it, and b the two after.
+  - send: { as: first, headers: { x-pin: a } }
+  - send: { as: fill, count: 2 }
+  - send: { as: spill, count: 2 }
 
 expect:
   - answers:
-      of: burst
+      of: first
       status: 200
-      worker: { a: 3, b: 2 }
+      worker: { a: 1 }
+  - answers:
+      of: fill
+      status: 200
+      worker: { a: 2 }
+  - answers:
+      of: spill
+      status: 200
+      worker: { b: 2 }
   - received: { a: 3, b: 2 }

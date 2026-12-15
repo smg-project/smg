@@ -1,6 +1,10 @@
 # A worker has room while the gateway holds at most one request open on it.
 # Among workers with room, the shorter queue wins.
+# A request with the header x-pin: a is held to a.
 apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
 profiles:
   default:
     filter:
@@ -9,3 +13,9 @@ profiles:
           capacity_per_worker: 1
     score: [{ least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero } }]
     pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*" }
+    profile: default

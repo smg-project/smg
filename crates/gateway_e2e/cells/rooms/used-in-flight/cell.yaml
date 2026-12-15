@@ -4,7 +4,7 @@ workers:
   # One decode pass every 100 ms: a request of 6000 output tokens stays
   # open past the cell's end.
   - name: a
-    args: [--engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
   - name: b
 
 script:
@@ -16,11 +16,12 @@ script:
       report_read: { worker: a, running: 0, waiting: 0 }
   - until:
       report_read: { worker: b, running: 0, waiting: 3 }
-  # Each finds a with at most one in flight, which is room.
+  # Both are held to a, by the label its context length gives it.
   - send:
       as: held-open
       count: 2
       open: true
+      headers: { x-pin: a }
       body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
   - send: { as: burst, count: 4 }
 
