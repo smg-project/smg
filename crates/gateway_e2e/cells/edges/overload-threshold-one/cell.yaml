@@ -1,0 +1,27 @@
+shows: At a waiting threshold of one, a worker with one request waiting is overloaded and passed over, and one with none takes its turn.
+
+gateway:
+  # The least threshold: compared at or above, one waiting request vetoes.
+  args: [--worker-overload-waiting-requests, "1"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 1 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - until:
+      report_read: { worker: b, waiting: 0 }
+  - send: { as: one-waiting, count: 4 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - send: { as: none-waiting, count: 4 }
+
+expect:
+  - answers: { of: one-waiting, status: 200, worker: { b: 4 } }
+  - answers: { of: none-waiting, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - received: { a: 2, b: 6 }
