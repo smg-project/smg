@@ -790,10 +790,16 @@ def test_a_comment_only_pull_request_skips_the_lanes_on_gpu_runners_alone(
 
 def test_every_script_with_a_shebang_is_executable() -> None:
     """The pre-commit hook `check-shebang-scripts-are-executable` fails the job otherwise."""
-    scripts = sorted(SCRIPT.parent.glob("*.py")) + sorted(SCRIPT.parent.glob("*.sh"))
-    unmarked = [
-        path.name
-        for path in scripts
-        if path.read_bytes().startswith(b"#!") and not os.access(path, os.X_OK)
-    ]
+    root = SCRIPT.parents[1].parent
+    listing = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-s", "-z", "--", "scripts"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    unmarked = []
+    for entry in filter(None, listing.split(b"\0")):
+        info, _, name = entry.partition(b"\t")
+        path = root / name.decode()
+        if info.startswith(b"100644") and path.read_bytes().startswith(b"#!"):
+            unmarked.append(name.decode())
     assert unmarked == []
