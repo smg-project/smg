@@ -5363,3 +5363,304 @@ async fn pinned_worker_normalizes_width_and_fresh_pushes_supersede_obsolete_poll
         Some(2)
     );
 }
+
+/// Incomplete zero-capacity polls, missing/placeholder pushes, racing splices,
+/// partial floor polls, untrusted poll rows, pre-push rank swaps, and malformed
+/// DP labels must all fail closed.
+#[tokio::test]
+async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
+    let (registry, monitor) = build_monitor();
+
+    // 1. Zero-capacity 1/1 poll and missing/placeholder pushes preserve an
+    // undeclared worker's positive pushed floor until an authoritative shrink.
+    let w_zcap = grpc_worker("grpc://zcap-floor:9000", None);
+    registry.register(Arc::clone(&w_zcap)).unwrap();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&w_zcap, 0, &pushed(1).dp_rank_count(2), t0);
+    monitor.flush_pushed();
+    polled_at(
+        &monitor,
+        &w_zcap,
+        t0 + Duration::from_secs(1),
+        poll_response(&[(0, 0)], 1, false),
+    );
+    let r = published_report(&monitor, w_zcap.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert!(r.dp_rank_count_unverified);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // Missing (`None`) and placeholder (`Some(0)`) pushes also preserve floor 2.
+    monitor.apply_pushed_load(&w_zcap, 0, &pushed(1), t0 + Duration::from_secs(2));
+    monitor.flush_pushed();
+    let r = published_report(&monitor, w_zcap.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    monitor.apply_pushed_load(
+        &w_zcap,
+        0,
+        &pushed(1).dp_rank_count(0),
+        t0 + Duration::from_secs(3),
+    );
+    monitor.flush_pushed();
+    let r = published_report(&monitor, w_zcap.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // An explicitly unverified 1/1 poll with absolute token capacity must also
+    // preserve the pushed floor of 2 (never clearing floor on untrusted/truncated polls).
+    polled_at(
+        &monitor,
+        &w_zcap,
+        t0 + Duration::from_secs(4),
+        poll_response(&[(0, 1000)], 1, true),
+    );
+    let r = published_report(&monitor, w_zcap.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert!(r.dp_rank_count_unverified);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // A verified complete profiled 1/1 poll authoritatively shrinks and verifies as Some(1).
+    polled_at(
+        &monitor,
+        &w_zcap,
+        t0 + Duration::from_secs(5),
+        poll_response(&[(0, 1000)], 1, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w_zcap.url()).verified_dp_rank_count(),
+        Some(1)
+    );
+
+    // 2a. Racing rank-0 push must not mask an attested [2]/2 membership
+    // contradiction against retained [0, 1]; refreshing rank 0 alone cannot
+    // re-certify stale rank 1.
+    let w_race = grpc_worker("grpc://race-contradiction:9000", None);
+    registry.register(Arc::clone(&w_race)).unwrap();
+    let t_r0 = Instant::now();
+    monitor.apply_pushed_load(&w_race, 0, &pushed(1).dp_rank_count(2), t_r0);
+    monitor.apply_pushed_load(&w_race, 1, &pushed(1).dp_rank_count(2), t_r0);
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_race.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    let t_poll = t_r0 + Duration::from_secs(1);
+    monitor.apply_pushed_load(
+        &w_race,
+        0,
+        &pushed(2).dp_rank_count(2),
+        t_poll + Duration::from_millis(50),
+    );
+    polled_at(
+        &monitor,
+        &w_race,
+        t_poll,
+        poll_response(&[(2, 1000)], 2, false),
+    );
+    monitor.apply_pushed_load(
+        &w_race,
+        0,
+        &pushed(3).dp_rank_count(2),
+        t_poll + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_race.url()).verified_dp_rank_count(),
+        None,
+        "stale rank 1 must stay unverified after racing [2]/2 contradiction"
+    );
+
+    // 2b. Racing push sampled before an empty 0/0 poll must not hide the
+    // retraction barrier.
+    let w_retract = grpc_worker("grpc://race-retract:9000", None);
+    registry.register(Arc::clone(&w_retract)).unwrap();
+    let t_ret0 = Instant::now();
+    monitor.apply_pushed_load(&w_retract, 0, &pushed(1).dp_rank_count(1), t_ret0);
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_retract.url()).verified_dp_rank_count(),
+        Some(1)
+    );
+    let t_ret_poll = t_ret0 + Duration::from_secs(1);
+    let pre_retract_push = PushedRecord {
+        age: Duration::from_secs(1),
+        dp_rank_count: Some(1),
+        ..pushed(2)
+    };
+    monitor.apply_pushed_load(
+        &w_retract,
+        0,
+        &pre_retract_push,
+        t_ret_poll + Duration::from_millis(10),
+    );
+    polled_at(
+        &monitor,
+        &w_retract,
+        t_ret_poll,
+        poll_response(&[], 0, false),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_retract.url()).verified_dp_rank_count(),
+        None,
+        "spliced pre-poll push must not suppress an empty 0/0 retraction barrier"
+    );
+
+    // 3. Verified 2/2 poll at t1 followed by partial attested 1/4 poll at t2:
+    // a width-1 push sampled between t1 + margin and t2 must not discard floor 4.
+    let w_partial = grpc_worker("grpc://partial-floor-ts:9000", None);
+    registry.register(Arc::clone(&w_partial)).unwrap();
+    let t1 = Instant::now();
+    monitor.apply_polled_load(
+        w_partial.url(),
+        &poll_response(&[(0, 1000), (1, 1000)], 2, false),
+        t1,
+    );
+    let t2 = t1 + PUSHED_ONE_WAY_MARGIN * 6;
+    monitor.apply_polled_load(w_partial.url(), &poll_response(&[(0, 1000)], 4, false), t2);
+    // Sampled past t1 + margin, but before t2.
+    let mid_push = PushedRecord {
+        age: PUSHED_ONE_WAY_MARGIN * 2,
+        dp_rank_count: Some(1),
+        ..pushed(1)
+    };
+    monitor.apply_pushed_load(&w_partial, 0, &mid_push, t2);
+    monitor.flush_pushed();
+    let r = published_report(&monitor, w_partial.url());
+    assert_eq!(r.dp_rank_count, 4);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // A genuinely post-t2 push past margin does supersede cleanly.
+    let post_t2 = t2 + PUSHED_ONE_WAY_MARGIN * 4;
+    monitor.apply_pushed_load(&w_partial, 0, &pushed(2).dp_rank_count(1), post_t2);
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_partial.url()).verified_dp_rank_count(),
+        Some(1)
+    );
+
+    // 4. Explicitly untrusted full poll on declared DP=2 maps rows to Unverified
+    // so a legacy rank-0 push alone cannot certify an untrusted rank-1 row.
+    let w_untrusted = grpc_worker("grpc://untrusted-poll-dp2:9000", Some(2));
+    registry.register(Arc::clone(&w_untrusted)).unwrap();
+    let t_u0 = Instant::now();
+    monitor.apply_pushed_load(&w_untrusted, 0, &pushed(1), t_u0);
+    monitor.apply_pushed_load(&w_untrusted, 1, &pushed(1), t_u0);
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_untrusted.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    polled_at(
+        &monitor,
+        &w_untrusted,
+        t_u0 + Duration::from_secs(1),
+        poll_response(&[(0, 1000), (1, 0)], 2, true),
+    );
+    monitor.apply_pushed_load(&w_untrusted, 0, &pushed(2), t_u0 + Duration::from_secs(2));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_untrusted.url()).verified_dp_rank_count(),
+        None,
+        "legacy rank-0 push must not certify an untrusted poll row on rank 1"
+    );
+    monitor.apply_pushed_load(&w_untrusted, 1, &pushed(2), t_u0 + Duration::from_secs(2));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_untrusted.url()).verified_dp_rank_count(),
+        Some(2),
+        "refreshing both ranks with trustworthy legacy pushes re-certifies DP=2"
+    );
+
+    // 5. Same-width pre-push membership swap ([0]/1 -> [1]/1) sets a barrier
+    // before any PushedFile exists so a delayed rank-0 push stays unverified.
+    let w_pre = grpc_worker("grpc://prepush-swap:9000", None);
+    registry.register(Arc::clone(&w_pre)).unwrap();
+    let t_p1 = Instant::now();
+    let t_p2 = t_p1 + Duration::from_secs(1);
+    polled_at(
+        &monitor,
+        &w_pre,
+        t_p1,
+        poll_response(&[(0, 1000)], 1, false),
+    );
+    polled_at(
+        &monitor,
+        &w_pre,
+        t_p2,
+        poll_response(&[(1, 1000)], 1, false),
+    );
+    let delayed_r0 = PushedRecord {
+        age: Duration::from_secs(2),
+        dp_rank_count: Some(1),
+        ..pushed(1)
+    };
+    monitor.apply_pushed_load(&w_pre, 0, &delayed_r0, t_p2 + Duration::from_millis(10));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_pre.url()).verified_dp_rank_count(),
+        None,
+        "pre-push [0]->[1] membership swap must reject delayed rank-0 push"
+    );
+
+    // 6. Malformed DP metadata (`dp_size=2, attn_dp_size=abc`) must not certify
+    // legacy pushes via the declared fallback.
+    let mut bad_labels = HashMap::new();
+    bad_labels.insert("dp_size".to_string(), "2".to_string());
+    bad_labels.insert("attn_dp_size".to_string(), "abc".to_string());
+    let w_bad: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://malformed-dp-labels:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![ModelCard::new("llama-3")])
+            .discovered_labels(bad_labels)
+            .health_config(crate::test_support::no_health_check())
+            .build(),
+    );
+    w_bad.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&w_bad)).unwrap();
+    monitor.apply_pushed_load(&w_bad, 0, &pushed(1), t0);
+    monitor.apply_pushed_load(&w_bad, 1, &pushed(1), t0);
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_bad.url()).verified_dp_rank_count(),
+        None,
+        "malformed attn_dp_size must disable declared-width certification"
+    );
+
+    // 7. A stale-version complete 1/1 poll must preserve a replaced row's
+    // floor and mark the poll response unverified.
+    let w_stale = grpc_worker("grpc://stale-version-floor:9000", None);
+    registry.register(Arc::clone(&w_stale)).unwrap();
+    monitor.apply_pushed_load(&w_stale, 0, &pushed(1).dp_rank_count(2), t0);
+    monitor.apply_pushed_load(&w_stale, 1, &pushed(1).dp_rank_count(4), t0);
+    {
+        let mut reports = monitor.pushed_reports.lock();
+        let file = reports.get_mut(w_stale.url()).unwrap();
+        file.samples[0].version = Some((2, 1));
+        file.samples[1].version = Some((1, 1));
+        let mut stale_poll = poll_response(&[(1, 1000)], 1, false);
+        let t_stale = t0 + Duration::from_secs(1);
+        let _ = monitor.lay_polled(
+            file,
+            &mut stale_poll,
+            None,
+            (t_stale, t_stale),
+            Some((1, 2)),
+        );
+        assert!(
+            stale_poll.dp_rank_count_unverified,
+            "stale-version poll must be marked unverified"
+        );
+        assert!(
+            matches!(file.samples[1].width, RowWidth::Unverified(4)),
+            "stale-version complete 1/1 poll must preserve replaced rank 1's floor of 4"
+        );
+        assert_eq!(
+            file.report.dp_rank_count, 4,
+            "file dp_rank_count must keep rank 1's preserved floor of 4 independently of rank 0"
+        );
+        assert_eq!(file.report.verified_dp_rank_count(), None);
+    }
+}
