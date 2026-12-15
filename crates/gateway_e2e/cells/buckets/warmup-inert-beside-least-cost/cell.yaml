@@ -8,9 +8,9 @@ script:
   - state_load: { worker: b, load: { num_waiting_reqs: 6 } }
   - until:
       report_read: { worker: b, waiting: 6 }
-  # The engine takes each report on its own wake, after the list can show
-  # it: a's next report, which moves no cost, puts a whole load read
-  # between b's and the first send.
+  # Placement reads the engine's copy of the reports, which its task takes
+  # on its own wake after the list can show them: a's next report, which
+  # moves no cost, wakes that task once more before the first send.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0 } }
   - until:
       report_read: { worker: a, running: 1, waiting: 0 }
@@ -22,7 +22,7 @@ script:
       count: 12
       headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32" }
   # a's queue passes b's before b's empties: b leads from a's report on,
-  # and b's own report puts a whole load read between a's and the send.
+  # and b's own report wakes the engine's task once more before the send.
   - state_load: { worker: a, load: { num_waiting_reqs: 12 } }
   - until:
       report_read: { worker: a, waiting: 12 }
