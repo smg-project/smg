@@ -63,6 +63,8 @@ pub use link::{DecisionUnavailable, Link, SpecPushes};
 pub use pushes::apply_pushes;
 pub(crate) use pushes::PushReader;
 
+pub use crate::service::protocol::{ANSWER_WAIT, KEEPALIVE};
+
 /// Frames the client may queue toward the controller.
 const SESSION_QUEUE: usize = 16;
 
@@ -73,14 +75,6 @@ const HASH: usize = 8;
 /// The most block hashes one frame can hold. A frame's other fields take
 /// room too, so the fit may cut a few more.
 pub(crate) const MAX_HASHES: usize = MAX_FRAME / HASH;
-
-/// Bounds each wait for the peer: an answer a loaded leader can give, a wait a blocking caller can
-/// afford. It covers the dial and each whole call; endpoint time-outs end at response headers.
-pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
-
-/// How often a channel [`Client::connect`] dials pings its peer. A peer that answers none within
-/// [`ANSWER_WAIT`] ends the channel's streams, a watch's wait among them.
-pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
 /// The first protocol version whose frames state a request's hard demands
 /// (`DecideRequest.demands`).

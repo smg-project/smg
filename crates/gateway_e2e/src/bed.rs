@@ -55,6 +55,10 @@ const HOST: &str = "127.0.0.1";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// The pause between two looks at a program that is coming up.
 const POLL: Duration = Duration::from_millis(50);
+/// How often a start is tried again where the program file is held open for
+/// writing, and the pause between two tries.
+const BUSY_TRIES: u32 = 100;
+const BUSY_PAUSE: Duration = Duration::from_millis(10);
 /// How often a bed is started again where a program found its port taken:
 /// a port is free when the harness picks it, and another process can take
 /// it before the program binds it.
@@ -290,13 +294,13 @@ impl Bed {
         for name in NOT_HANDED {
             command.env_remove(name);
         }
-        let child = command
+        command
             .env("TOKIO_WORKER_THREADS", RUNTIME_THREADS)
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let child = spawn_past_busy_file(&mut command)
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
         self.programs.push(Program { name, log, child });
         Ok(())
@@ -422,6 +426,25 @@ fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) -> bool {
 /// list and the mock worker's admin API both give.
 fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
     answer["workers"].as_array().into_iter().flatten()
+}
+
+/// Starts `command`. A program file that was written a moment ago can still
+/// be held open for writing by a child that another thread forked and that
+/// has not yet become its own program: the start then fails with "text file
+/// busy" until that child has gone on, which takes no more than a moment.
+fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+    let mut tries = 0;
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(BUSY_PAUSE);
+            }
+            started => return started,
+        }
+    }
 }
 
 #[cfg(test)]

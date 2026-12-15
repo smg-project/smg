@@ -9,7 +9,9 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use axum::response::Response;
 use llm_multimodal::{MediaPartOrder, Modality};
 use llm_tokenizer::{
-    chat_template::{ChatTemplateContentFormat, ChatTemplateParams, PreparedTools},
+    chat_template::{
+        ChatTemplateContentFormat, ChatTemplateParams, PreparedTools, ThinkingKeyName,
+    },
     traits::{PromptEncoding, Tokenizer},
 };
 use openai_protocol::{
@@ -45,6 +47,8 @@ pub(crate) struct MessagesPrompt<'a> {
     /// The thinking preference the prompt is rendered with
     /// (`CreateMessageRequest::template_thinking`).
     pub thinking: Option<bool>,
+    /// Only the client's thinking block, without provider inference from effort.
+    pub explicit_thinking: Option<bool>,
     /// `output_config.effort` as the provider profile hands it to the
     /// template (`CreateMessageRequest::template_reasoning_effort_for`),
     /// rendered as the `reasoning_effort` kwarg.
@@ -67,6 +71,7 @@ impl<'a> MessagesPrompt<'a> {
             messages: &request.messages,
             system: request.system.as_ref(),
             thinking: request.template_thinking_for(provider),
+            explicit_thinking: request.thinking_toggle(),
             reasoning_effort: request.template_reasoning_effort_for(provider),
             tool_choice: request.tool_choice.as_ref(),
         }
@@ -86,6 +91,10 @@ impl<'a> From<&'a CountMessageTokensRequest> for MessagesPrompt<'a> {
             messages: &request.messages,
             system: request.system.as_ref(),
             thinking: request.template_thinking_for(provider),
+            explicit_thinking: request
+                .thinking
+                .as_ref()
+                .map(messages::ThinkingConfig::enabled),
             reasoning_effort: request.template_reasoning_effort_for(provider),
             tool_choice: request.tool_choice.as_ref(),
         }
@@ -253,7 +262,8 @@ fn process_messages_prompt(
     // not to call them from this key; a renderer that never reads the key
     // is not handed it. The effort rides under the chat path's
     // `reasoning_effort` kwarg as well.
-    let mut kwargs = HashMap::with_capacity(2);
+    let mut kwargs = messages_thinking_kwargs(request.explicit_thinking, tokenizer)
+        .unwrap_or_else(|| HashMap::with_capacity(2));
     if let Some(tool_choice) = request
         .tool_choice
         .filter(|_| tokenizer.template_reads(chat_utils::TOOL_CHOICE_KEY))
@@ -321,6 +331,22 @@ fn process_messages_prompt(
         rendered.encoding,
         forced_calls.flatten(),
     ))
+}
+
+/// The explicit Messages toggle in the form an opted-in renderer reads
+/// before its effort setting. Rendering and parser initialization share it.
+pub(crate) fn messages_thinking_kwargs(
+    thinking: Option<bool>,
+    tokenizer: &dyn Tokenizer,
+) -> Option<HashMap<String, Value>> {
+    if !tokenizer.messages_thinking_overrides_effort() {
+        return None;
+    }
+    let key = match tokenizer.thinking_key_name()? {
+        key @ (ThinkingKeyName::Thinking | ThinkingKeyName::EnableThinking) => key.as_kwarg(),
+        _ => return None,
+    };
+    thinking.map(|enabled| HashMap::from([(key.to_string(), Value::Bool(enabled))]))
 }
 
 /// The tools the template renders for a request: `chat_tools` (the custom

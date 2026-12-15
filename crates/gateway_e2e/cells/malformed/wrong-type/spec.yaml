@@ -1,0 +1,9 @@
+# One round-robin profile for every model: a body the gateway can serve
+# would reach the one worker.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: rr

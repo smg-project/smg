@@ -53,6 +53,9 @@ use crate::{
     store::{HealthPolicy, Registrant, WorkerFacts, WorkerStatus},
 };
 
+#[cfg(feature = "follower")]
+mod silent_gateways;
+
 struct GivesWay {
     lease: MemoryLease,
     writes: u32,

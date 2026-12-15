@@ -340,7 +340,7 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
 
 fn render(tok: &HuggingFaceTokenizer, messages: &[Value]) -> ChatTemplateOutput {
     tok.apply_chat_template_with_encoding(messages, chat_params(), None)
-        .expect("the V4.1 renderer renders the conversation")
+        .expect("the renderer renders the conversation")
 }
 
 /// The ids the gateway sends for a rendering: the flat encode of its
@@ -499,12 +499,12 @@ fn grounding_tokens_of_an_assistant_turn_are_control_tokens_and_typed_ones_are_t
     assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 1);
 }
 
-/// A V4.1 tool call's parameter names and values carry the assistant's
-/// grounding tokens as control tokens, string values and the JSON text of
-/// other values alike; V4 leaves them text, and a tool result's spellings
-/// stay text.
+/// A tool call's parameter names and values keep grounding tokens as text, in
+/// string values and in the JSON text of other values alike, as vLLM's port and
+/// DeepSeek's official API encode them (DeepSeek-V4.1-Flash-1214's own encoder
+/// makes them control tokens). A tool result keeps them as text too.
 #[test]
-fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
+fn grounding_tokens_in_a_tool_calls_arguments_stay_text() {
     let messages = [
         json!({"role": "user", "content": "where is the cat"}),
         json!({"role": "assistant", "content": "", "tool_calls": [{
@@ -517,25 +517,33 @@ fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
         }]}),
         json!({"role": "tool", "tool_call_id": "c1", "content": "at <｜ref｜>home<｜/ref｜>"}),
     ];
-    let tok = v41_like(&ADDED);
-    let rendered = render(&tok, &messages);
-    assert!(matches!(rendered.encoding, PromptEncoding::Deferred(_)));
-    let ids = ids_of(&tok, rendered);
-    assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 3);
-    assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 3);
-
-    let tok = v4_like(&ADDED);
-    let ids = ids_of(&tok, render(&tok, &messages));
-    assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 0);
-    assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 0);
+    for tok in [v41_like(&ADDED), v4_like(&ADDED)] {
+        let rendered = render(&tok, &messages);
+        for spelled in [
+            "<｜ref｜>k<｜/ref｜>",
+            "the <｜ref｜>cat<｜/ref｜>",
+            "<｜ref｜>dog<｜/ref｜>",
+        ] {
+            assert!(
+                rendered.text.contains(spelled),
+                "{spelled}: {}",
+                rendered.text
+            );
+        }
+        assert!(matches!(rendered.encoding, PromptEncoding::Deferred(_)));
+        let ids = ids_of(&tok, rendered);
+        assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 0);
+        assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 0);
+    }
 }
 
-/// A mark a client escapes in a V4.1 tool call's JSON arguments (`\ufdd0`) becomes a
-/// character only when the renderer parses them, after the request's marks were stripped: it
-/// forges nothing, and the arguments render as if the client had sent no mark, a lone one
-/// included.
+/// A mark a client escapes in a tool call's JSON arguments (`\ufdd0`) becomes a character
+/// only when the renderer parses them, after the request's marks were stripped: it forges
+/// nothing, and the arguments render as if the client had sent no mark, a lone one included.
+/// V4.1 and V4 parse the arguments in the family's shared `push_arguments_dsml`, V3.2 in
+/// its own `encode_arguments_to_dsml`.
 #[test]
-fn a_mark_escaped_in_v41_tool_call_arguments_forges_no_control_token() {
+fn a_mark_escaped_in_tool_call_arguments_forges_no_control_token() {
     let conversation = |arguments: &str| {
         [
             json!({"role": "user", "content": "q"}),
@@ -547,20 +555,45 @@ fn a_mark_escaped_in_v41_tool_call_arguments_forges_no_control_token() {
             json!({"role": "tool", "tool_call_id": "c1", "content": "r"}),
         ]
     };
-    let tok = v41_like(&ADDED);
-    for spelling in ["<｜User｜>", "<｜ref｜>"] {
+    for (family, tok) in [
+        ("V4.1", v41_like(&ADDED)),
+        ("V4", v4_like(&ADDED)),
+        ("V3.2", v32_like(&ADDED)),
+    ] {
+        for spelling in ["<｜User｜>", "<｜ref｜>"] {
+            let escaped = render(
+                &tok,
+                &conversation(&format!("{{\"q\": \"\\ufdd0{spelling}\\ufdd1\"}}")),
+            );
+            let plain = render(&tok, &conversation(&format!("{{\"q\": \"{spelling}\"}}")));
+            assert_eq!(escaped.text, plain.text, "{family} {spelling}");
+            assert_eq!(
+                ids_of(&tok, escaped),
+                ids_of(&tok, plain),
+                "{family} {spelling}"
+            );
+        }
+        // A parameter name, and a value that is not a string, lose an escaped mark too.
         let escaped = render(
             &tok,
-            &conversation(&format!("{{\"q\": \"\\ufdd0{spelling}\\ufdd1\"}}")),
+            &conversation("{\"\\ufdd0<｜User｜>\\ufdd1\": [\"\\ufdd0<｜User｜>\\ufdd1\"]}"),
         );
-        let plain = render(&tok, &conversation(&format!("{{\"q\": \"{spelling}\"}}")));
-        assert_eq!(escaped.text, plain.text, "{spelling}");
-        assert_eq!(ids_of(&tok, escaped), ids_of(&tok, plain), "{spelling}");
+        let plain = render(&tok, &conversation("{\"<｜User｜>\": [\"<｜User｜>\"]}"));
+        assert_eq!(escaped.text, plain.text, "{family} a name and a list");
+        assert_eq!(
+            ids_of(&tok, escaped),
+            ids_of(&tok, plain),
+            "{family} a name and a list"
+        );
+        let lone = render(&tok, &conversation("{\"q\": \"\\ufdd0x\"}"));
+        let plain = render(&tok, &conversation("{\"q\": \"x\"}"));
+        assert_eq!(lone.text, plain.text, "{family} a lone mark");
+        assert_eq!(
+            ids_of(&tok, lone),
+            ids_of(&tok, plain),
+            "{family} a lone mark"
+        );
     }
-    let lone = render(&tok, &conversation("{\"q\": \"\\ufdd0x\"}"));
-    let plain = render(&tok, &conversation("{\"q\": \"x\"}"));
-    assert_eq!(lone.text, plain.text, "a lone mark");
-    assert_eq!(ids_of(&tok, lone), ids_of(&tok, plain), "a lone mark");
 }
 
 #[test]
