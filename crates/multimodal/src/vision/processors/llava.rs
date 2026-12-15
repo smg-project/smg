@@ -319,12 +319,12 @@ impl LlavaProcessor {
         }
     }
 
-    /// The width and height of the tensor `process_one_image` makes of an
-    /// image of `width` x `height`, by its own branches: the square of
-    /// the pad mode, else the shortest edge resize and the center crop, which
-    /// cuts a longer side and fills a shorter one: its tensor is the crop; a
-    /// `size` of a height and a width is what either resize gives, the pad
-    /// mode's with the center crop off alone.
+    /// The width and height of the image `prepared_image` emits for an input
+    /// of `width` x `height`, by its own branches: the square of the pad mode,
+    /// else the shortest edge resize and the center crop, which cuts a longer
+    /// side and fills a shorter one: its output is the crop; a `size` of a
+    /// height and a width is what either resize gives, the pad mode's with the
+    /// center crop off alone.
     fn emitted_size(&self, width: u32, height: u32) -> (u32, u32) {
         let transforms = &self.transforms;
         let target = self.target_side();
@@ -357,9 +357,21 @@ impl LlavaProcessor {
         rows.saturating_mul((width / self.patch_size) as usize)
     }
 
-    /// Resize, pad, and center-crop one image, holding every intermediate and
-    /// output buffer to the image decoder's allocation limit. Both the float
-    /// path and the one-pass wire convert the pixels this returns.
+    /// Resize, pad, and center-crop one image through the LLaVA 1.5 pipeline.
+    ///
+    /// The processing flow depends on `self.aspect_ratio`: `Square` resizes
+    /// the shortest edge and center-crops; `Pad` expands to a square with mean
+    /// padding and then resizes.
+    ///
+    /// Each mode refuses an image whose buffers would pass the allocation
+    /// limit of the image decoder, the line a decoded image is held to: the
+    /// pad mode its square (with the resize off, the float tensor of it), the
+    /// square mode the largest buffer of its whole resize (the resize in the
+    /// pixel layout it builds and, with the crop off, the float tensor of it),
+    /// and a fast path its output before it runs. Both the float path and the
+    /// one-pass wire call this function, and the output hold stays at the
+    /// float tensor's twelve bytes a pixel on the wire path too (where a
+    /// `bfloat16` wire needs six) so that both paths refuse the same images.
     fn prepared_image<'a>(
         &self,
         image: &'a DynamicImage,
@@ -775,11 +787,11 @@ impl VisionPreProcessor for LlavaProcessor {
         self.preprocess_into_wire(images, dtype)
     }
 
-    /// The count `preprocess` gives an image of `width` x `height`:
-    /// the patch grid of the tensor that size becomes. A size with a side of
-    /// zero is no image and counts the square target. A size whose float
-    /// tensor passes the allocation limit of the image decoder is refused by
-    /// the size alone, as `process_one_image` refuses that tensor.
+    /// The count `preprocess` and `preprocess_wire` give an image of `width` x
+    /// `height`: the patch grid of the output that size becomes. A size with a
+    /// side of zero is no image and counts the square target. A size whose
+    /// float tensor passes the allocation limit of the image decoder is
+    /// refused by the size alone, as `prepared_image` refuses that output.
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         if width == 0 || height == 0 {
             let side = self.target_side();
@@ -4051,7 +4063,7 @@ mod tests {
     }
 
     /// Every byte value `0..=255` of every channel through both the formula
-    /// road (336x336) and the table road (15x17, and 336x336 with no formula),
+    /// road (336x336) and the table road (15x18, and 336x336 with no formula),
     /// plus processors with custom normalizations and disabled rescale or
     /// normalize.
     #[test]
