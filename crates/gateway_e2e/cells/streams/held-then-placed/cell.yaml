@@ -32,13 +32,14 @@ script:
       report_read: { worker: a, running: 1 }
       within_ms: 2000
   # Answered, so the script ends with nothing held and the stream ahead
-  # ended: this one is placed on a report that shows it over.
+  # ended: this one is placed on a report that shows it over. One token,
+  # so it ends within one pass of its placement.
   - send:
       as: behind
-      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
-  # The stream ahead ended before this one was answered: placed when it
-  # ended, this one ends 0.75 seconds later. Placed a second or more early,
-  # it ends first, and the count of whole answers stays at 2.
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+  # Placed when the stream ahead ended, this one finds that answer counted.
+  # Placed half a second or more early, it ends first, and the count of
+  # whole answers stays at 2 past the wait.
   - until:
       metric:
         name: smg_http_responses_total
@@ -53,12 +54,12 @@ expect:
       headers:
         content-type: "text/event-stream"
   # Sent within 2 seconds of the stream ahead, it waits 5.75 seconds at
-  # least, then runs 0.75: placed beside that stream, it would take 0.75
-  # in all. The stream ahead and its own end within 8.5 seconds of its send.
+  # least: placed beside that stream, it would end within one pass. Both
+  # end within 8.5 seconds of its send.
   - answers:
       of: behind
       status: 200
-      took_ms: { min: 6000, max: 10000 }
+      took_ms: { min: 5500, max: 10000 }
       headers:
         content-type: "text/event-stream"
   - metric:
