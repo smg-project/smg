@@ -1294,3 +1294,108 @@ async fn tokenspeed_discovery_bounds_each_rank_by_its_local_window() {
         }
     }
 }
+
+/// A DeepSeek-V4.1 card by its architecture, then by its model type, under `id`.
+fn deepseek_v4_1_cards(id: &str) -> [ModelCard; 2] {
+    [
+        ModelCard::new(id).with_architectures(vec!["DeepseekV41ForCausalLM".to_string()]),
+        ModelCard::new(id).with_hf_model_type("deepseek_v41"),
+    ]
+}
+
+/// A flag that names `tool`, and no reasoning parser.
+fn tool_flag(tool: &str) -> Names {
+    Names {
+        table: None,
+        tool: Some(tool.to_string()),
+        reasoning: None,
+    }
+}
+
+/// The warning on a gRPC worker's registration of `card` under `flags`.
+fn plain_table_warning(card: &ModelCard, flags: &Names) -> Option<String> {
+    let table = symphony_table_of(card, ConnectionMode::Grpc, flags, &[]);
+    plain_reads_a_deepseek_v4_1_card(card, flags, table)
+}
+
+/// A DeepSeek-V4.1 card marks no table, so it reads with the table its name and the flags pick.
+#[test]
+fn a_deepseek_v4_1_card_reads_with_the_table_its_name_and_the_flags_pick() {
+    let table =
+        |card: &ModelCard, flags: &Names| symphony_table_of(card, ConnectionMode::Grpc, flags, &[]);
+    for (unlisted, listed) in deepseek_v4_1_cards("served")
+        .into_iter()
+        .zip(deepseek_v4_1_cards("deepseek-ai/DeepSeek-V4.1-Flash"))
+    {
+        assert_eq!(table(&unlisted, &Names::default()), Some("plain"));
+        assert_eq!(table(&listed, &Names::default()), Some("deepseek_v4.1"));
+        assert_eq!(table(&unlisted, &tool_flag("qwen3")), Some("qwen3"));
+        assert_eq!(table(&listed, &tool_flag("qwen3")), Some("qwen3"));
+    }
+}
+
+/// A gRPC or ZMQ worker of a DeepSeek-V4.1 card under a name the gateway does not list, with no
+/// parser name, is warned about by name; an HTTP worker, whose output the gateway does not read,
+/// is not.
+#[test]
+fn a_deepseek_v4_1_card_read_as_plain_text_is_warned_about_at_registration() {
+    for card in deepseek_v4_1_cards("my-model") {
+        for connection_mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
+            let table = symphony_table_of(&card, connection_mode, &Names::default(), &[]);
+            let message = plain_reads_a_deepseek_v4_1_card(&card, &Names::default(), table);
+            assert!(
+                message.is_some_and(|message| message.contains("'my-model'")
+                    && message.contains("plain text")
+                    && message.contains("'deepseek_v4.1'")),
+                "{connection_mode:?}"
+            );
+        }
+        let table = symphony_table_of(&card, ConnectionMode::Http, &Names::default(), &[]);
+        assert_eq!(
+            plain_reads_a_deepseek_v4_1_card(&card, &Names::default(), table),
+            None
+        );
+    }
+}
+
+/// A DeepSeek-V4.1 card under a name the gateway lists reads with its own table, unwarned.
+#[test]
+fn a_deepseek_v4_1_card_under_a_listed_name_is_not_warned_about() {
+    for card in deepseek_v4_1_cards("deepseek-ai/DeepSeek-V4.1-Flash") {
+        assert_eq!(plain_table_warning(&card, &Names::default()), None);
+    }
+}
+
+/// A DeepSeek-V4.1 card whose flags or labels name a parser is not warned about, also where the
+/// name is the plain table's own.
+#[test]
+fn a_deepseek_v4_1_card_whose_flags_or_labels_name_a_parser_is_not_warned_about() {
+    for card in deepseek_v4_1_cards("my-model") {
+        for name in ["deepseek_v4.1", "plain"] {
+            assert_eq!(plain_table_warning(&card, &tool_flag(name)), None, "{name}");
+            let mut labeled = card.clone();
+            labeled.reasoning_parser = Some(name.to_string());
+            assert_eq!(
+                plain_table_warning(&labeled, &Names::default()),
+                None,
+                "{name}"
+            );
+        }
+    }
+}
+
+/// A card of another family read as plain text is not warned about.
+#[test]
+fn a_card_of_another_family_read_as_plain_text_is_not_warned_about() {
+    for card in [
+        ModelCard::new("my-model").with_architectures(vec!["DeepseekV4ForCausalLM".to_string()]),
+        ModelCard::new("my-model").with_hf_model_type("deepseek_v4"),
+        ModelCard::new("my-model"),
+    ] {
+        assert_eq!(
+            symphony_table_of(&card, ConnectionMode::Grpc, &Names::default(), &[]),
+            Some("plain")
+        );
+        assert_eq!(plain_table_warning(&card, &Names::default()), None);
+    }
+}

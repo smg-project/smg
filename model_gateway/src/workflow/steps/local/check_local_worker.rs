@@ -12,6 +12,7 @@ use smg_worker::{
     },
     workflow::{require_host, WorkerKind},
 };
+use symphony::formats::{is_deepseek_v4_1_card, Table};
 use tracing::{info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -125,9 +126,14 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             message,
         })?;
 
-        // Publish the table's counters only after the worker is registered.
-        context.data.host_notes.symphony_table =
+        let symphony_table =
             symphony_table_of(&model_card, *connection_mode, &flags, &app_context.by_alias);
+        if let Some(message) = plain_reads_a_deepseek_v4_1_card(&model_card, &flags, symphony_table)
+        {
+            warn!(model = %model_card.id, worker = %Endpoint::redacted_str(&config.url), "{message}");
+        }
+        // Publish the table's counters only after the worker is registered.
+        context.data.host_notes.symphony_table = symphony_table;
 
         if mm_settings().processing.value == MmProcessingMode::Worker {
             warn_about_media_processing(workers, &app_context.worker_registry);
@@ -283,6 +289,31 @@ fn symphony_table_of(
         by_alias,
     };
     Some(table_label_read(&names, &card.id))
+}
+
+/// The warning for a DeepSeek-V4.1 card ([`is_deepseek_v4_1_card`]) that the plain table reads
+/// (`table`, as [`symphony_table_of`] resolved it) while no label or flag names a parser.
+fn plain_reads_a_deepseek_v4_1_card(
+    card: &ModelCard,
+    flags: &Names,
+    table: Option<&str>,
+) -> Option<String> {
+    if table != Some(Table::Plain.name())
+        || !labels_select_nothing(&card_names(card))
+        || !labels_select_nothing(flags)
+        || !is_deepseek_v4_1_card(&card.architectures, card.hf_model_type.as_deref())
+    {
+        return None;
+    }
+    Some(format!(
+        "model '{}' is a DeepSeek-V4.1 checkpoint served under a name the gateway does not list. \
+         Its output is read as plain text: no thinking and no tool calls are parsed. Serve it \
+         under a name listed for DeepSeek-V4.1 to read it with its own table. Or set \
+         --tool-call-parser and --reasoning-parser, or the worker's tool_parser and \
+         reasoning_parser labels, to '{}'.",
+        card.id,
+        Table::DeepSeekV4_1.name(),
+    ))
 }
 
 /// The gateway's flags read a model ahead of the registry for every
