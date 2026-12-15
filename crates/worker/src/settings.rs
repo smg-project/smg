@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "runtime")]
 use crate::health::circuit_breaker::CircuitBreakerConfig;
-use crate::{health::overload::OverloadThresholds, worker::HealthCheckConfig};
+use crate::{
+    health::overload::OverloadThresholds,
+    worker::{HealthCheckConfig, WorkerType},
+};
 
 /// Which Failed workers the health checker removes. Mesh-imported workers
 /// are never removed under any scope: their owner manages them.
@@ -33,8 +36,10 @@ pub enum UnhealthyRemovalScope {
 #[serde(rename_all = "lowercase")]
 pub enum PdPairingMode {
     /// Compare nothing of the KV handoff: placement behaves as if no
-    /// descriptor existed. The gRPC wire still keeps two known runtimes
-    /// apart, since its requests are in the runtime's own message type.
+    /// descriptor existed, except prepared-input (`sglang_prepared_key`)
+    /// compatibility so managed and unmanaged workers never mix. The gRPC wire
+    /// still keeps two known runtimes apart, since its requests are in the
+    /// runtime's own message type.
     Off,
     /// A known difference in runtime, transport or KV layout refuses the
     /// pair; unknown components and engine versions pair with anything.
@@ -114,6 +119,8 @@ fn default_retry_jitter_factor() -> f32 {
 /// its own configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegistrationSettings {
+    /// Which disaggregated workers the routing policy sees one rank at a time.
+    pub dp_awareness: RoleDpAwareness,
     /// Whether worker-directed clients are tuned for HTTP/2 upstreams. An HTTP
     /// worker that declares no version is then asked for HTTP/2 with prior
     /// knowledge beside HTTP/1.1.
@@ -128,9 +135,6 @@ pub struct RegistrationSettings {
     pub startup_delay_secs: u64,
     /// The pause between two probes of a starting worker, in seconds.
     pub startup_check_interval_secs: u64,
-    /// Whether a registration reads how many data-parallel (DP) ranks a
-    /// worker runs. A host that addresses each rank on its own turns it on.
-    pub dp_aware: bool,
     /// Model identity for a ZMQ worker whose spec and labels name no model.
     pub model_path: Option<String>,
     /// Aliases to add to the card of the canonical model they name.
@@ -154,4 +158,34 @@ pub struct RegistrationSettings {
     pub zmq_startup_timeout_secs: u64,
     /// Request timeout used for the ZMQ link when the worker has none of its own.
     pub request_timeout_secs: u64,
+}
+
+/// Whether a disaggregated role registers a worker for each routable DP rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleDpAwareness {
+    pub prefill: bool,
+    pub decode: bool,
+    pub encode: bool,
+}
+
+impl Default for RoleDpAwareness {
+    fn default() -> Self {
+        Self {
+            prefill: true,
+            decode: true,
+            encode: true,
+        }
+    }
+}
+
+impl RegistrationSettings {
+    /// Regular workers always expose routable ranks.
+    pub fn dp_aware_for(&self, role: WorkerType) -> bool {
+        match role {
+            WorkerType::Regular => true,
+            WorkerType::Prefill => self.dp_awareness.prefill,
+            WorkerType::Decode => self.dp_awareness.decode,
+            WorkerType::Encode => self.dp_awareness.encode,
+        }
+    }
 }

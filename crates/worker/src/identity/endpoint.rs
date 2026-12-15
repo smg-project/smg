@@ -607,12 +607,26 @@ pub fn strip_protocol(url: &str) -> String {
 }
 
 /// Ensure URL has a gRPC scheme — handles bare `host:port` and HTTP(S) inputs.
+/// An `https://` address becomes `grpcs://`, never a plaintext dial.
 pub fn grpc_base_url(url: &str) -> String {
     if strip_scheme(url, "grpc://").is_some() || strip_scheme(url, "grpcs://").is_some() {
         url.trim_end_matches('/').to_string()
+    } else if let Some(address) = strip_scheme(url, "https://") {
+        format!("grpcs://{}", address.trim_end_matches('/'))
     } else {
         format!("grpc://{}", strip_protocol(url).trim_end_matches('/'))
     }
+}
+
+/// The registration address of a gRPC worker whose address is written as a
+/// dial URI. A gRPC channel is dialled by an HTTP-scheme URI, while a
+/// registration names a gRPC worker by the `grpc://` scheme: a leading
+/// `http://` becomes `grpc://`. Any other address is given back as written;
+/// unlike [`grpc_base_url`], an `https://` scheme, a bare `host:port`, an
+/// upper-case scheme and a closing slash all stay.
+pub fn grpc_registration_url(url: &str) -> String {
+    url.strip_prefix("http://")
+        .map_or_else(|| url.to_owned(), |address| format!("grpc://{address}"))
 }
 
 #[cfg(test)]
@@ -1148,17 +1162,43 @@ mod tests {
     }
 
     /// The gRPC base keeps a gRPC scheme as the address has it, the secure
-    /// one too, names any other address `grpc://`, and ends without a slash.
+    /// one too, names an `https://` address `grpcs://` and any other
+    /// `grpc://`, and ends without a slash.
     #[test]
     fn the_grpc_base_keeps_a_secure_scheme_and_ends_without_a_slash() {
         for (url, base) in [
             ("grpc://p:1", "grpc://p:1"),
             ("grpcs://p:1", "grpcs://p:1"),
             ("grpcs://p:1/", "grpcs://p:1"),
+            ("https://p:1/", "grpcs://p:1"),
+            ("HTTPS://p:1", "grpcs://p:1"),
             ("http://p:1/", "grpc://p:1"),
             ("p:1", "grpc://p:1"),
         ] {
             assert_eq!(grpc_base_url(url), base, "{url}");
+        }
+    }
+
+    /// The registration address names a plain `http://` dial URI `grpc://`
+    /// and gives every other address back as written, a closing slash too.
+    #[test]
+    fn the_registration_address_renames_a_plain_http_scheme_alone() {
+        for (url, address) in [
+            ("http://p:1", "grpc://p:1"),
+            ("http://p:1/", "grpc://p:1/"),
+            ("http://p:1@2", "grpc://p:1@2"),
+            ("http://u:w@p:1", "grpc://u:w@p:1"),
+            ("http://http://p:1", "grpc://http://p:1"),
+            ("http://", "grpc://"),
+            ("grpc://p:1", "grpc://p:1"),
+            ("grpcs://p:1", "grpcs://p:1"),
+            ("https://p:1", "https://p:1"),
+            ("HTTP://p:1", "HTTP://p:1"),
+            (" http://p:1", " http://p:1"),
+            ("p:1", "p:1"),
+            ("", ""),
+        ] {
+            assert_eq!(grpc_registration_url(url), address, "{url}");
         }
     }
 }

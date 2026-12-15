@@ -1,0 +1,100 @@
+//! The policy registry holds Grand Central's [`LentTrees`] owner. [`EngineCaches`] combines
+//! its trees and placement maps with the cache-event monitor's indexes for the engine.
+//! The gateway handles logging and metrics for the owner.
+
+use std::time::{Duration, Instant};
+
+use kv_index::{ModelPlacements, ModelTrees};
+use smg_grand_central::engine::{self, LentTree, TreeHost, TreeWord};
+use tracing::{debug, error, warn};
+
+use super::{
+    cache_aware::{evict_trees, CacheAwarePolicy},
+    kv_index::event_monitor::KvEventMonitor,
+    normalize_model_key,
+};
+use crate::observability::metrics::Metrics;
+
+pub(crate) type LentTrees = engine::LentTrees<Host>;
+
+pub(crate) type EngineCaches = engine::EngineCaches<KvEventMonitor, Host>;
+
+/// Classic eviction updates tree gauges. The classic sweep expires holders and updates map gauges.
+#[derive(Debug, Default)]
+pub(crate) struct Host;
+
+impl TreeHost for Host {
+    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize) {
+        evict_trees(trees, max_size);
+    }
+
+    fn sweep(&self, maps: &ModelPlacements, ttl: Duration, now: Instant) {
+        CacheAwarePolicy::sweep_placement_index(maps, ttl, now);
+    }
+
+    /// Retiring a store stops the pass that refreshed its gauges. Clear them on retirement.
+    fn tree_let_go(&self, model: &str, tree: LentTree) {
+        match tree {
+            LentTree::Token => {
+                Metrics::set_cache_tree_tokens(model, 0);
+                Metrics::set_cache_tree_tenants(model, "token", 0);
+            }
+            LentTree::String => {
+                Metrics::set_cache_tree_chars(model, 0);
+                Metrics::set_cache_tree_tenants(model, "string", 0);
+            }
+            // The gateway keeps no gauges for unknown tree kinds.
+            _ => {}
+        }
+    }
+
+    fn map_let_go(&self, model: &str) {
+        Metrics::set_cache_placement_entries(model, 0);
+    }
+
+    /// The empty model ID must use the same key as the classic policy.
+    fn unnamed_key(&self) -> &str {
+        normalize_model_key("")
+    }
+
+    fn says(&self, word: TreeWord<'_>) {
+        match word {
+            TreeWord::NoRuntime => debug!("No runtime is entered: no task takes a worker that leaves out of the lent trees and placement maps"),
+            TreeWord::NoSweep {
+                index,
+                ttl_s,
+                sweep_s,
+                ..
+            } => warn!(
+                ?index,
+                ttl_s,
+                sweep_s,
+                "No periodic sweep starts for the lent placement maps of this ttl_s and sweep_s: this sweep_s is the longest cadence, at which none starts, so no timer drops a key whose holders are past their lifetime"
+            ),
+            TreeWord::NoSizePass {
+                index,
+                max_size,
+                sweep_s,
+                ..
+            } => warn!(
+                ?index,
+                max_size,
+                sweep_s,
+                "The lent token trees of this max_size are held to no size: this sweep_s is the longest cadence, at which no size pass starts"
+            ),
+            TreeWord::PurgePanicked => error!("A purge of the lent trees and placement maps panicked: no worker that leaves is taken out of them from here on"),
+            TreeWord::Unheard { events, .. } => warn!(
+                "{events} events of the worker registry went unheard: the lent trees are emptied and the placement maps lose every holder touched before this purge, and cache_aware fills them again from the requests that follow"
+            ),
+            // Log unrecognized variants in debug format so new events aren't silently lost.
+            later => warn!(
+                word = ?later,
+                "The lent trees and placement maps say a word this gateway has no line of its own for"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/policies/lent_trees/tests.rs"]
+mod tests;

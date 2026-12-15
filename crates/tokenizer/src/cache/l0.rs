@@ -20,10 +20,17 @@
 //! guarantee (the chance that an eviction hits the oldest tenth of the cache
 //! is 1 - 0.9^8, about 57 %), and what keeps a hot set that recurs every few
 //! seconds resident under a stream of cold inserts: a recently touched entry
-//! is practically never the oldest of eight random ones.
+//! is practically never the oldest of eight random ones. Recency is counted
+//! in fills: a fill stamps its entry with the next tick of a clock and a hit
+//! stamps its entry with the clock as it reads, so a hit does not advance the
+//! clock every caller shares, and entries hit between two fills tie.
 //!
 //! Reads take no lock beyond the map's shard; inserts and evictions
-//! serialize on the index, which they also keep consistent with the map.
+//! serialize on the index, which they also keep consistent with the map. A
+//! hit reads an entry of at most [`L0_HIT_READ_HELD_MAX_IDS`] ids while the
+//! shard is held, so the caller takes what it needs (a copy of the ids, a
+//! shared handle) without a handle of its own; a longer entry is read on a
+//! handle of its own once the shard is released.
 
 use std::{
     hash::{BuildHasher, BuildHasherDefault, Hasher},
@@ -43,6 +50,10 @@ const EVICTION_SAMPLE_SIZE: usize = 8;
 /// What an entry costs beyond its text and ids: the map slot, the value and
 /// its timestamp, the shared ids, the index entry.
 const ENTRY_OVERHEAD_BYTES: usize = 128;
+/// The most ids a hit reads while it holds the entry's map shard. A longer
+/// entry is read once the shard is released, so a fill that waits on the
+/// shard does not wait out the copy of a long text.
+pub(super) const L0_HIT_READ_HELD_MAX_IDS: usize = 4 * 1024;
 /// Byte budget when a caller gives none (`L0Cache::new`).
 pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
@@ -82,10 +93,10 @@ struct CachedEntry {
     bytes: usize,
 }
 
-/// What a [`L0Cache::lookup`] found: the ids, or what the [`L0Cache::fill`]
-/// after a miss needs.
-pub(crate) enum L0Lookup {
-    Hit(Arc<Encoding>),
+/// What a [`L0Cache::lookup`] found: what its reader took from the entry, or
+/// what the [`L0Cache::fill`] after a miss needs.
+pub(crate) enum L0Lookup<T> {
+    Hit(T),
     Miss(L0Miss),
 }
 
@@ -151,25 +162,53 @@ impl L0Cache {
         hasher.finish()
     }
 
-    /// Get the next monotonic timestamp for access tracking.
+    /// The stamp of a new entry: the next tick of the eviction clock. Only
+    /// fills advance the clock.
     #[inline]
     fn next_timestamp(&self) -> u64 {
         self.access_counter.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// The cached encoding of a text under `add_special_tokens`, or the miss
-    /// that [`L0Cache::fill`] completes once the text is encoded. A hit is an
-    /// entry whose text equals `text` byte for byte.
+    /// The stamp of a hit: the eviction clock as it reads, no read-modify-write
+    /// of a line every caller shares.
     #[inline]
-    pub(crate) fn lookup(&self, text: &str, add_special_tokens: bool) -> L0Lookup {
+    fn hit_timestamp(&self) -> u64 {
+        self.access_counter.load(Ordering::Relaxed)
+    }
+
+    /// The cached encoding of a text under `add_special_tokens`, handed to
+    /// `read`, or the miss that [`L0Cache::fill`] completes once the text is
+    /// encoded. A hit is an entry whose text equals `text` byte for byte.
+    /// `read` runs while the map's shard is held for an entry of at most
+    /// [`L0_HIT_READ_HELD_MAX_IDS`] ids, and on a handle of its own once the
+    /// shard is released for a longer one.
+    #[inline]
+    pub(crate) fn lookup<T>(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        read: impl FnOnce(&Arc<Encoding>) -> T,
+    ) -> L0Lookup<T> {
         let hash = self.key(text, add_special_tokens);
         if let Some(entry) = self.map.get(&hash) {
             if entry.add_special_tokens == add_special_tokens && *entry.text == *text {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 L0.hit(text.len());
-                let ts = self.next_timestamp();
-                entry.last_accessed.store(ts, Ordering::Relaxed);
-                return L0Lookup::Hit(Arc::clone(&entry.encoding));
+                // Between two fills every hit reads the same clock: an entry
+                // that already holds it is not written again.
+                let stamp = self.hit_timestamp();
+                if entry.last_accessed.load(Ordering::Relaxed) < stamp {
+                    entry.last_accessed.store(stamp, Ordering::Relaxed);
+                }
+                let shared;
+                let cached = if entry.encoding.token_ids().len() <= L0_HIT_READ_HELD_MAX_IDS {
+                    &entry.encoding
+                } else {
+                    shared = Arc::clone(&entry.encoding);
+                    drop(entry);
+                    &shared
+                };
+                return L0Lookup::Hit(read(cached));
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
@@ -184,7 +223,7 @@ impl L0Cache {
     /// add_special_tokens flag. Returns an Arc clone (cheap) if found.
     #[inline]
     pub fn get(&self, key: &str, add_special_tokens: bool) -> Option<Arc<Encoding>> {
-        match self.lookup(key, add_special_tokens) {
+        match self.lookup(key, add_special_tokens, Arc::clone) {
             L0Lookup::Hit(encoding) => Some(encoding),
             L0Lookup::Miss(_) => None,
         }
@@ -342,11 +381,95 @@ pub struct CacheStats {
 
 #[cfg(test)]
 mod tests {
+    use dashmap::try_result::TryResult;
+
     use super::*;
     use crate::{traits::Encoding, *};
 
     fn mock_encoding(tokens: Vec<u32>) -> Encoding {
         Encoding::Plain(tokens)
+    }
+
+    /// Fills `text` with `ids` ids through a lookup that misses.
+    fn filled(cache: &L0Cache, text: &str, ids: usize) {
+        let L0Lookup::Miss(miss) = cache.lookup(text, false, Arc::clone) else {
+            panic!("an empty cache misses");
+        };
+        cache.fill(miss, text, vec![7; ids]);
+    }
+
+    /// Whether the shard of `text`'s entry is held: a write probe of the same
+    /// key is refused while a read guard of the shard stands.
+    fn shard_is_held(cache: &L0Cache, text: &str) -> bool {
+        match cache.map.try_get_mut(&cache.key(text, false)) {
+            TryResult::Locked => true,
+            TryResult::Present(_) => false,
+            TryResult::Absent => panic!("the entry of a hit is in the map"),
+        }
+    }
+
+    #[test]
+    fn a_hit_of_an_entry_at_the_bound_is_read_while_its_shard_is_held() {
+        let cache = L0Cache::new(10);
+        let text = "a text of the bound";
+        filled(&cache, text, L0_HIT_READ_HELD_MAX_IDS);
+        let L0Lookup::Hit((held, ids)) = cache.lookup(text, false, |cached| {
+            (shard_is_held(&cache, text), cached.token_ids().len())
+        }) else {
+            panic!("the filled text hits");
+        };
+        assert_eq!(ids, L0_HIT_READ_HELD_MAX_IDS);
+        assert!(
+            held,
+            "an entry of at most the bound is read under its shard"
+        );
+    }
+
+    #[test]
+    fn a_hit_of_an_entry_past_the_bound_is_read_once_its_shard_is_released() {
+        let cache = L0Cache::new(10);
+        let text = "a text past the bound";
+        filled(&cache, text, L0_HIT_READ_HELD_MAX_IDS + 1);
+        let L0Lookup::Hit((held, ids)) = cache.lookup(text, false, |cached| {
+            (shard_is_held(&cache, text), cached.token_ids().len())
+        }) else {
+            panic!("the filled text hits");
+        };
+        assert_eq!(ids, L0_HIT_READ_HELD_MAX_IDS + 1);
+        assert!(
+            !held,
+            "an entry past the bound is read after its shard is released"
+        );
+    }
+
+    #[test]
+    fn a_hit_never_moves_a_newer_stamp_back() {
+        let cache = L0Cache::new(10);
+        let text = "a text hit late";
+        filled(&cache, text, 3);
+        let key = cache.key(text, false);
+        // A hit that read the clock before a later hit stamped the entry.
+        let newer = cache.hit_timestamp() + 5;
+        cache
+            .map
+            .get(&key)
+            .unwrap()
+            .last_accessed
+            .store(newer, Ordering::Relaxed);
+        assert!(matches!(
+            cache.lookup(text, false, Arc::clone),
+            L0Lookup::Hit(_)
+        ));
+        let stamp = cache
+            .map
+            .get(&key)
+            .unwrap()
+            .last_accessed
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            stamp, newer,
+            "a hit stamps only an entry older than the clock"
+        );
     }
 
     #[test]
@@ -582,6 +705,38 @@ mod tests {
     }
 
     #[test]
+    fn a_hit_stamps_the_clock_as_it_reads_and_only_a_fill_advances_it() {
+        let cache = L0Cache::new(10);
+        let clock = || cache.access_counter.load(Ordering::Relaxed);
+        let stamp = |text: &str| {
+            cache
+                .map
+                .get(&cache.key(text, false))
+                .map(|entry| entry.last_accessed.load(Ordering::Relaxed))
+        };
+        cache.insert("a".to_string(), false, mock_encoding(vec![1]));
+        cache.insert("b".to_string(), false, mock_encoding(vec![2]));
+        assert_eq!((stamp("a"), stamp("b"), clock()), (Some(0), Some(1), 2));
+        for _ in 0..3 {
+            assert!(cache.get("a", false).is_some());
+            assert!(cache.get("b", false).is_some());
+        }
+        assert_eq!(
+            clock(),
+            2,
+            "six hits leave the clock where the fills left it"
+        );
+        assert_eq!(
+            (stamp("a"), stamp("b")),
+            (Some(2), Some(2)),
+            "entries hit between two fills tie, newer than every entry filled before"
+        );
+        cache.insert("c".to_string(), false, mock_encoding(vec![3]));
+        assert!(cache.get("a", false).is_some());
+        assert_eq!((stamp("c"), stamp("a"), clock()), (Some(2), Some(3), 3));
+    }
+
+    #[test]
     fn entries_hold_plain_ids_whatever_came_in() {
         let cache = L0Cache::new(10);
         cache.insert("t".to_string(), false, Encoding::Tiktoken(vec![7, 8, 9]));
@@ -655,16 +810,19 @@ mod tests {
     fn a_miss_filled_is_a_hit_with_the_same_ids() {
         let cache = L0Cache::new(10);
         let text = "<|im_start|>user\nhello<|im_end|>";
-        let L0Lookup::Miss(miss) = cache.lookup(text, true) else {
+        let L0Lookup::Miss(miss) = cache.lookup(text, true, Arc::clone) else {
             panic!("an empty cache misses");
         };
         cache.fill(miss, text, vec![5, 6, 7]);
-        let L0Lookup::Hit(hit) = cache.lookup(text, true) else {
+        let L0Lookup::Hit(hit) = cache.lookup(text, true, Arc::clone) else {
             panic!("the filled text hits");
         };
         assert_eq!(hit.token_ids(), &[5, 6, 7]);
         // The other flag value is another key.
-        assert!(matches!(cache.lookup(text, false), L0Lookup::Miss(_)));
+        assert!(matches!(
+            cache.lookup(text, false, Arc::clone),
+            L0Lookup::Miss(_)
+        ));
         let stats = cache.stats();
         assert_eq!((stats.hits, stats.misses, stats.entries), (1, 2, 1));
     }
@@ -708,10 +866,10 @@ mod tests {
         // one entry, counted once, holding the later ids.
         let cache = L0Cache::with_limits(10, 100_000);
         let text = "shared prompt";
-        let L0Lookup::Miss(first) = cache.lookup(text, false) else {
+        let L0Lookup::Miss(first) = cache.lookup(text, false, Arc::clone) else {
             panic!("miss");
         };
-        let L0Lookup::Miss(second) = cache.lookup(text, false) else {
+        let L0Lookup::Miss(second) = cache.lookup(text, false, Arc::clone) else {
             panic!("miss");
         };
         cache.fill(first, text, vec![1; 10]);
@@ -752,7 +910,7 @@ mod tests {
         let cache = L0Cache::with_limits(3, 1 << 20);
         for i in 0..6u32 {
             let text = format!("prompt {i}");
-            let L0Lookup::Miss(miss) = cache.lookup(&text, false) else {
+            let L0Lookup::Miss(miss) = cache.lookup(&text, false, Arc::clone) else {
                 panic!("miss");
             };
             cache.fill(miss, &text, vec![i; 4]);

@@ -12,6 +12,8 @@ from .constants import (  # Enums; Convenience sets; Fixture parameters; Default
     DEFAULT_STARTUP_TIMEOUT,
     ENV_BACKENDS,
     ENV_CONNECTION_MODE,
+    ENV_EXTERNAL_WORKERS,
+    ENV_EXTERNAL_WORKERS_FLUSH_CACHE,
     ENV_HOST,
     ENV_MODEL,
     ENV_MODELS,
@@ -35,12 +37,10 @@ from .constants import (  # Enums; Convenience sets; Fixture parameters; Default
     Runtime,
     WorkerType,
     default_host,
-    effective_parser,
     effective_startup_timeout,
     get_connection_mode_override,
     get_mm_processing,
     get_mock_wire,
-    get_parser,
     get_runtime,
     get_servicer_impl,
     get_servicer_impl_setting,
@@ -51,6 +51,12 @@ from .constants import (  # Enums; Convenience sets; Fixture parameters; Default
     is_sglang,
     is_trtllm,
     is_vllm,
+)
+from .external_workers import (
+    ExternalWorkerAttachError,
+    ExternalWorkerEntry,
+    ExternalWorkerRegistry,
+    load_external_workers,
 )
 from .gateway import Gateway, WorkerInfo, launch_cloud_gateway
 from .gpu_monitor import GPUMonitor
@@ -74,6 +80,8 @@ from .model_specs import (  # Default model paths; Model groups
 )
 from .process_utils import (
     detect_ib_device,
+    detect_rdma_fabric_device_names,
+    detect_rdma_fabric_devices,
     get_open_port,
     kill_process_tree,
     release_port,
@@ -120,6 +128,8 @@ __all__ = [
     "ENV_MODEL",
     "ENV_RUNTIME",
     "ENV_CONNECTION_MODE",
+    "ENV_EXTERNAL_WORKERS",
+    "ENV_EXTERNAL_WORKERS_FLUSH_CACHE",
     "ENV_HOST",
     "ENV_STARTUP_TIMEOUT",
     "ENV_SKIP_MODEL_POOL",
@@ -133,8 +143,6 @@ __all__ = [
     "get_connection_mode_override",
     "get_mm_processing",
     "get_mock_wire",
-    "get_parser",
-    "effective_parser",
     "assert_mm_processing",
     "get_servicer_impl",
     "get_servicer_impl_setting",
@@ -152,6 +160,8 @@ __all__ = [
     "wait_for_health",
     "wait_for_workers_ready",
     "detect_ib_device",
+    "detect_rdma_fabric_devices",
+    "detect_rdma_fabric_device_names",
     # GPU monitoring
     "GPUMonitor",
     "should_monitor_gpu",
@@ -164,6 +174,10 @@ __all__ = [
     "WorkerPool",
     "get_pool",
     "cleanup_pool",
+    "ExternalWorkerAttachError",
+    "ExternalWorkerEntry",
+    "ExternalWorkerRegistry",
+    "load_external_workers",
     "MODEL_SPECS",
     # Gateway
     "Gateway",

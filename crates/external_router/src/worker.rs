@@ -26,10 +26,13 @@ pub trait ExternalWorker: Send + Sync + Debug {
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType>;
     /// Report the upstream status so health and circuit state follow it.
     fn record_outcome(&self, status_code: u16);
-    fn http_client(&self) -> &reqwest::Client;
+    fn http_client(&self) -> Arc<reqwest::Client>;
     /// Hold the worker's load for a long-lived session.
     #[must_use = "dropping the hold releases the worker's load at once"]
     fn hold_load(&self, headers: Option<&HeaderMap>) -> LoadHold;
+    /// A realtime session's request is handed to the upstream's client
+    /// now, past every check the router makes of its own.
+    fn on_send(&self) {}
 }
 
 /// What a worker selection asks for.
@@ -145,57 +148,5 @@ pub(crate) fn redacted_url(url: &str) -> Cow<'_, str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::redacted_url;
-
-    /// A URL without userinfo, query or fragment is the text as given,
-    /// borrowed: whatever its scheme, host form, path or trailing slash.
-    #[test]
-    fn a_plain_url_reads_byte_for_byte() {
-        for plain in [
-            "https://api.example.com",
-            "http://127.0.0.1:8000/v1",
-            "http://[::1]:8000/v1/messages",
-            "http://Worker:3000/",
-            "wss://host/v1/realtime",
-            "127.0.0.1:8000",
-            "",
-        ] {
-            let shown = redacted_url(plain);
-            assert!(matches!(shown, std::borrow::Cow::Borrowed(_)), "{plain}");
-            assert_eq!(shown, plain);
-        }
-    }
-
-    /// A userinfo is masked whole, whatever its shape, and a query or a
-    /// fragment is cut; nothing of the credential survives.
-    #[test]
-    fn a_userinfo_is_masked_whole_and_a_query_is_cut() {
-        for (url, masked) in [
-            (
-                "https://user:secret@127.0.0.1:1/v1/messages",
-                "https://***@127.0.0.1:1/v1/messages",
-            ),
-            ("https://api-token@host:8000", "https://***@host:8000"),
-            ("https://tok-123:x-oauth-basic@host", "https://***@host"),
-            (
-                "wss://user:secret@127.0.0.1:1/v1/realtime?model=m",
-                "wss://***@127.0.0.1:1/v1/realtime",
-            ),
-            ("http://user:secret@host:8000/", "http://***@host:8000"),
-            ("http://host:8000/v1?token=secret", "http://host:8000/v1"),
-            ("http://host:8000/v1#secret", "http://host:8000/v1"),
-            ("http://host:8000/?x=1", "http://host:8000"),
-            // Schemeless: an `@` before the first `/` is a userinfo too.
-            ("user:secret@host/sse", "***@host/sse"),
-            // A `://` inside a path or a query is not a scheme separator.
-            ("host/x?next=http://user:secret@y", "host/x"),
-        ] {
-            let shown = redacted_url(url);
-            assert_eq!(shown, masked, "{url}");
-            for credential in ["secret", "user", "api-token", "tok-123", "x-oauth-basic"] {
-                assert!(!shown.contains(credential), "{url} -> {shown}");
-            }
-        }
-    }
-}
+#[path = "../tests/unit/worker/tests.rs"]
+mod tests;

@@ -57,7 +57,7 @@ import multiprocessing
 import os
 import signal
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from smg_grpc_servicer.constrained_decoding import (
@@ -69,6 +69,7 @@ from smg_grpc_servicer.constrained_decoding import (
 )
 from smg_grpc_servicer.metrics_flag import add_metrics_arguments as _add_metrics_arguments
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
+from smg_grpc_servicer.redact import redact_secrets
 
 # The lifecycle's defaults and the switch's flag and choices, re-exported:
 # this launcher's own documented values.
@@ -106,7 +107,6 @@ from smg_grpc_servicer.tokenspeed import (
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
 from smg_grpc_servicer.tokenspeed.kv_events import resolve_kv_events_config
 from smg_grpc_servicer.tokenspeed.loads import running_window
-from smg_grpc_servicer.tokenspeed.redact import redact_secrets
 from smg_grpc_servicer.tokenspeed.warmup import (
     DEFAULT_BUDGET_SECS,
     DEFAULT_REMAINDERS,
@@ -405,6 +405,17 @@ def server_facts(server_args: Any) -> dict[str, Any]:
     # servicer refuses a constraint that backend cannot enforce before the
     # scheduler, and judges nothing when the backend is not known.
     grammar_backend = tokenspeed_grammar_backend(server_args)
+    if not grammar_backend and callable(getattr(server_args, "resolve_model_defaults", None)):
+        # An unset flag on a checkpoint the engine had not read when it parsed
+        # its arguments (a hub id its cache did not hold). The launcher's model
+        # config step has fetched the checkpoint's config since, so the engine's
+        # own method finds it in the cache now. Ask it on a deep copy: the
+        # launch still finds its arguments unread and settles them itself, and
+        # raises again whatever the method refuses here.
+        with contextlib.suppress(Exception):
+            settled = copy.deepcopy(server_args)
+            settled.resolve_model_defaults()
+            grammar_backend = tokenspeed_grammar_backend(settled)
     grammar_backend_entry(args_dict, grammar_backend)
     # The vocabulary of structural-tag nodes that backend takes, when the
     # xgrammar installed beside the engine predates the current one: the
@@ -519,13 +530,14 @@ def default_kv_events_config(
     environ: Mapping[str, str] | None = None,
     model_config: Any = None,
     unless: Callable[[], str | None] | None = None,
+    exclude: Iterable[int | None] = (),
 ) -> str | None:
     """Turn TokenSpeed's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or None: the
     shared rule (``rust_lifecycle.apply_kv_events_default``) with
     :func:`default_kv_events_json` at a free port of this host, one per
     attention-DP rank (each publishes at the port after its predecessor's),
-    applied to the server args before the facts and the schedulers are built
+    clear of the gRPC port and of ``exclude``, applied to the server args before the facts and the schedulers are built
     from them, unless the engine cannot serve the publisher for this model
     (:func:`kv_events_unpublishable`, on ``model_config`` when the caller has
     TokenSpeed's ``ModelConfig`` already): then the publisher stays off and
@@ -538,6 +550,7 @@ def default_kv_events_config(
         environ=environ,
         ranks=EngineConfigView(server_args).server_args.attention_dp_size or 1,
         unless=unless or (lambda: kv_events_unpublishable(server_args, model_config)),
+        exclude=exclude,
     )
 
 
@@ -719,6 +732,18 @@ def prefill_bootstrap_server_is_the_launchers(server_args: Any) -> bool:
     return getattr(getattr(pd_utils, "KVClassType", None), "BOOTSTRAP_SERVER", None) is None
 
 
+def bootstrap_ports(server_args: Any) -> tuple[int, ...]:
+    """The port a prefill side's KV bootstrap server binds
+    (``--disaggregation-bootstrap-port``), whoever starts it (this launcher,
+    the engine's headless launcher, or its frontend under the Python
+    servicer), once the KV event publishers' ports are drawn; none for the
+    other roles."""
+    args = EngineConfigView(server_args).server_args
+    if args.disaggregation_mode != "prefill" or not args.disaggregation_bootstrap_port:
+        return ()
+    return (args.disaggregation_bootstrap_port,)
+
+
 def kv_bootstrap_server(server_args: Any) -> Any | None:
     """Start the engine's KV bootstrap server for a prefill launch and return
     it; ``None`` for any other role, and on an engine whose own headless
@@ -893,7 +918,10 @@ class TokenSpeedLauncher(RustLauncher):
             self._cached_model_config = _model_config(args)
         return self._cached_model_config
 
-    def kv_events_default(self, args: Any) -> str | None:
+    def listener_ports(self, args: Any) -> tuple[int, ...]:
+        return bootstrap_ports(args)
+
+    def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
         # An encode worker runs the vision tower only, with no KV cache to
         # publish from: its server args are left as given (the Python server's
         # rule). The engine's word is asked on the model config the facts read
@@ -906,7 +934,7 @@ class TokenSpeedLauncher(RustLauncher):
             self._kv_events_left_off = kv_events_left_off(reason) if reason else None
             return reason
 
-        return default_kv_events_config(args, unless=unpublishable)
+        return default_kv_events_config(args, unless=unpublishable, exclude=exclude)
 
     def facts(self, args: Any) -> dict[str, Any]:
         facts = {**model_facts(args, self.model_config(args)), **server_facts(args)}

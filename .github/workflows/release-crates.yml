@@ -14,7 +14,8 @@ env:
 
 jobs:
   # Tier 0: The workflow engine and the KV block index, which the worker crate of tier 1 names as optional
-  # dependencies. cargo wants every dependency of a crate it publishes on the registry first, an optional one too.
+  # dependencies, and the Gateway API crate, which smg of tier 6 names as one. cargo wants every dependency of a crate
+  # it publishes on the registry first, an optional one too.
   tier0:
     # A candidate never reaches crates.io: its dispatch is a no-op (every tier needs this one), and the first step says
     # why when the job is reached anyway.
@@ -28,6 +29,8 @@ jobs:
             path: crates/workflow
           - crate: kv-index
             path: crates/kv_index
+          - crate: smg-gateway-api
+            path: crates/gateway_api
     steps:
       - name: Refuse a release candidate
         shell: bash
@@ -69,8 +72,6 @@ jobs:
         include:
           - crate: openai-protocol
             path: crates/protocols
-          - crate: reasoning-parser
-            path: crates/reasoning_parser
           - crate: data-connector
             path: crates/data_connector
           - crate: smg-auth
@@ -81,8 +82,6 @@ jobs:
             path: crates/mm_rdma
           - crate: engine-zmq-client
             path: crates/engine_zmq_client
-          - crate: smg-radix-tree
-            path: crates/radix_tree
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/publish-crate
@@ -99,8 +98,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - crate: tool-parser
-            path: crates/tool_parser
           - crate: smg-grpc-client
             path: crates/grpc_client
           - crate: smg-client
@@ -141,8 +138,8 @@ jobs:
             path: crates/engine_zmq_adapter
           - crate: smg-response-template
             path: crates/response_template
-          - crate: smg-policy-controller
-            path: crates/policy_controller
+          - crate: smg-grand-central
+            path: crates/grand_central
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/publish-crate

@@ -26,7 +26,7 @@ use crate::storage_spec::{
     smg::storage::storage_hook_types::{
         BeforeResult as WitBeforeResult, ContextEntry, ExtraColumn, Operation as WitOperation,
     },
-    StorageHook as StorageHookBindings,
+    StorageHook as StorageHookBindings, StorageHookPre,
 };
 
 /// How often the hook's engine epoch advances: the unit a call's execution
@@ -68,8 +68,11 @@ type StoreLimits = wasmtime::StoreLimits;
 /// [`HookError::Internal`].
 pub struct WasmStorageHook {
     engine: Engine,
-    component: Component,
-    linker: Linker<StorageHookWasiState>,
+    /// The component linked against the hook's imports, with the exports a
+    /// call uses resolved: built once in `new` and instantiated by every
+    /// call. `Err` holds why the component does not link; every call fails
+    /// with it.
+    linked: Result<StorageHookPre<StorageHookWasiState>, String>,
     _epoch_ticker: EpochTicker,
 }
 
@@ -78,6 +81,11 @@ impl WasmStorageHook {
     ///
     /// The bytes must be a valid WASM component (not a core module).
     /// Use `wasm-tools component new` to wrap a core module if needed.
+    ///
+    /// The component is linked here, once; a call instantiates the result.
+    /// A component that compiles but does not link (an import the hook does
+    /// not provide, a hook export it lacks) is still accepted: every call
+    /// fails with the reason.
     ///
     /// Also starts the thread that advances the engine's epoch every
     /// `EPOCH_INTERVAL_MS` for as long as the hook lives; dropping the hook
@@ -95,13 +103,14 @@ impl WasmStorageHook {
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
             .map_err(|e| format!("WASI linker setup failed: {e}"))?;
 
+        let linked = link(&linker, &component);
+
         let epoch_ticker = EpochTicker::start(engine.clone())
             .map_err(|e| format!("epoch ticker spawn failed: {e}"))?;
 
         Ok(Self {
             engine,
-            component,
-            linker,
+            linked,
             _epoch_ticker: epoch_ticker,
         })
     }
@@ -133,13 +142,40 @@ impl WasmStorageHook {
     async fn instantiate(
         &self,
     ) -> Result<(Store<StorageHookWasiState>, StorageHookBindings), HookError> {
+        let linked = self
+            .linked
+            .as_ref()
+            .map_err(|e| HookError::Internal(format!("WASM instantiation failed: {e}")))?;
         let mut store = self.new_store();
-        let bindings =
-            StorageHookBindings::instantiate_async(&mut store, &self.component, &self.linker)
-                .await
-                .map_err(|e| HookError::Internal(format!("WASM instantiation failed: {e}")))?;
+        let bindings = linked
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|e| HookError::Internal(format!("WASM instantiation failed: {e}")))?;
         Ok((store, bindings))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many components this thread has linked: a test reads it around
+    /// its own calls.
+    static LINK_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Link `component` against the hook's imports and resolve the exports a call
+/// uses, so that a call only instantiates. The error is kept as text: the
+/// hook tells it at every call.
+fn link(
+    linker: &Linker<StorageHookWasiState>,
+    component: &Component,
+) -> Result<StorageHookPre<StorageHookWasiState>, String> {
+    #[cfg(test)]
+    LINK_PASSES.with(|passes| passes.set(passes.get() + 1));
+
+    linker
+        .instantiate_pre(component)
+        .and_then(StorageHookPre::new)
+        .map_err(|e| e.to_string())
 }
 
 /// The epoch deadline, in ticks of `interval_ms`, that gives a store
@@ -320,187 +356,5 @@ impl StorageHook for WasmStorageHook {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        collections::HashMap,
-        time::{Duration, Instant},
-    };
-
-    use wasmtime::{Instance, Module, Trap, TypedFunc};
-
-    use super::*;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    /// The hook compiles any component; the epoch tests drive its engine and
-    /// stores directly.
-    const EMPTY_COMPONENT: &[u8] = b"(component)";
-
-    /// A core module whose `spin` export loops `n` times. Every iteration
-    /// checks the epoch, so a call traps once its store's deadline has passed.
-    const SPIN_WAT: &str = r#"
-        (module
-            (func (export "spin") (param $n i32)
-                (loop $again
-                    (br_if $again
-                        (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))
-    "#;
-
-    fn spinner<T: 'static>(
-        store: &mut Store<T>,
-        module: &Module,
-    ) -> wasmtime::Result<TypedFunc<i32, ()>> {
-        Instance::new(&mut *store, module, &[])?.get_typed_func(&mut *store, "spin")
-    }
-
-    #[test]
-    fn deadline_ticks_counts_the_budget_in_whole_ticks() {
-        assert_eq!(deadline_ticks(CALL_BUDGET_MS, EPOCH_INTERVAL_MS), 50);
-        assert_eq!(deadline_ticks(5_099, 100), 50);
-        // A budget shorter than a tick still gets one tick.
-        assert_eq!(deadline_ticks(50, 100), 1);
-    }
-
-    /// Every store of the hook counts its deadline on the one epoch of the
-    /// hook's engine, so ticks are shared: a tick that lands right after a
-    /// call's store is created must not use up that call's budget.
-    #[test]
-    fn a_store_keeps_its_budget_when_the_epoch_ticks() -> TestResult {
-        let hook = WasmStorageHook::new(EMPTY_COMPONENT)?;
-        let module = Module::new(&hook.engine, SPIN_WAT)?;
-
-        let mut store = hook.new_store();
-        hook.engine.increment_epoch();
-        let outcome = spinner(&mut store, &module)?.call(&mut store, 1_000);
-        assert!(outcome.is_ok(), "one tick ended the call: {outcome:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_store_runs_out_once_its_budget_has_ticked_by() -> TestResult {
-        let hook = WasmStorageHook::new(EMPTY_COMPONENT)?;
-        let module = Module::new(&hook.engine, SPIN_WAT)?;
-
-        let mut store = hook.new_store();
-        for _ in 0..deadline_ticks(CALL_BUDGET_MS, EPOCH_INTERVAL_MS) {
-            hook.engine.increment_epoch();
-        }
-        let trap = spinner(&mut store, &module)?
-            .call(&mut store, 1_000)
-            .expect_err("a call past its budget must be interrupted");
-        assert_eq!(trap.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
-        Ok(())
-    }
-
-    #[test]
-    fn the_hook_ticks_its_engine_until_it_is_dropped() -> TestResult {
-        let hook = WasmStorageHook::new(EMPTY_COMPONENT)?;
-        let engine = hook.engine.clone();
-        let module = Module::new(&engine, SPIN_WAT)?;
-
-        // While the hook lives, its engine's epoch advances with no call
-        // driving it: a store one tick from its deadline runs out.
-        let mut store = Store::new(&engine, ());
-        store.set_epoch_deadline(1);
-        let spin = spinner(&mut store, &module)?;
-        let started = Instant::now();
-        let trap = loop {
-            match spin.call(&mut store, 1_000) {
-                Err(trap) => break trap,
-                Ok(()) => {
-                    assert!(
-                        started.elapsed() < Duration::from_secs(5),
-                        "the hook's engine did not tick within 5 s"
-                    );
-                    thread::sleep(Duration::from_millis(10));
-                }
-            }
-        };
-        assert_eq!(trap.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
-
-        // Once the hook is dropped, the epoch stands still.
-        drop(hook);
-        let mut store = Store::new(&engine, ());
-        store.set_epoch_deadline(1);
-        thread::sleep(Duration::from_millis(500));
-        let outcome = spinner(&mut store, &module)?.call(&mut store, 1_000);
-        assert!(
-            outcome.is_ok(),
-            "the epoch ticked after the drop: {outcome:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn operation_conversion_round_trips() {
-        let ops = [
-            StorageOperation::CreateConversation,
-            StorageOperation::GetConversation,
-            StorageOperation::UpdateConversation,
-            StorageOperation::DeleteConversation,
-            StorageOperation::CreateItem,
-            StorageOperation::LinkItem,
-            StorageOperation::LinkItems,
-            StorageOperation::ListItems,
-            StorageOperation::GetItem,
-            StorageOperation::IsItemLinked,
-            StorageOperation::DeleteItem,
-            StorageOperation::StoreResponse,
-            StorageOperation::GetResponse,
-            StorageOperation::DeleteResponse,
-            StorageOperation::GetResponseChain,
-            StorageOperation::ListIdentifierResponses,
-            StorageOperation::DeleteIdentifierResponses,
-        ];
-        // Verify all variants convert without panic
-        for op in ops {
-            let _ = to_wit_operation(op);
-        }
-    }
-
-    #[test]
-    fn context_conversion_none_returns_empty() {
-        let entries = to_wit_context(None);
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn context_conversion_preserves_entries() {
-        let mut data = HashMap::new();
-        data.insert("tenant_id".to_string(), "abc".to_string());
-        data.insert("user".to_string(), "bob".to_string());
-        let ctx = RequestContext::with_data(data);
-        let entries = to_wit_context(Some(&ctx));
-        assert_eq!(entries.len(), 2);
-        let map: HashMap<_, _> = entries
-            .iter()
-            .map(|e| (e.key.as_str(), e.value.as_str()))
-            .collect();
-        assert_eq!(map["tenant_id"], "abc");
-        assert_eq!(map["user"], "bob");
-    }
-
-    #[test]
-    fn extra_columns_round_trip() {
-        let mut extra = ExtraColumns::new();
-        extra.insert("col_a".to_string(), Value::String("val_a".to_string()));
-        extra.insert("col_b".to_string(), Value::Number(42.into()));
-
-        let wit = to_wit_extra_columns(&extra);
-        assert_eq!(wit.len(), 2);
-
-        let back = from_wit_extra_columns(wit);
-        assert_eq!(back.len(), 2);
-        assert_eq!(back["col_a"], Value::String("val_a".to_string()));
-        // Numeric values become their string representation
-        assert_eq!(back["col_b"], Value::String("42".to_string()));
-    }
-
-    #[test]
-    fn invalid_wasm_bytes_returns_error() {
-        let result = WasmStorageHook::new(b"not a valid wasm component");
-        assert!(result.is_err());
-        let err = result.err().unwrap();
-        assert!(err.contains("component compilation failed"), "got: {err}");
-    }
-}
+#[path = "../tests/unit/storage_hook/tests.rs"]
+mod tests;

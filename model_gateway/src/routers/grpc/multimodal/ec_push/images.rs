@@ -7,6 +7,13 @@ use smg_worker::identity::basic::Worker;
 
 use crate::routers::grpc::{context::EncodeWorkerAssignment, proto_wrapper::ProtoGenerateRequest};
 
+#[cfg(test)]
+thread_local! {
+    /// The batched keys a merge read on this thread, one step a key of the
+    /// list: the count a merge case reads.
+    static KEY_TEST_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct ImageGroup {
     pub worker: Arc<dyn Worker>,
     indices: Vec<usize>,
@@ -22,7 +29,7 @@ fn tokens(request: &vllm::GenerateRequest) -> Option<&[u32]> {
 
 /// Batch images assigned to the same E; leave single-E and mixed media alone.
 pub(super) fn split(
-    request: &ProtoGenerateRequest,
+    request: &mut ProtoGenerateRequest,
     assignments: &[EncodeWorkerAssignment],
     anchor: u32,
 ) -> Option<Vec<ImageGroup>> {
@@ -40,50 +47,72 @@ pub(super) fn split(
     {
         return None;
     }
-    let mut groups: Vec<ImageGroup> = Vec::new();
+    let mut owners: Vec<(Arc<dyn Worker>, Vec<usize>)> = Vec::new();
     for (index, assignment) in assignments.iter().enumerate() {
         if assignment.item_index != index {
             return None;
         }
-        let group = groups.iter().position(|group| {
-            group.worker.url() == assignment.worker.url()
-                && group.worker.dp_rank() == assignment.worker.dp_rank()
+        let owner = owners.iter().position(|(worker, _)| {
+            worker.url() == assignment.worker.url()
+                && worker.dp_rank() == assignment.worker.dp_rank()
         });
-        if let Some(group) = group {
-            groups[group].indices.push(index);
+        if let Some(owner) = owner {
+            owners[owner].1.push(index);
         } else {
-            groups.push(ImageGroup {
-                worker: assignment.worker.clone(),
-                indices: vec![index],
-                request: request.clone(),
-            });
+            owners.push((assignment.worker.clone(), vec![index]));
         }
     }
-    if groups.len() < 2 {
+    if owners.len() < 2 {
         return None;
     }
-    for group in &mut groups {
-        let ProtoGenerateRequest::Vllm(child) = &mut group.request else {
+    // The request is copied once: an item carries its whole `url` (a `data:`
+    // url is the payload), so a copy per group would copy every payload once
+    // per encoder. The ids and the text are set aside around that copy, not
+    // copied, and its items are taken out; each group then gets the ids it
+    // keeps and its own items, moved.
+    let vllm::generate_request::Input::Tokenized(prompt) = original.input.as_mut()? else {
+        return None;
+    };
+    let ids = std::mem::take(&mut prompt.input_ids);
+    let text = std::mem::take(&mut prompt.original_text);
+    let mut rest = original.clone();
+    if let Some(vllm::generate_request::Input::Tokenized(prompt)) = original.input.as_mut() {
+        prompt.input_ids = ids;
+        prompt.original_text = text;
+    }
+    let input = tokens(original)?;
+    let mut items = std::mem::take(&mut rest.media_refs.as_mut()?.items);
+    let mut groups = Vec::with_capacity(owners.len());
+    let last = owners.len() - 1;
+    for (turn, (worker, indices)) in owners.into_iter().enumerate() {
+        // The last group takes what is left itself.
+        let mut child = if turn == last {
+            std::mem::take(&mut rest)
+        } else {
+            rest.clone()
+        };
+        let vllm::generate_request::Input::Tokenized(child_input) = child.input.as_mut()? else {
             return None;
         };
-        let vllm::generate_request::Input::Tokenized(input) = child.input.as_mut()? else {
-            return None;
-        };
-        input.original_text.clear();
         let mut index = 0;
-        input.input_ids.retain(|&token| {
+        let mut ids = Vec::with_capacity(input.len() - items.len() + indices.len());
+        ids.extend(input.iter().copied().filter(|&token| {
             if token != anchor {
                 return true;
             }
-            let keep = group.indices.binary_search(&index).is_ok();
+            let keep = indices.binary_search(&index).is_ok();
             index += 1;
             keep
-        });
-        let mut index = 0;
-        child.media_refs.as_mut()?.items.retain(|_| {
-            let keep = group.indices.binary_search(&index).is_ok();
-            index += 1;
-            keep
+        }));
+        child_input.input_ids = ids;
+        child.media_refs.as_mut()?.items = indices
+            .iter()
+            .map(|&item| std::mem::take(&mut items[item]))
+            .collect();
+        groups.push(ImageGroup {
+            worker,
+            indices,
+            request: ProtoGenerateRequest::Vllm(child),
         });
     }
     Some(groups)
@@ -92,12 +121,12 @@ pub(super) fn split(
 /// Merge only updates confined to each image anchor. A processor with other
 /// prompt edits falls back to the existing full-prompt encode path.
 pub(super) fn merge(
-    request: &ProtoGenerateRequest,
+    request: &mut ProtoGenerateRequest,
     groups: &[ImageGroup],
     anchor: Option<u32>,
 ) -> Option<ProtoGenerateRequest> {
     let anchor = anchor?;
-    let ProtoGenerateRequest::Vllm(original) = request else {
+    let ProtoGenerateRequest::Vllm(original) = &*request else {
         return None;
     };
     let original_tokens = tokens(original)?;
@@ -170,11 +199,25 @@ pub(super) fn merge(
     let mut mm = first.clone();
     mm.mm_hashes.clear();
     mm.mm_placeholders.clear();
-    mm.model_specific_tensors.clear();
-    for (key, template) in &first.model_specific_tensors {
-        if !first.batched_keys.contains(key) {
-            return None;
+    // The clone holds the tensors of the first answer. A key of the list
+    // takes the payload of its tensor there, once: a key the list repeats
+    // and a key that holds no tensor take nothing.
+    let mut listed = 0;
+    for key in &first.batched_keys {
+        #[cfg(test)]
+        KEY_TEST_STEPS.set(KEY_TEST_STEPS.get() + 1);
+        if let Some(tensor) = mm.model_specific_tensors.get_mut(key) {
+            if tensor.payload.take().is_some() {
+                listed += 1;
+            }
         }
+    }
+    // A tensor the list does not name, or a listed one that holds no payload,
+    // declines the merge ahead of every copy.
+    if listed != mm.model_specific_tensors.len() {
+        return None;
+    }
+    for (key, merged) in &mut mm.model_specific_tensors {
         let mut data = Vec::new();
         for &(batch, local, _) in &images {
             let tensor = batch.model_specific_tensors.get(key)?;
@@ -182,9 +225,9 @@ pub(super) fn merge(
                 return None;
             };
             let rows = batch.mm_hashes.len();
-            if tensor.dtype != template.dtype
+            if tensor.dtype != merged.dtype
                 || tensor.shape.first().copied()? as usize != rows
-                || tensor.shape.get(1..)? != template.shape.get(1..)?
+                || tensor.shape.get(1..)? != merged.shape.get(1..)?
                 || bytes.len() % rows != 0
             {
                 return None;
@@ -192,10 +235,8 @@ pub(super) fn merge(
             let stride = bytes.len() / rows;
             data.extend_from_slice(bytes.get(local * stride..(local + 1) * stride)?);
         }
-        let mut tensor = template.clone();
-        tensor.shape[0] = count.try_into().ok()?;
-        tensor.payload = Some(vllm::tensor_data::Payload::Inline(data.into()));
-        mm.model_specific_tensors.insert(key.clone(), tensor);
+        merged.shape[0] = count.try_into().ok()?;
+        merged.payload = Some(vllm::tensor_data::Payload::Inline(data.into()));
     }
     let mut expanded = Vec::new();
     let mut index = 0;
@@ -219,8 +260,10 @@ pub(super) fn merge(
             transfer_ids.into_iter().collect::<Option<Vec<_>>>()?.into(),
         );
     }
-    let mut merged = request.clone();
-    if !merged.apply_media_identity(&vllm::MediaIdentity {
+    // The identity below replaces the references, so they are left out of
+    // the copy rather than copied.
+    let mut merged = request.clone_without_mm_pixels_or_media_refs();
+    if !merged.apply_media_identity(vllm::MediaIdentity {
         prompt_token_ids: expanded,
         mm_inputs: Some(mm),
         extra_mm_inputs: Vec::new(),
@@ -235,212 +278,5 @@ pub(super) fn merge(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
-
-    fn fixture() -> (ProtoGenerateRequest, Vec<EncodeWorkerAssignment>) {
-        let request = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
-            input: Some(vllm::generate_request::Input::Tokenized(
-                vllm::TokenizedInput {
-                    input_ids: vec![11, 9, 12, 9, 13, 9, 14],
-                    original_text: "original".into(),
-                },
-            )),
-            media_refs: Some(vllm::MediaRefs {
-                items: ["a", "b", "a"]
-                    .into_iter()
-                    .map(|url| vllm::MediaRef {
-                        modality: Modality::Image as i32,
-                        url: url.into(),
-                    })
-                    .collect(),
-            }),
-            ..Default::default()
-        }));
-        let workers: Vec<Arc<dyn Worker>> = ["grpc://e0:9000", "grpc://e1:9000"]
-            .into_iter()
-            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
-            .collect();
-        let assignments = [0, 1, 1]
-            .into_iter()
-            .enumerate()
-            .map(|(item_index, worker)| EncodeWorkerAssignment {
-                item_index,
-                worker: workers[worker].clone(),
-            })
-            .collect();
-        (request, assignments)
-    }
-
-    /// Complete each E group with different image lengths and per-occurrence PUSH ids.
-    fn complete(groups: &mut [ImageGroup]) {
-        for group in groups {
-            let ProtoGenerateRequest::Vllm(child) = &group.request else {
-                panic!()
-            };
-            let refs = &child.media_refs.as_ref().unwrap().items;
-            let mut mm = vllm::MultimodalInputs {
-                modality: Modality::Image as i32,
-                batched_keys: vec!["image_grid_thw".into()],
-                ..Default::default()
-            };
-            let mut expanded = Vec::new();
-            let mut local = 0;
-            let mut grid = Vec::new();
-            let mut handles = serde_json::Map::new();
-            for &token in tokens(child).unwrap() {
-                if token != 9 {
-                    expanded.push(token);
-                    continue;
-                }
-                let hash = &refs[local].url;
-                let length = if hash == "a" { 2 } else { 3 };
-                mm.mm_hashes.push(hash.clone());
-                mm.mm_placeholders.push(vllm::PlaceholderRange {
-                    offset: expanded.len() as u32,
-                    length,
-                });
-                expanded.extend(std::iter::repeat_n(9, length as usize));
-                grid.extend(
-                    [1_i64, length as i64, 4]
-                        .into_iter()
-                        .flat_map(i64::to_le_bytes),
-                );
-                handles.insert(hash.clone(), serde_json::json!({"size_bytes": 128}));
-                local += 1;
-            }
-            mm.model_specific_tensors.insert(
-                "image_grid_thw".into(),
-                vllm::TensorData {
-                    shape: vec![local as u32, 3],
-                    dtype: "int64".into(),
-                    payload: Some(vllm::tensor_data::Payload::Inline(grid.into())),
-                },
-            );
-            let mut params = serde_json::json!({"ec_items": group.indices.iter().map(|i| {
-            serde_json::json!({"transfer_id": format!("t{i}")})
-        }).collect::<Vec<_>>()});
-            super::super::apply_completion(
-                &mut group.request,
-                vllm::GenerateComplete {
-                    media_identity: Some(vllm::MediaIdentity {
-                        prompt_token_ids: expanded,
-                        mm_inputs: Some(mm),
-                        extra_mm_inputs: vec![],
-                    }),
-                    ec_transfer_params_json: Some(serde_json::Value::Object(handles).to_string()),
-                    ..Default::default()
-                },
-                &mut params,
-                "ECMooncakeConnector",
-            )
-            .unwrap();
-        }
-    }
-
-    #[test]
-    fn grouped_images_restore_text_order_grids_and_duplicate_transfers() {
-        let (request, assignments) = fixture();
-        let mut groups = split(&request, &assignments, 9).unwrap();
-        assert_eq!(
-            groups.iter().map(|g| g.indices.clone()).collect::<Vec<_>>(),
-            vec![vec![0], vec![1, 2]]
-        );
-        complete(&mut groups);
-        groups.reverse(); // Encoder completion order must not affect prompt order.
-        let ProtoGenerateRequest::Vllm(merged) = merge(&request, &groups, Some(9)).unwrap() else {
-            panic!()
-        };
-        assert_eq!(
-            tokens(&merged).unwrap(),
-            &[11, 9, 9, 12, 9, 9, 9, 13, 9, 9, 14]
-        );
-        assert!(merged.media_refs.is_none());
-        let mm = merged.mm_inputs.unwrap();
-        assert_eq!(mm.mm_hashes, ["a", "b", "a"]);
-        assert_eq!(
-            mm.mm_placeholders
-                .iter()
-                .map(|p| (p.offset, p.length))
-                .collect::<Vec<_>>(),
-            [(1, 2), (4, 3), (8, 2)]
-        );
-        let grid = &mm.model_specific_tensors["image_grid_thw"];
-        assert_eq!(grid.shape, [3, 3]);
-        let Some(vllm::tensor_data::Payload::Inline(bytes)) = &grid.payload else {
-            panic!()
-        };
-        let values: Vec<_> = bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .copied()
-            .map(i64::from_le_bytes)
-            .collect();
-        assert_eq!(values, [1, 2, 4, 1, 3, 4, 1, 2, 4]);
-        let handles: serde_json::Value =
-            serde_json::from_str(merged.ec_transfer_params_json.as_ref().unwrap()).unwrap();
-        assert_eq!(
-            handles["ec_items"],
-            serde_json::json!([
-                {"mm_hash":"a", "transfer_id":"t0"},
-                {"mm_hash":"b", "transfer_id":"t1"},
-                {"mm_hash":"a", "transfer_id":"t2"},
-            ])
-        );
-    }
-
-    #[test]
-    fn pull_handles_from_different_encoders_are_merged_without_push_ids() {
-        let (request, assignments) = fixture();
-        let mut groups = split(&request, &assignments, 9).unwrap();
-        complete(&mut groups);
-        for group in &mut groups {
-            let ProtoGenerateRequest::Vllm(child) = &mut group.request else {
-                panic!()
-            };
-            let mut handles: serde_json::Value =
-                serde_json::from_str(child.ec_transfer_params_json.as_ref().unwrap()).unwrap();
-            handles.as_object_mut().unwrap().remove("ec_items");
-            child.ec_transfer_params_json = Some(handles.to_string());
-        }
-        let ProtoGenerateRequest::Vllm(merged) = merge(&request, &groups, Some(9)).unwrap() else {
-            panic!()
-        };
-        let handles: serde_json::Value =
-            serde_json::from_str(merged.ec_transfer_params_json.as_ref().unwrap()).unwrap();
-        assert!(handles.get("ec_items").is_none());
-        assert_eq!(handles["a"]["size_bytes"], 128);
-        assert_eq!(handles["b"]["size_bytes"], 128);
-    }
-
-    #[test]
-    fn incompatible_prompt_edits_leave_the_original_request_intact() {
-        let (request, assignments) = fixture();
-        let mut groups = split(&request, &assignments, 9).unwrap();
-        complete(&mut groups);
-        let ProtoGenerateRequest::Vllm(child) = &mut groups[0].request else {
-            panic!()
-        };
-        let Some(vllm::generate_request::Input::Tokenized(input)) = child.input.as_mut() else {
-            panic!()
-        };
-        input.input_ids[0] = 77;
-        assert!(merge(&request, &groups, Some(9)).is_none());
-        assert!(request.has_vllm_media_refs());
-    }
-
-    #[test]
-    fn single_encoder_and_mixed_modalities_keep_the_whole_prompt() {
-        let (request, mut assignments) = fixture();
-        assignments[0].worker = assignments[1].worker.clone();
-        assert!(split(&request, &assignments, 9).is_none());
-        let (mut request, assignments) = fixture();
-        let ProtoGenerateRequest::Vllm(original) = &mut request else {
-            panic!()
-        };
-        original.media_refs.as_mut().unwrap().items[1].modality = Modality::Video as i32;
-        assert!(split(&request, &assignments, 9).is_none());
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/multimodal/ec_push/images/tests.rs"]
+mod tests;

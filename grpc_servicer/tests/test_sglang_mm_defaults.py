@@ -3,7 +3,10 @@
 from types import SimpleNamespace
 
 import pytest
+from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
 from smg_grpc_servicer.sglang import mm_broadcast, mm_defaults, rust
+
+_FETCH_ENV_VARS = tuple(env for spec in mm_defaults._FETCH_OPTION_SPECS for env in spec[1:3])
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
@@ -61,6 +64,7 @@ def test_worker_launch_derives_dtype_and_admission(monkeypatch):
         "SMG_SERVICER_WORKER_THREADS",
         "SMG_MM_THREADS",
         "SMG_MM_IMAGE_CONCURRENCY",
+        *_FETCH_ENV_VARS,
     ]:
         monkeypatch.setenv(key, "")
         monkeypatch.delenv(key)
@@ -107,3 +111,189 @@ def test_rust_server_facts_advertise_effective_encoder_dtype(dtype):
     facts = rust.server_facts(SimpleNamespace(), SimpleNamespace(dtype="torch." + dtype))
     expected = "float32" if dtype == "float8_e4m3fn" else dtype
     assert json.loads(facts["server_args_json"])["multimodal_encoder_dtype"] == expected
+
+
+def test_fetch_options_defaults_and_blank_env():
+    """Unset or blank fetch env vars resolve to Rust servicer defaults."""
+    expected = {
+        "fetch_timeout_ms": 10_000,
+        "video_fetch_timeout_ms": 30_000,
+        "fetch_max_retries": 0,
+        "fetch_initial_backoff_ms": 50,
+        "fetch_max_backoff_ms": 5_000,
+    }
+    assert mm_defaults.fetch_options({}) == expected
+    assert (
+        mm_defaults.fetch_options(
+            {
+                "SMG_SGLANG_MM_FETCH_TIMEOUT_MS": " ",
+                "SMG_MM_FETCH_TIMEOUT_MS": "",
+                "SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS": "",
+                "SMG_MM_VIDEO_FETCH_TIMEOUT_MS": "   ",
+                "SMG_SGLANG_MM_FETCH_MAX_RETRIES": " ",
+                "SMG_MM_FETCH_MAX_RETRIES": "",
+                "SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS": "",
+                "SMG_MM_FETCH_INITIAL_BACKOFF_MS": " ",
+                "SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS": " ",
+                "SMG_MM_FETCH_MAX_BACKOFF_MS": "",
+            }
+        )
+        == expected
+    )
+
+
+def test_fetch_options_env_precedence_and_generic_fallback():
+    """SGLang-specific env vars override generic SMG_MM_* fallbacks, including zero retries."""
+    assert mm_defaults.fetch_options(
+        {
+            "SMG_MM_FETCH_TIMEOUT_MS": "15000",
+            "SMG_MM_VIDEO_FETCH_TIMEOUT_MS": "45000",
+            "SMG_MM_FETCH_MAX_RETRIES": "3",
+            "SMG_MM_FETCH_INITIAL_BACKOFF_MS": "100",
+            "SMG_MM_FETCH_MAX_BACKOFF_MS": "2000",
+        }
+    ) == {
+        "fetch_timeout_ms": 15_000,
+        "video_fetch_timeout_ms": 45_000,
+        "fetch_max_retries": 3,
+        "fetch_initial_backoff_ms": 100,
+        "fetch_max_backoff_ms": 2_000,
+    }
+    assert mm_defaults.fetch_options(
+        {
+            "SMG_SGLANG_MM_FETCH_TIMEOUT_MS": "20000",
+            "SMG_MM_FETCH_TIMEOUT_MS": "15000",
+            "SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS": " ",
+            "SMG_MM_VIDEO_FETCH_TIMEOUT_MS": "60000",
+            "SMG_SGLANG_MM_FETCH_MAX_RETRIES": "0",
+            "SMG_MM_FETCH_MAX_RETRIES": "5",
+            "SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS": "250",
+            "SMG_MM_FETCH_INITIAL_BACKOFF_MS": "100",
+            "SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS": "250",
+            "SMG_MM_FETCH_MAX_BACKOFF_MS": "2000",
+        }
+    ) == {
+        "fetch_timeout_ms": 20_000,
+        "video_fetch_timeout_ms": 60_000,
+        "fetch_max_retries": 0,
+        "fetch_initial_backoff_ms": 250,
+        "fetch_max_backoff_ms": 250,
+    }
+
+
+@pytest.mark.parametrize(
+    ("env_name", "bad_value"),
+    [
+        ("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "0"),
+        ("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "-5"),
+        ("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "bad"),
+        ("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "1.5"),
+        ("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", str(1 << 64)),
+        ("SMG_MM_FETCH_TIMEOUT_MS", "0"),
+        ("SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS", "0"),
+        ("SMG_MM_VIDEO_FETCH_TIMEOUT_MS", "bad"),
+        ("SMG_SGLANG_MM_FETCH_MAX_RETRIES", "-1"),
+        ("SMG_SGLANG_MM_FETCH_MAX_RETRIES", "bad"),
+        ("SMG_SGLANG_MM_FETCH_MAX_RETRIES", str(1 << 32)),
+        ("SMG_MM_FETCH_MAX_RETRIES", "-1"),
+        ("SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS", "0"),
+        ("SMG_MM_FETCH_INITIAL_BACKOFF_MS", "bad"),
+        ("SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS", "0"),
+        ("SMG_MM_FETCH_MAX_BACKOFF_MS", "-10"),
+    ],
+)
+def test_fetch_options_rejects_invalid_values(env_name, bad_value):
+    """Invalid integer, range, or overflow values raise ServicerConfigError naming the var."""
+    with pytest.raises(ServicerConfigError, match=env_name):
+        mm_defaults.fetch_options({env_name: bad_value})
+
+
+def test_fetch_options_rejects_max_backoff_below_initial():
+    """Backoff upper bound below initial backoff fails fast with both knob names."""
+    with pytest.raises(
+        ServicerConfigError,
+        match=r"SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS \(200\) must be >= SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS \(500\)",
+    ):
+        mm_defaults.fetch_options(
+            {
+                "SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS": "500",
+                "SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS": "200",
+            }
+        )
+    with pytest.raises(
+        ServicerConfigError,
+        match=r"SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS \(5000\) must be >= SMG_MM_FETCH_INITIAL_BACKOFF_MS \(6000\)",
+    ):
+        mm_defaults.fetch_options({"SMG_MM_FETCH_INITIAL_BACKOFF_MS": "6000"})
+    with pytest.raises(
+        ServicerConfigError,
+        match=r"SMG_MM_FETCH_MAX_BACKOFF_MS \(10\) must be >= SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS \(50\)",
+    ):
+        mm_defaults.fetch_options({"SMG_MM_FETCH_MAX_BACKOFF_MS": "10"})
+
+
+def test_fetch_options_accepts_inclusive_upper_bounds_and_rejects_bad_primary():
+    """Inclusive u32/u64 maxima succeed; an invalid primary env fails without falling back."""
+    u32_max = (1 << 32) - 1
+    u64_max = (1 << 64) - 1
+    assert mm_defaults.fetch_options(
+        {
+            "SMG_SGLANG_MM_FETCH_TIMEOUT_MS": str(u64_max),
+            "SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS": str(u64_max),
+            "SMG_SGLANG_MM_FETCH_MAX_RETRIES": str(u32_max),
+            "SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS": str(u64_max),
+            "SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS": str(u64_max),
+        }
+    ) == {
+        "fetch_timeout_ms": u64_max,
+        "video_fetch_timeout_ms": u64_max,
+        "fetch_max_retries": u32_max,
+        "fetch_initial_backoff_ms": u64_max,
+        "fetch_max_backoff_ms": u64_max,
+    }
+    with pytest.raises(ServicerConfigError, match="SMG_SGLANG_MM_FETCH_TIMEOUT_MS"):
+        mm_defaults.fetch_options(
+            {
+                "SMG_SGLANG_MM_FETCH_TIMEOUT_MS": "bad",
+                "SMG_MM_FETCH_TIMEOUT_MS": "15000",
+            }
+        )
+
+
+def test_fetch_options_overrides_merge_and_validate_strictly():
+    """Valid partial overrides merge before backoff checks; invalid overrides raise ServicerConfigError."""
+    # Override max_backoff above env initial_backoff (6000 > default 5000) succeeds.
+    assert (
+        mm_defaults.fetch_options(
+            {"SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS": "6000"},
+            overrides={"fetch_max_backoff_ms": 10_000},
+        )["fetch_max_backoff_ms"]
+        == 10_000
+    )
+    # Override initial_backoff below env max_backoff (20 < default 50) succeeds.
+    assert (
+        mm_defaults.fetch_options(
+            {"SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS": "20"},
+            overrides={"fetch_initial_backoff_ms": 10},
+        )["fetch_initial_backoff_ms"]
+        == 10
+    )
+    # Invalid env for an already-overridden key does not fail.
+    assert (
+        mm_defaults.fetch_options(
+            {"SMG_SGLANG_MM_FETCH_TIMEOUT_MS": "bad"},
+            overrides={"fetch_timeout_ms": 12_000},
+        )["fetch_timeout_ms"]
+        == 12_000
+    )
+    for bad_overrides, match in (
+        ({"fetch_timeout_ms": 0}, "fetch_timeout_ms"),
+        ({"video_fetch_timeout_ms": False}, "video_fetch_timeout_ms"),
+        ({"fetch_max_retries": True}, "fetch_max_retries"),
+        ({"fetch_max_retries": -1}, "fetch_max_retries"),
+        ({"fetch_max_retries": 1 << 32}, "fetch_max_retries"),
+        ({"fetch_initial_backoff_ms": 1.5}, "fetch_initial_backoff_ms"),
+        ({"fetch_max_backoff_ms": "5000"}, "fetch_max_backoff_ms"),
+    ):
+        with pytest.raises(ServicerConfigError, match=match):
+            mm_defaults.fetch_options({}, overrides=bad_overrides)

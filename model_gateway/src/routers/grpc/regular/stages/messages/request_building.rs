@@ -67,6 +67,8 @@ fn build_messages_backed_plan(
             id_prefix: "msg_",
             model: &messages_request.model,
             processed_text,
+            // A Messages answer has no field for the prompt.
+            return_prompt_text: false,
             token_ids,
             tool_constraints,
             // A Messages body names no format of its own.
@@ -118,6 +120,7 @@ impl BuildStage for MessageRequestBuildingStage {
             ));
         };
 
+        let generation_prompt = processed_messages.generation_prompt;
         let continued_final_message = processed_messages.continued_final_message;
         let provider = ctx
             .state
@@ -131,6 +134,7 @@ impl BuildStage for MessageRequestBuildingStage {
                 utils::messages_reasoning_starts_in_prefill_for(
                     &messages_request,
                     provider,
+                    generation_prompt,
                     continued_final_message,
                     tokenizer,
                 )
@@ -198,7 +202,7 @@ impl BuildStage for MessageRequestBuildingStage {
             multimodal_data,
             self.settings,
         )?;
-        spec.reasoning_in_prefill = require_reasoning;
+
         spec.prompt_tokens = prompt_tokens;
         // The selected worker's window, for the stop reason of a `length`
         // finish (`MessagesResponseSpec::length_stop_reason`).
@@ -208,7 +212,7 @@ impl BuildStage for MessageRequestBuildingStage {
             .as_ref()
             .and_then(|workers| selection_context_length(workers, &ctx.input.model_id));
         spec.symphony = assignment;
-        spec.parser_names.clone_from(&ctx.state.parser_names);
+        spec.stop_rest.clone_from(&ctx.state.response.stop_rest);
         Ok(BuildOutput {
             plan,
             spec: ResponseSpec::Messages(spec),
@@ -227,59 +231,5 @@ impl BuildStage for MessageRequestBuildingStage {
 }
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::messages::CreateMessageRequest;
-    use serde_json::json;
-
-    use super::*;
-    use crate::routers::grpc::{
-        context::{ClientSelection, ExecutionPlanKind},
-        regular::stages::testing::{
-            assert_fixed_request_plan, components, mock_backend_client, FORCED_CALL_TAG,
-        },
-    };
-
-    const MODEL: &str = "test-model";
-
-    /// The builder's sequence on the fixed request of
-    /// [`assert_fixed_request_plan`], asked as a Messages request with no
-    /// worker selected and the prompt's thought decided closed: the plan and
-    /// the stamp read as pinned there, with the id under the Messages prefix.
-    #[tokio::test]
-    async fn a_fixed_messages_request_builds_the_pinned_plan_and_stamp() {
-        let (client, engine) = mock_backend_client(MODEL).await;
-        let messages: Arc<CreateMessageRequest> = Arc::new(
-            serde_json::from_value(json!({
-                "model": MODEL, "temperature": 0.5, "max_tokens": 7,
-                "messages": [{"role": "user", "content": "hi"}]
-            }))
-            .expect("a Messages request"),
-        );
-        let mut ctx = RequestContext::for_messages_carrying_its_tools(
-            Arc::clone(&messages),
-            None,
-            MODEL.to_string(),
-            components(),
-        );
-        ctx.state.clients = Some(ClientSelection::Single { client });
-        let (plan, stamp) = build_messages_backed_plan(
-            &mut ctx,
-            &messages,
-            "<prompt>".to_string(),
-            vec![1, 2, 3],
-            Some(("structural_tag".to_string(), FORCED_CALL_TAG.to_string())),
-            None,
-            false,
-            false,
-            None,
-            PlanSettings {
-                inject_pd_metadata: false,
-                plan_kind: ExecutionPlanKind::Single,
-            },
-        )
-        .map_err(|refusal| refusal.status())
-        .expect("built");
-        engine.abort();
-        assert_fixed_request_plan(&plan, &stamp, "msg_");
-    }
-}
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/messages/request_building/tests.rs"]
+mod tests;

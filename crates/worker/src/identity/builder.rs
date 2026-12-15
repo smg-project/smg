@@ -4,12 +4,17 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::sync::mpsc;
 
 use super::{
-    basic::{BasicWorker, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime, WorkerType},
+    basic::{
+        BasicWorker, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime, WorkerType,
+        ZmqRankDiscovery,
+    },
     endpoint::Endpoint,
-    metadata::DecodingLabels,
+    metadata::{DecodingLabels, WorkerKeyCheck},
+    running_window::running_window,
 };
 use crate::{
     connection::{
+        backend_tls::PoolTlsPolicyGuard,
         engine::{
             ConnectorDefault, EngineConnection, EngineConnectionCache, EngineConnector, NoConnector,
         },
@@ -18,12 +23,12 @@ use crate::{
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig},
         overload::OverloadThresholds,
-        resilience::ResolvedResilience,
+        resilience::{ResolvedResilience, StatusTables},
     },
     identity::basic::Worker,
     metrics::writers::WorkerHandles,
     model_card::ModelCard,
-    pd::pairing::PdPairing,
+    pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::WorkerSignal,
     settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     worker::{
@@ -47,6 +52,7 @@ pub fn rank_url(base: &str, rank: usize) -> String {
 /// its own ([`ConnectorDefault`]).
 pub struct BasicWorkerBuilder<D = NoConnector> {
     spec: WorkerSpec,
+    key_check: WorkerKeyCheck,
     /// Resolved health config (router defaults + per-worker overrides).
     /// If not set, falls back to `HealthCheckConfig::default()`.
     health_config: Option<HealthCheckConfig>,
@@ -63,6 +69,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// An engine connection that is already made (if not set, the worker
     /// connects on first use).
     engine_connection: Option<Arc<dyn EngineConnection>>,
+    zmq_rank_discovery: ZmqRankDiscovery,
     /// The connection slot of the rank workers of one ZMQ engine group (if
     /// not set, the worker has a slot of its own).
     shared_engine_connection: Option<Arc<EngineConnectionCache>>,
@@ -71,8 +78,15 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     engine_connector: Option<Arc<dyn EngineConnector>>,
     /// The type that names the default; no value is held.
     default_connector: PhantomData<fn() -> D>,
-    /// Pre-built worker-directed HTTP client (if not set, a default is created).
-    http_client: Option<Arc<reqwest::Client>>,
+    /// Pre-built or cache-backed worker-directed HTTP client slot (if not set,
+    /// a deferred fallback slot is created).
+    http_client: Option<Arc<LazyHttpClient>>,
+    /// Optional live `InferencePool` TLS policy guard invalidating `http_client`
+    /// on rotation or removal.
+    http_client_policy_guard: Option<PoolTlsPolicyGuard>,
+    /// Optional HTTP request base URL override (e.g. SNI origin for IP-pinned
+    /// backend TLS clients).
+    http_request_base_url: Option<String>,
     /// Whether `http_client` speaks HTTP/2 prior knowledge.
     http2: bool,
     /// Resolved resilience config (if not set, defaults are used).
@@ -106,16 +120,20 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     pub fn from_spec(spec: WorkerSpec) -> Self {
         Self {
             spec,
+            key_check: WorkerKeyCheck::default(),
             health_config: None,
             health_endpoint: "/health".to_string(),
             zmq_startup_timeout: None,
             zmq_request_timeout: None,
             circuit_breaker_config: CircuitBreakerConfig::default(),
             engine_connection: None,
+            zmq_rank_discovery: ZmqRankDiscovery::Disabled,
             shared_engine_connection: None,
             engine_connector: None,
             default_connector: PhantomData,
             http_client: None,
+            http_client_policy_guard: None,
+            http_request_base_url: None,
             http2: false,
             resilience: None,
             initial_status: None,
@@ -123,6 +141,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
         }
+    }
+
+    /// A rebuild keeps the discovery address even when detection added a scheme to the URL.
+    pub fn check_replacement_key(worker: &dyn Worker, key: &str) -> Result<(), &'static str> {
+        let default = WorkerKeyCheck::default();
+        let previous = worker.as_any().downcast_ref::<BasicWorker>();
+        let policy = previous.map_or(&default, |worker| &worker.key_check);
+        policy.check(&worker.metadata().spec, *worker.connection_mode(), key)
     }
 
     /// A builder over a live worker's resolved state: the spec, HTTP/2, the
@@ -149,12 +175,26 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .status(worker.status());
         // `from_spec` starts on the built-in breaker config; with the live one
         // the registry's replacement adopts the live breaker and its state.
-        if let Some(config) = worker
-            .as_any()
-            .downcast_ref::<BasicWorker>()
-            .map(BasicWorker::circuit_breaker_config)
-        {
-            builder = builder.circuit_breaker_config(config);
+        if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+            builder.key_check = previous.key_check.clone();
+            builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
+            builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
+            builder
+                .http_request_base_url
+                .clone_from(&previous.http_request_base_url);
+            // Preserve the live slot (including cache-backed TLS hot-reload)
+            // without forcing a deferred never-HTTP slot, and preserve any
+            // attached `InferencePool` policy guard independently so replacing
+            // the client via `.http_client(...)` on the carried builder still
+            // carries the guard into the rebuilt worker.
+            builder.http_client_policy_guard = previous.http_client_policy_guard().cloned();
+            if previous.http_client.is_initialized() {
+                builder = builder.http_client_slot(Arc::clone(&previous.http_client));
+            }
+        } else if let Some(client) = worker.http_client_handle_if_initialized() {
+            // Non-BasicWorker implementations adopt an already-initialized
+            // client without forcing a deferred slot.
+            builder = builder.http_client(client);
         }
         // The rebuild connects the way the live worker does.
         if let Some(connector) = worker.engine_connector() {
@@ -162,10 +202,6 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         }
         if let Some(timeout) = metadata.zmq_request_timeout {
             builder = builder.zmq_request_timeout(timeout);
-        }
-        // A never-HTTP worker keeps a deferred client slot.
-        if let Some(client) = worker.http_client_handle_if_initialized() {
-            builder = builder.http_client(client);
         }
         builder
     }
@@ -180,6 +216,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         self.spec.api_key = Some(api_key.into());
         self
+    }
+
+    /// Detection can add a scheme to a bare address. Only the original can authorize the key.
+    pub fn discovery_api_key(mut self, original: &str, key: &str) -> Self {
+        self.key_check = WorkerKeyCheck::discovered_at(original);
+        self.api_key(key)
     }
 
     /// Set the worker type (Regular, Prefill, or Decode)
@@ -288,6 +330,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Registration's decision to expose a connected group as rank workers.
+    #[cfg(feature = "workflow")]
+    pub(crate) fn zmq_rank_discovery(mut self, discovery: ZmqRankDiscovery) -> Self {
+        self.zmq_rank_discovery = discovery;
+        self
+    }
+
     /// Share one connection slot with the other rank workers of a ZMQ engine
     /// group: the group's engines dial one socket set, so its rank workers
     /// run one handshake between them and follow its reconnects together.
@@ -317,7 +366,31 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// Set a pre-built worker-directed HTTP client. The strong handle keeps
     /// the client's shared cache entry alive for the worker's lifetime.
     pub fn http_client(mut self, client: Arc<reqwest::Client>) -> Self {
-        self.http_client = Some(client);
+        self.http_client = Some(Arc::new(LazyHttpClient::ready(client)));
+        self
+    }
+
+    /// Set a worker-directed HTTP client slot directly (for example a
+    /// cache-backed hot-reloadable slot from
+    /// [`crate::connection::http_client::WorkerHttpClientCache::slot`]).
+    pub fn http_client_slot(mut self, slot: Arc<LazyHttpClient>) -> Self {
+        self.http_client = Some(slot);
+        self
+    }
+
+    /// Attach a live [`PoolTlsPolicyGuard`] to the worker's HTTP client so
+    /// probes, load reads, label refreshes, and admin calls fail closed as
+    /// soon as the pool's `BackendTLSPolicy` rotates or is removed.
+    pub fn http_client_policy_guard(mut self, guard: PoolTlsPolicyGuard) -> Self {
+        self.http_client_policy_guard = Some(guard);
+        self
+    }
+
+    /// Set a transient HTTP request base URL (e.g. `https://<sni>:<port>` for
+    /// a Pod-IP-pinned backend TLS client) used for health, admin, metrics,
+    /// and label-refresh HTTP calls without altering [`Worker::base_url`].
+    pub fn http_request_base_url(mut self, url: impl Into<String>) -> Self {
+        self.http_request_base_url = Some(url.into());
         self
     }
 
@@ -427,6 +500,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
+        self.key_check.validate(&mut self.spec);
+
         // bootstrap_host is a PD/TCP-disaggregation concept (a host:port peer),
         // so derive it only for transports that carry a host. An ipc:// ZMQ
         // worker has no host; leave bootstrap_host empty rather than forcing the
@@ -442,10 +517,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .health_config
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
+        let redacted_url = self.spec.redacted_url();
         let metadata = WorkerMetadata {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
-            redacted_url: self.spec.redacted_url(),
+            running_window: running_window(&self.spec.labels, &redacted_url),
+            redacted_url,
             decoding: DecodingLabels::of(&self.spec),
             spec: Arc::new(self.spec),
             health_config,
@@ -456,6 +533,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_request_timeout: self.zmq_request_timeout,
             http2: self.http2,
             discovered_labels: Arc::new(self.discovered_labels),
+        };
+
+        let engine_connector = if self.key_check.result().is_ok() {
+            self.engine_connector.or_else(D::default_connector)
+        } else {
+            self.engine_connection = None;
+            self.shared_engine_connection = None;
+            None
         };
 
         // OnceCell for lock-free client access after initialization; ArcSwap so
@@ -484,16 +569,27 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                     WorkerStatus::Pending
                 });
 
-        let http_client = Arc::new(match self.http_client {
-            Some(client) => LazyHttpClient::ready(client),
-            None => LazyHttpClient::deferred(),
-        });
+        let http_client = match (self.http_client, self.http_client_policy_guard) {
+            (Some(slot), Some(guard)) => match Arc::try_unwrap(slot) {
+                Ok(mut owned) => {
+                    owned.set_policy_guard(guard);
+                    Arc::new(owned)
+                }
+                Err(shared) => Arc::new(shared.with_policy_guard(guard)),
+            },
+            (Some(slot), None) => slot,
+            (None, Some(guard)) => Arc::new(LazyHttpClient::deferred_with_policy_guard(guard)),
+            (None, None) => Arc::new(LazyHttpClient::deferred()),
+        };
 
         let resilience = self.resilience.unwrap_or_default();
 
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
 
         BasicWorker {
+            grpc_dial: Default::default(),
+            key_check: self.key_check,
+            zmq_rank_discovery: self.zmq_rank_discovery,
             kv_engine_id: Arc::new(ArcSwapOption::new(
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),
@@ -503,16 +599,20 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 self.circuit_breaker_config,
                 metadata.spec.url.clone(),
             )),
+            prepared_input: PreparedInputCapability::of(&metadata.spec.labels).map(Arc::new),
             metadata,
             engine_connection,
-            engine_connector: self.engine_connector.or_else(D::default_connector),
+            engine_connector,
             load_source: Arc::new(OnceCell::new()),
             zmq_connect_started: Arc::new(AtomicBool::new(false)),
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
+            reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
             http_client,
+            http_request_base_url: self.http_request_base_url,
+            status_tables: StatusTables::of(&resilience),
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
@@ -571,6 +671,123 @@ mod tests {
 
     /// The builder without a default connector, as this module has it.
     type BasicWorkerBuilder = super::BasicWorkerBuilder;
+
+    #[test]
+    fn a_rebuild_checks_the_new_key_against_the_original_address() {
+        use crate::test_support::NoEngine;
+
+        let grpc = "grpc://worker:50051";
+        let bare = "worker:50051";
+        for (original, first, next, allowed) in [
+            (Some(grpc), "bad ", "valid", true),
+            (None, "bad ", "valid", true),
+            (None, "bad ", "", true),
+            (None, "valid", "bad ", false),
+            (Some(bare), "bad ", "valid", false),
+            (Some(bare), "first", "valid", false),
+            (Some(bare), "", "valid", false),
+            (Some(bare), "first", "", true),
+        ] {
+            let builder = BasicWorkerBuilder::new(grpc).connection_mode(ConnectionMode::Grpc);
+            let initial = match original {
+                Some(address) => builder.discovery_api_key(address, first),
+                None => builder.api_key(first),
+            };
+            let worker: Arc<dyn Worker> = Arc::new(initial.build());
+            assert_eq!(
+                BasicWorkerBuilder::check_replacement_key(worker.as_ref(), next).is_ok(),
+                allowed,
+                "{original:?}, {first:?} -> {next:?}"
+            );
+            let corrected: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::carrying(&worker)
+                    .api_key(next)
+                    .engine_connection(NoEngine)
+                    .build(),
+            );
+            let carried = BasicWorkerBuilder::carrying(&corrected)
+                .engine_connection(NoEngine)
+                .build();
+            for held in [corrected.as_ref(), &carried] {
+                assert_eq!(
+                    held.engine_connection_if_initialized().is_some(),
+                    allowed,
+                    "{original:?}, {first:?} -> {next:?}"
+                );
+                if allowed && !next.is_empty() {
+                    assert_eq!(held.api_key().map(String::as_str), Some(next));
+                } else if original.is_some() || next.is_empty() {
+                    assert!(held.api_key().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_checks_the_original_scheme_in_either_builder_order() {
+        use crate::{test_support::NoEngine, worker::EngineDial};
+
+        let grpc = "grpc://worker:50051";
+        for (original, key, allowed) in [
+            (grpc, "key", true),
+            ("worker:50051", "key", false),
+            (grpc, "bad ", false),
+            ("worker:50051", "", true),
+        ] {
+            let builder = || BasicWorkerBuilder::new(grpc).engine_connection(NoEngine);
+            for worker in [
+                builder()
+                    .discovery_api_key(original, key)
+                    .connection_mode(ConnectionMode::Grpc),
+                builder()
+                    .connection_mode(ConnectionMode::Grpc)
+                    .discovery_api_key(original, key),
+            ] {
+                let worker: Arc<dyn Worker> = Arc::new(worker.build());
+                let rebuilt = BasicWorkerBuilder::carrying(&worker)
+                    .engine_connection(NoEngine)
+                    .build();
+                for held in [worker.as_ref(), &rebuilt] {
+                    assert_eq!(EngineDial::for_worker(held).is_ok(), allowed, "{original}");
+                    assert_eq!(
+                        held.api_key().is_some(),
+                        allowed && !key.is_empty(),
+                        "{original}"
+                    );
+                    assert_eq!(
+                        held.engine_connection_if_initialized().is_some(),
+                        allowed,
+                        "{original}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyed_grpc_worker_with_an_http_url_cannot_reuse_a_connection() {
+        use crate::test_support::{CountingConnector, NoEngine};
+
+        let builder =
+            || BasicWorkerBuilder::new("http://worker:50051").connection_mode(ConnectionMode::Grpc);
+        let plain = builder().engine_connection(NoEngine).build();
+        assert!(plain.engine_connection_if_initialized().is_some());
+        let connector = Arc::new(CountingConnector::default());
+        let keyed = builder()
+            .api_key("worker-key")
+            .engine_connection(NoEngine)
+            .engine_connector(connector.clone())
+            .build();
+        assert!(keyed.engine_connection_if_initialized().is_none());
+        assert!(keyed.inherit_shared_state_from(&plain));
+        assert!(keyed.engine_connection_if_initialized().is_none());
+        let error = keyed.engine_connection().await.err().expect("refused");
+        assert!(
+            error.to_string().contains("explicit grpc:// URL"),
+            "{error}"
+        );
+        assert_eq!(connector.connects(), 0);
+    }
 
     /// `new(url)` is `from_spec` of the default spec for `url`: the two constructors give the same
     /// worker, every default written once.
@@ -696,7 +913,7 @@ mod tests {
         let clone = worker.clone();
         let client = worker.http_client();
         assert!(!worker.http_client.cell_is_empty());
-        assert!(std::ptr::eq(client, clone.http_client()));
+        assert!(Arc::ptr_eq(&client, &clone.http_client()));
     }
 
     #[test]
@@ -705,6 +922,53 @@ mod tests {
             .http_client(Arc::new(http_client()))
             .build();
         assert!(!worker.http_client.cell_is_empty());
+    }
+
+    #[test]
+    fn carrying_preserves_pool_tls_policy_guard_when_http_client_is_replaced() {
+        use crate::{
+            connection::{
+                backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+                http_client::STALE_POOL_TLS_POLICY,
+            },
+            identity::basic::{is_tls_policy_current, try_http_client},
+            inference_pool::InferencePoolKey,
+        };
+
+        let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+        let pool = InferencePoolKey::new("ml", "llama").unwrap();
+        let policy = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v1".to_vec()],
+            sni_hostname: Some("llama.ml.svc".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        tls_registry.replace(HashMap::from([(pool.clone(), Arc::clone(&policy))]));
+        let guard = PoolTlsPolicyGuard::new(Arc::clone(&tls_registry), pool, policy.digest());
+
+        let original: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://10.0.0.1:8443")
+                .http_client(Arc::new(http_client()))
+                .http_client_policy_guard(guard)
+                .build(),
+        );
+        let replacement = Arc::new(http_client());
+        let rebuilt = BasicWorkerBuilder::carrying(&original)
+            .http_client(Arc::clone(&replacement))
+            .build();
+
+        assert!(Arc::ptr_eq(&rebuilt.http_client(), &replacement));
+        assert!(rebuilt.http_client_policy_guard().is_some());
+        assert!(is_tls_policy_current(&rebuilt));
+        assert!(try_http_client(&rebuilt).is_ok());
+
+        // Revoking the pool's BackendTLSPolicy must invalidate the rebuilt
+        // worker's replacement client immediately.
+        tls_registry.replace(HashMap::new());
+        assert!(!is_tls_policy_current(&rebuilt));
+        assert_eq!(
+            try_http_client(&rebuilt).unwrap_err(),
+            STALE_POOL_TLS_POLICY
+        );
     }
 
     #[test]

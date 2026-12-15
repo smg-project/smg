@@ -354,15 +354,20 @@ class Router:
             larger values spread picks across candidates. Default: 0.0
         max_payload_size: Maximum payload size in bytes. Default: 512 MiB
         max_tree_size: Maximum total size of each model's approximation tree for
-            cache-aware routing (chars for HTTP, tokens for gRPC), shared across
-            all workers; eviction keeps every tree at or under this bound.
+            cache-aware routing, summed over all workers: for requests routed by
+            text the chars of the nodes each worker stands on plus 1024 for each
+            such node, for requests routed by token ids (gRPC, and HTTP requests
+            that carry them) the tokens each worker holds, so a prefix that
+            several workers hold counts once for each of them; each eviction
+            cycle trims every tree back toward this bound, and writes take a
+            tree past it until the next cycle.
             Default: 2^26
-        dp_aware: Enable data parallelism aware schedule. Default: False
-        dp_minimum_tokens_scheduler: Choose a data-parallel rank per request from the
-            ranks' reported token loads: the HTTP prefill-decode router, for an engine
-            registered as one worker. Under dp_aware the engine's ranks are workers and
-            the policy's pick among them is the rank choice, so this chooses nothing
-            there (warned at start-up). Default: False
+        dp_aware: Deprecated global DP-awareness switch, accepted and ignored.
+        prefill_dp_aware, decode_dp_aware, encode_dp_aware: Register each routable
+            data-parallel rank as a worker in that role. False keeps its ranks
+            behind a single worker. Each defaults to True.
+        dp_minimum_tokens_scheduler: Choose a rank by token load when the HTTP
+            prefill-decode router selects a grouped worker. Default: False
         upstream_http2: Speak HTTP/2 to workers via prior knowledge (h2c on
             cleartext), multiplexing every request to a worker over one
             connection. Negotiated per worker at registration: a worker that
@@ -370,8 +375,7 @@ class Router:
         enable_igw: Enable IGW (Inference-Gateway) mode for multi-model support. When
             enabled, the router can manage multiple models simultaneously with per-model
             load balancing policies. Default: False
-        api_key: The api key used for the authorization with the worker. Useful when
-            the dp aware scheduling strategy is enabled. Default: None
+        api_key: The api key used for the authorization with the worker. Default: None
         log_dir: Directory to store log files. If None, logs are only output to
             console. Default: None
         log_level: Logging level. Options: 'debug', 'info', 'warn', 'error'.
@@ -439,6 +443,10 @@ class Router:
             'smg.ai/kv-connector'
         kv_engine_id_annotation: Kubernetes annotation containing KV engine IDs,
             aligned with worker_ports_annotation. Default: 'smg.ai/kv-engine-id'
+        pairing_protocol_label: Kubernetes Pod label containing the worker's
+            prefill/decode pairing protocol. A prefill and a decode pair only
+            when their protocols are equal. A Pod without the label states
+            none. Default: 'smg.ai/pairing-protocol'
         request_timeout_secs: Request timeout in seconds: the read of the body
             overall, and each attempt at an HTTP worker from its dispatch to
             its last message (504 call_upstream_timeout past it, the request's
@@ -479,6 +487,11 @@ class Router:
             provided). Default: None
         server_cert_path: Path to server TLS certificate (PEM format). Default: None
         server_key_path: Path to server TLS private key (PEM format). Default: None
+        tls_client_ca_paths: Paths to CA certificate bundles (PEM format) for verifying
+            inbound client TLS certificates (mTLS). Default: []
+        tls_client_auth: Inbound client certificate verification mode ("required" or
+            "optional"). Defaults to "required" when tls_client_ca_paths is non-empty.
+            Default: None
     """
 
     def __init__(self, router: _Router):
@@ -498,20 +511,11 @@ class Router:
                 f" beside it: {settings}"
             )
         args_dict = vars(args).copy()
-        provider = args.selected_discovery_provider()
         for field in _DISCOVERY_FIELDS:
             del args_dict[field]
         args_dict.update(_discovery_arguments(args))
-        # Convert RouterArgs to _Router parameters
-        args_dict["worker_urls"] = (
-            []
-            if (
-                provider is not None
-                or args_dict["pd_disaggregation"]
-                or args_dict["epd_disaggregation"]
-            )
-            else args_dict["worker_urls"]
-        )
+        if args.pd_disaggregation or args.epd_disaggregation:
+            args_dict["worker_urls"] = []
         args_dict["policy"] = policy_from_str(args_dict["policy"])
         args_dict["encode_urls"] = (
             args_dict["encode_urls"] if args_dict["epd_disaggregation"] else None
@@ -633,5 +637,9 @@ class Router:
         """Start the router server.
 
         This method blocks until the server is shut down.
+
+        Under ``print_policy_spec`` or ``check_policy_spec`` nothing is started:
+        the call says the answer of the Rust CLI's switch of that name and
+        returns. A print that is refused ends in ``SystemExit(1)``.
         """
         self._router.start()

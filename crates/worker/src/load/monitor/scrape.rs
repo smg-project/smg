@@ -6,10 +6,6 @@
 //! is the signal load-aware routing acts on, and without it `token_usage`
 //! would default to `0.0` and make an engine of unknown pressure look idle,
 //! so the read says unavailable instead.
-//!
-//! The policy controller crate holds the same parser and tables for its own
-//! scrape driver (`ingest::scrape`); a gauge rename is an edit in both until
-//! the two share one home.
 
 use std::collections::HashMap;
 
@@ -19,14 +15,15 @@ use crate::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 /// (one per label-set). Only the flat `name{labels} value` / `name value`
 /// gauge lines that the engine load readers look up are collected; `#`
 /// comment lines and unparsable values are skipped, and histogram or
-/// summary buckets are simply never queried by name.
-pub(super) struct PromScrape {
-    samples: HashMap<String, Vec<f64>>,
+/// summary buckets are simply never queried by name. A name is kept as a
+/// slice of the scraped text: a sample line costs no copy of its name.
+pub(super) struct PromScrape<'a> {
+    samples: HashMap<&'a str, Vec<f64>>,
 }
 
-impl PromScrape {
-    pub(super) fn parse(text: &str) -> Self {
-        let mut samples: HashMap<String, Vec<f64>> = HashMap::new();
+impl<'a> PromScrape<'a> {
+    pub(super) fn parse(text: &'a str) -> Self {
+        let mut samples: HashMap<&'a str, Vec<f64>> = HashMap::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -59,7 +56,7 @@ impl PromScrape {
                 continue;
             }
             let name = head.split('{').next().unwrap_or(head).trim();
-            samples.entry(name.to_string()).or_default().push(value);
+            samples.entry(name).or_default().push(value);
         }
         Self { samples }
     }
@@ -252,6 +249,24 @@ sglang:utilization{model="llama"} 0.9
         assert_eq!(m.sum("g"), 1.0);
         assert_eq!(m.mean("g"), 1.0);
         assert!(!m.has("r"));
+    }
+
+    /// A name the scrape keeps is a slice of the answer it read, however
+    /// many sample lines carry that name: no line pays a copy of its name.
+    #[test]
+    fn a_name_is_kept_as_a_slice_of_the_scraped_text() {
+        let text = "depth{rank=\"0\"} 1\ndepth{rank=\"1\"} 2\n  idle 0.5\n";
+        let m = PromScrape::parse(text);
+        assert_eq!(m.samples.len(), 2);
+        let answer = text.as_bytes().as_ptr_range();
+        for name in m.samples.keys() {
+            assert!(
+                answer.contains(&name.as_ptr()),
+                "the name {name} is a copy, not a slice of the answer"
+            );
+        }
+        assert_eq!(m.sum("depth"), 3.0);
+        assert_eq!(m.mean("idle"), 0.5);
     }
 
     #[test]

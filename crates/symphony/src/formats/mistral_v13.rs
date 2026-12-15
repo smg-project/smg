@@ -12,7 +12,7 @@
 //!
 //! The table is named after the tokenizer version that brought `[ARGS]`, and apart from the
 //! [`mistral`](super::mistral()) table, which reads 7B v0.3's list, the gateway's older `mistral`
-//! parser's format: an operator naming `mistral` reads with that table under `--parser symphony`,
+//! parser's format: an operator naming `mistral` selects that table,
 //! and the registry picks this one for the groups above.
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
@@ -21,6 +21,10 @@ use crate::format::{CallSyntax, Emits, Format};
 
 /// The marker between a call's name and its arguments.
 pub const ARGS: &str = "[ARGS]";
+
+/// What stands between two calls: nothing. The syntax and the layout both say it, and the tag of
+/// several calls reads the layout's, so the two read this one text.
+const BETWEEN_CALLS: &str = "";
 
 /// The Mistral v13 table.
 pub fn mistral_v13() -> Format {
@@ -37,9 +41,10 @@ pub fn mistral_v13() -> Format {
         .transition("call", "call_open", "call")
         .calls(CallSyntax::NamedArguments {
             marker: ARGS,
-            between_calls: "",
+            between_calls: BETWEEN_CALLS,
         })
         .opens_turn("[/INST]")
+        .with_layout(super::calls_layout(BETWEEN_CALLS))
 }
 
 #[cfg(test)]
@@ -239,5 +244,89 @@ mod tests {
         format.validate().expect("a valid table");
         assert_eq!(format.name(), "mistral_v13");
         assert_eq!(format.turn_opener(), Some("[/INST]"));
+    }
+
+    /// An argument string may spell the calls marker: inside one of the object's strings it is
+    /// that string's text, whole and with the marker cut across two pieces, and the next call
+    /// starts at the marker behind the object's close.
+    #[test]
+    fn the_calls_marker_inside_an_argument_string_is_that_strings_text() {
+        let first = "{\"note\": \"write [TOOL_CALLS] here\"}";
+        let output = format!(
+            "[TOOL_CALLS]save_note[ARGS]{first}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Rome\"}}"
+        );
+        let at = output
+            .find("CALLS] here")
+            .expect("the marker inside the string");
+        for pieces in [vec![output.as_str()], vec![&output[..at], &output[at..]]] {
+            let events = drive(
+                &mut Engine::new(mistral_v13(), Declared::default()),
+                PROMPT,
+                &pieces,
+            );
+            assert_eq!(content(&events), "", "{pieces:?}");
+            assert_eq!(
+                calls(&events),
+                [
+                    ("save_note".to_string(), first.to_string()),
+                    (
+                        "get_weather".to_string(),
+                        "{\"city\": \"Rome\"}".to_string()
+                    ),
+                ],
+                "{pieces:?}"
+            );
+        }
+    }
+
+    /// A key of the arguments object may spell the calls marker too: it is the key's text.
+    #[test]
+    fn the_calls_marker_inside_an_argument_key_is_that_keys_text() {
+        let first = "{\"[TOOL_CALLS]\": \"here\"}";
+        let output = format!(
+            "[TOOL_CALLS]save_note[ARGS]{first}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Rome\"}}"
+        );
+        let events = drive(
+            &mut Engine::new(mistral_v13(), Declared::default()),
+            PROMPT,
+            &[output.as_str()],
+        );
+        assert_eq!(content(&events), "");
+        assert_eq!(
+            calls(&events),
+            [
+                ("save_note".to_string(), first.to_string()),
+                (
+                    "get_weather".to_string(),
+                    "{\"city\": \"Rome\"}".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// A string nested in an array or an object of the arguments holds the calls marker as its
+    /// text as well.
+    #[test]
+    fn the_calls_marker_inside_a_nested_argument_string_is_that_strings_text() {
+        let first = "{\"notes\": [\"write [TOOL_CALLS] here\", {\"next\": \"[TOOL_CALLS]\"}]}";
+        let output = format!(
+            "[TOOL_CALLS]save_note[ARGS]{first}[TOOL_CALLS]get_weather[ARGS]{{\"city\": \"Rome\"}}"
+        );
+        let events = drive(
+            &mut Engine::new(mistral_v13(), Declared::default()),
+            PROMPT,
+            &[output.as_str()],
+        );
+        assert_eq!(content(&events), "");
+        assert_eq!(
+            calls(&events),
+            [
+                ("save_note".to_string(), first.to_string()),
+                (
+                    "get_weather".to_string(),
+                    "{\"city\": \"Rome\"}".to_string()
+                ),
+            ]
+        );
     }
 }

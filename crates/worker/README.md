@@ -35,8 +35,8 @@ What it holds:
   `proto/common.proto`: the messages every engine's gRPC service shares.
 
 What it does not hold: **routing**. No routing policy lives here. Choosing a
-worker for a request is the job of the gateway and of the policy controller
-(`crates/policy_controller`).
+worker for a request is the job of the gateway and of Grand Central
+(`crates/grand_central`).
 
 On this page:
 
@@ -67,7 +67,7 @@ The default feature set is empty, so every other layer is asked for by name.
 | `axum` | The HTTP responses of the admin types. | | `axum` | A crate that answers the admin API. |
 | `metrics` | What the worker's metric writers share with a host's: the bounded label set, the one set of model labels and the handles a record keeps. | | `dashmap`, `rustc-hash` | A crate with metric writers of its own. `smg-external-router` is one. |
 | `proto` | `common_proto`: the Rust types of `proto/common.proto`. The build then runs `protoc`. | | `prost`, `prost-build` | A crate that speaks gRPC to an engine. `smg-grpc-client` is one. |
-| `runtime` | The worker runtime: the worker and its builder, the registry, health, the load monitor, the metric writers, the engine handle, the collector and apply rules for KV cache events, and the job queue. | `metrics`, `proto` | `anyhow`, `arc-swap`, `async-trait`, `chrono`, `futures`, `kv-index`, `metrics`, `metrics-exporter-prometheus`, `metrics-util`, `once_cell`, `openmetrics-parser`, `parking_lot`, `quanta`, `reqwest`, `rustls`, `thiserror`, `tokio`, `tonic`, `tracing`, `uuid` | The process that hosts the workers. The gateway is one. |
+| `runtime` | The worker runtime: the worker and its builder, the registry, health, the load monitor, the metric writers, the engine handle, the collector and apply rules for KV cache events, and the job queue. | `metrics`, `proto` | `anyhow`, `arc-swap`, `async-trait`, `blake3`, `chrono`, `futures`, `kv-index`, `metrics`, `metrics-exporter-prometheus`, `metrics-util`, `once_cell`, `openmetrics-parser`, `parking_lot`, `quanta`, `reqwest`, `rustls`, `thiserror`, `tokio`, `tonic`, `tracing`, `uuid`, `webpki-roots` | The process that hosts the workers. The gateway is one. |
 | `test-util` | `test_support`: what a test builds its workers with, a scripted engine among it. It also opens the test readers and hooks of the registry, the series store, the label interner, the KV event collector and the job queue. | `runtime` | `tonic-prost` | The tests of a crate that hosts the runtime. |
 | `workflow` | `workflow`: the worker side of the workflows a host runs over its workers. A removal in registry order selects and drains workers, then removes them from the registry. In door order it selects workers and waits for them to settle between the host's drain and removal. It also holds a local worker's detection and creation at registration (connection and runtime detection, metadata and data-parallel reads, then the worker objects), the data the steps pass along, and the host trait they read. | `runtime` | `wfaas` | A host that registers or removes workers by a workflow. The gateway is one. |
 
@@ -331,6 +331,59 @@ task opens the worker's place in the sink, and `model_left` when a model's
 last events subscription is gone. A subscription for the pushed load records
 alone (`SubscriptionKind::Loads`) calls none of the three.
 
+## The constrained decoding labels
+
+A gateway that shapes a request's grammar itself reads three labels of a
+worker, parsed once when the worker is built (`WorkerMetadata::decoding`). An
+engine's servicer reports them in its server info, and a label set on the
+worker's spec wins over the report.
+
+| Label | Values | A worker without it |
+|---|---|---|
+| `constrained_decoding` | `requested`, `always` | Reads as `requested`: a grammar only when the request asks for one. Another value fails the registration. |
+| `constrained_decoding_start` | `first_token`, `after_reasoning` | Names no start. Another value reads the same. |
+| `structural_tag_vocabulary` | `older` | Takes the current vocabulary. |
+
+`constrained_decoding_start` says where the engine starts a grammar on a
+prompt that leaves the model inside its thought. A forced tool call or a JSON
+answer on such a prompt is shaped by it:
+
+| The label | A forced tool call | A JSON answer |
+|---|---|---|
+| `first_token` | The thought, its close, then the calls. | The closed thought, then the schema. |
+| `after_reasoning` | The bare calls. | The schema alone. |
+| none | The call's JSON schema alone. | The schema alone. |
+
+The shapes of a worker that names no start fit an engine of either kind. They
+cost an engine that starts at the first token the thought: it is held to the
+JSON at once. A forced call is shaped before a worker is selected, by the
+start the model's workers name together, so one worker without the label
+holds every forced call of its model to the schema on such a prompt. On a
+prompt that ends outside a thought, a worker without the label is sent the
+grammar a worker labelled `first_token` is sent, except for a JSON answer on a
+table whose thought is a message of its own: there it is sent the grammar of a
+worker labelled `after_reasoning`, whose way into the answer is optional.
+
+A registration warns once of a worker that names no start, where a
+gateway-shaped grammar reaches it: a worker on the gRPC pipeline, of a role
+that generates tokens, on a runtime whose request carries a constraint. It
+says nothing where the read of a gRPC engine found nothing (its connection or
+its model info failed): the engine has named nothing yet, and the label
+refresh of the worker's first transition into service reads it again. A read
+whose server info alone failed keeps the model info and still warns. A label
+refresh says the same, once, of a worker it leaves without a start: the
+engine named one before and names none now, or the worker was registered on
+a read that found nothing and its first refresh names none either. A ZMQ
+engine names no start at its handshake: its host writes what it knows ahead
+of the handshake, and a gateway writes `first_token`. In the worker list a
+worker that names no start is an entry whose `labels` hold neither value of
+`constrained_decoding_start`. To set the label by hand, put it among the
+labels of the worker's spec:
+
+```json
+{"url": "grpc://worker:9000", "labels": {"constrained_decoding_start": "first_token"}}
+```
+
 ## Versioning
 
 A change to `proto/common.proto` asks more of a release than any other change
@@ -355,7 +408,7 @@ is always there.
 | `health` | | The overload thresholds. With `runtime`: the health manager, liveness, the circuit breaker, the resilience settings and the probe of a bootstrap port. |
 | `identity` | | A worker's address, parsed once and keyed, and the sampling defaults a worker reports. With `runtime`: the `Worker` trait, `BasicWorker`, its builder, its metadata, the worker errors and the door a worker's address passes. |
 | `kv_events` | | The port between the collector of the KV cache events an engine pushes and a host's sink. With `runtime`, the collector keeps one task a worker, the host supplies the sink, and `apply` puts events into an index. |
-| `labels` | | The labels of a worker's spec that the worker's own code and its hosts read, and `flat_labels`, which turns an engine's answer into a flat map of labels. |
+| `labels` | | The labels of a worker's spec that the worker's own code and its hosts read, and `flat_labels`, which turns an engine's answer into a flat map of labels. With `runtime`: the rule for the media a worker processes by reference, `accepts_media_refs` and `runs_gateway_pipeline`. |
 | `metrics_labels` | | The metric label values the worker's writers share with a host's. |
 | `model_card` | | The model card a worker serves. |
 | `model_type` | | The endpoints a model supports. |
@@ -365,9 +418,10 @@ is always there.
 | `metrics` | `metrics` | The label mechanism shared with a host's writers. With `runtime`: the worker's metric writers and their series store. |
 | `common_proto` | `proto` | The Rust types of `proto/common.proto`. |
 | `connection` | `runtime` | The engine handle a host implements, the HTTP client factory and the cache of worker-directed clients. |
+| `inference_pool` | | The key of the Gateway API `InferencePool` a worker belongs to (`{namespace}/{name}`) and the `smg.ai/inference-pool` label that carries it. With `runtime`: the reads of a worker's pool and the narrowing of a registry read to one pool. |
 | `jobs` | `runtime` | The worker jobs port, the jobs it submits, and the queue that dispatches and tracks a host's jobs. |
 | `load` | `runtime` | A worker's requests in flight, the load monitor, the snapshots it publishes, the fleet's capacity and the merge of scraped metrics. |
-| `pd` | `runtime` | What a prefill or decode worker says of its side of a pair. |
+| `pd` | | The prepared-input capability a worker reports and its pair rule, and what a worker's runtime and labels state of its end of the encode handoff. With `runtime`: what a prefill or decode worker says of its side of a pair, and the rules over workers that carry the capability. |
 | `periodic_task` | `runtime` | A task on a thread of its own. |
 | `registry` | `runtime` | The registry and its events. |
 | `runtime` | `runtime` | A worker's shared runtime state: what a replacement at the same address inherits. |

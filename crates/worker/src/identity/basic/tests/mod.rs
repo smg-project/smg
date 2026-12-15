@@ -1,4 +1,5 @@
 mod engine_connection;
+mod no_client;
 mod running_window_label;
 
 use std::{thread, time::Duration};
@@ -53,6 +54,49 @@ fn building_and_adopting_leave_a_live_breakers_state_gauge_as_it_stood() {
         assert_eq!(new.circuit_breaker_state(), CircuitState::Open);
         assert_eq!(cb_state_gauge(&handle.render()), Some(1.0));
     });
+}
+
+/// Requests that end at once leave the running-requests gauge at the
+/// count the worker holds.
+#[test]
+fn the_running_requests_gauge_reads_zero_after_requests_end_at_once() {
+    const ENDING: usize = 16;
+    const ROUNDS: usize = 1000;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let worker = BasicWorkerBuilder::new("http://worker:8000")
+        .health_config(no_health_check())
+        .build();
+    let turn = std::sync::Barrier::new(ENDING + 1);
+    let mut stale_rounds = 0;
+    thread::scope(|scope| {
+        for _ in 0..ENDING {
+            scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || {
+                    for _ in 0..ROUNDS {
+                        turn.wait();
+                        worker.decrement_load();
+                        turn.wait();
+                    }
+                });
+            });
+        }
+        metrics::with_local_recorder(&recorder, || {
+            for _ in 0..ROUNDS {
+                for _ in 0..ENDING {
+                    worker.increment_load();
+                }
+                turn.wait();
+                turn.wait();
+                let reads_zero = handle
+                    .render()
+                    .contains("smg_worker_requests_active{worker=\"http://worker:8000\"} 0\n");
+                stale_rounds += usize::from(!reads_zero);
+            }
+        });
+    });
+    assert_eq!(worker.load(), 0);
+    assert_eq!(stale_rounds, 0, "rounds that ended with the gauge off");
 }
 
 #[test]
@@ -818,6 +862,41 @@ fn test_dp_aware_endpoint_url() {
 }
 
 #[test]
+fn test_endpoint_url_uses_http_request_base_url_override() {
+    let plain: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(plain.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(plain.http_base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        plain.endpoint_url("/v1/chat/completions"),
+        "https://10.0.0.5:8443/v1/chat/completions"
+    );
+
+    let sni_pinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.5:8443")
+            .http_request_base_url("https://vllm.ml.svc:8443")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(sni_pinned.http_base_url(), "https://vllm.ml.svc:8443");
+    assert_eq!(
+        sni_pinned.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+
+    let carried: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&sni_pinned).build());
+    assert_eq!(carried.base_url(), "https://10.0.0.5:8443");
+    assert_eq!(
+        carried.endpoint_url("/v1/chat/completions"),
+        "https://vllm.ml.svc:8443/v1/chat/completions"
+    );
+}
+
+#[test]
 fn test_dp_aware_worker_delegated_methods() {
     let dp_worker = BasicWorkerBuilder::new("http://worker1:8080")
         .dp_config(0, 2)
@@ -883,6 +962,34 @@ fn test_capacity_pushback_never_trips_circuit_breaker() {
         worker.record_outcome(500);
     }
     assert!(!worker.is_available());
+}
+
+/// The tables answer every code as the sets do, the shared tables of the
+/// default sets and the tables of other sets alike, codes past them too.
+#[test]
+fn status_tables_answer_as_the_sets() {
+    let other = ResolvedResilience {
+        retryable_status_codes: [0, 63, 64, 500, 1023, 1024, u16::MAX].into_iter().collect(),
+        capacity_status_codes: [64, 429, 1023, 2000].into_iter().collect(),
+        ..Default::default()
+    };
+    for resilience in [ResolvedResilience::default(), other] {
+        let worker = BasicWorkerBuilder::new("http://test:8080")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .resilience(resilience.clone())
+            .build();
+        for status in 0..=u16::MAX {
+            let capacity = resilience.capacity_status_codes.contains(&status);
+            let retryable = resilience.retryable_status_codes.contains(&status);
+            assert_eq!(worker.is_capacity_status(status), capacity, "{status}");
+            assert_eq!(
+                worker.is_breaker_failure(status),
+                retryable && !capacity,
+                "{status}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1089,6 +1196,7 @@ fn test_worker_metadata_empty_models_accepts_all() {
         spec: Arc::new(WorkerSpec::new("http://test:8080")),
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
+        running_window: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),
         zmq_startup_timeout: Duration::from_secs(600),
@@ -1120,6 +1228,7 @@ fn test_worker_metadata_find_model() {
         spec: Arc::new(spec),
         redacted_url: "http://test:8080".to_string(),
         decoding: DecodingLabels::default(),
+        running_window: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),
         zmq_startup_timeout: Duration::from_secs(600),
@@ -1219,6 +1328,71 @@ fn replacement_adopts_the_backend_client_only_at_the_same_base_address() {
         &moved.engine_connection.load_full(),
         &old.engine_connection.load_full()
     ));
+}
+
+#[test]
+fn a_grpc_replacement_cannot_adopt_a_different_pools_channel() {
+    use crate::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    let build = |guarded| {
+        let mut builder = BasicWorkerBuilder::new("grpc://engine:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("same-key");
+        if guarded {
+            let registry = Arc::new(PoolBackendTlsRegistry::new());
+            let pool = InferencePoolKey::new("ml", "pool").expect("a pool");
+            builder =
+                builder.http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool));
+        }
+        builder.build()
+    };
+    for (before, after) in [(false, true), (true, false), (true, true), (false, false)] {
+        let (old, new) = (build(before), build(after));
+        assert!(new.inherit_shared_state_from(&old));
+        let adopted = Arc::ptr_eq(
+            &old.engine_connection.load_full(),
+            &new.engine_connection.load_full(),
+        );
+        assert_eq!(adopted, !before && !after, "{before} to {after}");
+    }
+}
+
+#[test]
+fn a_grpc_replacement_adopts_the_backend_client_only_under_the_same_api_key() {
+    // A gRPC connection sends the key it was made with on every call: a
+    // replacement whose key changed makes its own. A ZMQ link sends no key,
+    // so a changed key leaves its adoption as it stood.
+    let build = |mode: ConnectionMode, key: Option<&str>| {
+        let mut spec = WorkerSpec::new("grpc://engine:30000");
+        spec.connection_mode = mode;
+        spec.api_key = key.map(str::to_owned);
+        BasicWorkerBuilder::from_spec(spec)
+            .health_config(no_health_check())
+            .build()
+    };
+    let adopted = |old: &BasicWorker, new: &BasicWorker| {
+        assert!(new.inherit_shared_state_from(old));
+        Arc::ptr_eq(
+            &new.engine_connection.load_full(),
+            &old.engine_connection.load_full(),
+        )
+    };
+
+    let grpc = ConnectionMode::Grpc;
+    let bare = build(grpc, None);
+    assert!(adopted(&bare, &build(grpc, None)), "a worker with no key");
+    let keyed = build(grpc, Some("made-up-key"));
+    assert!(adopted(&keyed, &build(grpc, Some("made-up-key"))));
+    assert!(!adopted(&keyed, &build(grpc, Some("another-key"))));
+    assert!(!adopted(&keyed, &build(grpc, None)));
+    assert!(!adopted(&bare, &build(grpc, Some("made-up-key"))));
+
+    let zmq = ConnectionMode::Zmq;
+    let linked = build(zmq, Some("made-up-key"));
+    assert!(adopted(&linked, &build(zmq, Some("another-key"))));
 }
 
 #[test]
@@ -1516,6 +1690,54 @@ fn the_routing_reads_follow_every_veto_through_the_published_code() {
     agree(&worker, true);
 }
 
+/// Every write that changes a worker's published state moves the process's
+/// word, and the published answer follows the write: a status change, a
+/// drain, the overload and the liveness veto on and off, a breaker that
+/// opens, its step to half-open made by a routing read, and the stale mark
+/// of a retired instance. The word is the whole process's and only grows.
+#[test]
+fn every_write_of_a_published_state_moves_the_process_word() {
+    use crate::runtime::published_word;
+
+    let worker = BasicWorkerBuilder::new("http://worker:8000")
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            timeout_duration: Duration::from_millis(50),
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    // Nothing is published yet: the worker's facts are read.
+    assert!(!worker.published_available());
+    let moves = |write: &dyn Fn(), available: bool| {
+        let before = published_word();
+        write();
+        assert!(published_word() > before, "the word moved");
+        assert_eq!(worker.published_available(), available);
+    };
+    moves(&|| worker.set_status(WorkerStatus::Ready), true);
+    moves(&|| worker.set_status(WorkerStatus::NotReady), false);
+    moves(&|| worker.set_status(WorkerStatus::Ready), true);
+    moves(&|| worker.set_status(WorkerStatus::Draining), false);
+    moves(&|| worker.set_status(WorkerStatus::Ready), true);
+    moves(&|| assert!(worker.set_overloaded(true)), false);
+    moves(&|| assert!(worker.set_overloaded(false)), true);
+    moves(
+        &|| assert!(worker.set_stall(Some(StallReason::Unreachable))),
+        false,
+    );
+    moves(&|| assert!(worker.set_stall(None)), true);
+    moves(&|| worker.record_circuit_breaker_outcome(false), false);
+    // Past the breaker's timeout the routing read makes the step to
+    // half-open and publishes it.
+    thread::sleep(Duration::from_millis(60));
+    moves(&|| assert!(worker.routing_state().can_execute), true);
+    // A retired instance asserts no state: a fact it still writes marks
+    // the published code stale, and the next routing read publishes again.
+    worker.abort_background_tasks();
+    moves(&|| assert!(worker.set_overloaded(true)), false);
+}
+
 /// The code is a shortcut for `available` alone. A veto written past the
 /// published code (a worker never registered, so never published; a
 /// breaker tripped behind the worker's own record) is read as it is.
@@ -1720,7 +1942,7 @@ async fn a_failed_http_health_check_is_logged_without_the_clients_url() {
 
     assert!(!logs_contain("s3cret"));
     assert!(logs_contain(&format!(
-        "HTTP health check failed for {}:",
+        "HTTP health check failed for {}/health:",
         refused.http_url()
     )));
 }

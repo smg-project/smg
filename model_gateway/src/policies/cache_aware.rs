@@ -7,9 +7,9 @@
     affinity is abandoned fleet-wide only under backend KV pressure.
 
     Three types of cache-aware routing (mutually exclusive, selected by
-    worker connection mode and KV event availability):
+    what a request carries and KV event availability):
 
-    1. Event-Driven (gRPC + KV events)
+    1. Event-Driven (requests routed by token ids, with KV events)
     -------------------------------------------
     Uses the KV index's overlap scoring from KvEventMonitor. Routes based
     on actual backend KV cache state. Selects the worker with the highest
@@ -20,13 +20,13 @@
     than 32 workers the decision reads the holders of the request's blocks
     and a sample of 16 others, not the pool (see `FLEET_SAMPLE`).
 
-    2. Approximate Token Tree (gRPC, no KV events)
+    2. Approximate Token Tree (requests routed by token ids, no KV events)
     -------------------------------------------
     Maintains a TokenTree per model tracking which token prefixes were routed
     where. If match_rate > cache_threshold, routes to the best-matching worker.
     Otherwise routes with LeastLoad's expected-wait algorithm.
 
-    3. Approximate String Tree (HTTP)
+    3. Approximate String Tree (requests routed by text)
     -------------------------------------------
     Same algorithm as (2) but operates on raw text characters instead of
     token IDs, avoiding tokenization overhead.
@@ -45,12 +45,19 @@
 
     Load Balancing (Expected Wait)
     -------------------------------------------
-    The count-pressure gate is applied per candidate (over_count_pressure_gate,
-    candidate_requires_spill): the selected holder spills when its in-flight
-    count is over balance_rel_threshold times the healthy-fleet mean AND over
-    the mean by the absolute margin (balance_abs_threshold, capped at the
-    larger of the count's natural swing and the held prefix's price; see
-    absolute_margin). A spilled request goes to LeastLoad's expected-wait winner (one call,
+    The spill gate is applied per candidate (over_count_pressure_gate,
+    over_queue_gate, candidate_requires_spill): each worker's effective request
+    load is the larger of this router's in-flight count and the engine's
+    reported concurrency (running + waiting), so multi-replica routers see the
+    engine's real load while local bursts between polls still show up
+    immediately. A selected holder spills when its effective load is over
+    balance_rel_threshold times the healthy-fleet mean AND over the mean by the
+    absolute margin (balance_abs_threshold, capped at the larger of the count's
+    natural swing and the held prefix's price; see absolute_margin), OR when
+    its reported waiting queue (waiting uncached tokens, or waiting requests
+    priced at the mean prefill) exceeds the pool's least-backlogged worker by
+    more than both its held prefix and one mean prefill. A spilled request goes
+    to LeastLoad's expected-wait winner (one call,
     the choice and its credit; see `select_expected_wait`) among the workers
     under the same gate, and so does a request with
     no cache match (ungated_candidates). Cache affinity is abandoned fleet-wide
@@ -82,8 +89,10 @@
                              prompt (default off; decode picks keep the whole prompt)
     balance_rel_threshold:   Relative margin of the spill gate (multiple of the fleet mean)
     eviction_interval_secs:  Interval between LRU eviction / TTL sweep cycles
-    max_tree_size:           Max total size (chars/tokens) of each model's approximate tree,
-                             shared across all workers; enforced by eviction
+    max_tree_size:           Max total size of each model's approximate tree, summed over
+                             all workers (for each worker the chars of the nodes it stands
+                             on plus 1024 for each such node, or its tokens); enforced by
+                             eviction
     block_size:              Backend KV cache block size for event-driven routing
     cache_index:             Under-layer: tree (radix trees) or hash (placement map)
     cache_ttl_secs:          Seconds a hash-index placement stays routable
@@ -101,31 +110,35 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
+#[cfg(test)]
+use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
     compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
-    ContentHash, ModelTrees, OverlapScores, TenantId, TokenTree, Tree,
+    ContentHash, ModelPlacements, ModelTrees, OverlapScores, TenantId, TokenTree, Tree,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
-use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
+use smg_grand_central::engine::{CacheIndex, TEXT_BYTES_PER_TOKEN};
 use smg_worker::{
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
     load::state::{LoadReceiver, LoadSnapshot},
+    worker::WorkerLoadResponse,
 };
 use tracing::{debug, error, warn};
 
+#[cfg(test)]
+use super::TEXT_MARKER_LEN;
 use super::{
     cost::{
         self, CandidateInputs, OptimisticAccounting, Pick, RequestInputs, WorkerSelectionPolicy,
     },
+    least_load::DEFAULT_MEAN_PREFILL_TOKENS,
     normalize_model_key,
-    prefix_hash::CHARS_PER_TOKEN,
     utils::PeriodicTask,
     CacheAwareConfig, CacheNamespace, LeastLoadPolicy, LoadBalancingPolicy, NamedList,
-    SelectWorkerInfo, WorkerRole, TEXT_MARKER_LEN,
+    SelectWorkerInfo, WorkerRole,
 };
 use crate::{
     config::CacheIndexKind,
@@ -160,7 +173,8 @@ const FLEET_SAMPLE: usize = 16;
 
 /// How long a pool table serves before a decision rebuilds it: a worker the
 /// index interned after the build gains affinity within this, and a worker
-/// that entered the warm-up window is sliced to within this.
+/// that entered the warm-up window is sliced to within this. An index id
+/// that changed hands has the table rebuilt sooner ([`Rows::numbered`]).
 const POOL_TABLE_REFRESH_MS: u64 = 1_000;
 
 /// Pool tables kept at once for the lists no caller named: one per list of
@@ -181,22 +195,320 @@ const POOL_TABLES_KEPT: usize = 8;
 /// [`CacheAwarePolicy::absolute_margin`]).
 const MIN_ABSOLUTE_MARGIN: f64 = 4.0;
 
+/// Maximum age of a backend load report read by the per-candidate spill gate.
+/// Pushed load streams refresh every 100 ms (`load_tick`) with a 1 s heartbeat
+/// that backs off to 5 s (`heartbeat_backoff`) when idle; a 6 s cutoff keeps
+/// idle peers eligible as spill baselines while rejecting 10 s HTTP polls and
+/// failed-fetch carry-over.
+const SPILL_REPORT_MAX_AGE: Duration = Duration::from_secs(6);
+
+/// Pool-level aggregate across workers with complete fresh DP-rank reports.
+#[derive(Clone, Copy)]
+struct ReportedPoolSummary {
+    avg_load: f64,
+    count: usize,
+    min_backlog: u64,
+    all_reported: bool,
+}
+
+/// Pool-level load summary captured once per decision for the spill gate.
+#[derive(Clone, Copy)]
+struct SpillPoolContext<'a> {
+    loads: Option<(&'a LoadSnapshot, Instant)>,
+    avg_local_load: f64,
+    reported: Option<ReportedPoolSummary>,
+    sampled_indices: Option<&'a [usize]>,
+}
+
+impl<'a> SpillPoolContext<'a> {
+    #[cfg(test)]
+    fn dark(avg_local_load: f64) -> Self {
+        Self {
+            loads: None,
+            avg_local_load,
+            reported: None,
+            sampled_indices: None,
+        }
+    }
+
+    #[inline]
+    fn snapshot(self) -> Option<&'a LoadSnapshot> {
+        self.loads.map(|(loads, _)| loads)
+    }
+
+    #[inline]
+    fn all_reported(self) -> bool {
+        self.reported.is_some_and(|r| r.all_reported)
+    }
+
+    /// Fleet mean load exposed to selection policies (`RequestInputs`):
+    /// reported mean when every eligible worker reported freshly, else local.
+    #[inline]
+    fn summary_avg_load(self) -> f64 {
+        self.reported
+            .filter(|r| r.all_reported)
+            .map_or(self.avg_local_load, |r| r.avg_load)
+    }
+
+    #[inline]
+    fn fresh_load(self, worker: &Arc<dyn Worker>) -> Option<FreshRankLoad> {
+        self.loads
+            .and_then(|(loads, now)| fresh_rank_load_for(loads, now, worker, false))
+    }
+
+    /// Comparison mean for a candidate whose waiting requests were discounted
+    /// by deep-prefix protection, subtracting its own discount only when it
+    /// contributed to `reported.avg_load`.
+    #[inline]
+    fn adjusted_avg_reported_load(
+        self,
+        idx: usize,
+        local: usize,
+        fresh: FreshRankLoad,
+        eff: usize,
+    ) -> Option<f64> {
+        let r = self.reported?;
+        let baseline = fresh.effective_load(local, 0.0);
+        if fresh.all_fresh
+            && eff < baseline
+            && self
+                .sampled_indices
+                .is_none_or(|sample| sample.binary_search(&idx).is_ok())
+        {
+            Some((r.avg_load - (baseline - eff) as f64 / r.count as f64).max(0.0))
+        } else {
+            Some(r.avg_load)
+        }
+    }
+}
+
+/// Incremental builder for [`SpillPoolContext`] shared by full and sampled passes.
+struct SpillAccumulator {
+    local_sum: usize,
+    reported_sum: usize,
+    reported_count: usize,
+    min_backlog: u64,
+}
+
+impl SpillAccumulator {
+    fn new() -> Self {
+        Self {
+            local_sum: 0,
+            reported_sum: 0,
+            reported_count: 0,
+            min_backlog: u64::MAX,
+        }
+    }
+
+    #[inline(always)]
+    fn observe(
+        &mut self,
+        worker: &Arc<dyn Worker>,
+        local: usize,
+        loads: Option<(&LoadSnapshot, Instant)>,
+    ) {
+        self.local_sum += local;
+        if let Some(fresh) = loads.and_then(|(s, now)| fresh_rank_load_for(s, now, worker, true)) {
+            self.reported_sum += fresh.effective_load(local, 0.0);
+            self.min_backlog = self.min_backlog.min(fresh.backlog(local));
+            self.reported_count += 1;
+        }
+    }
+
+    fn finish<'a>(
+        self,
+        eligible_count: usize,
+        loads: Option<(&'a LoadSnapshot, Instant)>,
+        sampled_indices: Option<&'a [usize]>,
+    ) -> SpillPoolContext<'a> {
+        SpillPoolContext {
+            loads,
+            avg_local_load: self.local_sum as f64 / eligible_count as f64,
+            reported: (self.reported_count > 0).then(|| ReportedPoolSummary {
+                avg_load: self.reported_sum as f64 / self.reported_count as f64,
+                count: self.reported_count,
+                min_backlog: self.min_backlog,
+                all_reported: self.reported_count == eligible_count,
+            }),
+            sampled_indices,
+        }
+    }
+}
+
+/// Per-worker fresh DP-rank aggregate used by the cache-aware spill gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FreshRankLoad {
+    running_reqs: u64,
+    waiting_reqs: u64,
+    queued_tokens: u64,
+    local_at_sample: Option<usize>,
+    all_fresh: bool,
+}
+
+impl FreshRankLoad {
+    #[inline]
+    fn reported_requests(self) -> usize {
+        usize::try_from(self.running_reqs.saturating_add(self.waiting_reqs)).unwrap_or(usize::MAX)
+    }
+
+    #[inline]
+    fn local_growth(self, local: usize) -> usize {
+        self.local_at_sample
+            .map_or(0, |baseline| local.saturating_sub(baseline))
+    }
+
+    /// Effective request load for the count gate: `max(local, reported + growth)`.
+    /// When a complete fresh report's entire waiting-queue token work fits within
+    /// `held_tokens`, omit those short waiting requests so `over_queue_gate`
+    /// governs queue pressure without prematurely spilling deep cached prefixes.
+    #[inline]
+    fn effective_load(self, local: usize, held_tokens: f64) -> usize {
+        let reported = if self.all_fresh
+            && held_tokens > 0.0
+            && self.waiting_reqs > 0
+            && (self.queued_tokens as f64) <= held_tokens
+        {
+            usize::try_from(self.running_reqs).unwrap_or(usize::MAX)
+        } else {
+            self.reported_requests()
+        };
+        local.max(reported.saturating_add(self.local_growth(local)))
+    }
+
+    /// Estimated waiting backlog in tokens for the pool baseline: reported
+    /// queued tokens plus unaccounted local in-flight work at `DEFAULT_MEAN_PREFILL_TOKENS`.
+    #[inline]
+    fn backlog(self, local: usize) -> u64 {
+        let unaccounted = local
+            .saturating_sub(self.reported_requests())
+            .max(self.local_growth(local)) as u64;
+        self.queued_tokens
+            .saturating_add(unaccounted.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS)))
+    }
+}
+
+/// Resolve queued token-work for one worker's fresh rows: positive reported
+/// `waiting_uncached_tokens` wins, else `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS`
+/// (matching `LeastLoadPolicy::queued_tokens`).
+#[inline]
+fn resolve_worker_queued_tokens(waiting_reqs: u64, waiting_tokens: u64) -> u64 {
+    if waiting_tokens > 0 {
+        waiting_tokens
+    } else {
+        waiting_reqs.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+    }
+}
+
+/// Aggregate request and waiting-queue counts over rows sampled within
+/// `max_age` of `now`; `None` when empty, all rows are stale, or
+/// `require_complete` is set and the report is a rollup or missing/stale ranks.
+fn fresh_rank_load(
+    report: &WorkerLoadResponse,
+    local_at_sample: Option<usize>,
+    now: Instant,
+    fallback: Instant,
+    max_age: Duration,
+    require_complete: bool,
+) -> Option<FreshRankLoad> {
+    let is_dp = report.ranks_are_dp_ranks();
+    if report.loads.is_empty() || (require_complete && (!is_dp || !report.lists_every_rank())) {
+        return None;
+    }
+    let pos_u64 = |v: i32| u64::from(v.max(0).cast_unsigned());
+    let mut fresh_count = 0usize;
+    let mut running_reqs = 0u64;
+    let mut waiting_reqs = 0u64;
+    let mut waiting_tokens = 0u64;
+    // Multi-worker `/loads` rollups (`!is_dp`) resolve queued tokens per
+    // downstream worker so one token-reporting worker never masks another
+    // reqs-only worker; single-engine DP reports never allocate this map.
+    let mut per_worker: Option<rustc_hash::FxHashMap<Option<&str>, (u64, u64)>> =
+        (!is_dp).then(rustc_hash::FxHashMap::default);
+
+    for rank in &report.loads {
+        let at = rank.sampled_at.unwrap_or(fallback);
+        if now.saturating_duration_since(at) > max_age {
+            if require_complete {
+                return None;
+            }
+            continue;
+        }
+        fresh_count += 1;
+        let rank_waiting = pos_u64(rank.num_waiting_reqs);
+        let rank_tokens = pos_u64(rank.num_waiting_uncached_tokens);
+        running_reqs = running_reqs.saturating_add(pos_u64(rank.num_running_reqs));
+        waiting_reqs = waiting_reqs.saturating_add(rank_waiting);
+        if let Some(map) = &mut per_worker {
+            let entry = map.entry(rank.worker.as_deref()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(rank_waiting);
+            entry.1 = entry.1.saturating_add(rank_tokens);
+        } else {
+            waiting_tokens = waiting_tokens.saturating_add(rank_tokens);
+        }
+    }
+    if fresh_count == 0 {
+        return None;
+    }
+    let queued_tokens = match per_worker {
+        Some(map) => map.into_values().fold(0u64, |acc, (reqs, tokens)| {
+            acc.saturating_add(resolve_worker_queued_tokens(reqs, tokens))
+        }),
+        None => resolve_worker_queued_tokens(waiting_reqs, waiting_tokens),
+    };
+    Some(FreshRankLoad {
+        running_reqs,
+        waiting_reqs,
+        queued_tokens,
+        local_at_sample,
+        all_fresh: is_dp && fresh_count == report.loads.len() && report.lists_every_rank(),
+    })
+}
+
+#[inline]
+fn fresh_rank_load_for(
+    loads: &LoadSnapshot,
+    now: Instant,
+    worker: &Arc<dyn Worker>,
+    require_complete: bool,
+) -> Option<FreshRankLoad> {
+    let (report, sampled_at, local_at_sample) = loads.report_for_worker(worker)?;
+    fresh_rank_load(
+        report,
+        local_at_sample,
+        now,
+        sampled_at,
+        SPILL_REPORT_MAX_AGE,
+        require_complete,
+    )
+}
+
+/// Whether a worker's waiting queue exceeds the reporting pool's least-backlogged
+/// worker by more than both `held_tokens` (0 for decode, misses and spill targets)
+/// and one mean prefill (`DEFAULT_MEAN_PREFILL_TOKENS`).
+#[inline]
+fn over_queue_gate(queued_tokens: u64, min_backlog: u64, held_tokens: f64) -> bool {
+    queued_tokens > min_backlog
+        && (queued_tokens - min_backlog) as f64
+            > held_tokens.max(f64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+}
+
 /// What a decision's prefix lengths count: the token tree and the event
-/// index count tokens, the string tree characters. The spill gate prices a
-/// held prefix in tokens.
+/// index count tokens, while the string tree sizes matches in UTF-8 bytes so
+/// multi-byte scripts (such as CJK) align with [`TEXT_BYTES_PER_TOKEN`]. The
+/// spill gate prices a held prefix in tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrefixUnit {
     Tokens,
-    Chars,
+    Bytes,
 }
 
 impl PrefixUnit {
-    /// `units` of this kind in tokens: characters at [`CHARS_PER_TOKEN`] a
-    /// token, as the prefix-hash policy hashes untokenized text.
+    /// `units` of this kind in tokens: UTF-8 bytes at [`TEXT_BYTES_PER_TOKEN`]
+    /// a token, matching `smg_grand_central`'s untokenized text sizing.
     fn tokens(self, units: f64) -> f64 {
         match self {
             Self::Tokens => units,
-            Self::Chars => units / CHARS_PER_TOKEN as f64,
+            Self::Bytes => units / f64::from(TEXT_BYTES_PER_TOKEN),
         }
     }
 }
@@ -211,9 +523,9 @@ impl PrefixUnit {
 /// Supports mesh synchronization of tree operations across cluster nodes.
 /// When mesh is not enabled, the policy works independently without synchronization.
 ///
-/// Supports both HTTP (string-based) and gRPC (token-based) connections:
-/// - HTTP requests use StringTree (character-based prefix matching)
-/// - gRPC requests use TokenTree (token-based prefix matching, page-aligned)
+/// Supports requests routed by text and requests routed by token ids:
+/// - requests routed by text use StringTree (character-based prefix matching)
+/// - requests routed by token ids use TokenTree (token-based prefix matching, page-aligned)
 #[derive(Debug)]
 pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
@@ -229,17 +541,20 @@ pub struct CacheAwarePolicy {
     /// Optimistic self-accounting of dispatches the engines have not yet
     /// reported; `None` unless `selection_accounting_ttl_ms > 0`.
     accounting: Option<OptimisticAccounting>,
-    /// The trees by model: string-based for HTTP connections (text input),
-    /// token-based for gRPC connections (pre-tokenized input). Shared with
+    /// The trees by model: string-based for requests routed by text,
+    /// token-based for requests routed by token ids. Shared with
     /// the eviction task.
     trees: Arc<ModelTrees>,
     _eviction_task: Option<PeriodicTask>,
     /// Event-driven KV cache monitor for overlap scoring (gRPC workers only).
     kv_monitor: RwLock<Option<Arc<KvEventMonitor>>>,
-    /// The worker monitor's load feed, read on the hot path for the KV-usage
-    /// imbalance trigger and the waiting-prefill decay; the expected-wait
-    /// scorer holds its own handle to the same feed. `None` until wired by
-    /// the registry (then the policy stays count-only).
+    /// Whether [`Self::load_rx`] is wired, mirrored as one atomic so a dark
+    /// fleet skips the read lock on the hot path.
+    has_load_rx: AtomicBool,
+    /// The worker monitor's load feed, read on the hot path for the spill
+    /// gate, the KV-usage imbalance trigger and the waiting-prefill decay;
+    /// the expected-wait scorer holds its own handle to the same feed. `None`
+    /// until wired by the registry (then the policy stays count-only).
     load_rx: RwLock<Option<LoadReceiver>>,
     /// Misses seen by the warm-up slice; every `period`th goes to a warming
     /// worker (see [`liveness::Warmup`]).
@@ -253,7 +568,8 @@ pub struct CacheAwarePolicy {
     pool_tables: ArcSwap<Vec<Arc<WorkersTable>>>,
     /// The tables of the lists their callers named, ascending by
     /// [`NamedTable::key`]: one a live list and index, built once a refresh
-    /// period whatever part of the list each request may use.
+    /// period, and again once an index id changed hands, whatever part of
+    /// the list each request may use.
     named_tables: ArcSwap<Vec<Arc<NamedTable>>>,
     /// Holders dropped since a named table was last published because a
     /// named list's candidate was not the list's worker at the position its
@@ -278,47 +594,29 @@ pub struct CacheAwarePolicy {
     /// `sync_local_insert` is a no-op.
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
     /// Hash-mode placement index (`cache_index = hash`): model →
-    /// (boundary, head hash) → live holders. Empty in tree mode.
-    /// Inner maps are Arc'd and model entries are never removed, so a
-    /// cloned inner handle stays canonical and walking it never holds
-    /// an outer-shard guard.
-    placement_index: Arc<DashMap<String, Arc<PlacementMap>, FxBuildHasher>>,
+    /// (boundary, head hash) → live holders, in the index crate's store
+    /// ([`ModelPlacements`]). Empty in tree mode. A holder is live while
+    /// its last touch is within `cache_ttl_secs`.
+    placement_index: Arc<ModelPlacements>,
 }
 
-/// Hash-mode per-model placement map: (boundary position, xxh3 of the token
-/// head up to that boundary) → workers recently routed that exact head.
-type PlacementMap = DashMap<(usize, u64), Vec<PlacementHolder>>;
-
-/// One worker's most recent dispatch of a head; live while `last_touch`
-/// is within `cache_ttl_secs`.
-#[derive(Debug, Clone)]
-struct PlacementHolder {
-    worker_url: String,
-    last_touch: Instant,
-}
-
-/// Max workers remembered per (boundary, head) key; recording a fourth
-/// evicts the stalest.
-const PLACEMENT_HOLDER_CAP: usize = 3;
-
-fn hash_token_head(namespace: Option<CacheNamespace>, head: &[u32]) -> u64 {
-    match namespace {
-        // An unpartitioned head hashes exactly as before.
-        None => xxhash_rust::xxh3::xxh3_64(bytemuck::cast_slice(head)),
-        // A partitioned head hashes as marker ‖ head (the placement index has
-        // no pages, so the bare marker suffices): a differing namespace is a
-        // different key, and a same-namespace head keys as before.
-        Some(namespace) => {
-            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-            hasher.update(bytemuck::cast_slice(&namespace.token_marker()));
-            hasher.update(bytemuck::cast_slice(head));
-            hasher.digest()
-        }
+/// What the placement index reads of a partition: its two marker ids.
+impl From<CacheNamespace> for [u32; 2] {
+    fn from(namespace: CacheNamespace) -> Self {
+        namespace.token_marker()
     }
 }
 
-/// Total cached characters across tenants and the tenant count for one
-/// model's string tree. O(tenants): sums the tree's maintained counters.
+/// The hash of a token head for the placement index: the index crate's
+/// ([`kv_index::hash_token_head`]), which reads the namespace's token
+/// marker for a partitioned head.
+fn hash_token_head(namespace: Option<CacheNamespace>, head: &[u32]) -> u64 {
+    kv_index::hash_token_head(namespace, head)
+}
+
+/// Total size across tenants (cached characters plus 1024 for each node)
+/// and the tenant count for one model's string tree. O(tenants): sums the
+/// tree's maintained counters.
 fn string_tree_totals(tree: &Tree) -> (usize, usize) {
     let counts = tree.get_tenant_char_count();
     (counts.values().sum(), counts.len())
@@ -334,15 +632,15 @@ fn token_tree_totals(tree: &TokenTree) -> (usize, usize) {
 /// One eviction pass over every tree of `trees` at `max_tree_size`, with the
 /// per-model gauges and the log line of the tree sizes: what the eviction
 /// task runs on its interval.
-fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
-    // Evict string trees (HTTP)
-    let mut total_chars: usize = 0;
+pub(super) fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
+    // Evict string trees (requests routed by text)
+    let mut total_size: usize = 0;
     let mut string_hashed: usize = 0;
     trees.evict_string_trees(max_tree_size, |model_id, tree| {
-        let (chars, tenants) = string_tree_totals(tree);
-        total_chars += chars;
+        let (size, tenants) = string_tree_totals(tree);
+        total_size += size;
         string_hashed += tree.hashed_paths();
-        Metrics::set_cache_tree_chars(model_id, chars);
+        Metrics::set_cache_tree_chars(model_id, size);
         Metrics::set_cache_tree_tenants(model_id, "string", tenants);
 
         debug!(
@@ -350,7 +648,7 @@ fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
             model_id, max_tree_size
         );
     });
-    // Evict token trees (gRPC)
+    // Evict token trees (requests routed by token ids)
     let mut total_tokens: usize = 0;
     let mut token_hashed: usize = 0;
     trees.evict_token_trees(max_tree_size, |model_id, tree| {
@@ -370,10 +668,10 @@ fn evict_trees(trees: &ModelTrees, max_tree_size: usize) {
     // DO NOT call tree.snapshot() here — it clones all
     // edge text (~170 MB) every cycle.
     tracing::info!(
-        "Tree memory: string_trees={} models / {} chars / {} hashed paths, \
+        "Tree memory: string_trees={} models / {} chars with 1024 a node / {} hashed paths, \
          token_trees={} models / {} tokens / {} hashed paths",
         trees.string_tree_count(),
-        total_chars,
+        total_size,
         string_hashed,
         trees.token_tree_count(),
         total_tokens,
@@ -395,11 +693,7 @@ impl CacheAwarePolicy {
         // Token trees sized to the backend's KV page (`block_size`): affinity
         // below one backend page is unusable by the engine.
         let trees = Arc::new(ModelTrees::new(config.block_size));
-        // Keyed by the operator's model ids and read on every request: the Fx
-        // hasher, as the model registry's maps.
-        let placement_index = Arc::new(
-            DashMap::<String, Arc<PlacementMap>, FxBuildHasher>::with_hasher(FxBuildHasher),
-        );
+        let placement_index = Arc::new(ModelPlacements::new());
 
         // Start background eviction thread if configured
         let eviction_task = if config.cache_index == CacheIndexKind::Hash {
@@ -447,6 +741,7 @@ impl CacheAwarePolicy {
             trees,
             _eviction_task: eviction_task,
             kv_monitor: RwLock::new(None),
+            has_load_rx: AtomicBool::new(false),
             load_rx: RwLock::new(None),
             warmup_misses: AtomicU64::new(0),
             divert_hits: AtomicU64::new(0),
@@ -484,13 +779,8 @@ impl CacheAwarePolicy {
     // the event-driven index through `event_content_hashes`.
 
     /// The token tree's key for `tokens` and the length of the marker at its
-    /// head. A partitioned request keys under its namespace marker: another
-    /// namespace diverges at position 0 and can never match, and the marker
-    /// never counts toward the match ratio, so a match count read from the
-    /// tree has the marker length subtracted. The marker fills whole pages,
-    /// so the prompt's page grid is the unpartitioned one. An unpartitioned
-    /// request keys under its tokens stripped of marker material, marker
-    /// length 0.
+    /// head: the one rule ([`CacheNamespace::keyed_tokens`]) at this
+    /// policy's page.
     #[inline]
     fn keyed_tokens<'a>(
         &self,
@@ -498,26 +788,34 @@ impl CacheAwarePolicy {
         tokens: &'a [u32],
     ) -> (Cow<'a, [u32]>, usize) {
         let page_size = self.config.block_size.max(1);
-        match info.cache_namespace {
-            Some(namespace) => (
-                Cow::Owned(namespace.prefixed_tokens(tokens, page_size)),
-                CacheNamespace::token_marker_len(page_size),
-            ),
-            None => (
-                Cow::Borrowed(CacheNamespace::unpartitioned_tokens(tokens)),
-                0,
-            ),
+        if info.role == WorkerRole::Prefill {
+            if let Ok(Some(marked)) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
+                let mut marked = tokens.to_vec();
+                for (offset, marker) in prefix.iter() {
+                    marked
+                        .get_mut(*offset..*offset + marker.len())?
+                        .copy_from_slice(marker);
+                }
+                Some(marked)
+            }) {
+                return match info.cache_namespace {
+                    Some(namespace) => (
+                        Cow::Owned(namespace.prefixed_tokens(&marked, page_size)),
+                        CacheNamespace::token_marker_len(page_size),
+                    ),
+                    None => (Cow::Owned(marked), 0),
+                };
+            }
         }
+        CacheNamespace::keyed_tokens(info.cache_namespace, tokens, page_size)
     }
 
     /// The string tree's key for `text` and the length of the marker at its
-    /// head: the rule of [`Self::keyed_tokens`], in chars.
+    /// head: the one rule ([`CacheNamespace::keyed_text`]), which the
+    /// placement inputs name a request's entry in a lent string tree by.
     #[inline]
-    fn keyed_text<'a>(info: &SelectWorkerInfo, text: &'a str) -> (Cow<'a, str>, usize) {
-        match info.cache_namespace {
-            Some(namespace) => (Cow::Owned(namespace.prefixed_text(text)), TEXT_MARKER_LEN),
-            None => (Cow::Borrowed(CacheNamespace::unpartitioned_text(text)), 0),
-        }
+    pub(crate) fn keyed_text<'a>(info: &SelectWorkerInfo, text: &'a str) -> (Cow<'a, str>, usize) {
+        CacheNamespace::keyed_text(info.cache_namespace, text)
     }
 
     /// Hash mode's key material: a namespaced request's tokens as sent (its
@@ -629,6 +927,21 @@ impl CacheAwarePolicy {
         tenants
     }
 
+    /// Current non-empty backend load snapshot, or `None` when no receiver is
+    /// wired or no worker has reported yet. Checks `has_load_rx` first so dark
+    /// fleets avoid taking the read lock on every request.
+    fn active_load_snapshot(&self) -> Option<Arc<LoadSnapshot>> {
+        if !self.has_load_rx.load(Ordering::Acquire) {
+            return None;
+        }
+        let snapshot = {
+            let guard = self.load_rx.read();
+            let snapshot = guard.as_ref()?.borrow().clone();
+            snapshot
+        };
+        (!snapshot.is_empty()).then_some(snapshot)
+    }
+
     /// True when backend KV pressure demands abandoning cache affinity.
     ///
     /// Two triggers, OR'd together, both requiring a backend `token_usage`
@@ -650,7 +963,12 @@ impl CacheAwarePolicy {
     /// thresholds admit a single deep queue sitting under them). Count
     /// pressure is instead applied per request, to the selected candidate,
     /// in [`Self::candidate_requires_spill`].
-    fn is_kv_imbalanced(&self, workers: &[Arc<dyn Worker>], healthy_indices: &[usize]) -> bool {
+    fn is_kv_imbalanced(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        healthy_indices: &[usize],
+        loads: Option<&LoadSnapshot>,
+    ) -> bool {
         // Both defaults are 1.0, above the maximum clamped utilization and
         // spread. CacheAware now polls loads for LeastLoad even at defaults,
         // so return before touching the snapshot or scanning the fleet.
@@ -660,7 +978,7 @@ impl CacheAwarePolicy {
 
         // KV-based triggers — need a load snapshot; both default 1.0 = disabled.
         if let Some((min_usage, max_usage)) =
-            self.backend_token_usage_bounds(workers, healthy_indices)
+            Self::backend_token_usage_bounds(workers, healthy_indices, loads)
         {
             // Overload: a single engine is critically saturated.
             if max_usage > f64::from(self.config.overload_token_usage_threshold) {
@@ -677,22 +995,14 @@ impl CacheAwarePolicy {
     /// Min and max backend KV-cache utilization (0.0–1.0) across healthy workers
     /// that have a `WorkerMonitor` snapshot entry, as `(min, max)`. `None` when
     /// no receiver is wired or no healthy worker has a load entry: the KV
-    /// triggers are then inert, and the per-candidate count gate is the only
+    /// triggers are then inert, and the per-candidate spill gate is the only
     /// balance.
     fn backend_token_usage_bounds(
-        &self,
         workers: &[Arc<dyn Worker>],
         healthy_indices: &[usize],
+        loads: Option<&LoadSnapshot>,
     ) -> Option<(f64, f64)> {
-        // One Arc clone of the immutable snapshot; the receiver guard and the
-        // watch borrow are both released before the scan so publishers are
-        // never blocked by it.
-        let loads = {
-            let guard = self.load_rx.read();
-            let rx = guard.as_ref()?;
-            let snapshot = rx.borrow().clone();
-            snapshot
-        };
+        let loads = loads?;
         let mut bounds: Option<(f64, f64)> = None;
         for &idx in healthy_indices {
             if let Some(load) = loads.get(workers[idx].url()) {
@@ -737,17 +1047,7 @@ impl CacheAwarePolicy {
         self.load_scorer.remove_worker(url);
         let tenant: TenantId = Arc::from(url);
         self.trees.remove_tenant(&tenant);
-        let placement_maps: Vec<Arc<PlacementMap>> = self
-            .placement_index
-            .iter()
-            .map(|model| Arc::clone(model.value()))
-            .collect();
-        for placements in placement_maps {
-            placements.retain(|_, holders| {
-                holders.retain(|h| h.worker_url != url);
-                !holders.is_empty()
-            });
-        }
+        self.placement_index.remove_worker(url);
     }
 
     /// `model_id`'s string tree, for tests that seed and read its tenants.
@@ -765,30 +1065,22 @@ impl CacheAwarePolicy {
             .map(|worker_url| TenantId::from(worker_url.as_str()))
             .collect();
         self.trees.remove_tenants_from_model(model_id, &tenants);
-        let placements = self
-            .placement_index
-            .get(model_id)
-            .map(|entry| Arc::clone(entry.value()));
-        if let Some(placements) = placements {
-            placements.retain(|_, holders| {
-                holders.retain(|holder| !worker_urls.contains(&holder.worker_url));
-                !holders.is_empty()
-            });
-        }
+        self.placement_index
+            .remove_workers_from_model(model_id, worker_urls);
     }
 
     /// Test-only: one eviction pass over every tree at `max_size`, what the
     /// eviction task does on its interval (without the gauges it publishes).
     #[cfg(test)]
     pub(crate) fn evict_cache(&self, max_size: usize) {
-        // Evict string trees (HTTP)
+        // Evict string trees (requests routed by text)
         self.trees.evict_string_trees(max_size, |model_id, _| {
             debug!(
                 "String tree eviction for model {}, max_size: {}",
                 model_id, max_size
             );
         });
-        // Evict token trees (gRPC)
+        // Evict token trees (requests routed by token ids)
         self.trees.evict_token_trees(max_size, |model_id, _| {
             debug!(
                 "Token tree eviction for model {}, max_size: {}",
@@ -799,7 +1091,7 @@ impl CacheAwarePolicy {
 
     /// Select the expected-wait worker (used when KV pressure abandons
     /// affinity), then record only that final dispatch in the local tree.
-    /// Handles both HTTP (text-based) and gRPC (token-based) requests.
+    /// Handles requests routed by token ids and requests routed by text.
     fn select_worker_fallback(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -813,11 +1105,11 @@ impl CacheAwarePolicy {
         // Even in imbalanced mode, update the appropriate tree to maintain cache
         // state, under the request's cache namespace so a partitioned request
         // never seeds affinity for other partitions. Prefer the token tree for
-        // gRPC requests, fall back to the string tree for HTTP.
+        // a request that carries token ids, fall back to the string tree for text.
         if let Some(tokens) = info.tokens {
             let (keyed, _marker_len) = self.keyed_tokens(info, tokens);
             let tokens: &[u32] = &keyed;
-            // gRPC request: update token tree
+            // Routed by token ids: update token tree
             let tree = self.trees.token_tree(model_id);
             if let Some(tree) = tree {
                 // With the mesh attached the path's hash rides on the insert, so
@@ -839,7 +1131,7 @@ impl CacheAwarePolicy {
         } else if let Some(text) = info.request_text {
             let (keyed, _marker_len) = Self::keyed_text(info, text);
             let text: &str = &keyed;
-            // HTTP request: update string tree
+            // Routed by text: update string tree
             let tree = self.trees.string_tree(model_id);
 
             if let Some(tree) = tree {
@@ -1052,7 +1344,9 @@ struct OverlapCandidate {
 /// own space. An overlap lookup's `index id -> blocks` result maps to
 /// candidates through them instead of a string lookup per healthy worker
 /// per request, and the warm-up slice reads the workers inside its window
-/// from them instead of scanning the pool on every thin miss.
+/// from them instead of scanning the pool on every thin miss. They are read
+/// again inside the period once the index hands a removed worker's id to
+/// another: a kept id may then be the new worker's.
 #[derive(Debug)]
 struct Rows {
     /// Gateway clock at the build, for the refresh.
@@ -1061,6 +1355,10 @@ struct Rows {
     /// alive, and it keeps the index's allocation, so the address is never
     /// another index's while the rows live.
     index: Weak<KvIndex>,
+    /// The index's count of ids handed out a second time, read ahead of the
+    /// ids below: they are the index's while it reads the same
+    /// ([`Self::numbered`]).
+    reused: u64,
     /// The index id of the worker at each row; `None` while it is not
     /// interned.
     id_at: Vec<Option<u32>>,
@@ -1085,6 +1383,9 @@ impl Rows {
     /// once per list and refresh, not per request.
     fn read(workers: &[Arc<dyn Worker>], indexer: &Arc<KvIndex>, now_ms: u64) -> Self {
         let warmup = liveness::warmup();
+        // Ahead of the ids: one that changes hands under this pass leaves
+        // the rows a count the index has moved past.
+        let reused = indexer.numbers_reused();
         let mut id_at = Vec::with_capacity(workers.len());
         let mut row_of = HashMap::with_capacity(workers.len());
         let mut sized: Vec<Option<(usize, usize)>> = Vec::with_capacity(workers.len());
@@ -1141,6 +1442,7 @@ impl Rows {
         Self {
             built_ms: now_ms,
             index: Arc::downgrade(indexer),
+            reused,
             id_at,
             row_of,
             fleet_level,
@@ -1157,6 +1459,20 @@ impl Rows {
     /// Whether the rows are within their refresh period.
     fn fresh(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.built_ms) < POOL_TABLE_REFRESH_MS
+    }
+
+    /// Whether the ids the rows read are still `indexer`'s: it handed none
+    /// out a second time since. The count does not say which id it handed
+    /// on: once it moved, any id of the rows may be another worker's, and
+    /// every list's rows over that index are read again. The holder lookup
+    /// tests it ([`CacheAwarePolicy::overlap_holders`]), and so does each
+    /// warm-up read of a row's block count
+    /// ([`CacheAwarePolicy::warmup_slice`],
+    /// [`CacheAwarePolicy::warmup_divert`]), behind the read: rows that
+    /// stand while another decision reads them again decide nothing by an
+    /// id that changed hands.
+    fn numbered(&self, indexer: &KvIndex) -> bool {
+        indexer.numbers_reused() == self.reused
     }
 }
 
@@ -1369,6 +1685,14 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.selection.on_request_complete(worker_url);
     }
 
+    /// Yes only while the policy books dispatches: its optimistic accounting
+    /// stands (`selection_accounting_ttl_ms > 0`) or the picker of its
+    /// selection policy acts on a request's end. Else `on_request_complete`
+    /// does nothing, and a registry need not walk to it.
+    fn hears_request_complete(&self) -> bool {
+        self.accounting.is_some() || self.selection.hears_request_complete()
+    }
+
     fn name(&self) -> &'static str {
         "cache_aware"
     }
@@ -1394,9 +1718,12 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
 
     fn set_load_receiver(&self, rx: Option<LoadReceiver>) {
         // The scorer reads the feed for the expected wait; this policy reads
-        // it for KV pressure and the waiting-prefill decay.
+        // it for the spill gate, KV pressure and the waiting-prefill decay.
+        let has_rx = rx.is_some();
         self.load_scorer.set_load_receiver(rx.clone());
-        *self.load_rx.write() = rx;
+        let mut guard = self.load_rx.write();
+        *guard = rx;
+        self.has_load_rx.store(has_rx, Ordering::Release);
     }
 
     /// Expected-wait selection needs backend snapshots for every CacheAware
@@ -1447,6 +1774,23 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
     }
 }
 
+/// Sparse key substitutions for gateway-processed images, in prompt order.
+pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
+
+tokio::task_local! {
+    static PREFILL_IMAGE_PREFIX: PrefillImagePrefix;
+}
+
+pub(crate) fn with_prefill_image_prefix<T>(
+    prefix: Option<&PrefillImagePrefix>,
+    select: impl FnOnce() -> T,
+) -> T {
+    match prefix {
+        Some(prefix) => PREFILL_IMAGE_PREFIX.sync_scope(Arc::clone(prefix), select),
+        None => select(),
+    }
+}
+
 /// The event-driven index resolved once per request for the selection.
 struct EventIndex<'a> {
     indexer: Arc<KvIndex>,
@@ -1470,12 +1814,15 @@ impl CacheAwarePolicy {
         // Single O(workers) gather: read each worker once via routing_state()
         // (status + load + processed + overload veto under one ArcSwap guard),
         // replacing the former separate passes whose per-worker guard traffic
-        // dominated routing CPU at scale. Collects eligible indices, the load
-        // sum (for the per-request pressure gate). Final selection and credit
-        // are delegated to one LeastLoad call after affinity is resolved
+        // dominated routing CPU at scale. Collects eligible indices, the
+        // effective load sum and the minimum waiting backlog (for the
+        // per-request spill gate). Final selection and credit are delegated to
+        // one LeastLoad call after affinity is resolved
         // (`select_expected_wait` says what its write guard covers).
+        let loads = self.active_load_snapshot();
+        let load_ctx = loads.as_deref().map(|s| (s, Instant::now()));
         let mut healthy_indices: Vec<usize> = Vec::with_capacity(workers.len());
-        let mut load_sum = 0usize;
+        let mut spill_acc = SpillAccumulator::new();
         for (idx, worker) in workers.iter().enumerate() {
             let state = worker.routing_state();
             let eligible = info.admits(state);
@@ -1490,14 +1837,14 @@ impl CacheAwarePolicy {
             // pass already loaded for health, circuit breaker and load.
             if eligible {
                 healthy_indices.push(idx);
-                load_sum += state.load;
+                spill_acc.observe(worker, state.load, load_ctx);
             }
         }
 
         if healthy_indices.is_empty() {
             return None;
         }
-        let avg_load = load_sum as f64 / healthy_indices.len() as f64;
+        let spill = spill_acc.finish(healthy_indices.len(), load_ctx, Some(&healthy_indices));
 
         // Determine the model for this set of workers (router pre-filters by model)
         // All workers should be from the same model
@@ -1506,20 +1853,20 @@ impl CacheAwarePolicy {
         // Hash mode: TTL'd exact-match placement index; the radix trees are
         // neither consulted nor populated.
         if self.config.cache_index == CacheIndexKind::Hash {
-            return self.select_worker_hash(workers, info, &healthy_indices, avg_load, model_id);
+            return self.select_worker_hash(workers, info, &healthy_indices, spill, model_id);
         }
 
         // Abandon cache affinity fleet-wide only under backend KV pressure;
-        // request-count pressure is applied per request to the selected
-        // candidate inside each affinity path.
-        if self.is_kv_imbalanced(workers, &healthy_indices) {
+        // request-count and waiting-queue pressure are applied per request to
+        // the selected candidate inside each affinity path.
+        if self.is_kv_imbalanced(workers, &healthy_indices, loads.as_deref()) {
             return self.select_worker_fallback(workers, info, &healthy_indices, model_id);
         }
 
         // Cache-aware routing when balanced — three types (mutually exclusive):
-        //   1. Event-driven: KV index overlap scoring (gRPC + KV events)
-        //   2. Approximate token tree: TokenTree prefix matching (gRPC, no events)
-        //   3. Approximate string tree: Tree prefix matching (HTTP)
+        //   1. Event-driven: KV index overlap scoring (token ids, with KV events)
+        //   2. Approximate token tree: TokenTree prefix matching (token ids, no events)
+        //   3. Approximate string tree: Tree prefix matching (text)
         if let Some(tokens) = request_tokens {
             // Event-driven mode re-hashes engine-reported blocks from their
             // token ids on both sides, so it keys a namespace through the
@@ -1530,7 +1877,7 @@ impl CacheAwarePolicy {
                     workers,
                     tokens,
                     &healthy_indices,
-                    avg_load,
+                    spill,
                     &index,
                     info,
                 )
@@ -1539,14 +1886,14 @@ impl CacheAwarePolicy {
                     workers,
                     tokens,
                     &healthy_indices,
-                    avg_load,
+                    spill,
                     model_id,
                     info,
                 )
             }
         } else {
             let text = request_text.unwrap_or("");
-            self.select_worker_with_text(workers, text, &healthy_indices, avg_load, model_id, info)
+            self.select_worker_with_text(workers, text, &healthy_indices, spill, model_id, info)
         }
     }
 
@@ -1580,9 +1927,11 @@ impl CacheAwarePolicy {
         let Some(pool_index) = self.event_index_for(pool_model) else {
             return Sampled::Scan;
         };
+        let loads = self.active_load_snapshot();
+        let load_ctx = loads.as_deref().map(|s| (s, Instant::now()));
         let mut sample = [0usize; FLEET_SAMPLE];
         let mut sampled = 0usize;
-        let mut load_sum = 0usize;
+        let mut spill_acc = SpillAccumulator::new();
         let mut rng = rand::rng();
         // Draws with replacement, repeats dropped: above twice the sample
         // size a repeat costs a slot and nothing else.
@@ -1598,7 +1947,7 @@ impl CacheAwarePolicy {
             if info.admits(state) {
                 sample[sampled] = idx;
                 sampled += 1;
-                load_sum += state.load;
+                spill_acc.observe(&workers[idx], state.load, load_ctx);
             }
         }
         if sampled == 0 {
@@ -1606,7 +1955,7 @@ impl CacheAwarePolicy {
         }
         let sample = &mut sample[..sampled];
         sample.sort_unstable();
-        let avg_load = load_sum as f64 / sampled as f64;
+        let spill = spill_acc.finish(sampled, load_ctx, Some(sample));
         // The sample's first worker names the index the decision reads; on a
         // pool of one model that is the pool's own.
         let model_id = normalize_model_key(workers[sample[0]].model_id());
@@ -1619,7 +1968,7 @@ impl CacheAwarePolicy {
             index
         };
         Sampled::Decided(
-            self.select_worker_event_driven(workers, tokens, sample, avg_load, &index, info),
+            self.select_worker_event_driven(workers, tokens, sample, spill, &index, info),
         )
     }
 
@@ -1664,7 +2013,8 @@ impl CacheAwarePolicy {
             let tables = self.named_tables.load();
             if let Ok(at) = tables.binary_search_by_key(&key, |table| table.key()) {
                 let table = &tables[at];
-                if table.rows.fresh(now_ms) || self.pool_table_building.swap(true, Ordering::AcqRel)
+                if (table.rows.fresh(now_ms) && table.rows.numbered(indexer))
+                    || self.pool_table_building.swap(true, Ordering::AcqRel)
                 {
                     return Arc::clone(table);
                 }
@@ -1700,7 +2050,8 @@ impl CacheAwarePolicy {
     }
 
     /// The table of a list nobody named under `indexer`: the one kept when
-    /// it is fresh, a stale one while another decision rebuilds it, else
+    /// it is fresh and its ids are still the index's ([`Rows::numbered`]),
+    /// a stale one while another decision rebuilds it, else
     /// built here and published, the oldest leaving past
     /// [`POOL_TABLES_KEPT`].
     fn workers_table(
@@ -1716,7 +2067,8 @@ impl CacheAwarePolicy {
                 .iter()
                 .find(|table| table.describes(workers, indexer))
             {
-                if table.rows.fresh(now_ms) || self.pool_table_building.swap(true, Ordering::AcqRel)
+                if (table.rows.fresh(now_ms) && table.rows.numbered(indexer))
+                    || self.pool_table_building.swap(true, Ordering::AcqRel)
                 {
                     return Arc::clone(table);
                 }
@@ -1846,15 +2198,16 @@ impl CacheAwarePolicy {
     }
 
     /// The shared load snapshot for waiting-prefill decay, or `None` when
-    /// decay is off or no load receiver is wired. One `Arc` clone per
-    /// selection — no per-request map is built; backlog values are derived
-    /// at lookup from the same frozen snapshot.
-    fn waiting_prefill_snapshot(&self) -> Option<Arc<LoadSnapshot>> {
-        if self.config.overlap_decay <= 0.0 {
-            return None;
+    /// decay is off or no active snapshot was captured for this decision.
+    fn waiting_prefill_snapshot<'a>(
+        &self,
+        spill: SpillPoolContext<'a>,
+    ) -> Option<&'a LoadSnapshot> {
+        if self.config.overlap_decay > 0.0 {
+            spill.snapshot()
+        } else {
+            None
         }
-        let guard = self.load_rx.read();
-        guard.as_ref().map(|rx| rx.borrow().clone())
     }
 
     /// Request inputs for the tree paths: units are tokens (token tree) or
@@ -1990,39 +2343,112 @@ impl CacheAwarePolicy {
         (held_tokens / f64::from(price)).ceil()
     }
 
-    /// Per-request count-pressure predicate: over
-    /// `balance_rel_threshold` times the healthy-fleet mean load AND the
-    /// absolute margin above it (which weighs the `held_tokens` of the
-    /// request's prefix the worker holds), the request spills to the
-    /// expected-wait worker instead. Affinity paths insert for the spill
-    /// target, so a prefix whose home saturates gains an additional tenant —
-    /// hot prefixes replicate instead of queueing behind one engine. Both
-    /// margins must clear so the gate neither fires on steady-state variance
-    /// (relative alone would, at low means) nor stays blind to a deep queue
-    /// (absolute alone would, at high means). Outside the fleet-wide
-    /// KV-pressure fallback, a request with no holder is routed among the
-    /// workers under the same gate ([`Self::ungated_candidates`]), so a
-    /// burst of misses is bounded by the margins a hit spills at.
+    /// Count-pressure comparison using separated fresh-reporter and local-pool
+    /// baselines so an expired peer never drags the reported mean down, while
+    /// local load still spills across mixed or dark fleets without falsely
+    /// spilling balanced all-reporting multi-replica pools.
+    #[inline]
+    fn over_dual_count_gate(
+        &self,
+        idx: usize,
+        local: usize,
+        fresh: Option<FreshRankLoad>,
+        spill: SpillPoolContext<'_>,
+        held_tokens: f64,
+        priced_held: f64,
+    ) -> bool {
+        let Some(fresh) = fresh else {
+            return self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
+        };
+        let eff = fresh.effective_load(local, held_tokens);
+        let reported_over = spill
+            .adjusted_avg_reported_load(idx, local, fresh, eff)
+            .is_some_and(|avg| self.over_count_pressure_gate(eff as f64, avg, priced_held));
+        let local_over = !spill.all_reported()
+            && self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
+        reported_over || local_over
+    }
+
+    /// Spill gate without tracing: trips when the worker clears the dual
+    /// count-pressure gate OR its fresh waiting queue exceeds `min_backlog` by
+    /// more than `max(held_tokens, DEFAULT_MEAN_PREFILL_TOKENS)`.
+    fn over_spill_gate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        idx: usize,
+        spill: SpillPoolContext<'_>,
+        held_tokens: f64,
+        price_held: bool,
+    ) -> bool {
+        let worker = &workers[idx];
+        let local = worker.load();
+        let priced_held = if price_held { held_tokens } else { 0.0 };
+        if spill.loads.is_none() {
+            return self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
+        }
+        let report = spill.fresh_load(worker);
+        if self.over_dual_count_gate(idx, local, report, spill, held_tokens, priced_held) {
+            return true;
+        }
+        spill.reported.zip(report).is_some_and(|(r, fresh)| {
+            over_queue_gate(fresh.queued_tokens, r.min_backlog, held_tokens)
+        })
+    }
+
+    /// Per-request spill predicate (dual count gate OR waiting-queue gate).
+    /// When tripped, the request spills to the expected-wait worker and affinity
+    /// paths insert for the spill target so hot prefixes replicate instead of
+    /// queueing behind one engine.
     fn candidate_requires_spill(
         &self,
         workers: &[Arc<dyn Worker>],
         selected: usize,
-        avg_load: f64,
+        spill: SpillPoolContext<'_>,
         held_tokens: f64,
+        price_held: bool,
     ) -> bool {
-        let load = workers[selected].load() as f64;
-        let spill = self.over_count_pressure_gate(load, avg_load, held_tokens);
-        if cache_trace::enabled() {
-            cache_trace::gate(serde_json::json!({
-                "worker": workers[selected].redacted_url(), "load": load, "average_load": avg_load,
-                "relative_threshold": self.config.balance_rel_threshold,
-                "absolute_threshold": self.config.balance_abs_threshold,
-                "held_tokens": held_tokens,
-                "prefix_margin_tokens": self.config.balance_prefix_margin_tokens,
-                "absolute_margin": self.absolute_margin(avg_load, held_tokens), "spill": spill,
-            }));
+        if !cache_trace::enabled() {
+            return self.over_spill_gate(workers, selected, spill, held_tokens, price_held);
         }
-        spill
+        self.trace_spill_gate(workers, selected, spill, held_tokens, price_held)
+    }
+
+    #[cold]
+    fn trace_spill_gate(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        selected: usize,
+        spill: SpillPoolContext<'_>,
+        held_tokens: f64,
+        price_held: bool,
+    ) -> bool {
+        let worker = &workers[selected];
+        let local = worker.load();
+        let priced_held = if price_held { held_tokens } else { 0.0 };
+        let report = spill.fresh_load(worker);
+        let eff = report.map_or(local, |f| f.effective_load(local, held_tokens));
+        let count_spill =
+            self.over_dual_count_gate(selected, local, report, spill, held_tokens, priced_held);
+        let queued = report.map_or(0, |f| f.queued_tokens);
+        let min_backlog = spill.reported.map(|r| r.min_backlog);
+        let queue_spill = min_backlog.is_some_and(|min| over_queue_gate(queued, min, held_tokens));
+        let requires_spill = count_spill || queue_spill;
+        let trace_avg = report
+            .and_then(|f| spill.adjusted_avg_reported_load(selected, local, f, eff))
+            .unwrap_or(spill.avg_local_load);
+        cache_trace::gate(serde_json::json!({
+            "worker": worker.redacted_url(), "load": eff as f64, "local_load": local,
+            "reported_requests": report.map_or(0, FreshRankLoad::reported_requests),
+            "average_load": trace_avg, "average_local_load": spill.avg_local_load,
+            "relative_threshold": self.config.balance_rel_threshold,
+            "absolute_threshold": self.config.balance_abs_threshold,
+            "held_tokens": held_tokens,
+            "prefix_margin_tokens": self.config.balance_prefix_margin_tokens,
+            "absolute_margin": self.absolute_margin(trace_avg, priced_held),
+            "queued_tokens": queued, "min_backlog": min_backlog,
+            "count_spill": count_spill, "queue_spill": queue_spill, "spill": requires_spill,
+        }));
+        requires_spill
     }
 
     /// The warm-up slice: one cache miss in `1 / share` goes to the
@@ -2032,7 +2458,8 @@ impl CacheAwarePolicy {
     /// soaks a worker whose index a publisher-restart resync had emptied never
     /// saw a request again, every prompt holding an overlap elsewhere). The
     /// candidates are the pool table's, chosen at its build (refreshed every
-    /// second): workers thinner than the fleet (see
+    /// second, sooner once an index id changed hands): workers thinner than
+    /// the fleet (see
     /// [`liveness::Warmup::is_thin`]) whatever the fleet's age, else the
     /// workers inside the warm-up window unless every worker is (a young
     /// fleet slices nothing, a miss getting a load-balanced pick anyway); a
@@ -2050,7 +2477,7 @@ impl CacheAwarePolicy {
         table: &PoolTable<'_>,
         indexer: &KvIndex,
         info: &SelectWorkerInfo,
-        avg_load: f64,
+        spill: SpillPoolContext<'_>,
     ) -> Option<usize> {
         if table.rows().warming.is_empty() {
             return None;
@@ -2073,6 +2500,12 @@ impl CacheAwarePolicy {
                 continue;
             }
             let indexed = table.rows().id_at[row].map(|id| indexer.worker_block_count(id));
+            // The count is this worker's while the index handed no id out
+            // again since the rows were read; behind that it may be another
+            // worker's, so nothing is sliced by it and no baseline booked.
+            if !table.rows().numbered(indexer) {
+                return None;
+            }
             let grown = indexed.map(|indexed| worker.warmup_growth(indexed));
             if !warmup.applies(
                 worker.admitted_age(),
@@ -2082,7 +2515,7 @@ impl CacheAwarePolicy {
             ) {
                 continue;
             }
-            if self.over_count_pressure_gate(workers[idx].load() as f64, avg_load, 0.0) {
+            if self.over_spill_gate(workers, idx, spill, 0.0, false) {
                 continue;
             }
             match pick {
@@ -2200,6 +2633,11 @@ impl CacheAwarePolicy {
                 continue;
             }
             let indexed = table.rows().id_at[row].map_or(0, |id| indexer.worker_block_count(id));
+            // As in the slice: a count read by an id that changed hands
+            // since the rows were read diverts no hit.
+            if !table.rows().numbered(indexer) {
+                return None;
+            }
             if !warmup.is_thin(indexed, table.rows().fleet_level) {
                 continue;
             }
@@ -2246,27 +2684,35 @@ impl CacheAwarePolicy {
         workers: &[Arc<dyn Worker>],
         affinity_candidates: &[(usize, f64)],
         healthy_indices: &[usize],
-        avg_load: f64,
+        spill: SpillPoolContext<'_>,
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
-        let priced =
-            self.config.balance_prefix_margin_tokens > 0 && info.role != WorkerRole::Decode;
-        let safe_affinity: Vec<usize> = affinity_candidates
-            .iter()
-            .filter(|&&(idx, held_tokens)| {
-                let held_tokens = if priced { held_tokens } else { 0.0 };
-                !self.candidate_requires_spill(workers, idx, avg_load, held_tokens)
-            })
-            .map(|&(idx, _)| idx)
-            .collect();
+        let decode = info.role == WorkerRole::Decode;
+        let priced = self.config.balance_prefix_margin_tokens > 0 && !decode;
+        let mut safe_affinity = Vec::with_capacity(affinity_candidates.len());
+        let mut all_held_by_price = priced;
+        for &(idx, held_tokens) in affinity_candidates {
+            let held_tokens = if decode { 0.0 } else { held_tokens };
+            if self.candidate_requires_spill(workers, idx, spill, held_tokens, priced) {
+                continue;
+            }
+            safe_affinity.push(idx);
+            if all_held_by_price {
+                let worker = &workers[idx];
+                all_held_by_price = self.over_dual_count_gate(
+                    idx,
+                    worker.load(),
+                    spill.fresh_load(worker),
+                    spill,
+                    held_tokens,
+                    0.0,
+                );
+            }
+        }
         if !safe_affinity.is_empty() {
             // Kept only by the held prefix: the swing-sized margin alone
             // would have spilled every safe holder.
-            if priced
-                && safe_affinity.iter().all(|&idx| {
-                    self.over_count_pressure_gate(workers[idx].load() as f64, avg_load, 0.0)
-                })
-            {
+            if all_held_by_price {
                 Metrics::record_cache_aware_prefix_margin_held();
             }
             return self.select_expected_wait_on_holders(
@@ -2279,21 +2725,21 @@ impl CacheAwarePolicy {
 
         // A miss has no affinity candidates and is not a spill, but it goes
         // to the expected-wait worker among the eligible workers under the
-        // same count-pressure gate, so a burst of misses is bounded by the
+        // same spill gate, so a burst of misses is bounded by the
         // margins a hit spills at. Expected wait alone keeps no count bound:
         // its queue and rate signals are a poll old, and a burst routed on
         // them piles onto one worker while another has free slots. A true
         // spill excludes other workers that trip the same gate, preventing a
         // fallback from reselecting a hot holder.
         if affinity_candidates.is_empty() {
-            let candidates = self.ungated_candidates(workers, healthy_indices, avg_load);
+            let candidates = self.ungated_candidates(workers, healthy_indices, spill);
             return self.select_expected_wait(workers, &candidates, info);
         }
         // A spill target gives no prefix up: its gate is the swing's.
         let spill_candidates: Vec<usize> = healthy_indices
             .iter()
             .copied()
-            .filter(|&idx| !self.candidate_requires_spill(workers, idx, avg_load, 0.0))
+            .filter(|&idx| !self.candidate_requires_spill(workers, idx, spill, 0.0, false))
             .collect();
         let candidates = if spill_candidates.is_empty() {
             healthy_indices
@@ -2303,25 +2749,23 @@ impl CacheAwarePolicy {
         self.select_expected_wait(workers, candidates, info)
     }
 
-    /// The eligible workers under the count-pressure gate at the swing's
-    /// margin (a request with no holder gives no prefix up), compared
-    /// without a trace record like the warm-up slice's check, so a miss
-    /// writes no gate entries for workers it did not pick. The lightest
-    /// worker never clears the snapshot mean, but `avg_load` and the
-    /// per-worker load re-read can disagree under concurrent dispatch, so
-    /// the guard keeps a selection from returning no worker.
+    /// The eligible workers under the spill gate at the swing's margin (a
+    /// request with no holder gives no prefix up), compared without a trace
+    /// record like the warm-up slice's check, so a miss writes no gate entries
+    /// for workers it did not pick. The lightest worker never clears the
+    /// snapshot mean, but the pool mean and per-worker load re-read can
+    /// disagree under concurrent dispatch, so the guard keeps a selection from
+    /// returning no worker.
     fn ungated_candidates(
         &self,
         workers: &[Arc<dyn Worker>],
         healthy_indices: &[usize],
-        avg_load: f64,
+        spill: SpillPoolContext<'_>,
     ) -> Vec<usize> {
         let ungated: Vec<usize> = healthy_indices
             .iter()
             .copied()
-            .filter(|&idx| {
-                !self.over_count_pressure_gate(workers[idx].load() as f64, avg_load, 0.0)
-            })
+            .filter(|&idx| !self.over_spill_gate(workers, idx, spill, 0.0, false))
             .collect();
         if ungated.is_empty() {
             healthy_indices.to_vec()
@@ -2357,14 +2801,14 @@ impl CacheAwarePolicy {
         candidates: &[OverlapCandidate],
         request: &RequestInputs<'_>,
         unit: PrefixUnit,
-        avg_load: f64,
+        spill: SpillPoolContext<'_>,
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
         let needs = self.selection.needs();
         let accounting = self.accounting.as_ref();
         let wants_all = needs.all_workers || accounting.is_some();
         if candidates.is_empty() && !wants_all {
-            return self.select_final_from_affinity(workers, &[], healthy_indices, avg_load, info);
+            return self.select_final_from_affinity(workers, &[], healthy_indices, spill, info);
         }
 
         // With `all_workers` the rows are the eligible workers the decision
@@ -2446,7 +2890,7 @@ impl CacheAwarePolicy {
         }
         let selected = match self.selection.select(request, &inputs) {
             Pick::None => {
-                self.select_final_from_affinity(workers, &[], healthy_indices, avg_load, info)
+                self.select_final_from_affinity(workers, &[], healthy_indices, spill, info)
             }
             Pick::Group(rows) => {
                 // Each holder with the prefix it holds, in tokens.
@@ -2459,7 +2903,7 @@ impl CacheAwarePolicy {
                         (candidate.idx, unit.tokens(held_units))
                     })
                     .collect();
-                self.select_final_from_affinity(workers, &group, healthy_indices, avg_load, info)
+                self.select_final_from_affinity(workers, &group, healthy_indices, spill, info)
             }
             Pick::Final(row) => {
                 let idx = inputs[row].idx;
@@ -2533,9 +2977,9 @@ impl CacheAwarePolicy {
         matched_units: usize,
         request: &RequestInputs<'_>,
         unit: PrefixUnit,
+        spill: SpillPoolContext<'_>,
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
-        let avg_load = request.avg_load;
         let request_units = request.prompt_tokens;
         let matched_blocks = (matched_units / self.config.block_size.max(1)) as f64;
         let mut candidates: Vec<OverlapCandidate> = Vec::new();
@@ -2550,11 +2994,11 @@ impl CacheAwarePolicy {
                 });
             }
         }
-        let waiting = self.waiting_prefill_snapshot();
+        let waiting = self.waiting_prefill_snapshot(spill);
         let tuning = OverlapTuning {
             overlap_decay: self.config.overlap_decay,
             selection_temperature: self.config.selection_temperature,
-            waiting_prefill_tokens: waiting.as_deref(),
+            waiting_prefill_tokens: waiting,
         };
         let request_blocks = (request_units / self.config.block_size).max(1);
         if cache_trace::enabled() {
@@ -2586,7 +3030,7 @@ impl CacheAwarePolicy {
             &candidates,
             request,
             unit,
-            avg_load,
+            spill,
             info,
         )
     }
@@ -2601,7 +3045,7 @@ impl CacheAwarePolicy {
         workers: &[Arc<dyn Worker>],
         tokens: &[u32],
         healthy_indices: &[usize],
-        avg_load: f64,
+        spill: SpillPoolContext<'_>,
         index: &EventIndex<'_>,
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
@@ -2612,11 +3056,11 @@ impl CacheAwarePolicy {
         } = index;
         let block_size = *block_size;
 
-        let waiting_prefill_tokens = self.waiting_prefill_snapshot();
+        let waiting_prefill_tokens = self.waiting_prefill_snapshot(spill);
         let tuning = OverlapTuning {
             overlap_decay: self.config.overlap_decay,
             selection_temperature: self.config.selection_temperature,
-            waiting_prefill_tokens: waiting_prefill_tokens.as_deref(),
+            waiting_prefill_tokens,
         };
 
         let content_hashes = Self::event_content_hashes(info, tokens, block_size);
@@ -2659,7 +3103,7 @@ impl CacheAwarePolicy {
             prompt_tokens: tokens.len(),
             block_size,
             request_blocks: content_hashes.len().max(1),
-            avg_load,
+            avg_load: spill.summary_avg_load(),
             prefix_hashes: (!prefix_hashes.is_empty()).then_some(prefix_hashes.as_slice()),
         };
         // A miss for the warm-up slice is no overlap or a thin one: chat requests
@@ -2689,7 +3133,7 @@ impl CacheAwarePolicy {
         let thin_overlap = best_overlap / request_blocks <= f64::from(self.config.cache_threshold)
             || (best_overlap <= WARMUP_MISS_BLOCKS && best_overlap * 2.0 < request_blocks);
         if thin_overlap {
-            if let Some(idx) = self.warmup_slice(workers, &table, indexer, info, avg_load) {
+            if let Some(idx) = self.warmup_slice(workers, &table, indexer, info, spill) {
                 Metrics::record_worker_cache_aware_policy_branch("warmup_slice");
                 observe(overlap_of(idx));
                 debug!(
@@ -2726,7 +3170,7 @@ impl CacheAwarePolicy {
             &candidates,
             &request,
             PrefixUnit::Tokens,
-            avg_load,
+            spill,
             info,
         )?;
         // `overlap_blocks` is the chosen worker's undecayed overlap, so a
@@ -2781,7 +3225,8 @@ impl CacheAwarePolicy {
     /// at temperature zero; a softmax-sampled group otherwise), and
     /// `select_final_from_affinity` uses LeastLoad to choose and credit one
     /// final worker from that group. An empty result means no full-block
-    /// overlap. The tests name the eligible set themselves.
+    /// overlap, or rows read before an index id changed hands. The tests
+    /// name the eligible set themselves.
     #[cfg(test)]
     fn overlap_candidates(
         workers: &[Arc<dyn Worker>],
@@ -2885,7 +3330,10 @@ impl CacheAwarePolicy {
             return Vec::new();
         }
         let caps = indexer.cap_by_groups(content_hashes, block_size, &mut overlap);
-        if overlap.scores.is_empty() {
+        // An id handed on since the rows were read holds its new worker's
+        // blocks and group view: such a lookup names nobody. The count is
+        // read behind both reads of the index by id.
+        if overlap.scores.is_empty() || !table.rows().numbered(indexer) {
             return Vec::new();
         }
 
@@ -3191,7 +3639,7 @@ impl CacheAwarePolicy {
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo,
         healthy_indices: &[usize],
-        avg_load: f64,
+        spill: SpillPoolContext<'_>,
         model_id: &str,
     ) -> Option<usize> {
         let now = Instant::now();
@@ -3204,9 +3652,9 @@ impl CacheAwarePolicy {
             .partition_point(|&p| p <= tokens.len());
         let applicable = &self.config.cache_boundaries[..applicable_end];
 
-        // Backend KV pressure sheds fleet-wide ahead of any count gate, as the
+        // Backend KV pressure sheds fleet-wide ahead of any spill gate, as the
         // tree path does for every request it routes.
-        if self.is_kv_imbalanced(workers, healthy_indices) {
+        if self.is_kv_imbalanced(workers, healthy_indices, spill.snapshot()) {
             return self.hash_expected_wait(
                 workers,
                 info,
@@ -3220,9 +3668,9 @@ impl CacheAwarePolicy {
         }
 
         // Untokenized or head-only traffic has no holder to find: it stays
-        // load-balanced, bounded by the count-pressure gate like a tree miss.
+        // load-balanced, bounded by the spill gate like a tree miss.
         if applicable.is_empty() {
-            let candidates = self.ungated_candidates(workers, healthy_indices, avg_load);
+            let candidates = self.ungated_candidates(workers, healthy_indices, spill);
             let branch = if tokens.is_empty() {
                 "expected_wait_fallback"
             } else {
@@ -3255,13 +3703,8 @@ impl CacheAwarePolicy {
                 .iter()
                 .map(|&idx| (idx, boundary as f64))
                 .collect();
-            let selected = self.select_final_from_affinity(
-                workers,
-                &holders,
-                healthy_indices,
-                avg_load,
-                info,
-            )?;
+            let selected =
+                self.select_final_from_affinity(workers, &holders, healthy_indices, spill, info)?;
             let branch = if holder_candidates.contains(&selected) {
                 "hash_hit"
             } else {
@@ -3279,9 +3722,9 @@ impl CacheAwarePolicy {
             return Some(selected);
         }
 
-        // No live holder at any boundary: bounded by the count-pressure gate
+        // No live holder at any boundary: bounded by the spill gate
         // like a tree miss.
-        let candidates = self.ungated_candidates(workers, healthy_indices, avg_load);
+        let candidates = self.ungated_candidates(workers, healthy_indices, spill);
         self.hash_expected_wait(
             workers,
             info,
@@ -3348,23 +3791,16 @@ impl CacheAwarePolicy {
         now: Instant,
     ) -> Vec<usize> {
         let ttl = Duration::from_secs(self.config.cache_ttl_secs);
-        let Some(model) = self
-            .placement_index
-            .get(model_id)
-            .map(|entry| Arc::clone(entry.value()))
-        else {
-            return Vec::new();
-        };
-        let Some(mut holders) = model.get_mut(&key) else {
-            return Vec::new();
-        };
-        holders.retain(|h| now.duration_since(h.last_touch) <= ttl);
-        holders
-            .iter()
-            .filter_map(|h| url_to_idx.get(h.worker_url.as_str()))
-            .flatten()
-            .copied()
-            .collect()
+        self.placement_index
+            .live_holders(model_id, key, now, ttl, |holders| {
+                holders
+                    .iter()
+                    .filter_map(|h| url_to_idx.get(h.worker_url.as_str()))
+                    .flatten()
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Record/touch `worker_url` at every applicable boundary of this
@@ -3379,72 +3815,29 @@ impl CacheAwarePolicy {
         now: Instant,
     ) {
         let ttl = Duration::from_secs(self.config.cache_ttl_secs);
-        let model = if let Some(entry) = self.placement_index.get(model_id) {
-            Arc::clone(entry.value())
-        } else {
-            Arc::clone(
-                self.placement_index
-                    .entry(model_id.to_string())
-                    .or_default()
-                    .value(),
-            )
-        };
-        for &boundary in boundaries {
-            let key = (boundary, hash_token_head(namespace, &tokens[..boundary]));
-            let mut holders = model.entry(key).or_default();
-            holders.retain(|h| now.duration_since(h.last_touch) <= ttl);
-            if let Some(holder) = holders.iter_mut().find(|h| h.worker_url == worker_url) {
-                holder.last_touch = now;
-                continue;
-            }
-            if holders.len() >= PLACEMENT_HOLDER_CAP {
-                if let Some(stalest) = holders
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, h)| h.last_touch)
-                    .map(|(i, _)| i)
-                {
-                    holders.swap_remove(stalest);
-                }
-            }
-            holders.push(PlacementHolder {
-                worker_url: worker_url.to_string(),
-                last_touch: now,
-            });
-        }
+        self.placement_index.record(
+            model_id, namespace, tokens, boundaries, worker_url, now, ttl,
+        );
     }
 
     /// Drop expired holders and empty keys; refresh the per-model entry
-    /// gauge. Returns total live entries across models.
-    fn sweep_placement_index(
-        index: &DashMap<String, Arc<PlacementMap>, FxBuildHasher>,
+    /// gauge. Returns total live entries across models. The owner of the
+    /// maps Grand Central is lent sweeps them by this call too.
+    pub(super) fn sweep_placement_index(
+        index: &ModelPlacements,
         ttl: Duration,
         now: Instant,
     ) -> usize {
-        let models: Vec<(String, Arc<PlacementMap>)> = index
-            .iter()
-            .map(|model| (model.key().clone(), Arc::clone(model.value())))
-            .collect();
-        let mut total = 0usize;
-        for (model_id, placements) in models {
-            placements.retain(|_, holders| {
-                holders.retain(|h| now.duration_since(h.last_touch) <= ttl);
-                !holders.is_empty()
-            });
-            let entries = placements.len();
-            total += entries;
-            Metrics::set_cache_placement_entries(&model_id, entries);
-        }
-        total
+        index.sweep(ttl, now, Metrics::set_cache_placement_entries)
     }
 
-    /// Select worker using token-based tree (gRPC path)
+    /// Select worker using token-based tree (requests routed by token ids)
     fn select_worker_with_tokens(
         &self,
         workers: &[Arc<dyn Worker>],
         tokens: &[u32],
         healthy_indices: &[usize],
-        avg_load: f64,
+        spill: SpillPoolContext<'_>,
         model_id: &str,
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
@@ -3478,7 +3871,7 @@ impl CacheAwarePolicy {
             } else {
                 matched as f32 / input as f32
             };
-            let request = self.tree_request(tokens.len(), avg_load);
+            let request = self.tree_request(tokens.len(), spill.summary_avg_load());
             selected_idx = if match_rate > self.config.cache_threshold {
                 self.select_matched_candidate(
                     workers,
@@ -3487,6 +3880,7 @@ impl CacheAwarePolicy {
                     matched,
                     &request,
                     PrefixUnit::Tokens,
+                    spill,
                     info,
                 )
             } else {
@@ -3496,7 +3890,7 @@ impl CacheAwarePolicy {
                     &[],
                     &request,
                     PrefixUnit::Tokens,
-                    avg_load,
+                    spill,
                     info,
                 )
             };
@@ -3527,13 +3921,13 @@ impl CacheAwarePolicy {
         Some(idx)
     }
 
-    /// Select worker using string-based tree (HTTP path)
+    /// Select worker using string-based tree (requests routed by text)
     fn select_worker_with_text(
         &self,
         workers: &[Arc<dyn Worker>],
         text: &str,
         healthy_indices: &[usize],
-        avg_load: f64,
+        spill: SpillPoolContext<'_>,
         model_id: &str,
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
@@ -3549,16 +3943,32 @@ impl CacheAwarePolicy {
         let path_hash =
             (self.mesh_attached() && !keyed.is_empty()).then(|| kv_index::hash_node_path(keyed));
 
+        // Unpartitioned keys strip leading marker delimiters; size the exact
+        // text slice the tree matched against.
+        let body = if marker_len == 0 { keyed } else { text };
+        let input_bytes = body.len();
+        let mut matched_bytes_out = 0usize;
         let mut selected_idx: Option<usize> = None;
         let result = tree.match_and_insert_with_hash(keyed, path_hash, |result| {
-            let matched = result.matched_char_count.saturating_sub(marker_len);
-            let input = result.input_char_count.saturating_sub(marker_len);
+            let matched_chars = result.matched_char_count.saturating_sub(marker_len);
+            // Fast paths avoid scanning `body` on misses, full hits, and pure-ASCII inputs.
+            let matched = if matched_chars == 0 {
+                0
+            } else if result.matched_char_count == result.input_char_count {
+                input_bytes
+            } else if result.input_char_count.saturating_sub(marker_len) == input_bytes {
+                matched_chars
+            } else {
+                body.chars().take(matched_chars).map(char::len_utf8).sum()
+            };
+            matched_bytes_out = matched;
+            let input = input_bytes;
             let match_rate = if input == 0 {
                 0.0
             } else {
                 matched as f32 / input as f32
             };
-            let request = self.tree_request(input, avg_load);
+            let request = self.tree_request(input, spill.summary_avg_load());
             selected_idx = if match_rate > self.config.cache_threshold {
                 self.select_matched_candidate(
                     workers,
@@ -3566,7 +3976,8 @@ impl CacheAwarePolicy {
                     &result.matched_tenants,
                     matched,
                     &request,
-                    PrefixUnit::Chars,
+                    PrefixUnit::Bytes,
+                    spill,
                     info,
                 )
             } else {
@@ -3575,8 +3986,8 @@ impl CacheAwarePolicy {
                     healthy_indices,
                     &[],
                     &request,
-                    PrefixUnit::Chars,
-                    avg_load,
+                    PrefixUnit::Bytes,
+                    spill,
                     info,
                 )
             };
@@ -3586,8 +3997,8 @@ impl CacheAwarePolicy {
         self.log_tree_decision(
             selected_idx.map(|idx| workers[idx].url()),
             healthy_indices.first().map(|&idx| workers[idx].url()),
-            result.matched_char_count.saturating_sub(marker_len),
-            result.input_char_count.saturating_sub(marker_len),
+            matched_bytes_out,
+            input_bytes,
             &result.matched_tenants,
             model_id,
         );

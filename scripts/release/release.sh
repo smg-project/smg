@@ -227,23 +227,60 @@ sign_off() { # "Name <email>", as git commit -s writes it
 
 # --- the bump ---------------------------------------------------------------------
 
-bump_tree() { # <version> <since tag>: the gateway's files, then every crate, package and mirror, then Cargo.lock
+bump_tree() { # <version> <since tag>: the gateway's files, then every crate, package and mirror, then the lock files; checked
+  # once all are written (the check reads the standalone lock files too)
   local version=$1 since=$2
   note "bump: make bump-version VERSION=$version"
   "$MAKE" --no-print-directory -C "$root" bump-version "VERSION=$version" >/dev/null
   note "bump: scripts/check_release_versions.py --fix $since (the crates and packages changed since $since, the mirrors)"
   "$PYTHON" "$root/scripts/check_release_versions.py" --fix "$since"
+  refresh_lock
   "$PYTHON" "$root/scripts/check_release_versions.py" --check "$since" >/dev/null \
     || die "the versions are still inconsistent: scripts/check_release_versions.py --check $since"
-  refresh_lock
 }
-refresh_lock() { # [<way out>]: Cargo.lock follows the workspace crates' versions; a failure names <way out> after its cause
-  [ -f "$root/Cargo.lock" ] || return 0
+bump_locks() { # [<ref>]: the lock files a bump refreshes, one a line, as the version checker of <ref> (by default the checked-out
+  # tree) finds them there: Cargo.lock, then each tracked lock file outside the root that records a workspace crate by path (a
+  # benchmark harness, a workspace of its own built --locked)
+  "$PYTHON" - "${1:-}" <<'PYEOF'
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+ref, checker = sys.argv[1] or None, "scripts/check_release_versions.py"
+if ref:
+    source = subprocess.run(["git", "show", f"{ref}:{checker}"], capture_output=True, text=True, check=True).stdout
+else:
+    source = Path(checker).read_text(encoding="utf-8")
+crv = types.ModuleType("check_release_versions")
+sys.modules[crv.__name__] = crv  # its dataclasses resolve their annotations through sys.modules
+exec(compile(source, checker, "exec"), crv.__dict__)
+repo = crv.Repo(Path.cwd())
+root_lock = repo.show(ref, "Cargo.lock") is not None if ref else Path("Cargo.lock").is_file()
+# a line cut before the checker judged these lock files refreshes Cargo.lock alone
+standalone_locks = getattr(crv, "standalone_locks", lambda *_, **__: {})
+try:
+    locks = (["Cargo.lock"] if root_lock else []) + list(standalone_locks(repo, ref=ref))
+except crv.Fatal as error:
+    sys.exit(str(error))
+if locks:
+    print("\n".join(locks))  # printed whole or not at all: a partial list is never read as the full one
+PYEOF
+}
+refresh_lock() { # [<way out>]: every lock file of bump_locks follows the workspace crates' versions; a failure names <way out>
+  # after its cause
+  local way_out=${1:-} locks lock
+  locks=$(bump_locks) || die "the lock files to refresh could not be listed (the cause is above)${way_out:+; $way_out}"
+  [ -n "$locks" ] || return 0
   command -v "$CARGO" >/dev/null 2>&1 \
-    || die "Cargo.lock needs a refresh and '$CARGO' is not on PATH (set CARGO=<path to cargo>)${1:+; $1}"
-  note "bump: cargo update --workspace (Cargo.lock follows the crate versions)"
-  "$CARGO" update --workspace --offline >/dev/null 2>&1 || "$CARGO" update --workspace >/dev/null \
-    || die "cargo update --workspace failed: Cargo.lock does not follow the versions${1:+; $1}"
+    || die "${locks%%$'\n'*} needs a refresh and '$CARGO' is not on PATH (set CARGO=<path to cargo>)${way_out:+; $way_out}"
+  while IFS= read -r lock; do
+    set -- update --workspace
+    [ "$lock" = Cargo.lock ] || set -- "$@" --manifest-path "${lock%Cargo.lock}Cargo.toml"
+    note "bump: cargo $* ($lock follows the crate versions)"
+    "$CARGO" "$@" --offline >/dev/null 2>&1 || "$CARGO" "$@" >/dev/null \
+      || die "cargo $* failed: $lock does not follow the versions${way_out:+; $way_out}"
+  done <<< "$locks"
 }
 commit_all() { # <subject> <body> <finish> [<rerun>]: the tree's changes in one signed-off commit. A failure stops the command in
   # any context and names both ways out: <finish> (the lines that finish by hand, the commit among them once, before the push:
@@ -287,9 +324,16 @@ pr_commands() { # <topic> <base> <title> <body file>: the push of a topic and it
   say "  gh pr create --base $2 --head $1 --title $(printf '%q' "$3") --body-file $(printf '%q' "$4")"
 }
 move_commands() { # <topic> <source ref> <gateway version> <subject> <body file>: the lines that finish main's move by hand once
-  # its topic exists: the sync (a rerun completes what it started), the lock, the commit, then the push and the pull request
+  # its topic exists: the sync (a rerun completes what it started), the locks, the commit, then the push and the pull request;
+  # fails when the lock files cannot be listed
+  local locks lock
+  locks=$(bump_locks) || return 1
   say "  $PYTHON scripts/release/sync_versions.py $2 $3"
-  if [ -f "$root/Cargo.lock" ]; then say "  $CARGO update --workspace"; fi
+  while IFS= read -r lock; do
+    [ -n "$lock" ] || continue
+    if [ "$lock" = Cargo.lock ]; then say "  $CARGO update --workspace"
+    else say "  $CARGO update --workspace --manifest-path ${lock%Cargo.lock}Cargo.toml"; fi
+  done <<< "$locks"
   commit_command "$4"
   pr_commands "$1" main "$4" "$5"
 }
@@ -580,7 +624,7 @@ cmd_notes() {
   local version=${1:-} since=${2:-}
   [ -n "$version" ] || die "usage: release.sh notes <version> [<since>], or notes --check <file>"
   version_ok "$version" || die "not a version: '$version' (X.Y.Z or X.Y.Z-rc.N)"
-  local release tagname ref subject count picked full original unknown line path seen=' ' scratch slug compare chart rust contributors
+  local release tagname ref subject count picked full original unknown line row found path pick_subject seen=' ' scratch slug compare chart rust contributors
   local lines=() subjects=() refresh=()
   [ "${NOTES_REFRESH:-0}" = 0 ] || refresh=(--refresh)
   release=$(release_of "$version"); tagname="v$version"
@@ -610,15 +654,35 @@ cmd_notes() {
   count=0
   while read -r full subject; do
     case "$picked" in *" $full "*) continue ;; esac
-    mapfile -t lines < <({ for path in $(git show --format= --name-only --diff-filter=A "$full" -- "$PICKS_DIR/"); do printf '%s %s\n' "${path##*/}" "$(git show "$full:$path" | head -n 1)"; done; git log -1 --format=%b "$full" | grep -o 'cherry picked from commit [0-9a-f]*' | sed 's/.* //'; } 2>/dev/null || true)
+    # Bash 3.2 can keep process substitution pipes open across function returns, one per commit here.
+    # Capturing the rows and using a here-string avoids exhausting descriptors on a release range.
+    found=$({
+      for path in $(git show --format= --name-only --diff-filter=A "$full" -- "$PICKS_DIR/"); do
+        original=${path##*/}
+        if pick_subject=$(git show "$full:$path" | sed -n '1p') && [[ $pick_subject = *[![:space:]]* ]]; then
+          printf '%s %s\n' "$original" "$pick_subject"
+        else
+          printf '%s\n' "$original"
+        fi
+      done
+      git log -1 --format=%b "$full" | grep -o 'cherry picked from commit [0-9a-f]*' | sed 's/.* //'
+    } 2>/dev/null || true)
+    lines=(); [ -z "$found" ] || while IFS= read -r row; do lines+=("$row"); done <<< "$found"
     subjects=(); unknown=0
     for line in ${lines[@]+"${lines[@]}"}; do
       original=${line%% *}
       case "$picked$seen" in *" $original "*) continue ;; esac
       seen="$seen$original "
-      if [ "$line" != "$original" ]; then subjects+=("${line#* }")
-      elif has_ref "$original"; then subjects+=("$(git log -1 --format=%s "$original")")
-      else unknown=1; fi
+      if [ "$line" != "$original" ]; then
+        subjects+=("${line#* }")
+      elif ! has_ref "$original"; then
+        unknown=1
+      elif pick_subject=$(git log -1 --format=%s "$original" --) && [[ $pick_subject = *[![:space:]]* ]]; then
+        subjects+=("$pick_subject")
+      else
+        note "notes: no usable subject for $original, using the subject of $full"
+        unknown=1
+      fi
     done
     if [ ${#lines[@]} = 0 ] || [ "$unknown" = 1 ]; then subjects+=("$subject"); fi
     for subject in ${subjects[@]+"${subjects[@]}"}; do
@@ -685,7 +749,10 @@ move_main() { # <topic> <gateway version> <source ref> <subject> <intro> <rerun>
 $(move_commands "$topic" "$source" "$gateway" "$subject" body.md)
 or switch back to where you started and delete $topic (git branch -D $topic): $rerun"
   say "$intro" > "$body"
-  finish=$(move_commands "$topic" "$source" "$gateway" "$subject" "$body")
+  finish=$(move_commands "$topic" "$source" "$gateway" "$subject" "$body") || {
+    rm -f "$body"
+    die "the lock files to refresh could not be listed (the cause is above; nothing is edited yet): once it is fixed, switch back to where you started and delete $topic (git branch -D $topic): $rerun"
+  }
   note "scripts/release/sync_versions.py $source $gateway (every crate and package at least $shown's)"
   "$PYTHON" "$root/scripts/release/sync_versions.py" "$source" "$gateway" \
     || die "sync_versions.py failed: the version files of $topic are moved in part at most. Once the cause is fixed, finish by hand (a rerun of the sync completes what it started):
@@ -839,8 +906,37 @@ else:
 after_text() { # <count> <bump|publish time>: the commits a published version misses, and from where they are counted
   if [ "$2" = bump ]; then printf '%s commit(s) after its bump; the registry gave no publish time' "$1"; else printf '%s commit(s) after it was published (%s)' "$1" "$2"; fi
 }
+commits_changing() { # <ref> <path> <manifest> <publish time or empty> <text diff options...>
+  # Skip commits that only refresh lock versions. A failed history read or diff filter invalidates the count.
+  local ref=$1 path=$2 manifest=$3 published=$4 moved locks=":(glob)$2/**/Cargo.lock" changed touched commit diff
+  shift 4
+  local diff_options=("$@")
+  if [ -n "$published" ]; then
+    # Committer dates count a pick merged after publication even if it was written earlier.
+    set -- --after="$published" "$ref"
+  else
+    moved=$(git log -1 "${diff_options[@]}" --format=%H -G'^version = ' "$ref" -- "$manifest") || return 1
+    set -- "${moved:-$ref}..$ref"
+  fi
+  changed=$(git rev-list "$@" -- "$path" ":(exclude,glob)$path/**/Cargo.lock") || return 1
+  touched=$(git rev-list "$@" -- "$locks") || return 1
+  for commit in $touched; do
+    diff=$(git show "${diff_options[@]}" --format= -U0 "$commit" -- "$locks") || return 1
+    changed+=$'\n'$(awk -v commit="$commit" '
+      /^[-+]/ && !/^(---|\+\+\+) / && !/^[-+][ \t]*version[ \t]*=/ { print commit; exit }
+    ' <<< "$diff") || return 1
+  done
+  sed '/^$/d' <<< "$changed" | sort -u | wc -l | tr -d ' '
+}
 registry_report() { # <ref> <list>: "name version held|free|unread <commits after> <bump|publish time>" per line of <list> (publishable's output), one registry read at a time
-  local ref=$1 list=$2 kind name version manifest path moved published after state line when pypi=0
+  # Both the gate and the plan need a complete report, even under `if` where set -e is off.
+  local ref=$1 list=$2 kind name version manifest path published after state line when pypi=0 options
+  local -a diff_options
+  options=$(PYTHONPATH="$root/scripts${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" -c '
+from check_release_versions import TEXT_DIFF_OPTIONS
+
+print(" ".join(TEXT_DIFF_OPTIONS))') || { note "the release diff options could not be read"; return 1; }
+  read -r -a diff_options <<< "$options"
   while read -r kind name version manifest path; do
     state=free; published=""
     if [ "${REGISTRY:-1}" = 0 ]; then
@@ -852,13 +948,7 @@ registry_report() { # <ref> <list>: "name version held|free|unread <commits afte
         [ "$line" = "$version" ] && { state=held; published=$when; }
       done < <(registry_versions "$kind" "$name")
     fi
-    if [ -n "$published" ]; then
-      # the commits that landed after the publish (committer dates: a pick merged later counts, a pick merged before does not)
-      after=$(git rev-list --count --after="$published" "$ref" -- "$path")
-    else
-      moved=$(git log -1 --format=%H -G'^version = ' "$ref" -- "$manifest")
-      after=$(git rev-list --count "${moved:-$ref}..$ref" -- "$path")
-    fi
+    after=$(commits_changing "$ref" "$path" "$manifest" "$published" "${diff_options[@]}") || die "the commits on $path could not be read"
     printf '%s %s %s %s %s\n' "$name" "$version" "$state" "$after" "${published:-bump}"
   done < "$list" | sort
 }
@@ -934,13 +1024,13 @@ publish_plan() { # <version> <ref>: the plan for v<version> as read at <ref> (th
     say "   crate versions at $tagname (a crate whose manifest says publish = false or publish = [] is never published and not listed; a version crates.io holds already is skipped by the dispatch and marked):"
     list=$(mktemp); marks=$(mktemp)
     component_list "$ref" "$list" || die "publish-plan: the crates and packages at $ref are unknown; nothing listed"
-    registry_report "$ref" "$list" > "$marks"
+    registry_report "$ref" "$list" > "$marks" || return 1
     while read -r crate_name crate_version; do
       say "     $crate_name $crate_version$(registry_mark "$marks" "$crate_name" crates.io)"
     done < <(awk '$1 == "crate" { print $2, $3 }' "$list")
     [ "${REGISTRY:-1}" != 0 ] || say "     (the registries were not read: REGISTRY=0)"
   fi
-  say "$((n += 1)). Gateway image (Docker Hub lightseekorg/smg:$version and ghcr.io/smg-project/smg:$version $latest; the same tags with -slurm appended = the variant with the Slurm clients, with -policy-controller appended = the policy controller's image, with -ol9 appended = the Oracle Linux 9 router for linux/amd64)"
+  say "$((n += 1)). Gateway image (Docker Hub lightseekorg/smg:$version and ghcr.io/smg-project/smg:$version $latest; the same tags with -slurm appended = the variant with the Slurm clients, with -grand-central appended = Grand Central's image, with -ol9 appended = the Oracle Linux 9 router for linux/amd64)"
   say "   gh workflow run release-docker.yml --ref $tagname"
   say "$((n += 1)). Helm chart (oci://ghcr.io/smg-project/charts/smg, version $version)"
   say "   gh workflow run release-helm.yml --ref $tagname"
@@ -1015,22 +1105,27 @@ registry_rows() { # <ref> <branch>: the gate's registry rows for the crates and 
   # release ships none of them. 0 when the row is green, 1 when it is red, 2 when the registries were not read (REGISTRY=0,
   # an answer missing). The component list is read first, with its exit status: a list the checker could not produce is a
   # failure of this item, never a shorter list that passes.
-  local ref=$1 branch=$2 list listed name carried state after from held="" quiet="" unread=0 read=0 failed=0
+  local ref=$1 branch=$2 list listed report name carried state after from held="" quiet="" unread=0 read=0 failed=0
   list=$(mktemp)
   if ! listed=$(component_list "$ref" "$list" 2>&1); then
     say "[FAIL] registry: $listed; nothing was compared with crates.io or PyPI"
     return 1
   fi
+  report=$(registry_report "$ref" "$list") || failed=1
   while read -r name carried state after from; do
+    [ -n "$name" ] || continue
     read=$((read + 1))
     case $state in
       held) if [ "$after" -gt 0 ]; then held="$held, $name $carried ($(after_text "$after" "$from"))"; else quiet="$quiet, $name $carried"; fi ;;
       unread) unread=$((unread + 1)) ;;
     esac
-  done < <(registry_report "$ref" "$list")
+  done <<< "$report"
   if [ "$read" -ne "$(grep -c . "$list")" ]; then
     say "[FAIL] registry: $read of $(grep -c . "$list") crates and packages compared with crates.io / PyPI (the report is short)"
-    failed=1
+    return 1
+  elif [ "$failed" -ne 0 ]; then
+    say "[FAIL] registry: the report at $ref could not be read"
+    return 1
   elif [ "${REGISTRY:-1}" = 0 ]; then
     say "[....] registry: crates.io and PyPI not read (REGISTRY=0): a version they hold already is skipped by its publish dispatch"
     failed=2
@@ -1327,7 +1422,7 @@ bump_landed() { # <topic>: the branch after the bump landed: the remote's head r
 }
 
 ship_bump() { # the bump commit reaches the branch: by a push when the rules allow the caller one, else by its pull request
-  local topic="chore/release-$ship_version" number direct reason out url start start_branch
+  local topic="chore/release-$ship_version" number direct reason out url start start_branch locks
   if [ "$(manifest_version "$ship_head")" = "$ship_version" ]; then
     ship_say "bump: done, $ship_branch reads $ship_version at $(git rev-parse --short "$ship_head")"
     ship_rows "$ship_head" "the branch head"
@@ -1348,7 +1443,8 @@ ship_bump() { # the bump commit reaches the branch: by a push when the rules all
        else direct=0; reason="by a pull request: $push_block"; fi ;;
   esac
   if [ "$ship_dry" -eq 1 ]; then
-    ship_would "commit 'chore(release): bump versions for v$ship_version' on $topic off $ship_branch (make bump-version, check_release_versions.py --fix, cargo update --workspace), check the versions and the registries at it, and move $ship_branch to it $reason"
+    locks=$(bump_locks "$ship_head" | paste -sd ' ' -) || locks="(the lock files could not be listed)"
+    ship_would "commit 'chore(release): bump versions for v$ship_version' on $topic off $ship_branch (make bump-version, check_release_versions.py --fix, cargo update --workspace for ${locks:-no lock file}), check the versions and the registries at it, and move $ship_branch to it $reason"
     return 0
   fi
   has_ref "refs/heads/$topic" && die "the branch $topic exists (a bump that did not land): delete it (git branch -D $topic; the ship remakes the commit) and rerun"
@@ -1482,23 +1578,20 @@ dispatched() { # <dispatch line> <its workflow's runs>: 0 when a run of this dis
 }
 
 ship_publish() { # the publish plan's dispatches against the tag, each once; then the runs on the tag
-  local ref=$ship_tag plan cache line words file failed=0 id workflow status conclusion title table
-  local lines=()
+  local ref=$ship_tag dispatches cache line words file failed=0 id workflow status conclusion title table
   if ! has_ref "refs/tags/$ship_tag"; then
     [ "$ship_dry" -eq 1 ] || die "the tag $ship_tag does not exist: the dispatches run against it (release.sh ship $ship_version --from tag)"
     ref=$ship_head
     ship_say "publish: the plan is read at $(git rev-parse --short "$ref"), before the bump: its dispatch lines are the tag's, its crate versions the bump's once it exists"
   fi
-  # The plan is read whole, with its exit status, before the first dispatch: a plan that fails after its first lines
-  # (the component list, a registry) dispatches nothing. Its dispatch lines are read from the file, without the comments.
-  plan=$(mktemp)
-  if ! (publish_plan "$ship_version" "$ref") > "$plan"; then
+  # Read and filter the entire plan before dispatching any row so a failed read cannot ship a partial release.
+  if ! dispatches=$(publish_plan "$ship_version" "$ref" \
+    | sed -n 's/^ *\(gh workflow run .*\)$/\1/p' | sed 's/ *#.*$//'); then
     die "the publish plan of v$ship_version could not be read (its message is above): nothing is dispatched"
   fi
-  mapfile -t lines < <(sed -n 's/^ *\(gh workflow run .*\)$/\1/p' "$plan" | sed 's/ *#.*$//')
-  [ ${#lines[@]} -gt 0 ] || die "the publish plan of v$ship_version names no dispatch"
+  [ -n "$dispatches" ] || die "the publish plan of v$ship_version names no dispatch"
   cache=$(mktemp -d)
-  for line in ${lines[@]+"${lines[@]}"}; do
+  while IFS= read -r -u 3 line; do
     read -r -a words <<< "$line" # gh workflow run <file> --ref <tag> [-f <input>=<value>]...
     file=${words[3]}
     if [ ! -f "$cache/$file" ] && ! run_rows "$ship_tag" "$file" > "$cache/$file"; then
@@ -1516,7 +1609,7 @@ ship_publish() { # the publish plan's dispatches against the tag, each once; the
       ship_say "publish: FAILED $line (gh's message is above)"
       failed=$((failed + 1))
     fi
-  done
+  done 3<<< "$dispatches"
   [ "$ship_dry" -eq 0 ] || return 0
   ship_say "publish: $ship_new dispatched, $ship_had there already, $failed failed"
   [ "$ship_new" -eq 0 ] || sleep 5 # a dispatch's run is listed a moment after gh returns

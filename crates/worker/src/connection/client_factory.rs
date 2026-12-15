@@ -50,10 +50,17 @@ fn default_request_headers() -> HeaderMap {
 /// A client with reqwest's defaults and the factory's request headers, the
 /// process provider installed.
 ///
-/// Like `reqwest::Client::new`, panics when the client cannot be built.
+/// # Panics
+///
+/// Like `reqwest::Client::new`, when the client cannot be built. It cannot
+/// where the environment holds no root certificate: the TLS backend loads
+/// the platform's roots while the client is built and refuses with none. A
+/// caller that must run there, and configures no TLS of its own, builds
+/// through [`build_client`](super::http_client::build_client), which then
+/// builds the client without a root store.
 #[expect(
     clippy::panic,
-    reason = "the same panic as `reqwest::Client::new`: a client with the defaults always builds"
+    reason = "the same panic as `reqwest::Client::new`: the form admits no error, and a host with no root certificate builds no client"
 )]
 pub fn http_client() -> reqwest::Client {
     match http_client_builder().build() {
@@ -71,6 +78,14 @@ pub fn http_client() -> reqwest::Client {
 pub fn http_client_builder() -> reqwest::ClientBuilder {
     install_crypto_provider();
     reqwest::Client::builder().default_headers(default_request_headers())
+}
+
+/// The builder of a client for a worker or an upstream: the factory's
+/// builder that follows no redirect. A request goes to the address the
+/// operator registered and to no other; a redirect answer reaches the caller
+/// as that answer, and a caller that judges an answer asks a 2xx of it.
+pub fn worker_client_builder() -> reqwest::ClientBuilder {
+    http_client_builder().redirect(reqwest::redirect::Policy::none())
 }
 
 /// A blocking client with reqwest's defaults, the process provider installed.

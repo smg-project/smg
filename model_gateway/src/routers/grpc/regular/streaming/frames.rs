@@ -63,15 +63,17 @@ pub(super) const CHUNK_FLUSH_BYTES: usize = 16 * 1024;
 /// not by doubling).
 pub(super) const FRAME_ROOM: usize = 2 * CHUNK_FLUSH_BYTES;
 
-/// The unsent bytes at which a chat burst's frame takes [`CHAT_BURST_ROOM`]
-/// (`ChatStream::read_engine`): an eighth of a frame, half the stream's first
-/// room, so a paced engine's frames, one event each, stay under it and keep
-/// the room they have.
+/// The unsent bytes at which a burst's frame takes [`CHAT_BURST_ROOM`] on the
+/// chat stream and on the Messages stream
+/// (`StreamingProcessor::take_burst_room`): an eighth of a frame, half the
+/// stream's first room, so a paced engine's frames, one event each, stay
+/// under it and keep the room they have.
 pub(super) const CHAT_BURST_MARK: usize = CHUNK_FLUSH_BYTES / 8;
 
-/// The room the chat loop's frame buffer takes once a burst's unsent bytes
-/// reach [`CHAT_BURST_MARK`] (`ChatStream::read_engine`): one frame and two
-/// such marks. The frame leaves at the flush bound plus the event that
+/// The room the frame buffer of the chat loop and of the Messages loop takes
+/// once a burst's unsent bytes reach [`CHAT_BURST_MARK`]
+/// (`StreamingProcessor::take_burst_room`): one frame and two such marks.
+/// The frame leaves at the flush bound plus the event that
 /// crossed it, and what it leaves behind still holds the next burst up to
 /// its own mark, so each frame of a burst costs one reservation: taken back
 /// in place when the connection has dropped the sent frame, a fresh
@@ -95,6 +97,9 @@ pub(crate) struct ChatChunkFrame {
 }
 
 impl ChatChunkFrame {
+    /// The head's end: the key every chunk's choices follow.
+    const CHOICES: &'static [u8] = b",\"choices\":[";
+
     pub(crate) fn new(
         request_id: &str,
         model: &str,
@@ -112,7 +117,7 @@ impl ChatChunkFrame {
             head.extend_from_slice(b",\"system_fingerprint\":");
             push_json(&mut head, system_fingerprint);
         }
-        head.extend_from_slice(b",\"choices\":[");
+        head.extend_from_slice(Self::CHOICES);
         Self { head }
     }
 
@@ -127,6 +132,27 @@ impl ChatChunkFrame {
     ) {
         let start = buffer.len();
         buffer.extend_from_slice(&self.head);
+        let serialized = serde_json::to_writer(FrameSink(buffer), choice);
+        Self::close_chunk(buffer, start, serialized, usage, emit_usage_null);
+    }
+
+    /// [`Self::write_chunk`] for the chunk that carries the rendered prompt:
+    /// `prompt_text` is the key ahead of `choices`, where the struct has it,
+    /// so the head goes in up to that key, then the prompt, then the chunk
+    /// as every other is written.
+    pub(super) fn write_chunk_with_prompt<C: Serialize>(
+        &self,
+        buffer: &mut BytesMut,
+        prompt_text: &str,
+        choice: &C,
+        usage: Option<&Usage>,
+        emit_usage_null: bool,
+    ) {
+        let start = buffer.len();
+        buffer.extend_from_slice(&self.head[..self.head.len() - Self::CHOICES.len()]);
+        buffer.extend_from_slice(b",\"prompt_text\":");
+        push_json(FrameSink(buffer), prompt_text);
+        buffer.extend_from_slice(Self::CHOICES);
         let serialized = serde_json::to_writer(FrameSink(buffer), choice);
         Self::close_chunk(buffer, start, serialized, usage, emit_usage_null);
     }
@@ -325,8 +351,12 @@ fn push_logprobs_view(
                 if at > 0 {
                     buffer.extend_from_slice(b",");
                 }
-                let text = decode(token_id);
-                push_logprob_token(buffer, &text, logprob, Some(text.as_bytes()));
+                let text: &str = if token_id == position.token_id {
+                    &token
+                } else {
+                    &decode(token_id)
+                };
+                push_logprob_token(buffer, text, logprob, Some(text.as_bytes()));
                 buffer.extend_from_slice(b"}");
             }
             buffer.extend_from_slice(b"]}");

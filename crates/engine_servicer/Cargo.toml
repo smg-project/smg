@@ -1,6 +1,6 @@
 [package]
 name = "engine-servicer"
-version = "0.4.0"
+version = "1.0.0"
 edition = "2021"
 description = "Rust gRPC servicers for inference engines: the engine's own proto, served over the same-host ZMQ wire"
 license = "Apache-2.0"
@@ -23,6 +23,7 @@ metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 # `tower/log` and `tracing/log` for every crate in the graph, so the gRPC
 # stack's per-frame tracing events would pay the `log` facade too.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true

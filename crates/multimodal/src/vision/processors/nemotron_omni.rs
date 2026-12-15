@@ -60,7 +60,9 @@ use ndarray::{Array2, ArrayD, IxDyn};
 use serde_json::{json, Value};
 
 use crate::{
-    encoder_inputs::ModelSpecificValue,
+    buffer_pool,
+    encoder_inputs::{write_floats, EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
+    media::video_max_decoded_bytes,
     types::{RgbFrameRef, VideoSamplingInfo},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -68,8 +70,9 @@ use crate::{
             PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor,
             VisionPreprocessingContext,
         },
+        scratch,
         transforms::{
-            resize_bicubic_torch_aa_f32, resize_bicubic_torch_aa_f32_strips, rgb_bytes,
+            resize_bicubic_torch_aa_f32, rgb_bytes, torch_bicubic_source, TorchAaBicubicWeights,
             TransformError,
         },
     },
@@ -309,6 +312,208 @@ impl NemotronGeometry {
     }
 }
 
+/// The storage of a clip's `frames` of `frame_len` floats each: a shape error
+/// where it passes `max_bytes`, the reserve error where it cannot be reserved.
+fn clip_storage(
+    frames: usize,
+    frame_len: usize,
+    max_bytes: usize,
+) -> Result<Vec<f32>, TransformError> {
+    let len = frames
+        .checked_mul(frame_len)
+        .filter(|len| len.saturating_mul(size_of::<f32>()) <= max_bytes)
+        .ok_or_else(|| {
+            TransformError::ShapeError(format!(
+                "a Nemotron-H Omni clip of {frames} frames of {frame_len} floats is past \
+                 {max_bytes} bytes (SMG_VIDEO_MAX_DECODED_BYTES)"
+            ))
+        })?;
+    scratch::try_take_f32_cap(len).map_err(|error| {
+        TransformError::ReserveRefused(format!(
+            "cannot reserve a Nemotron-H Omni clip of {len} floats: {error}"
+        ))
+    })
+}
+
+/// Storage for `len` floats, or the request's refusal of `what` where it
+/// cannot be reserved.
+fn float_storage(len: usize, what: impl FnOnce() -> String) -> Result<Vec<f32>, TransformError> {
+    scratch::try_take_f32_cap(len).map_err(|error| {
+        TransformError::ReserveRefused(format!("cannot reserve {}: {error}", what()))
+    })
+}
+
+/// The pixels one channel of a block normalizes at a time
+/// ([`normalized_block`]): a patch row in the packed layout, a run of a window
+/// row in the reference layout.
+const NORM_BLOCK: usize = 16;
+/// The packed layout normalizes each patch row as one block.
+const _: () = assert!(PATCH_SIZE == NORM_BLOCK);
+/// The values of one packed patch: its three channels of `PATCH_SIZE` rows.
+const PATCH_VALUES: usize = 3 * PATCH_SIZE * PATCH_SIZE;
+/// The blocks of one packed patch, a row of a channel each.
+const PATCH_BLOCKS: usize = PATCH_VALUES / NORM_BLOCK;
+
+/// Channel `channel` of a block of interleaved pixels on the byte scale, as
+/// `(x / 255 - mean) / std` in the reference's `f32` op order. `pixels`
+/// holds `NORM_BLOCK` pixels. The channel is gathered into a fixed array,
+/// then normalized there: the pixels are read once, and the divisions of the
+/// block run as one vector block, where normalizing inside the gather divides
+/// one value at a time and is slower.
+/// A byte widens to `f32` exactly, so the bytes of an image and their floats
+/// give the same values.
+#[inline(always)]
+fn normalized_block<T: Copy + Into<f32>>(
+    pixels: &[[T; 3]],
+    channel: usize,
+    mean: f32,
+    std: f32,
+) -> [f32; NORM_BLOCK] {
+    debug_assert_eq!(
+        pixels.len(),
+        NORM_BLOCK,
+        "a short block would hand on -mean / std for each missing pixel"
+    );
+    let mut values = [0.0_f32; NORM_BLOCK];
+    for (value, pixel) in values.iter_mut().zip(pixels) {
+        *value = pixel[channel].into();
+    }
+    for value in &mut values {
+        *value = (*value / 255.0 - mean) / std;
+    }
+    values
+}
+
+/// One strip of `PATCH_SIZE` rows of `cols` patches of a kept image's bytes
+/// handed to `emit` as normalized blocks in patch order: patches left to
+/// right, then channel, then row, each block with its place among the
+/// [`PATCH_BLOCKS`] of its patch. It is the body of the strip closure of
+/// [`NemotronOmniProcessor::patches`] on bytes; the resize keeps its own
+/// closure, so that its walk compiles apart from this one. One generic body
+/// for both cost a kept 1024x768 image on the float path 297,888 more
+/// instructions (+2.3 %) and a kept three-frame 576x448 clip 9,149 more.
+#[inline(always)]
+fn strip_blocks(strip: &[u8], cols: usize, emit: &mut impl FnMut(usize, &[f32; NORM_BLOCK])) {
+    let out_w = cols * PATCH_SIZE;
+    let scale = CLIP_STD.map(|s| s as f32);
+    let mean = CLIP_MEAN.map(|m| m as f32);
+    let (pixels, _) = strip.as_chunks::<3>();
+    for j in 0..cols {
+        for c in 0..3 {
+            // Read once a channel: inside the rows they are loaded again for
+            // every block.
+            let (mean, scale) = (mean[c], scale[c]);
+            for dy in 0..PATCH_SIZE {
+                let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
+                emit(c * PATCH_SIZE + dy, &normalized_block(row, c, mean, scale));
+            }
+        }
+    }
+}
+
+/// The one-pass wire's sink of normalized blocks: a patch's blocks are
+/// gathered on the stack and written to the next run of the wire as one run
+/// once its last block is in. The resize kernel inlines the walk that feeds
+/// it, so the sink is one struct, held there by one reference.
+struct WireRuns<'a> {
+    runs: std::slice::ChunksExactMut<'a, u8>,
+    patch: [[f32; NORM_BLOCK]; PATCH_BLOCKS],
+    dtype: EncoderDtype,
+    /// Debug builds hold the walk to its order: the place of the next block.
+    #[cfg(debug_assertions)]
+    next: usize,
+}
+
+impl WireRuns<'_> {
+    /// Takes the block at `place` of the current patch, and writes the
+    /// patch once `place` is its last.
+    #[inline(always)]
+    fn block(&mut self, place: usize, values: &[f32; NORM_BLOCK]) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert_eq!(
+                place, self.next,
+                "a patch's blocks came out of their order: its run would be written with blocks \
+                 of the patch before it"
+            );
+            self.next = (place + 1) % PATCH_BLOCKS;
+        }
+        // `NemotronOmniProcessor::patches` hands `c * PATCH_SIZE + dy` for
+        // `c < 3` and `dy < PATCH_SIZE`, consts no input sets.
+        debug_assert!(
+            place < PATCH_BLOCKS,
+            "a block at place {place} of a patch of {PATCH_BLOCKS}: it would be dropped"
+        );
+        if let Some(block) = self.patch.get_mut(place) {
+            *block = *values;
+        }
+        if place == PATCH_BLOCKS - 1 {
+            // The wire holds a run for each patch of the plan's grids, and
+            // the walk takes each image to its grid as `keeps_grid` plans,
+            // so it hands over no more patches than the runs.
+            let run = self.runs.next();
+            debug_assert!(
+                run.is_some(),
+                "a patch past the wire's runs: the walk strayed from the planned grids, and the \
+                 patch would be dropped"
+            );
+            if let Some(run) = run {
+                write_floats(run, self.patch.as_flattened(), self.dtype);
+            }
+        }
+    }
+}
+
+/// The patch grids `(rows, cols)` of a packed batch, one an image, and the
+/// patches and values they hold, summed with checked arithmetic.
+struct PackedPlan {
+    grids: Vec<(usize, usize)>,
+    patches: usize,
+    values: usize,
+}
+
+impl PackedPlan {
+    /// The plan of `grids`, or `None` where its patches or their values
+    /// overflow `usize`.
+    fn of(grids: Vec<(usize, usize)>) -> Option<Self> {
+        let patches = grids.iter().try_fold(0_usize, |sum, &(rows, cols)| {
+            rows.checked_mul(cols)
+                .and_then(|patches| sum.checked_add(patches))
+        })?;
+        let values = patches.checked_mul(PATCH_VALUES)?;
+        Some(Self {
+            grids,
+            patches,
+            values,
+        })
+    }
+
+    /// The float path's tensor storage, or the request's refusal where it
+    /// cannot be reserved.
+    fn floats(&self) -> Result<Vec<f32>, TransformError> {
+        float_storage(self.values, || {
+            format!("{} Nemotron-H Omni patches", self.patches)
+        })
+    }
+
+    /// A pooled wire of the plan's values in `dtype`, its bytes a previous
+    /// request's until they are written, or the request's refusal where its
+    /// size overflows `usize` or it cannot be reserved.
+    fn wire(&self, dtype: EncoderDtype) -> Result<Vec<u8>, TransformError> {
+        let refused = |reason: &dyn std::fmt::Display| {
+            TransformError::ReserveRefused(format!(
+                "cannot reserve the wire of {} Nemotron-H Omni patches: {reason}",
+                self.patches
+            ))
+        };
+        let len = self
+            .values
+            .checked_mul(dtype.element_size())
+            .ok_or_else(|| refused(&"its size overflows usize"))?;
+        buffer_pool::try_take(len).map_err(|error| refused(&error))
+    }
+}
+
 /// The engine's tile grid candidates `(columns, rows)` for up to `max_tiles`
 /// tiles, by area (`get_internvl_target_ratios`).
 fn target_ratios(max_tiles: usize) -> Vec<(usize, usize)> {
@@ -324,6 +529,23 @@ fn target_ratios(max_tiles: usize) -> Vec<(usize, usize)> {
 enum Layout {
     Packed,
     Reference,
+}
+
+/// An image at the size a resize asks for, interleaved RGB on the byte
+/// scale: its bytes themselves where the size does not change.
+enum Resized<'a> {
+    Bytes(&'a [u8]),
+    Floats(Vec<f32>),
+}
+
+impl Resized<'_> {
+    /// The float storage, for the next resize to reuse.
+    fn into_floats(self) -> Vec<f32> {
+        match self {
+            Self::Bytes(_) => Vec::new(),
+            Self::Floats(floats) => floats,
+        }
+    }
 }
 
 /// C-RADIO image and video preprocessor for the Nemotron VL / Omni family.
@@ -374,7 +596,7 @@ impl NemotronOmniProcessor {
 
     /// The checkpoint config field, as a JSON pointer, whose value differs from
     /// the geometry this port implements, if any.
-    pub fn mismatched_config_field(config: &Value) -> Option<&'static str> {
+    pub(crate) fn mismatched_config_field(config: &Value) -> Option<&'static str> {
         [
             ("/patch_size", json!(PATCH_SIZE)),
             ("/downsample_ratio", json!(0.5)),
@@ -419,7 +641,7 @@ impl NemotronOmniProcessor {
     /// `process_media` plans it at the per-image maximum; `None` for a strip so
     /// thin it rounds to no patches, which the engine fails on too, or for a
     /// tiling geometry.
-    pub fn plan_grid(&self, width: u32, height: u32) -> Option<(usize, usize)> {
+    pub(crate) fn plan_grid(&self, width: u32, height: u32) -> Option<(usize, usize)> {
         let (_, max) = self.geometry.dynamic?;
         self.plan_grid_within(width, height, max)
     }
@@ -619,53 +841,121 @@ impl NemotronOmniProcessor {
         (width, height, Cow::Owned(out))
     }
 
-    /// Resize, normalize and patchify one RGB image: appends its
-    /// `rows * cols * 3 * p * p` values to `out`.
-    fn patches(
-        raw: &[u8],
+    /// Whether a `width x height` image is kept on a grid of `rows x cols`
+    /// patches: the grid is its own size, which the engine's resize leaves as
+    /// it is. Torch's weights at an unchanged size are one tap of weight 1 on
+    /// the output's own pixel, so a kept image's bytes widened to `f32` are
+    /// its resized values bit for bit (the reference layout's
+    /// [`Resized::Bytes`]). Every caller asks here before it builds weights
+    /// with [`Self::patch_weights`].
+    fn keeps_grid(width: u32, height: u32, rows: usize, cols: usize) -> bool {
+        // The width first: most images that are resized differ there, so
+        // they pay one comparison.
+        let p = PATCH_SIZE;
+        width as usize == cols * p && height as usize == rows * p && width != 0 && height != 0
+    }
+
+    /// The weights that resize a `width x height` image to `rows x cols`
+    /// patches.
+    fn patch_weights(
         width: u32,
         height: u32,
         rows: usize,
         cols: usize,
-        out: &mut Vec<f32>,
-    ) -> Result<(), TransformError> {
+    ) -> Result<TorchAaBicubicWeights, TransformError> {
         let p = PATCH_SIZE;
-        let (out_w, out_h) = (cols * p, rows * p);
-        let scale = CLIP_STD.map(|s| s as f32);
-        let mean = CLIP_MEAN.map(|m| m as f32);
-        // The resize hands over one row of patches at a time, so the resized
-        // image never stands whole in memory.
-        let patch_row = move |strip: &[f32]| {
-            let (pixels, _) = strip.as_chunks::<3>();
-            for j in 0..cols {
-                for c in 0..3 {
-                    let (mean, scale) = (mean[c], scale[c]);
-                    for dy in 0..PATCH_SIZE {
-                        let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
-                        // One channel of a patch row is gathered into a fixed array,
-                        // then normalized there with that channel's mean and scale:
-                        // the resized image is read once, and the sixteen divisions
-                        // run as one vector block. Normalizing inside the gather
-                        // divides one value at a time and is slower.
-                        let mut values = [0.0_f32; PATCH_SIZE];
-                        for (value, pixel) in values.iter_mut().zip(row) {
-                            *value = pixel[c];
-                        }
-                        // f32 op order matches the reference: x / 255, - mean, / std.
-                        for value in &mut values {
-                            *value = (*value / 255.0 - mean) / scale;
-                        }
-                        out.extend_from_slice(&values);
-                    }
-                }
-            }
-        };
-        let (w, h) = (out_w as u32, out_h as u32);
-        resize_bicubic_torch_aa_f32_strips(raw, width, height, w, h, p, patch_row)?;
+        TorchAaBicubicWeights::new(width, height, (cols * p) as u32, (rows * p) as u32)
+    }
+
+    /// Normalize and patchify one `width x height` RGB image for its `cols`
+    /// columns of patches on `weights`: `None` where [`Self::keeps_grid`]
+    /// keeps the image, which is read from its bytes
+    /// ([`Self::kept_patches`]), else the weights of
+    /// [`Self::patch_weights`], on which it is resized ([`Self::patches`]).
+    fn grid_patches(
+        raw: &[u8],
+        weights: Option<&TorchAaBicubicWeights>,
+        (width, height): (u32, u32),
+        cols: usize,
+        emit: impl FnMut(usize, &[f32; NORM_BLOCK]),
+    ) -> Result<(), TransformError> {
+        match weights {
+            Some(weights) => Self::patches(raw, weights, cols, emit),
+            None => Self::kept_patches(raw, (width as usize, height as usize), cols, emit),
+        }
+    }
+
+    /// Normalize and patchify one RGB image already `width x height`, its
+    /// grid's size, from its bytes: the values [`Self::patches`] hands over
+    /// for it, in the same order. The engine's resize leaves a size that does
+    /// not change as it is, and a byte widens to `f32` exactly. A source of
+    /// another length is refused as the resize refuses it.
+    fn kept_patches(
+        raw: &[u8],
+        (width, height): (usize, usize),
+        cols: usize,
+        mut emit: impl FnMut(usize, &[f32; NORM_BLOCK]),
+    ) -> Result<(), TransformError> {
+        debug_assert_eq!(
+            width,
+            cols * PATCH_SIZE,
+            "a kept image is its grid's width: its strips would be cut across patches"
+        );
+        debug_assert_eq!(
+            height % PATCH_SIZE,
+            0,
+            "a kept image is its grid's height: its last rows would be left out of every patch"
+        );
+        torch_bicubic_source(raw, width, height)?;
+        for strip in raw.chunks_exact(PATCH_SIZE * width * 3) {
+            strip_blocks(strip, cols, &mut emit);
+        }
         Ok(())
     }
 
-    /// Packed: one clip's frames as patches plus its `video_grid_thw`.
+    /// Resize, normalize and patchify one RGB image on `weights`, built by
+    /// [`Self::patch_weights`] for its size and its `cols` columns of
+    /// patches: hands its `rows * cols * 3 * p * p` values to `emit` in
+    /// order, one normalized patch row of one channel at a time, each with its
+    /// place among the [`PATCH_BLOCKS`] blocks of its patch.
+    fn patches(
+        raw: &[u8],
+        weights: &TorchAaBicubicWeights,
+        cols: usize,
+        mut emit: impl FnMut(usize, &[f32; NORM_BLOCK]),
+    ) -> Result<(), TransformError> {
+        let p = PATCH_SIZE;
+        let out_w = cols * p;
+        let scale = CLIP_STD.map(|s| s as f32);
+        let mean = CLIP_MEAN.map(|m| m as f32);
+        // The resize hands over one row of patches at a time, so the resized
+        // image never stands whole in memory. The closure is inlined into the
+        // resize so that its divisions compile to the instruction set of the
+        // kernel that calls it.
+        weights.resize_strips(
+            raw,
+            p,
+            #[inline(always)]
+            move |strip: &[f32]| {
+                let (pixels, _) = strip.as_chunks::<3>();
+                for j in 0..cols {
+                    for c in 0..3 {
+                        // Read once a channel: inside the rows they are
+                        // loaded again for every block.
+                        let (mean, scale) = (mean[c], scale[c]);
+                        for dy in 0..PATCH_SIZE {
+                            let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
+                            emit(c * PATCH_SIZE + dy, &normalized_block(row, c, mean, scale));
+                        }
+                    }
+                }
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Packed: one clip's frames as patches plus its `video_grid_thw`, the
+    /// patches held to `max_bytes`.
     #[expect(
         clippy::expect_used,
         reason = "the patch buffer is sized from the grid it is reshaped by"
@@ -673,12 +963,20 @@ impl NemotronOmniProcessor {
     fn video_patches(
         &self,
         frames: &[RgbFrameRef<'_>],
+        max_bytes: usize,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let first = frames.first().ok_or(TransformError::EmptyBatch)?;
         let (out_h, out_w) = self.plan_video_size(first.width, first.height);
         let (rows, cols) = (out_h / PATCH_SIZE, out_w / PATCH_SIZE);
         let patch_len = 3 * PATCH_SIZE * PATCH_SIZE;
-        let mut encoder_input = Vec::with_capacity(frames.len() * rows * cols * patch_len);
+        let mut encoder_input = clip_storage(frames.len(), rows * cols * patch_len, max_bytes)?;
+        // The frames share one size, so one plan takes them all to the grid.
+        let resize = if Self::keeps_grid(first.width, first.height, rows, cols) {
+            None
+        } else {
+            Some(Self::patch_weights(first.width, first.height, rows, cols)?)
+        };
+        let weights = resize.as_ref();
         for frame in frames {
             if (frame.width, frame.height) != (first.width, first.height) {
                 return Err(TransformError::ShapeError(format!(
@@ -686,14 +984,10 @@ impl NemotronOmniProcessor {
                     first.width, first.height, frame.width, frame.height
                 )));
             }
-            Self::patches(
-                frame.data,
-                frame.width,
-                frame.height,
-                rows,
-                cols,
-                &mut encoder_input,
-            )?;
+            let size = (frame.width, frame.height);
+            Self::grid_patches(frame.data, weights, size, cols, |_, values| {
+                encoder_input.extend_from_slice(values);
+            })?;
         }
         let tubelets = frames.len().div_ceil(VIDEO_TEMPORAL_PATCH_SIZE);
         let encoder_input =
@@ -720,11 +1014,26 @@ impl NemotronOmniProcessor {
     /// `raw` (`width x height` RGB) resized to `out_w x out_h` as the engine's
     /// `_bicubic_resize_and_normalize` resizes it: interleaved floats on the
     /// byte scale, the bytes themselves when the size does not change.
-    fn resized(
-        raw: &[u8],
+    /// `weights`, where given, are the weights of that resize.
+    fn resized<'a>(
+        raw: &'a [u8],
         (width, height): (usize, usize),
         (out_w, out_h): (usize, usize),
-    ) -> Result<Vec<f32>, TransformError> {
+        weights: Option<&TorchAaBicubicWeights>,
+    ) -> Result<Resized<'a>, TransformError> {
+        Self::resized_into(raw, (width, height), (out_w, out_h), weights, Vec::new())
+    }
+
+    /// [`Self::resized`] into the storage of `buf`: its values are dropped and
+    /// its capacity kept. The fallback with no weights allocates its own
+    /// output and drops `buf`, as does a size that does not change.
+    fn resized_into<'a>(
+        raw: &'a [u8],
+        (width, height): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        weights: Option<&TorchAaBicubicWeights>,
+        buf: Vec<f32>,
+    ) -> Result<Resized<'a>, TransformError> {
         if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(raw.len()) {
             return Err(TransformError::ShapeError(format!(
                 "a {width}x{height} RGB frame needs {width}*{height}*3 bytes, got {}",
@@ -732,10 +1041,13 @@ impl NemotronOmniProcessor {
             )));
         }
         if (width, height) == (out_w, out_h) {
-            return Ok(raw.iter().copied().map(f32::from).collect());
+            return Ok(Resized::Bytes(raw));
+        }
+        if let Some(weights) = weights {
+            return weights.resize_into(raw, buf).map(Resized::Floats);
         }
         let (w, h, ow, oh) = (width as u32, height as u32, out_w as u32, out_h as u32);
-        resize_bicubic_torch_aa_f32(raw, w, h, ow, oh)
+        resize_bicubic_torch_aa_f32(raw, w, h, ow, oh).map(Resized::Floats)
     }
 
     /// Reference: append the `(x, y, w, h)` window of a resized image
@@ -743,7 +1055,23 @@ impl NemotronOmniProcessor {
     fn push_window(
         &self,
         out: &mut Vec<f32>,
-        resized: &[f32],
+        resized: &Resized<'_>,
+        stride: usize,
+        window: (usize, usize, usize, usize),
+    ) {
+        match resized {
+            Resized::Bytes(bytes) => self.push_window_of(out, bytes, stride, window),
+            Resized::Floats(floats) => self.push_window_of(out, floats, stride, window),
+        }
+    }
+
+    /// [`Self::push_window`] over pixels of one sample type: a byte widens to
+    /// `f32` exactly, so the bytes of an image and their floats append the
+    /// same values.
+    fn push_window_of<T: Copy + Into<f32>>(
+        &self,
+        out: &mut Vec<f32>,
+        resized: &[T],
         stride: usize,
         (x0, y0, w, h): (usize, usize, usize, usize),
     ) {
@@ -752,9 +1080,15 @@ impl NemotronOmniProcessor {
         let (pixels, _) = resized.as_chunks::<3>();
         for c in 0..3 {
             let (mean, std) = (mean[c], std[c]);
+            // f32 op order matches the reference: x / 255, - mean, / std.
+            let normalize = |value: f32| (value / 255.0 - mean) / std;
             for y in y0..y0 + h {
                 let row = &pixels[y * stride + x0..][..w];
-                out.extend(row.iter().map(|px| (px[c] / 255.0 - mean) / std));
+                let (blocks, rest) = row.as_chunks::<NORM_BLOCK>();
+                for block in blocks {
+                    out.extend_from_slice(&normalized_block(block, c, mean, std));
+                }
+                out.extend(rest.iter().map(|pixel| normalize(pixel[c].into())));
             }
         }
     }
@@ -778,7 +1112,7 @@ impl NemotronOmniProcessor {
             .iter()
             .map(|&(columns, rows)| self.tile_count(columns, rows))
             .sum();
-        let mut pixels = Vec::with_capacity(total_tiles * 3 * side * side);
+        let mut pixels = scratch::take_f32_cap(total_tiles * 3 * side * side);
         let mut tiles_per_image = Vec::with_capacity(images.len());
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut item_sizes = Vec::with_capacity(images.len());
@@ -786,7 +1120,7 @@ impl NemotronOmniProcessor {
             let (width, height, raw) = Self::rgb_on_white(image);
             let (out_w, out_h) = (columns * side, rows * side);
             {
-                let resized = Self::resized(&raw, (width, height), (out_w, out_h))?;
+                let resized = Self::resized(&raw, (width, height), (out_w, out_h), None)?;
                 for row in 0..rows {
                     for column in 0..columns {
                         self.push_window(
@@ -800,7 +1134,7 @@ impl NemotronOmniProcessor {
             }
             let tiles = self.tile_count(columns, rows);
             if tiles > columns * rows {
-                let thumbnail = Self::resized(&raw, (width, height), (side, side))?;
+                let thumbnail = Self::resized(&raw, (width, height), (side, side), None)?;
                 self.push_window(&mut pixels, &thumbnail, side, (0, 0, side, side));
             }
             tiles_per_image.push(tiles as i64);
@@ -833,7 +1167,7 @@ impl NemotronOmniProcessor {
         let shuffle = self.geometry.shuffle();
         let planned = self.plan_grids(&sizes, context.token_budget)?;
         let total_patches: usize = planned.iter().map(|&(rows, cols)| rows * cols).sum();
-        let mut pixels = Vec::with_capacity(total_patches * 3 * p * p);
+        let mut pixels = scratch::take_f32_cap(total_patches * 3 * p * p);
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut item_sizes = Vec::with_capacity(images.len());
         let mut resized_sizes = Vec::with_capacity(images.len());
@@ -842,7 +1176,7 @@ impl NemotronOmniProcessor {
         for (image, &(rows, cols)) in images.iter().zip(&planned) {
             let (width, height, raw) = Self::rgb_on_white(image);
             let (out_w, out_h) = (cols * p, rows * p);
-            let resized = Self::resized(&raw, (width, height), (out_w, out_h))?;
+            let resized = Self::resized(&raw, (width, height), (out_w, out_h), None)?;
             for row in 0..rows {
                 for column in 0..cols {
                     self.push_window(&mut pixels, &resized, out_w, (column * p, row * p, p, p));
@@ -871,12 +1205,27 @@ impl NemotronOmniProcessor {
         )
     }
 
+    /// One clip in this processor's layout, its storage held to `max_bytes`.
+    fn clip_within(
+        &self,
+        frames: &[RgbFrameRef<'_>],
+        sampling: Option<&VideoSamplingInfo>,
+        max_bytes: usize,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        match self.layout {
+            Layout::Packed => self.video_patches(frames, max_bytes),
+            Layout::Reference => self.preprocess_frames(frames, sampling, max_bytes),
+        }
+    }
+
     /// Reference: one clip's frames, resized to the clip's frame size, with
-    /// the frames' source indices and duration.
+    /// the frames' source indices and duration, the frames held to
+    /// `max_bytes`.
     fn preprocess_frames(
         &self,
         frames: &[RgbFrameRef<'_>],
         sampling: Option<&VideoSamplingInfo>,
+        max_bytes: usize,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let first = frames.first().ok_or(TransformError::EmptyBatch)?;
         let sampling = sampling
@@ -901,7 +1250,22 @@ impl NemotronOmniProcessor {
             )));
         }
         let (out_h, out_w) = self.plan_video_size(first.width, first.height);
-        let mut pixels = Vec::with_capacity(frames.len() * 3 * out_w * out_h);
+        let mut pixels = clip_storage(frames.len(), 3 * out_w * out_h, max_bytes)?;
+        // The frames share one size, so one set of weights resizes them all.
+        let (w, h) = (first.width, first.height);
+        let weights = if (w as usize, h as usize) == (out_w, out_h) {
+            None
+        } else {
+            Some(TorchAaBicubicWeights::new(
+                w,
+                h,
+                out_w as u32,
+                out_h as u32,
+            )?)
+        };
+        // One frame buffer for the clip: each frame is resized into the
+        // storage of the frame before it.
+        let mut buf = Vec::new();
         for frame in frames {
             if (frame.width, frame.height) != (first.width, first.height) {
                 return Err(TransformError::ShapeError(format!(
@@ -910,8 +1274,10 @@ impl NemotronOmniProcessor {
                 )));
             }
             let size = (frame.width as usize, frame.height as usize);
-            let resized = Self::resized(frame.data, size, (out_w, out_h))?;
+            let to = (out_w, out_h);
+            let resized = Self::resized_into(frame.data, size, to, weights.as_ref(), buf)?;
             self.push_window(&mut pixels, &resized, out_w, (0, 0, out_w, out_h));
+            buf = resized.into_floats();
         }
         let p = self.geometry.patch_size;
         let tokens =
@@ -934,6 +1300,143 @@ impl NemotronOmniProcessor {
             "frame_duration_ms",
             ModelSpecificValue::int_1d(vec![(1000.0 / sampling.source_fps).trunc() as i64]),
         ))
+    }
+
+    /// Packed: the grids of `images` under `budget` patches (`None`: each
+    /// image's maximum), and the patches and values they hold. A batch whose
+    /// values overflow `usize` is refused here, before any storage is taken.
+    fn packed_plan(
+        &self,
+        images: &[&DynamicImage],
+        budget: Option<usize>,
+    ) -> Result<PackedPlan, TransformError> {
+        let sizes: Vec<_> = images
+            .iter()
+            .map(|image| (image.width(), image.height()))
+            .collect();
+        PackedPlan::of(self.plan_grids(&sizes, budget)?).ok_or_else(|| {
+            TransformError::ReserveRefused(format!(
+                "cannot reserve the patches of {} Nemotron-H Omni images: their size overflows \
+                 usize",
+                images.len()
+            ))
+        })
+    }
+
+    /// Packed: `encoder_input`, the patches of `images` on `grids`, with the
+    /// counts and side tensors of each image.
+    fn packed_outputs(
+        images: &[&DynamicImage],
+        grids: &[(usize, usize)],
+        encoder_input: impl Into<EncoderInput>,
+    ) -> PreprocessedEncoderInputs {
+        let feature_token_counts = grids
+            .iter()
+            .map(|&(rows, cols)| grid_tokens(rows, cols))
+            .collect();
+        let item_sizes = images
+            .iter()
+            .map(|image| (image.width(), image.height()))
+            .collect();
+        let grid_hw = grids
+            .iter()
+            .flat_map(|&(rows, cols)| [rows as i64, cols as i64])
+            .collect();
+        let patches_per_image = grids
+            .iter()
+            .map(|&(rows, cols)| (rows * cols) as i64)
+            .collect();
+        PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
+            .with_extra(
+                "image_grid_hw",
+                ModelSpecificValue::IntTensor {
+                    data: grid_hw,
+                    shape: vec![images.len(), 2],
+                },
+            )
+            .with_extra(
+                "patches_per_image",
+                ModelSpecificValue::int_1d(patches_per_image),
+            )
+    }
+
+    /// The form a packed wire carries its normalization in: the nearest a
+    /// [`PixelNorm`] comes to `(x / 255 - mean) / std`, each channel a run of
+    /// a patch's `p * p` values.
+    fn packed_norm() -> PixelNorm {
+        PixelNorm {
+            scale: 1.0,
+            offset: CLIP_MEAN.map(|mean| mean as f32 * 255.0),
+            divisor: CLIP_STD.map(|std| std as f32 * 255.0),
+            channel_block: PATCH_SIZE * PATCH_SIZE,
+        }
+    }
+
+    /// Packed: [`VisionPreProcessor::preprocess`] written once in `dtype`
+    /// (`bfloat16` or `float32`) into a pooled wire: each patch's normalized values go
+    /// through [`write_floats`] as one run, so every word is the one the float
+    /// tensor written in `dtype` holds, and no float tensor is made. The batch
+    /// is planned as [`preprocess`](VisionPreProcessor::preprocess) plans it,
+    /// with no token budget.
+    fn preprocess_into_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        debug_assert!(
+            self.layout == Layout::Packed
+                && matches!(dtype, EncoderDtype::BFloat16 | EncoderDtype::Float32),
+            "the one-pass wire writes the packed layout in bfloat16 or float32: {:?} in {dtype} \
+             is the float path's",
+            self.layout
+        );
+        TransformError::if_empty(images)?;
+        let plan = self.packed_plan(images, None)?;
+        // The blocks below cover the wire.
+        let mut wire = plan.wire(dtype)?;
+        let PackedPlan {
+            grids,
+            patches,
+            values,
+        } = plan;
+        let mut sink = WireRuns {
+            runs: wire.chunks_exact_mut(PATCH_VALUES * dtype.element_size()),
+            patch: [[0.0; NORM_BLOCK]; PATCH_BLOCKS],
+            dtype,
+            #[cfg(debug_assertions)]
+            next: 0,
+        };
+        for (image, &(rows, cols)) in images.iter().zip(&grids) {
+            let (width, height, raw) = Self::rgb_on_white(image);
+            let size = (width as u32, height as u32);
+            let resize;
+            let weights = if Self::keeps_grid(size.0, size.1, rows, cols) {
+                None
+            } else {
+                resize = Self::patch_weights(size.0, size.1, rows, cols)?;
+                Some(&resize)
+            };
+            let sink = &mut sink;
+            Self::grid_patches(&raw, weights, size, cols, |place, values| {
+                sink.block(place, values);
+            })?;
+        }
+        // The walk hands over every block of the patches the grids plan, so
+        // no run is left over; one left unwritten would hand on a previous
+        // request's bytes.
+        if sink.runs.next().is_some() {
+            return Err(TransformError::ShapeError(format!(
+                "fewer Nemotron-H Omni patch values than the {values} planned"
+            )));
+        }
+        let encoder_input = EncoderInput::wire(
+            wire,
+            dtype,
+            vec![patches, PATCH_VALUES],
+            Self::packed_norm(),
+        )
+        .map_err(TransformError::ShapeError)?;
+        Ok(Self::packed_outputs(images, &grids, encoder_input))
     }
 }
 
@@ -977,54 +1480,44 @@ impl VisionPreProcessor for NemotronOmniProcessor {
                 None => self.preprocess_tiled(images),
             };
         }
-        let sizes: Vec<_> = images
-            .iter()
-            .map(|image| (image.width(), image.height()))
-            .collect();
-        let planned = self.plan_grids(&sizes, context.token_budget)?;
-        let patch_len = 3 * PATCH_SIZE * PATCH_SIZE;
-        let mut encoder_input = Vec::with_capacity(
-            planned
-                .iter()
-                .map(|(rows, cols)| rows * cols * patch_len)
-                .sum(),
-        );
-        let mut feature_token_counts = Vec::with_capacity(images.len());
-        let mut item_sizes = Vec::with_capacity(images.len());
-        let mut grids = Vec::with_capacity(images.len() * 2);
-        let mut patches_per_image = Vec::with_capacity(images.len());
-        for (image, &(rows, cols)) in images.iter().zip(&planned) {
+        let plan = self.packed_plan(images, context.token_budget)?;
+        let mut encoder_input = plan.floats()?;
+        let PackedPlan { grids, patches, .. } = plan;
+        for (image, &(rows, cols)) in images.iter().zip(&grids) {
             let (width, height, raw) = Self::rgb_on_white(image);
-            Self::patches(
-                &raw,
-                width as u32,
-                height as u32,
-                rows,
-                cols,
-                &mut encoder_input,
-            )?;
-            feature_token_counts.push(grid_tokens(rows, cols));
-            item_sizes.push((image.width(), image.height()));
-            grids.extend([rows as i64, cols as i64]);
-            patches_per_image.push((rows * cols) as i64);
+            let size = (width as u32, height as u32);
+            let resize;
+            let weights = if Self::keeps_grid(size.0, size.1, rows, cols) {
+                None
+            } else {
+                resize = Self::patch_weights(size.0, size.1, rows, cols)?;
+                Some(&resize)
+            };
+            Self::grid_patches(&raw, weights, size, cols, |_, values| {
+                encoder_input.extend_from_slice(values);
+            })?;
         }
-        let total_patches = encoder_input.len() / patch_len;
-        let encoder_input = Array2::from_shape_vec((total_patches, patch_len), encoder_input)
+        let encoder_input = Array2::from_shape_vec((patches, PATCH_VALUES), encoder_input)
             .expect("concatenated patch buffer matches its shape by construction");
-        Ok(
-            PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
-                .with_extra(
-                    "image_grid_hw",
-                    ModelSpecificValue::IntTensor {
-                        data: grids,
-                        shape: vec![images.len(), 2],
-                    },
-                )
-                .with_extra(
-                    "patches_per_image",
-                    ModelSpecificValue::int_1d(patches_per_image),
-                ),
-        )
+        Ok(Self::packed_outputs(images, &grids, encoder_input))
+    }
+
+    /// Packed, in `bfloat16` or `float32`: the batch written once into the
+    /// wire. `None` for `uint8` (the processor emits floats), for the
+    /// reference layout, whose tensors take the float path, and for
+    /// `float16`, which is written from the float tensor: its rounding
+    /// inside the resize walk costs more than the second pass it saves.
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        match (self.layout, dtype) {
+            (Layout::Packed, EncoderDtype::BFloat16 | EncoderDtype::Float32) => {
+                Some(self.preprocess_into_wire(images, dtype))
+            }
+            _ => None,
+        }
     }
 
     fn preprocess_video(
@@ -1061,10 +1554,7 @@ impl VisionPreProcessor for NemotronOmniProcessor {
         _clip: &VideoClipOptions,
         sampling: Option<&VideoSamplingInfo>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        match self.layout {
-            Layout::Packed => self.video_patches(frames),
-            Layout::Reference => self.preprocess_frames(frames, sampling),
-        }
+        self.clip_within(frames, sampling, video_max_decoded_bytes())
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -1260,14 +1750,43 @@ mod tests {
         let raw: Vec<u8> = (0..width * height * 3)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
             .collect();
-        let mut patches = Vec::new();
-        NemotronOmniProcessor::patches(&raw, width, height, rows, cols, &mut patches).unwrap();
+        assert!(!NemotronOmniProcessor::keeps_grid(
+            width, height, rows, cols
+        ));
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&packed_patches(&raw, (width, height), (rows, cols))),
+            bits(&resized_patches(&raw, (width, height), (rows, cols)))
+        );
+    }
 
+    /// The values `grid_patches` hands over for `raw` (`width x height` RGB)
+    /// taken to `rows x cols` patches as `keeps_grid` plans, in order.
+    fn packed_patches(raw: &[u8], size: (u32, u32), (rows, cols): (usize, usize)) -> Vec<f32> {
+        let weights = (!NemotronOmniProcessor::keeps_grid(size.0, size.1, rows, cols))
+            .then(|| NemotronOmniProcessor::patch_weights(size.0, size.1, rows, cols).unwrap());
+        let mut patches = Vec::new();
+        NemotronOmniProcessor::grid_patches(raw, weights.as_ref(), size, cols, |_, values| {
+            patches.extend_from_slice(values);
+        })
+        .unwrap();
+        patches
+    }
+
+    /// The patches of `raw` (`width x height` RGB) resized to `rows x cols`
+    /// patches by `resize_bicubic_torch_aa_f32` and normalized value by value
+    /// in the reference's `f32` operation order: patches row-major, then
+    /// channel, row, column.
+    fn resized_patches(
+        raw: &[u8],
+        (width, height): (u32, u32),
+        (rows, cols): (usize, usize),
+    ) -> Vec<f32> {
         let p = PATCH_SIZE;
         let resized =
-            resize_bicubic_torch_aa_f32(&raw, width, height, (cols * p) as u32, (rows * p) as u32)
+            resize_bicubic_torch_aa_f32(raw, width, height, (cols * p) as u32, (rows * p) as u32)
                 .unwrap();
-        let mut expected = Vec::with_capacity(patches.len());
+        let mut expected = Vec::with_capacity(rows * cols * PATCH_VALUES);
         for i in 0..rows {
             for j in 0..cols {
                 for c in 0..3 {
@@ -1281,8 +1800,172 @@ mod tests {
                 }
             }
         }
+        expected
+    }
+
+    /// An image whose grid is its own size is planned as kept, and every
+    /// value `grid_patches` hands over for it from its bytes is the one
+    /// torch's resize of it to that size gives, normalized, bit for bit: at
+    /// one patch, a row and a column of patches, wide and tall grids, and
+    /// every byte value in every channel.
+    #[test]
+    fn a_packed_image_on_its_grid_reads_as_its_resize_to_that_grid() {
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&patches), bits(&expected));
+        for (rows, cols) in [(1, 1), (1, 7), (5, 1), (2, 2), (3, 11), (12, 2), (4, 6)] {
+            let p = PATCH_SIZE;
+            let (width, height) = ((cols * p) as u32, (rows * p) as u32);
+            let raw: Vec<u8> = (0..width * height * 3)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+                .collect();
+            assert!(
+                NemotronOmniProcessor::keeps_grid(width, height, rows, cols),
+                "{width}x{height} on its own grid is kept"
+            );
+            assert_eq!(
+                bits(&packed_patches(&raw, (width, height), (rows, cols))),
+                bits(&resized_patches(&raw, (width, height), (rows, cols))),
+                "{width}x{height}"
+            );
+        }
+        // Every byte value of every channel, in one 16x48 image.
+        let raw: Vec<u8> = (0..16 * 48 * 3).map(|i: u32| (i % 256) as u8).collect();
+        assert_eq!(
+            bits(&packed_patches(&raw, (16, 48), (3, 1))),
+            bits(&resized_patches(&raw, (16, 48), (3, 1)))
+        );
+    }
+
+    /// The plan keeps an image only where the grid is its own size: a pixel
+    /// more or less on either side, or both, takes the resize's weights, and
+    /// an empty grid is refused as the resize refuses it.
+    #[test]
+    fn the_plan_keeps_an_image_only_at_its_grid_size() {
+        let p = PATCH_SIZE as i64;
+        for (rows, cols) in [(1_usize, 1_usize), (2, 2), (2, 6), (48, 64)] {
+            for dw in -1..=1_i64 {
+                for dh in -1..=1_i64 {
+                    let width = (cols as i64 * p + dw) as u32;
+                    let height = (rows as i64 * p + dh) as u32;
+                    assert_eq!(
+                        NemotronOmniProcessor::keeps_grid(width, height, rows, cols),
+                        (dw, dh) == (0, 0),
+                        "{width}x{height} to {rows}x{cols} patches"
+                    );
+                }
+            }
+        }
+        for (width, height, rows, cols) in [(0, 0, 0, 0), (16, 0, 0, 1), (0, 16, 1, 0)] {
+            assert!(
+                !NemotronOmniProcessor::keeps_grid(width, height, rows, cols)
+                    && NemotronOmniProcessor::patch_weights(width, height, rows, cols).is_err(),
+                "{width}x{height} to {rows}x{cols} patches"
+            );
+        }
+    }
+
+    /// A kept image whose bytes are not its size is refused with the resize's
+    /// own words for such a source.
+    #[test]
+    fn a_kept_image_of_the_wrong_length_is_refused() {
+        assert!(NemotronOmniProcessor::keeps_grid(32, 16, 1, 2));
+        for len in [32 * 16 * 3 - 1, 32 * 16 * 3 + 3, 0] {
+            let result =
+                NemotronOmniProcessor::grid_patches(&vec![7; len], None, (32, 16), 2, |_, _| ());
+            let expected =
+                format!("torch bicubic RGB source has {len} bytes, expected 1536 for 32x16");
+            assert!(
+                matches!(&result, Err(TransformError::ShapeError(text)) if *text == expected),
+                "{len} bytes: {result:?}"
+            );
+        }
+    }
+
+    /// Through the processor, an image the packed plan leaves at its own size
+    /// (512x512, its 32x32 patches the minimum) holds the values of torch's
+    /// resize of it to that size, normalized, on the float path and on the
+    /// one-pass wire in `bfloat16` and `float32`. That each path builds no
+    /// weights for it is pinned by the allocation pins.
+    #[test]
+    fn an_image_at_its_planned_grid_holds_its_resized_values_on_every_path() {
+        let processor = NemotronOmniProcessor::new();
+        let side = 512_u32;
+        assert_eq!(processor.plan_grid(side, side), Some((32, 32)));
+        assert!(NemotronOmniProcessor::keeps_grid(side, side, 32, 32));
+        let raw: Vec<u8> = (0..side * side * 3)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let image = DynamicImage::from(image::RgbImage::from_raw(side, side, raw.clone()).unwrap());
+        let expected = resized_patches(&raw, (side, side), (32, 32));
+        let floats = processor.preprocess(&[&image]).unwrap();
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&floats.encoder_input.flat_f32()),
+            bits(&expected),
+            "float path"
+        );
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let wire = processor
+                .preprocess_wire(&[&image], dtype)
+                .expect("the packed layout writes this dtype in one pass")
+                .unwrap();
+            let mut words = vec![0_u8; expected.len() * dtype.element_size()];
+            write_floats(&mut words, &expected, dtype);
+            assert_eq!(
+                wire.encoder_input.into_bytes_as(dtype).unwrap(),
+                words,
+                "{dtype}"
+            );
+        }
+    }
+
+    /// A window value is its resized pixel normalized in the reference's
+    /// `f32` operation order, channel-major, also where the window is not a
+    /// whole number of blocks wide.
+    #[test]
+    fn a_window_value_is_its_resized_pixel_normalized_at_its_place() {
+        let processor = NemotronOmniProcessor::new();
+        let (stride, height) = (41_usize, 9_usize);
+        let resized: Vec<f32> = (0..(stride * height * 3) as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 20) as f32 / 16.0)
+            .collect();
+        let (x0, y0, w, h) = (3, 2, 37, 5);
+        let mut window = Vec::new();
+        processor.push_window_of(&mut window, &resized, stride, (x0, y0, w, h));
+
+        let geometry = &processor.geometry;
+        let mut expected = Vec::with_capacity(3 * w * h);
+        for c in 0..3 {
+            let (mean, std) = (geometry.norm_mean[c] as f32, geometry.norm_std[c] as f32);
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    expected.push((resized[(y * stride + x) * 3 + c] / 255.0 - mean) / std);
+                }
+            }
+        }
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&window), bits(&expected));
+    }
+
+    /// An image already at the size it is resized to is read from its bytes:
+    /// no float copy of it is made, and its windows hold the values of its
+    /// bytes widened to `f32`, bit for bit.
+    #[test]
+    fn an_image_at_its_resized_size_is_read_from_its_bytes() {
+        let processor = NemotronOmniProcessor::new();
+        let (width, height) = (41_usize, 9_usize);
+        let raw: Vec<u8> = (0..width * height * 3)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let resized =
+            NemotronOmniProcessor::resized(&raw, (width, height), (width, height), None).unwrap();
+        assert!(matches!(resized, Resized::Bytes(bytes) if std::ptr::eq(bytes, raw.as_slice())));
+
+        let widened: Vec<f32> = raw.iter().copied().map(f32::from).collect();
+        let (mut from_bytes, mut from_floats) = (Vec::new(), Vec::new());
+        processor.push_window(&mut from_bytes, &resized, width, (3, 2, 37, 5));
+        processor.push_window_of(&mut from_floats, &widened, width, (3, 2, 37, 5));
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&from_bytes), bits(&from_floats));
     }
 
     /// Frame grids the engine's `_compute_aspect_preserving_size` gives these sizes.
@@ -1365,13 +2048,257 @@ mod tests {
                 data,
             })
             .collect();
-        let out = NemotronOmniProcessor::new().video_patches(&refs).unwrap();
+        let out = NemotronOmniProcessor::new()
+            .video_patches(&refs, usize::MAX)
+            .unwrap();
         // Two tubelets (the third frame pairs with itself) of a 32x32 grid.
         assert_eq!(out.feature_token_counts, [2 * 32 * 32 / 4]);
         let values = out.encoder_input.as_f32();
         let rows_per_frame = values.shape()[0] / 3;
         let first_value = |frame: usize| values[[frame * rows_per_frame, 0]];
         assert!(first_value(0) < first_value(1) && first_value(1) < first_value(2));
+    }
+
+    /// Three distinct 45x37 frames of one clip.
+    fn distinct_frames() -> Vec<Vec<u8>> {
+        distinct_frames_of(45, 37)
+    }
+
+    /// Three distinct frames of one clip, each `width` x `height`.
+    fn distinct_frames_of(width: u32, height: u32) -> Vec<Vec<u8>> {
+        (0..3_u32)
+            .map(|f| {
+                (0..width * height * 3)
+                    .map(|i| ((i + f * 7_919).wrapping_mul(2_654_435_761) >> 24) as u8)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn frame_refs(frames: &[Vec<u8>]) -> Vec<RgbFrameRef<'_>> {
+        frame_refs_of(frames, 45, 37)
+    }
+
+    fn frame_refs_of(frames: &[Vec<u8>], width: u32, height: u32) -> Vec<RgbFrameRef<'_>> {
+        frames
+            .iter()
+            .map(|data| RgbFrameRef {
+                width,
+                height,
+                data,
+            })
+            .collect()
+    }
+
+    /// In either layout, a clip whose storage passes the bytes it may hold is
+    /// a shape error; the same clip at that bound is processed.
+    #[test]
+    fn a_clip_past_its_byte_bound_is_refused_in_both_layouts() {
+        let frames = distinct_frames();
+        let refs = frame_refs(&frames);
+        let sampling = VideoSamplingInfo {
+            source_fps: 30.0,
+            frame_indices: vec![0, 1, 2],
+        };
+        for processor in [NemotronOmniProcessor::new(), processor("omni")] {
+            let (out_h, out_w) = processor.plan_video_size(45, 37);
+            let bound = refs.len() * out_h * out_w * 3 * size_of::<f32>();
+            let clip = |max_bytes| processor.clip_within(&refs, Some(&sampling), max_bytes);
+            assert!(clip(bound).is_ok(), "{:?}", processor.layout);
+            let refused = clip(bound - 1).err();
+            assert!(
+                matches!(refused, Some(TransformError::ShapeError(_))),
+                "{:?}: {refused:?}",
+                processor.layout
+            );
+        }
+    }
+
+    /// The frames of a clip are resized on one set of weights: each frame
+    /// reads as that frame resized on weights of its own.
+    #[test]
+    fn a_packed_clip_frame_reads_as_the_frame_resized_alone() {
+        let frames = distinct_frames();
+        let processor = NemotronOmniProcessor::new();
+        let clip = processor
+            .video_patches(&frame_refs(&frames), usize::MAX)
+            .unwrap();
+        let (out_h, out_w) = processor.plan_video_size(45, 37);
+        let (rows, cols) = (out_h / PATCH_SIZE, out_w / PATCH_SIZE);
+        let mut alone = Vec::new();
+        for frame in &frames {
+            let weights = NemotronOmniProcessor::patch_weights(45, 37, rows, cols).unwrap();
+            NemotronOmniProcessor::grid_patches(
+                frame,
+                Some(&weights),
+                (45, 37),
+                cols,
+                |_, values| {
+                    alone.extend_from_slice(values);
+                },
+            )
+            .unwrap();
+        }
+        let clip: Vec<u32> = clip
+            .encoder_input
+            .as_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let alone: Vec<u32> = alone.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(clip, alone);
+    }
+
+    /// The frames of a packed clip already at their planned size (576x448,
+    /// a 28x36 grid) are planned as kept, and each holds the values of
+    /// torch's resize of it to that size, normalized, bit for bit. That the
+    /// clip builds no weights for them is pinned by the allocation pins.
+    #[test]
+    fn a_packed_clip_at_its_planned_size_holds_each_frame_resized() {
+        let (width, height) = (576_u32, 448_u32);
+        let processor = NemotronOmniProcessor::new();
+        assert_eq!(processor.plan_video_size(width, height), (448, 576));
+        assert!(NemotronOmniProcessor::keeps_grid(width, height, 28, 36));
+        let frames = distinct_frames_of(width, height);
+        let clip = processor
+            .video_patches(&frame_refs_of(&frames, width, height), usize::MAX)
+            .unwrap();
+        let expected: Vec<u32> = frames
+            .iter()
+            .flat_map(|frame| resized_patches(frame, (width, height), (28, 36)))
+            .map(f32::to_bits)
+            .collect();
+        let clip: Vec<u32> = clip
+            .encoder_input
+            .flat_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(clip, expected);
+    }
+
+    /// A caller's frame whose bytes are not its stated size is refused at a
+    /// kept size with the resize's own words, as at any other size.
+    #[test]
+    fn a_kept_clip_frame_of_the_wrong_length_is_refused_as_the_resize_refuses_it() {
+        let (width, height) = (576_u32, 448_u32);
+        let mut frames = distinct_frames_of(width, height);
+        let short = frames[1].len() - 3;
+        frames[1].truncate(short);
+        let refused = NemotronOmniProcessor::new()
+            .video_patches(&frame_refs_of(&frames, width, height), usize::MAX)
+            .err();
+        let expected = format!(
+            "torch bicubic RGB source has {} bytes, expected {} for 576x448",
+            576 * 448 * 3 - 3,
+            576 * 448 * 3
+        );
+        assert!(
+            matches!(&refused, Some(TransformError::ShapeError(text)) if *text == expected),
+            "{refused:?}"
+        );
+    }
+
+    /// Through the processor, an image whose grid keeps one side only
+    /// (1920x1080 to 1920x1088, 1080x1920 to 1088x1920) is planned for the
+    /// resize, not kept, and holds torch's resize of it to the grid on the
+    /// float path and the `bfloat16` wire: a caller that kept it would hand
+    /// over the rows of its own height.
+    #[test]
+    fn an_image_that_keeps_one_side_is_resized_on_every_path() {
+        let processor = NemotronOmniProcessor::new();
+        for (width, height) in [(1920_u32, 1080_u32), (1080, 1920)] {
+            let (rows, cols) = processor.plan_grid(width, height).unwrap();
+            assert!(
+                (cols * PATCH_SIZE == width as usize) != (rows * PATCH_SIZE == height as usize),
+                "{width}x{height} keeps one side"
+            );
+            assert!(!NemotronOmniProcessor::keeps_grid(
+                width, height, rows, cols
+            ));
+            let raw: Vec<u8> = (0..width * height * 3)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+                .collect();
+            let image =
+                DynamicImage::from(image::RgbImage::from_raw(width, height, raw.clone()).unwrap());
+            let expected = resized_patches(&raw, (width, height), (rows, cols));
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let floats = processor.preprocess(&[&image]).unwrap();
+            assert_eq!(
+                bits(&floats.encoder_input.flat_f32()),
+                bits(&expected),
+                "{width}x{height} float path"
+            );
+            let dtype = EncoderDtype::BFloat16;
+            let wire = processor
+                .preprocess_wire(&[&image], dtype)
+                .expect("the packed layout writes this dtype in one pass")
+                .unwrap();
+            let mut words = vec![0_u8; expected.len() * dtype.element_size()];
+            write_floats(&mut words, &expected, dtype);
+            assert_eq!(
+                wire.encoder_input.into_bytes_as(dtype).unwrap(),
+                words,
+                "{width}x{height} wire"
+            );
+        }
+    }
+
+    /// Reference: each frame of a clip reads as that frame sent alone.
+    #[test]
+    fn a_reference_clip_frame_reads_as_the_frame_sent_alone() {
+        let frames = distinct_frames();
+        each_frame_reads_as_sent_alone(&processor("omni"), &frame_refs(&frames));
+    }
+
+    /// Reference: the frames of a clip that already stand at their planned
+    /// size skip the resize, and each still reads as that frame sent alone.
+    #[test]
+    fn a_reference_clip_at_its_planned_size_reads_each_frame_alone() {
+        let omni = processor("omni");
+        let (out_h, out_w) = omni.plan_video_size(45, 37);
+        let (width, height) = (u32::try_from(out_w).unwrap(), u32::try_from(out_h).unwrap());
+        assert_eq!(
+            omni.plan_video_size(width, height),
+            (out_h, out_w),
+            "a planned size plans to itself"
+        );
+        let frames = distinct_frames_of(width, height);
+        each_frame_reads_as_sent_alone(&omni, &frame_refs_of(&frames, width, height));
+    }
+
+    /// Each frame of `refs` sent as one clip reads, bit for bit, as that frame
+    /// sent alone.
+    fn each_frame_reads_as_sent_alone(omni: &NemotronOmniProcessor, refs: &[RgbFrameRef<'_>]) {
+        let clip = VideoClipOptions::sampled_at(30.0);
+        let sampling = VideoSamplingInfo {
+            source_fps: 30.0,
+            frame_indices: (0..refs.len()).collect(),
+        };
+        let one = VideoSamplingInfo {
+            source_fps: 30.0,
+            frame_indices: vec![0],
+        };
+        let bits = |out: PreprocessedEncoderInputs| -> Vec<u32> {
+            out.encoder_input
+                .as_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        let all = bits(
+            omni.preprocess_video_rgb_sampled(refs, &clip, Some(&sampling))
+                .unwrap(),
+        );
+        let n = all.len() / refs.len();
+        for (i, frame) in refs.iter().enumerate() {
+            let frame = std::slice::from_ref(frame);
+            let alone = bits(
+                omni.preprocess_video_rgb_sampled(frame, &clip, Some(&one))
+                    .unwrap(),
+            );
+            assert_eq!(all[i * n..(i + 1) * n], alone[..], "frame {i}");
+        }
     }
 
     /// The fields of the three checkpoints' configs the processor reads.
@@ -1479,6 +2406,11 @@ mod tests {
         // A std the writer cannot divide by, and a maximum that is no whole
         // patch count, are refused when the config is read.
         broken["norm_std"] = json!([0.0, 1.0, 1.0]);
+        assert_eq!(
+            NemotronGeometry::from_model_config(&broken),
+            Err(NemotronConfigError::Invalid("/norm_std"))
+        );
+        broken["norm_std"] = json!([1.0, -0.5, 1.0]);
         assert_eq!(
             NemotronGeometry::from_model_config(&broken),
             Err(NemotronConfigError::Invalid("/norm_std"))
@@ -1637,5 +2569,187 @@ mod tests {
         assert!(processor("omni")
             .preprocess_video_rgb_sampled(&frame, &clip, Some(&one))
             .is_err());
+    }
+
+    /// Writes `batch` once through `preprocess_wire` and once through
+    /// `preprocess` and the float tensor's write, in `bfloat16` and `float32`,
+    /// the dtypes written in one pass, and holds the two to the same bytes and
+    /// the same outputs around them.
+    fn assert_the_one_pass_wire_is_the_written_tensor(batch: &[&DynamicImage], case: &str) {
+        let processor = NemotronOmniProcessor::new();
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let two_pass = processor.preprocess(batch).unwrap();
+            assert!(
+                matches!(two_pass.encoder_input, EncoderInput::F32(_)),
+                "{case}"
+            );
+            let one_pass = processor
+                .preprocess_wire(batch, dtype)
+                .expect("the dtype is written in one pass")
+                .unwrap();
+            assert!(
+                matches!(&one_pass.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
+                "{case} {dtype}: no wire of its dtype"
+            );
+            assert_eq!(
+                one_pass.encoder_input.shape(),
+                two_pass.encoder_input.shape(),
+                "{case} {dtype}"
+            );
+            assert_eq!(
+                one_pass.feature_token_counts, two_pass.feature_token_counts,
+                "{case} {dtype}"
+            );
+            assert_eq!(one_pass.item_sizes, two_pass.item_sizes, "{case} {dtype}");
+            assert_eq!(
+                one_pass.model_specific.len(),
+                two_pass.model_specific.len(),
+                "{case} {dtype}"
+            );
+            for (key, value) in &two_pass.model_specific {
+                assert_eq!(
+                    format!("{:?}", one_pass.model_specific[key]),
+                    format!("{value:?}"),
+                    "{case} {dtype} {key}"
+                );
+            }
+            let expected = two_pass.encoder_input.into_bytes_as(dtype).unwrap();
+            assert!(!expected.is_empty(), "{case} {dtype}");
+            let wire = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
+            assert!(
+                wire == expected,
+                "{case} {dtype}: the one-pass wire differs from the written tensor"
+            );
+        }
+    }
+
+    /// The one-pass wire against the float path written out, byte for byte,
+    /// in `bfloat16` and `float32`: a single pixel, a 7x5 image,
+    /// one source patch, an odd size, a wide and a tall image, a gray and a
+    /// translucent image, and a batch of three sizes.
+    #[test]
+    fn the_one_pass_wire_is_the_float_tensor_written_in_bfloat16_and_float32() {
+        use crate::test_support::{lcg_bytes, lcg_rgb_image};
+        let gray = DynamicImage::ImageLuma8(
+            image::GrayImage::from_raw(99, 101, lcg_bytes(99 * 101, 7)).unwrap(),
+        );
+        let translucent = DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(121, 90, lcg_bytes(121 * 90 * 4, 8)).unwrap(),
+        );
+        let pixel = lcg_rgb_image(1, 1, 1);
+        let small = lcg_rgb_image(7, 5, 2);
+        let patch = lcg_rgb_image(16, 16, 3);
+        let odd = lcg_rgb_image(333, 197, 4);
+        let wide = lcg_rgb_image(1200, 60, 5);
+        let tall = lcg_rgb_image(60, 1200, 6);
+        let processor = NemotronOmniProcessor::new();
+        for image in [&wide, &tall] {
+            assert!(processor.plan_grid(image.width(), image.height()).is_some());
+        }
+        for (case, batch) in [
+            ("1x1", vec![&pixel]),
+            ("7x5", vec![&small]),
+            ("16x16", vec![&patch]),
+            ("333x197", vec![&odd]),
+            ("1200x60", vec![&wide]),
+            ("60x1200", vec![&tall]),
+            ("gray 99x101", vec![&gray]),
+            ("rgba 121x90", vec![&translucent]),
+            ("a batch of three sizes", vec![&odd, &pixel, &wide]),
+        ] {
+            assert_the_one_pass_wire_is_the_written_tensor(&batch, case);
+        }
+    }
+
+    /// The one-pass wire refuses an empty batch and a strip too thin for a
+    /// patch grid with the error the float path refuses them with, answers
+    /// `None` for `uint8` and `float16`, and leaves the reference layout and
+    /// the packed layout's video on the float path.
+    #[test]
+    fn the_one_pass_wire_serves_packed_images_in_bfloat16_and_float32_alone() {
+        let packed = NemotronOmniProcessor::new();
+        let thin = DynamicImage::ImageRgb8(image::RgbImage::new(1, 300_000));
+        assert_eq!(packed.plan_grid(1, 300_000), None);
+        assert!(matches!(
+            packed.preprocess(&[]),
+            Err(TransformError::EmptyBatch)
+        ));
+        for (case, batch) in [("empty", vec![]), ("1x300000", vec![&thin])] {
+            let float = packed.preprocess(&batch).map(drop).unwrap_err();
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+                let wire = packed
+                    .preprocess_wire(&batch, dtype)
+                    .expect("the dtype is written in one pass")
+                    .map(drop)
+                    .unwrap_err();
+                assert_eq!(wire.to_string(), float.to_string(), "{case} {dtype}");
+            }
+        }
+        let image = DynamicImage::ImageRgb8(image::RgbImage::new(64, 48));
+        for dtype in [EncoderDtype::Uint8, EncoderDtype::Float16] {
+            assert!(
+                packed.preprocess_wire(&[&image], dtype).is_none(),
+                "{dtype}"
+            );
+        }
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            for kind in ["v2", "omni"] {
+                let reference = NemotronOmniProcessor::reference(
+                    NemotronGeometry::from_model_config(&config(kind)).unwrap(),
+                );
+                assert!(
+                    reference.preprocess_wire(&[&image], dtype).is_none(),
+                    "{kind} {dtype}"
+                );
+                assert!(matches!(
+                    reference.preprocess(&[&image]).unwrap().encoder_input,
+                    EncoderInput::F32(_)
+                ));
+            }
+        }
+        let frames = distinct_frames();
+        let clip = packed
+            .preprocess_video_rgb(&frame_refs(&frames), &VideoClipOptions::sampled_at(30.0))
+            .unwrap();
+        assert!(matches!(clip.encoder_input, EncoderInput::F32(_)));
+    }
+
+    /// A batch's patches and their values are checked sums and products: a
+    /// plan whose patches, or whose values, overflow `usize` is no plan.
+    #[test]
+    fn a_plan_whose_values_pass_usize_is_no_plan() {
+        let plan = PackedPlan::of(vec![(32, 32), (2, 4)]).unwrap();
+        assert_eq!((plan.patches, plan.values), (1032, 1032 * PATCH_VALUES));
+        assert!(PackedPlan::of(vec![(usize::MAX, 2)]).is_none());
+        assert!(PackedPlan::of(vec![(usize::MAX, 1), (1, 1)]).is_none());
+        assert!(PackedPlan::of(vec![(usize::MAX / PATCH_VALUES + 1, 1)]).is_none());
+        assert!(PackedPlan::of(vec![(usize::MAX / PATCH_VALUES, 1)]).is_some());
+    }
+
+    /// A small packed plan's float tensor and wire are served, and a wire
+    /// whose bytes pass `usize` is refused as an overflow before anything is
+    /// reserved. `tests/alloc_pins.rs` has both reserves refused by the
+    /// allocator.
+    #[test]
+    fn a_packed_plan_is_served_and_a_wire_past_usize_is_refused() {
+        let small = PackedPlan::of(vec![(2, 2)]).unwrap();
+        assert!(small.floats().unwrap().capacity() >= 4 * PATCH_VALUES);
+        let past_usize = PackedPlan::of(vec![(usize::MAX / PATCH_VALUES, 1)]).unwrap();
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            assert_eq!(
+                small.wire(dtype).unwrap().len(),
+                4 * PATCH_VALUES * dtype.element_size()
+            );
+            let wire = past_usize.wire(dtype);
+            assert!(
+                matches!(&wire, Err(TransformError::ReserveRefused(message))
+                    if message.ends_with(": its size overflows usize")),
+                "{dtype}: {wire:?}"
+            );
+        }
     }
 }

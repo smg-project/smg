@@ -92,7 +92,7 @@ impl ChainIndex {
             let (window, version) = root.snapshot();
             let found = self
                 .arena
-                .table_find(window.children, Self::child_key(0, first));
+                .table_find(window.children, self.child_key(0, first));
             if root.confirm(version) {
                 return found;
             }
@@ -131,7 +131,7 @@ impl ChainIndex {
         // Only the words that can carry a holder: reading all sixteen of a thousand-worker
         // index per run visited, and sweeping them three times, was most of a lookup's cost
         // in a fleet of eight.
-        let words = self.live_words.load(Ordering::Acquire).min(self.words);
+        let words = self.coverage_words();
         let mut alive = [0u64; MAX_WORDS];
         // The partial-holder entries of the run in hand live in a per-thread buffer: a walk
         // writes the prefix it then reads, so nothing is zeroed per lookup (the 8 KB this
@@ -141,7 +141,7 @@ impl ChainIndex {
             let mut position = 0usize;
             let mut walked = 0usize;
             loop {
-                let run = self.slab.run(run_id);
+                let (run, coverage) = self.slab.run_and_coverage(run_id);
                 let (window, version) = run.snapshot();
                 if (version >> 32) as u32 != expected {
                     break;
@@ -154,10 +154,9 @@ impl ChainIndex {
                     .zip(hashes)
                     .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
                     .count();
-                let coverage = self.slab.coverage(run_id);
                 let mut held = [0u64; MAX_WORDS];
-                for (word, slot) in held[..words].iter_mut().zip(coverage) {
-                    *word = slot.load(Ordering::Relaxed);
+                for (index, word) in held[..words].iter_mut().enumerate() {
+                    *word = coverage.word(index);
                 }
                 // The partial-holder table is another line of the arena: read it only when it
                 // can change the answer, that is at the first run (every entry is a holder there)
@@ -182,8 +181,8 @@ impl ChainIndex {
                             partials += 1;
                         }
                     }
-                    for (word, slot) in held[..words].iter_mut().zip(coverage) {
-                        *word |= slot.load(Ordering::Relaxed);
+                    for (index, word) in held[..words].iter_mut().enumerate() {
+                        *word |= coverage.word(index);
                     }
                 }
                 let next = if position + matched < content_hashes.len() {
@@ -191,7 +190,7 @@ impl ChainIndex {
                     // from this offset, at its end or at a divergence inside it.
                     self.arena.table_find(
                         window.children,
-                        Self::child_key(matched, hash_of(&content_hashes[position + matched])),
+                        self.child_key(matched, hash_of(&content_hashes[position + matched])),
                     )
                 } else {
                     None

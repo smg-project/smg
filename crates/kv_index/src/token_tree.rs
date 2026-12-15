@@ -27,7 +27,7 @@ use rustc_hash::FxBuildHasher;
 use tracing::debug;
 
 use super::{
-    common::{intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
+    common::{ensure_tenant_row, intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
     RadixTree,
 };
 
@@ -247,6 +247,34 @@ struct Node {
     path_hash: AtomicU64,
 }
 
+/// Takes the children apart by a stack: the derived drop would recurse one
+/// frame per level, and a path is as deep as the sequences inserted along it
+/// nest. Only the last owner of a child takes its children; a child another
+/// holder keeps leaves them to its own drop.
+impl Drop for Node {
+    fn drop(&mut self) {
+        fn take(
+            children: &DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder>,
+            stack: &mut Vec<NodeRef>,
+        ) {
+            children.retain(|_, child| {
+                stack.push(Arc::clone(child));
+                false
+            });
+        }
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = Vec::new();
+        take(&self.children, &mut stack);
+        while let Some(child) = stack.pop() {
+            if let Some(child) = Arc::into_inner(child) {
+                take(&child.children, &mut stack);
+            }
+        }
+    }
+}
+
 impl Node {
     fn new(tokens: Vec<TokenId>) -> Self {
         Self {
@@ -431,6 +459,9 @@ pub struct TokenTree {
     /// second copy of the tokens; an entry leaves with its node, under the
     /// same eviction (see [`TokenTree::cleanup_empty_ancestors_with_parent`]).
     hashed: DashMap<u64, Weak<Node>, FxBuildHasher>,
+    /// Bumped after [`TokenTree::clear`] empties the root so parked iterators
+    /// stop instead of walking subtrees unlinked by clearing the root.
+    clear_epoch: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for TokenTree {
@@ -487,6 +518,7 @@ impl TokenTree {
             eviction_policy: policy,
             page_size,
             hashed: DashMap::with_hasher(FxBuildHasher),
+            clear_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -566,28 +598,49 @@ impl TokenTree {
         true
     }
 
+    /// Look up the live root-to-node tokens and sorted `(tenant, epoch)` pairs
+    /// for `path_hash` without walking the tree from the root. Returns `None`
+    /// if no live node currently owns `path_hash`, its ancestor chain was
+    /// detached or cleared, or it holds no active tenants.
+    #[expect(
+        clippy::type_complexity,
+        reason = "matches EntriesIter::Item tuple shape directly without adding a public alias"
+    )]
+    pub fn entry_by_hash(&self, path_hash: u64) -> Option<(Vec<TokenId>, Vec<(TenantId, u64)>)> {
+        if path_hash == 0 {
+            return None;
+        }
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
+        let node = self
+            .hashed
+            .get(&path_hash)
+            .and_then(|entry| entry.value().upgrade())?;
+        if node.path_hash.load(Ordering::Relaxed) != path_hash {
+            return None;
+        }
+        // Snapshot tenants before the final reachability check so a tenant
+        // attached to a detached leaf after path validation can never be returned.
+        let tenants = snapshot_tenants(&node);
+        if tenants.is_empty() {
+            return None;
+        }
+        let path = self.path_of(&node)?;
+        if node.path_hash.load(Ordering::Relaxed) != path_hash
+            || self.clear_epoch.load(Ordering::Acquire) != epoch
+        {
+            return None;
+        }
+        Some((path, tenants))
+    }
+
     /// How many paths a hash names (the size of the mesh lookup).
     pub fn hashed_paths(&self) -> usize {
         self.hashed.len()
     }
 
-    /// The root-to-node tokens, read upward edge by edge; `None` when an
-    /// ancestor is gone, that is, the node left the tree with it.
+    /// The root-to-node tokens, verified hop by hop from `node` up to `self.root`.
     fn path_of(&self, node: &NodeRef) -> Option<Vec<TokenId>> {
-        let mut edges: Vec<Vec<TokenId>> = Vec::new();
-        let mut current = Arc::clone(node);
-        while !Arc::ptr_eq(&current, &self.root) {
-            let tokens = current.tokens.read();
-            let parent = current.parent.read().upgrade()?;
-            edges.push(tokens.clone());
-            drop(tokens);
-            current = parent;
-        }
-        let mut path = Vec::with_capacity(edges.iter().map(Vec::len).sum());
-        for edge in edges.iter().rev() {
-            path.extend_from_slice(edge);
-        }
-        Some(path)
+        path_from_root(&self.root, node)
     }
 
     /// Apply `naming` at `node`, the end of an inserted path. The two named
@@ -678,14 +731,8 @@ impl TokenTree {
         let tenant_id = intern_tenant(tenant);
 
         // Ensure tenant exists at root
-        self.root
-            .tenant_last_access_time
-            .entry(Arc::clone(&tenant_id))
-            .or_insert(0);
-
-        self.tenant_token_count
-            .entry(Arc::clone(&tenant_id))
-            .or_insert(0);
+        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
+        ensure_tenant_row(&self.tenant_token_count, &tenant_id);
 
         // Compute once: only track hit counts for LFU policy
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
@@ -933,12 +980,14 @@ impl TokenTree {
             path_hash: AtomicU64::new(0),
         });
 
-        child.set_parent(&intermediate_node, suffix_page_key);
-        drop(child_tokens_write);
-
+        // Populate the fresh private intermediate node's child link before
+        // exposing it via `child.parent` so upward readers never see a
+        // half-linked split.
         intermediate_node
             .children
             .insert(suffix_page_key, Arc::clone(child));
+        child.set_parent(&intermediate_node, suffix_page_key);
+        drop(child_tokens_write);
 
         intermediate_node
     }
@@ -1199,14 +1248,18 @@ impl TokenTree {
         // remaining slice for the splice.
         let mut matched_tokens = 0usize;
         let mut remaining = tokens;
-        // Every full-match node we descended through, in order, and the tenant
-        // the match stamped on it (`None` once the match is frozen). Each node
-        // is cloned once, into `path`; `current` indexes it (`None` = root).
-        let mut path: Vec<NodeRef> = Vec::with_capacity(16);
-        let mut stamped: Vec<Option<TenantId>> = Vec::with_capacity(16);
-        // The page key each edge of `path` was descended by, so the replay can
-        // confirm an edge still exists before it attaches a tenant under it.
-        let mut keys: Vec<TokenPageKey> = Vec::with_capacity(16);
+        // Every full-match node we descended through, in order, with the tenant
+        // the match stamped on it (`None` once the match is frozen) and the page
+        // key its edge was descended by, so the replay can confirm an edge still
+        // exists before it attaches a tenant under it. Each node is cloned once,
+        // into `path`; `current` indexes it (`None` = root). One list, so one
+        // allocation a request.
+        struct Step {
+            node: NodeRef,
+            stamped: Option<TenantId>,
+            key: TokenPageKey,
+        }
+        let mut path: Vec<Step> = Vec::with_capacity(16);
         let mut current: Option<usize> = None;
         // Where the match resolved: the deepest full-match node that had a
         // tenant (an index into `path`), or the partial-match node.
@@ -1229,7 +1282,7 @@ impl TokenTree {
         while remaining.len() >= page_size {
             let page_key = page_key_of(remaining, page_size);
             let current_node = match current {
-                Some(i) => &path[i],
+                Some(i) => &path[i].node,
                 None => &self.root,
             };
 
@@ -1303,9 +1356,11 @@ impl TokenTree {
                     if tenant.is_some() {
                         last_full = Some(path.len());
                     }
-                    path.push(next);
-                    stamped.push(tenant);
-                    keys.push(page_key);
+                    path.push(Step {
+                        node: next,
+                        stamped: tenant,
+                        key: page_key,
+                    });
                     remaining = &remaining[advance..];
                     current = Some(path.len() - 1);
                 }
@@ -1316,10 +1371,11 @@ impl TokenTree {
         let (tenant, matched_tenants) = match (&partial, last_full) {
             (Some((node, t)), _) => (Arc::clone(t), node.matched_tenants()),
             (None, Some(i)) => (
-                stamped[i]
+                path[i]
+                    .stamped
                     .as_ref()
                     .map_or_else(|| intern_tenant("empty"), Arc::clone),
-                path[i].matched_tenants(),
+                path[i].node.matched_tenants(),
             ),
             (None, None) => (intern_tenant("empty"), Vec::new()),
         };
@@ -1338,23 +1394,9 @@ impl TokenTree {
         let tenant_id = intern_tenant(tenant);
 
         // ---- Phase 2: INSERT replay for `tenant_id` (no second walk) ----
-        // Mirrors insert_tokens' root bookkeeping: ensure-present, so read
-        // first and take the write-locked entry only when it is missing.
-        if !self
-            .root
-            .tenant_last_access_time
-            .contains_key(tenant_id.as_ref())
-        {
-            self.root
-                .tenant_last_access_time
-                .entry(Arc::clone(&tenant_id))
-                .or_insert(0);
-        }
-        if !self.tenant_token_count.contains_key(tenant_id.as_ref()) {
-            self.tenant_token_count
-                .entry(Arc::clone(&tenant_id))
-                .or_insert(0);
-        }
+        // The root bookkeeping of insert_tokens: ensure-present, read first.
+        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
+        ensure_tenant_row(&self.tenant_token_count, &tenant_id);
 
         let mut tokens_added = 0usize;
 
@@ -1373,7 +1415,8 @@ impl TokenTree {
         // detach that came first shows here as a lost edge; an attach that
         // came first leaves a node the detach keeps.
         let mut lost_edge = false;
-        for (i, (node, matched)) in path.iter().zip(&stamped).enumerate() {
+        for (i, step) in path.iter().enumerate() {
+            let (node, matched) = (&step.node, &step.stamped);
             // The match stamped this very tenant on this node a moment ago (the
             // common hit: the request routes to the worker it matched). While
             // it is still attached there is nothing to re-stamp or credit: the
@@ -1395,8 +1438,12 @@ impl TokenTree {
                 }
                 continue;
             }
-            let parent = if i == 0 { &self.root } else { &path[i - 1] };
-            let edge = parent.children.get(&keys[i]);
+            let parent = if i == 0 {
+                &self.root
+            } else {
+                &path[i - 1].node
+            };
+            let edge = parent.children.get(&step.key);
             if !edge
                 .as_ref()
                 .is_some_and(|edge| Arc::ptr_eq(edge.value(), node))
@@ -1447,7 +1494,7 @@ impl TokenTree {
             // `insert_tokens`. The matched prefix above `current` was already
             // re-attached by the loop above and is never re-walked.
             let fall_off = match current {
-                Some(i) => Arc::clone(&path[i]),
+                Some(i) => Arc::clone(&path[i].node),
                 None => Arc::clone(&self.root),
             };
             let (added, ends_at) = Self::insert_from(
@@ -1466,7 +1513,7 @@ impl TokenTree {
             // The whole aligned sequence was matched: it ends at the deepest
             // node of the path (the replay above attached the tenant there).
             let end = match current {
-                Some(i) => &path[i],
+                Some(i) => &path[i].node,
                 None => &self.root,
             };
             self.record_hash(end, path_hash);
@@ -1605,29 +1652,37 @@ impl TokenTree {
         tenant_id: &TenantId,
         result: &mut Vec<(NodeRef, u64)>,
     ) {
-        let is_root = Arc::ptr_eq(node, &self.root);
-        let node_has_tenant = !is_root
-            && node
-                .tenant_last_access_time
-                .contains_key(tenant_id.as_ref());
-
-        let mut any_child_has_tenant = false;
-        for child_entry in &node.children {
-            let child = child_entry.value();
-            if child
-                .tenant_last_access_time
-                .contains_key(tenant_id.as_ref())
-            {
-                any_child_has_tenant = true;
+        // A stack, not recursion, as in `collect_tenant_nodes_pruned`. A node
+        // leaves it ahead of its children, and its children last first, so the
+        // run this walk adds, reversed at the end, is the order of a walk of
+        // the children first in map order: the heap of an eviction breaks ties
+        // by that order.
+        let start = result.len();
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            let mut any_child_has_tenant = false;
+            for child in &node.children {
+                let child = child.value();
+                if child
+                    .tenant_last_access_time
+                    .contains_key(tenant_id.as_ref())
+                {
+                    any_child_has_tenant = true;
+                }
+                stack.push(Arc::clone(child));
             }
-            self.collect_tenant_leaves(child, tenant_id, result);
-        }
-
-        if node_has_tenant && !any_child_has_tenant {
-            if let Some(ts) = node.tenant_last_access_time.get(tenant_id.as_ref()) {
-                result.push((Arc::clone(node), *ts));
+            if any_child_has_tenant || Arc::ptr_eq(&node, &self.root) {
+                continue;
+            }
+            let stamp = node
+                .tenant_last_access_time
+                .get(tenant_id.as_ref())
+                .map(|ts| *ts);
+            if let Some(ts) = stamp {
+                result.push((node, ts));
             }
         }
+        result[start..].reverse();
     }
 
     #[expect(
@@ -1660,6 +1715,13 @@ impl TokenTree {
         node: &NodeRef,
         tenant_id: &TenantId,
     ) -> (usize, Option<(NodeRef, u64)>) {
+        // The ownership leaves and the length is read under one `tokens` read
+        // guard, as a replay credits it: a concurrent split truncates the node
+        // and clones its tenant map in one `tokens` write section, so it hands
+        // the tenant's prefix to the new node with its count, or it runs behind
+        // both steps. Read apart, a split between the two debited the truncated
+        // length alone: the prefix stayed counted with no node behind it.
+        let tokens = node.tokens.read();
         if node
             .tenant_last_access_time
             .remove(tenant_id.as_ref())
@@ -1668,7 +1730,11 @@ impl TokenTree {
             return (0, None);
         }
 
-        let node_tokens = node.tokens.read().len();
+        let node_tokens = tokens.len();
+        // The guard ends ahead of the clean-up, which takes the parent's
+        // entry: a splitting insert holds that entry while it waits to write
+        // these tokens.
+        drop(tokens);
         let parent_leaf_info = self.cleanup_empty_ancestors_with_parent(node, tenant_id);
 
         (node_tokens, parent_leaf_info)
@@ -1782,27 +1848,52 @@ impl TokenTree {
     /// Clear the tree to empty state. Not synchronized with concurrent
     /// mutation: callers must quiesce writers first.
     pub fn clear(&self) {
+        self.clear_inner(|| {});
+    }
+
+    /// Clear helper accepting an optional test checkpoint between clearing
+    /// `root.children` and clearing `root.tenant_last_access_time`.
+    fn clear_inner(&self, between_children_and_tenants: impl FnOnce()) {
         self.root.children.clear();
+        between_children_and_tenants();
         self.root.tenant_last_access_time.clear();
         self.tenant_token_count.clear();
         self.total_token_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
+        // Advance after clearing root so iterators created concurrently never
+        // observe pre-clear entries as valid after clear() returns.
+        self.clear_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Remove a tenant from every node (including the root), detach nodes
-    /// the removal emptied, and drop the tenant's token-count entry.
-    /// Size-based eviction never fires for a tenant whose count no longer
-    /// grows, so removed workers must be purged eagerly.
+    /// the removal emptied, and drop the tenant's token-count entry once it
+    /// reads zero. Size-based eviction never fires for a tenant whose count
+    /// no longer grows, so removed workers must be purged eagerly.
+    ///
+    /// Inserts for the tenant may run beside the purge, so its count is
+    /// debited by what each removal took out, as eviction debits, and is
+    /// never dropped whole. An insert counts behind the nodes it attached,
+    /// and a split hands the tenant's prefix to a new node: a count dropped
+    /// whole left such a node standing uncounted, so the total read short
+    /// by it and the tenant's next purge returned at a count of zero. A
+    /// node a split makes between a walk and its child's removal names the
+    /// tenant, counted, behind that walk: while the count reads above zero
+    /// the purge walks the whole tree again, `PURGE_PASSES` passes at most,
+    /// until a walk finds no node. What the last walk leaves stays
+    /// the tenant's, counted, until its next purge. What can still drift is
+    /// a count with no node behind it: a node attached ahead of the walk
+    /// whose insert counts behind the debit. Such a count stays with the
+    /// tenant's entry.
     pub fn remove_tenant_all(&self, tenant_id: &TenantId) {
         let expected_tokens = self.tenant_token_size(tenant_id);
         self.root.tenant_last_access_time.remove(tenant_id.as_ref());
         if expected_tokens == 0 {
-            self.tenant_token_count.remove(tenant_id.as_ref());
+            self.drop_count_at_zero(tenant_id);
             return;
         }
 
         let mut nodes: Vec<NodeRef> = Vec::new();
-        self.collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
+        Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
 
         // Inserts and leaf-first eviction keep tenant ownership prefix-closed,
         // so the pruned walk normally sees exactly the maintained token count.
@@ -1813,33 +1904,65 @@ impl TokenTree {
             nodes.clear();
             self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
         }
-        for node in &nodes {
-            self.remove_tenant_and_cleanup(node, tenant_id);
+        let mut passes = 1;
+        loop {
+            let mut removed = 0;
+            for node in &nodes {
+                removed += self.remove_tenant_and_cleanup(node, tenant_id).0;
+            }
+            self.sub_tenant_tokens(tenant_id, removed);
+            // Another tenant's insert that split a node between the walk and
+            // that node's removal left the tenant's prefix on a node the walk
+            // never saw, under ancestors this pass cleared: the count still
+            // holds it, and only the complete walk reaches it.
+            if passes == Self::PURGE_PASSES || self.tenant_token_size(tenant_id) == 0 {
+                break;
+            }
+            passes += 1;
+            nodes.clear();
+            self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
+            if nodes.is_empty() {
+                break;
+            }
         }
-        if let Some((_, count)) = self.tenant_token_count.remove(tenant_id.as_ref()) {
-            self.total_token_count.fetch_sub(count, Ordering::Relaxed);
-        }
+        self.drop_count_at_zero(tenant_id);
+    }
+
+    /// The passes one purge makes at most: its first, and one more for each
+    /// pass that ends with the tenant's count above zero. The first pass
+    /// walks the tree twice where its pruned walk and the count disagree.
+    const PURGE_PASSES: usize = 3;
+
+    /// Drops a tenant's count entry where it reads zero, and only there: an
+    /// insert may have counted since the entry was last read.
+    fn drop_count_at_zero(&self, tenant_id: &TenantId) {
+        self.tenant_token_count
+            .remove_if(tenant_id.as_ref(), |_, count| *count == 0);
     }
 
     /// Fast tenant walk for the common prefix-closed ownership shape. If a
     /// child does not contain the tenant, none of its descendants can contain
     /// it either, so the entire unrelated subtree can be skipped.
     fn collect_tenant_nodes_pruned(
-        &self,
         node: &NodeRef,
         tenant_id: &TenantId,
         result: &mut Vec<NodeRef>,
     ) {
-        for child in &node.children {
-            let child = child.value();
-            if !child
-                .tenant_last_access_time
-                .contains_key(tenant_id.as_ref())
-            {
-                continue;
+        // A stack, not recursion: a path is as deep as the sequences inserted
+        // along it nest, and a frame per level would overflow the thread.
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            for child in &node.children {
+                let child = child.value();
+                if !child
+                    .tenant_last_access_time
+                    .contains_key(tenant_id.as_ref())
+                {
+                    continue;
+                }
+                result.push(Arc::clone(child));
+                stack.push(Arc::clone(child));
             }
-            result.push(Arc::clone(child));
-            self.collect_tenant_nodes_pruned(child, tenant_id, result);
         }
     }
 
@@ -1851,15 +1974,19 @@ impl TokenTree {
         tenant_id: &TenantId,
         result: &mut Vec<NodeRef>,
     ) {
-        if !Arc::ptr_eq(node, &self.root)
-            && node
-                .tenant_last_access_time
-                .contains_key(tenant_id.as_ref())
-        {
-            result.push(Arc::clone(node));
-        }
-        for child in &node.children {
-            self.collect_tenant_nodes(child.value(), tenant_id, result);
+        // A stack, not recursion, as in `collect_tenant_nodes_pruned`.
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            if !Arc::ptr_eq(&node, &self.root)
+                && node
+                    .tenant_last_access_time
+                    .contains_key(tenant_id.as_ref())
+            {
+                result.push(Arc::clone(&node));
+            }
+            for child in &node.children {
+                stack.push(Arc::clone(child.value()));
+            }
         }
     }
 
@@ -1945,26 +2072,60 @@ impl TokenTree {
         node: &NodeRef,
         result: &mut Vec<(NodeRef, TenantId, u64)>,
     ) {
-        for child_entry in &node.children {
-            self.collect_all_tenant_leaves(child_entry.value(), result);
-        }
+        // A stack, not recursion, in the order of `collect_tenant_leaves`. The
+        // run of one node is reversed as it is pushed, so it keeps its order
+        // when the run of the walk is reversed at the end.
+        let start = result.len();
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            // The children are named under the guards of the child map and
+            // walked behind them: the walk below a child holds no shard of its
+            // parent.
+            let first_child = stack.len();
+            stack.extend(node.children.iter().map(|child| Arc::clone(child.value())));
 
-        // Root is never eligible for eviction
-        if Arc::ptr_eq(node, &self.root) {
-            return;
-        }
-        for entry in &node.tenant_last_access_time {
-            let tenant = entry.key();
-            let any_child_has_tenant = node.children.iter().any(|child| {
-                child
-                    .value()
-                    .tenant_last_access_time
-                    .contains_key(tenant.as_ref())
-            });
-            if !any_child_has_tenant {
-                result.push((Arc::clone(node), Arc::clone(tenant), *entry.value()));
+            // Root is never eligible for eviction
+            if Arc::ptr_eq(&node, &self.root) {
+                continue;
             }
+            let children = &stack[first_child..];
+            let run = result.len();
+            if children.is_empty() {
+                // No child was listed: each of the node's tenants is queued
+                // straight from the stamp map, as no child is asked under its
+                // guard. A child attached since is met by the leaf check where
+                // the entry is popped.
+                for entry in &node.tenant_last_access_time {
+                    result.push((Arc::clone(&node), Arc::clone(entry.key()), *entry.value()));
+                }
+            } else {
+                // The tenants are named first, and the guard of the stamp map
+                // ends with the list: no child is probed under it, so a match
+                // that stamps this node does not wait behind a probe.
+                let tenants: Vec<TenantId> = node
+                    .tenant_last_access_time
+                    .iter()
+                    .map(|entry| Arc::clone(entry.key()))
+                    .collect();
+                for tenant in tenants {
+                    let any_child_has_tenant = children
+                        .iter()
+                        .any(|child| child.tenant_last_access_time.contains_key(tenant.as_ref()));
+                    if any_child_has_tenant {
+                        continue;
+                    }
+                    let stamp = node
+                        .tenant_last_access_time
+                        .get(tenant.as_ref())
+                        .map(|ts| *ts);
+                    if let Some(ts) = stamp {
+                        result.push((Arc::clone(&node), tenant, ts));
+                    }
+                }
+            }
+            result[run..].reverse();
         }
+        result[start..].reverse();
     }
 
     /// Lazily walk the tree in pre-order, yielding each node's
@@ -1985,45 +2146,125 @@ impl TokenTree {
     }
 }
 
+/// Reconstruct and verify the root-to-`node` token sequence by walking parent
+/// pointers upward and confirming `parent.children` still points to each node
+/// via `Arc::ptr_eq`.
+///
+/// Every token split holds `parent.children.entry(page_key)` across
+/// `split_child` (updating `child.parent`/`page_key` inside `tokens.write()`
+/// before releasing the slot) and strictly shortens an ancestor edge by at
+/// least one page. Thus an unchanged `(parent, page_key)` link after a missed
+/// probe confirms detachment/replacement and returns `None` immediately, while
+/// retries only re-check the affected hop on real splits (bounded by the finite
+/// page count of the path).
+fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
+    let mut edges: Vec<Vec<TokenId>> = Vec::new();
+    let mut current = Arc::clone(node);
+    while !Arc::ptr_eq(&current, root) {
+        let (page_key, parent) = {
+            let _tokens = current.tokens.read();
+            let parent = current.parent.read().upgrade()?;
+            let page_key = (*current.page_key.read())?;
+            (page_key, parent)
+        };
+        // Lock order matches `split_child`: `parent.children` read guard then
+        // `current.tokens.read()`. Copying tokens only after confirming the
+        // parent slot avoids allocating on detached or retried hops.
+        let edge = parent
+            .children
+            .get(&page_key)
+            .filter(|child| Arc::ptr_eq(child.value(), &current))
+            .map(|_| current.tokens.read().clone());
+        let Some(edge) = edge else {
+            let same_link = {
+                let _tokens = current.tokens.read();
+                current
+                    .parent
+                    .read()
+                    .upgrade()
+                    .is_some_and(|p| Arc::ptr_eq(&p, &parent))
+                    && *current.page_key.read() == Some(page_key)
+            };
+            if same_link {
+                return None;
+            }
+            // Retry only this hop: verified edges below `current` remain valid
+            // because splits only shorten `current` and insert a parent above it.
+            std::thread::yield_now();
+            continue;
+        };
+        edges.push(edge);
+        current = parent;
+    }
+    let mut path = Vec::with_capacity(edges.iter().map(Vec::len).sum());
+    for edge in edges.iter().rev() {
+        path.extend_from_slice(edge);
+    }
+    Some(path)
+}
+
 /// Iterator yielded by [`TokenTree::iter_entries`]. Owns
 /// `Arc<Node>` clones for the path it's currently inside so it
 /// survives across awaits or temporary releases of `&TokenTree`.
 pub struct EntriesIter {
+    /// Root retained while the walk is active; released once exhausted or cleared.
+    root: Option<NodeRef>,
+    /// Shared clear counter captured at iterator creation.
+    clear_epoch: Arc<AtomicU64>,
+    expected_clear_epoch: u64,
     /// DFS frame stack. The top frame's `remaining_children` is
     /// the queue of children we still have to visit at the
-    /// current depth. Frames are pushed when descending, popped
-    /// when their children exhaust.
+    /// current depth.
     stack: Vec<EntryFrame>,
-    /// Mutable accumulated path-from-root tokens. Pushed when
-    /// descending into a child, truncated when popping a frame.
+    /// Single mutable accumulated path-from-root tokens across the traversal.
     path: Vec<TokenId>,
-    /// Pre-staged emission. Set when a node with tenants is
-    /// entered; consumed by the next `next()` call before
-    /// continuing the walk.
+    /// Pre-staged emission (the root entry when non-empty).
     pending: Option<EntryItem>,
 }
 
 type EntryItem = (Vec<TokenId>, Vec<(TenantId, u64)>);
 
 struct EntryFrame {
+    node: NodeRef,
     remaining_children: std::vec::IntoIter<NodeRef>,
-    /// Number of tokens contributed by this frame's edge — used
-    /// to truncate the path buffer correctly when popping.
-    edge_token_count: usize,
+    /// Token length of `EntriesIter::path` at `node`.
+    prefix_len: usize,
 }
 
 impl EntriesIter {
     fn new(tree: &TokenTree) -> Self {
+        let clear_epoch = Arc::clone(&tree.clear_epoch);
+        let expected_clear_epoch = clear_epoch.load(Ordering::Acquire);
         let root_tenants = snapshot_tenants(&tree.root);
         let pending = (!root_tenants.is_empty()).then(|| (Vec::<TokenId>::new(), root_tenants));
+        let children = collect_sorted_children(&tree.root);
+        let stack = if children.is_empty() {
+            Vec::new()
+        } else {
+            vec![EntryFrame {
+                node: Arc::clone(&tree.root),
+                remaining_children: children.into_iter(),
+                prefix_len: 0,
+            }]
+        };
+        let root = (pending.is_some() || !stack.is_empty()).then(|| Arc::clone(&tree.root));
         Self {
-            stack: vec![EntryFrame {
-                remaining_children: collect_sorted_children(&tree.root).into_iter(),
-                edge_token_count: 0,
-            }],
+            root,
+            clear_epoch,
+            expected_clear_epoch,
+            stack,
             path: Vec::new(),
             pending,
         }
+    }
+
+    /// Release all retained node and buffer state when iteration ends or resets.
+    fn finish(&mut self) -> Option<EntryItem> {
+        self.pending = None;
+        self.root = None;
+        self.stack = Vec::new();
+        self.path = Vec::new();
+        None
     }
 }
 
@@ -2031,35 +2272,87 @@ impl Iterator for EntriesIter {
     type Item = EntryItem;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.clear_epoch.load(Ordering::Acquire) != self.expected_clear_epoch {
+            return self.finish();
+        }
+        let root = Arc::clone(self.root.as_ref()?);
         if let Some(entry) = self.pending.take() {
             return Some(entry);
         }
         loop {
-            let frame = self.stack.last_mut()?;
-            if let Some(child) = frame.remaining_children.next() {
-                // Extend the path directly through the lock guard
-                // — no intermediate Vec<TokenId> clone.
-                let edge_token_count = {
-                    let guard = child.tokens.read();
-                    self.path.extend_from_slice(&guard);
-                    guard.len()
-                };
-
-                let tenants = snapshot_tenants(&child);
-                self.stack.push(EntryFrame {
-                    remaining_children: collect_sorted_children(&child).into_iter(),
-                    edge_token_count,
-                });
-                if !tenants.is_empty() {
-                    return Some((self.path.clone(), tenants));
-                }
-                // Empty tenants → loop continues, descending into
-                // this child's children on the next iteration.
-            } else {
-                let edge_token_count = frame.edge_token_count;
+            let Some((frame_node, frame_prefix_len, child)) = self.stack.last_mut().map(|frame| {
+                (
+                    Arc::clone(&frame.node),
+                    frame.prefix_len,
+                    frame.remaining_children.next(),
+                )
+            }) else {
+                return self.finish();
+            };
+            let Some(child) = child else {
                 self.stack.pop();
-                let new_len = self.path.len().saturating_sub(edge_token_count);
-                self.path.truncate(new_len);
+                if let Some(parent_frame) = self.stack.last() {
+                    self.path.truncate(parent_frame.prefix_len);
+                    continue;
+                }
+                return self.finish();
+            };
+
+            self.path.truncate(frame_prefix_len);
+            // Snapshot tenants and children before reading/verifying attachment
+            // so purged leaves skip immediately without path rebuild retries.
+            let tenants = snapshot_tenants(&child);
+            let grandchildren = collect_sorted_children(&child);
+            if tenants.is_empty() && grandchildren.is_empty() {
+                continue;
+            }
+
+            let (parent_matches, page_key) = {
+                let guard = child.tokens.read();
+                let parent_matches =
+                    std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(&frame_node));
+                let page_key = *child.page_key.read();
+                if parent_matches {
+                    self.path.extend_from_slice(&guard);
+                }
+                (parent_matches, page_key)
+            };
+
+            let live = match (parent_matches, page_key) {
+                (true, Some(pk))
+                    if frame_node
+                        .children
+                        .get(&pk)
+                        .is_some_and(|entry| Arc::ptr_eq(entry.value(), &child)) =>
+                {
+                    true
+                }
+                _ => match path_from_root(&root, &child) {
+                    Some(rebuilt) => {
+                        self.path = rebuilt;
+                        true
+                    }
+                    None => false,
+                },
+            };
+            if !live {
+                self.path.truncate(frame_prefix_len);
+                continue;
+            }
+
+            let child_prefix_len = self.path.len();
+            if !grandchildren.is_empty() {
+                self.stack.push(EntryFrame {
+                    node: child,
+                    remaining_children: grandchildren.into_iter(),
+                    prefix_len: child_prefix_len,
+                });
+            }
+            if !tenants.is_empty() {
+                if self.clear_epoch.load(Ordering::Acquire) != self.expected_clear_epoch {
+                    return self.finish();
+                }
+                return Some((self.path.clone(), tenants));
             }
         }
     }
@@ -2122,4 +2415,5 @@ impl RadixTree for TokenTree {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/token_tree/tests.rs"]
 mod tests;

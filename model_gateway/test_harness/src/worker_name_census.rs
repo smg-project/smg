@@ -45,7 +45,7 @@ const SHARED_DIRECTORIES: [&str; 2] = ["common", "fixtures"];
 
 /// The directory of the gateway's integration test binaries.
 fn tests_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../integration/tests")
 }
 
 /// The leading unsigned number of `text`, if it starts with one.

@@ -57,7 +57,8 @@ use tonic::{
     client::GrpcService,
     codec::Streaming,
     codegen::http::{self, header::HeaderValue, Method, Request as HttpRequest, Version},
-    Status,
+    metadata::MetadataMap,
+    Response, Status,
 };
 
 use crate::{
@@ -369,6 +370,7 @@ pub(crate) fn vllm_frames(req: vllm::GenerateRequest) -> Result<Vec<Bytes>, Stat
         extra_mm_inputs,
         ec_transfer_params_json,
         chat_template_kwargs_json,
+        cache_salt,
     } = req;
     // Fields 1-6, in prost's order, moved.
     vllm::GenerateRequest {
@@ -398,10 +400,11 @@ pub(crate) fn vllm_frames(req: vllm::GenerateRequest) -> Result<Vec<Bytes>, Stat
         out.length_delimited(11, inputs.encoded_len());
         inputs_frames(inputs, &mut out);
     }
-    // Fields 12-13.
+    // Fields 12-14.
     vllm::GenerateRequest {
         ec_transfer_params_json,
         chat_template_kwargs_json,
+        cache_salt,
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
@@ -541,6 +544,9 @@ pub(crate) fn sglang_frames(req: sg::GenerateRequest) -> Result<Vec<Bytes>, Stat
         return_media_identity,
         media_identity,
         extra_mm_inputs,
+        prepared_control,
+        prepared_input,
+        cache_partition,
     } = req;
     // Fields 1-2, moved.
     sg::GenerateRequest {
@@ -576,11 +582,19 @@ pub(crate) fn sglang_frames(req: sg::GenerateRequest) -> Result<Vec<Bytes>, Stat
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
-    // Field 21, every element in order; the message's last field.
+    // Field 21, every element in order.
     for inputs in extra_mm_inputs {
         out.length_delimited(21, inputs.encoded_len());
         sglang_inputs_frames(inputs, &mut out);
     }
+    // Fields 22-24.
+    sg::GenerateRequest {
+        prepared_control,
+        prepared_input,
+        cache_partition,
+        ..Default::default()
+    }
+    .encode_raw(&mut out.scratch);
     Ok(out.finish())
 }
 
@@ -703,7 +717,8 @@ pub(crate) async fn call_with_frames<R>(
     path: &'static str,
     headers: http::HeaderMap,
     frames: Vec<Bytes>,
-) -> Result<Streaming<R>, Status>
+    max_decoding_message_size: Option<usize>,
+) -> Result<Response<Streaming<R>>, Status>
 where
     R: Message + Default + Send + 'static,
 {
@@ -720,7 +735,7 @@ where
     let response = GrpcService::<tonic::body::Body>::call(&mut channel, request)
         .await
         .map_err(Status::from_error)?;
-    response_stream(response)
+    response_stream(response, max_decoding_message_size)
 }
 
 /// The request of a framed call: a POST of `body` to the method's `path`
@@ -758,26 +773,29 @@ fn call_request<B>(
 /// client reads it: a status in the headers (a trailers-only response) is the
 /// error it names, or an empty stream when it is OK; otherwise the body
 /// streams its messages and ends on its trailers.
-fn response_stream<B, R>(response: http::Response<B>) -> Result<Streaming<R>, Status>
+fn response_stream<B, R>(
+    response: http::Response<B>,
+    max_decoding_message_size: Option<usize>,
+) -> Result<Response<Streaming<R>>, Status>
 where
     B: http_body::Body + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     R: Message + Default + Send + 'static,
 {
     let decoder = FrameDecoder::<R>::default();
-    if let Some(status) = Status::from_header_map(response.headers()) {
+    let (head, body) = response.into_parts();
+    let stream = if let Some(status) = Status::from_header_map(&head.headers) {
         if status.code() != tonic::Code::Ok {
             return Err(status);
         }
-        return Ok(Streaming::new_empty(decoder, response.into_body()));
-    }
-    let status_code = response.status();
-    Ok(Streaming::new_response(
-        decoder,
-        response.into_body(),
-        status_code,
-        None,
-        None,
+        Streaming::new_empty(decoder, body)
+    } else {
+        Streaming::new_response(decoder, body, head.status, None, max_decoding_message_size)
+    };
+    Ok(Response::from_parts(
+        MetadataMap::from_headers(head.headers),
+        stream,
+        head.extensions,
     ))
 }
 
@@ -1058,9 +1076,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_trailers_only_ok_response_is_an_empty_stream() {
-        let mut stream = response_stream::<_, ts::GenerateResponse>(trailers_only("0", None))
+    async fn a_trailers_only_ok_response_keeps_metadata_on_the_empty_stream() {
+        use crate::vllm_engine::RANKED_LOGPROBS_HEADER;
+
+        let mut wire = trailers_only("0", None);
+        wire.headers_mut()
+            .insert(RANKED_LOGPROBS_HEADER, HeaderValue::from_static("1"));
+        let response = response_stream::<_, vllm::GenerateResponse>(wire, None)
             .expect("an OK status in the headers is not an error");
+        assert_eq!(
+            response
+                .metadata()
+                .get(RANKED_LOGPROBS_HEADER)
+                .expect("version"),
+            "1"
+        );
+        let mut stream = response.into_inner();
         assert!(
             stream.message().await.expect("a clean end").is_none(),
             "no message, no error"
@@ -1069,11 +1100,62 @@ mod tests {
 
     #[tokio::test]
     async fn a_trailers_only_error_is_the_status_it_names() {
-        let error =
-            response_stream::<_, ts::GenerateResponse>(trailers_only("14", Some("engine away")))
-                .expect_err("the status in the headers");
+        let error = response_stream::<_, ts::GenerateResponse>(
+            trailers_only("14", Some("engine away")),
+            None,
+        )
+        .expect_err("the status in the headers");
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "engine away");
+    }
+
+    #[tokio::test]
+    async fn response_stream_decodes_oversized_sglang_prepared_input_with_limit() {
+        use crate::sglang_proto;
+
+        let prepared_input = vec![7u8; 5 * 1024 * 1024];
+        let payload = sglang_proto::GenerateResponse {
+            request_id: "req-oversized-manifest".to_string(),
+            prepared_input: prepared_input.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut framed = Vec::with_capacity(5 + payload.len());
+        framed.push(0);
+        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&payload);
+
+        let build_response = |body_bytes: Vec<u8>| {
+            let body = tonic::body::Body::new(http_body_util::Full::new(Bytes::from(body_bytes)));
+            http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(body)
+                .unwrap()
+        };
+
+        let mut unlimited = response_stream::<_, Box<sglang_proto::GenerateResponse>>(
+            build_response(framed.clone()),
+            Some(36 * 1024 * 1024),
+        )
+        .expect("stream builds")
+        .into_inner();
+        let item = unlimited
+            .message()
+            .await
+            .expect("decodes above 4 MiB")
+            .expect("one response");
+        assert_eq!(item.prepared_input.len(), prepared_input.len());
+
+        let mut capped =
+            response_stream::<_, Box<sglang_proto::GenerateResponse>>(build_response(framed), None)
+                .expect("stream builds")
+                .into_inner();
+        let err = capped
+            .message()
+            .await
+            .expect_err("default 4 MiB limit rejects >4 MiB message");
+        assert_eq!(err.code(), tonic::Code::OutOfRange);
     }
 
     #[test]
@@ -1210,6 +1292,7 @@ mod tests {
                 data_parallel_rank: Some(1),
                 media_refs: Some(vllm::MediaRefs::default()),
                 chat_template_kwargs_json: Some("{}".into()),
+                cache_salt: Some("tenant-a".into()),
                 input: Some(vllm::generate_request::Input::Tokenized(
                     vllm::TokenizedInput {
                         original_text: "hi".into(),
@@ -1419,6 +1502,7 @@ mod tests {
                         items: vec![vllm::MediaRef {
                             modality: 1,
                             url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                            ..Default::default()
                         }],
                     }),
                     ..Default::default()
@@ -1573,6 +1657,12 @@ mod tests {
                     ..Default::default()
                 })),
                 extra_mm_inputs: vec![inputs_with_every_field(2), sg::MultimodalInputs::default()],
+                prepared_control: vec![7, 8],
+                prepared_input: vec![9, 10],
+                cache_partition: Some(Box::new(sg::CachePartition {
+                    cache_salt: Some("salt".into()),
+                    extra_key: Some("key".into()),
+                })),
             }
         }
 

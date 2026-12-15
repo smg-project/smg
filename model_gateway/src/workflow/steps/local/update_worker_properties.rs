@@ -3,16 +3,17 @@
 use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
-use openai_protocol::worker::{WorkerModels, WorkerSpec, WorkerStatus};
+use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStatus};
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
+    connection::http_client::STALE_POOL_TLS_POLICY,
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
     workflow::{
-        kv_transfer_value, model_card_for_labels, report_for_rank,
+        kv_transfer_value, model_card_for_labels, report_for_rank, unnamed_grammar_start_warning,
         validate_constrained_decoding_label, DP_WIDTH_LABELS,
     },
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::check_local_worker::{validate_parser_overrides, warn_on_conflicting_parser_overrides};
@@ -166,9 +167,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         validate_parser_overrides(
                             card,
                             worker.url(),
-                            app_context.router_config.parser,
-                            app_context.tool_parser_factory.as_ref(),
-                            app_context.reasoning_parser_factory.as_ref(),
                         )
                         .map_err(|message| WorkflowError::StepFailed {
                             step_id: StepId::new("update_worker_properties"),
@@ -205,6 +203,10 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 );
                 continue;
             }
+            let lost_start = fresh_engine_labels
+                .as_ref()
+                .filter(|_| refresh)
+                .and_then(|fresh| refresh_left_no_grammar_start(worker, &updated_labels, fresh));
             if !card_fields.is_empty() {
                 info!(
                     worker_url = %worker.redacted_url(),
@@ -292,13 +294,31 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 builder = fresh_kv.fill_fields(builder, &worker.metadata().spec);
             }
 
-            // Adopt the old worker's client only if it was materialized: a
-            // never-HTTP worker (ZMQ) keeps a deferred slot instead of having
-            // a client it will never use built for the replacement.
-            if let Some(client) = worker.http_client_handle_if_initialized() {
-                builder = builder.http_client(client);
+            // `BasicWorkerBuilder::carrying` already preserves the live HTTP
+            // client slot (including hot-reloadable cache slots), request base
+            // URL, and policy guard; fail closed if the pool's BackendTLSPolicy
+            // rotated or disappeared before committing this rebuild.
+            if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+                if let Some(guard) = previous.http_client_policy_guard() {
+                    if !guard.is_current() {
+                        if refresh {
+                            debug!(
+                                worker_url = %worker.redacted_url(),
+                                "InferencePool BackendTLSPolicy changed during label refresh; \
+                                 skipping stale rebuild"
+                            );
+                            continue;
+                        }
+                        return Err(WorkflowError::StepFailed {
+                            step_id: StepId::new("update_worker_properties"),
+                            message: format!(
+                                "worker {} {STALE_POOL_TLS_POLICY}",
+                                worker.redacted_url(),
+                            ),
+                        });
+                    }
+                }
             }
-
             if let Some(ref api_key) = updated_api_key {
                 builder = builder.api_key(api_key.clone());
             }
@@ -354,17 +374,58 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 }
             };
 
+            // Said only of a refresh the registry took: one dropped above
+            // leaves the worker as a newer registration holds it.
+            if let Some(warning) = lost_start {
+                warn!("{warning}");
+            }
+
             // Same-URL replace preserves the existing shared runtime. If the
             // update disables health checks, force the lifecycle to Ready so
             // the worker does not stay stuck in a non-routable pre-update
-            // status while the manager correctly skips future probes.
+            // status while the manager correctly skips future probes. A
+            // worker its removal is draining stays so, decided under the
+            // worker's lock. The revision is only the call's precondition
+            // and a mesh publication can raise it in place behind the read:
+            // it is read once more.
             if updated_health_config.disable_health_check {
-                let _ = app_context
-                    .worker_registry
-                    .transition_status(&worker_id, WorkerStatus::Ready);
+                let registry = &app_context.worker_registry;
+                let ready_unless_draining = || {
+                    let held = registry.get(&worker_id)?;
+                    registry.apply_if_revision(&worker_id, held.revision(), |held| {
+                        let leaving = held.status() == WorkerStatus::Draining;
+                        ((), (!leaving).then_some(WorkerStatus::Ready))
+                    })
+                };
+                let _ = ready_unless_draining().or_else(ready_unless_draining);
             }
 
             updated_workers.push(new_worker);
+        }
+
+        // A connected endpoint may have fresh labels identical to its provisional
+        // labels. Its rank registration still has to run, once the label
+        // validation above succeeds, using the effective labels of the worker.
+        if refresh && workers_to_update.len() == 1 {
+            if let Some((id, found_revision)) =
+                snapshot.as_ref().and_then(|entries| entries.first())
+            {
+                let (source, revision) = match updated_workers.first() {
+                    Some(updated) => (updated, updated.revision()),
+                    None => (&workers_to_update[0], *found_revision),
+                };
+                let published = app_context
+                    .worker_registry
+                    .expand_connected_zmq_ranks(id, revision, source)
+                    .map_err(|message| WorkflowError::StepFailed {
+                        step_id: StepId::new("update_worker_properties"),
+                        message,
+                    })?;
+                if !published.is_empty() {
+                    context.data.expanded_zmq_source = Some(Arc::clone(source));
+                    updated_workers = published.into_iter().map(|(_, rank)| rank).collect();
+                }
+            }
         }
 
         // Log result
@@ -489,6 +550,40 @@ fn fresh_in_rank_space(
     report_for_rank(fresh, worker.dp_rank().zip(worker.dp_size()), &width_source)
 }
 
+/// What a label refresh says, once, of a worker it leaves without a grammar
+/// start: the sentence a registration writes of a worker that names none
+/// (`unnamed_grammar_start_warning`, which also says which workers a
+/// gateway-shaped grammar reaches). It is owed at the refresh that takes the
+/// start away (the worker named one before and `labels` name none), and at
+/// the first refresh of a worker registered on a read that found nothing (no
+/// report is on record), of which a registration says nothing. `None` at a
+/// later refresh of the same state: the worker named no start before and its
+/// report is on record, so its operator was told.
+fn refresh_left_no_grammar_start(
+    worker: &Arc<dyn Worker>,
+    labels: &HashMap<String, String>,
+    fresh: &HashMap<String, String>,
+) -> Option<String> {
+    let before = worker.metadata();
+    let start_before = before
+        .spec
+        .labels
+        .get(GrammarStart::LABEL)
+        .map(String::as_str);
+    let named_before = GrammarStart::from_label(start_before) != GrammarStart::Unknown;
+    if !named_before && !before.discovered_labels.is_empty() {
+        return None;
+    }
+    unnamed_grammar_start_warning(
+        worker.url(),
+        before.spec.connection_mode,
+        before.spec.runtime_type,
+        before.spec.worker_type,
+        fresh,
+        labels,
+    )
+}
+
 /// The labels a worker carries once its engine reports `fresh`: every label
 /// whose value came from discovery (`discovered_before`, still unchanged
 /// since) follows the engine, disappearing when the engine no longer reports
@@ -534,4 +629,5 @@ pub(crate) fn refreshed_labels(
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/workflow/steps/local/update_worker_properties/tests/mod.rs"]
 mod tests;

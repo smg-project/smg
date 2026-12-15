@@ -1,46 +1,40 @@
-use std::{collections::HashMap, io::Read};
+use std::{collections::HashMap, io::Read, path::Path};
 
 use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use smg_grand_central::document::operator::{Format, SpecRejected, MAX_DOCUMENT_BYTES};
 use smg_mcp::McpConfig;
-use smg_policy_controller::document::operator::{SpecRejected, MAX_DOCUMENT_BYTES};
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
 
 use super::{
     validation::ConfigValidator, AccessLogField, CircuitBreakerConfig, ConfigError, ConfigResult,
     DiscoveryConfig, GroupedDpSticky, HealthCheckConfig, HistoryBackend, KubernetesDiscoveryConfig,
-    MemoryConfig, MetricsConfig, OracleConfig, ParserChoice, PdPairingMode, PdReadinessConfig,
-    PolicyConfig, PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig,
-    RoutingMode, TenantApiKeyEntry, TokenizerCacheConfig, TraceConfig,
+    MemoryConfig, MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
+    PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
+    ServerClientTlsConfig, TenantApiKeyEntry, TlsClientAuthMode, TokenizerCacheConfig, TraceConfig,
+    WorkerTlsCaSource,
 };
+use crate::worker_tls_reload::combine_client_identity_pem;
 
-/// A policy document's text from its opened source, where `stated` is the
+/// A policy document's bytes from its opened source, where `stated` is the
 /// size the file's metadata states. A file over the controller's bound on
 /// a document ([`MAX_DOCUMENT_BYTES`]) is refused by that size, unread, in
 /// the controller's words. A file may grow behind its metadata, and a
 /// source that is no regular file states no size: the read takes one byte
-/// past the bound and no more, and refuses a source that reaches past it.
-fn bounded_document(stated: u64, source: impl Read) -> std::io::Result<String> {
-    let too_large = |len: u64| {
-        std::io::Error::new(
-            std::io::ErrorKind::FileTooLarge,
-            SpecRejected::TooLarge(len).to_string(),
-        )
-    };
+/// past the bound and no more. The Grand Central crate's read ([`Format::read`])
+/// then refuses a source that reaches past the bound, by its size.
+fn bounded_document(stated: u64, source: impl Read) -> std::io::Result<Vec<u8>> {
     if stated > MAX_DOCUMENT_BYTES {
-        return Err(too_large(stated));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            SpecRejected::TooLarge(stated).to_string(),
+        ));
     }
     let mut bytes = Vec::new();
     source
         .take(MAX_DOCUMENT_BYTES + 1)
         .read_to_end(&mut bytes)?;
-    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if read > MAX_DOCUMENT_BYTES {
-        return Err(too_large(read));
-    }
-    let mut text = String::new();
-    bytes.as_slice().read_to_string(&mut text)?;
-    Ok(text)
+    Ok(bytes)
 }
 
 /// Builder for RouterConfig that wraps the config itself
@@ -54,6 +48,8 @@ pub struct RouterConfigBuilder {
     ca_cert_paths: Vec<String>,
     server_cert_path: Option<String>,
     server_key_path: Option<String>,
+    server_client_ca_paths: Vec<String>,
+    server_client_auth: Option<TlsClientAuthMode>,
     mcp_config_path: Option<String>,
 }
 
@@ -100,9 +96,33 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Choose the policy controller for the whole process when `on`.
-    pub fn policy_controller(mut self, on: bool) -> Self {
-        self.config.policy_controller = on;
+    /// Choose Grand Central for the whole process when `on`.
+    pub fn grand_central(mut self, on: bool) -> Self {
+        self.config.grand_central = on;
+        self
+    }
+
+    /// Set the controller's gateway listeners as comma-separated `host:port` addresses.
+    pub fn maybe_grand_central_address(mut self, address: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_address = address.map(Into::into);
+        self
+    }
+
+    pub fn grand_central_answer_wait_ms(mut self, ms: i64) -> Self {
+        self.config.grand_central_answer_wait_ms = ms;
+        self
+    }
+
+    /// Dial that controller under TLS, trusting the root in the PEM file at
+    /// this path alone. With none the dial is plain.
+    pub fn maybe_grand_central_ca_cert_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_ca_cert_path = path.map(Into::into);
+        self
+    }
+
+    #[cfg(feature = "gateway-api")]
+    pub fn gateway_api(mut self, gateway_api: crate::gateway_api::GatewayApiConfig) -> Self {
+        self.config.gateway_api = gateway_api;
         self
     }
 
@@ -155,10 +175,35 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// DP engines per startup ZMQ worker (grouped worker; see
-    /// `RouterConfig::zmq_engine_count`).
+    #[doc(hidden)]
     pub fn zmq_engine_count(mut self, count: Option<usize>) -> Self {
         self.config.zmq_engine_count = count;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn decode_zmq_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_zmq_engine_count = count;
+        self
+    }
+
+    pub fn engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.engine_count = count;
+        self
+    }
+
+    pub fn prefill_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.prefill_engine_count = count;
+        self
+    }
+
+    pub fn decode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_engine_count = count;
+        self
+    }
+
+    pub fn encode_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.encode_engine_count = count;
         self
     }
 
@@ -242,6 +287,11 @@ impl RouterConfigBuilder {
     /// no bound.
     pub fn max_connections(mut self, max_connections: usize) -> Self {
         self.config.max_connections = max_connections;
+        self
+    }
+
+    pub fn enable_responses_websocket(mut self, enable: bool) -> Self {
+        self.config.enable_responses_websocket = enable;
         self
     }
 
@@ -350,6 +400,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn disable_pd_admission(mut self, disabled: bool) -> Self {
+        self.config.disable_pd_admission = disabled;
+        self
+    }
+
     pub fn disable_load_monitoring(mut self, disabled: bool) -> Self {
         self.config.disable_load_monitoring = disabled;
         self
@@ -425,6 +480,24 @@ impl RouterConfigBuilder {
     /// Video download timeout in milliseconds; unset uses env/default.
     pub fn mm_video_fetch_timeout_ms(mut self, timeout: Option<u64>) -> Self {
         self.config.mm_video_fetch_timeout_ms = timeout;
+        self
+    }
+
+    /// Maximum retries for transient media URL fetch failures (`0` disables retries).
+    pub fn mm_fetch_max_retries(mut self, max_retries: Option<u32>) -> Self {
+        self.config.mm_fetch_max_retries = max_retries;
+        self
+    }
+
+    /// Initial backoff delay before the first media URL fetch retry, in milliseconds.
+    pub fn mm_fetch_initial_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_initial_backoff_ms = backoff_ms;
+        self
+    }
+
+    /// Maximum backoff delay between media URL fetch retries, in milliseconds.
+    pub fn mm_fetch_max_backoff_ms(mut self, backoff_ms: Option<u64>) -> Self {
+        self.config.mm_fetch_max_backoff_ms = backoff_ms;
         self
     }
 
@@ -551,6 +624,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn tenant_token_metrics_enabled(mut self, enabled: bool) -> Self {
+        self.config.tenant_token_metrics_enabled = enabled;
+        self
+    }
+
     // ==================== Security & CORS ====================
 
     pub fn api_key<S: Into<String>>(mut self, key: S) -> Self {
@@ -650,6 +728,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Send the debug response headers: the routed worker and the parser (off
+    /// by default).
+    pub fn debug_headers(mut self, enabled: bool) -> Self {
+        self.config.debug_headers = enabled;
+        self
+    }
+
     pub fn request_id_headers(mut self, headers: Vec<String>) -> Self {
         self.config.request_id_headers = Some(headers);
         self
@@ -710,6 +795,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn trust_remote_code(mut self, trust: bool) -> Self {
+        self.config.trust_remote_code = trust;
+        self
+    }
+
     /// Alias → canonical model ID map applied to locally created workers.
     pub fn model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
         self.config.model_aliases = aliases;
@@ -718,12 +808,6 @@ impl RouterConfigBuilder {
 
     pub fn disable_tokenizer_autoload(mut self, disable: bool) -> Self {
         self.config.disable_tokenizer_autoload = disable;
-        self
-    }
-
-    /// Which parser reads a chat completion's output unless a request's header says otherwise.
-    pub fn parser(mut self, parser: ParserChoice) -> Self {
-        self.config.parser = parser;
         self
     }
 
@@ -762,8 +846,27 @@ impl RouterConfigBuilder {
     // ==================== Boolean Setters ====================
     // Accept bool parameters to conditionally set flags without if statements
 
+    /// Deprecated global DP-awareness switch, kept for existing callers.
     pub fn dp_aware(mut self, enable: bool) -> Self {
         self.config.dp_aware = enable;
+        self
+    }
+
+    /// Whether the prefill pool exposes each routable DP rank as a worker.
+    pub fn prefill_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.prefill_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the decode pool exposes each routable DP rank as a worker.
+    pub fn decode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.decode_dp_aware = enabled;
+        self
+    }
+
+    /// Whether the encode pool exposes each routable DP rank as a worker.
+    pub fn encode_dp_aware(mut self, enabled: bool) -> Self {
+        self.config.encode_dp_aware = enabled;
         self
     }
 
@@ -955,6 +1058,23 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Client CA certificate files read during build() for inbound mTLS.
+    pub fn add_server_client_ca_paths<I, S>(mut self, ca_paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.server_client_ca_paths
+            .extend(ca_paths.into_iter().map(Into::into));
+        self
+    }
+
+    /// Inbound client certificate verification mode (`required` or `optional`).
+    pub fn maybe_server_client_auth(mut self, mode: Option<TlsClientAuthMode>) -> Self {
+        self.server_client_auth = mode;
+        self
+    }
+
     // ==================== MCP ====================
 
     /// Config file loaded during build()
@@ -1020,35 +1140,42 @@ impl RouterConfigBuilder {
             self.client_key_path.as_deref(),
             "--client-cert-path and --client-key-path",
         )?;
+        let mut tls_sources = self
+            .config
+            .worker_tls_source_paths
+            .take()
+            .map(|b| *b)
+            .unwrap_or_default();
         if let Some((cert_path, key_path)) = pair {
             let cert = read_file(cert_path, "client certificate")?;
             let key = read_file(key_path, "client key")?;
 
             // Combine cert and key into single PEM for reqwest::Identity
-            // When using rustls, certificate must come first, then key
-            // Ensure proper PEM formatting with newlines
-            let mut combined = cert;
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-            combined.extend_from_slice(&key);
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-
-            self.config.client_identity = Some(combined);
-            self.config.client_key_path = Some(key_path.to_string());
+            // (when using rustls, certificate must come first, then key).
+            self.config.client_identity = Some(combine_client_identity_pem(cert, &key));
+            tls_sources.client_cert_path = Some(cert_path.to_string());
+            tls_sources.client_key_path = Some(key_path.to_string());
         }
 
         for path in &self.ca_cert_paths {
             let cert = read_file(path, "CA certificate")?;
+            tls_sources
+                .ca_certs
+                .push(WorkerTlsCaSource::new(path.clone(), &cert));
             self.config.ca_certificates.push(cert);
+        }
+
+        if tls_sources.client_cert_path.is_some()
+            || tls_sources.client_key_path.is_some()
+            || !tls_sources.ca_certs.is_empty()
+        {
+            self.config.worker_tls_source_paths = Some(Box::new(tls_sources));
         }
 
         Ok(self)
     }
 
-    /// Internal method to read Server TLS certificates from paths
+    /// Internal method to read Server TLS certificates and inbound client CA bundles from paths
     fn read_server_certificates(mut self) -> ConfigResult<Self> {
         let pair = cert_and_key(
             self.server_cert_path.as_deref(),
@@ -1057,8 +1184,38 @@ impl RouterConfigBuilder {
         )?;
         if let Some((cert_path, key_path)) = pair {
             self.config.server_cert = Some(read_file(cert_path, "server certificate")?);
+            self.config.server_cert_path = Some(cert_path.into());
             self.config.server_key = Some(read_file(key_path, "server key")?);
             self.config.server_key_path = Some(key_path.to_string());
+        } else if !self.server_client_ca_paths.is_empty() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-ca-paths requires --tls-cert-path and --tls-key-path"
+                    .to_string(),
+            });
+        } else if self.server_client_auth.is_some() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-auth requires --tls-client-ca-paths (with --tls-cert-path and --tls-key-path)"
+                    .to_string(),
+            });
+        }
+
+        if !self.server_client_ca_paths.is_empty() {
+            let mut ca_certs = Vec::with_capacity(self.server_client_ca_paths.len());
+            for ca_path in &self.server_client_ca_paths {
+                ca_certs.push(read_file(ca_path, "server client CA certificate")?);
+            }
+            let ca_paths = std::mem::take(&mut self.server_client_ca_paths);
+            self.config.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+                ca_paths,
+                ca_certs,
+                auth_mode: self.server_client_auth,
+            }));
+        } else if self.server_client_auth.is_some()
+            && self.config.server_client_ca_certs().is_empty()
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-auth requires --tls-client-ca-paths".to_string(),
+            });
         }
         Ok(self)
     }
@@ -1081,19 +1238,39 @@ impl RouterConfigBuilder {
         Ok(self)
     }
 
+    /// Reads the supplied policy document by the Grand Central crate's own read
+    /// ([`Format::read`]), the one an apply passes too, in the form the
+    /// file's name states ([`Format::of`]). A refusal names the file and
+    /// stands in that read's words: the field by its path, or the line and
+    /// column where the file itself does not read.
     fn read_policy_spec(mut self) -> ConfigResult<Self> {
         if let Some(path) = &self.config.policy_spec_path {
-            let text = std::fs::File::open(path)
+            let refused = |reason: String| ConfigError::ValidationFailed {
+                reason: format!("Grand Central: {path}: {reason}"),
+            };
+            let document = std::fs::File::open(path)
                 .and_then(|file| Ok((file.metadata()?.len(), file)))
                 .and_then(|(stated, file)| bounded_document(stated, file))
-                .map_err(|error| ConfigError::ValidationFailed {
-                    reason: format!("{path}: could not read the policy document ({error})"),
+                .map_err(|error| {
+                    refused(format!("could not read the policy document ({error})"))
                 })?;
-            self.config.policy_spec = Some(serde_yaml::from_str(&text).map_err(|error| {
-                ConfigError::ValidationFailed {
-                    reason: format!("{path}: {error}"),
-                }
-            })?);
+            let format = Format::of(Path::new(path));
+            let spec = format.read(&document).map_err(|rejected| {
+                // The file's name alone made it JSON, and it does not read
+                // as JSON at all: it may be a YAML document.
+                let named = matches!(
+                    &rejected,
+                    SpecRejected::Unparsed { path, .. } if format == Format::Json && path.is_empty()
+                );
+                refused(if named {
+                    format!(
+                        "{rejected}: a file named .json is read as JSON, any other name as YAML"
+                    )
+                } else {
+                    rejected.to_string()
+                })
+            })?;
+            self.config.policy_spec = Some(spec);
         }
         Ok(self)
     }
@@ -1133,212 +1310,5 @@ impl RouterConfig {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use smg_policy_controller::document::PolicySpec;
-    use tempfile::tempdir;
-
-    use super::*;
-
-    #[test]
-    fn a_document_that_cannot_be_read_stops_the_build_by_its_path() {
-        let dir = tempdir().expect("a temporary directory");
-        let path = dir.path().join("missing.yaml");
-        let path = path.to_str().expect("a UTF-8 path");
-        let io_error = std::fs::read_to_string(path).expect_err("the file is absent");
-        let refusal = RouterConfig::builder()
-            .policy_controller(true)
-            .maybe_policy_spec_path(Some(path))
-            .build()
-            .expect_err("an unreadable file is refused");
-        assert!(matches!(
-            refusal,
-            ConfigError::ValidationFailed { reason } if reason.contains(path)
-                && reason.contains(&io_error.to_string())
-        ));
-    }
-
-    #[test]
-    fn a_document_the_reader_refuses_stops_the_build_in_its_words() {
-        let dir = tempdir().expect("a temporary directory");
-        let path = dir.path().join("invalid.yaml");
-        let path = path.to_str().expect("a UTF-8 path");
-        let text = "apiVersion: smg.policy/v1\nprofiles: {}\nunknown: true\n";
-        std::fs::write(path, text).expect("the document is written");
-        let read_error = serde_yaml::from_str::<PolicySpec>(text).expect_err("unknown field");
-        let refusal = RouterConfig::builder()
-            .policy_controller(true)
-            .maybe_policy_spec_path(Some(path))
-            .build()
-            .expect_err("an invalid document is refused");
-        assert!(matches!(
-            refusal,
-            ConfigError::ValidationFailed { reason } if reason.contains(path)
-                && reason.contains(&read_error.to_string())
-        ));
-    }
-
-    #[test]
-    fn a_document_with_the_switch_off_is_refused() {
-        let dir = tempdir().expect("a temporary directory");
-        let path = dir.path().join("routing.yaml");
-        let path = path.to_str().expect("a UTF-8 path");
-        std::fs::write(
-            path,
-            "apiVersion: smg.policy/v1\nprofiles: {default: {pick: random}}\n",
-        )
-        .expect("the document is written");
-        let refusal = RouterConfig::builder()
-            .igw(true)
-            .maybe_policy_spec_path(Some(path))
-            .build()
-            .expect_err("the document needs the controller");
-        assert!(matches!(
-            refusal,
-            ConfigError::InvalidValue { field, value, reason }
-                if field == "policy_spec" && value == path
-                    && reason == "a policy document is run by the policy controller: set --policy-controller on"
-        ));
-    }
-
-    #[test]
-    fn a_document_given_without_its_path_needs_the_switch_too() {
-        // A host hands the document itself, and no launcher stands before it.
-        let document = PolicySpec::preset("random").expect("the preset");
-        let config = RouterConfig {
-            enable_igw: true,
-            policy_spec: Some(document),
-            ..RouterConfig::default()
-        };
-        assert!(matches!(
-            config.validate().expect_err("the document needs the controller"),
-            ConfigError::InvalidValue { field, value, reason }
-                if field == "policy_spec" && value == "the given document"
-                    && reason == "a policy document is run by the policy controller: set --policy-controller on"
-        ));
-    }
-
-    #[test]
-    fn a_path_with_no_loaded_document_is_refused() {
-        let config = RouterConfig {
-            enable_igw: true,
-            policy_controller: true,
-            policy_spec_path: Some("routing.yaml".to_owned()),
-            ..RouterConfig::default()
-        };
-        assert!(matches!(
-            config.validate().expect_err("the document was never read"),
-            ConfigError::InvalidValue { field, value, reason }
-                if field == "policy_spec" && value == "routing.yaml"
-                    && reason.starts_with("the policy document of this path is not loaded")
-        ));
-    }
-
-    /// A policy document of `len` bytes: a small one, then one YAML comment
-    /// that fills the file to the length.
-    fn document_of(len: usize) -> String {
-        let document = "apiVersion: smg.policy/v1\nprofiles: {default: {pick: random}}\n";
-        let filler = "x".repeat(len - document.len() - 2);
-        format!("{document}#{filler}\n")
-    }
-
-    #[test]
-    fn a_document_at_the_size_bound_is_read() {
-        let bound = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
-        let dir = tempdir().expect("a temporary directory");
-        let path = dir.path().join("bound.yaml");
-        let path = path.to_str().expect("a UTF-8 path");
-        std::fs::write(path, document_of(bound)).expect("the document is written");
-        let config = RouterConfig::builder()
-            .policy_controller(true)
-            .maybe_policy_spec_path(Some(path))
-            .build_with_validation(false)
-            .expect("a document at the bound is read");
-        assert!(config.policy_spec.is_some());
-    }
-
-    #[test]
-    fn a_document_over_the_size_bound_stops_the_build_by_its_size() {
-        let bound = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
-        let dir = tempdir().expect("a temporary directory");
-        let path = dir.path().join("over.yaml");
-        let path = path.to_str().expect("a UTF-8 path");
-        // A document the reader would take, five bytes past the bound: the
-        // refusal states the file's whole size, so the file was not read.
-        let over = bound + 5;
-        std::fs::write(path, document_of(over)).expect("the document is written");
-        let refusal = RouterConfig::builder()
-            .policy_controller(true)
-            .maybe_policy_spec_path(Some(path))
-            .build_with_validation(false)
-            .expect_err("a document over the bound is refused");
-        assert!(matches!(
-            refusal,
-            ConfigError::ValidationFailed { reason } if reason == format!(
-                "{path}: could not read the policy document (the document is {over} bytes; at most {bound})"
-            )
-        ));
-    }
-
-    #[test]
-    fn a_source_that_holds_more_than_it_states_is_read_one_byte_past_the_bound() {
-        let bound = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
-        // A source that states no size and holds ten bytes past the bound.
-        let source = std::io::repeat(b'#').take(MAX_DOCUMENT_BYTES + 10);
-        let refusal = bounded_document(0, source).expect_err("the source is past the bound");
-        assert_eq!(refusal.kind(), std::io::ErrorKind::FileTooLarge);
-        assert_eq!(
-            refusal.to_string(),
-            format!("the document is {} bytes; at most {bound}", bound + 1)
-        );
-    }
-
-    /// Test complex routing mode helper method
-    #[test]
-    fn test_builder_prefill_decode_mode() {
-        let config = RouterConfigBuilder::new()
-            .prefill_decode_mode(
-                vec![("http://prefill:8000".to_string(), Some(8001))],
-                vec!["http://decode:8000".to_string()],
-            )
-            .power_of_two_policy()
-            .build()
-            .unwrap();
-
-        assert!(config.mode.is_pd_mode());
-        assert_eq!(config.mode.worker_count(), 2);
-    }
-
-    /// Test complex policy helper method with multiple parameters
-    #[test]
-    fn test_builder_cache_aware_policy() {
-        let config = RouterConfigBuilder::new()
-            .regular_mode(vec!["http://worker1:8000".to_string()])
-            .cache_aware_policy(0.8, 10, 1.5, 300, 1000)
-            .build()
-            .unwrap();
-
-        match config.policy {
-            PolicyConfig::CacheAware {
-                cache_threshold, ..
-            } => {
-                assert!((cache_threshold - 0.8).abs() < 0.0001);
-            }
-            _ => panic!("Expected CacheAware policy"),
-        }
-    }
-
-    #[test]
-    fn test_builder_storage_context_headers_round_trip() {
-        let headers = HashMap::from([("x-tenant-id".to_string(), "tenant_id".to_string())]);
-
-        let config = RouterConfigBuilder::new()
-            .regular_mode(vec!["http://worker1:8000".to_string()])
-            .storage_context_headers(headers.clone())
-            .build()
-            .unwrap();
-
-        assert_eq!(config.storage_context_headers, headers);
-    }
-}
+#[path = "../../tests/unit/config/builder/tests.rs"]
+mod tests;

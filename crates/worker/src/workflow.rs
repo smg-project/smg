@@ -49,8 +49,8 @@ mod select;
 
 pub use create_worker::{
     build_model_card, kv_transfer_value, labels_for_rank, model_card_for_labels, report_for_rank,
-    resolve_model_id, validate_constrained_decoding_label, CreateLocalWorkerStep,
-    CREATE_LOCAL_WORKER_STEP, DP_WIDTH_LABELS,
+    resolve_model_id, unnamed_grammar_start_warning, validate_constrained_decoding_label,
+    CreateLocalWorkerStep, CREATE_LOCAL_WORKER_STEP, DP_WIDTH_LABELS,
 };
 pub use data::{
     DpInfo, WorkerKind, WorkerList, WorkerRegistrationWorkflowData, WorkerRemovalWorkflowData,
@@ -62,10 +62,10 @@ pub use discover_metadata::DiscoverMetadataStep;
 pub use drain_workers::{pin, DrainWorkersStep, Pin, SettleDrainedWorkersStep};
 pub use find_workers_to_remove::{FindWorkersToRemoveStep, WorkerRemovalRequest};
 pub use host::{require_host, WorkflowHost};
-pub use metadata::discover_engine_labels;
+pub use metadata::{discover_engine_labels, discover_engine_labels_guarded};
 pub use reach::{
-    grpc_health_answer, grpc_reachable_url, http_base_url, http_health_url, try_grpc_reachable,
-    try_http_reachable,
+    connect_grpc_for_probe, grpc_health_answer, grpc_reachable_url, http_base_url, http_health_url,
+    http_reachable_with, try_grpc_reachable, try_grpc_reachable_with, try_http_reachable,
 };
 pub use registration::{
     startup_attempts, worker_registration_workflow, RegistrationGates, DETECT_CONNECTION_MODE_STEP,

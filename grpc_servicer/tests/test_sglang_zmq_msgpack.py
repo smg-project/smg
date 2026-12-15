@@ -171,6 +171,25 @@ def test_request_decodes_the_encode_dispatch_slots_as_the_frontend_sets_them():
     assert req.mm_inputs is None and req.require_reasoning is False
 
 
+def test_the_rust_servicers_cache_partition_decodes_into_the_schedulers_two_fields():
+    """The ``ADD`` payload the Rust servicer sends for a request with both
+    values; the same constant is pinned in ``protocol/sglang/request.rs``
+    (``the_cache_partition_payload_the_plugins_test_decodes_is_pinned``), so a
+    change there is a change here."""
+    rust_pinned = bytes.fromhex(
+        "dc002eb9546f6b656e697a656447656e6572617465526571496e707574a673616c746564c0c093010203c0c0c0dc001a"
+        "cc80c0c0c0cb3ff0000000000000cb3ff0000000000000ffcb0000000000000000cb0000000000000000cb0000000000"
+        "000000cb3ff00000000000000001c0c0c0c0c0c2c3c3c2c0c0c0c0c2ff00c0c2c2c2c2c200c2c0c0c0c0c0c0c0c0c0c0"
+        "c0c0c0c2c0a56b65792d61c2c2c2c0c0c0c0c0c0a673616c742d61"
+    )
+    (req,) = wire.decode_request_frames([wire.REQ_TYPE_ADD, rust_pinned])
+    assert (req.extra_key, req.cache_salt) == ("key-a", "salt-a")
+    assert req.rid == "salted" and list(req.input_ids) == [1, 2, 3]
+    assert (req.priority, req.no_logs, req.return_bytes) == (None, False, False)
+    assert (req.need_wait_for_mm_inputs, req.num_items_assigned) == (None, None)
+    assert (req.encoder_urls, req.time_stats, req.kv_hints) == (None, None, None)
+
+
 def test_the_encode_dispatch_failure_notice_decodes_as_the_schedulers_own_request():
     """The notice the Rust servicer sends after a request whose dispatch
     failed (the bytes its wire test pins) is the scheduler's own
@@ -558,9 +577,13 @@ class _FakeSmg:
         self.output_address = f"ipc://{os.path.join(tmp, 'out.sock')}"
         self.output.bind(self.output_address)
 
-    def accept(self):
+    def accept(self, expected_engines):
         identity, hello = self.handshake.recv_multipart()
-        assert msgspec.msgpack.decode(hello)["status"] == "HELLO"
+        hello_message = msgspec.msgpack.decode(hello)
+        assert (hello_message["status"], hello_message["engine_count"]) == (
+            "HELLO",
+            expected_engines,
+        )
         init = wire.WireHandshakeInitMessage(
             addresses=wire.WireHandshakeAddresses(
                 inputs=[self.input_address], outputs=[self.output_address]
@@ -568,7 +591,12 @@ class _FakeSmg:
         )
         self.handshake.send_multipart([identity, wire.encode(init)])
         identity2, ready = self.handshake.recv_multipart()
-        assert identity2 == identity and msgspec.msgpack.decode(ready)["status"] == "READY"
+        ready_message = msgspec.msgpack.decode(ready)
+        assert identity2 == identity
+        assert (ready_message["status"], ready_message["engine_count"]) == (
+            "READY",
+            expected_engines,
+        )
         reg_identity, registration = self.input.recv_multipart()
         assert reg_identity == identity
         return identity, msgspec.msgpack.decode(registration)
@@ -591,7 +619,11 @@ def test_loopback_handshake_requests_outputs_and_rejections():
         smg = _FakeSmg(context, tmp)
         sender = wire.MsgpackSendSocket()
         ready = wire.WireEngineCoreReadyResponse(
-            max_model_len=4096, num_gpu_blocks=100, block_size=64, vllm_version="sglang-test"
+            max_model_len=4096,
+            num_gpu_blocks=100,
+            block_size=64,
+            vllm_version="sglang-test",
+            data_parallel_size=4,
         )
         result = {}
 
@@ -602,7 +634,7 @@ def test_loopback_handshake_requests_outputs_and_rejections():
 
         thread = threading.Thread(target=engine_side)
         thread.start()
-        identity, registration = smg.accept()
+        identity, registration = smg.accept(expected_engines=4)
         thread.join(timeout=10)
         assert identity == struct.pack("<H", 3)
         assert registration["max_model_len"] == 4096 and registration["block_size"] == 64

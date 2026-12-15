@@ -77,6 +77,33 @@ fn the_fixture_templates_compile_or_are_refused_as_pinned() {
 }
 
 #[test]
+fn a_compiled_table_keeps_the_tags_of_a_thought_the_request_does_not_separate() {
+    // Every field of this template has an open, so its table starts in a framing state, as a
+    // registry table of addressed messages does: a compiled table does not say it is one, and
+    // the thought stays in the content with the tags the model wrote.
+    let row = rows(&fixtures_dir())
+        .into_iter()
+        .find(|row| row.id == "hf-tests/qwen3_template");
+    let Some(Some(Ok(table))) = row.as_ref().map(compiled) else {
+        panic!("the template compiles");
+    };
+    let kept = table.format.without_reasoning();
+    let events = run(
+        &kept,
+        &Declared::default(),
+        "",
+        "<think>Hm.</think>",
+        &[],
+        &EngineFinish::Stop,
+    );
+    let said = Said::of(&events);
+    assert_eq!(
+        (said.content.as_str(), said.reasoning.concat().as_str()),
+        ("<think>Hm.</think>", "")
+    );
+}
+
+#[test]
 fn a_refusal_is_displayed_as_the_first_and_lists_every_construct() {
     let template = read_response_template(&json!({
         "start_anchor_pattern": "<a>\\s*",
@@ -137,7 +164,9 @@ fn each_construct_no_table_reads_is_refused_by_name() {
         ),
         (
             Construct::RepeatedTextField,
-            text(json!({"content": {"open": "<c>", "close": "</c>", "repeats": true, "join": ""}})),
+            text(json!({
+                "content": {"open": "<c>", "close": "</c>", "repeats": true, "join": "\n"}
+            })),
         ),
         (
             Construct::Default,
@@ -253,7 +282,7 @@ fn each_construct_no_table_reads_is_refused_by_name() {
             Construct::JsonEnvelope,
             call(json!({
                 "open": "<c>", "close": "</c>", "repeats": true, "content": "json",
-                "transform": {"function": "{content}"},
+                "content_args": {"allow_non_json": true}, "transform": {"function": "{content}"},
             })),
         ),
         (
@@ -1012,4 +1041,143 @@ fn compiled_calls_read_random_outputs_as_the_template_reader_does() {
         }
     }
     assert!(read > 3000, "{read} outputs read");
+}
+
+/// A template whose content repeats joined by nothing and whose calls are each one JSON object
+/// that names the call compiles, and its table reads a turn as the table written by hand for such
+/// a template reads it: behind a prompt that opens the thought, or closes it, or holds no turn,
+/// the thought, the content around the calls, and each call's name and arguments as the model
+/// wrote them, whole and cut anywhere in two.
+#[test]
+fn joined_content_and_calls_that_name_themselves_compile_and_read_a_turn() {
+    const OPEN: &str = "u<end>\n<turn><t>";
+    const CLOSED: &str = "u<end>\n<turn><t></t>";
+    const PARIS: &str = r#"<c>{"name": "get_weather", "arguments": {"city": "Paris"}}</c>"#;
+    const ROME: &str = r#"<c>{"name": "get_weather", "arguments": {"city": "Rome"}}</c>"#;
+    const BARE: &str = r#"<c>{"name": "get_time"}</c>"#;
+    const COMPACT: &str = r#"<c>{"name":"get_weather","arguments":{"city":"Paris"}}</c>"#;
+    // Other keys a call object can name itself by come first: the template reads its own.
+    const OTHER_KEYS: &str = r#"<c>{"tool_name": "get_time", "parameters": {"city": "Rome"}, "name": "get_weather", "arguments": {"city": "Paris"}}</c>"#;
+    // ... and behind the template's own keys.
+    const KEYS_FIRST: &str = r#"<c>{"name": "get_weather", "arguments": {"city": "Paris"}, "tool_name": "get_time", "parameters": {"city": "Rome"}}</c>"#;
+    // A key written twice: the first is read.
+    const NAME_TWICE: &str =
+        r#"<c>{"name": "get_weather", "name": "get_time", "arguments": {"city": "Paris"}}</c>"#;
+    let template = load_response_template(&json!({
+        "start_anchor": "<turn>",
+        "fields": {
+            "reasoning_content": {
+                "open": "<t>", "close": "</t>", "content_args": {"strip": false},
+            },
+            "tool_calls": {
+                "open": "<c>", "close": "</c>", "repeats": true, "content": "json",
+                "transform": {"type": "function", "function": "{content}"},
+            },
+            "content": {
+                "close": ["<end>", "<stop>"], "repeats": true, "join": "",
+                "content_args": {"strip": false},
+            },
+        },
+    }))
+    .unwrap();
+    let format = compile(&template, &["<stop>"])
+        .unwrap_or_else(|why| panic!("{why}"))
+        .format;
+    let paris = ("get_weather", r#"{"city": "Paris"}"#);
+    let rome = ("get_weather", r#"{"city": "Rome"}"#);
+    let compact = ("get_weather", r#"{"city":"Paris"}"#);
+    // The prompt and the output, then its thought, its content and its calls.
+    let rows = [
+        (
+            OPEN,
+            "I think.</t>The answer.".to_owned(),
+            "I think.",
+            "The answer.",
+            vec![],
+        ),
+        (OPEN, format!("t</t>{PARIS}"), "t", "", vec![paris]),
+        (OPEN, format!("t</t>{COMPACT}"), "t", "", vec![compact]),
+        (OPEN, format!("t</t>{OTHER_KEYS}"), "t", "", vec![paris]),
+        (OPEN, format!("t</t>{KEYS_FIRST}"), "t", "", vec![paris]),
+        (OPEN, format!("t</t>{NAME_TWICE}"), "t", "", vec![paris]),
+        (
+            OPEN,
+            format!("t</t>{PARIS}{ROME}"),
+            "t",
+            "",
+            vec![paris, rome],
+        ),
+        (
+            OPEN,
+            format!("t</t>{BARE}"),
+            "t",
+            "",
+            vec![("get_time", "{}")],
+        ),
+        (CLOSED, "The answer.".to_owned(), "", "The answer.", vec![]),
+        (
+            OPEN,
+            "</t>The answer.".to_owned(),
+            "",
+            "The answer.",
+            vec![],
+        ),
+        (
+            OPEN,
+            format!("t</t>{PARIS}After."),
+            "t",
+            "After.",
+            vec![paris],
+        ),
+        (
+            OPEN,
+            format!("t</t>Before.{PARIS}"),
+            "t",
+            "Before.",
+            vec![paris],
+        ),
+        (
+            "",
+            "t</t>The answer.".to_owned(),
+            "",
+            "t</t>The answer.",
+            vec![],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (prompt, output, thought, content, calls) in &rows {
+        for cut in 0..output.len() {
+            let cuts = if cut == 0 { vec![] } else { vec![cut] };
+            let events = run(
+                &format,
+                &Declared::default(),
+                prompt,
+                output,
+                &cuts,
+                &EngineFinish::Stop,
+            );
+            check_contract(output, output, &events);
+            let said = Said::of(&events);
+            let read: Vec<(&str, &str)> = said
+                .calls
+                .iter()
+                .map(|(index, _, name)| {
+                    let arguments = said
+                        .arguments
+                        .iter()
+                        .find(|(at, _)| at == index)
+                        .map_or("", |(_, json)| json.as_str());
+                    (name.as_str(), arguments)
+                })
+                .collect();
+            if said.reasoning.concat() != *thought || said.content != *content || read != *calls {
+                wrong.push(format!(
+                    "{output:?} cut at {cut}: {:?}, {:?}, {read:?}",
+                    said.reasoning, said.content
+                ));
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

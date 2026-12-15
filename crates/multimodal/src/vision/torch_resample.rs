@@ -87,7 +87,7 @@ impl Axis {
         let stride = kernel
             .taps
             .iter()
-            .map(Vec::len)
+            .map(<[i32]>::len)
             .max()
             .unwrap_or(0)
             .div_ceil(4)

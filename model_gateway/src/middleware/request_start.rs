@@ -1,122 +1,107 @@
-//! The request's entry stamp: the one clock read the edge takes when a
-//! request comes in, which the layers inside share instead of reading the
-//! clock again. The metrics layer, the outermost layer with a clock, takes
-//! it and runs the request inside its scope; the access log counts its
-//! latency from it and the in-flight guard ages the request from it. Each
-//! keeps a read of its own for a request that reaches it outside the scope
-//! (a bare stack in a test). The stamps inside the admission layers (the
-//! acceptance at tenant resolution, the request-body deadline) stay reads of
-//! their own: a wait for a permit sits between the edge and them.
+//! The HTTP metrics layer takes the outermost timestamp. Access log latency and in-flight age
+//! share that read and fall back to separate reads outside the scope. Tenant acceptance and the
+//! request-body deadline need their own timestamps because admission can involve a permit wait.
 //!
-//! The stamp is a task-local of the request ([`RequestStarted::sync_scope`]
-//! around the inner service's `call`, [`RequestStarted::scope`] around its
-//! future), not an entry on the request's extensions: an entry is a box per
-//! request and, at the edge's entry count, the map's growth too (the eighth
-//! entry rehashes the table into one twice the size), for one `Instant` the
-//! layers inside read once.
-//!
-//! The stamp is on the runtime's clock ([`clock_now`]): the wall clock in
-//! production, the paused clock of a test that advances time itself, which
-//! is also the clock the acceptance stamp is read on.
+//! Use [`RequestStarted::sync_scope`] for the inner service's `call` and [`RequestStarted::scope`]
+//! for its future. A task-local avoids boxing an extension per request and doubling the edge's
+//! extension table on its eighth entry.
 
-use std::{future::Future, time::Instant};
+use std::{
+    cell::Cell,
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use tokio::task::futures::TaskLocalFuture;
 
 tokio::task_local! {
-    /// The entry stamp of the request whose call or future runs.
-    static STARTED: RequestStarted;
+    /// The body reader updates the upload wait within the scope.
+    static STARTED: Cell<RequestStarted>;
 }
 
-/// When the request came in at the edge.
+/// Edge entry time and accumulated client upload wait.
 #[derive(Clone, Copy, Debug)]
-pub struct RequestStarted(Instant);
+pub struct RequestStarted {
+    at: Instant,
+    /// Nanoseconds save eight bytes over `Duration` in the stamp swapped on every poll.
+    upload_wait_nanos: u64,
+}
 
 impl RequestStarted {
-    /// A stamp taken now, on the runtime's clock.
     pub fn now() -> Self {
-        Self(clock_now())
+        Self::at(clock_now())
     }
 
-    /// A stamp taken at `at`.
     pub fn at(at: Instant) -> Self {
-        Self(at)
+        Self {
+            at,
+            upload_wait_nanos: 0,
+        }
     }
 
-    /// The instant the request came in.
     pub fn instant(self) -> Instant {
-        self.0
+        self.at
     }
 
-    /// Runs `f` as the request's: inside it, [`RequestStarted::current`]
-    /// reads this stamp. The edge calls the layers inside from its own
-    /// `call` under this, so they read the stamp in their `call`s.
+    /// Make this stamp available to [`Self::current`] during `f`.
     pub fn sync_scope<R>(self, f: impl FnOnce() -> R) -> R {
-        STARTED.sync_scope(self, f)
+        STARTED.sync_scope(Cell::new(self), f)
     }
 
-    /// Runs `future` as the request's: at every poll inside it,
-    /// [`RequestStarted::current`] reads this stamp.
-    pub fn scope<F: Future>(self, future: F) -> TaskLocalFuture<RequestStarted, F> {
-        STARTED.scope(self, future)
+    /// Make this stamp available to [`Self::current`] on each poll.
+    pub fn scope<F: Future>(self, future: F) -> TaskLocalFuture<Cell<RequestStarted>, F> {
+        STARTED.scope(Cell::new(self), future)
     }
 
-    /// The entry stamp of the request whose call or future runs, when the
-    /// edge put one on it.
+    /// Returns `None` outside the request scope.
     pub fn current() -> Option<Instant> {
-        STARTED.try_with(|started| started.0).ok()
+        STARTED.try_with(|started| started.get().at).ok()
+    }
+
+    /// Use [`Self::scope`] with this copy in a separate task to carry the upload wait too.
+    pub(crate) fn carried() -> Option<Self> {
+        STARTED.try_with(Cell::get).ok()
+    }
+
+    /// Add client wait when a body read ends. The body timeout layer, the earlier WASM hook and
+    /// multipart uploads (stall limits only) share this measure. A body ready in full needs no
+    /// clock read or update for upload wait. Calls outside a scope have no effect.
+    pub(crate) fn upload_waited(waited: Duration) {
+        let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+        STARTED
+            .try_with(|started| {
+                let stamp = started.get();
+                started.set(Self {
+                    upload_wait_nanos: stamp.upload_wait_nanos.saturating_add(nanos),
+                    ..stamp
+                });
+            })
+            .unwrap_or_default();
+    }
+
+    /// Pass dispatch wait measured from entry. A body that never waited leaves it unchanged.
+    pub(crate) fn less_upload_wait(self, wait: Duration) -> Duration {
+        match self.upload_wait_nanos {
+            0 => wait,
+            nanos => wait.saturating_sub(Duration::from_nanos(nanos)),
+        }
+    }
+
+    /// For tests that run a pipeline without a body reader.
+    #[cfg(test)]
+    pub(crate) fn with_upload_wait(self, waited: Duration) -> Self {
+        Self {
+            upload_wait_nanos: u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX),
+            ..self
+        }
     }
 }
 
-/// The runtime's clock: the wall clock in production, the paused clock of a
-/// test that advances time itself.
+/// Use the same runtime clock as acceptance, live in production and pausable in tests.
 pub fn clock_now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn outside_a_request_s_scope_there_is_no_stamp() {
-        assert!(RequestStarted::current().is_none());
-    }
-
-    #[tokio::test]
-    async fn inside_the_scope_the_stamp_is_the_instant_it_was_taken_at() {
-        let at = Instant::now() - Duration::from_secs(3);
-        let read = RequestStarted::at(at)
-            .scope(async { RequestStarted::current() })
-            .await;
-        assert_eq!(read, Some(at));
-        assert!(
-            RequestStarted::current().is_none(),
-            "the scope ends with the request's future"
-        );
-    }
-
-    #[test]
-    fn inside_the_sync_scope_the_stamp_is_read_from_a_call() {
-        let at = Instant::now() - Duration::from_secs(2);
-        let read = RequestStarted::at(at).sync_scope(RequestStarted::current);
-        assert_eq!(read, Some(at));
-        assert!(
-            RequestStarted::current().is_none(),
-            "the scope ends with the call"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_stamp_is_on_the_runtime_s_clock() {
-        let before = RequestStarted::now();
-        tokio::time::advance(Duration::from_secs(5)).await;
-        let after = RequestStarted::now();
-        assert_eq!(
-            after.instant().duration_since(before.instant()),
-            Duration::from_secs(5)
-        );
-    }
-}
+#[path = "../../tests/unit/middleware/request_start/tests.rs"]
+mod tests;

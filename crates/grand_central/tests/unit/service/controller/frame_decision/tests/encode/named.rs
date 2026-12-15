@@ -1,0 +1,890 @@
+//! Encode frames with `DecideRequest.named_worker` under encode and pair plans.
+//! See `engine/in_process/place/tests/encode/named.rs` for the in-process cases.
+
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
+
+use super::{
+    super::{
+        demanding, holder, pair::shadow_kinds, pairs_of, shed_of, staged, Shed, GATEWAY, OTHER,
+    },
+    decided_on, encode_frame, encoders_of, filed_encode, served_encode,
+};
+use crate::{
+    document::spec::{OverloadSpec, PolicySpec, ShadowSpec},
+    engine::{
+        decision::{Decision, PairSide, ShedReason, WIRES},
+        view::{Role, WireModes, WorkerId},
+        DemandFacts,
+    },
+    service::{
+        controller::{
+            decision_slots::tests::{
+                encode::{frame_of, member_facts, member_stating, Stated, ENCODED, PUSHING},
+                written_ready,
+            },
+            frame_decision::FrameBuffers,
+        },
+        proto,
+    },
+    stages::registry::StageRegistry,
+    store::{LeaseState, MemoryStore},
+    tracking::lease::Side,
+    worker_host::{Members, Objects},
+};
+
+/// The preset whose plain hash ring reads a worker number on its side.
+const RING: &str = "consistent_hashing";
+
+const MISSED: Shed = Some((ShedReason::NoEndpoints, "target-worker"));
+
+fn store_of(mut document: PolicySpec) -> Arc<MemoryStore> {
+    document.generation = 1;
+    let store = Arc::new(MemoryStore::new());
+    let applied = store.apply(staged(&document, &StageRegistry::builtin()));
+    applied.expect("above the unbound start");
+    store
+}
+
+/// A prefill or decode hash-ring preset supplies the view's target source.
+fn encode_plan_of(encode: &str, prefill: &str, decode: &str) -> PolicySpec {
+    let document = PolicySpec::epd_presets(encode, prefill, decode);
+    document.expect("presets of this build")
+}
+
+/// The encoder preset uses a seeded draw.
+fn store_under(prefill: &str, decode: &str) -> Arc<MemoryStore> {
+    store_of(encode_plan_of("random", prefill, decode))
+}
+
+pub(super) fn overload(objects: &Objects<Members>, name: &str) {
+    let object = objects
+        .registry()
+        .get_by_url(&format!("http://{name}:8000"));
+    object.expect("its object").set_overloaded(true);
+}
+
+/// Ready members dialable by every gateway. Returns IDs in input order and in
+/// the order of the role's `lent` list, which worker numbering follows.
+fn side<const N: usize>(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    role: Role,
+    names: [(&'static str, u32, bool, bool); N],
+) -> ([WorkerId; N], Vec<WorkerId>) {
+    let members = names.map(|(name, runtime, vision, pushes)| {
+        let stated = Stated {
+            pushes,
+            vision,
+            ..PUSHING
+        };
+        let facts = DemandFacts {
+            runtime,
+            ..DemandFacts::default()
+        };
+        let id = member_stating(store, objects, ENCODED, (name, role), stated, facts);
+        (name, id)
+    });
+    let generation = objects.registry().model_generation(ENCODED);
+    let generation = generation.expect("the model's members");
+    let lent = objects.lent(&generation, role);
+    let named = |url: &str| {
+        let member = |&&(name, _): &&(&str, WorkerId)| format!("http://{name}:8000") == url;
+        members.iter().find(member).expect("a member of the case").1
+    };
+    let order: Vec<WorkerId> = lent.workers.iter().map(|at| named(at.url())).collect();
+    assert_eq!(order.len(), N, "the list holds each member");
+    (members.map(|(_, id)| id), order)
+}
+
+/// A member with push support, no stated runtime and no vision.
+const fn plain(name: &'static str) -> (&'static str, u32, bool, bool) {
+    (name, 0, false, true)
+}
+
+/// Expected pairs when both sides read the number and every prefill can pair with every decode.
+fn numbered<'a>(
+    ahead: &'a [WorkerId],
+    behind: &'a [WorkerId],
+) -> impl Iterator<Item = (u32, (WorkerId, WorkerId))> + 'a {
+    (0..).zip(ahead.iter().copied().zip(behind.iter().copied()))
+}
+
+fn but(order: &[WorkerId], out: WorkerId) -> Vec<WorkerId> {
+    order.iter().copied().filter(|&id| id != out).collect()
+}
+
+fn naming(mut frame: proto::DecideRequest, number: u32) -> proto::DecideRequest {
+    frame.named_worker = Some(number);
+    frame
+}
+
+fn to_images(mut frame: proto::DecideRequest) -> proto::DecideRequest {
+    let items = frame.encode.as_mut().expect("an encode request's frame");
+    items.decode_images = true;
+    frame
+}
+
+fn beside_pixels(mut frame: proto::DecideRequest, video: bool) -> proto::DecideRequest {
+    let items = frame.encode.as_mut().expect("an encode request's frame");
+    items.references = true;
+    let facts = frame.facts.as_mut().expect("a frame's facts");
+    facts.media = Some(proto::MediaCounts {
+        images: u32::from(!video),
+        video: u32::from(video),
+        ..proto::MediaCounts::default()
+    });
+    frame
+}
+
+fn beside_audio(mut frame: proto::DecideRequest) -> proto::DecideRequest {
+    let items = frame.encode.as_mut().expect("an encode request's frame");
+    items.references = true;
+    let facts = frame.facts.as_mut().expect("a frame's facts");
+    facts.media = Some(proto::MediaCounts {
+        audio: 1,
+        ..proto::MediaCounts::default()
+    });
+    frame
+}
+
+type Named = (Vec<(WorkerId, WorkerId)>, Vec<WorkerId>);
+
+fn answered(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    frame: proto::DecideRequest,
+    now: Instant,
+) -> Result<Named, Shed> {
+    let (answer, placed) = served_encode(store, objects, frame, GATEWAY, now);
+    match answer.pick() {
+        Some(_) => Ok((pairs_of(&answer), encoders_of(placed.as_ref()))),
+        None => Err(shed_of(&answer)),
+    }
+}
+
+/// Returns the shed, its side and whether the trace names a profile.
+/// Sheds before the engine runs and engine declines for unbound models have no profile.
+fn shed_at(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    frame: proto::DecideRequest,
+    now: Instant,
+) -> (Shed, Option<PairSide>, bool) {
+    let (answer, placed) = served_encode(store, objects, frame, GATEWAY, now);
+    assert!(placed.is_none(), "a shed names no encoder: {answer:?}");
+    match &answer {
+        Decision::Shed(shed) => (
+            shed_of(&answer),
+            shed.side,
+            shed.trace.made_under().is_some(),
+        ),
+        other => panic!("a shed, not {other:?}"),
+    }
+}
+
+/// A push-capable encoder can place the shared item key and report one placement for both items.
+#[test]
+fn an_encode_requests_frame_that_names_its_worker_is_answered_that_worker_on_each_side() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let prefills = ["p0", "p1", "p2"].map(plain);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, prefills);
+    let decodes = ["d0", "d1", "d2"].map(plain);
+    let (_, behind) = side(&store, &objects, Role::Decode, decodes);
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let mut picks = BTreeSet::new();
+    // Without a routing key, unnamed frames use the ring's draw.
+    for n in 1..=8 {
+        let unnamed = answered(&store, &objects, encode_frame(n, 1), now);
+        let (pairs, encoders) = unnamed.expect("a frame that names no worker is picked");
+        assert_eq!(encoders, [e], "frame {n}: its item's encoder");
+        picks.extend(pairs.first().copied());
+        for (keys, encoders) in [(1, vec![e]), (0, Vec::new())] {
+            for (place, pair) in numbered(&ahead, &behind) {
+                let frame = naming(encode_frame(n, keys), place);
+                let held = Ok((vec![pair], encoders.clone()));
+                let answer = answered(&store, &objects, frame, now);
+                assert_eq!(answer, held, "frame {n}, {keys} keys, place {place}");
+            }
+        }
+    }
+    assert!(picks.len() > 1, "the unnamed frames' picks: {picks:?}");
+    for (place, pair) in numbered(&ahead, &behind) {
+        let mut frame = naming(encode_frame(9, 2), place);
+        let items = frame.encode.as_mut().expect("an encode request's frame");
+        items.one = Some(proto::Identity {
+            form: Some(proto::identity::Form::Hash(99)),
+        });
+        let (answer, placed) = served_encode(&store, &objects, frame, GATEWAY, now);
+        assert_eq!(pairs_of(&answer), [pair], "place {place}");
+        let placed = placed.expect("a pick says where its items go");
+        let as_one = (encoders_of(Some(&placed)), placed.one);
+        assert_eq!(as_one, (vec![e], true), "place {place}");
+    }
+}
+
+/// A miss on either named side sheds before the engine runs.
+#[test]
+fn an_encode_requests_number_that_reaches_no_worker_sheds_it_under_target_worker() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let prefills = ["p0", "p1", "p2"].map(plain);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, prefills);
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    for keys in [1, 0] {
+        let at = |number: u32| naming(encode_frame(9, keys), number);
+        let past = (MISSED, Some(PairSide::Prefill), false);
+        // The client sends `u32::MAX` for target text it cannot parse as a number.
+        for number in [3, 4, 1 << 20, u32::MAX] {
+            let shed = shed_at(&store, &objects, at(number), now);
+            assert_eq!(shed, past, "{keys} keys, {number}: past the prefills");
+        }
+        let unpaired = (MISSED, Some(PairSide::Decode), false);
+        let shed = shed_at(&store, &objects, at(2), now);
+        assert_eq!(shed, unpaired, "{keys} keys: no third partner");
+        for (number, pair) in numbered(&ahead, &behind) {
+            let pairs = answered(&store, &objects, at(number), now).map(|named| named.0);
+            assert_eq!(pairs, Ok(vec![pair]), "{keys} keys, {number}");
+        }
+    }
+}
+
+fn decodes_of(named: Result<Named, Shed>) -> Result<(Vec<WorkerId>, Vec<WorkerId>), Shed> {
+    named.map(|(pairs, encoders)| (pairs.iter().map(|pair| pair.1).collect(), encoders))
+}
+
+/// The decision picks the prefill and counts the number among the decodes it is lent; a number
+/// past them misses on the decode side.
+#[test]
+fn an_encode_requests_frame_named_on_its_decode_side_alone_goes_to_the_decode_it_names() {
+    let store = store_under("round_robin", RING);
+    let objects = holder(&store);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    for keys in [1, 0] {
+        let unnamed = answered(&store, &objects, encode_frame(5, keys), now);
+        assert!(unnamed.is_ok(), "{keys} keys: a frame that names none");
+    }
+    let missed = (MISSED, Some(PairSide::Decode));
+    for (keys, encoders) in [(1, vec![e]), (0, Vec::new())] {
+        let mut turns = BTreeSet::new();
+        for (number, decode) in (0..).zip(behind.iter().copied()) {
+            for _ in 0..4 {
+                let frame = naming(encode_frame(5, keys), number);
+                let answer = answered(&store, &objects, frame, now);
+                let (pairs, placed) = answer.expect("the decode at the number");
+                let decodes: Vec<WorkerId> = pairs.iter().map(|pair| pair.1).collect();
+                let held = (vec![decode], encoders.clone());
+                assert_eq!((decodes, placed), held, "{keys} keys, {number}");
+                turns.extend(pairs.iter().map(|pair| pair.0));
+            }
+        }
+        let both: BTreeSet<WorkerId> = ahead.iter().copied().collect();
+        assert_eq!(turns, both, "{keys} keys: the prefill takes its turns");
+        for number in [2, 7, u32::MAX] {
+            let past = shed_at(&store, &objects, naming(encode_frame(5, keys), number), now);
+            assert_eq!((past.0, past.1), missed, "{keys} keys, {number}: past");
+        }
+    }
+    // An explicit decode image requirement still invokes the encode pass with no key.
+    let laid = to_images(naming(encode_frame(5, 0), 0));
+    let shed = shed_at(&store, &objects, laid, now);
+    let unseen = Some((ShedReason::NoEndpoints, "decode-vision"));
+    assert_eq!((shed.0, shed.1), (unseen, None), "no decode takes images");
+    // References beside pixels also invoke the pass and prefer vision when available.
+    for video in [false, true] {
+        let laid = beside_pixels(naming(encode_frame(5, 0), 1), video);
+        let answer = decodes_of(answered(&store, &objects, laid, now));
+        let held = Ok((vec![behind[1]], Vec::new()));
+        assert_eq!(answer, held, "no key, references, a video: {video}");
+    }
+    // Audio alone with references follows the pair path.
+    let heard = beside_audio(naming(encode_frame(5, 0), 1));
+    let answer = decodes_of(answered(&store, &objects, heard, now));
+    let held = Ok((vec![behind[1]], Vec::new()));
+    assert_eq!(answer, held, "an audio: a pair's frame");
+}
+
+/// The encode pass's `places` shed for lent decodes becomes a decode-side `target-worker` miss.
+#[test]
+fn a_frames_named_decode_is_counted_among_the_decodes_its_encode_pass_admits() {
+    let store = store_under("round_robin", RING);
+    let objects = holder(&store);
+    side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let decodes = [
+        ("d0", 0, false, true),
+        ("d1", 0, true, true),
+        ("d2", 0, true, true),
+    ];
+    let ([blind, _, _], order) = side(&store, &objects, Role::Decode, decodes);
+    let seen = but(&order, blind);
+    let sees = Stated {
+        vision: true,
+        ..PUSHING
+    };
+    let mut facts = member_facts(ENCODED, ("e0", Role::Encode), sees, DemandFacts::default());
+    facts.encode.references = true;
+    let e = written_ready(&store, &objects, facts);
+    let now = Instant::now();
+    type Ask = fn(proto::DecideRequest) -> proto::DecideRequest;
+    let asks: [(&str, Ask, bool); 3] = [
+        ("an item", |frame| frame, false),
+        ("its decode held to images", to_images, true),
+        (
+            "references beside an image",
+            |frame| beside_pixels(frame, false),
+            true,
+        ),
+    ];
+    let missed = (MISSED, Some(PairSide::Decode));
+    for (what, ask, images) in asks {
+        let counted = if images { &seen } else { &order };
+        for (number, decode) in (0..).zip(counted.iter().copied()) {
+            let frame = ask(naming(encode_frame(6, 1), number));
+            let answer = decodes_of(answered(&store, &objects, frame, now));
+            assert_eq!(answer, Ok((vec![decode], vec![e])), "{what}: {number}");
+        }
+        let past = u32::try_from(counted.len()).expect("three decodes");
+        let shed = shed_at(&store, &objects, ask(naming(encode_frame(6, 1), past)), now);
+        assert_eq!((shed.0, shed.1), missed, "{what}: {past} is past them");
+    }
+    for name in ["d1", "d2"] {
+        overload(&objects, name);
+    }
+    for (what, ask, images) in asks {
+        for number in [0, 1, 2] {
+            let frame = ask(naming(encode_frame(6, 1), number));
+            if images || number > 0 {
+                let shed = shed_at(&store, &objects, frame, now);
+                assert_eq!((shed.0, shed.1), missed, "{what}: {number}, one lent");
+            } else {
+                let answer = decodes_of(answered(&store, &objects, frame, now));
+                assert_eq!(answer, Ok((vec![blind], vec![e])), "{what}: the one lent");
+            }
+        }
+    }
+}
+
+/// The gateway's sole reachable prefill opens the pair even though no encoder serves it.
+#[test]
+fn a_refusal_of_the_prefills_places_stands_for_a_frame_named_on_its_decode_alone() {
+    let store = store_under("round_robin", RING);
+    let objects = holder(&store);
+    let theirs = Stated {
+        only: Some(OTHER),
+        ..PUSHING
+    };
+    let none = DemandFacts::default;
+    member_stating(
+        &store,
+        &objects,
+        ENCODED,
+        ("p0", Role::Prefill),
+        theirs,
+        none(),
+    );
+    let unserved = Stated {
+        pushes: false,
+        ..PUSHING
+    };
+    member_stating(
+        &store,
+        &objects,
+        ENCODED,
+        ("p1", Role::Prefill),
+        unserved,
+        none(),
+    );
+    side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let held_off = (Some((ShedReason::NoEndpoints, "places")), None);
+    let unnamed = shed_at(&store, &objects, encode_frame(7, 1), now);
+    assert_eq!((unnamed.0, unnamed.1), held_off, "names no worker");
+    for number in [0, 1, 7] {
+        let frame = naming(encode_frame(7, 1), number);
+        let shed = shed_at(&store, &objects, frame, now);
+        assert_eq!(shed, unnamed, "{number}: as with no worker named");
+    }
+}
+
+/// The round-robin profile ignores load here and can still pick when no prefill opens the pair.
+#[test]
+fn where_no_prefill_opens_the_pair_a_frames_decode_number_is_not_read() {
+    let store = store_under("round_robin", RING);
+    let objects = holder(&store);
+    side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let past = shed_at(&store, &objects, naming(encode_frame(8, 1), 7), now);
+    let missed = (MISSED, Some(PairSide::Decode));
+    assert_eq!((past.0, past.1), missed, "while a prefill opens the pair");
+    for name in ["p0", "p1"] {
+        overload(&objects, name);
+    }
+    for number in [0, 1, 7, u32::MAX] {
+        let frame = naming(encode_frame(8, 1), number);
+        let answer = answered(&store, &objects, frame, now);
+        let (pairs, encoders) = answer.expect("decided as a frame that names none");
+        assert_eq!((pairs.is_empty(), encoders), (false, vec![e]), "{number}");
+    }
+}
+
+#[test]
+fn an_encode_requests_frame_named_on_its_prefill_side_alone_is_held_to_that_prefill() {
+    let store = store_under(RING, "round_robin");
+    let objects = holder(&store);
+    let prefills = ["p0", "p1", "p2"].map(plain);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, prefills);
+    side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let (mut picks, mut decodes) = (BTreeSet::new(), BTreeSet::new());
+    for n in 1..=8 {
+        let unnamed = answered(&store, &objects, encode_frame(n, 1), now);
+        let (pairs, _) = unnamed.expect("a frame that names no worker is picked");
+        picks.extend(pairs.first().map(|pair| pair.0));
+        for (number, prefill) in (0..).zip(ahead.iter().copied()) {
+            let frame = naming(encode_frame(n, 1), number);
+            let answer = answered(&store, &objects, frame, now);
+            let (pairs, encoders) = answer.expect("held to its prefill");
+            let held = !pairs.is_empty() && pairs.iter().all(|pair| pair.0 == prefill);
+            assert!(held, "frame {n}, {number}: {pairs:?}");
+            assert_eq!(encoders, [e], "frame {n}, {number}");
+            decodes.extend(pairs.iter().map(|pair| pair.1));
+        }
+    }
+    assert!(picks.len() > 1, "the unnamed frames' picks: {picks:?}");
+    assert_eq!(decodes.len(), 2, "the number holds no decode: {decodes:?}");
+    let past = shed_at(&store, &objects, naming(encode_frame(1, 1), 3), now);
+    let missed = (MISSED, Some(PairSide::Prefill), false);
+    assert_eq!(past, missed, "past the prefills");
+}
+
+/// The number names no encoder, so the encoders' shed stands as for a frame that names none; a
+/// number past the prefills misses ahead of the decision.
+#[test]
+fn what_a_named_encode_requests_frame_is_answered_for_its_encoders_stands() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let now = Instant::now();
+    let lacking = (Some((ShedReason::NoEndpoints, "encoders")), None, true);
+    let unnamed = shed_at(&store, &objects, encode_frame(3, 1), now);
+    assert_eq!(unnamed, lacking, "names no worker");
+    for (number, pair) in numbered(&ahead, &behind) {
+        let frame = naming(encode_frame(3, 1), number);
+        let shed = shed_at(&store, &objects, frame, now);
+        assert_eq!(shed, lacking, "{number}: as with no worker named");
+        let frame = naming(encode_frame(3, 0), number);
+        let held = Ok((vec![pair], Vec::new()));
+        assert_eq!(answered(&store, &objects, frame, now), held, "{number}");
+    }
+    let past = shed_at(&store, &objects, naming(encode_frame(3, 1), 2), now);
+    let first = (MISSED, Some(PairSide::Prefill), false);
+    assert_eq!(past, first, "a miss is said ahead of the decision");
+
+    let mut document = encode_plan_of("power_of_two", RING, RING);
+    for binding in &mut document.bindings {
+        binding.overload = Some(OverloadSpec {
+            shed_when_all_vetoed: true,
+            ..OverloadSpec::default()
+        });
+    }
+    let store = store_of(document);
+    let objects = holder(&store);
+    side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    side(&store, &objects, Role::Encode, [plain("e0")]);
+    overload(&objects, "e0");
+    let unnamed = shed_at(&store, &objects, encode_frame(3, 1), now);
+    let reason = unnamed.0.map(|shed| shed.0);
+    assert_eq!((reason, unnamed.1), (Some(ShedReason::Saturated), None));
+    for number in [0, 1] {
+        let frame = naming(encode_frame(3, 1), number);
+        let shed = shed_at(&store, &objects, frame, now);
+        assert_eq!(shed, unnamed, "{number}: as with no worker named");
+    }
+    let past = shed_at(&store, &objects, naming(encode_frame(3, 1), 2), now);
+    assert_eq!(past, first, "saturated encoders: a miss is said first");
+}
+
+/// A pair decision leaves item placement untouched, so the shared buffer must be cleared first.
+#[test]
+fn a_named_frame_with_no_key_carries_no_item_of_its_threads_earlier_frame() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let mut frames = FrameBuffers::default();
+    let mut asked = |frame| decided_on(&mut frames, &store, &objects, frame, (GATEWAY, now));
+    let (answer, placed) = asked(naming(encode_frame(6, 2), 0));
+    assert_eq!(pairs_of(&answer), [(ahead[0], behind[0])]);
+    assert_eq!(encoders_of(placed.as_ref()), [e, e], "an encoder a key");
+    let (answer, placed) = asked(naming(encode_frame(7, 0), 1));
+    assert_eq!(pairs_of(&answer), [(ahead[1], behind[1])]);
+    let named = placed.map(|placed| placed.encoders.len());
+    assert_eq!(named, Some(0), "no encoder of the first frame's");
+    let mut grouped = naming(encode_frame(8, 2), 0);
+    let items = grouped.encode.as_mut().expect("an encode request's frame");
+    items.one = Some(proto::Identity {
+        form: Some(proto::identity::Form::Hash(99)),
+    });
+    let (_, placed) = asked(grouped);
+    let placed = placed.expect("a pick says where its items go");
+    assert_eq!((encoders_of(Some(&placed)), placed.one), (vec![e], true));
+    let (answer, placed) = asked(naming(encode_frame(9, 0), 1));
+    assert_eq!(pairs_of(&answer), [(ahead[1], behind[1])]);
+    let named = placed.map(|placed| (placed.encoders.len(), placed.one));
+    assert_eq!(named, Some((0, false)), "nothing of the pick placed as one");
+    let (_, placed) = asked(naming(encode_frame(10, 1), 0));
+    assert_eq!(encoders_of(placed.as_ref()), [e], "one key, one encoder");
+    let (answer, placed) = asked(naming(encode_frame(11, 0), 1));
+    assert_eq!(pairs_of(&answer), [(ahead[1], behind[1])]);
+    let named = placed.map(|placed| (placed.encoders.len(), placed.one));
+    assert_eq!(named, Some((0, false)), "nothing of the pick with one key");
+}
+
+/// The pair-only binding declines the encode path, which an unnamed frame takes even with no keys.
+#[test]
+fn a_named_frame_the_pass_is_not_laid_for_is_its_pairs_under_a_plan_with_no_encode_side() {
+    let document = PolicySpec::pair_presets(RING, RING);
+    let store = store_of(document.expect("presets of this build"));
+    let objects = holder(&store);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let declined = (Some((ShedReason::PolicyDeclined, "binding")), None);
+    let at = |keys: u64, number: Option<u32>| {
+        let frame = encode_frame(2, keys);
+        match number {
+            Some(number) => naming(frame, number),
+            None => frame,
+        }
+    };
+    let shed = |frame: proto::DecideRequest| {
+        let (shed, side, _) = shed_at(&store, &objects, frame, now);
+        (shed, side)
+    };
+    assert_eq!(shed(at(0, None)), declined, "no key, no number");
+    for (number, pair) in numbered(&ahead, &behind) {
+        let held = Ok((vec![pair], Vec::new()));
+        let answer = answered(&store, &objects, at(0, Some(number)), now);
+        assert_eq!(answer, held, "no key, {number}");
+        assert_eq!(shed(at(1, Some(number))), declined, "a key, {number}");
+    }
+    let past = (MISSED, Some(PairSide::Prefill));
+    for keys in [0, 1] {
+        let missed = shed(at(keys, Some(2)));
+        assert_eq!(missed, past, "{keys} keys: past the prefills");
+    }
+}
+
+/// For a keyed vision request, a `places` shed can come from the gateway's encoder reach.
+#[test]
+fn the_encoders_a_gateway_may_take_hold_beside_a_named_pair() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let encoder = |name: &str, stated: Stated| {
+        let none = DemandFacts::default();
+        member_stating(
+            &store,
+            &objects,
+            ENCODED,
+            (name, Role::Encode),
+            stated,
+            none,
+        )
+    };
+    let seeing = Stated {
+        only: Some(OTHER),
+        vision: true,
+        ..PUSHING
+    };
+    let theirs = encoder("e0", seeing);
+    encoder("e1", PUSHING);
+    let now = Instant::now();
+    let vision = proto::Demands {
+        vision: true,
+        ..proto::Demands::default()
+    };
+    let held_off = (Some((ShedReason::NoEndpoints, "places")), None, true);
+    let unnamed = demanding(encode_frame(5, 1), vision);
+    let unnamed = shed_at(&store, &objects, unnamed, now);
+    assert_eq!(unnamed, held_off, "names no worker");
+    for (number, pair) in numbered(&ahead, &behind) {
+        let frame = demanding(naming(encode_frame(5, 1), number), vision);
+        let shed = shed_at(&store, &objects, frame.clone(), now);
+        assert_eq!(shed, held_off, "{number}: as with no worker named");
+        let (answer, placed) = served_encode(&store, &objects, frame, OTHER, now);
+        let named = (pairs_of(&answer), encoders_of(placed.as_ref()));
+        assert_eq!(named, (vec![pair], vec![theirs]), "{number}: theirs");
+    }
+}
+
+/// Numbering can pin a prefill before the encode pass finds it has no compatible encoder.
+#[test]
+fn a_number_that_reaches_a_prefill_no_encoder_serves_sheds_its_frame_under_target_worker() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let prefills = [plain("p0"), ("p1", 0, false, false), plain("p2")];
+    let ([_, unserved, _], ahead) = side(&store, &objects, Role::Prefill, prefills);
+    let decodes = ["d0", "d1", "d2"].map(plain);
+    let (_, behind) = side(&store, &objects, Role::Decode, decodes);
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    for (number, pair) in numbered(&ahead, &behind) {
+        let frame = naming(encode_frame(4, 1), number);
+        if pair.0 == unserved {
+            let shed = shed_at(&store, &objects, frame, now);
+            assert_eq!(shed, (MISSED, None, true), "{number}: its pair or none");
+        } else {
+            let held = Ok((vec![pair], vec![e]));
+            assert_eq!(answered(&store, &objects, frame, now), held, "{number}");
+        }
+    }
+}
+
+/// Where no prefill is counted, the frame is decided as if it named no worker.
+#[test]
+fn where_no_prefill_is_counted_an_encode_requests_frame_leaves_its_hold() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    for (number, pair) in numbered(&ahead, &behind) {
+        let frame = naming(encode_frame(1, 1), number);
+        let held = Ok((vec![pair], vec![e]));
+        assert_eq!(answered(&store, &objects, frame, now), held, "{number}");
+    }
+    for name in ["p0", "p1"] {
+        overload(&objects, name);
+    }
+    for n in 1..=6 {
+        let unnamed = answered(&store, &objects, encode_frame(n, 1), now);
+        let (pairs, encoders) = unnamed.clone().expect("a frame that names none is picked");
+        assert_eq!((pairs.is_empty(), encoders), (false, vec![e]), "frame {n}");
+        for number in [0, 1, 7, u32::MAX] {
+            let frame = naming(encode_frame(n, 1), number);
+            let answer = answered(&store, &objects, frame, now);
+            assert_eq!(answer, unnamed, "frame {n}, {number}");
+        }
+    }
+}
+
+/// A frame can carry a number from a spec other than the one deciding it.
+#[test]
+fn an_encode_requests_number_is_not_read_under_a_view_that_names_no_target_source() {
+    let mut document = encode_plan_of("random", RING, RING);
+    let block = document.view.routing_key.as_mut();
+    let block = block.expect("the ring's block of sources");
+    block.sources.retain(|source| !source.target);
+    let store = store_of(document);
+    let objects = holder(&store);
+    let prefills = ["p0", "p1", "p2"].map(plain);
+    side(&store, &objects, Role::Prefill, prefills);
+    let decodes = ["d0", "d1", "d2"].map(plain);
+    side(&store, &objects, Role::Decode, decodes);
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let mut picks = BTreeSet::new();
+    for n in 1..=8 {
+        let unnamed = answered(&store, &objects, encode_frame(n, 1), now);
+        let picked = unnamed.clone().expect("a frame that names none is picked");
+        assert_eq!(picked.1, [e], "frame {n}: its item's encoder");
+        picks.extend(picked.0.first().copied());
+        for number in [0, 1, 2, 3, u32::MAX] {
+            let frame = naming(encode_frame(n, 1), number);
+            let answer = answered(&store, &objects, frame, now);
+            assert_eq!(answer, unnamed, "frame {n}, {number}");
+        }
+    }
+    assert!(picks.len() > 1, "the unnamed frames' picks: {picks:?}");
+}
+
+/// A keyed frame leaves the media part of its hard demands to its encoders.
+#[test]
+fn an_encode_requests_numbers_count_among_the_workers_that_meet_its_pairs_part_of_a_demand() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let prefills = [
+        ("p0", 2, false, true),
+        ("p1", 2, true, true),
+        ("p2", 1, true, true),
+    ];
+    let ([blind_ahead, both_ahead, off_ahead], ahead) =
+        side(&store, &objects, Role::Prefill, prefills);
+    let decodes = [
+        ("d0", 2, false, true),
+        ("d1", 2, true, true),
+        ("d2", 1, true, true),
+    ];
+    let ([blind_behind, both_behind, off_behind], behind) =
+        side(&store, &objects, Role::Decode, decodes);
+    let ([e], _) = side(&store, &objects, Role::Encode, [("e0", 2, true, true)]);
+    let now = Instant::now();
+    let at = |number: u32, demands: proto::Demands, keys: u64| {
+        let frame = demanding(naming(encode_frame(1, keys), number), demands);
+        answered(&store, &objects, frame, now)
+    };
+    let media = proto::Demands {
+        vision: true,
+        ..proto::Demands::default()
+    };
+    let wire = proto::Demands {
+        runtime: 2,
+        ..media
+    };
+
+    for (number, pair) in numbered(&ahead, &behind) {
+        let held = Ok((vec![pair], vec![e]));
+        assert_eq!(at(number, media, 1), held, "images, {number}");
+    }
+    let (on_ahead, on_behind) = (but(&ahead, off_ahead), but(&behind, off_behind));
+    for (number, pair) in numbered(&on_ahead, &on_behind) {
+        let held = Ok((vec![pair], vec![e]));
+        assert_eq!(at(number, wire, 1), held, "the runtime 2, {number}");
+    }
+    assert_eq!(at(2, wire, 1), Err(MISSED), "two a side on the runtime");
+
+    // With no key, the pair meets the whole demand.
+    let (seeing_ahead, seeing_behind) = (but(&ahead, blind_ahead), but(&behind, blind_behind));
+    for (number, pair) in numbered(&seeing_ahead, &seeing_behind) {
+        let held = Ok((vec![pair], Vec::new()));
+        assert_eq!(at(number, media, 0), held, "images, no key, {number}");
+    }
+    assert_eq!(at(2, media, 0), Err(MISSED), "two a side take images");
+    let one = Ok((vec![(both_ahead, both_behind)], Vec::new()));
+    assert_eq!(at(0, wire, 0), one, "the one that meets both");
+    assert_eq!(at(1, wire, 0), Err(MISSED), "one a side meets both");
+
+    // A keyless frame requiring decode vision still takes the encode path with the whole demand.
+    let held = |number: u32| {
+        let frame = to_images(naming(encode_frame(1, 0), number));
+        answered(&store, &objects, demanding(frame, media), now)
+    };
+    for (number, pair) in numbered(&seeing_ahead, &seeing_behind) {
+        let named = Ok((vec![pair], Vec::new()));
+        assert_eq!(held(number), named, "a decode held to images, {number}");
+    }
+    assert_eq!(held(2), Err(MISSED), "two a side take images");
+}
+
+/// The controller files a later named decode as chosen. In-process placement books it with prefill.
+#[test]
+fn a_named_frame_that_states_its_later_decode_has_the_decode_at_its_number_chosen() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    for (n, (number, (p, d))) in (4..).zip(numbered(&ahead, &behind)) {
+        let mut frame = naming(encode_frame(n, 1), number);
+        frame.decode_later = true;
+        let (encoders, prefill, decode) = filed_encode(&store, &objects, frame, now);
+        assert_eq!(encoders, [e], "{number}");
+        let filed = (prefill.side, prefill.booked);
+        assert_eq!(filed, (Side::Prefill, p), "{number}");
+        assert_eq!(decode, None, "{number}: the decode comes later");
+        let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
+        let chosen = sides.decode.map(|side| (side.state, side.target));
+        assert_eq!(chosen, Some((LeaseState::Chosen, d)), "{number}");
+    }
+    // References beside an image invoke the pass, which declines a later decode held to images.
+    let seen = |frame: proto::DecideRequest| {
+        let mut frame = beside_pixels(frame, false);
+        frame.decode_later = true;
+        let (shed, side, _) = shed_at(&store, &objects, frame, now);
+        (shed, side)
+    };
+    let declined = (Some((ShedReason::PolicyDeclined, "decode-later")), None);
+    assert_eq!(
+        seen(naming(encode_frame(9, 0), 0)),
+        declined,
+        "a number that reaches a pair"
+    );
+    assert_eq!(seen(encode_frame(10, 0)), declined, "no number");
+}
+
+/// Encoder wire reach is checked before target counting only for a frame with a key.
+#[test]
+fn a_gateways_reach_is_answered_ahead_of_a_named_frames_number() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let both = Stated {
+        wires: WireModes::HTTP.union(WireModes::GRPC),
+        ..PUSHING
+    };
+    let member = |name: &str, role: Role, stated: Stated| {
+        let none = DemandFacts::default();
+        member_stating(&store, &objects, ENCODED, (name, role), stated, none)
+    };
+    let p = member("p0", Role::Prefill, both);
+    let d = member("d0", Role::Decode, both);
+    member("e0", Role::Encode, PUSHING);
+    let now = Instant::now();
+    let at = |keys: u64, number: u32| {
+        let frame = frame_of(ENCODED, 1, keys, WireModes::GRPC, None);
+        naming(frame, number)
+    };
+    let by_wires = (Some((ShedReason::NoEndpoints, WIRES)), None, false);
+    for number in [0, 7] {
+        let shed = shed_at(&store, &objects, at(1, number), now);
+        assert_eq!(shed, by_wires, "a key, {number}: the encoders' wire");
+    }
+    let held = Ok((vec![(p, d)], Vec::new()));
+    assert_eq!(answered(&store, &objects, at(0, 0), now), held, "no key");
+    let past = shed_at(&store, &objects, at(0, 7), now);
+    let missed = (MISSED, Some(PairSide::Prefill), false);
+    assert_eq!(past, missed, "no key: past the prefills");
+}
+
+fn shadowed_under(prefill: &str, decode: &str) -> PolicySpec {
+    let mut document = encode_plan_of("random", prefill, decode);
+    let next = PolicySpec::preset("random").expect("a preset of this build");
+    let next = next.profiles.into_values().next();
+    let next = next.expect("the preset's profile");
+    document.profiles.insert("next".into(), next);
+    let sides = ["prefill", "decode"].map(|side| (side.to_owned(), "next".to_owned()));
+    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into_iter().collect()));
+    document
+}
+
+/// Filing counts both side shadows when the number is ignored and on the encode and pair paths.
+#[test]
+fn a_served_encode_request_that_names_its_worker_has_its_side_shadows_counted_too() {
+    for (live, keys) in [
+        (["random", "random"], 1),
+        ([RING, RING], 1),
+        ([RING, RING], 0),
+    ] {
+        let store = store_of(shadowed_under(live[0], live[1]));
+        let objects = holder(&store);
+        let ([p], _) = side(&store, &objects, Role::Prefill, [plain("p0")]);
+        let ([d], _) = side(&store, &objects, Role::Decode, [plain("d0")]);
+        side(&store, &objects, Role::Encode, [plain("e0")]);
+        MemoryStore::set_term(&store, 1);
+        let frame = naming(encode_frame(1, keys), 0);
+        let (_, prefill, decode) = filed_encode(&store, &objects, frame, Instant::now());
+        let filed = (prefill.booked, decode.map(|decode| decode.booked));
+        assert_eq!(filed, (p, Some(d)), "{live:?}, {keys} keys");
+        let counted = [[1, 0, 0, 0], [1, 0, 0, 0], [0; 4]];
+        assert_eq!(shadow_kinds(&store), counted, "{live:?}, {keys} keys");
+    }
+}

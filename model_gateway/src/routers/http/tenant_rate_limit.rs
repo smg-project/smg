@@ -15,12 +15,14 @@
 //! streamed success is not parsed and keeps its estimate, as do a buffered
 //! success whose usage cannot be read and every failure.
 
+use std::{borrow::Cow, fmt};
+
 use axum::{
     body::{to_bytes, Body},
     response::Response,
 };
 use openai_protocol::{
-    chat::{ChatCompletionRequest, ChatMessage},
+    chat::{ChatCompletionRequest, ChatMessage, MessageContent},
     classify::ClassifyRequest,
     common::{GenerationRequest, InputIds},
     completion::{CompletionPrompt, CompletionRequest},
@@ -39,9 +41,13 @@ use openai_protocol::{
     },
     systemone::SystemOneRequest,
 };
-use serde::Deserialize;
-use serde_json::{value::RawValue, Value};
+use serde::{
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+    Deserializer,
+};
+use serde_json::Value;
 
+use super::usage::{body_usage, generate_counts, Count, GenerateCounts, UsageCounts};
 #[cfg(test)]
 use crate::routers::common::request_lease::test_probe::DropProbeRequest;
 use crate::{
@@ -93,6 +99,32 @@ pub(crate) trait TenantCharge: GenerationRequest {
 /// deprecated function call, by the words of their JSON. A call's name is not
 /// counted.
 impl TenantCharge for ChatCompletionRequest {
+    /// The routing text of a request with a part that is no text carries
+    /// that part's marker, which is no word of the prompt: such a request
+    /// is counted from its body.
+    fn estimated_input_tokens(&self, routing_text: Option<&str>) -> u32 {
+        let unmarked = routing_text.filter(|_| {
+            self.messages.iter().all(|message| {
+                let content = match message {
+                    ChatMessage::System { content, .. }
+                    | ChatMessage::User { content, .. }
+                    | ChatMessage::Tool { content, .. }
+                    | ChatMessage::Developer { content, .. }
+                    | ChatMessage::Root { content, .. } => Some(content),
+                    ChatMessage::Assistant { content, .. } => content.as_ref(),
+                    ChatMessage::Function { .. } => None,
+                };
+                match content {
+                    Some(MessageContent::Parts(parts)) => {
+                        parts.iter().all(|part| part.text().is_some())
+                    }
+                    _ => true,
+                }
+            })
+        });
+        tokens_for_words(routed_words(self, unmarked) + self.unrouted_words())
+    }
+
     fn unrouted_words(&self) -> usize {
         self.messages
             .iter()
@@ -312,14 +344,154 @@ fn json_words(value: &Value) -> usize {
 /// and as an object-form `arguments` is kept) is one word of text. Arguments
 /// that do not parse, as a call cut off mid-way leaves them, count the runs
 /// between spaces and JSON punctuation, so a cut-off compact object still
-/// counts its keys and values.
+/// counts its keys and values. Arguments that reach [`DEPTH_LIMIT`] nested
+/// arrays and objects also count their runs.
 fn argument_words(arguments: &str) -> usize {
-    match serde_json::from_str::<Value>(arguments) {
-        Ok(value) => json_words(&value),
-        Err(_) => arguments
+    json_text_words(arguments).unwrap_or_else(|_| {
+        arguments
             .split(|c: char| c.is_whitespace() || "{}[]:,\"".contains(c))
             .filter(|word| !word.is_empty())
-            .count(),
+            .count()
+    })
+}
+
+/// Count the words in literal JSON keys and values without building a tree.
+/// The reader borrows strings and keys that contain no escapes.
+fn json_text_words(text: &str) -> serde_json::Result<usize> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let words = JsonWords {
+        keys: &mut Vec::new(),
+        depth: 0,
+    }
+    .deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(words)
+}
+
+/// The 128th nested array or object exceeds the JSON reader's depth limit.
+const DEPTH_LIMIT: usize = 128;
+
+/// The words of the value the parser reads next. `keys` holds the keys of
+/// the objects the parser is inside, each with the words of its value, the
+/// innermost object's last. `depth` counts the arrays and objects around the value.
+struct JsonWords<'a, 'de> {
+    keys: &'a mut Vec<(Cow<'de, str>, usize)>,
+    depth: usize,
+}
+
+impl JsonWords<'_, '_> {
+    /// The depth of the values of the array or object the parser enters, or
+    /// an error where that array or object would be the parser's limit.
+    fn inner_depth<E: de::Error>(&self) -> Result<usize, E> {
+        let depth = self.depth + 1;
+        if depth < DEPTH_LIMIT {
+            Ok(depth)
+        } else {
+            Err(E::custom("recursion limit exceeded"))
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for JsonWords<'_, 'de> {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonWords<'_, 'de> {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<usize, E> {
+        Ok(1)
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<usize, E> {
+        Ok(word_count(text))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<usize, A::Error> {
+        let depth = self.inner_depth()?;
+        let mut words = 0;
+        while let Some(item) = items.next_element_seed(JsonWords {
+            keys: &mut *self.keys,
+            depth,
+        })? {
+            words += item;
+        }
+        Ok(words)
+    }
+
+    /// A key the object repeats counts once, with its last value, as a
+    /// parsed map keeps it.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+        let depth = self.inner_depth()?;
+        let start = self.keys.len();
+        while let Some(key) = map.next_key_seed(Key)? {
+            let words = map.next_value_seed(JsonWords {
+                keys: &mut *self.keys,
+                depth,
+            })?;
+            self.keys.push((key, words));
+        }
+        let fields = &mut self.keys[start..];
+        // A stable sort: of a repeated key, the last value stays last.
+        fields.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let words = fields
+            .chunk_by(|(a, _), (b, _)| a == b)
+            .filter_map(<[_]>::last)
+            .map(|(key, words)| word_count(key) + words)
+            .sum();
+        self.keys.truncate(start);
+        Ok(words)
+    }
+}
+
+/// An object's key, lent by the text where it holds no escape.
+struct Key;
+
+impl<'de> DeserializeSeed<'de> for Key {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Key {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an object key")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(key))
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(key.to_owned()))
     }
 }
 
@@ -348,7 +520,7 @@ pub(crate) struct TenantReservation {
 pub(crate) struct TenantEstimate<'a> {
     manager: &'a RateLimitManager,
     tenant_meta: &'a TenantRequestMeta,
-    estimated_input_tokens: u32,
+    pub(crate) estimated_input_tokens: u32,
     samples_per_prompt: u32,
 }
 
@@ -485,38 +657,26 @@ fn hold_in_body(response: Response, attachment: ReservationAttachment) -> Respon
 /// reports none of these whole. Which of the input the engine served from
 /// its cache is not recorded; which of the output it counted as reasoning
 /// is recorded on `/v1/interactions` only.
-fn usage_from_body(route: &str, samples_per_prompt: u32, body: &[u8]) -> Option<UsageSettlement> {
+pub(crate) fn usage_from_body(
+    route: &str,
+    samples_per_prompt: u32,
+    body: &[u8],
+) -> Option<UsageSettlement> {
     if route == "/generate" {
-        let value: Value = serde_json::from_slice(body).ok()?;
-        return generate_usage(&value, samples_per_prompt);
+        return generate_usage(generate_counts(body)?, samples_per_prompt);
     }
-    // The answer's `usage` object alone is read into a value; the rest of
+    // The counts of the answer's `usage` object alone are read; the rest of
     // the document (the choices, the text) is scanned past, not built.
-    #[derive(Deserialize)]
-    struct UsageOnly<'a> {
-        #[serde(borrow)]
-        usage: Option<&'a RawValue>,
-    }
-    let usage: Value = serde_json::from_str(
-        serde_json::from_slice::<UsageOnly<'_>>(body)
-            .ok()?
-            .usage?
-            .get(),
-    )
-    .ok()?;
-    let usage = &usage;
+    let usage = &body_usage(body)?;
     let (input, output) = match route {
         "/v1/embeddings" | "/v1/classify" => (
-            as_u32(usage.get("prompt_tokens")?)?,
-            count_or_zero(usage, "completion_tokens")?,
+            usage.prompt_tokens.as_u32()?,
+            count_or_zero(usage.completion_tokens)?,
         ),
-        "/v1/messages" => (
-            messages_input_tokens(usage)?,
-            as_u32(usage.get("output_tokens")?)?,
-        ),
+        "/v1/messages" => (messages_input_tokens(usage)?, usage.output_tokens.as_u32()?),
         "/v1/interactions" => return interactions_usage(usage),
-        _ => token_pair(usage, "prompt_tokens", "completion_tokens")
-            .or_else(|| token_pair(usage, "input_tokens", "output_tokens"))?,
+        _ => token_pair(usage.prompt_tokens, usage.completion_tokens)
+            .or_else(|| token_pair(usage.input_tokens, usage.output_tokens))?,
     };
     Some(UsageSettlement {
         actual_input_tokens: input,
@@ -533,26 +693,14 @@ fn usage_from_body(route: &str, samples_per_prompt: u32, body: &[u8]) -> Option<
 /// `samples_per_prompt` entries repeats its count, so the prompts' sum is
 /// the entries' sum over that. `None` for an answer whose entries do not
 /// come `samples_per_prompt` to a prompt.
-fn generate_usage(value: &Value, samples_per_prompt: u32) -> Option<UsageSettlement> {
-    let items = match value {
-        Value::Array(items) if !items.is_empty() => items.as_slice(),
-        Value::Array(_) => return None,
-        item => std::slice::from_ref(item),
-    };
+fn generate_usage(counts: GenerateCounts, samples_per_prompt: u32) -> Option<UsageSettlement> {
     let samples = u64::from(samples_per_prompt.max(1));
-    if !(items.len() as u64).is_multiple_of(samples) {
+    if !counts.entries.is_multiple_of(samples) {
         return None;
     }
-    let (mut prompts, mut completions) = (0u64, 0u64);
-    for item in items {
-        let (prompt, completion) =
-            token_pair(item.get("meta_info")?, "prompt_tokens", "completion_tokens")?;
-        prompts += u64::from(prompt);
-        completions += u64::from(completion);
-    }
     Some(UsageSettlement {
-        actual_input_tokens: u32::try_from(prompts.div_ceil(samples)).ok()?,
-        completion_tokens: u32::try_from(completions).ok()?,
+        actual_input_tokens: u32::try_from(counts.prompt_tokens.div_ceil(samples)).ok()?,
+        completion_tokens: u32::try_from(counts.completion_tokens).ok()?,
         ..UsageSettlement::default()
     })
 }
@@ -568,12 +716,14 @@ fn generate_usage(value: &Value, samples_per_prompt: u32) -> Option<UsageSettlem
 /// as an answer that is all thought leaves `total_output_tokens` out; one
 /// that is not a `u32`, or a `total_input_tokens` left out, makes the usage
 /// unreadable.
-fn interactions_usage(usage: &Value) -> Option<UsageSettlement> {
-    let thought = count_or_zero(usage, "total_thought_tokens")?;
+fn interactions_usage(usage: &UsageCounts) -> Option<UsageSettlement> {
+    let thought = count_or_zero(usage.total_thought_tokens)?;
     Some(UsageSettlement {
-        actual_input_tokens: as_u32(usage.get("total_input_tokens")?)?
-            .checked_add(count_or_zero(usage, "total_tool_use_tokens")?)?,
-        completion_tokens: count_or_zero(usage, "total_output_tokens")?.checked_add(thought)?,
+        actual_input_tokens: usage
+            .total_input_tokens
+            .as_u32()?
+            .checked_add(count_or_zero(usage.total_tool_use_tokens)?)?,
+        completion_tokens: count_or_zero(usage.total_output_tokens)?.checked_add(thought)?,
         reasoning_tokens: thought,
         ..UsageSettlement::default()
     })
@@ -585,571 +735,25 @@ fn interactions_usage(usage: &Value) -> Option<UsageSettlement> {
 /// `cache_creation_input_tokens` written to it. SGLang's Messages adapter
 /// reports its cached prefix the same way, out of `input_tokens`. Unlike
 /// Responses, whose `input_tokens` include their cached tokens.
-fn messages_input_tokens(usage: &Value) -> Option<u32> {
-    as_u32(usage.get("input_tokens")?)?
-        .checked_add(count_or_zero(usage, "cache_read_input_tokens")?)?
-        .checked_add(count_or_zero(usage, "cache_creation_input_tokens")?)
+fn messages_input_tokens(usage: &UsageCounts) -> Option<u32> {
+    usage
+        .input_tokens
+        .as_u32()?
+        .checked_add(count_or_zero(usage.cache_read_input_tokens)?)?
+        .checked_add(count_or_zero(usage.cache_creation_input_tokens)?)
 }
 
-/// The two counts `object` reports under `input` and `output`, when both
-/// are there as `u32`s.
-fn token_pair(object: &Value, input: &str, output: &str) -> Option<(u32, u32)> {
-    Some((as_u32(object.get(input)?)?, as_u32(object.get(output)?)?))
+/// The two counts `input` and `output`, when both are there as `u32`s.
+fn token_pair(input: Count, output: Count) -> Option<(u32, u32)> {
+    Some((input.as_u32()?, output.as_u32()?))
 }
 
-/// The count `object` reports under `key`, zero when it reports none (absent
-/// or null); `None` for one that is not a `u32`.
-fn count_or_zero(object: &Value, key: &str) -> Option<u32> {
-    match object.get(key) {
-        None | Some(Value::Null) => Some(0),
-        Some(count) => as_u32(count),
-    }
-}
-
-fn as_u32(count: &Value) -> Option<u32> {
-    count.as_u64().and_then(|n| u32::try_from(n).ok())
+/// `count`, zero when the usage reports none (absent or null); `None` for
+/// one that is not a `u32`.
+fn count_or_zero(count: Count) -> Option<u32> {
+    u32::try_from(count.optional()?.unwrap_or(0)).ok()
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    fn usage(input: u32, output: u32) -> UsageSettlement {
-        UsageSettlement {
-            actual_input_tokens: input,
-            completion_tokens: output,
-            ..UsageSettlement::default()
-        }
-    }
-
-    fn parse(route: &str, body: Value) -> Option<UsageSettlement> {
-        usage_from_body(route, 1, body.to_string().as_bytes())
-    }
-
-    fn parse_generate(samples_per_prompt: u32, body: Value) -> Option<UsageSettlement> {
-        usage_from_body("/generate", samples_per_prompt, body.to_string().as_bytes())
-    }
-
-    #[test]
-    fn each_routes_usage_shape_is_read() {
-        let openai =
-            json!({"usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}});
-        for route in [
-            "/v1/chat/completions",
-            "/v1/completions",
-            "/v1/embeddings",
-            "/v1/classify",
-        ] {
-            assert_eq!(parse(route, openai.clone()), Some(usage(7, 3)), "{route}");
-        }
-        let anthropic = json!({"usage": {"input_tokens": 5, "output_tokens": 2}});
-        for route in ["/v1/messages", "/v1/responses"] {
-            assert_eq!(
-                parse(route, anthropic.clone()),
-                Some(usage(5, 2)),
-                "{route}"
-            );
-        }
-        let interactions = json!({"usage": {
-            "total_input_tokens": 6, "total_output_tokens": 1, "total_tokens": 7,
-        }});
-        assert_eq!(parse("/v1/interactions", interactions), Some(usage(6, 1)));
-        // A thinking model's thought tokens are generated too: charged with
-        // the output and kept as the reasoning share; its tool-use prompts
-        // are input. An answer that is all thought leaves the output count
-        // out: zero, not unreadable.
-        let thinking = json!({"usage": {
-            "total_input_tokens": 6, "total_output_tokens": 1, "total_thought_tokens": 40,
-            "total_tool_use_tokens": 3, "total_tokens": 50,
-        }});
-        assert_eq!(
-            parse("/v1/interactions", thinking),
-            Some(UsageSettlement {
-                reasoning_tokens: 40,
-                ..usage(9, 41)
-            })
-        );
-        let all_thought = json!({"usage": {
-            "total_input_tokens": 6, "total_thought_tokens": 40, "total_tokens": 46,
-        }});
-        assert_eq!(
-            parse("/v1/interactions", all_thought),
-            Some(UsageSettlement {
-                reasoning_tokens: 40,
-                ..usage(6, 40)
-            })
-        );
-        assert_eq!(
-            parse(
-                "/generate",
-                json!({"text": "x", "meta_info": {"prompt_tokens": 4, "completion_tokens": 9}})
-            ),
-            Some(usage(4, 9))
-        );
-    }
-
-    /// The usage embeddings and classify report generates nothing: their
-    /// `prompt_tokens` alone settles, where a generating route's would not.
-    /// Anthropic's `input_tokens` leave out the cached prefix, read or
-    /// written, which the prompt adds back; Responses' include theirs.
-    #[test]
-    fn a_messages_prompt_counts_its_cache_reads_and_writes() {
-        let cached = json!({"usage": {
-            "input_tokens": 50,
-            "cache_read_input_tokens": 900,
-            "cache_creation_input_tokens": 50,
-            "output_tokens": 7,
-        }});
-        assert_eq!(parse("/v1/messages", cached), Some(usage(1000, 7)));
-
-        let read_only = json!({"usage": {
-            "input_tokens": 50,
-            "cache_read_input_tokens": 900,
-            "cache_creation_input_tokens": null,
-            "output_tokens": 7,
-        }});
-        assert_eq!(parse("/v1/messages", read_only), Some(usage(950, 7)));
-
-        let responses = json!({"usage": {
-            "input_tokens": 1000,
-            "input_tokens_details": {"cached_tokens": 900},
-            "output_tokens": 7,
-            "total_tokens": 1007,
-        }});
-        assert_eq!(parse("/v1/responses", responses), Some(usage(1000, 7)));
-    }
-
-    #[test]
-    fn embeddings_and_classify_settle_their_prompt_tokens_alone() {
-        for usage_object in [
-            json!({"prompt_tokens": 8, "total_tokens": 8}),
-            json!({"prompt_tokens": 8, "completion_tokens": null, "total_tokens": 8}),
-        ] {
-            let body = json!({"usage": usage_object});
-            for route in ["/v1/embeddings", "/v1/classify"] {
-                assert_eq!(parse(route, body.clone()), Some(usage(8, 0)), "{route}");
-            }
-            assert_eq!(parse("/v1/chat/completions", body), None);
-        }
-    }
-
-    /// Every entry of an `n=1` batch is a prompt of its own: the prompts sum
-    /// with the completions.
-    #[test]
-    fn a_generate_batch_sums_its_prompts_and_its_completions() {
-        let batch = json!([
-            {"meta_info": {"prompt_tokens": 2, "completion_tokens": 9}},
-            {"meta_info": {"prompt_tokens": 4, "completion_tokens": 1}},
-        ]);
-        assert_eq!(parse_generate(1, batch), Some(usage(6, 10)));
-    }
-
-    /// The `n` samples of one prompt repeat its count: it is counted once,
-    /// per prompt of a batch, and every sample's completion sums.
-    #[test]
-    fn the_samples_of_a_prompt_count_it_once() {
-        let one_prompt = json!([
-            {"meta_info": {"prompt_tokens": 4, "completion_tokens": 9}},
-            {"meta_info": {"prompt_tokens": 4, "completion_tokens": 1}},
-        ]);
-        assert_eq!(parse_generate(2, one_prompt), Some(usage(4, 10)));
-
-        let two_prompts = json!([
-            {"meta_info": {"prompt_tokens": 2, "completion_tokens": 1}},
-            {"meta_info": {"prompt_tokens": 2, "completion_tokens": 2}},
-            {"meta_info": {"prompt_tokens": 5, "completion_tokens": 3}},
-            {"meta_info": {"prompt_tokens": 5, "completion_tokens": 4}},
-        ]);
-        assert_eq!(parse_generate(2, two_prompts), Some(usage(7, 10)));
-    }
-
-    /// An answer that does not hold `n` entries to each prompt is not one
-    /// this request asked for.
-    #[test]
-    fn a_generate_answer_short_of_its_samples_is_none() {
-        let entry = json!({"meta_info": {"prompt_tokens": 4, "completion_tokens": 1}});
-        assert_eq!(parse_generate(2, entry.clone()), None);
-        assert_eq!(
-            parse_generate(2, json!([entry.clone(), entry.clone(), entry])),
-            None
-        );
-    }
-
-    #[test]
-    fn usage_that_cannot_be_read_whole_is_none() {
-        for (route, body) in [
-            ("/v1/chat/completions", json!({"choices": []})),
-            ("/v1/chat/completions", json!({"usage": null})),
-            (
-                "/v1/chat/completions",
-                json!({"usage": {"prompt_tokens": 7}}),
-            ),
-            (
-                "/v1/chat/completions",
-                json!({"usage": {"prompt_tokens": -1, "completion_tokens": 3}}),
-            ),
-            (
-                "/v1/messages",
-                json!({"usage": {"input_tokens": "5", "output_tokens": 2}}),
-            ),
-            (
-                "/v1/messages",
-                json!({"usage": {"input_tokens": 5, "cache_read_input_tokens": "9", "output_tokens": 2}}),
-            ),
-            (
-                "/v1/messages",
-                json!({"usage": {"input_tokens": u32::MAX, "cache_creation_input_tokens": 1, "output_tokens": 2}}),
-            ),
-            (
-                "/v1/completions",
-                json!({"usage": {"prompt_tokens": u64::from(u32::MAX) + 1, "completion_tokens": 0}}),
-            ),
-            ("/v1/embeddings", json!({"usage": {"total_tokens": 8}})),
-            (
-                "/v1/embeddings",
-                json!({"usage": {"prompt_tokens": 8, "completion_tokens": "0"}}),
-            ),
-            ("/v1/classify", json!({"usage": {"prompt_tokens": -8}})),
-            (
-                "/generate",
-                json!({"usage": {"prompt_tokens": 1, "completion_tokens": 1}}),
-            ),
-            ("/generate", json!([])),
-            (
-                "/generate",
-                json!([{"meta_info": {"prompt_tokens": 1, "completion_tokens": 1}}, {}]),
-            ),
-            (
-                "/generate",
-                json!([
-                    {"meta_info": {"prompt_tokens": 1, "completion_tokens": u32::MAX}},
-                    {"meta_info": {"prompt_tokens": 1, "completion_tokens": 1}},
-                ]),
-            ),
-            (
-                "/generate",
-                json!([
-                    {"meta_info": {"prompt_tokens": u32::MAX, "completion_tokens": 1}},
-                    {"meta_info": {"prompt_tokens": 1, "completion_tokens": 1}},
-                ]),
-            ),
-        ] {
-            assert_eq!(parse(route, body.clone()), None, "{route}: {body}");
-        }
-        assert_eq!(
-            usage_from_body("/v1/chat/completions", 1, b"not json"),
-            None
-        );
-    }
-
-    const TEN_WORDS: &str = "one two three four five six seven eight nine ten";
-
-    fn request<T: serde::de::DeserializeOwned>(body: Value) -> T {
-        serde_json::from_value(body).unwrap()
-    }
-
-    /// Text is estimated at 1.3 tokens per word, rounded up; a pre-tokenized
-    /// request at its own ids, whatever text routing saw.
-    #[test]
-    fn the_estimate_is_the_requests_own_ids_or_its_words() {
-        let text: GenerateRequest =
-            request(json!({"model": "m", "text": "one two three four five six seven"}));
-        assert_eq!(text.estimated_input_tokens(None), 10);
-
-        let ids: GenerateRequest = request(json!({"model": "m", "input_ids": [1, 2, 3, 4, 5]}));
-        assert_eq!(ids.estimated_input_tokens(None), 5);
-
-        let chat: ChatCompletionRequest = request(json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "one two three four five six seven"}],
-        }));
-        assert_eq!(chat.estimated_input_tokens(Some("one two three")), 4);
-        assert_eq!(chat.estimated_input_tokens(Some("")), 0);
-    }
-
-    /// A completion prompt of ids reserves its count and a batch the sum of
-    /// its lists, whatever text routing saw; a text prompt its words.
-    #[test]
-    fn a_completion_token_prompt_reserves_its_ids() {
-        let ids: CompletionRequest = request(json!({"model": "m", "prompt": [1, 2, 3, 4, 5]}));
-        assert_eq!(ids.estimated_input_tokens(Some("1 2 3 4 5")), 5);
-        assert_eq!(ids.estimated_input_tokens(None), 5);
-
-        let batch: CompletionRequest =
-            request(json!({"model": "m", "prompt": [[1, 2], [3, 4, 5, 6]]}));
-        assert_eq!(batch.estimated_input_tokens(None), 6);
-
-        let text: CompletionRequest =
-            request(json!({"model": "m", "prompt": "one two three four five six seven"}));
-        assert_eq!(text.estimated_input_tokens(None), 10);
-        let texts: CompletionRequest =
-            request(json!({"model": "m", "prompt": ["one two", "three"]}));
-        assert_eq!(texts.estimated_input_tokens(Some("one two three")), 4);
-    }
-
-    /// Routing keys on the first sequence of a batch; the estimate counts
-    /// them all.
-    #[test]
-    fn a_generate_batch_reserves_every_sequence() {
-        let batch: GenerateRequest =
-            request(json!({"model": "m", "input_ids": [[1, 2], [3, 4, 5, 6]]}));
-        assert_eq!(batch.routing_tokens().map(<[i32]>::len), Some(2));
-        assert_eq!(batch.estimated_input_tokens(None), 6);
-
-        let leading_empty: GenerateRequest =
-            request(json!({"model": "m", "input_ids": [[], [3, 4, 5]]}));
-        assert_eq!(leading_empty.estimated_input_tokens(Some("3 4 5")), 3);
-    }
-
-    #[test]
-    fn a_generate_request_has_its_n_samples_per_prompt() {
-        for (sampling_params, samples) in [
-            (json!(null), 1),
-            (json!({}), 1),
-            (json!({"n": 3}), 3),
-            (json!({"n": 0}), 1),
-        ] {
-            let generate: GenerateRequest = request(
-                json!({"model": "m", "text": "hi", "sampling_params": sampling_params.clone()}),
-            );
-            assert_eq!(generate.samples_per_prompt(), samples, "{sampling_params}");
-        }
-        let chat: ChatCompletionRequest = request(json!({
-            "model": "m", "n": 3, "messages": [{"role": "user", "content": "hi"}],
-        }));
-        assert_eq!(chat.samples_per_prompt(), 1);
-    }
-
-    /// Embeddings and classify take text or token ids, one input or several:
-    /// each id is a token, each word 1.3.
-    #[test]
-    fn embeddings_and_classify_reserve_each_input_shape() {
-        for (input, tokens) in [
-            (json!("one two three four five six seven"), 10),
-            (json!(["one two", "three"]), 4),
-            (json!([1, 2, 3, 4]), 4),
-            (json!([[1, 2], [3]]), 3),
-            (json!([]), 0),
-        ] {
-            let embedding: EmbeddingRequest = request(json!({"model": "m", "input": input}));
-            assert_eq!(embedding.estimated_input_tokens(None), tokens, "{input}");
-            let classify: ClassifyRequest = request(json!({"model": "m", "input": input}));
-            assert_eq!(classify.estimated_input_tokens(None), tokens, "{input}");
-        }
-    }
-
-    /// The instructions and the function calls and their outputs count with
-    /// the messages routing reads.
-    #[test]
-    fn a_responses_request_reserves_its_instructions_and_function_calls() {
-        let instructed: ResponsesRequest = request(json!({
-            "model": "m",
-            "instructions": TEN_WORDS,
-            "input": "hello world",
-        }));
-        assert_eq!(instructed.estimated_input_tokens(Some("hello world")), 16);
-
-        let tool_turn: ResponsesRequest = request(json!({
-            "model": "m",
-            "input": [
-                {"type": "message", "role": "user", "content": "weather in Paris"},
-                {"type": "function_call", "call_id": "c1", "name": "weather",
-                 "arguments": "{\"city\": \"Paris\"}"},
-                {"type": "function_call_output", "call_id": "c1", "output": "sunny and warm"},
-            ],
-        }));
-        assert_eq!(tool_turn.extract_text_for_routing(), "weather in Paris");
-        assert_eq!(tool_turn.estimated_input_tokens(None), 11);
-    }
-
-    #[test]
-    fn an_interactions_request_reserves_its_system_instruction() {
-        let instructed: InteractionsRequest = request(json!({
-            "model": "m",
-            "system_instruction": TEN_WORDS,
-            "input": "hello world",
-        }));
-        assert_eq!(instructed.extract_text_for_routing(), "hello world");
-        assert_eq!(instructed.estimated_input_tokens(None), 16);
-    }
-
-    /// A custom tool's input and its output, a string or text parts.
-    #[test]
-    fn a_responses_request_reserves_its_custom_tool_calls() {
-        for output in [
-            json!(TEN_WORDS),
-            json!([{"type": "input_text", "text": TEN_WORDS}]),
-        ] {
-            let custom: ResponsesRequest = request(json!({
-                "model": "m",
-                "input": [
-                    {"type": "message", "role": "user", "content": "hello world"},
-                    {"type": "custom_tool_call", "call_id": "c1", "name": "grep", "input": TEN_WORDS},
-                    {"type": "custom_tool_call_output", "call_id": "c1", "output": output},
-                ],
-            }));
-            assert_eq!(custom.extract_text_for_routing(), "hello world");
-            // 2 + 10 + 10 words: ceil(22 * 1.3).
-            assert_eq!(custom.estimated_input_tokens(None), 29);
-        }
-    }
-
-    /// The arguments of the assistant's tool calls, whatever text routing saw.
-    #[test]
-    fn a_chat_history_reserves_its_tool_call_arguments() {
-        let chat: ChatCompletionRequest = request(json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": "weather in Paris"},
-                {"role": "assistant", "content": null, "tool_calls": [{
-                    "id": "c1", "type": "function",
-                    "function": {
-                        "name": "weather",
-                        "arguments": "{\"query\": \"one two three four five six seven eight nine\"}",
-                    },
-                }]},
-            ],
-        }));
-        assert_eq!(chat.extract_text_for_routing(), "weather in Paris");
-        // 3 words of text and 10 of arguments: ceil(13 * 1.3).
-        assert_eq!(chat.estimated_input_tokens(None), 17);
-        assert_eq!(chat.estimated_input_tokens(Some("weather in Paris")), 17);
-    }
-
-    /// A refused turn's refusal and the arguments of a deprecated function
-    /// call, which the upstream reads with the rest of the history.
-    #[test]
-    fn a_chat_history_reserves_its_refusals_and_function_call_arguments() {
-        let chat: ChatCompletionRequest = request(json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": "weather in Paris"},
-                {"role": "assistant", "content": null, "refusal": TEN_WORDS},
-                {"role": "assistant", "content": null, "function_call": {
-                    "name": "weather",
-                    "arguments": "{\"query\": \"one two three four five six seven eight nine\"}",
-                }},
-            ],
-        }));
-        assert_eq!(chat.extract_text_for_routing(), "weather in Paris");
-        // 3 words of text, 10 of refusal and 10 of arguments: ceil(23 * 1.3).
-        assert_eq!(chat.estimated_input_tokens(None), 30);
-        assert_eq!(chat.estimated_input_tokens(Some("weather in Paris")), 30);
-    }
-
-    /// A call's arguments count by the words of their JSON, as a tool use's
-    /// input does: written without spaces, as clients send them and as an
-    /// object-form `arguments` is kept, they are not one word. Arguments that
-    /// are not JSON, a call cut off mid-way among them, count the runs between
-    /// spaces and JSON punctuation.
-    #[test]
-    fn a_call_s_compact_json_arguments_reserve_their_words() {
-        let compact = "{\"city\":\"Paris\",\"days\":3,\"units\":\"metric\"}";
-        let chat: ChatCompletionRequest = request(json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": "weather in Paris"},
-                {"role": "assistant", "content": null, "tool_calls": [{
-                    "id": "c1", "type": "function",
-                    "function": {"name": "weather", "arguments": compact},
-                }]},
-                {"role": "assistant", "content": null, "function_call": {
-                    "name": "weather",
-                    "arguments": {"city": "Paris", "days": 3, "units": "metric"},
-                }},
-            ],
-        }));
-        assert_eq!(chat.extract_text_for_routing(), "weather in Paris");
-        // 3 words of text and 6 of each call's arguments (three keys, two
-        // words and a number): ceil(15 * 1.3).
-        assert_eq!(chat.estimated_input_tokens(None), 20);
-
-        let responses: ResponsesRequest = request(json!({
-            "model": "m",
-            "input": [
-                {"type": "message", "role": "user", "content": "weather in Paris"},
-                {"type": "function_call", "call_id": "c1", "name": "weather",
-                 "arguments": compact},
-            ],
-        }));
-        assert_eq!(responses.extract_text_for_routing(), "weather in Paris");
-        // 3 words of text and 6 of arguments: ceil(9 * 1.3).
-        assert_eq!(responses.estimated_input_tokens(None), 12);
-
-        let text: ChatCompletionRequest = request(json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": "weather in Paris"},
-                {"role": "assistant", "content": null, "tool_calls": [{
-                    "id": "c1", "type": "function",
-                    "function": {"name": "weather", "arguments": "city Paris, three days"},
-                }]},
-            ],
-        }));
-        // Not JSON: 3 words of text and 4 of arguments: ceil(7 * 1.3).
-        assert_eq!(text.estimated_input_tokens(None), 10);
-
-        let cut_off: ChatCompletionRequest = request(json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": "weather in Paris"},
-                {"role": "assistant", "content": null, "tool_calls": [{
-                    "id": "c1", "type": "function",
-                    "function": {"name": "weather", "arguments": "{\"city\":\"Paris\",\"days\":3,\"uni"},
-                }]},
-            ],
-        }));
-        // Cut off mid-way, so not JSON: 3 words of text and 5 of arguments
-        // (`city`, `Paris`, `days`, `3`, `uni`): ceil(8 * 1.3).
-        assert_eq!(cut_off.estimated_input_tokens(None), 11);
-    }
-
-    /// A tool result's text, a string or text blocks, and a tool use's input.
-    #[test]
-    fn a_messages_history_reserves_its_tool_uses_and_results() {
-        for content in [
-            json!(TEN_WORDS),
-            json!([{"type": "text", "text": TEN_WORDS}]),
-        ] {
-            let result: CreateMessageRequest = request(json!({
-                "model": "m",
-                "max_tokens": 8,
-                "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": "hello world"},
-                    {"type": "tool_result", "tool_use_id": "t1", "content": content},
-                ]}],
-            }));
-            assert_eq!(result.extract_text_for_routing(), "hello world");
-            // 2 + 10 words: ceil(12 * 1.3).
-            assert_eq!(result.estimated_input_tokens(None), 16);
-        }
-
-        let tool_use: CreateMessageRequest = request(json!({
-            "model": "m",
-            "max_tokens": 8,
-            "messages": [
-                {"role": "user", "content": "weather in Paris"},
-                {"role": "assistant", "content": [
-                    {"type": "tool_use", "id": "t1", "name": "weather",
-                     "input": {"city": "Paris", "days": 3}},
-                ]},
-            ],
-        }));
-        assert_eq!(tool_use.extract_text_for_routing(), "weather in Paris");
-        // 3 words of text; two keys, a word and a number of input: ceil(7 * 1.3).
-        assert_eq!(tool_use.estimated_input_tokens(None), 10);
-    }
-
-    /// Routing on the client's tokens hint extracts no text; the estimate
-    /// reads the body's own, not the hint's length.
-    #[test]
-    fn a_routing_hint_does_not_set_the_estimate() {
-        let chat: ChatCompletionRequest = request(json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "one two three four five six seven"}],
-        }));
-        assert_eq!(chat.estimated_input_tokens(None), 10);
-    }
-}
+#[path = "../../../tests/unit/routers/http/tenant_rate_limit/tests.rs"]
+mod tests;

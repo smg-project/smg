@@ -10,6 +10,7 @@ import pytest
 import yaml
 from infra import constants
 from infra.constants import DEFAULT_HOST, ENV_TRTLLM_SERVICER_IMPL, ConnectionMode
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker
 
 _MODEL = "meta-llama/Llama-3.2-1B-Instruct"

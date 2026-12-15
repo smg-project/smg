@@ -19,7 +19,7 @@ use std::{
 
 pub use engine_zmq_adapter::ProcessedMedia as MediaFeatures;
 use smg_grpc_client::{
-    common_proto as common, stamp_media_code, vllm_proto as vllm, WorkerMediaFault,
+    common_proto as common, stamp_media_code, vllm_proto as vllm, MediaItemHints, WorkerMediaFault,
 };
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
@@ -37,12 +37,14 @@ pub const PIXEL_MODALITIES: &[&str] = &["image", "video"];
 /// the model takes.
 pub const ALL_MODALITIES: &[&str] = &["image", "video", "audio"];
 
-/// One `media_refs` item: the modality name (`image`, `video`, `audio`) and
-/// the reference to fetch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One `media_refs` item: the modality name (`image`, `video`, `audio`), the
+/// reference to fetch, and the per-item hints it carries, which reach only a
+/// processor that applies them ([`MediaProcessor::applies_item_hints`]).
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaRefItem {
     pub modality: String,
     pub url: String,
+    pub hints: MediaItemHints,
 }
 
 /// What a processor gets: the request's prompt as the Router sent it (one
@@ -82,6 +84,9 @@ pub enum MediaError {
     /// saturated or unreachable; the Router re-selects a worker
     /// (`UNAVAILABLE`).
     Unavailable(String),
+    /// This worker's media budget is spent for now (its CPU or its input
+    /// bytes): a refusal, not a failure (`RESOURCE_EXHAUSTED`).
+    ResourceExhausted(String),
     /// A processor failure (`INTERNAL`).
     Internal(String),
     /// The media the request names failed, by whose fault: the request's
@@ -107,6 +112,7 @@ impl MediaError {
         match self {
             Self::Invalid(message) => Status::invalid_argument(message),
             Self::Unavailable(message) => Status::unavailable(message),
+            Self::ResourceExhausted(message) => Status::resource_exhausted(message),
             Self::Internal(message) => Status::internal(message),
             Self::Media {
                 fault,
@@ -145,6 +151,18 @@ pub trait MediaProcessor: Send + Sync + 'static {
     /// states its set: a default would let the next bridge refuse audio
     /// without a word.
     fn modalities(&self) -> &'static [&'static str];
+    /// Whether it applies a reference's per-item hints (`max_long_side_pixel`,
+    /// `fps`) itself, advertised as `mm_item_hints`; a hinted reference to a
+    /// processor that does not is refused before any work, never served
+    /// unsized. Every processor states it, as it states its modalities.
+    fn applies_item_hints(&self) -> bool;
+    /// Whether it applies a reference's per-item `detail` hint itself,
+    /// advertised as `mm_item_detail`; a reference carrying `detail` to a
+    /// processor that does not is refused before any work, never served at the
+    /// default. Defaults to `false` so processors opt in explicitly.
+    fn applies_item_detail(&self) -> bool {
+        false
+    }
     /// Whether it can take requests now (a sidecar's liveness); the backend
     /// is advertised only while this holds.
     fn probe(&self) -> BoxFuture<bool>;
@@ -216,6 +234,7 @@ fn outcome_of(error: &MediaError) -> MediaOutcome {
     match error {
         MediaError::Invalid(_) => MediaOutcome::Invalid,
         MediaError::Unavailable(_) => MediaOutcome::Unavailable,
+        MediaError::ResourceExhausted(_) => MediaOutcome::Refused,
         MediaError::Internal(_) => MediaOutcome::Internal,
         MediaError::Media {
             fault: WorkerMediaFault::Client,
@@ -228,11 +247,39 @@ fn outcome_of(error: &MediaError) -> MediaOutcome {
     }
 }
 
+/// Validate and canonicalize one `MediaRef.detail` value.
+///
+/// Accepts `"auto"`, `"default"`, `"low"`, and `"high"` (case-insensitive) on
+/// `"image"` and `"video"` references, normalizing `"default"` to `"auto"` and
+/// lower-casing the result. Rejects unsupported modalities (such as `"audio"`)
+/// and unrecognized or empty detail strings with `INVALID_ARGUMENT`.
+fn normalize_media_ref_detail(index: usize, modality: &str, raw: &str) -> Result<String, Status> {
+    if modality != "image" && modality != "video" {
+        return Err(Status::invalid_argument(format!(
+            "media_refs[{index}]: detail is supported for image and video references only, not {modality}"
+        )));
+    }
+    if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") {
+        Ok("auto".to_string())
+    } else if raw.eq_ignore_ascii_case("low") {
+        Ok("low".to_string())
+    } else if raw.eq_ignore_ascii_case("high") {
+        Ok("high".to_string())
+    } else {
+        Err(Status::invalid_argument(format!(
+            "media_refs[{index}]: unsupported detail option {raw:?}; expected auto, default, low, or high"
+        )))
+    }
+}
+
 /// The request's `media_refs` as processor items, checked as the Python
 /// servicer checks them (`parse_media_refs`): a fetchable modality and a
 /// non-empty reference each, at least one item; and, on this servicer, a
 /// modality the configured processor takes, so a reference it would refuse
-/// after the fetch is refused before it.
+/// after the fetch is refused before it. A reference's per-item hints and
+/// detail go to a processor that applies them, their bounds being that
+/// processor's (smg's pipeline refuses one out of range as the router's own
+/// does); any other processor refuses a hinted or detailed reference here.
 fn parse_media_refs(
     refs: &vllm::MediaRefs,
     processor: &dyn MediaProcessor,
@@ -268,9 +315,28 @@ fn parse_media_refs(
                 "media_refs[{index}]: empty url"
             )));
         }
+        if item.has_sizing_hints() && !processor.applies_item_hints() {
+            return Err(Status::invalid_argument(format!(
+                "media_refs[{index}]: the {} media processor on this worker does not apply \
+                 per-item hints (max_long_side_pixel, fps); --mm-processor smg applies them",
+                processor.name(),
+            )));
+        }
+        if item.has_item_detail() && !processor.applies_item_detail() {
+            return Err(Status::invalid_argument(format!(
+                "media_refs[{index}]: the {} media processor on this worker does not apply \
+                 per-item detail hints; --mm-processor smg applies them",
+                processor.name(),
+            )));
+        }
+        let mut hints = item.item_hints();
+        if let Some(detail) = hints.detail.as_deref() {
+            hints.detail = Some(normalize_media_ref_detail(index, modality, detail)?);
+        }
         items.push(MediaRefItem {
             modality: modality.to_string(),
             url: item.url.clone(),
+            hints,
         });
     }
     if items.is_empty() {

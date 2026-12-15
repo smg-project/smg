@@ -7,6 +7,7 @@ import json
 import pytest
 from infra import process_utils
 from infra.constants import ConnectionMode, WorkerType
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker
 
 _MODEL = "meta-llama/Llama-3.1-8B-Instruct"

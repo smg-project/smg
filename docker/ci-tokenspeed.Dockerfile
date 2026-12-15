@@ -13,11 +13,12 @@
 #   - base is ubuntu:24.04 so the baked venv's interpreter symlink resolves
 #     to the same /usr/bin path on the runner (the venv-adoption check in
 #     ci_setup_python_venv.sh re-validates the interpreter there);
-#   - the payload lives under /opt/smg-ci (venv + stamp),
-#     extracted to identical absolute paths;
-#   - the CUDA toolkit and the Python dev headers are NOT part of the
-#     payload; the install script apt-installs them on the runner when
-#     missing.
+#   - the payload lives under /opt/smg-ci (venv + stamp) and
+#     /usr/local/cuda-13.0 (CUDA 13.0 toolkit, cached read-only on node NVMe
+#     by ci_fetch_tokenspeed_prebuilt.sh), extracted to identical absolute
+#     paths;
+#   - Python dev headers and host RDMA libraries belong to the runner; the
+#     install script apt-installs them on the runner when missing.
 #
 # Built by ci-tokenspeed-image.yml for the pinned nightly version's date.
 # CUDA tooling supports runtime JIT; wheel installation needs no GPU.
@@ -47,10 +48,13 @@ COPY .github/versions/tokenspeed.ref .github/versions/tokenspeed-nightly.txt .gi
 
 ARG TOKENSPEED_VERSION
 
-# Bake nightly wheels; per-PR SMG gRPC packages are installed in each job.
+# Bake nightly wheels and CUDA 13.0 toolkit; per-PR SMG gRPC packages are
+# installed in each job.
 RUN bash scripts/ci_setup_python_venv.sh \
     && TOKENSPEED_BUILD_ONLY=1 TOKENSPEED_VERSION="${TOKENSPEED_VERSION}" \
        bash scripts/ci_install_tokenspeed.sh \
+    && test -x /usr/local/cuda-13.0/bin/nvcc \
+    && test -f /usr/local/cuda-13.0/include/crt/host_runtime.h \
     && if [ -x "$HOME/.local/bin/uv" ] && [ ! -x /usr/local/bin/uv ]; then \
            cp "$HOME/.local/bin/uv" /usr/local/bin/uv; \
        fi \

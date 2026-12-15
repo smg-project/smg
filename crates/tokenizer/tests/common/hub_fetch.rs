@@ -22,11 +22,14 @@ pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
 /// How many times a GET that broke below HTTP (no connection, a timeout, the
 /// request or the body cut short: `error sending request`, `error decoding
 /// response body`) is sent again: a run on a cold cache opens thousands of
-/// connections, and one of them breaks now and then.
-pub const TRANSPORT_ERROR_RETRIES: u32 = 3;
-/// The wait before the first of those, doubled before each later one
-/// (1, 2, 4 s): seven seconds of waiting at most for a GET that never lands.
+/// connections, and the hub breaks some of them for several seconds running.
+pub const TRANSPORT_ERROR_RETRIES: u32 = 6;
+/// The wait before the first of those, doubled before each later one up to
+/// [`TRANSPORT_ERROR_LONGEST_WAIT`] (1, 2, 4, 8, 8, 8 s): 31 seconds of waiting
+/// at most for a GET that never lands.
 pub const TRANSPORT_ERROR_WAIT: Duration = Duration::from_secs(1);
+/// The longest wait between two tries of a GET that broke below HTTP.
+pub const TRANSPORT_ERROR_LONGEST_WAIT: Duration = Duration::from_secs(8);
 
 /// The tests of a binary run in parallel and share the cache directory: one
 /// download at a time.
@@ -123,7 +126,7 @@ pub fn fetch(client: &reqwest::blocking::Client, url: &str) -> reqwest::Result<A
                     answered_error = Some(error);
                 }
                 std::thread::sleep(wait);
-                wait *= 2;
+                wait = (wait * 2).min(TRANSPORT_ERROR_LONGEST_WAIT);
             }
             Err(error) => return Err(answered_error.unwrap_or(error)),
         }

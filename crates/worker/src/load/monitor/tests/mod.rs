@@ -1,3 +1,4 @@
+mod joined;
 mod prom_scrape;
 mod worker_load_manager;
 
@@ -273,11 +274,8 @@ async fn dp8_pushes_cannot_redirect_virtual_workers_to_active_ranks() {
 
         // A poll supplies each quiet rank's real idle sample. A later
         // foreign push must neither overwrite it nor redirect selection.
-        let loads = HashMap::from([(
-            worker.url().to_string(),
-            HashMap::from([(rank as isize, 0)]),
-        )]);
-        monitor.worker_load_manager.update_dp_loads(&loads);
+        let loads = vec![(&worker, HashMap::from([(rank as isize, 0)]))];
+        monitor.worker_load_manager.update_dp_loads(loads);
         for pushing_rank in [0, 2] {
             monitor.apply_pushed_load(&worker, pushing_rank, &active, now);
         }
@@ -292,19 +290,21 @@ async fn dp8_pushes_cannot_redirect_virtual_workers_to_active_ranks() {
 /// Foreign cached ranks cannot redirect a pinned worker or invent missing telemetry.
 #[test]
 fn virtual_rank_selection_rejects_foreign_cached_ranks() {
-    let worker = BasicWorkerBuilder::new("grpc://decode:9000")
-        .dp_config(7, 8)
-        .build();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://decode:9000")
+            .dp_config(7, 8)
+            .build(),
+    );
     let manager = Arc::new(WorkerLoadManager::new());
     let mut loads = HashMap::from([(0, 0), (2, 0)]);
-    manager.update_dp_loads(&HashMap::from([(worker.url().to_string(), loads.clone())]));
+    manager.update_dp_loads(vec![(&worker, loads.clone())]);
     assert!(manager
-        .select_and_increment_lowest_dp_load(&worker, 1)
+        .select_and_increment_lowest_dp_load(worker.as_ref(), 1)
         .is_none());
     loads.insert(7, 100);
-    manager.update_dp_loads(&HashMap::from([(worker.url().to_string(), loads)]));
+    manager.update_dp_loads(vec![(&worker, loads)]);
     assert_eq!(
-        manager.select_and_increment_lowest_dp_load(&worker, 1),
+        manager.select_and_increment_lowest_dp_load(worker.as_ref(), 1),
         Some(7)
     );
 }
@@ -486,19 +486,22 @@ async fn removed_event_evicts_cached_loads() {
     let id = registry.register(Arc::clone(&worker)).unwrap();
     monitor.start_event_loop();
 
-    let _ = monitor.load_state.publish_group(
-        &[],
-        vec![(Arc::clone(&worker), Arc::new(WorkerLoadResponse::default()))],
-    );
+    let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
+    let _ = monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), report)]);
     assert!(monitor.load_state.snapshot().contains(&url));
-    monitor
-        .native_loads_memo
-        .insert(url.clone(), NativeLoadsMemo::default());
-    let mut dp_loads: HashMap<String, HashMap<isize, isize>> = HashMap::new();
+    let file = NativeLoadsFile {
+        memo: NativeLoadsMemo::default(),
+        prober: Arc::downgrade(&worker),
+        number: 0,
+    };
+    monitor.native_loads_memo.insert(url.clone(), file);
     let mut inner = HashMap::new();
     inner.insert(0, 5);
-    dp_loads.insert(url.clone(), inner);
-    monitor.worker_load_manager.update_dp_loads(&dp_loads);
+    monitor
+        .worker_load_manager
+        .update_dp_loads(vec![(&worker, inner)]);
 
     registry.remove(&id);
     tokio::task::yield_now().await;
@@ -528,9 +531,15 @@ async fn stop_all_groups_clears_native_probe_memo() {
     // A worker removed during a `RecvError::Lagged` window never
     // fires an eviction, so the reset path must drop the memo too.
     let (_registry, monitor) = build_monitor();
+    let worker = ready_worker("http://w1:8080", "llama-3");
+    let file = NativeLoadsFile {
+        memo: NativeLoadsMemo::default(),
+        prober: Arc::downgrade(&worker),
+        number: 0,
+    };
     monitor
         .native_loads_memo
-        .insert("http://w1:8080".to_string(), NativeLoadsMemo::default());
+        .insert(worker.url().to_string(), file);
 
     monitor.stop_all_groups();
 
@@ -547,11 +556,12 @@ async fn stop_all_groups_clears_dp_cache() {
         .register(ready_worker("http://w1:8080", "llama-3"))
         .unwrap();
 
-    let mut dp_loads: HashMap<String, HashMap<isize, isize>> = HashMap::new();
+    let worker = registry.get_by_url("http://w1:8080").unwrap();
     let mut inner = HashMap::new();
     inner.insert(0, 7);
-    dp_loads.insert("http://w1:8080".to_string(), inner);
-    monitor.worker_load_manager.update_dp_loads(&dp_loads);
+    monitor
+        .worker_load_manager
+        .update_dp_loads(vec![(&worker, inner)]);
 
     monitor.stop_all_groups();
 
@@ -572,16 +582,16 @@ async fn status_changed_away_from_ready_evicts_worker() {
     monitor.start_event_loop();
 
     // Seed the load snapshot + DP cache as if a poll had succeeded.
-    let _ = monitor.load_state.publish_group(
-        &[],
-        vec![(Arc::clone(&worker), Arc::new(WorkerLoadResponse::default()))],
-    );
+    let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
+    let _ = monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), report)]);
     assert!(monitor.load_state.snapshot().contains(&url));
-    let mut dp_loads: HashMap<String, HashMap<isize, isize>> = HashMap::new();
     let mut inner = HashMap::new();
     inner.insert(0, 5);
-    dp_loads.insert(url.clone(), inner);
-    monitor.worker_load_manager.update_dp_loads(&dp_loads);
+    monitor
+        .worker_load_manager
+        .update_dp_loads(vec![(&worker, inner)]);
 
     registry.transition_status(&id, WorkerStatus::NotReady);
     tokio::task::yield_now().await;
@@ -654,10 +664,10 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
     assert!(monitor.pushed_flush_task.lock().is_some());
 
     // What a tick leaves: a published report and a veto.
-    let _ = monitor.load_state.publish_group(
-        &[],
-        vec![(Arc::clone(&worker), Arc::new(WorkerLoadResponse::default()))],
-    );
+    let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
+    let _ = monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), report)]);
     assert!(reports.borrow().contains(worker.url()));
     assert!(registry.set_worker_overloaded(&worker, true));
 
@@ -1256,48 +1266,469 @@ async fn a_pushed_record_counts_the_named_values_its_snapshot_drops() {
     );
 }
 
-/// What a rank's entry offers by name is its own record's. A count the entry
-/// keeps from a heartbeat is not offered under a later record that did not
-/// carry it, and the entry still holds it.
+/// A record that leaves a token count out keeps the count of the last
+/// record that stated it, and the rank's entry offers it by name as old as
+/// that record is at the fresh one's sample. A heartbeat, a record that is
+/// the core alone, a second one, a record that states the used count alone,
+/// one more core record and the next heartbeat: each count is offered at
+/// its own record's age, the whole time since that record's sample, and
+/// with no age where its own record states it. The entry's two figures, which `GET /loads` and the
+/// gauges read, are the kept ones throughout.
 #[tokio::test]
-async fn a_core_record_offers_no_fixed_count_the_entry_kept() {
+async fn a_kept_token_count_is_offered_by_name_as_old_as_the_record_that_stated_it() {
     let (registry, monitor) = build_monitor();
     let worker = ready_worker("grpc://w1:9000", "llama-3");
     registry.register(Arc::clone(&worker)).unwrap();
-    let names = |rank: &SchedulerLoadSnapshot| -> Vec<String> {
-        rank.named_values()
-            .map(|value| value.name.to_string())
-            .collect()
+    let start = Instant::now();
+    let push = |record: &PushedRecord, ms: u64| {
+        monitor.apply_pushed_load(&worker, 0, record, start + Duration::from_millis(ms));
+        let rank0 = published_rank0(&monitor, "grpc://w1:9000");
+        let offered: Vec<_> = rank0
+            .named_values()
+            .map(|value| (value.name.to_string(), value.value, value.age_ms))
+            .collect();
+        (offered, (rank0.num_used_tokens, rank0.max_total_num_tokens))
+    };
+    let used = |count: f64, age| ("kv_tokens_used".to_owned(), count, age);
+    let capacity = |age| ("kv_tokens_capacity".to_owned(), 8_192.0, age);
+    let heartbeat = |count| pushed(7).used_tokens(count).total_tokens(8_192);
+
+    let stated = (vec![used(2_048.0, None), capacity(None)], (2_048, 8_192));
+    assert_eq!(push(&heartbeat(2_048), 0), stated);
+    let kept = (
+        vec![used(2_048.0, Some(40)), capacity(Some(40))],
+        (2_048, 8_192),
+    );
+    assert_eq!(push(&pushed(8), 40), kept);
+    let again = (
+        vec![used(2_048.0, Some(100)), capacity(Some(100))],
+        (2_048, 8_192),
+    );
+    assert_eq!(push(&pushed(8), 100), again);
+    // The used count alone: the capacity is as old as its own record.
+    let mixed = (vec![used(300.0, None), capacity(Some(150))], (300, 8_192));
+    assert_eq!(push(&pushed(9).used_tokens(300), 150), mixed);
+    // Behind it each count is as old as its own record.
+    let each = (
+        vec![used(300.0, Some(30)), capacity(Some(180))],
+        (300, 8_192),
+    );
+    assert_eq!(push(&pushed(9), 180), each);
+    let stated = (vec![used(500.0, None), capacity(None)], (500, 8_192));
+    assert_eq!(push(&heartbeat(500), 200), stated);
+}
+
+/// A kept count nothing has stated is not offered. A rank whose records
+/// have stated no used count keeps a zero no record said: here the first
+/// record states the capacity alone, and no record behind it offers the
+/// used count.
+#[tokio::test]
+async fn a_kept_token_count_of_no_known_age_is_not_offered_by_name() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let offered = |monitor: &WorkerMonitor| {
+        let rank0 = published_rank0(monitor, "grpc://w1:9000");
+        let offered: Vec<_> = rank0
+            .named_values()
+            .map(|value| (value.name.to_string(), value.value, value.age_ms))
+            .collect();
+        (offered, (rank0.num_used_tokens, rank0.max_total_num_tokens))
+    };
+    let capacity = |age| ("kv_tokens_capacity".to_owned(), 8_192.0, age);
+
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("grpc://w1:9000", "llama-3");
+    registry.register(Arc::clone(&worker)).unwrap();
+    monitor.apply_pushed_load(&worker, 0, &pushed(7).total_tokens(8_192), at(0));
+    assert_eq!(offered(&monitor), (vec![capacity(None)], (0, 8_192)));
+    for (ms, age) in [(40, 40), (100, 100)] {
+        monitor.apply_pushed_load(&worker, 0, &pushed(8), at(ms));
+        let kept = (vec![capacity(Some(age))], (0, 8_192));
+        assert_eq!(offered(&monitor), kept, "{ms} ms");
+    }
+}
+
+/// Each rank's entry of a report of several ranks states its own sample
+/// instant, and its two kept counts are as old as their statement at that
+/// instant, whatever the other ranks' records do. The report's one instant
+/// is its last record's, of whatever rank. Here rank 0's heartbeat, rank
+/// 1's, a core record of rank 0 and then one of rank 1: each rank's counts
+/// are offered at their age behind that rank's own heartbeat, and a rank
+/// whose own record states a count offers it with no age.
+#[tokio::test]
+async fn each_rank_of_a_report_of_several_states_its_own_sample_and_its_counts_ages() {
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("grpc://w1:9000", "llama-3");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    // A record is sampled a one-way margin ahead of its receipt.
+    let sampled = |ms: u64| Some(at(ms) - PUSHED_ONE_WAY_MARGIN);
+    let on_file = |monitor: &WorkerMonitor| {
+        let reports = monitor.pushed_reports.lock();
+        let report = &reports["grpc://w1:9000"].report;
+        let rows: Vec<_> = report
+            .loads
+            .iter()
+            .map(|row| {
+                let ages = (row.kept_used_tokens_age_ms, row.kept_total_tokens_age_ms);
+                let offered: Vec<_> = row.named_values().map(|value| value.age_ms).collect();
+                (row.dp_rank, row.sampled_at, ages, offered)
+            })
+            .collect();
+        (report.sampled_at, rows)
     };
     let heartbeat = pushed(7).used_tokens(2_048).total_tokens(8_192);
-    monitor.apply_pushed_load(&worker, 0, &heartbeat, Instant::now());
-    let rank0 = published_rank0(&monitor, "grpc://w1:9000");
-    assert_eq!(names(&rank0), ["kv_tokens_used", "kv_tokens_capacity"]);
 
-    monitor.apply_pushed_load(&worker, 0, &pushed(8), Instant::now());
-    let rank0 = published_rank0(&monitor, "grpc://w1:9000");
-    assert!(names(&rank0).is_empty());
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, at(0));
+    monitor.apply_pushed_load(&worker, 1, &heartbeat, at(10));
+    monitor.apply_pushed_load(&worker, 0, &pushed(8), at(40));
+    let stated = (None, None);
+    let (report, rows) = on_file(&monitor);
     assert_eq!(
-        (rank0.num_used_tokens, rank0.max_total_num_tokens),
-        (2_048, 8_192)
+        report,
+        sampled(40),
+        "the report's instant is its last record's"
+    );
+    let kept = (Some(40), Some(40));
+    assert_eq!(
+        rows,
+        [
+            (0, sampled(40), kept, vec![Some(40), Some(40)]),
+            (1, sampled(10), stated, vec![None, None]),
+        ]
+    );
+    // Rank 1's core record moves the report's instant and not rank 0's.
+    monitor.apply_pushed_load(&worker, 1, &pushed(8), at(100));
+    let (report, rows) = on_file(&monitor);
+    assert_eq!(report, sampled(100));
+    let later = (Some(90), Some(90));
+    assert_eq!(
+        rows,
+        [
+            (0, sampled(40), kept, vec![Some(40), Some(40)]),
+            (1, sampled(100), later, vec![Some(90), Some(90)]),
+        ]
+    );
+}
+
+/// The tick's own poll dates the row it lays at the instant its report is
+/// dated at, the read, and not at the tick's instant: the row states that
+/// sample, and its two counts are stated then. Here the tick's instant
+/// stands ten seconds ahead of the read. A record that is the core alone,
+/// sampled 500 ms behind the read, offers the poll's counts 500 ms old.
+/// The clock is the real one: the slack is the time the call itself took.
+#[tokio::test]
+async fn the_ticks_own_poll_dates_the_row_it_lays_at_its_read() {
+    let (registry, monitor, _sink) =
+        build_recording(PollMode::Poll, PolledRanks::default(), true, false);
+    let worker = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let heartbeat = pushed(7).used_tokens(2_048).total_tokens(8_192);
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, Instant::now());
+    let answer = WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 3,
+            num_used_tokens: 4_096,
+            max_total_num_tokens: 8_192,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut engine = vec![(Arc::clone(&worker), Some(answer))];
+    let before = Instant::now();
+    monitor.reconcile_engine(&mut engine, before + Duration::from_secs(10));
+    let after = Instant::now();
+    let row = |monitor: &WorkerMonitor| {
+        let reports = monitor.pushed_reports.lock();
+        reports["http://w:1"].report.loads[0].clone()
+    };
+    let laid = row(&monitor);
+    assert_eq!(
+        (laid.num_used_tokens, laid.max_total_num_tokens),
+        (4_096, 8_192)
+    );
+    let read = laid.sampled_at.expect("the row states its poll's instant");
+    assert!(
+        (before..=after).contains(&read),
+        "the row is dated at the read"
     );
 
-    // A record that carries one of the two offers that one.
-    let capacity = pushed(9).total_tokens(4_096);
-    monitor.apply_pushed_load(&worker, 0, &capacity, Instant::now());
-    let rank0 = published_rank0(&monitor, "grpc://w1:9000");
-    assert_eq!(names(&rank0), ["kv_tokens_capacity"]);
+    let received = after + PUSHED_ONE_WAY_MARGIN + Duration::from_millis(500);
+    monitor.apply_pushed_load(&worker, 0, &pushed(8), received);
+    let kept = row(&monitor);
     assert_eq!(
-        (rank0.num_used_tokens, rank0.max_total_num_tokens),
-        (2_048, 4_096)
+        (kept.num_used_tokens, kept.max_total_num_tokens),
+        (4_096, 8_192)
+    );
+    let slack = u32::try_from((after - before).as_millis()).unwrap() + 1;
+    let wanted = 500..=500 + slack;
+    let used = kept.kept_used_tokens_age_ms.expect("the poll stated it");
+    let total = kept.kept_total_tokens_age_ms.expect("the poll stated it");
+    assert!(wanted.contains(&used), "{used} ms, wanted {wanted:?}");
+    assert!(wanted.contains(&total), "{total} ms, wanted {wanted:?}");
+}
+
+/// A kept count's age is the whole time since its statement, taken at each
+/// record and rounded up to a millisecond. Gaps that are no whole number of
+/// milliseconds do not shorten it, however many records stand between: four
+/// hundred records 1.5 ms apart leave the count 600 ms old. And a record
+/// 0.3 ms behind the statement reads the count one millisecond old: a count
+/// never reads younger than it is.
+#[tokio::test]
+async fn a_kept_token_counts_age_is_not_shortened_by_gaps_of_no_whole_millisecond() {
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("grpc://w1:9000", "llama-3");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let start = Instant::now();
+    let ages = |record: &PushedRecord, micros: u64| {
+        monitor.apply_pushed_load(&worker, 0, record, start + Duration::from_micros(micros));
+        let rank0 = published_rank0(&monitor, "grpc://w1:9000");
+        (
+            rank0.kept_used_tokens_age_ms,
+            rank0.kept_total_tokens_age_ms,
+        )
+    };
+    let heartbeat = pushed(7).used_tokens(2_048).total_tokens(8_192);
+
+    assert_eq!(ages(&heartbeat, 0), (None, None));
+    let mut last = (None, None);
+    for nth in 1..=400 {
+        last = ages(&pushed(8), nth * 1_500);
+    }
+    assert_eq!(last, (Some(600), Some(600)));
+
+    assert_eq!(ages(&heartbeat, 700_000), (None, None));
+    assert_eq!(ages(&pushed(8), 700_300), (Some(1), Some(1)));
+    assert_eq!(ages(&pushed(8), 700_600), (Some(1), Some(1)));
+    assert_eq!(ages(&pushed(8), 701_200), (Some(2), Some(2)));
+}
+
+/// A count a poll's answer stated is as old as that poll behind the records
+/// that follow it. The stream goes quiet, a poll's answer is laid on the
+/// file, and a record that is the core alone comes: it keeps the poll's
+/// counts and offers them at the time since the poll, not at the time since
+/// the stream's last record. A record's sample stands a one-way margin
+/// ahead of its receipt, and a poll's at the instant its report is dated.
+#[tokio::test]
+async fn a_token_count_a_polls_answer_stated_is_as_old_as_that_poll() {
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("grpc://w1:9000", "llama-3");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let offered = |monitor: &WorkerMonitor| {
+        let rank0 = published_rank0(monitor, "grpc://w1:9000");
+        let offered: Vec<_> = rank0
+            .named_values()
+            .map(|value| (value.name.to_string(), value.value, value.age_ms))
+            .collect();
+        (offered, (rank0.num_used_tokens, rank0.max_total_num_tokens))
+    };
+    let polled = |age| {
+        let used = ("kv_tokens_used".to_owned(), 4_096.0, age);
+        let capacity = ("kv_tokens_capacity".to_owned(), 8_192.0, age);
+        (vec![used, capacity], (4_096, 8_192))
+    };
+
+    let heartbeat = pushed(7).used_tokens(2_048).total_tokens(8_192);
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, at(0));
+    let answer = WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 3,
+            num_used_tokens: 4_096,
+            max_total_num_tokens: 8_192,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    monitor.apply_polled_load("grpc://w1:9000", &answer, at(1_000));
+    let margin = u32::try_from(PUSHED_ONE_WAY_MARGIN.as_millis()).unwrap();
+    monitor.apply_pushed_load(&worker, 0, &pushed(8), at(1_100));
+    assert_eq!(offered(&monitor), polled(Some(100 - margin)));
+    monitor.apply_pushed_load(&worker, 0, &pushed(8), at(1_300));
+    assert_eq!(offered(&monitor), polled(Some(300 - margin)));
+}
+
+/// The instants of the two counts' statements are each rank's own, and a
+/// report that lists another rank keeps them: a second rank's record
+/// moves nothing of the first's, and a poll's answer laid on one rank's
+/// row states that row's counts alone. So once the second rank has left
+/// the file, a record of the first that is the core alone offers each
+/// count as old as the first's own last statement. A statement leaves
+/// the file with its row: a rank that comes behind one that left offers
+/// no count of the other's, and a rank that left and comes again has had
+/// nothing stated.
+#[tokio::test]
+async fn a_token_counts_statement_is_its_own_ranks_and_leaves_with_its_row() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let on_file = |monitor: &WorkerMonitor| {
+        let reports = monitor.pushed_reports.lock();
+        let row = reports["http://w:1"].report.loads[0].clone();
+        let ages = (row.kept_used_tokens_age_ms, row.kept_total_tokens_age_ms);
+        let offered: Vec<_> = row
+            .named_values()
+            .map(|value| (value.name.to_string(), value.age_ms))
+            .collect();
+        (row.dp_rank, ages, offered)
+    };
+    let heartbeat = pushed(7).used_tokens(2_048).total_tokens(8_192);
+
+    // Rank 0's stream is the newer at each poll. Rank 1 takes the first
+    // answer's entry, and leaves at the second, which does not name it.
+    let ranks = PolledRanks {
+        newer: vec![0],
+        leaving: vec![1],
+    };
+    let (registry, monitor, _sink) = build_recording(PollMode::Fallback, ranks, true, false);
+    let worker = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&worker)).unwrap();
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, at(0));
+    monitor.apply_pushed_load(&worker, 1, &heartbeat, at(10));
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, at(50));
+    let mut both = answer_of(0, 3);
+    both.loads.push(SchedulerLoadSnapshot {
+        dp_rank: 1,
+        num_used_tokens: 4_096,
+        max_total_num_tokens: 8_192,
+        ..Default::default()
+    });
+    both.dp_rank_count = 2;
+    let mut engine = vec![(Arc::clone(&worker), Some(both))];
+    monitor.reconcile_engine(&mut engine, at(60));
+    let laid = monitor.pushed_reports.lock()["http://w:1"].report.loads[1].clone();
+    assert_eq!((laid.dp_rank, laid.num_used_tokens), (1, 4_096));
+    let mut engine = vec![(Arc::clone(&worker), Some(answer_of(0, 3)))];
+    monitor.reconcile_engine(&mut engine, at(70));
+    // Rank 0's own heartbeat of 50 ms stated both: 50 ms old at 100.
+    monitor.apply_pushed_load(&worker, 0, &pushed(8), at(100));
+    let own = vec![
+        ("kv_tokens_used".to_owned(), Some(50)),
+        ("kv_tokens_capacity".to_owned(), Some(50)),
+    ];
+    assert_eq!(on_file(&monitor), (0, (Some(50), Some(50)), own));
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, at(150));
+    monitor.apply_pushed_load(&worker, 0, &pushed(8), at(190));
+    let kept = vec![
+        ("kv_tokens_used".to_owned(), Some(40)),
+        ("kv_tokens_capacity".to_owned(), Some(40)),
+    ];
+    assert_eq!(on_file(&monitor), (0, (Some(40), Some(40)), kept));
+
+    // Rank 0 leaves, and rank 1 comes with a record of the capacity alone.
+    let ranks = PolledRanks {
+        newer: Vec::new(),
+        leaving: vec![0],
+    };
+    let (registry, monitor, _sink) = build_recording(PollMode::Poll, ranks, true, false);
+    let worker = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&worker)).unwrap();
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, at(0));
+    let mut empty = vec![(Arc::clone(&worker), Some(WorkerLoadResponse::default()))];
+    monitor.reconcile_engine(&mut empty, at(10));
+    monitor.apply_pushed_load(&worker, 1, &pushed(3).total_tokens(8_192), at(100));
+    let stated = vec![("kv_tokens_capacity".to_owned(), None)];
+    assert_eq!(on_file(&monitor), (1, (None, None), stated));
+    // Rank 0 comes again with a record that is the core alone: the
+    // heartbeat it sent before it left states nothing of this row.
+    monitor.apply_pushed_load(&worker, 0, &pushed(8), at(200));
+    assert_eq!(on_file(&monitor), (0, (None, None), Vec::new()));
+
+    // Rank 0 leaves a file of two ranks. Rank 1 keeps its own statement,
+    // of 30 ms, and takes none of rank 0's place.
+    let ranks = PolledRanks {
+        newer: Vec::new(),
+        leaving: vec![0],
+    };
+    let (registry, monitor, _sink) = build_recording(PollMode::Poll, ranks, true, false);
+    let worker = ready_worker("http://w:1", "m");
+    registry.register(Arc::clone(&worker)).unwrap();
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, at(0));
+    monitor.apply_pushed_load(&worker, 1, &heartbeat, at(30));
+    let mut empty = vec![(Arc::clone(&worker), Some(WorkerLoadResponse::default()))];
+    monitor.reconcile_engine(&mut empty, at(40));
+    monitor.apply_pushed_load(&worker, 1, &pushed(8), at(100));
+    let own = vec![
+        ("kv_tokens_used".to_owned(), Some(70)),
+        ("kv_tokens_capacity".to_owned(), Some(70)),
+    ];
+    assert_eq!(on_file(&monitor), (1, (Some(70), Some(70)), own));
+}
+
+/// A poll's answer laid on one rank of a file of two dates that rank's row
+/// at the poll and states its counts then, and leaves the other rank's row
+/// and statement as they were. The answer here names rank 1 alone and
+/// counts two ranks. A core record of rank 1 behind it offers the poll's
+/// counts as old as the poll, and one of rank 0 offers rank 0's own, as
+/// old as its heartbeat.
+#[tokio::test]
+async fn a_polls_answer_laid_on_one_rank_of_two_states_that_ranks_counts() {
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("grpc://w1:9000", "llama-3");
+    registry.register(Arc::clone(&worker)).unwrap();
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let rows = |monitor: &WorkerMonitor| {
+        let reports = monitor.pushed_reports.lock();
+        let rows = reports["grpc://w1:9000"].report.loads.iter();
+        rows.map(|row| {
+            let ages = (row.kept_used_tokens_age_ms, row.kept_total_tokens_age_ms);
+            (row.dp_rank, row.sampled_at, row.num_used_tokens, ages)
+        })
+        .collect::<Vec<_>>()
+    };
+    let heartbeat = pushed(7).used_tokens(2_048).total_tokens(8_192);
+    monitor.apply_pushed_load(&worker, 0, &heartbeat, at(0));
+    monitor.apply_pushed_load(&worker, 1, &heartbeat, at(10));
+    let answer = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 1,
+            num_running_reqs: 3,
+            num_used_tokens: 4_096,
+            max_total_num_tokens: 8_192,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    monitor.apply_polled_load("grpc://w1:9000", &answer, at(1_000));
+    let margin = PUSHED_ONE_WAY_MARGIN;
+    let stated = (None, None);
+    assert_eq!(
+        rows(&monitor),
+        [
+            (0, Some(at(0) - margin), 2_048, stated),
+            (1, Some(at(1_000)), 4_096, stated),
+        ]
+    );
+    let since = |ms: u64| u32::try_from((Duration::from_millis(ms) - margin).as_millis()).ok();
+    monitor.apply_pushed_load(&worker, 1, &pushed(8), at(1_100));
+    monitor.apply_pushed_load(&worker, 0, &pushed(8), at(1_200));
+    assert_eq!(
+        rows(&monitor),
+        [
+            (
+                0,
+                Some(at(1_200) - margin),
+                2_048,
+                (Some(1_200), Some(1_200))
+            ),
+            (1, Some(at(1_100) - margin), 4_096, (since(100), since(100))),
+        ]
     );
 }
 
 /// A count its record states is offered, zero included: an engine that
-/// goes idle states zero tokens held. A record that leaves the count out
-/// offers none, and neither does a rank's first record that states none.
+/// goes idle states zero tokens held. A rank's first record that states no
+/// count offers none. A record that leaves a stated count out offers the
+/// last record's, the zero too.
 #[tokio::test]
-async fn a_record_offers_the_count_it_states_at_zero_and_none_it_leaves_out() {
+async fn a_stated_zero_is_offered_and_a_first_record_that_states_no_count_offers_none() {
     let (registry, monitor) = build_monitor();
     let worker = ready_worker("grpc://w1:9000", "llama-3");
     registry.register(Arc::clone(&worker)).unwrap();
@@ -1326,9 +1757,10 @@ async fn a_record_offers_the_count_it_states_at_zero_and_none_it_leaves_out() {
     monitor.apply_pushed_load(&worker, 0, &idle, Instant::now());
     assert_eq!(offered(&monitor), counts(0.0));
 
-    // Left out: none is offered, and the entry keeps the last counts.
+    // Left out: the entry keeps the last counts and offers them, the zero
+    // too.
     monitor.apply_pushed_load(&worker, 0, &pushed(9), Instant::now());
-    assert!(offered(&monitor).is_empty());
+    assert_eq!(offered(&monitor), counts(0.0));
     let rank0 = published_rank0(&monitor, "grpc://w1:9000");
     assert_eq!(
         (rank0.num_used_tokens, rank0.max_total_num_tokens),
@@ -1380,10 +1812,17 @@ async fn a_pushed_heartbeat_with_no_capacity_offers_neither_fixed_count() {
     );
 
     // A record that carries a held count and leaves its capacity out: the
-    // entry keeps the capacity of the record before, so the rank has one,
-    // and the count the record carried is offered.
+    // entry keeps the capacity of the record before, so the rank has one.
+    // The count the record carried is offered, and the kept capacity
+    // beside it.
     monitor.apply_pushed_load(&worker, 0, &pushed(10).used_tokens(211), Instant::now());
-    assert_eq!(offered(&monitor), [("kv_tokens_used".to_owned(), 211.0)]);
+    assert_eq!(
+        offered(&monitor),
+        [
+            ("kv_tokens_used".to_owned(), 211.0),
+            ("kv_tokens_capacity".to_owned(), 8_192.0)
+        ]
+    );
     assert_eq!(figures(&monitor), (211, 8_192));
 }
 
@@ -1662,7 +2101,7 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
 /// counts the skip; the record fed the `smg_engine_*` gauges on its
 /// way in, so suppression blanks nothing. Once the records are older
 /// than the interval the tick polls again (here a URL nobody serves:
-/// the failed poll prunes the entry, as a failed poll always has).
+/// the failed poll removes the report from the live view).
 #[test]
 fn a_tick_skips_a_worker_whose_stream_pushed_within_the_interval() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1812,10 +2251,7 @@ enum Said {
     Tick(usize, Vec<(String, usize, bool)>),
 }
 
-/// A sink that only records: what the monitor says is kept in order, each
-/// question gets the answer the case set, and nothing is written anywhere.
-/// It reads the lock of the monitor's reports at each call, so a case tells
-/// which calls the monitor makes under it.
+/// Records calls in order and which ones hold the reports lock.
 struct RecordingLoadSink {
     said: Mutex<Vec<Said>>,
     /// The workers the sink was told to forget, in order.
@@ -1823,6 +2259,9 @@ struct RecordingLoadSink {
     polled_values: Mutex<Vec<NamedValue>>,
     /// The instant the last failed fetch was said with.
     failed_at: Mutex<Option<Instant>>,
+    on_tick: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     mode: PollMode,
     ranks: PolledRanks,
     needs: bool,
@@ -1872,6 +2311,10 @@ impl LoadSink for RecordingLoadSink {
     }
 
     fn poll_mode(&self, worker: &Arc<dyn Worker>, _now: Instant, _interval: Duration) -> PollMode {
+        let decision = self.on_decision.lock().take();
+        if let Some(run) = decision {
+            run();
+        }
         self.said
             .lock()
             .push(Said::PollMode(worker.url().to_string()));
@@ -1903,6 +2346,10 @@ impl LoadSink for RecordingLoadSink {
     }
 
     fn fetch_failed(&self, members: &[Arc<dyn Worker>], polled_at: Instant) {
+        if let Some(run) = self.on_failure.lock().take() {
+            assert!(!self.locked());
+            run();
+        }
         *self.failed_at.lock() = Some(polled_at);
         let locked = self.locked();
         let urls = members
@@ -1928,6 +2375,10 @@ impl LoadSink for RecordingLoadSink {
     }
 
     fn tick(&self, tick: &GroupTick<'_>) {
+        if let Some(run) = self.on_tick.lock().take() {
+            assert!(!self.locked(), "the sink can publish a push here");
+            run();
+        }
         let reports = tick
             .reports
             .iter()
@@ -1963,6 +2414,9 @@ fn build_recording(
         forgotten: Mutex::new(Vec::new()),
         polled_values: Mutex::new(Vec::new()),
         failed_at: Mutex::new(None),
+        on_tick: Mutex::new(None),
+        on_failure: Mutex::new(None),
+        on_decision: Mutex::new(None),
         mode,
         ranks,
         needs,
@@ -2134,6 +2588,98 @@ async fn an_engines_answer_crosses_whole_and_the_file_is_laid_by_the_sinks_ranks
         vec![false],
         "an answer with no token capacity lists no ranks for a cache"
     );
+}
+
+/// A worker can leave, and another take its URL, while its engine's answer
+/// is open. An answer that comes then is not told to the sink, as an answer
+/// or as a failed fetch. A fetch that fails then is said as a failed fetch
+/// for the worker it was asked for, as where no worker took the URL. The
+/// batch holds no report either way.
+#[tokio::test]
+async fn a_late_answer_is_not_said_and_a_late_failed_fetch_is_said_as_one() {
+    for late in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
+        // The engine says when it is asked and holds its answer until it is
+        // let go.
+        let (asked, let_go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let app = axum::Router::new().route(
+            "/v1/loads",
+            axum::routing::get({
+                let (asked, let_go) = (Arc::clone(&asked), Arc::clone(&let_go));
+                move || {
+                    let (asked, let_go) = (Arc::clone(&asked), Arc::clone(&let_go));
+                    async move {
+                        asked.notify_one();
+                        let_go.notified().await;
+                        (late, r#"{"loads":[{"dp_rank":0,"num_running_reqs":3}]}"#)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serve");
+        });
+
+        let (registry, monitor, sink) =
+            build_recording(PollMode::Poll, PolledRanks::default(), true, false);
+        let engine_worker = |model: &str| -> Arc<dyn Worker> {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(&url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Http)
+                    .runtime_type(RuntimeType::Vllm)
+                    .model(ModelCard::new(model))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            worker.set_status(WorkerStatus::Ready);
+            worker
+        };
+        let left = registry.register(engine_worker("a")).unwrap();
+        let group = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+        let tick = poll_group_once(&monitor, &group, Duration::from_secs(10), Instant::now());
+        tokio::pin!(tick);
+        tokio::select! {
+            () = &mut tick => panic!("the tick ended ahead of its engine's answer"),
+            () = asked.notified() => {}
+        }
+        assert!(registry.remove(&left).is_some());
+        registry.register(engine_worker("b")).unwrap();
+        sink.said.lock().clear();
+
+        let_go.notify_one();
+        tick.await;
+        let said = sink.said.lock();
+        let (batches, told): (Vec<&Said>, Vec<&Said>) =
+            said.iter().partition(|said| matches!(said, Said::Tick(..)));
+        assert!(
+            batches
+                .iter()
+                .all(|batch| matches!(batch, Said::Tick(_, reports) if reports.is_empty())),
+            "{late}: the batch holds no report: {batches:?}"
+        );
+        if late == StatusCode::OK {
+            assert!(told.is_empty(), "an answer that came is not told: {told:?}");
+        } else {
+            assert_eq!(
+                told,
+                [&Said::FetchFailed(vec![url.clone()], false)],
+                "a fetch that failed is said as one, for the worker it was asked for"
+            );
+        }
+    }
 }
 
 /// An answer that brought no row and a fetch that failed are said apart: the
@@ -3472,22 +4018,16 @@ async fn the_batchs_sentinel_covers_every_rank_of_the_row() {
     );
 }
 
-/// A tick's poll of the worker at `http://w:1`, by what it leaves: the
-/// file's lay, the answer's series and the published row.
 fn polled(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>, answer: WorkerLoadResponse) {
-    let _ = monitor.apply_polled_load("http://w:1", &answer, Instant::now());
-    Metrics::record_engine_load(
-        worker.as_ref(),
+    let engine = vec![(Arc::clone(worker), Some(answer))];
+    let run = monitor.polls.lock().run;
+    let members = std::slice::from_ref(worker);
+    assert!(monitor.publish_polled(
+        run,
         worker.model_id(),
-        registered_engine_role(*worker.worker_type()),
-        &answer,
-    );
-    let reports = monitor.pushed_reports.lock();
-    monitor.publish_rows(
-        &reports,
-        &["http://w:1".to_string()],
-        vec![(Arc::clone(worker), Arc::new(answer))],
-    );
+        members,
+        vec![PollAnswer::new(Instant::now(), None, engine)]
+    ));
 }
 
 /// A polled row can go under its successor's ahead of its own worker's
@@ -3509,11 +4049,7 @@ async fn a_row_that_went_under_its_successors_ends_with_its_far_ranks() {
         polled(&monitor, &first, answer);
         let next = ready_worker("http://w:1", "m");
         assert!(registry.replace(&id, Arc::clone(&next)));
-        monitor.publish_polled(
-            "m",
-            &["http://w:1".to_string()],
-            vec![(Arc::clone(&next), answer_of(0, 9), false)],
-        );
+        polled(&monitor, &next, answer_of(0, 9));
 
         monitor.evict_worker_loads(&first);
         monitor.flush_pending_evictions();
@@ -3527,12 +4063,9 @@ async fn a_row_that_went_under_its_successors_ends_with_its_far_ranks() {
     );
 }
 
-/// A tick can prune a row behind its worker's leave and ahead of the
-/// eviction's batch: the worker's answer came late and the fence refused
-/// it. The batch then finds no row at the URL. The row ends at that
-/// publish, and its series with it.
+/// A late answer leaves the departed worker's row for eviction to end its series.
 #[tokio::test]
-async fn a_row_a_tick_prunes_behind_its_workers_leave_ends_its_series() {
+async fn a_late_empty_answer_leaves_the_row_and_its_series_to_eviction() {
     let rendered = render_with_recorder(|| {
         let (registry, monitor) = build_monitor();
         let worker = ready_worker("http://w:1", "m");
@@ -3540,7 +4073,8 @@ async fn a_row_a_tick_prunes_behind_its_workers_leave_ends_its_series() {
         polled(&monitor, &worker, answer_of(0, 7));
         registry.transition_status(&id, WorkerStatus::NotReady);
         monitor.evict_worker_loads(&worker);
-        monitor.publish_polled("m", &["http://w:1".to_string()], Vec::new());
+        polled(&monitor, &worker, WorkerLoadResponse::default());
+        assert!(monitor.load_snapshot().contains("http://w:1"));
 
         monitor.flush_pending_evictions();
 
@@ -4051,6 +4585,29 @@ fn the_sentinel_walks_a_rank_once_however_often_the_ended_row_names_it() {
     assert_eq!(asks(2), asks(0), "rank 2, named three times: {asked:?}");
 }
 
+/// A grouped HTTP prefill may report a routing width above the telemetry
+/// bound. Cleanup only visits publishable ranks and any actual older rows.
+#[test]
+fn a_grouped_http_workers_sentinel_uses_its_telemetry_width() {
+    let limit = i32::try_from(value_bounds::MAX_RANKS).unwrap();
+    let mut spec = crate::worker::WorkerSpec::new("http://w:1");
+    spec.dp_size = Some(value_bounds::MAX_RANKS * 2);
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(spec).build());
+    let ended = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: limit + 2,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let asked = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    write_sentinel(&worker, Some(&ended), |_, rank, _| {
+        asked.borrow_mut().insert(rank);
+        true
+    });
+    assert_eq!(asked.into_inner(), (0..limit).chain([limit + 2]).collect());
+}
+
 /// A poll's series and its rows go out under one hold of the lock of the
 /// reports, where a record and the sentinel write theirs: nothing runs
 /// between a tick's series and its row.
@@ -4063,11 +4620,7 @@ fn a_polls_rows_wait_for_the_lock_of_the_reports() {
     let tick = std::thread::spawn({
         let monitor = Arc::clone(&monitor);
         move || {
-            monitor.publish_polled(
-                "m",
-                &["http://w:1".to_string()],
-                vec![(worker, answer_of(0, 9), false)],
-            );
+            polled(&monitor, &worker, answer_of(0, 9));
         }
     });
     std::thread::sleep(Duration::from_millis(50));
@@ -4094,11 +4647,7 @@ fn a_polls_answer_for_a_worker_that_left_writes_no_series() {
     registry.transition_status(&id, WorkerStatus::NotReady);
 
     let rendered = render_with_recorder(|| {
-        monitor.publish_polled(
-            "m",
-            &["http://w:1".to_string()],
-            vec![(worker, answer_of(0, 9), false)],
-        );
+        polled(&monitor, &worker, answer_of(0, 9));
     });
 
     assert!(

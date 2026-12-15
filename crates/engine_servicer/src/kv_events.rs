@@ -146,12 +146,13 @@
 //! [`crate::kv_wire`].
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::RangeInclusive,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use engine_zmq_adapter::ZmqEngineClient;
 use engine_zmq_client::codec::TrailingTolerant;
 use futures::stream;
 use smg_grpc_client::common_proto::{self as common};
@@ -168,6 +169,7 @@ use crate::{
     kv_history::{EncodedBatch, History, Window},
     kv_state::{LiveState, RankCut, Snapshot, SnapshotChunks},
     kv_wire::{low64_big_endian, Counts as WireCounts, Normalizer, WireBatch, WireEvent},
+    servicer::{KvRelayState, Shared as ServicerShared},
     BoxStream,
 };
 
@@ -246,6 +248,9 @@ pub struct RankSource {
     pub endpoint: String,
     /// Its replay ROUTER, when the engine runs one.
     pub replay_endpoint: Option<String>,
+    /// Per-rank subscription topic prefix override; `None` falls back to
+    /// [`RelayConfig::topic`].
+    pub topic: Option<String>,
 }
 
 /// One engine's relay settings.
@@ -277,8 +282,18 @@ impl RelayConfig {
         topic: &str,
         ranks: u32,
     ) -> Self {
+        Self::from_sources(
+            rank_sources(kv_events_endpoint, replay_endpoint, ranks),
+            topic,
+        )
+    }
+
+    /// A relay over explicit per-rank `sources` (e.g. from connected engines'
+    /// handshake metadata across nodes), with the history caps from the
+    /// environment.
+    pub(crate) fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
         Self {
-            sources: rank_sources(kv_events_endpoint, replay_endpoint, ranks),
+            sources,
             topic: topic.to_string(),
             history_batches: env_usize(HISTORY_BATCHES_ENV, DEFAULT_HISTORY_BATCHES),
             history_bytes: env_usize(HISTORY_BYTES_ENV, DEFAULT_HISTORY_BYTES),
@@ -312,8 +327,369 @@ pub(crate) fn rank_sources(
             rank: i32::try_from(rank).unwrap_or(i32::MAX),
             endpoint: endpoint_for_rank(kv_events_endpoint, rank),
             replay_endpoint: replay.map(|endpoint| endpoint_for_rank(endpoint, rank)),
+            topic: None,
         })
         .collect()
+}
+
+/// How [`sources_from_engines`] treats wildcard (`*`, `0.0.0.0`, `[::]`, `::`)
+/// and loopback (`127.0.0.1`, `localhost`, `[::1]`) KV-event endpoints reported
+/// by engines at handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndpointLocality {
+    /// Same-host `ipc://` transport: every rank lives on this host, so bind
+    /// wildcards rewrite to loopback and loopback endpoints are reachable.
+    SameHost,
+    /// Loopback `tcp://` transport (e.g. `tcp://127.0.0.1:<port>`): explicit
+    /// loopback endpoints are reachable, while multi-rank bind wildcards
+    /// cannot be disambiguated across ranks and are refused.
+    LoopbackTcp,
+    /// Cross-host `tcp://` transport (non-loopback host): remote ranks live on
+    /// other nodes, so wildcard, loopback, and node-local publisher endpoints
+    /// would dial the leader host instead of the remote node and are refused.
+    CrossHostTcp,
+}
+
+impl EndpointLocality {
+    /// Classify a servicer's `ipc_base_url` as same-host `ipc://`, loopback
+    /// `tcp://`, or cross-host `tcp://`.
+    pub(crate) fn from_base_url(base_url: &str) -> Self {
+        let Some(host) = tcp_host(base_url) else {
+            return Self::SameHost;
+        };
+        if is_loopback_host(host) {
+            Self::LoopbackTcp
+        } else {
+            Self::CrossHostTcp
+        }
+    }
+}
+
+/// Outcome of resolving per-rank KV-event publisher sources from connected
+/// engines' handshake `EngineCoreReadyResponse.kv_events_config`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HandshakeKvSources {
+    /// No connected engine reported an enabled ZMQ publisher.
+    NoneReported,
+    /// Every connected engine reported a reachable, distinct enabled ZMQ
+    /// publisher, sorted by rank with each rank's own subscription topic
+    /// preserved.
+    Ready { sources: Vec<RankSource> },
+    /// Connected engines reported unroutable (wildcard, loopback, node-local,
+    /// or ephemeral port `0`), duplicate, or partial-subset KV-event
+    /// endpoints; no relay should be installed.
+    Unroutable,
+}
+
+/// Split the `authority` of a `tcp://<host>:<port>` URL into `(bare_host, port)`,
+/// stripping brackets around an IPv6 literal.
+fn split_tcp_host_port(authority: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = after.strip_prefix(':')?;
+        (!host.is_empty() && !port.is_empty()).then_some((host, port))
+    } else {
+        let (host, port) = authority.rsplit_once(':')?;
+        (!host.is_empty() && !port.is_empty()).then_some((host, port))
+    }
+}
+
+/// The bare host of a `tcp://` endpoint (brackets stripped for IPv6 literals),
+/// or `None` when `endpoint` is not a `tcp://` address.
+fn tcp_host(endpoint: &str) -> Option<&str> {
+    let authority = endpoint.strip_prefix("tcp://")?;
+    if let Some((host, _)) = split_tcp_host_port(authority) {
+        return Some(host);
+    }
+    let host = authority
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(authority);
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether `host` is a wildcard/unspecified bind address (`*`, `0.0.0.0`, `::`).
+fn is_wildcard_host(host: &str) -> bool {
+    host == "*"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified())
+}
+
+/// Whether `host` is a loopback address (`localhost`, `127.0.0.0/8`, `::1`).
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether a `tcp://<host>:<port>` endpoint names port `0` (an ephemeral bind
+/// specifier such as `tcp://*:0` that cannot be dialed as a SUB target without
+/// the concrete bound port reported at handshake).
+fn is_ephemeral_tcp_port(endpoint: &str) -> bool {
+    endpoint
+        .strip_prefix("tcp://")
+        .and_then(split_tcp_host_port)
+        .is_some_and(|(_, port)| port == "0")
+}
+
+/// Return why falling back to single-host `KvEventRelay::for_publisher` from
+/// boot config is unsafe when connected engines reported no `kv_events_config`
+/// at handshake, or `None` when the fallback may proceed.
+pub(crate) fn fallback_refusal_reason(
+    endpoint: &str,
+    replay_endpoint: &str,
+    locality: EndpointLocality,
+    engine_count: usize,
+) -> Option<&'static str> {
+    if locality == EndpointLocality::CrossHostTcp && engine_count > 1 {
+        return Some("single-host port offsetting cannot reach remote ranks");
+    }
+    let replay = (!replay_endpoint.is_empty()).then_some(replay_endpoint);
+    for ep in [Some(endpoint), replay].into_iter().flatten() {
+        if is_ephemeral_tcp_port(ep) {
+            return Some("port 0 requires handshake-reported bound endpoints");
+        }
+        if unroutable_endpoint_kind(ep, locality, engine_count).is_some() {
+            return Some("wildcard, loopback, or node-local endpoint is unroutable on tcp://");
+        }
+    }
+    None
+}
+
+/// Return why `endpoint` cannot be dialed reliably under `locality` for a
+/// group of `engine_count` engines, or `None` when it is usable.
+fn unroutable_endpoint_kind(
+    endpoint: &str,
+    locality: EndpointLocality,
+    engine_count: usize,
+) -> Option<&'static str> {
+    if matches!(locality, EndpointLocality::CrossHostTcp)
+        && (endpoint.starts_with("ipc://") || endpoint.starts_with("inproc://"))
+    {
+        return Some("node-local");
+    }
+    let host = tcp_host(endpoint)?;
+    match locality {
+        EndpointLocality::SameHost => None,
+        EndpointLocality::LoopbackTcp => {
+            (engine_count > 1 && is_wildcard_host(host)).then_some("wildcard")
+        }
+        EndpointLocality::CrossHostTcp => {
+            if is_wildcard_host(host) {
+                Some("wildcard")
+            } else if is_loopback_host(host) {
+                Some("loopback")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Per-rank publisher sources reported by connected engines in their handshake
+/// `EngineCoreReadyResponse.kv_events_config`, sorted by rank.
+///
+/// Each engine reports its own already-offset endpoint and subscription topic,
+/// so port offsetting is skipped (`dp_rank = 0`) and each [`RankSource`] keeps
+/// its own `topic` filter (preventing cross-node topic mismatches from silently
+/// dropping events). Unroutable endpoints (wildcards, loopback, node-local, or
+/// ephemeral port `0`), partial-subset reporting (only some ranks enabled), or
+/// duplicate resolved endpoints across distinct DP ranks log a warning and
+/// return [`HandshakeKvSources::Unroutable`] so the servicer never installs a
+/// half-blind or duplicated relay that skews cache-aware routing.
+pub(crate) fn sources_from_engines(
+    engines: &[engine_zmq_client::transport::ConnectedEngine],
+    locality: EndpointLocality,
+) -> HandshakeKvSources {
+    let mut by_rank: BTreeMap<i32, RankSource> = BTreeMap::new();
+    for engine in engines {
+        let Some(cfg) = engine.ready_response.kv_events_config.as_ref() else {
+            continue;
+        };
+        if !cfg.enable_kv_cache_events || cfg.publisher != "zmq" || cfg.endpoint.is_empty() {
+            continue;
+        }
+        let rank_u32 = engine
+            .engine_id
+            .engine_index()
+            .unwrap_or(engine.ready_response.data_parallel_rank);
+        let rank = i32::try_from(rank_u32).unwrap_or(i32::MAX);
+        let replay = cfg
+            .replay_endpoint
+            .as_deref()
+            .filter(|endpoint| !endpoint.is_empty());
+        for (field, ep) in [
+            ("endpoint", Some(cfg.endpoint.as_str())),
+            ("replay_endpoint", replay),
+        ] {
+            if let Some(ep) = ep {
+                if is_ephemeral_tcp_port(ep) {
+                    warn!(
+                        rank,
+                        field,
+                        endpoint = %ep,
+                        "engine reported an unresolved port 0 KV-event {field} at handshake; \
+                         refusing to install a broken KV-event relay"
+                    );
+                    return HandshakeKvSources::Unroutable;
+                }
+                if let Some(kind) = unroutable_endpoint_kind(ep, locality, engines.len()) {
+                    warn!(
+                        rank,
+                        field,
+                        endpoint = %ep,
+                        kind,
+                        "engine reported a {kind} KV-event {field} on tcp:// transport; refusing \
+                         to install a partial or loopback-rewritten KV-event relay (configure \
+                         --kv-events-config so each node binds and reports its reachable IP)"
+                    );
+                    return HandshakeKvSources::Unroutable;
+                }
+            }
+        }
+        by_rank.entry(rank).or_insert_with(|| RankSource {
+            rank,
+            endpoint: endpoint_for_rank(&cfg.endpoint, 0),
+            replay_endpoint: replay.map(|endpoint| endpoint_for_rank(endpoint, 0)),
+            topic: Some(cfg.topic.clone()),
+        });
+    }
+    if by_rank.is_empty() {
+        return HandshakeKvSources::NoneReported;
+    }
+    if engines.len() > 1 && by_rank.len() < engines.len() {
+        warn!(
+            reporting_ranks = by_rank.len(),
+            total_ranks = engines.len(),
+            "only a subset of connected ranks reported an enabled ZMQ kv_events_config; refusing \
+             to install a partial KV-event relay that would skew cache-aware routing"
+        );
+        return HandshakeKvSources::Unroutable;
+    }
+    let mut seen_endpoints: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_replays: BTreeSet<&str> = BTreeSet::new();
+    for source in by_rank.values() {
+        if !seen_endpoints.insert(source.endpoint.as_str()) {
+            warn!(
+                rank = source.rank,
+                endpoint = %source.endpoint,
+                "multiple DP ranks reported the same resolved KV-event endpoint; refusing to \
+                 install a relay that would subscribe twice to one publisher"
+            );
+            return HandshakeKvSources::Unroutable;
+        }
+        if let Some(replay) = source.replay_endpoint.as_deref() {
+            if !seen_replays.insert(replay) {
+                warn!(
+                    rank = source.rank,
+                    replay_endpoint = %replay,
+                    "multiple DP ranks reported the same resolved KV-event replay endpoint; \
+                     refusing to install an ambiguous KV-event relay"
+                );
+                return HandshakeKvSources::Unroutable;
+            }
+        }
+    }
+    HandshakeKvSources::Ready {
+        sources: by_rank.into_values().collect(),
+    }
+}
+
+/// Initial KV-event relay state for a servicer at boot.
+///
+/// Over `tcp://` (multi-node DP), remote ranks' publisher addresses are not
+/// known until the engines report `kv_events_config` at handshake, so the relay
+/// starts in [`KvRelayState::Pending`] and is installed in
+/// [`install_handshake_relay`] once all ranks connect. Same-host `ipc://`
+/// launches install the boot relay immediately (rank `r` on `base_port + r`).
+pub(crate) fn boot_relay_state(
+    ipc_base_url: &str,
+    endpoint: &str,
+    replay_endpoint: Option<&str>,
+    topic: &str,
+    ranks: u32,
+) -> KvRelayState {
+    if ipc_base_url.starts_with("tcp://") {
+        KvRelayState::Pending
+    } else {
+        KvRelayState::from(KvEventRelay::for_publisher(
+            endpoint,
+            replay_endpoint,
+            topic,
+            ranks,
+        ))
+    }
+}
+
+/// Complete deferred KV-event relay setup after a `tcp://` engine handshake.
+///
+/// No-op on same-host `ipc://` transport (where the boot relay is already
+/// installed). Over `tcp://`, installs a relay from handshake-reported per-rank
+/// `kv_events_config` sources when all connected ranks report distinct routable
+/// endpoints, falls back to single-host port-offsetting only when safe, or
+/// transitions the relay to [`KvRelayState::Disabled`].
+pub(crate) fn install_handshake_relay(
+    shared: &ServicerShared,
+    client: &ZmqEngineClient,
+    locality: EndpointLocality,
+    boot_endpoint: &str,
+    boot_replay_endpoint: &str,
+    boot_topic: &str,
+) {
+    if locality == EndpointLocality::SameHost {
+        return;
+    }
+    match sources_from_engines(client.engines(), locality) {
+        HandshakeKvSources::Ready { sources } => {
+            let relay = KvEventRelay::new(RelayConfig::from_sources(sources, ""));
+            shared.install_kv_relay(relay);
+        }
+        HandshakeKvSources::Unroutable => {
+            shared.disable_kv_relay();
+        }
+        HandshakeKvSources::NoneReported => {
+            if shared.kv_relay().is_none() && !boot_endpoint.is_empty() {
+                if let Some(reason) = fallback_refusal_reason(
+                    boot_endpoint,
+                    boot_replay_endpoint,
+                    locality,
+                    client.engine_count(),
+                ) {
+                    warn!(
+                        endpoint = %boot_endpoint,
+                        replay_endpoint = %boot_replay_endpoint,
+                        ranks = client.engine_count(),
+                        reason,
+                        "connected engines reported no kv_events_config at handshake; \
+                         leaving KV-event relay disabled"
+                    );
+                    shared.disable_kv_relay();
+                } else {
+                    warn!(
+                        endpoint = %boot_endpoint,
+                        ranks = client.engine_count(),
+                        "connected engines reported no kv_events_config at handshake; \
+                         falling back to port-offsetting kv_events_endpoint on a \
+                         single host"
+                    );
+                    if let Some(relay) = KvEventRelay::for_publisher(
+                        boot_endpoint,
+                        Some(boot_replay_endpoint),
+                        boot_topic,
+                        u32::try_from(client.engine_count()).unwrap_or(1),
+                    ) {
+                        shared.install_kv_relay(relay);
+                    } else {
+                        shared.disable_kv_relay();
+                    }
+                }
+            } else if shared.kv_relay().is_none() {
+                shared.disable_kv_relay();
+            }
+        }
+    }
 }
 
 /// Where the relay reads the engine's load for the record it attaches to
@@ -346,7 +722,7 @@ pub(crate) trait RankLoads: Send + Sync {
     fn engine_link(&self) -> &EngineLink;
 
     /// The data-parallel ranks the servicer serves now (`Shared::rank_count`):
-    /// how many records a records-only stream reports per tick.
+    /// how many records a records-only stream reads at a time.
     fn rank_count(&self) -> usize;
 }
 
@@ -425,11 +801,7 @@ impl RankClock {
             .last_record
             .as_ref()
             .is_none_or(|last| load_changed(last, record));
-        let due_after = if self.idle_heartbeats >= 2 {
-            heartbeat_backoff
-        } else {
-            heartbeat_interval
-        };
+        let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
             .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
@@ -442,6 +814,32 @@ impl RankClock {
             self.idle_heartbeats.saturating_add(1)
         };
         true
+    }
+
+    /// The silence after which the rank's next heartbeat is due:
+    /// `heartbeat_backoff` after two unchanged heartbeats, else
+    /// `heartbeat_interval`.
+    fn heartbeat_after(
+        &self,
+        heartbeat_interval: Duration,
+        heartbeat_backoff: Duration,
+    ) -> Duration {
+        if self.idle_heartbeats >= 2 {
+            heartbeat_backoff
+        } else {
+            heartbeat_interval
+        }
+    }
+
+    /// When the rank's next heartbeat is due with no change, `None` before
+    /// its first record: what a reader that does not poll waits for.
+    pub(crate) fn heartbeat_at(
+        &self,
+        heartbeat_interval: Duration,
+        heartbeat_backoff: Duration,
+    ) -> Option<tokio::time::Instant> {
+        let after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
+        self.last_sent_at.map(|at| at + after)
     }
 
     /// `record` went out at `now`, on a `load_only` batch or with events.
@@ -512,13 +910,29 @@ pub(crate) fn env_usize(name: &str, default: usize) -> usize {
 }
 
 /// Resolve a KV-events PUB endpoint to a connectable SUB address: bind
-/// wildcards become loopback, and under data parallelism rank `dp_rank`
-/// publishes on `base_port + dp_rank` (tcp only; ipc/inproc get no port
-/// arithmetic).
+/// wildcards (`*`, `0.0.0.0`, `[::]`, `::`) become loopback (`127.0.0.1` or
+/// `[::1]`), and under data parallelism rank `dp_rank` publishes on
+/// `base_port + dp_rank` (tcp only; ipc/inproc get no port arithmetic).
 pub(crate) fn endpoint_for_rank(endpoint: &str, dp_rank: u32) -> String {
-    let resolved = endpoint
-        .replace('*', "127.0.0.1")
-        .replace("0.0.0.0", "127.0.0.1");
+    let resolved = match endpoint.strip_prefix("tcp://") {
+        Some(authority) => match split_tcp_host_port(authority) {
+            Some(("*", port)) => format!("tcp://127.0.0.1:{port}"),
+            Some((host, port)) => match host.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => {
+                    format!("tcp://127.0.0.1:{port}")
+                }
+                Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => {
+                    format!("tcp://[::1]:{port}")
+                }
+                _ => endpoint.to_string(),
+            },
+            None => endpoint.to_string(),
+        },
+        None => endpoint
+            .replace('*', "127.0.0.1")
+            .replace("0.0.0.0", "127.0.0.1")
+            .replace("[::]", "[::1]"),
+    };
     if dp_rank == 0 || !resolved.starts_with("tcp://") {
         return resolved;
     }
@@ -929,6 +1343,12 @@ impl KvEventRelay {
                 ranks,
             ))
         })
+    }
+
+    /// The publisher sources this relay follows, in rank order.
+    #[cfg(test)]
+    pub(crate) fn sources(&self) -> &[RankSource] {
+        &self.config.sources
     }
 
     pub fn counts(&self) -> RelayCounts {
@@ -1610,7 +2030,8 @@ async fn run(
     load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
 ) {
     let source = &config.sources[index];
-    let mut socket = match connect(&source.endpoint, &config.topic).await {
+    let topic = source.topic.as_deref().unwrap_or(&config.topic);
+    let mut socket = match connect(&source.endpoint, topic).await {
         Ok(socket) => {
             lock(&shared).subscribed += 1;
             socket
@@ -2233,37 +2654,9 @@ fn split_frames(message: &ZmqMessage) -> Option<(u64, &[u8])> {
 /// `crates/engine_servicer/scripts/generate_kv_events_golden.py`, which also
 /// prints the Python relay's conversion of them (the expected protos below).
 #[cfg(test)]
-pub(crate) mod golden {
-    use zeromq::ZmqMessage;
-
-    /// `KVEventBatch(ts=1700000000.5, data_parallel_rank=None)` with a
-    /// `BlockStored` of two sha256-byte hashes (`00..00 80 00..00`,
-    /// `00..00 ff..fe`), parent 7, tokens 1..=8, block size 4, medium GPU; a
-    /// `BlockStored` of int hash 0x1234, no parent, tokens [9, 10], block
-    /// size 2, lora_id 3, group_idx 0, kv_cache_spec_kind full_attention; an
-    /// unaligned `BlockStored` (one hash, block size 4, three tokens); a
-    /// `BlockRemoved` of [0x1234, ff..ff]; an `AllBlocksCleared`.
-    pub(crate) const BATCH1: &str = "93cb41d954fc402000009588a474797065ab426c6f636b53746f726564ac626c6f636b5f68617368657392c4200000000000000000000000000000000000000000000000008000000000000000c420000000000000000000000000000000000000000000000000fffffffffffffffeb1706172656e745f626c6f636b5f6861736807a9746f6b656e5f696473980102030405060708aa626c6f636b5f73697a6504a76c6f72615f6964c0a66d656469756da3475055a96c6f72615f6e616d65c08aa474797065ab426c6f636b53746f726564ac626c6f636b5f68617368657391cd1234b1706172656e745f626c6f636b5f68617368c0a9746f6b656e5f69647392090aaa626c6f636b5f73697a6502a76c6f72615f696403a66d656469756dc0a96c6f72615f6e616d65c0a967726f75705f69647800b26b765f63616368655f737065635f6b696e64ae66756c6c5f617474656e74696f6e88a474797065ab426c6f636b53746f726564ac626c6f636b5f6861736865739105b1706172656e745f626c6f636b5f68617368c0a9746f6b656e5f69647393010203aa626c6f636b5f73697a6504a76c6f72615f6964c0a66d656469756da3475055a96c6f72615f6e616d65c083a474797065ac426c6f636b52656d6f766564ac626c6f636b5f68617368657392cd1234c420ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa66d656469756da347505581a474797065b0416c6c426c6f636b73436c6561726564c0";
-
-    /// `KVEventBatch(ts=1700000001.0, data_parallel_rank=1)` with one
-    /// `BlockStored`: int hash 42, parent 41, tokens [100, 101], block size 2.
-    pub(crate) const BATCH2: &str = "93cb41d954fc404000009188a474797065ab426c6f636b53746f726564ac626c6f636b5f686173686573912ab1706172656e745f626c6f636b5f6861736829a9746f6b656e5f696473926465aa626c6f636b5f73697a6502a76c6f72615f6964c0a66d656469756da3475055a96c6f72615f6e616d65c001";
-
-    pub(crate) fn bytes(hex: &str) -> Vec<u8> {
-        (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
-            .collect()
-    }
-
-    /// A publisher message: `[topic, sequence (u64 big-endian), payload]`.
-    pub(crate) fn frame(topic: &[u8], sequence: u64, payload: &[u8]) -> ZmqMessage {
-        let mut message = ZmqMessage::from(topic.to_vec());
-        message.push_back(sequence.to_be_bytes().to_vec().into());
-        message.push_back(payload.to_vec().into());
-        message
-    }
-}
+#[path = "../tests/unit/kv_events/golden.rs"]
+pub(crate) mod golden;
 
 #[cfg(test)]
+#[path = "../tests/unit/kv_events/tests.rs"]
 mod tests;

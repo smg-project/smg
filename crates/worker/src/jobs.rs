@@ -42,10 +42,19 @@ pub enum WorkerJobAsker {
 /// Semantics of the final worker registry write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerRegistrationMode {
-    /// `POST /workers`: fail when the URL is already registered.
+    /// `POST /workers`: fail when a worker stands at the URL, the plain one
+    /// or a rank worker at `{url}@{rank}`, whoever registered it.
     CreateOnly,
-    /// Startup and service discovery: register the URL, replacing whatever
-    /// holds it. Both reconcile declared state against the registry.
+    /// Startup and service discovery: register the URL, replacing every
+    /// worker this node registered at it, each under its own address. Both
+    /// reconcile declared state against the registry. A registration that
+    /// would leave one of them beside its own is refused and changes
+    /// nothing: one that reads ranks where a plain worker stands, no ranks
+    /// where rank workers stand, or fewer ranks than stand. Remove the
+    /// workers at the address to register the new shape. A worker imported
+    /// from a peer is claimed where the registration writes its address. A
+    /// peer's worker of another shape is left, and the engine can stand
+    /// twice on this node until the peer's state changes.
     #[default]
     Upsert,
     /// `PUT /workers/{id}`: replace the worker only while `worker_id` still
@@ -116,6 +125,21 @@ pub trait WorkerJobs: Send + Sync {
         asker: WorkerJobAsker,
     ) -> Result<bool, String>;
 
+    /// Same as [`Self::add_worker`], additionally carrying the expected
+    /// `BackendTlsPolicyConfig` BLAKE3 digest for an `https://`
+    /// `InferencePool` worker outside [`WorkerSpec`] so a queued registration
+    /// never probes or commits with a different policy than the one stamped
+    /// into its discovery spec hash.
+    async fn add_worker_with_pool_tls_digest(
+        &self,
+        spec: WorkerSpec,
+        mode: WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+        _expected_pool_tls_digest: Option<[u8; 32]>,
+    ) -> Result<bool, String> {
+        self.add_worker(spec, mode, asker).await
+    }
+
     /// Whether the host's record of the address `url`, as written, shows a
     /// job in flight. The queue keeps one record per address. It writes the
     /// record for a registration or a label re-read at the claim and a plain
@@ -137,6 +161,10 @@ pub enum WorkerJob {
         spec: Box<WorkerSpec>,
         mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
+        /// Optional expected `BackendTlsPolicyConfig` digest bound to a
+        /// discovery-queued `https://` `InferencePool` registration (kept
+        /// process-local and outside [`WorkerSpec`]).
+        expected_pool_tls_digest: Option<[u8; 32]>,
     },
     Update {
         url: String,
@@ -268,10 +296,23 @@ where
         mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
     ) -> Result<bool, String> {
+        self.add_worker_with_pool_tls_digest(spec, mode, asker, None)
+            .await
+    }
+
+    async fn add_worker_with_pool_tls_digest(
+        &self,
+        spec: WorkerSpec,
+        mode: WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+        expected_pool_tls_digest: Option<[u8; 32]>,
+    ) -> Result<bool, String> {
+        spec.check_key()?;
         let job = WorkerJob::Add {
             spec: Box::new(spec),
             mode,
             asker,
+            expected_pool_tls_digest,
         };
         self.submit_unless_registering(job.into()).await
     }

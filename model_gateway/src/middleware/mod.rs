@@ -12,6 +12,7 @@ pub mod body_timeout;
 pub mod concurrency;
 pub mod duty;
 pub mod edge_body;
+mod fifo;
 pub mod inert;
 pub mod logging;
 pub mod messages_errors;
@@ -19,6 +20,7 @@ pub mod metrics;
 pub mod request_id;
 pub mod request_start;
 pub mod scheduler;
+pub mod shutdown_notice;
 pub mod sse_keepalive;
 pub mod storage_context;
 pub mod tenant_resolution;
@@ -26,6 +28,7 @@ pub mod token_bucket;
 pub mod wasm;
 
 #[cfg(test)]
+#[path = "../../tests/unit/middleware/test_support.rs"]
 pub(crate) mod test_support;
 
 pub use auth::{auth_middleware, deny_all_middleware, key_fingerprint, AuthConfig};
@@ -33,8 +36,8 @@ pub use body_limit::{RequestBodyLimit, RequestBodyLimitLayer};
 pub use body_timeout::{RequestBodyTimeoutLayer, RequestBodyTimeouts};
 pub use concurrency::{AdmissionQueue, ConcurrencyLimitLayer};
 pub use logging::{
-    create_logging_layer, trace_context_on_response, AccessLogFields, AccessLogRecord,
-    ProbeResponse, ReportedRefusal, RequestLogger, RequestSpan, ResponseLogger,
+    create_logging_layer, debug_headers, trace_context_on_response, AccessLogFields,
+    AccessLogRecord, ProbeResponse, ReportedRefusal, RequestLogger, RequestSpan, ResponseLogger,
     StreamFailureLogger,
 };
 pub use messages_errors::{
@@ -54,8 +57,8 @@ pub use token_bucket::TokenBucket;
 pub use wasm::wasm_middleware;
 
 pub use crate::tenant::{
-    resolve_admin_target_tenant_id, resolve_admin_target_tenant_key, DataPlaneCaller,
-    RouteRequestMeta, TenantIdentity, TenantKey, TenantResolutionError,
+    resolve_admin_target_tenant_id, resolve_admin_target_tenant_key, AuthenticatedTenantId,
+    DataPlaneCaller, RouteRequestMeta, TenantIdentity, TenantKey, TenantResolutionError,
 };
 
 /// `Retry-After` seconds on overload sheds: sheds must signal back-off; 408

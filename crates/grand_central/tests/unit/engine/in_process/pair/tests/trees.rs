@@ -1,0 +1,745 @@
+//! For token prompts, the gateway's `cache_aware` policies each walk their own tree once
+//! when asked and store the prompt for the selected worker. Prefill runs before decode.
+//! Here a side walking its tree bypasses the sent-prefix record. With token-block hashes,
+//! the first side needing a key asks once per decision, with or without a lease.
+//! A side reading sent prefixes without a usable tree falls back to the record. This includes
+//! a side whose page size differs from the one used to request the key.
+//! A block in the model's cache-event index also rules out tree walks for the pair, even
+//! when a phase reading sent prefixes alone would use its tree if asked separately.
+//! The gateway makes no second decode decision. Here the later decision and its shadow read
+//! only the decode pool. Only the first decision reports prefill overlap.
+
+use std::{
+    borrow::Cow,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
+};
+
+use kv_index::TokenTree;
+
+use super::{affinity::kept_document, by_request::pairs_by_size, *};
+use crate::engine::{
+    in_process::{
+        lent_trees::{tests::Host as TreesHost, EngineCaches, LentTrees},
+        membership::tests::Registry,
+    },
+    TokenKey,
+};
+
+const NOBODY: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+
+/// Like `EngineCaches::token_tree`, lend each tree only for its own phase.
+struct SideTrees {
+    trees: [Option<Arc<TokenTree>>; 2],
+    index: Option<Arc<ChainIndex>>,
+    lends: AtomicBool,
+}
+
+impl overlap::CacheIndexes for SideTrees {
+    fn index(&self, _: &str) -> Option<Arc<dyn overlap::CacheIndex>> {
+        let index = self.index.as_ref()?;
+        Some(Arc::clone(index) as Arc<dyn overlap::CacheIndex>)
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        Some(16)
+    }
+
+    fn token_tree(&self, _: &str, phase: Phase) -> Option<Arc<TokenTree>> {
+        if !self.lends.load(Ordering::Relaxed) {
+            return None;
+        }
+        match phase {
+            Phase::Prefill => self.trees[0].clone(),
+            Phase::Decode => self.trees[1].clone(),
+            Phase::Single | Phase::Encode => None,
+        }
+    }
+}
+
+/// `marker` counts IDs before the prompt. With a positive `unit`, IDs are not tokens and each
+/// page represents `unit` tokens. `asked` records page sizes even when `named` is false.
+struct Entered<'a> {
+    asks: Asks<'a>,
+    tokens: &'a [u32],
+    marker: usize,
+    unit: u32,
+    named: bool,
+    sends: bool,
+    asked: Mutex<Vec<usize>>,
+}
+
+impl RequestMaker for Entered<'_> {
+    fn model(&self) -> &str {
+        self.asks.model()
+    }
+
+    fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
+        self.asks.make(spec)
+    }
+
+    fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        self.asked.lock().push(page);
+        let mut key = TokenKey::of(Cow::Borrowed(self.tokens), self.marker);
+        key.page_tokens = self.unit;
+        self.named.then_some(key)
+    }
+
+    fn sends_to(&self, _: &Target) -> bool {
+        self.sends
+    }
+}
+
+impl LendsLists for Entered<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        self.asks.workers()
+    }
+}
+
+/// Blocks contain sixteen tokens.
+fn tokens(first: u32, blocks: u32) -> Vec<u32> {
+    (first..first + 16 * blocks).collect()
+}
+
+fn aware() -> PolicySpec {
+    PolicySpec::pair_presets("cache_aware", "cache_aware").expect("the pair presets")
+}
+
+/// Trees and worker pairs are in prefill, decode order.
+struct Lent {
+    host: Host,
+    trees: [Option<Arc<TokenTree>>; 2],
+    lender: Arc<SideTrees>,
+}
+
+impl Lent {
+    /// `pages` gives IDs per page, prefill first. No cache-event index is installed.
+    fn of(pages: [Option<usize>; 2]) -> Self {
+        Self::under(aware(), pages, None)
+    }
+
+    fn under(
+        document: PolicySpec,
+        pages: [Option<usize>; 2],
+        index: Option<Arc<ChainIndex>>,
+    ) -> Self {
+        let host = host_of(document, 4, 4);
+        let tree = |page| Arc::new(TokenTree::with_config(page, Default::default()));
+        let trees = pages.map(|page| page.map(tree));
+        let lender = Arc::new(SideTrees {
+            trees: trees.clone(),
+            index,
+            lends: AtomicBool::new(true),
+        });
+        let lends = Arc::clone(&lender) as Arc<dyn overlap::CacheIndexes>;
+        host.engine.affinity().set_indexes(lends);
+        Self {
+            host,
+            trees,
+            lender,
+        }
+    }
+
+    /// Returns the answer and the page sizes requested by the engine.
+    fn asked<R>(
+        &self,
+        tokens: &[u32],
+        seed: u64,
+        turn: impl FnOnce(&mut Entered<'_>),
+        ask: impl FnOnce(&Host, &Entered<'_>) -> R,
+    ) -> (R, Vec<usize>) {
+        let spec = self.host.engine.spec();
+        let seeds = HashSeeds::PLAIN;
+        let hashes = PromptHashes::under_document(&spec, Some(16), Some(tokens), None, seeds);
+        self.asked_of(&hashes, tokens, seed, turn, ask)
+    }
+
+    /// The host may hash text even when the maker has IDs.
+    fn asked_of<R>(
+        &self,
+        hashes: &PromptHashes,
+        tokens: &[u32],
+        seed: u64,
+        turn: impl FnOnce(&mut Entered<'_>),
+        ask: impl FnOnce(&Host, &Entered<'_>) -> R,
+    ) -> (R, Vec<usize>) {
+        let classes = every(self.host.prefills.len(), self.host.decodes.len() as u32);
+        let mut asks = self.host.asks(&classes, false);
+        // The prompt's own size, as its hashing counts it.
+        asks.0.facts = RequestFacts {
+            seed,
+            prompt_tokens: 0,
+            ..facts()
+        };
+        hashes.write_to(&mut asks.0.facts);
+        let mut maker = Entered {
+            asks,
+            tokens,
+            marker: 0,
+            unit: 0,
+            named: true,
+            sends: true,
+            asked: Mutex::default(),
+        };
+        turn(&mut maker);
+        let answer = ask(&self.host, &maker);
+        (answer, maker.asked.into_inner())
+    }
+
+    fn decide(&self, tokens: &[u32], seed: u64) -> ((usize, usize), Vec<usize>) {
+        self.asked(tokens, seed, |_| {}, alone)
+    }
+
+    /// Only full matches count. A missing tree has no holders.
+    fn holders(&self, tokens: &[u32]) -> [Vec<String>; 2] {
+        self.trees.each_ref().map(|tree| {
+            let found = tree
+                .as_ref()
+                .map(|tree| tree.match_prefix_with_counts(tokens));
+            let whole = found.filter(|found| found.matched_token_count == tokens.len());
+            let holders = whole.map(|found| found.matched_tenants);
+            let holders = holders.unwrap_or_default();
+            holders.iter().map(|holder| holder.to_string()).collect()
+        })
+    }
+
+    /// Worker IDs in the engine's sent-prefix record.
+    fn recorded(&self) -> Vec<WorkerId> {
+        let held = self.host.engine.affinity().held();
+        let mut held: Vec<WorkerId> = held.into_iter().flat_map(|(_, workers)| workers).collect();
+        held.sort_unstable();
+        held
+    }
+
+    fn workers(&self, pair: (usize, usize)) -> [(String, WorkerId); 2] {
+        let of = |worker: &Arc<dyn Worker>| (worker.url().to_owned(), worker_id(worker.as_ref()));
+        [
+            of(&self.host.prefills[pair.0]),
+            of(&self.host.decodes[pair.1]),
+        ]
+    }
+}
+
+fn alone(host: &Host, maker: &Entered<'_>) -> (usize, usize) {
+    let decided = host.engine.decide_without_lease(maker, Instant::now());
+    host.picked(&decided.expect("a decision").0)
+}
+
+#[test]
+fn a_prefill_side_walks_its_tree_where_its_requests_binding_reads_holders() {
+    let spec = pairs_by_size("cache_aware", "round_robin", "cache_aware", 64);
+    let lent = Lent::under(spec, [Some(16); 2], None);
+    let long = tokens(1_000, 4);
+    let (first, pages) = lent.decide(&long, 1);
+    assert_eq!(pages, [16]);
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&long), [vec![prefill], vec![decode]]);
+    for seed in 2..18 {
+        assert_eq!(lent.decide(&long, seed).0, first, "seed {seed}");
+    }
+
+    let short = tokens(50_000, 3);
+    let mut prefills = BTreeSet::new();
+    let mut decodes = BTreeSet::new();
+    for seed in 0..8 {
+        let ((prefill, decode), _) = lent.decide(&short, seed);
+        prefills.insert(prefill);
+        decodes.insert(decode);
+    }
+    assert_eq!(prefills.len(), 4);
+    assert_eq!(decodes.len(), 1);
+    let [prefills, decodes] = lent.holders(&short);
+    assert!(prefills.is_empty(), "the prefill tree kept {prefills:?}");
+    assert_eq!(decodes.len(), 1);
+    assert_eq!(lent.recorded(), [], "no send outside the trees");
+
+    let spec = pairs_by_size("cache_aware", "round_robin", "round_robin", 64);
+    let lent = Lent::under(spec, [Some(16), None], None);
+    let (_, pages) = lent.decide(&short, 1);
+    assert!(pages.is_empty(), "asked for a prefill key by {pages:?}");
+    assert_eq!(lent.decide(&long, 1).1, [16]);
+}
+
+/// With a full match in both trees here, any draw returns to the same pair.
+#[test]
+fn a_prompt_sent_to_a_pair_is_kept_in_each_sides_own_tree() {
+    let lent = Lent::of([Some(16); 2]);
+    let sent = tokens(1_000, 4);
+    let (first, pages) = lent.decide(&sent, 1);
+    assert_eq!(pages, [16], "asked once, by the trees' page");
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
+    for seed in 2..34 {
+        let (again, pages) = lent.decide(&sent, seed);
+        assert_eq!((again, pages.as_slice()), (first, &[16][..]), "seed {seed}");
+    }
+    assert_eq!(lent.recorded(), [], "a side in its tree writes no record");
+    // The pick reports prefill overlap in request blocks, just as without a tree.
+    let (stated, _) = lent.asked(
+        &sent,
+        34,
+        |_| {},
+        |host, maker| {
+            let decided = host.engine.decide_without_lease(maker, Instant::now());
+            let pick = *decided.expect("a decision").0.pick().expect("a pick");
+            pick.overlap()
+        },
+    );
+    assert_eq!((stated.blocks, stated.of), (4, 4));
+    let fresh: BTreeSet<(usize, usize)> = (0..32_u32)
+        .map(|at| {
+            lent.decide(&tokens(100_000 + 1_000 * at, 4), u64::from(at))
+                .0
+        })
+        .collect();
+    assert!(fresh.len() > 1, "{fresh:?}");
+}
+
+/// Marker IDs belong to the key but do not count toward the prompt hash, size or overlap.
+#[test]
+fn a_sides_match_is_counted_behind_its_keys_marker() {
+    let lent = Lent::of([Some(16); 2]);
+    let spec = lent.host.engine.spec();
+    let keyed = |blocks| [tokens(7, 1), tokens(1_000, blocks)].concat();
+    let stated = |key: &[u32], seed| {
+        let (prompt, seeds) = (Some(&key[16..]), HashSeeds::PLAIN);
+        let hashes = PromptHashes::under_document(&spec, Some(16), prompt, None, seeds);
+        let marked = |maker: &mut Entered<'_>| maker.marker = 16;
+        let overlap = |host: &Host, maker: &Entered<'_>| {
+            let decided = host.engine.decide_without_lease(maker, Instant::now());
+            let pick = *decided.expect("a decision").0.pick().expect("a pick");
+            pick.overlap()
+        };
+        lent.asked_of(&hashes, key, seed, marked, overlap).0
+    };
+    let first = stated(&keyed(4), 1);
+    assert_eq!((first.blocks, first.of), (0, 4), "nobody was sent it");
+    let next = stated(&keyed(8), 2);
+    assert_eq!((next.blocks, next.of), (4, 8));
+}
+
+/// Here two IDs represent sixteen tokens. Without `page_tokens`, eight IDs span no full block.
+#[test]
+fn a_sides_match_is_counted_by_the_unit_its_key_states() {
+    let lent = Lent::of([Some(2); 2]);
+    let spec = lent.host.engine.spec();
+    // One page of a partition, then a page a block.
+    let paged = |blocks: u32| -> Vec<u32> { (9_000..9_002 + 2 * blocks).collect() };
+    let stated = |blocks: u32, seed| {
+        let (prompt, seeds) = (tokens(1_000, blocks), HashSeeds::PLAIN);
+        let hashes = PromptHashes::under_document(&spec, Some(16), Some(&prompt), None, seeds);
+        let marked = |maker: &mut Entered<'_>| (maker.marker, maker.unit) = (2, 16);
+        let overlap = |host: &Host, maker: &Entered<'_>| {
+            let decided = host.engine.decide_without_lease(maker, Instant::now());
+            let pick = *decided.expect("a decision").0.pick().expect("a pick");
+            pick.overlap()
+        };
+        lent.asked_of(&hashes, &paged(blocks), seed, marked, overlap)
+            .0
+    };
+    let first = stated(4, 1);
+    assert_eq!((first.blocks, first.of), (0, 4), "nobody was sent it");
+    let next = stated(8, 2);
+    assert_eq!((next.blocks, next.of), (4, 8));
+}
+
+/// Even when this profile gets its whole column, the list still requests the side's tree.
+#[test]
+fn a_side_whose_profile_is_named_no_row_walks_its_tree_too() {
+    use crate::document::spec::{ScoreStage, WarmupSliceParams};
+
+    let mut document = aware();
+    // Two warm-up windows prevent a single rule from identifying the warming rows.
+    for profile in document.profiles.values_mut() {
+        let stage = WarmupSliceParams {
+            weight: 1.0,
+            secs: Some(7),
+            ..WarmupSliceParams::default()
+        };
+        profile.score.push(ScoreStage::WarmupSlice(stage).into());
+    }
+    let lent = Lent::under(document, [Some(16); 2], None);
+    let spec = lent.host.engine.spec();
+    for side in [Phase::Prefill, Phase::Decode] {
+        assert_eq!(spec.engine().affinity_rows_cap(MODEL, side), 0, "{side:?}");
+    }
+    let sent = tokens(1_000, 4);
+    let (first, asked) = lent.decide(&sent, 1);
+    assert_eq!(asked, [16]);
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
+    assert_eq!(lent.recorded(), []);
+}
+
+/// For text, gateway `cache_aware` uses string trees. Here both sides use the record without a key.
+#[test]
+fn a_pairs_request_of_text_reads_the_record_on_both_sides() {
+    let lent = Lent::of([Some(16); 2]);
+    let spec = lent.host.engine.spec();
+    let said: String = (0..4).map(|at| format!("{:<64}", 1_000 + at)).collect();
+    let seeds = HashSeeds::PLAIN;
+    let hashes = PromptHashes::under_document(&spec, Some(16), None, Some(&said), seeds);
+    let ids = tokens(1_000, 4);
+    let of_text = |seed| lent.asked_of(&hashes, &ids, seed, |_| {}, alone);
+    let (first, asked) = of_text(1);
+    assert!(asked.is_empty(), "no entry is asked for: {asked:?}");
+    assert_eq!(lent.holders(&ids), NOBODY);
+    let [(_, prefill), (_, decode)] = lent.workers(first);
+    assert_eq!(lent.recorded(), [prefill, decode]);
+    for seed in 2..18 {
+        assert_eq!(of_text(seed).0, first, "seed {seed}");
+    }
+}
+
+/// The record stops at 256 hashes by default. Both trees match all 1,024 blocks, as in the gateway.
+#[test]
+fn a_long_conversation_returns_to_its_pair_inside_its_sides_trees() {
+    let long = tokens(1_000, 1_024);
+    let lent = Lent::of([Some(16); 2]);
+    let first = lent.decide(&long, 1).0;
+    for seed in 2..18 {
+        assert_eq!(lent.decide(&long, seed).0, first, "seed {seed}");
+    }
+    let recorded = Lent::of([None; 2]);
+    let pairs: BTreeSet<(usize, usize)> =
+        (1..18).map(|seed| recorded.decide(&long, seed).0).collect();
+    assert!(pairs.len() > 1, "by the record: {pairs:?}");
+}
+
+#[test]
+fn a_side_in_its_tree_stands_beside_a_side_in_the_record() {
+    for walks in [0, 1] {
+        let mut pages = [None; 2];
+        pages[walks] = Some(16);
+        let lent = Lent::of(pages);
+        let sent = tokens(1_000, 4);
+        let (first, asked) = lent.decide(&sent, 1);
+        assert_eq!(asked, [16], "side {walks}");
+        let workers = lent.workers(first);
+        let mut holders = [vec![], vec![]];
+        holders[walks] = vec![workers[walks].0.clone()];
+        assert_eq!(lent.holders(&sent), holders, "side {walks}");
+        assert_eq!(lent.recorded(), [workers[1 - walks].1], "side {walks}");
+        for seed in 2..18 {
+            assert_eq!(
+                lent.decide(&sent, seed).0,
+                first,
+                "side {walks}, seed {seed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_request_that_names_no_entry_reads_the_record_on_both_sides() {
+    let lent = Lent::of([Some(16); 2]);
+    let sent = tokens(1_000, 4);
+    let unnamed = |seed| lent.asked(&sent, seed, |maker| maker.named = false, alone);
+    let (first, asked) = unnamed(1);
+    assert_eq!(asked, [16], "asked once, and it names none");
+    assert_eq!(lent.holders(&sent), NOBODY);
+    let [(_, prefill), (_, decode)] = lent.workers(first);
+    assert_eq!(lent.recorded(), [prefill, decode]);
+    for seed in 2..18 {
+        assert_eq!(unnamed(seed).0, first, "seed {seed}");
+    }
+    // Without a key, lending trees must leave both fresh and repeat picks unchanged for each seed.
+    let (lends, unlent) = (Lent::of([Some(16); 2]), Lent::of([None; 2]));
+    for at in 0..32_u32 {
+        let fresh = tokens(100_000 + 1_000 * at, 4);
+        let pair = |host: &Lent, seed| {
+            let (pair, _) = host.asked(&fresh, seed, |maker| maker.named = false, alone);
+            pair
+        };
+        for seed in [u64::from(at), u64::from(at) + 1_000] {
+            assert_eq!(pair(&lends, seed), pair(&unlent, seed), "seed {seed}");
+        }
+    }
+}
+
+/// A late tree is used one decision after its table finds it. The gateway starts with its trees.
+#[test]
+fn a_tree_lent_late_is_walked_behind_the_table_that_finds_it() {
+    let lent = Lent::of([Some(16); 2]);
+    lent.lender.lends.store(false, Ordering::Relaxed);
+    let sent = tokens(1_000, 4);
+    let start = Instant::now();
+    let at = |secs: u64| {
+        move |host: &Host, maker: &Entered<'_>| {
+            let now = start + Duration::from_secs(secs);
+            let decided = host.engine.decide_without_lease(maker, now);
+            host.picked(&decided.expect("a decision").0)
+        }
+    };
+    let (first, asked) = lent.asked(&sent, 1, |_| {}, at(0));
+    assert!(asked.is_empty(), "no tree is lent: {asked:?}");
+    let [(_, prefill), (_, decode)] = lent.workers(first);
+    assert_eq!(lent.recorded(), [prefill, decode]);
+    // At two seconds the tables refresh, but this decision still uses the previous status.
+    lent.lender.lends.store(true, Ordering::Relaxed);
+    let (again, asked) = lent.asked(&sent, 2, |_| {}, at(2));
+    assert_eq!(again, first, "by the record still");
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(lent.holders(&sent), NOBODY);
+    let (inside, asked) = lent.asked(&sent, 3, |_| {}, at(2));
+    assert_eq!(asked, [16]);
+    let [(prefill, _), (decode, _)] = lent.workers(inside);
+    assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
+}
+
+/// The index holds a block for neither list, so the record supplies every worker match here.
+#[test]
+fn a_side_under_an_index_that_holds_a_block_walks_no_tree() {
+    use crate::document::spec::{AffinitySource, ScoreSpec, ScoreStage};
+
+    let mut alone = aware();
+    for stage in alone.profiles.values_mut().flat_map(|side| &mut side.score) {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            prefix.source = Some(AffinitySource::Predictor);
+        }
+    }
+    for (document, tree_alone) in [(aware(), false), (alone, true)] {
+        let lent = Lent::under(document, [Some(16); 2], Some(another_workers_block()));
+        let spec = lent.host.engine.spec();
+        let reads = spec.engine().reads_tree_alone_for(MODEL, Phase::Prefill);
+        assert_eq!(reads, tree_alone);
+        let sent = tokens(1_000, 4);
+        let (first, asked) = lent.decide(&sent, 1);
+        assert!(asked.is_empty(), "no entry is asked for: {asked:?}");
+        assert_eq!(lent.holders(&sent), NOBODY);
+        let [(_, prefill), (_, decode)] = lent.workers(first);
+        assert_eq!(lent.recorded(), [prefill, decode]);
+    }
+}
+
+/// An index of cache events that holds a block for a worker of no list.
+fn another_workers_block() -> Arc<ChainIndex> {
+    let index = Arc::new(ChainIndex::new());
+    let number = index.intern_worker("grpc://elsewhere:9000");
+    let content_hash = ContentHash(7);
+    let blocks: Vec<StoredBlock> = request_prefix_hashes(&[content_hash])
+        .into_iter()
+        .map(|seq_hash| StoredBlock {
+            seq_hash,
+            content_hash,
+        })
+        .collect();
+    let stored = index.apply_stored(
+        number.expect("a number"),
+        &blocks,
+        None,
+        &mut ChainBlockMap::new(),
+    );
+    stored.expect("the block is stored");
+    index
+}
+
+/// The gateway policy stores at selection, even if admission then refuses the prefill.
+#[test]
+fn a_request_sent_to_no_target_is_stored_in_no_tree() {
+    let lent = Lent::of([Some(16); 2]);
+    let sent = tokens(1_000, 4);
+    let (_, asked) = lent.asked(&sent, 1, |maker| maker.sends = false, alone);
+    assert_eq!(asked, [16]);
+    assert_eq!(lent.holders(&sent), NOBODY);
+    assert_eq!(lent.recorded(), []);
+}
+
+/// With no open partner the gateway skips both policies, so neither tree stores the prompt.
+#[test]
+fn a_request_that_is_shed_is_stored_in_no_tree() {
+    let lent = Lent::of([Some(16); 2]);
+    for decode in lent.host.decodes.iter() {
+        decode.set_status(WorkerStatus::NotReady);
+    }
+    let sent = tokens(1_000, 4);
+    let shed = |host: &Host, maker: &Entered<'_>| {
+        let decided = host.engine.decide_without_lease(maker, Instant::now());
+        decided.expect("a decision").0.pick().is_none()
+    };
+    let (shed, asked) = lent.asked(&sent, 1, |_| {}, shed);
+    assert!(shed, "no decode is ready");
+    assert_eq!(asked, [16], "the walk the decision is made inside asks it");
+    assert_eq!(lent.holders(&sent), NOBODY);
+    assert_eq!(lent.recorded(), []);
+}
+
+/// The default `Told` lets each tree record a pin hit. Gateway sticky hits bypass both policies.
+#[test]
+fn a_side_the_sessions_rule_keeps_from_the_profile_is_stored_in_no_tree() {
+    for kept in [RulePlaced::Untold, RulePlaced::Told] {
+        let document = kept_document("cache_aware", Assignment::Delegate, kept);
+        let lent = Lent::under(document, [Some(16); 2], None);
+        let keyed = |maker: &mut Entered<'_>| {
+            maker.asks.0.facts.session_key = Identity::hashed(500);
+        };
+        let (pinned, _) = lent.asked(&tokens(1_000, 4), 1, keyed, alone);
+        let sent = tokens(2_000, 4);
+        let (followed, _) = lent.asked(&sent, 2, keyed, alone);
+        assert_eq!(followed, pinned, "{kept:?}");
+        let [(prefill, _), (decode, _)] = lent.workers(pinned);
+        let stored = match kept {
+            RulePlaced::Told => [vec![prefill], vec![decode]],
+            _ => [vec![], vec![]],
+        };
+        assert_eq!(lent.holders(&sent), stored, "{kept:?}");
+    }
+}
+
+#[test]
+fn the_decode_asked_again_walks_the_decodes_tree_alone() {
+    let lent = Lent::of([Some(16); 2]);
+    let sent = tokens(1_000, 4);
+    let first = lent.decide(&sent, 1).0;
+    let other = (first.0 + 1) % 4;
+    let held = prefill_alone(worker_id(lent.host.prefills[other].as_ref()));
+    let again = |tokens: &[u32], seed| {
+        lent.asked(
+            tokens,
+            seed,
+            |_| {},
+            |host, maker| {
+                let decided = host
+                    .engine
+                    .decide_decode_without_lease(maker, &held, Instant::now());
+                host.picked(&decided.expect("a decision"))
+            },
+        )
+    };
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    for seed in 2..10 {
+        let (pair, asked) = again(&sent, seed);
+        assert_eq!((pair, asked.as_slice()), ((other, first.1), &[16][..]));
+    }
+    assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
+    let unsent = tokens(9_000, 4);
+    let ((_, took), _) = again(&unsent, 1);
+    let took = lent.host.decodes[took].url().to_owned();
+    assert_eq!(lent.holders(&unsent), [vec![], vec![took]]);
+    assert_eq!(lent.recorded(), []);
+}
+
+/// Prefill asks first. Without a prefill tree, decode can request its own page size.
+#[test]
+fn of_two_trees_of_two_pages_the_side_asked_first_walks() {
+    let sent = tokens(1_000, 4);
+    let lent = Lent::of([Some(16), Some(32)]);
+    let (first, asked) = lent.decide(&sent, 1);
+    assert_eq!(asked, [16], "asked once");
+    let [(prefill, _), (_, decode)] = lent.workers(first);
+    assert_eq!(lent.holders(&sent), [vec![prefill], vec![]]);
+    assert_eq!(lent.recorded(), [decode]);
+    for seed in 2..18 {
+        assert_eq!(lent.decide(&sent, seed).0, first, "seed {seed}");
+    }
+    let lent = Lent::of([None, Some(32)]);
+    let (first, asked) = lent.decide(&sent, 1);
+    assert_eq!(asked, [32], "the decodes' page");
+    let [(_, prefill), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&sent), [vec![], vec![decode]]);
+    assert_eq!(lent.recorded(), [prefill]);
+}
+
+#[test]
+fn the_leasing_entries_walk_the_sides_trees_too() {
+    let lent = Lent::of([Some(16); 2]);
+    let sent = tokens(1_000, 4);
+    let now = Instant::now();
+    let ((first, again), asked) = lent.asked(
+        &sent,
+        1,
+        |maker| maker.asks.0.constraints.decode_later = true,
+        |host, maker| {
+            let guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, maker, now);
+            let mut guard = guard.expect("a decision");
+            let first = host.picked(guard.decision());
+            guard.dispatched(now);
+            let again = *guard.decide_decode_under(maker, now).expect("a decision");
+            (first, host.picked(&again))
+        },
+    );
+    assert_eq!(asked, [16, 16], "once a decision");
+    assert_eq!(again, first, "the prompt's decode");
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
+    assert_eq!(lent.recorded(), []);
+}
+
+type Owner = LentTrees<TreesHost>;
+
+/// Like the gateway, this fixture creates `LentTrees` because the spec reads sent prefixes.
+/// `EngineCaches` supplies the trees without a cache-event index here. `Lent` starts empty.
+fn owned(document: PolicySpec) -> (Lent, Arc<Owner>, Arc<dyn overlap::CacheIndexes>) {
+    let host = host_of(document.clone(), 4, 4);
+    let spec = host.engine.spec();
+    let reads = spec.needs().sent_prefixes;
+    assert!(
+        reads,
+        "the document reads sent prefixes: its host makes the owner"
+    );
+    let cell = Arc::new(OnceLock::new());
+    let followed = Owner::under(&cell, document, reads, spec.block_size(), &Registry::new());
+    assert!(followed.is_none(), "no owner stood before");
+    let owner = Arc::clone(cell.get().expect("the owner"));
+    let caches = EngineCaches::<SideTrees, TreesHost>::of(None, cell, false);
+    let caches = Arc::new(caches.expect("the trees")) as Arc<dyn overlap::CacheIndexes>;
+    host.engine.affinity().set_indexes(Arc::clone(&caches));
+    let lender = Arc::new(SideTrees {
+        trees: [None, None],
+        index: None,
+        lends: AtomicBool::new(false),
+    });
+    let lent = Lent {
+        host,
+        trees: [None, None],
+        lender,
+    };
+    (lent, owner, caches)
+}
+
+/// In this `cache_aware` pair spec only the sides read sent prefixes. Their maps are lazy.
+#[test]
+fn the_crates_own_owner_lends_each_side_of_a_pair_its_tree() {
+    let (mut lent, owner, caches) = owned(aware());
+    assert_eq!(owner.side_maps(), 0, "no side asked yet");
+    let sent = tokens(1_000, 4);
+    let (first, pages) = lent.decide(&sent, 1);
+    assert_eq!(pages, [16], "asked once, by the owner's page");
+    assert_eq!(owner.side_maps(), 2, "a map a side");
+    // Use the workers' registered model ID for the lookup. Their cards do not state it.
+    let registered = lent.host.prefills[0].model_id().to_owned();
+    let lends = |side| caches.token_tree(&registered, side);
+    lent.trees = [Phase::Prefill, Phase::Decode].map(lends);
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
+    let single = owner.token_tree(&registered);
+    assert_eq!(single.total_token_size(), 0, "no single request was sent");
+    assert_eq!(lent.recorded(), [], "a side in its tree writes no record");
+    for seed in 2..34 {
+        let (again, pages) = lent.decide(&sent, seed);
+        assert_eq!((again, pages.as_slice()), (first, &[16][..]), "seed {seed}");
+    }
+    assert_eq!(owner.side_maps(), 2, "the two maps stand");
+}
+
+/// The single-request profile alone needs the owner in this two-family routing plan.
+#[test]
+fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = pair.expect("the pair presets");
+    let single = PolicySpec::preset("cache_aware").expect("a preset");
+    document.profiles.extend(single.profiles);
+    document.bindings.extend(single.bindings);
+    let (lent, owner, _) = owned(document);
+    let spec = lent.host.engine.spec();
+    for side in [Phase::Prefill, Phase::Decode] {
+        assert!(!spec.engine().side_reads_sent(MODEL, side), "{side:?}");
+    }
+    for seed in 1..9 {
+        let (_, pages) = lent.decide(&tokens(1_000, 4), seed);
+        assert!(pages.is_empty(), "no entry is asked for: {pages:?}");
+    }
+    assert_eq!(owner.side_maps(), 0, "no side asked for a tree");
+}

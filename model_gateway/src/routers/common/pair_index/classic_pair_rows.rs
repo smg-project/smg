@@ -1,29 +1,15 @@
-//! The recorder of the classic pair index's outcomes: each row is a fleet of
-//! prefill and decode workers, what each one offers a partner as the gateway
-//! derives it from the worker's registration, and, on each of the gateway's
-//! two pair wires under each of the three pairing modes, the verdict on every
-//! prefill and decode of the fleet, the partners the index lists for each
-//! prefill and the refusal it records when no pair is left. The gRPC wire's
-//! requests are runtime-specific, so it holds two known runtimes apart in
-//! every mode; the HTTP wire has no such fact. The policy controller crate
-//! replays the rows through its own pair classes.
+//! Record classic pair index outcomes for Grand Central to replay through its pair classes.
+//! Each row covers one fleet on both wires in all three modes. Read the gateway's derived
+//! `PdPairing` fields directly so the recorder never reinterprets registration labels.
+//! Rows use no random draws. Two builds from fresh workers must agree.
 //!
-//! This file is an ignored test of the gateway crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the policy controller crate replays are in
-//! `crates/policy_controller/tests/classic/sheets`; to record this one again:
+//! Set `CLASSIC_ROWS_COMMIT` to the recorded checkout's commit and `CLASSIC_ROWS_OUT` to the
+//! output directory. Grand Central replays sheets in `crates/grand_central/tests/classic/sheets`.
 //!
 //! ```text
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
 //!   cargo test -p smg --lib routers::common::pair_index::classic_pair_rows -- --ignored --nocapture
 //! ```
-//!
-//! It is a child of the pair index's module and reads the descriptor the
-//! gateway derived through the descriptor's own readers, field by field,
-//! never a second reading of the labels.
-//! Nothing in a row draws: the recorder builds each row twice and stops if the
-//! two builds differ.
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -40,18 +26,17 @@ use crate::routers::{
     grpc::backend_client::BasicWorkerBuilder,
 };
 
-/// The label a transfer backend is reported under by the runtimes that name
-/// one.
 const BACKEND: &str = "disaggregation_transfer_backend";
 
-/// What a worker's registration says of it: the facts the gateway derives its
-/// pairing descriptor from.
+/// The label a worker states its prepared-input contract under.
+const PREPARED: &str = "sglang_prepared_key";
+
+/// In these rows vLLM names its transport by KV connector and SGLang by the `BACKEND` label.
 #[derive(Clone, Copy)]
 struct Reported {
     runtime: RuntimeType,
     /// The operator's pairing protocol on the worker's spec.
     protocol: Option<&'static str>,
-    /// The KV connector on the worker's spec.
     connector: Option<&'static str>,
     /// The labels discovery read from the engine.
     labels: &'static [(&'static str, &'static str)],
@@ -83,18 +68,14 @@ impl Reported {
     }
 }
 
-/// A worker of the first runtime that names its transport by a connector.
 const fn first(connector: &'static str) -> Reported {
     Reported::of(RuntimeType::Vllm).connector(connector)
 }
 
-/// A worker of the first runtime that names no transport.
 const fn first_silent() -> Reported {
     Reported::of(RuntimeType::Vllm)
 }
 
-/// A worker of the second runtime with its labels (the transfer backend is
-/// one of them).
 const fn second(labels: &'static [(&'static str, &'static str)]) -> Reported {
     Reported::of(RuntimeType::Sglang).labels(labels)
 }
@@ -103,15 +84,15 @@ const NIXL: &str = "NixlConnector";
 const MOONCAKE: &str = "MooncakeConnector";
 const MOONCAKE_STORE: &str = "MooncakeStoreConnector";
 
-/// The descriptor the gateway derived for one worker, in the classic's own
-/// fields. `runtime` is absent for a worker whose runtime was not detected.
-/// The layout facts stand in the order the classic compares them, each under
-/// its canonical label. `key` is the group the classic names the worker by in
-/// a refusal.
+/// An undetected runtime is `None`. Omit `prepared` when absent to keep rows without a
+/// prepared-input contract byte-compatible. `kv_layout` uses canonical labels in comparison
+/// order. `key` groups workers in refusals.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Descriptor {
     runtime: Option<&'static str>,
     protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepared: Option<String>,
     transport: Option<String>,
     version: Option<String>,
     kv_layout: Vec<(&'static str, String)>,
@@ -126,6 +107,7 @@ impl Descriptor {
                 .is_specified()
                 .then(|| pairing.runtime().as_str()),
             protocol: pairing.explicit().map(str::to_owned),
+            prepared: pairing.prepared().map(str::to_owned),
             transport: pairing.transport().map(str::to_owned),
             version: pairing.version().map(str::to_owned),
             kv_layout: pairing
@@ -137,8 +119,6 @@ impl Descriptor {
     }
 }
 
-/// The classic's refusal: each pool's distinct keys and the components the
-/// pools disagreed on.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Refusal {
     prefill: Vec<String>,
@@ -146,22 +126,18 @@ struct Refusal {
     mismatches: Vec<String>,
 }
 
-/// What the classic decides for a fleet on one wire under one pairing mode.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Outcome {
-    /// For every prefill, in the row's order, the verdict on each decode in
-    /// the row's order: the first component the two disagree on, or nothing
-    /// when they pair.
+    /// Indexed by prefill then decode in row order. Each entry gives the first mismatch,
+    /// or `None` if the pair is compatible.
     verdicts: Vec<Vec<Option<String>>>,
-    /// For every prefill, in the row's order, the decodes the index lists for
-    /// it, each by its place in the row; empty for a prefill the index
-    /// leaves out.
+    /// Decode positions in the row for each prefill in row order. An omitted prefill gets
+    /// an empty list.
     partners: Vec<Vec<usize>>,
-    /// Set when both pools have workers and the index holds no pair.
+    /// Follows `PdPairIndex::refusal` for the whole fleet.
     refusal: Option<Refusal>,
 }
 
-/// A fleet's outcome on one wire under each pairing mode.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Modes {
     strict: Outcome,
@@ -169,12 +145,9 @@ struct Modes {
     off: Outcome,
 }
 
-/// A fleet's outcome on each of the gateway's pair wires.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Wires {
-    /// The wire whose requests are runtime-specific.
     grpc: Modes,
-    /// The wire that forwards one body to both sides.
     http: Modes,
 }
 
@@ -232,16 +205,13 @@ fn descriptors(pool: &[Arc<dyn Worker>]) -> Vec<Descriptor> {
         .collect()
 }
 
-/// A listed worker's place in its pool of the row.
 fn place(pool: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>) -> usize {
     pool.iter()
         .position(|candidate| Arc::ptr_eq(candidate, worker))
         .expect("the index lists the row's own workers")
 }
 
-/// The wire's verdict on one prefill and one decode under `mode`, read off
-/// the index of that pair alone: its refusal names the one component the two
-/// cannot pair on.
+/// Isolate the pair so a compatible partner elsewhere cannot mask its refusal.
 fn verdict(
     prefill: &Arc<dyn Worker>,
     decode: &Arc<dyn Worker>,
@@ -297,8 +267,6 @@ fn outcome(
     }
 }
 
-/// One build of a row from fresh workers: the two pools' descriptors and the
-/// outcome on each wire under each mode.
 fn build(prefills: &[Reported], decodes: &[Reported]) -> (Vec<Descriptor>, Vec<Descriptor>, Wires) {
     let prefill_pool = pool(WorkerType::Prefill, prefills);
     let decode_pool = pool(WorkerType::Decode, decodes);
@@ -342,65 +310,54 @@ fn row(name: &'static str, prefills: &[Reported], decodes: &[Reported]) -> Row {
 fn rows() -> Vec<Row> {
     let undetected = Reported::of(RuntimeType::Unspecified);
     vec![
-        // One descriptor on each side: every prefill lists every decode.
         row(
             "pair-one-descriptor-lists-every-decode",
             &[first(NIXL), first(NIXL)],
             &[first(NIXL), first(NIXL)],
         ),
-        // Two transports: each prefill lists the decodes of its own.
         row(
             "pair-two-transports-list-apart",
             &[first(NIXL), first(MOONCAKE)],
             &[first(NIXL), first(MOONCAKE), first(NIXL)],
         ),
-        // A prefill that names no transport: both transports' decodes
-        // leniently, left out strictly.
+        // A missing transport on either or both sides passes `Lenient` and fails `Strict` here.
         row(
             "pair-a-prefill-that-names-no-transport",
             &[first(NIXL), first(MOONCAKE), first_silent()],
             &[first(NIXL), first(MOONCAKE)],
         ),
-        // A decode that names no transport stands on the list of each
-        // transport's prefill: the lists overlap and neither holds the other.
+        // Under `Lenient` the lists overlap without either containing the other.
         row(
             "pair-a-decode-that-names-no-transport-is-on-two-lists",
             &[first(NIXL), first(MOONCAKE)],
             &[first_silent(), first(NIXL), first(MOONCAKE)],
         ),
-        // Nobody names a transport: a pair leniently, none strictly.
         row(
             "pair-nobody-names-a-transport",
             &[first_silent()],
             &[first_silent()],
         ),
-        // No transport is shared: the refusal.
         row(
             "pair-no-shared-transport-is-refused",
             &[first(NIXL)],
             &[first(MOONCAKE)],
         ),
-        // A store variant of a transport is its own transport.
         row(
             "pair-a-store-transport-pairs-with-its-own-kind-alone",
             &[first(MOONCAKE_STORE)],
             &[first(MOONCAKE), first(MOONCAKE_STORE)],
         ),
-        // Two runtimes, each with a pair of its own: never a pair across
-        // them while the mode compares anything.
         row(
             "pair-two-runtimes-each-list-their-own",
             &[first(NIXL), second(&[(BACKEND, "nixl")])],
             &[first(NIXL), second(&[(BACKEND, "nixl")])],
         ),
-        // Two runtimes and no pair on one of them: refused, and paired
-        // across the runtimes with pairing off.
+        // Only HTTP with pairing `Off` can cross these known runtimes.
         row(
             "pair-two-runtimes-and-no-pair-on-one-runtime",
             &[first(NIXL)],
             &[second(&[(BACKEND, "nixl")])],
         ),
-        // A runtime that was not detected is unknown, not another runtime.
         row(
             "pair-an-undetected-runtime-on-one-side",
             &[first_silent()],
@@ -411,8 +368,7 @@ fn rows() -> Vec<Row> {
             &[undetected],
             &[undetected],
         ),
-        // Equal protocols settle the pair whatever the transports say, and
-        // two protocols that differ refuse it.
+        // If checked, two explicit protocols decide the pair after runtime, before transport.
         row(
             "pair-equal-protocols-settle-the-pair-over-the-transport",
             &[first(NIXL).protocol("blue")],
@@ -421,21 +377,18 @@ fn rows() -> Vec<Row> {
                 first(NIXL).protocol("red"),
             ],
         ),
-        // A protocol on one side alone: the facts decide leniently, the
-        // pair is refused strictly.
+        // A one-sided protocol defers to derived facts in `Lenient` and fails in `Strict`.
         row(
             "pair-a-protocol-on-one-side-alone",
             &[first(NIXL).protocol("blue")],
             &[first(NIXL), first(MOONCAKE)],
         ),
-        // The runtime is judged before the protocol.
         row(
             "pair-equal-protocols-do-not-cross-runtimes",
             &[first_silent().protocol("blue")],
             &[second(&[]).protocol("blue")],
         ),
-        // One layout fact: equal pairs, another value never does, a side
-        // that omits it pairs leniently alone.
+        // `Strict` and `Lenient` reject conflicting layout values.
         row(
             "pair-one-layout-fact",
             &[second(&[(BACKEND, "nixl"), ("kv_cache_dtype", "auto")])],
@@ -445,8 +398,7 @@ fn rows() -> Vec<Row> {
                 second(&[(BACKEND, "nixl")]),
             ],
         ),
-        // A layout fact neither side reports is not compared, strictly
-        // either; one that a single side reports is unknown.
+        // Only `Strict` rejects a one-sided layout fact as unknown. Both sides may omit it.
         row(
             "pair-a-layout-fact-one-side-reports",
             &[second(&[
@@ -463,8 +415,6 @@ fn rows() -> Vec<Row> {
                 ]),
             ],
         ),
-        // Two layout facts differ in one pair: the verdict names one, the
-        // first in the order the classic compares them.
         row(
             "pair-two-layout-facts-differ-and-one-is-named",
             &[second(&[
@@ -491,8 +441,6 @@ fn rows() -> Vec<Row> {
                 ]),
             ],
         ),
-        // A version: compared strictly alone, and only where both report
-        // one.
         row(
             "pair-a-version-counts-strictly-where-both-report-one",
             &[second(&[(BACKEND, "nixl"), ("version", "1")])],
@@ -502,8 +450,6 @@ fn rows() -> Vec<Row> {
                 second(&[(BACKEND, "nixl")]),
             ],
         ),
-        // Two prefills whose descriptors differ by the version alone list
-        // the same decodes.
         row(
             "pair-two-versions-of-prefill-list-the-same-decodes",
             &[
@@ -512,17 +458,14 @@ fn rows() -> Vec<Row> {
             ],
             &[second(&[(BACKEND, "nixl")])],
         ),
-        // A refusal names each component the pools disagreed on once.
         row(
             "pair-a-refusal-names-each-component-once",
             &[first(NIXL), second(&[(BACKEND, "nixl")])],
             &[first(MOONCAKE), Reported::of(RuntimeType::TokenSpeed)],
         ),
-        // One pool alone is no refusal and no pair, in every mode.
         row("pair-prefills-and-no-decode", &[first(NIXL)], &[]),
         row("pair-decodes-and-no-prefill", &[], &[first(NIXL)]),
-        // The lists keep the pools' order, and a prefill with no partner
-        // leaves no gap in the others' lists.
+        // The index omits unpaired prefills without leaving gaps.
         row(
             "pair-the-lists-keep-the-pools-order",
             &[
@@ -538,6 +481,90 @@ fn rows() -> Vec<Row> {
                 first_silent(),
                 first(NIXL),
                 first(MOONCAKE),
+            ],
+        ),
+        // In every mode a stated contract excludes both a different contract and no contract.
+        row(
+            "pair-a-prepared-contract-pairs-with-its-own-alone",
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl")]),
+            ],
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "two")]),
+                second(&[(BACKEND, "nixl")]),
+            ],
+        ),
+        row(
+            "pair-a-blank-prepared-contract-states-none",
+            &[second(&[(BACKEND, "nixl"), (PREPARED, "  ")])],
+            &[
+                second(&[(BACKEND, "nixl")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+            ],
+        ),
+        row(
+            "pair-two-prepared-contracts-are-refused-in-every-mode",
+            &[second(&[(BACKEND, "nixl"), (PREPARED, "one")])],
+            &[second(&[(BACKEND, "nixl"), (PREPARED, "two")])],
+        ),
+        row(
+            "pair-equal-prepared-contracts-leave-the-mode-its-checks",
+            &[first(NIXL).labels(&[(PREPARED, "one")])],
+            &[
+                first(MOONCAKE).labels(&[(PREPARED, "one")]),
+                first(NIXL).labels(&[(PREPARED, "one")]),
+            ],
+        ),
+        row(
+            "pair-a-prepared-contract-is-judged-before-the-protocol",
+            &[first(NIXL).protocol("blue").labels(&[(PREPARED, "one")])],
+            &[
+                first(NIXL).protocol("blue").labels(&[(PREPARED, "two")]),
+                first(MOONCAKE)
+                    .protocol("blue")
+                    .labels(&[(PREPARED, "one")]),
+                first(NIXL).protocol("red").labels(&[(PREPARED, "one")]),
+            ],
+        ),
+        row(
+            "pair-the-wire-is-judged-before-a-prepared-contract",
+            &[first(NIXL).labels(&[(PREPARED, "one")])],
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "two")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+            ],
+        ),
+        // Keys show at most 12 bytes of the contract, ending at a character boundary.
+        // The first decode prints like the prefill but cannot pair with it. A cut after
+        // byte 12 would split a two-byte character in the last decode.
+        row(
+            "pair-a-key-names-a-prepared-contract-by-twelve-bytes",
+            &[second(&[(BACKEND, "nixl"), (PREPARED, "abcdefghijkl-one")])],
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "abcdefghijkl-two")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "abcdefghijkl-one")]),
+                second(&[
+                    (BACKEND, "nixl"),
+                    (PREPARED, "a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"),
+                ]),
+            ],
+        ),
+        row(
+            "pair-prepared-contracts-list-apart",
+            &[
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "two")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+            ],
+            &[
+                second(&[(BACKEND, "nixl")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "two")]),
+                second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
+                second(&[(BACKEND, "nixl")]),
             ],
         ),
     ]

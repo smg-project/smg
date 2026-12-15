@@ -31,6 +31,12 @@ pub struct RlWorkerInfo {
     /// HTTP worker, the engine-advertised `rl.control_url` (wildcard host
     /// resolved) for a gRPC or ZMQ worker, `None` when it has neither.
     pub control_url: Option<String>,
+    /// Optional dial-target override used by the RL proxy when sending HTTP
+    /// control requests over [`Self::control_client`], while [`Self::control_url`]
+    /// keeps the canonical per-worker identity reported by discovery (for
+    /// example, an SNI hostname origin for an IP-addressed backend under
+    /// `BackendTLSPolicy`).
+    pub control_dial_url: Option<String>,
     /// The client for control calls. For an HTTP worker it is the client the
     /// gateway negotiated for the worker (HTTP version, TLS identity and
     /// roots, pool tuning); for other transports it is a client with the same
@@ -60,6 +66,7 @@ impl fmt::Debug for RlWorkerInfo {
             .field("dp_size", &self.dp_size)
             .field("labels", &self.labels)
             .field("control_url", &self.control_url)
+            .field("control_dial_url", &self.control_dial_url)
             .field(
                 "control_client",
                 &self.control_client.as_ref().map(|_| ".."),
@@ -78,42 +85,5 @@ pub trait RlWorkerView: Send + Sync {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample() -> RlWorkerInfo {
-        RlWorkerInfo {
-            id: "w".to_string(),
-            url: "http://a:1".to_string(),
-            base_url: "http://a:1".to_string(),
-            api_key: Some("hunter2-secret".to_string()),
-            model_id: "m".to_string(),
-            runtime: RuntimeType::Sglang,
-            worker_type: WorkerType::Regular,
-            connection_mode: ConnectionMode::Http,
-            status: WorkerStatus::Ready,
-            is_dp_aware: false,
-            dp_size: None,
-            labels: HashMap::new(),
-            control_url: None,
-            control_client: Err("no client".to_string()),
-            control_calls: None,
-        }
-    }
-
-    #[test]
-    fn debug_output_redacts_the_api_key() {
-        let info = sample();
-        let dbg = format!("{info:?}");
-        assert!(!dbg.contains("hunter2-secret"), "{dbg}");
-        assert!(dbg.contains("api_key: Some(\"<redacted>\")"), "{dbg}");
-        assert!(dbg.contains("id: \"w\""), "{dbg}");
-    }
-
-    #[test]
-    fn debug_output_shows_the_control_url() {
-        let mut info = sample();
-        info.control_url = Some("http://ctl:1".to_string());
-        assert!(format!("{info:?}").contains("control_url: Some(\"http://ctl:1\")"));
-    }
-}
+#[path = "../tests/unit/view/tests.rs"]
+mod tests;

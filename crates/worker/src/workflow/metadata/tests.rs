@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     test_support::{labels_of, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     workflow::{
-        host::testing::{serve_json_routes, worker_client},
+        host::testing::{serve_json_routes, serve_router, worker_client},
         runtimes::HTTP_RUNTIMES,
     },
 };
@@ -74,6 +74,34 @@ fn normalize_grpc_keys_canonicalises_every_parallelism_spelling() {
 
 fn label<'a>(labels: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     labels.get(key).map(String::as_str)
+}
+
+#[tokio::test]
+async fn registration_and_refresh_keep_the_query_on_info_routes_and_fallbacks() {
+    use http::{StatusCode, Uri};
+
+    let answer = |uri: Uri| async move {
+        if uri.query() != Some("token=v") {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        match uri.path() {
+            "/prefix/server_info" => Ok(r#"{"dp_size":2}"#),
+            "/prefix/get_model_info" => Ok(r#"{"tokenizer_path":"org/tokenizer"}"#),
+            "/prefix/v1/models" => Ok(r#"{"data":[{"id":"served"}]}"#),
+            _ => Err(StatusCode::NOT_FOUND),
+        }
+    };
+    let base = serve_router(axum::Router::new().fallback(answer)).await;
+    let url = format!("{base}/prefix?token=v");
+    let client = worker_client();
+    for strict in [false, true] {
+        let labels = read_info_routes(&client, &url, None, strict)
+            .await
+            .expect("the engine serves all three routes");
+        assert_eq!(label(&labels, "dp_size"), Some("2"));
+        assert_eq!(label(&labels, "tokenizer_path"), Some("org/tokenizer"));
+        assert_eq!(label(&labels, "served_model_name"), Some("served"));
+    }
 }
 
 /// The info routes' read asks `/server_info`, `/model_info` and
@@ -379,10 +407,55 @@ async fn the_info_routes_read_uses_the_model_lists_identity() {
     );
 }
 
+/// A registration reads tolerantly: a server info that fails to read leaves
+/// a gap, the engine's data-parallel size in it, so the worker registers as
+/// one worker. The failure is said in one warn line that names the route.
+/// A server info the engine does not offer is no failure, and no such line
+/// is written for it.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_tolerant_read_says_a_server_info_that_failed_to_read() {
+    let said = "the labels are read without it";
+    let not_offered = serve_json_routes(vec![(
+        "/model_info",
+        http::StatusCode::OK,
+        serde_json::json!({"model_path": "org/model-a"}),
+    )])
+    .await;
+    let labels = info_routes_labels(&worker_client(), &not_offered, None).await;
+    assert_eq!(
+        labels.get("model_path").map(String::as_str),
+        Some("org/model-a")
+    );
+    assert!(!logs_contain(said));
+
+    let failing = serve_json_routes(vec![
+        (
+            "/server_info",
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"dp_size": 4}),
+        ),
+        (
+            "/model_info",
+            http::StatusCode::OK,
+            serde_json::json!({"model_path": "org/model-a"}),
+        ),
+    ])
+    .await;
+    let labels = info_routes_labels(&worker_client(), &failing, None).await;
+    assert_eq!(labels.get("dp_size"), None);
+    assert_eq!(
+        labels.get("model_path").map(String::as_str),
+        Some("org/model-a")
+    );
+    assert!(logs_contain("server_info: status 500"));
+    assert!(logs_contain(said));
+}
+
 /// A credentialed worker that answers 401 (a wrong password): the error
 /// text names the address masked, never the secret. The status error is
-/// the likeliest failure of such a worker, and it ends in the DP
-/// discovery's warning and the step's failure message.
+/// the likeliest failure of such a worker, and it ends in a registration's
+/// warning and a refresh's failure message.
 #[tokio::test]
 async fn a_status_error_names_the_address_masked() {
     use axum::{http::StatusCode, Router};
@@ -403,10 +476,11 @@ async fn a_status_error_names_the_address_masked() {
         .unwrap();
     });
 
-    let err = get_server_info(
+    let err = read_info_routes(
         &worker_client(),
         &format!("http://user:secret@127.0.0.1:{port}"),
         None,
+        true,
     )
     .await
     .expect_err("401 is a failure");
@@ -430,7 +504,7 @@ async fn a_refused_connection_goes_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
     let url = format!("{}?token=s3cret", refused.http_url());
 
-    let err = get_server_info(&worker_client(), &url, None)
+    let err = read_info_routes(&worker_client(), &url, None, true)
         .await
         .expect_err("nothing listens at the address");
 
@@ -457,10 +531,11 @@ async fn an_unparsed_answer_goes_without_the_clients_url() {
         .unwrap();
     });
 
-    let err = get_server_info(
+    let err = read_info_routes(
         &worker_client(),
         &format!("http://127.0.0.1:{port}?token=s3cret"),
         None,
+        true,
     )
     .await
     .expect_err("a body that is no JSON is a failure");
@@ -533,6 +608,49 @@ fn describing(
 /// The runtime the gRPC cases' engine answers as.
 const GRPC_RUNTIME: RuntimeType = HTTP_RUNTIMES[0].runtime;
 const GRPC_URL: &str = "grpc://worker-a:9000";
+
+#[tokio::test]
+async fn a_keyed_grpc_label_refresh_requires_a_grpc_url_before_dialing() {
+    let connector = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[]));
+    let client = worker_client();
+    let port = RefusedAddress::reserve();
+    let grpc = format!("grpc://{}", port.addr());
+    let grpcs = format!("GRPCS://{}", port.addr());
+    for (url, mode, reason) in [
+        (
+            "http://worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (
+            "worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (grpc.as_str(), ConnectionMode::Http, "requires gRPC"),
+        (grpcs.as_str(), ConnectionMode::Http, "authenticated TLS"),
+        (
+            "https://worker-a:9000",
+            ConnectionMode::Grpc,
+            "authenticated TLS",
+        ),
+    ] {
+        let error = discover_engine_labels(
+            &client,
+            &connector,
+            url,
+            mode,
+            GRPC_RUNTIME.as_str(),
+            Some("worker-secret"),
+            true,
+        )
+        .await
+        .expect_err("the requested transport is refused");
+        assert!(error.contains(reason), "{url} {mode}: {error}");
+        assert!(!error.contains("worker-secret"));
+        assert_eq!(connector.connects(), 0);
+    }
+}
 
 /// The gRPC read joins the model labels and the server labels under the
 /// canonical keys, drops what is the engine's passing state, and says the

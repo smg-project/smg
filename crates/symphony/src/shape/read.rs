@@ -95,7 +95,8 @@ pub trait ValueRead: Send + Sync + fmt::Debug {
     /// its JSON text, typed by its `schema`; `None` writes the model's bytes.
     fn member(&self, raw: &str, schema: Option<Schema<'_>>) -> Option<String>;
 
-    /// What a key written twice in one call means.
+    /// What a key written twice in one call means. It is asked at every parameter, and a reader
+    /// gives one answer for a call.
     fn duplicates(&self) -> Duplicates;
 }
 

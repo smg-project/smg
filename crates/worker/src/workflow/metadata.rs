@@ -9,18 +9,24 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::{
+    host::POOL_TLS_SUPERSEDED,
     model_list::ModelsResponse,
-    reach::http_base_url,
+    reach::{connect_grpc_for_probe, grpc_probe, http_base_url},
     runtimes::{http_runtime, MetadataRead},
 };
 use crate::{
-    connection::engine::EngineConnector,
+    connection::{
+        backend_tls::PoolTlsPolicyGuard, engine::EngineConnector,
+        http_client::STALE_POOL_TLS_POLICY,
+    },
     identity::{
         basic::{ConnectionMode, RuntimeType},
-        endpoint::{grpc_base_url, Endpoint},
+        endpoint::Endpoint,
+        metadata::{check_worker_key, http_route_url},
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
     labels::flat_labels,
+    worker::EngineDial,
 };
 
 /// Per-request deadline for metadata fetches.
@@ -91,40 +97,51 @@ struct VersionResponse {
 enum MetadataError {
     NotOffered,
     Failed(String),
+    PolicySuperseded(String),
 }
 
 impl std::fmt::Display for MetadataError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotOffered => f.write_str("not offered (404)"),
-            Self::Failed(reason) => f.write_str(reason),
+            Self::Failed(reason) | Self::PolicySuperseded(reason) => f.write_str(reason),
         }
     }
 }
 
-/// GET JSON with optional bearer auth, with 404 fallback to `/get_<endpoint>`.
-async fn get_json_with_fallback<T: serde::de::DeserializeOwned>(
-    client: &Client,
-    base_url: &str,
-    endpoint: &str,
-    api_key: Option<&str>,
-) -> Result<T, String> {
-    get_json_with_fallback_classified(client, base_url, endpoint, api_key)
-        .await
-        .map_err(|e| e.to_string())
+fn check_metadata_policy(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<(), String> {
+    if policy_guard.is_some_and(|guard| !guard.is_current()) {
+        return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+    }
+    Ok(())
 }
 
+/// GET JSON with optional bearer auth, with 404 fallback to `/get_<endpoint>`.
 async fn get_json_with_fallback_classified<T: serde::de::DeserializeOwned>(
     client: &Client,
     base_url: &str,
     endpoint: &str,
     api_key: Option<&str>,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<T, MetadataError> {
-    match http_get_json_classified(client, &format!("{base_url}/{endpoint}"), api_key).await {
+    match http_get_json_classified(
+        client,
+        &http_route_url(base_url, endpoint),
+        api_key,
+        policy_guard,
+    )
+    .await
+    {
         Err(MetadataError::NotOffered) => {
             // Fallback to deprecated /get_<endpoint> prefix
             warn!("'/{endpoint}' returned 404, falling back to deprecated '/get_{endpoint}'");
-            http_get_json_classified(client, &format!("{base_url}/get_{endpoint}"), api_key).await
+            http_get_json_classified(
+                client,
+                &http_route_url(base_url, &format!("get_{endpoint}")),
+                api_key,
+                policy_guard,
+            )
+            .await
         }
         read => read,
     }
@@ -136,7 +153,9 @@ async fn http_get_json_classified<T: serde::de::DeserializeOwned>(
     client: &Client,
     url: &str,
     api_key: Option<&str>,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<T, MetadataError> {
+    check_metadata_policy(policy_guard).map_err(MetadataError::PolicySuperseded)?;
     let shown = Endpoint::redacted_str(url);
     let mut req = client.get(url).timeout(METADATA_TIMEOUT);
     if let Some(key) = api_key {
@@ -157,14 +176,6 @@ async fn http_get_json_classified<T: serde::de::DeserializeOwned>(
     resp.json::<T>()
         .await
         .map_err(|e| MetadataError::Failed(format!("Failed to parse {shown}: {}", e.without_url())))
-}
-
-pub(super) async fn get_server_info(
-    client: &Client,
-    url: &str,
-    api_key: Option<&str>,
-) -> Result<ServerInfo, String> {
-    get_json_with_fallback(client, &http_base_url(url), "server_info", api_key).await
 }
 
 /// The labels an engine reports about itself, read the way registration
@@ -189,21 +200,62 @@ pub async fn discover_engine_labels(
     api_key: Option<&str>,
     strict: bool,
 ) -> Result<(HashMap<String, String>, Option<String>), String> {
+    discover_engine_labels_guarded(
+        client,
+        connector,
+        url,
+        connection_mode,
+        runtime_type,
+        api_key,
+        strict,
+        None,
+    )
+    .await
+}
+
+/// [`discover_engine_labels`] with an optional live [`PoolTlsPolicyGuard`]
+/// re-checked before every sequential HTTP or gRPC metadata request.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors discover_engine_labels with an optional live PoolTlsPolicyGuard"
+)]
+pub async fn discover_engine_labels_guarded(
+    client: &Client,
+    connector: &dyn EngineConnector,
+    url: &str,
+    connection_mode: ConnectionMode,
+    runtime_type: &str,
+    api_key: Option<&str>,
+    strict: bool,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<(HashMap<String, String>, Option<String>), String> {
+    check_worker_key(url, Some(connection_mode), api_key.is_some())?;
     match connection_mode {
         ConnectionMode::Http => {
             // The row of the runtime says how its metadata is read; a runtime
             // with no row is read by the info routes.
             let labels = match http_runtime(runtime_type) {
                 Some(row) if row.metadata == MetadataRead::ModelListAndPath => {
-                    read_model_list_and_path(client, url, api_key, strict, row.path).await?
+                    read_model_list_and_path_guarded(
+                        client,
+                        url,
+                        api_key,
+                        strict,
+                        row.path,
+                        policy_guard,
+                    )
+                    .await?
                 }
-                _ => read_info_routes(client, url, api_key, strict).await?,
+                _ => read_info_routes_guarded(client, url, api_key, strict, policy_guard).await?,
             };
             Ok((labels, None))
         }
-        ConnectionMode::Grpc => fetch_grpc_metadata(connector, url, runtime_type, strict)
-            .await
-            .map(|(labels, runtime)| (labels, Some(runtime))),
+        ConnectionMode::Grpc => {
+            let dial = EngineDial::for_key(api_key).with_policy_guard(policy_guard.cloned());
+            fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial)
+                .await
+                .map(|(labels, runtime)| (labels, Some(runtime)))
+        }
         ConnectionMode::Zmq => Err(
             "a ZMQ engine reports its metadata at the handshake, not at an endpoint".to_string(),
         ),
@@ -220,33 +272,72 @@ pub async fn discover_engine_labels(
 /// (`strict == false`: the gap is left); a refresh must not mistake a failed
 /// read for an engine that reports less, so with `strict` every endpoint has
 /// to answer or the read is an error.
+#[cfg(test)]
 async fn read_info_routes(
     client: &Client,
     url: &str,
     api_key: Option<&str>,
     strict: bool,
 ) -> Result<HashMap<String, String>, String> {
+    read_info_routes_guarded(client, url, api_key, strict, None).await
+}
+
+async fn read_info_routes_guarded(
+    client: &Client,
+    url: &str,
+    api_key: Option<&str>,
+    strict: bool,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<HashMap<String, String>, String> {
     let base = http_base_url(url);
     let mut labels = HashMap::new();
 
-    match get_json_with_fallback_classified::<ServerInfo>(client, &base, "server_info", api_key)
-        .await
+    match get_json_with_fallback_classified::<ServerInfo>(
+        client,
+        &base,
+        "server_info",
+        api_key,
+        policy_guard,
+    )
+    .await
     {
         Ok(info) => labels.extend(flat_labels(&info)),
+        Err(MetadataError::PolicySuperseded(e)) => return Err(e),
         Err(MetadataError::Failed(e)) if strict => return Err(format!("server_info: {e}")),
-        Err(_) => {}
+        // A tolerant read leaves the gap, and the engine's data-parallel
+        // size is in it: a registration that reads no size registers one
+        // worker, however many ranks the engine runs. Logged here, where
+        // the failure is known.
+        Err(MetadataError::Failed(e)) => warn!(
+            "server_info: {e}; the labels are read without it, the engine's data-parallel \
+             size among what it holds"
+        ),
+        Err(MetadataError::NotOffered) => {}
     }
-    match get_json_with_fallback_classified::<ModelInfo>(client, &base, "model_info", api_key).await
+    match get_json_with_fallback_classified::<ModelInfo>(
+        client,
+        &base,
+        "model_info",
+        api_key,
+        policy_guard,
+    )
+    .await
     {
         Ok(info) => labels.extend(flat_labels(&info)),
+        Err(MetadataError::PolicySuperseded(e)) => return Err(e),
         Err(MetadataError::Failed(e)) if strict => return Err(format!("model_info: {e}")),
         Err(_) => {}
     }
 
     // /v1/models gives us model identity and max_model_len when a compatible
     // local frontend does not expose the info routes.
-    match http_get_json_classified::<ModelsResponse>(client, &format!("{base}/v1/models"), api_key)
-        .await
+    match http_get_json_classified::<ModelsResponse>(
+        client,
+        &http_route_url(&base, "/v1/models"),
+        api_key,
+        policy_guard,
+    )
+    .await
     {
         Ok(models) => {
             if let Some(m) = models.data.first() {
@@ -267,6 +358,7 @@ async fn read_info_routes(
                 }
             }
         }
+        Err(MetadataError::PolicySuperseded(e)) => return Err(e),
         Err(MetadataError::Failed(e)) if strict => return Err(format!("/v1/models: {e}")),
         Err(_) => {}
     }
@@ -276,6 +368,7 @@ async fn read_info_routes(
 
 /// The metadata of the model list and of `path`, the row's own path, which
 /// answers a version; `strict` as for the info routes.
+#[cfg(test)]
 async fn read_model_list_and_path(
     client: &Client,
     url: &str,
@@ -283,12 +376,28 @@ async fn read_model_list_and_path(
     strict: bool,
     path: &str,
 ) -> Result<HashMap<String, String>, String> {
+    read_model_list_and_path_guarded(client, url, api_key, strict, path, None).await
+}
+
+async fn read_model_list_and_path_guarded(
+    client: &Client,
+    url: &str,
+    api_key: Option<&str>,
+    strict: bool,
+    path: &str,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<HashMap<String, String>, String> {
     let base = http_base_url(url);
     let mut labels = HashMap::new();
 
     // /v1/models: `root` is the model path, `id` the served model name
-    match http_get_json_classified::<ModelsResponse>(client, &format!("{base}/v1/models"), api_key)
-        .await
+    match http_get_json_classified::<ModelsResponse>(
+        client,
+        &http_route_url(&base, "/v1/models"),
+        api_key,
+        policy_guard,
+    )
+    .await
     {
         Ok(models) => {
             if let Some(m) = models.data.first() {
@@ -303,19 +412,26 @@ async fn read_model_list_and_path(
                 }
             }
         }
+        Err(MetadataError::PolicySuperseded(e)) => return Err(e),
         Err(MetadataError::Failed(e)) if strict => return Err(format!("/v1/models: {e}")),
         Err(_) => {}
     }
 
     // The row's path
-    match http_get_json_classified::<VersionResponse>(client, &format!("{base}{path}"), api_key)
-        .await
+    match http_get_json_classified::<VersionResponse>(
+        client,
+        &http_route_url(&base, path),
+        api_key,
+        policy_guard,
+    )
+    .await
     {
         Ok(v) => {
             if !v.version.is_empty() {
                 labels.insert("version".to_string(), v.version);
             }
         }
+        Err(MetadataError::PolicySuperseded(e)) => return Err(e),
         Err(MetadataError::Failed(e)) if strict => return Err(format!("{path}: {e}")),
         Err(_) => {}
     }
@@ -323,36 +439,40 @@ async fn read_model_list_and_path(
     Ok(labels)
 }
 
-/// The gRPC model and server info as labels. Registration tolerates a
-/// server-info failure (`strict == false`: the model info alone is kept); a
-/// refresh must not mistake it for an engine that reports less, so with
-/// `strict` it is an error. The engine is reached through `connector`, as the
-/// runtime `runtime_type` names.
+#[cfg(test)]
 pub(super) async fn fetch_grpc_metadata(
     connector: &dyn EngineConnector,
     url: &str,
     runtime_type: &str,
     strict: bool,
 ) -> Result<(HashMap<String, String>, String), String> {
-    let grpc_url = grpc_base_url(url);
+    let dial = EngineDial::default();
+    fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial).await
+}
 
+/// Registration can keep model labels alone if server info fails. A strict
+/// refresh must distinguish a failed read from labels the engine dropped.
+pub(super) async fn fetch_grpc_metadata_guarded(
+    connector: &dyn EngineConnector,
+    url: &str,
+    runtime_type: &str,
+    strict: bool,
+    dial: &EngineDial,
+) -> Result<(HashMap<String, String>, String), String> {
     let runtime: RuntimeType = runtime_type
         .parse()
         .map_err(|_| format!("Failed to connect to gRPC: Unknown runtime type: {runtime_type}"))?;
-    let connection = connector
-        .connect_grpc(&grpc_url, runtime)
+    let connection = connect_grpc_for_probe(connector, url, runtime, dial)
         .await
         .map_err(|e| format!("Failed to connect to gRPC: {e}"))?;
 
-    let mut labels = connection
-        .model_labels()
-        .await
-        .map_err(|e| format!("Failed to fetch gRPC model info: {e}"))?;
+    let model = grpc_probe(dial, connection.model_labels()).await?;
+    let mut labels = model.map_err(|e| format!("Failed to fetch gRPC model info: {e}"))?;
 
-    match connection.server_labels().await {
+    let server = grpc_probe(dial, connection.server_labels()).await?;
+    match server {
         Ok(server) => labels.extend(server),
-        // An engine that does not implement the call offers nothing to read;
-        // any other failure fails a strict read.
+        // An engine that does not implement the call offers nothing to read.
         Err(e) if strict && e.code() != tonic::Code::Unimplemented => {
             return Err(format!("Failed to fetch gRPC server info: {e}"));
         }

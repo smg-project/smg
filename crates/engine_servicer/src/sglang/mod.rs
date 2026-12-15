@@ -32,13 +32,16 @@
 //! ([`engine_zmq_adapter::sglang_encode`]).
 
 mod embed;
+pub mod encoder;
 mod engine;
 mod generate;
 mod info;
 mod lora;
 mod media_identity;
+pub mod native;
 mod service;
 #[cfg(test)]
+#[path = "../../tests/unit/sglang/tests/mod.rs"]
 mod tests;
 
 use std::{sync::Arc, time::Duration};
@@ -47,13 +50,17 @@ use engine_zmq_adapter::{
     ConstraintKinds, SglangEncodeDispatcher, StructuredOutputBackend,
     StructuredOutputsBackendConfig, StructuredOutputsSupport,
 };
-use smg_grpc_client::sglang_proto::sglang_scheduler_server::SglangSchedulerServer;
+pub use native::ManagedConfig;
+use native::ManagedNativeRuntime;
+use smg_grpc_client::{
+    sglang_managed::Limits, sglang_proto::sglang_scheduler_server::SglangSchedulerServer,
+};
 use tonic::service::Routes;
 
 use crate::{
     engine_link::EngineLink,
     health_probe,
-    kv_events::{record_with_queue, KvEventRelay, RankLoads},
+    kv_events::{self, record_with_queue, RankLoads},
     metrics::{Identity, ServicerMetrics},
     proto_json,
     servicer::{self, Shared, WireState},
@@ -136,9 +143,12 @@ pub struct SglangModelInfo {
 /// without which (`--skip-tokenizer-init`) its grammar manager builds no
 /// backend at all. `none` enforces nothing: the scheduler admits such a
 /// request and aborts it with a 400. `outlines` compiles JSON schemas and
-/// regular expressions and fails the other kinds at compile; `xgrammar` and
+/// regular expressions and fails the other kinds at compile (this wire
+/// carries neither a bare JSON object nor a choice); `xgrammar` and
 /// `llguidance` compile all four, xgrammar with the schema features it lacks
-/// dropped. A name this servicer does not know is a plugin backend of the
+/// dropped, llguidance a structural tag by its `structures` and `triggers`
+/// alone (the adapter refuses it a tag without them). A name this servicer
+/// does not know is a plugin backend of the
 /// scheduler's: nothing is judged ahead of it. A launcher that wrote no
 /// backend (an older one) leaves the engine's default, xgrammar. The adapter
 /// refuses a constraint outside this before the scheduler, as on every wire.
@@ -166,8 +176,10 @@ pub(super) fn structured_outputs_support(model: &SglangModelInfo) -> StructuredO
             Pinned(StructuredOutputBackend::Outlines),
             ConstraintKinds {
                 json_schema: true,
+                json_object: false,
                 regex: true,
                 ebnf: false,
+                choice: false,
                 structural_tag: false,
             },
         ),
@@ -203,19 +215,23 @@ pub(super) fn places_by_rendezvous_room(model: &SglangModelInfo) -> bool {
         == Some("prefill")
 }
 
+fn attention_dp_width(args: &serde_json::Value) -> u64 {
+    match args["attn_dp_size"].as_u64() {
+        Some(width) if width > 1 => width,
+        _ if args["enable_dp_attention"].as_bool() == Some(true) => {
+            args["dp_size"].as_u64().unwrap_or(1).max(1)
+        }
+        _ => 1,
+    }
+}
+
 /// Whether the scheduler ranks are plain data-parallel replicas (`--dp-size`
 /// above one without attention DP), read off the launcher's `server_args` in
 /// either release's spelling of attention DP: `attn_dp_size` above one beside
 /// a `dp_size` of 1, or `enable_dp_attention` beside the `dp_size`.
 pub(super) fn ranks_are_replicas(model: &SglangModelInfo) -> bool {
     let args: serde_json::Value = serde_json::from_str(&model.server_args_json).unwrap_or_default();
-    let width = |name: &str| args.get(name).and_then(serde_json::Value::as_u64);
-    let attention_dp = width("attn_dp_size").is_some_and(|ranks| ranks > 1)
-        || args
-            .get("enable_dp_attention")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-    width("dp_size").is_some_and(|replicas| replicas > 1) && !attention_dp
+    args["dp_size"].as_u64().unwrap_or(1) > 1 && attention_dp_width(&args) == 1
 }
 
 /// SGLang's `CaptureHiddenMode`: how much of the hidden states the scheduler
@@ -318,7 +334,10 @@ impl RankLoads for State {
 }
 
 pub(super) struct State {
+    pub(super) prepared: std::sync::OnceLock<Arc<ManagedNativeRuntime>>,
+    pub(super) managed_config: Option<ManagedConfig>,
     pub(super) model: SglangModelInfo,
+    rank_windows: std::sync::OnceLock<Vec<i32>>,
     loras: lora::PreloadedLoras,
     /// What every servicer's state shares: the engine link, the admitted
     /// requests, the KV-event relay, the metrics and the serving switch.
@@ -336,6 +355,16 @@ pub(super) struct State {
     pub(super) health_probe_timeout: Duration,
 }
 
+impl State {
+    fn rank_window(&self, rank: i32) -> i32 {
+        self.rank_windows
+            .get()
+            .and_then(|windows| windows.get(rank as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 impl WireState for State {
     fn shared(&self) -> &Shared {
         &self.shared
@@ -350,6 +379,22 @@ pub struct SglangServicerServer {
 }
 
 impl SglangServicerServer {
+    /// Start a dedicated managed P/D pool. Legacy media preprocessing and dispatch are refused.
+    pub fn start_managed(
+        config: SglangServicerConfig,
+        managed: ManagedConfig,
+    ) -> Result<Self, ServicerError> {
+        managed
+            .validate()
+            .map_err(|e| ServicerError::InvalidConfig(e.to_string()))?;
+        if config.encode_dispatcher.is_some() || config.media_processor.is_some() {
+            return Err(ServicerError::InvalidConfig(
+                "managed workers cannot install legacy media dispatch or processing".into(),
+            ));
+        }
+        Self::start_inner(config, None, false, Some(managed))
+    }
+
     /// Validate, bind, and serve on a dedicated runtime thread.
     pub fn start(config: SglangServicerConfig) -> Result<Self, ServicerError> {
         // Only processors with an engine-tested identity contract auto-enable
@@ -372,6 +417,16 @@ impl SglangServicerServer {
         mm_hasher: Option<engine_zmq_adapter::SglangCpuMmHasher>,
         media_identity_enabled: bool,
     ) -> Result<Self, ServicerError> {
+        Self::start_inner(config, mm_hasher, media_identity_enabled, None)
+    }
+
+    /// Validate configuration and start either a normal or managed SGLang servicer.
+    fn start_inner(
+        config: SglangServicerConfig,
+        mm_hasher: Option<engine_zmq_adapter::SglangCpuMmHasher>,
+        media_identity_enabled: bool,
+        managed_config: Option<ManagedConfig>,
+    ) -> Result<Self, ServicerError> {
         let invalid = |message: &str| ServicerError::InvalidConfig(message.to_string());
         config.servicer.validate()?;
         if config.encode_dispatcher.is_some() && config.media_processor.is_some() {
@@ -393,8 +448,13 @@ impl SglangServicerServer {
             }
         }
         // One publisher per data-parallel rank: the launcher's width (the
-        // handshake's figure, which may differ, is not known yet).
-        let kv_relay = KvEventRelay::for_publisher(
+        // handshake's figure, which may differ, is not known yet). Over
+        // `tcp://` (multi-node DP), remote ranks' publisher addresses are not
+        // known until the schedulers report `kv_events_config` at handshake,
+        // so the relay starts in `Pending` and is installed in
+        // `engine::connect_engine`.
+        let kv_relay = kv_events::boot_relay_state(
+            &config.servicer.ipc_base_url,
             &config.model.kv_events_endpoint,
             Some(&config.model.kv_events_replay_endpoint),
             &config.model.kv_events_topic,
@@ -427,9 +487,12 @@ impl SglangServicerServer {
                         .map(str::to_owned)
                 });
         let state = Arc::new(State {
+            prepared: std::sync::OnceLock::new(),
+            managed_config: managed_config.clone(),
             loras: lora::PreloadedLoras::from_server_args(&config.model.server_args_json)?,
             media_identity_key,
             media_disaggregation_mode,
+            rank_windows: std::sync::OnceLock::new(),
             model: config.model,
             shared: Shared::new(
                 kv_relay,
@@ -450,6 +513,25 @@ impl SglangServicerServer {
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX),
         );
+        let mut metadata = None;
+        if let Some(config) = managed_config {
+            let native_state = Arc::downgrade(&state);
+            let runtime = Arc::new(
+                ManagedNativeRuntime::new(
+                    Arc::new(move || native_state.upgrade()?.shared.engine().ok().cloned()),
+                    &config,
+                    Limits::default(),
+                )
+                .map_err(|e| ServicerError::InvalidConfig(e.to_string()))?,
+            );
+            if let Some(endpoint) = config.metadata_endpoint {
+                metadata = Some((Arc::clone(&runtime), endpoint));
+            }
+            state
+                .prepared
+                .set(runtime)
+                .map_err(|_| ServicerError::InvalidConfig("duplicate prepared runtime".into()))?;
+        }
         let connect_state = Arc::clone(&state);
         let server = servicer::Server::start(
             "smg-sglang-servicer",
@@ -458,7 +540,25 @@ impl SglangServicerServer {
             "SGLang",
             &state,
             routes,
-            move |inputs| engine::connect_engine(connect_state, inputs),
+            move |inputs| async move {
+                if let Some((runtime, endpoint)) = metadata {
+                    match ManagedNativeRuntime::bind_metadata(&endpoint).await {
+                        Ok(socket) => {
+                            let errors = Arc::clone(&inputs.last_error);
+                            let ((), result) = tokio::join!(
+                                engine::connect_engine(connect_state, inputs),
+                                runtime.read_metadata(socket)
+                            );
+                            if let Err(error) = result {
+                                crate::record_error(&errors, error.to_string());
+                            }
+                        }
+                        Err(error) => crate::record_error(&inputs.last_error, error.to_string()),
+                    }
+                } else {
+                    engine::connect_engine(connect_state, inputs).await;
+                }
+            },
         )?;
         Ok(Self { server, state })
     }

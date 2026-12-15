@@ -32,6 +32,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
+from infra import ConnectionMode, Gateway, start_workers, stop_workers
+from infra.model_specs import get_model_spec
+from infra.process_utils import wait_for_workers_ready
 from infra.streams import collect_streamed_chat
 
 _MODEL = "RedHatAI/Llama-3.2-1B-Instruct-FP8"
@@ -199,16 +202,20 @@ class _LockstepGroupTurns:
     # add reaches its rank after the group parked.
     rewake: bool
 
-    def test_the_group_registered_as_one_worker_of_two_ranks(self, setup_backend):
+    def test_the_group_registered_as_one_worker_per_rank(self, setup_backend):
         _, _, _, gateway = setup_backend
         resp = httpx.get(f"{gateway.base_url}/workers", timeout=5.0)
         assert resp.status_code == 200, f"GET /workers returned {resp.status_code}: {resp.text}"
         workers = resp.json().get("workers")
-        assert workers and len(workers) == 1, f"one ZMQ worker expected: {resp.text}"
-        worker = workers[0]
-        assert worker["url"].startswith("ipc://"), worker
-        assert worker.get("connection_mode") == "zmq", worker
-        assert worker.get("dp_size") == _LOCKSTEP_RANKS, worker
+        assert workers and len(workers) == _LOCKSTEP_RANKS, (
+            f"one ZMQ worker per rank expected: {resp.text}"
+        )
+        for worker in workers:
+            assert worker["url"].startswith("ipc://"), worker
+            assert worker.get("connection_mode") == "zmq", worker
+            assert worker.get("dp_size") == _LOCKSTEP_RANKS, worker
+        ranks = sorted(worker.get("dp_rank") for worker in workers)
+        assert ranks == list(range(_LOCKSTEP_RANKS)), workers
 
     def test_a_turn_wakes_the_parked_group_and_it_parks_again(self, setup_backend, mock_answers):
         _, model_path, client, _ = setup_backend
@@ -246,7 +253,7 @@ class _LockstepGroupTurns:
 @pytest.mark.engine("mock")
 @pytest.mark.gpu(1)
 @pytest.mark.model(_MODEL)
-@pytest.mark.gateway(extra_args=["--zmq-engine-count", str(_LOCKSTEP_RANKS)])
+# The mock declares the group size during its handshake.
 @pytest.mark.workers(extra_engine_args=_LOCKSTEP_WORKER_ARGS)
 @pytest.mark.parametrize("setup_backend", ["zmq"], indirect=True)
 class TestZmqLockstepGroup(_LockstepGroupTurns):
@@ -258,7 +265,7 @@ class TestZmqLockstepGroup(_LockstepGroupTurns):
 @pytest.mark.engine("mock")
 @pytest.mark.gpu(1)
 @pytest.mark.model(_MODEL)
-@pytest.mark.gateway(extra_args=["--zmq-engine-count", str(_LOCKSTEP_RANKS)])
+@pytest.mark.gateway(extra_args=["--engine-count", str(_LOCKSTEP_RANKS)])
 @pytest.mark.workers(
     extra_engine_args=[*_LOCKSTEP_WORKER_ARGS, "--zmq-add-delay-ms", str(_LATE_ADD_DELAY_MS)]
 )
@@ -267,3 +274,69 @@ class TestZmqLockstepLateAdd(_LockstepGroupTurns):
     """The add reaches its rank after the group parked: the connector wakes the group again and the turn is served."""
 
     rewake = True
+
+
+@pytest.mark.engine("mock")
+@pytest.mark.gpu(1)
+@pytest.mark.model(_MODEL)
+@pytest.mark.parametrize("ipc_suffix", ["", "@0"], ids=["plain-path", "literal-at-digit"])
+def test_posted_endpoint_keeps_its_id_after_its_ranks_connect(ipc_suffix):
+    from smg.serve import _zmq_handshake_port
+
+    gateway = Gateway()
+    gateway.start(igw_mode=True, extra_args=["--model-path", get_model_spec(_MODEL)["model"]])
+    workers = []
+    try:
+        workers = start_workers(
+            _MODEL,
+            "mock",
+            mode=ConnectionMode.ZMQ,
+            wait_ready=False,
+            extra_engine_args=_LOCKSTEP_WORKER_ARGS,
+        )
+        # The mock dials the handshake port chosen by the harness. Register
+        # the data socket independently so its literal name can end in @0.
+        mock_url = workers[0].base_url
+        endpoint = mock_url + ipc_suffix
+        spec = {
+            "runtime_type": "vllm",
+            "connection_mode": "zmq",
+            "zmq_handshake_address": f"tcp://127.0.0.1:{_zmq_handshake_port(mock_url)}",
+        }
+        accepted, worker_id = gateway.add_worker(endpoint, spec=spec, wait_ready=False)
+        assert accepted and worker_id, worker_id
+        wait_for_workers_ready(gateway.base_url, _LOCKSTEP_RANKS, workers=workers)
+        with httpx.Client(base_url=gateway.base_url, timeout=5) as client:
+            listed = client.get("/workers").raise_for_status().json()["workers"]
+            assert sorted((rank["dp_rank"], rank["dp_base_url"]) for rank in listed) == [
+                (rank, endpoint) for rank in range(_LOCKSTEP_RANKS)
+            ]
+            # A label refresh already in flight can still answer pending at the base ID.
+            deadline = time.monotonic() + 30
+            while True:
+                group = client.get(f"/workers/{worker_id}").raise_for_status().json()
+                assert group["id"] == worker_id
+                if group["is_healthy"]:
+                    break
+                assert time.monotonic() < deadline, group
+                time.sleep(0.1)
+            client.patch(
+                f"/workers/{worker_id}", json={"labels": {"pool": "blue"}}
+            ).raise_for_status()
+            deadline = time.monotonic() + 30
+            while True:
+                ranks = client.get("/workers").raise_for_status().json()["workers"]
+                if len(ranks) == _LOCKSTEP_RANKS and all(
+                    rank.get("labels", {}).get("pool") == "blue" for rank in ranks
+                ):
+                    break
+                assert time.monotonic() < deadline, ranks
+                time.sleep(0.1)
+            client.delete(f"/workers/{worker_id}").raise_for_status()
+            deadline = time.monotonic() + 30
+            while client.get("/workers").raise_for_status().json()["workers"]:
+                assert time.monotonic() < deadline, "rank workers survived group removal"
+                time.sleep(0.1)
+    finally:
+        gateway.shutdown()
+        stop_workers(workers)

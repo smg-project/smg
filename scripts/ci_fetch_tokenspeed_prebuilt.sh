@@ -6,9 +6,11 @@
 # CARRIER: pull it, create a stopped container, and docker-cp the baked
 # payload out:
 #   /opt/smg-ci          venv + prebuilt stamp
+#   /usr/local/cuda-13.0 CUDA 13.0 toolkit (when baked into the carrier)
 # then advertise the venv via SMG_BAKED_VENV (GITHUB_ENV, i.e. subsequent
-# steps) so ci_setup_python_venv.sh adopts it and
-# ci_install_tokenspeed.sh finds the pinned nightly already installed.
+# steps) and symlink the shared read-only CUDA 13.0 toolkit into place so
+# ci_setup_python_venv.sh adopts the venv and ci_install_tokenspeed.sh skips
+# both the ~2.2 min apt CUDA install and wheel downloads.
 #
 # PER-NODE CACHE. The runner pods are ephemeral and their dind storage is a
 # per-pod emptyDir, so without a cache every lane re-pulls the ~8 GB carrier
@@ -16,8 +18,9 @@
 # payload out again (2+ min). The extracted payload is therefore kept on the
 # node's NVMe hostPath mount (/models, shared by every runner pod on the
 # node), keyed by the content-addressed image tag:
-#   $CACHE_ROOT/<tag>/smg-ci     populated once per node per tag
-#   $CACHE_ROOT/<tag>/.complete                   written last; marks it usable
+#   $CACHE_ROOT/<tag>/smg-ci                      populated once per node per tag
+#   $CACHE_ROOT/<tag>/cuda-13.0                   optional shared read-only CUDA 13.0 toolkit
+#   $CACHE_ROOT/<tag>/.complete                   written last; carries schema + cuda state
 #   $CACHE_ROOT/jobs/<run>-<job>-<attempt>.XXXXXX/  this job's private copy
 # Every job gets its own copy because the lane writes into the venv (the PR's
 # smg wheel, the grpc servicer glue) and Python drops bytecode into the source
@@ -43,6 +46,7 @@ set -uo pipefail # deliberately NOT -e: every failure is a soft fallback
 IMAGE="${TOKENSPEED_PREBUILT_IMAGE:-}"
 CACHE_ROOT="${TOKENSPEED_PREBUILT_CACHE_ROOT:-/models/.ci-cache/tokenspeed}"
 INSTALL_ROOT="${TOKENSPEED_PREBUILT_INSTALL_ROOT:-/opt}"
+CUDA_INSTALL_ROOT="${TOKENSPEED_PREBUILT_CUDA_ROOT:-/usr/local}"
 
 log() { echo "[fetch-tokenspeed-prebuilt] $*"; }
 fallback() {
@@ -68,11 +72,49 @@ if ! init_cache_root "$CACHE_ROOT"; then
     job_local=1
 fi
 entry="${CACHE_ROOT}/${tag}"
+# Cache entry format version. Entries written by older fetch scripts with an
+# intact payload AND complete CUDA 13.0 toolkit upgrade their `.complete`
+# marker in place under the per-tag lock so concurrently running jobs linked
+# into `$entry/cuda-13.0` are never disrupted; only entries missing required
+# payload or CUDA files are retired and repopulated.
+CACHE_SCHEMA_VERSION=2
+
+entry_payload_intact() {
+    [ -f "$entry/smg-ci/tokenspeed.ref" ] && [ -x "$entry/smg-ci/.venv/bin/python" ]
+}
+
+# Require both nvcc and crt/host_runtime.h (matching docker/ci-tokenspeed.Dockerfile
+# and ci_install_tokenspeed.sh) so a partially deleted toolkit cannot skip apt
+# and fail later during kernel host-stub compilation.
+cuda_dir_usable() {
+    [ -x "$1/bin/nvcc" ] && [ -f "$1/include/crt/host_runtime.h" ]
+}
+
+write_complete_marker() {
+    local cuda_state="$1"
+    printf 'schema=%s\ncuda=%s\n' "$CACHE_SCHEMA_VERSION" "$cuda_state" > "$entry/.complete.tmp" \
+        && mv -f "$entry/.complete.tmp" "$entry/.complete"
+}
+
 # The marker alone is not proof, and neither are the dirs (an interrupted
-# rm -rf leaves them hollow): require the files the payload actually needs.
+# rm -rf leaves them hollow): require the schema version and every file the
+# recorded payload layout needs. Older carriers without CUDA record
+# `cuda=absent` so they still hit cache instead of re-pulling on every job.
 entry_usable() {
-    [ -f "$entry/.complete" ] && [ -f "$entry/smg-ci/tokenspeed.ref" ] \
-        && [ -x "$entry/smg-ci/.venv/bin/python" ]
+    [ -f "$entry/.complete" ] && entry_payload_intact || return 1
+    local schema="" cuda_state="" key value
+    while IFS='=' read -r key value; do
+        case "$key" in
+            schema) schema="$value" ;;
+            cuda) cuda_state="$value" ;;
+        esac
+    done < "$entry/.complete"
+    [ "$schema" = "$CACHE_SCHEMA_VERSION" ] || return 1
+    case "$cuda_state" in
+        present) cuda_dir_usable "$entry/cuda-13.0" ;;
+        absent)  return 0 ;;
+        *)       return 1 ;;
+    esac
 }
 # Invalidate atomically: rename first (instant), then delete under a name
 # nothing consults, so a kill mid-delete cannot leave a half-emptied entry.
@@ -116,13 +158,24 @@ populate() {
     }
     # The payload was baked as root; the job user needs write access for the
     # per-PR glue installs, so repair ownership before the entry goes live.
-    if docker cp "$cid:/opt/smg-ci" "$tmp/smg-ci" \
-        && $SUDO chown -R "$(id -u):$(id -g)" "$tmp" \
-        && retire_entry \
-        && mv -T "$tmp" "$entry" \
-        && touch "$entry/.complete"; then
-        docker rm -f "$cid" > /dev/null 2>&1 || true
-        return 0
+    if docker cp "$cid:/opt/smg-ci" "$tmp/smg-ci"; then
+        # The carrier image installs /usr/local/cuda-13.0 during its build;
+        # extract it once per node so jobs skip the ~2.2 min apt install.
+        # Carriers without CUDA record `cuda=absent` and fall back gracefully.
+        local cuda_state="absent"
+        if docker cp "$cid:/usr/local/cuda-13.0" "$tmp/cuda-13.0" > /dev/null 2>&1 \
+            && cuda_dir_usable "$tmp/cuda-13.0"; then
+            cuda_state="present"
+        else
+            rm -rf "$tmp/cuda-13.0"
+        fi
+        if $SUDO chown -R "$(id -u):$(id -g)" "$tmp" \
+            && retire_entry \
+            && mv -T "$tmp" "$entry" \
+            && write_complete_marker "$cuda_state"; then
+            docker rm -f "$cid" > /dev/null 2>&1 || true
+            return 0
+        fi
     fi
     docker rm -f "$cid" > /dev/null 2>&1 || true
     rm -rf "$tmp"
@@ -138,7 +191,20 @@ else
             log "cache hit (populated by another job while waiting): ${entry}"
             exit 0
         fi
-        log "cache miss; pulling ${IMAGE}..."
+        # Preserve healthy legacy/previous-schema entries that already have an
+        # intact CUDA toolkit in place: active jobs may symlink directly into
+        # $entry/cuda-13.0, so retiring the entry would pull CUDA out from under
+        # them. Upgrade the marker atomically without touching the directory.
+        if [ -f "$entry/.complete" ] && entry_payload_intact && cuda_dir_usable "$entry/cuda-13.0"; then
+            log "upgrading legacy cache marker in place: ${entry}"
+            write_complete_marker "present" || exit 1
+            exit 0
+        fi
+        if [ -f "$entry/.complete" ]; then
+            log "cache entry ${entry} missing required payload or CUDA metadata; repopulating from ${IMAGE}..."
+        else
+            log "cache miss; pulling ${IMAGE}..."
+        fi
         populate
     ) 200> "${CACHE_ROOT}/.locks/${tag}.lock" || fallback "could not populate ${entry}"
 fi
@@ -161,10 +227,19 @@ if ! "${transfer[@]}" "$entry/smg-ci" "$job/smg-ci"; then
     fallback "could not copy the payload for this job"
 fi
 
+cuda_linked=0
+cuda_alias_linked=0
+
 # Undo a half-done install (a dangling symlink would otherwise greet the
 # nightly wheel install) and the job copy, then fall back.
 abort_install() {
     $SUDO rm -rf "${INSTALL_ROOT}/smg-ci" > /dev/null 2>&1 || true
+    if [ "$cuda_linked" = 1 ]; then
+        $SUDO rm -f "${CUDA_INSTALL_ROOT}/cuda-13.0" > /dev/null 2>&1 || true
+    fi
+    if [ "$cuda_alias_linked" = 1 ]; then
+        $SUDO rm -f "${CUDA_INSTALL_ROOT}/cuda" > /dev/null 2>&1 || true
+    fi
     rm -rf "$job"
     fallback "$@"
 }
@@ -174,6 +249,35 @@ abort_install() {
 if ! { $SUDO rm -rf "${INSTALL_ROOT}/smg-ci" \
     && $SUDO ln -s "$job/smg-ci" "${INSTALL_ROOT}/smg-ci"; }; then
     abort_install "install to ${INSTALL_ROOT} failed"
+fi
+
+# Link read-only CUDA 13.0 toolkit from the shared NVMe cache when present in
+# the carrier and absent/incomplete on the runner (zero per-job copy).
+cuda_src=""
+if cuda_dir_usable "$entry/cuda-13.0"; then
+    if [ "$job_local" = 1 ]; then
+        if mv -T "$entry/cuda-13.0" "$job/cuda-13.0"; then
+            cuda_src="$job/cuda-13.0"
+        fi
+    else
+        cuda_src="$entry/cuda-13.0"
+    fi
+fi
+if [ -n "$cuda_src" ] && ! cuda_dir_usable "${CUDA_INSTALL_ROOT}/cuda-13.0"; then
+    if $SUDO mkdir -p "${CUDA_INSTALL_ROOT}" \
+        && $SUDO rm -rf "${CUDA_INSTALL_ROOT}/cuda-13.0" \
+        && $SUDO ln -s "$cuda_src" "${CUDA_INSTALL_ROOT}/cuda-13.0"; then
+        cuda_linked=1
+        if [ ! -x "${CUDA_INSTALL_ROOT}/cuda/bin/nvcc" ] \
+            && { [ ! -e "${CUDA_INSTALL_ROOT}/cuda" ] || [ -L "${CUDA_INSTALL_ROOT}/cuda" ]; }; then
+            if $SUDO ln -sfn "${CUDA_INSTALL_ROOT}/cuda-13.0" "${CUDA_INSTALL_ROOT}/cuda"; then
+                cuda_alias_linked=1
+            fi
+        fi
+        log "Linked cached CUDA 13.0 toolkit from ${cuda_src}"
+    else
+        log "WARNING: could not link cached CUDA 13.0 toolkit; setup_cuda_env will apt-install it"
+    fi
 fi
 
 # Later steps only learn about the payload through GITHUB_ENV; if that write

@@ -24,9 +24,10 @@
 
 use std::{
     collections::{hash_map::Entry, BTreeSet, HashMap, VecDeque},
+    hash::{BuildHasherDefault, Hasher},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -382,7 +383,8 @@ pub enum OutputSeed {
     /// Preserve the existing request-ID-based output sequence.
     #[default]
     RequestId,
-    /// Equal prompt token IDs produce equal outputs across transports and retries.
+    /// Equal prompt token IDs produce equal outputs across transports and retries
+    /// (the ids as the cache keys them: a media item's tokens by the item).
     Prompt,
 }
 
@@ -439,6 +441,10 @@ pub struct EngineParams {
     /// stream shaped for a gateway that parses the engine's tokens (a channel
     /// header, say). Empty by default.
     pub output_prefix: Vec<u32>,
+    /// What the engine sends for each id of its synthetic draw, the draw's
+    /// ids in order: the ids the tokenizer the worker serves decodes. `None`
+    /// sends the id drawn.
+    pub output_table: Option<Arc<[u32]>>,
     /// The data-parallel rank this engine stamps on its KV-event batches
     /// (`KvEventBatch.dp_rank`): 0 for a single-rank engine, the rank's index
     /// for one of a gRPC worker's `--grpc-dp-size` ranks.
@@ -568,6 +574,7 @@ impl Default for EngineParams {
             kv_broadcast_capacity: 1024,
             kv_replay_capacity: 4096,
             output_prefix: Vec::new(),
+            output_table: None,
             dp_rank: 0,
             kv_cache_groups: vec![KvCacheGroup::full_attention()],
             pass_time_scale: 1.0,
@@ -625,7 +632,7 @@ pub enum GenEvent {
 }
 
 /// A point-in-time view of engine load, served via `GetLoads` / `/v1/loads`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoadSnapshot {
     pub num_running_reqs: i32,
     pub num_waiting_reqs: i32,
@@ -673,7 +680,7 @@ struct EngineShared {
     /// Hands a request's events to the delivery task with their release time
     /// (the per-request overhead); unused when the overhead is zero.
     deliver_tx: mpsc::UnboundedSender<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
-    kv_replay: Mutex<VecDeque<common::KvEventBatch>>,
+    kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
     prefix_cache: bool,
     block_size: u32,
     /// The engine's KV cache groups, for the prefix hit over the mirror.
@@ -686,13 +693,16 @@ struct EngineShared {
     /// (one bit per group index), so sibling engines and the admin API can
     /// read it without entering the actor: the fleet oracle ("which worker
     /// holds the most of this prompt") is a read over these.
-    cache_mirror: RwLock<HashMap<u64, u8>>,
+    cache_mirror: RwLock<KeyMap<u8>>,
     /// Fault hooks, switched on through the admin API.
     faults: Faults,
     /// Ends every open event stream when its value changes (the cut hook).
     cut_streams: watch::Sender<u64>,
     /// Wakes a paused actor.
     resume: Notify,
+    /// Wakes, at the resume, every answer the worker holds outside the actor
+    /// while the engine is paused ([`Engine::until_resumed`]).
+    resumed: Notify,
     /// The actor's last pass (or the dispatch onto an idle engine), in
     /// milliseconds on `output_clock`, and the requests it holds (running or
     /// queued): what a servicer's own bookkeeping knows about a frozen
@@ -710,11 +720,41 @@ impl EngineShared {
     }
 
     /// Publish the actor's snapshot with the time of its last prefill pass.
+    /// While the load-lag hook is set the snapshot also joins the history a
+    /// trailing report is read from. A millisecond keeps the last snapshot
+    /// published in it, under that snapshot's own instant, so a report
+    /// states no count before the engine published it; the oldest entry is
+    /// never replaced, and of the entries older than the lag only the
+    /// newest stays, the one a report states now.
     fn publish(&self, state: &SchedulerState, snapshot: LoadSnapshot) {
-        *self.snapshot.write().unwrap_or_else(|p| p.into_inner()) = PublishedLoad {
+        let published = PublishedLoad {
             snapshot,
             prefill_at: state.prefill_at(),
         };
+        *self.snapshot.write().unwrap_or_else(|p| p.into_inner()) = published.clone();
+        // Read after the write: a hook set meanwhile starts from this snapshot.
+        let lag = Duration::from_millis(self.faults.load_lag_ms.load(Ordering::Relaxed));
+        if lag.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut history = self
+            .faults
+            .load_history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        while history
+            .get(1)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= lag)
+        {
+            history.pop_front();
+        }
+        let millis = |at: Instant| at.saturating_duration_since(self.output_clock).as_millis();
+        let kept = history.len();
+        match history.back_mut() {
+            Some(last) if kept > 1 && millis(last.0) == millis(now) => *last = (now, published),
+            _ => history.push_back((now, published)),
+        }
     }
 }
 
@@ -724,6 +764,7 @@ impl EngineShared {
 /// applied where the snapshot is read ([`Engine::load`]), so an idle or
 /// paused engine stops reporting the rate a minute after that pass, as a
 /// servicer's tracker does once its samples expired.
+#[derive(Clone)]
 struct PublishedLoad {
     snapshot: LoadSnapshot,
     prefill_at: Option<Instant>,
@@ -740,8 +781,9 @@ impl PublishedLoad {
 
 /// Fault hooks the admin API switches on: batches lost on the wire, published
 /// twice or in the other order, event streams cut, delayed publishing,
-/// delayed admission, a frozen engine, a publisher restart, and requests
-/// answered with an error status, held back or cut mid-stream.
+/// delayed admission, a load report that trails the engine or stands
+/// still, a frozen engine, a publisher restart, and requests answered with
+/// an error status, held back or cut mid-stream.
 #[derive(Default)]
 struct Faults {
     /// Event batches still to lose on the wire.
@@ -771,6 +813,12 @@ struct Faults {
     admit_next: tokio::sync::Mutex<Option<Instant>>,
     /// The engine is frozen: no passes until resumed.
     paused: AtomicBool,
+    /// The status a load poll is answered with instead of a report (0 =
+    /// none): a worker whose load call fails, or is not implemented.
+    load_fail_status: AtomicU16,
+    /// The engine pushes no load report: a worker whose pushed reports
+    /// stop, so that the last one ages. A load poll is no push.
+    load_muted: AtomicBool,
     /// Publisher generation; a restart bumps it.
     generation: AtomicU64,
     restarts: AtomicU64,
@@ -788,6 +836,22 @@ struct Faults {
     /// new shape, during which the engine produces nothing while its load
     /// record keeps flowing and its silence grows.
     cold_shape_ms: AtomicU64,
+    /// How far a load report trails the engine, in ms (0 = none): a report
+    /// states the snapshot that stood this long before it is read, as an
+    /// engine whose counters trail its intake reports.
+    load_lag_ms: AtomicU64,
+    /// The snapshots a trailing report is read from, oldest first, each
+    /// with the instant it was published: the report that stood when the
+    /// lag was set, then what the engine published since, less the entries
+    /// a newer one older than the lag made of no use.
+    load_history: Mutex<VecDeque<(Instant, PublishedLoad)>>,
+    /// The load-freeze hook is set: every load report states
+    /// `load_standing`, whatever the engine holds meanwhile.
+    load_frozen: AtomicBool,
+    /// The report that stands while the load-freeze hook is set, written
+    /// with `load_frozen` under this lock. A report takes the lock only
+    /// while the hook is set.
+    load_standing: Mutex<Option<LoadSnapshot>>,
 }
 
 /// A request fault the admin API arms: what the worker answers instead of
@@ -846,6 +910,8 @@ pub(crate) struct FaultStatus {
     pub admit_delay_ms: u64,
     pub admit_per_sec: u64,
     pub paused: bool,
+    pub load_fail_status: u16,
+    pub load_muted: bool,
     pub generation: u64,
     pub restarts: u64,
     /// The armed request fault, if any.
@@ -854,6 +920,8 @@ pub(crate) struct FaultStatus {
     pub cut_total: u64,
     pub stalled_total: u64,
     pub cold_shape_ms: u64,
+    pub load_lag_ms: u64,
+    pub load_frozen: bool,
 }
 
 /// What the engine itself would serve from cache for a prompt right now.
@@ -869,7 +937,9 @@ pub(crate) struct CacheTruth {
 /// A batch as the publisher releases it to every transport.
 #[derive(Clone, Debug)]
 pub(crate) struct Published {
-    pub batch: common::KvEventBatch,
+    /// Shared with the replay buffer: a transport that needs its own copy
+    /// makes it.
+    pub batch: Arc<common::KvEventBatch>,
     /// The whole token span of each sparse cache-group store in `batch`, by
     /// event index: what the engine's `cache_full_blocks` writes as a
     /// masked group's `token_ids` (the step's full range) while the store's
@@ -903,7 +973,9 @@ pub(crate) enum Place {
 
 /// Messages into the engine actor.
 enum EngineMsg {
-    Request(NewRequest),
+    /// A request, and the ids the cache keys its prompt by where they differ
+    /// from the ids as sent ([`Engine::submit_keyed`]).
+    Request(NewRequest, Option<Vec<u32>>),
     Abort(String),
     /// Drop every cached block and announce `AllBlocksCleared` (an engine
     /// restart, as far as the gateway's index is concerned).
@@ -932,10 +1004,12 @@ pub(crate) struct RequestRecord {
     pub admitted_unix_ms: u64,
 }
 
-/// Every engine in this process, for the fleet oracle and the admin API.
-fn fleet() -> &'static Mutex<Vec<Engine>> {
-    static FLEET: OnceLock<Mutex<Vec<Engine>>> = OnceLock::new();
-    FLEET.get_or_init(|| Mutex::new(Vec::new()))
+/// Every engine in this process, for the fleet oracle and the admin API:
+/// one shared list, so the arrival of a request takes the pointer and copies
+/// no handle. A registration that meets a reader copies the list once.
+fn fleet() -> &'static Mutex<Arc<Vec<Engine>>> {
+    static FLEET: OnceLock<Mutex<Arc<Vec<Engine>>>> = OnceLock::new();
+    FLEET.get_or_init(|| Mutex::new(Arc::new(Vec::new())))
 }
 
 /// Recent admitted-request records across the fleet (a ring buffer).
@@ -944,12 +1018,16 @@ fn records() -> &'static Mutex<(u64, VecDeque<RequestRecord>)> {
     RECORDS.get_or_init(|| Mutex::new((0, VecDeque::new())))
 }
 
-const RECORD_CAPACITY: usize = 500_000;
+pub(crate) const RECORD_CAPACITY: usize = 500_000;
 
 /// How long the last prefill pass keeps the snapshot's measured input
 /// capacity: the servicers' load trackers drop their samples after a minute,
 /// and a worker idle that long is priced by the fallback again.
 const PREFILL_RATE_TTL: Duration = Duration::from_secs(60);
+
+/// The longest lag the load-lag hook takes, in ms: it bounds the history
+/// of snapshots a trailing report is read from.
+const MAX_LOAD_LAG_MS: u64 = 60_000;
 
 /// The process-wide shared KV tier (`--global-l3-blocks`): block keys in LRU
 /// order. A pass writes the blocks it completed once its time has passed
@@ -960,7 +1038,7 @@ const PREFILL_RATE_TTL: Duration = Duration::from_secs(60);
 /// prefix hit.
 #[derive(Default)]
 struct GlobalL3 {
-    tick_of: HashMap<u64, u64>,
+    tick_of: KeyMap<u64>,
     lru: BTreeSet<(u64, u64)>,
     tick: u64,
     /// Tokens restored from the tier, process-wide.
@@ -1052,21 +1130,61 @@ fn restorable_blocks(
     }
 }
 
-/// All engines registered in this process.
+/// All engines registered in this process, as handles of the caller's own.
 pub(crate) fn fleet_engines() -> Vec<Engine> {
-    fleet().lock().unwrap_or_else(|p| p.into_inner()).clone()
+    let list = fleet_shared();
+    #[cfg(test)]
+    FLEET_HANDLES_CLONED.set(FLEET_HANDLES_CLONED.get() + list.len());
+    list.to_vec()
+}
+
+/// The engines registered in this process as the list stands, with no
+/// handle cloned: what the arrival of a request reads.
+fn fleet_shared() -> Arc<Vec<Engine>> {
+    Arc::clone(&fleet().lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The engine handles `fleet_engines` cloned on this thread. A test reads
+    /// it to pin that the arrival of a request asks it for none.
+    static FLEET_HANDLES_CLONED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Records with `seq > since`, oldest first, at most `limit`.
 pub(crate) fn records_since(since: u64, limit: usize) -> Vec<RequestRecord> {
     let guard = records().lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .1
-        .iter()
-        .filter(|r| r.seq > since)
-        .take(limit)
-        .cloned()
-        .collect()
+    page_since(&guard.1, since, limit)
+}
+
+/// [`records_since`] on `ring`, whose lock is the caller's. The ring is
+/// ascending by `seq` (`push_record` numbers a record under that lock and
+/// only the front leaves), so a search finds where the page starts: the
+/// records ahead of the cursor are not read one by one.
+fn page_since(ring: &VecDeque<RequestRecord>, since: u64, limit: usize) -> Vec<RequestRecord> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    // A cursor older than the front starts there, as a first page does; any
+    // other is found by a search.
+    let first = if ring.front().is_some_and(|record| record.seq > since) {
+        0
+    } else {
+        ring.partition_point(|record| {
+            #[cfg(test)]
+            PAGE_START_READS.set(PAGE_START_READS.get() + 1);
+            record.seq <= since
+        })
+    };
+    ring.range(first..).take(limit).cloned().collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The records the search of `page_since` read on this thread. A test
+    /// reads it to pin that a page far into the ring is found by a search,
+    /// not by a walk of the records ahead of it.
+    static PAGE_START_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn push_record(mut record: RequestRecord) {
@@ -1135,10 +1253,11 @@ impl Engine {
             kv_cache_groups: params.kv_cache_groups.clone(),
             global_l3: params.prefix_cache && params.global_l3_blocks > 0,
             name,
-            cache_mirror: RwLock::new(HashMap::new()),
+            cache_mirror: RwLock::new(KeyMap::default()),
             faults: Faults::default(),
             cut_streams: watch::channel(0).0,
             resume: Notify::new(),
+            resumed: Notify::new(),
             output_clock: Instant::now(),
             last_output_ms: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
@@ -1150,17 +1269,23 @@ impl Engine {
         tokio::spawn(run(params, rx, shared.clone()));
         let engine = Engine { tx, shared };
         if register {
-            fleet()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(engine.clone());
+            let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
+            Arc::make_mut(&mut list).push(engine.clone());
         }
         engine
     }
 
     /// Submit a request. Dropped silently if the engine has shut down.
     pub fn submit(&self, req: NewRequest) {
-        let _ = self.tx.send(EngineMsg::Request(req));
+        self.submit_keyed(req, None);
+    }
+
+    /// Submit a request whose prompt the cache keys by `key_token_ids`, one
+    /// for each id of the prompt, where they are given: the keyed ids of a
+    /// transport whose engine keys a media item's tokens by the item and
+    /// keeps the ids as sent in its stored-block events.
+    pub(crate) fn submit_keyed(&self, req: NewRequest, key_token_ids: Option<Vec<u32>>) {
+        let _ = self.tx.send(EngineMsg::Request(req, key_token_ids));
     }
 
     /// Abort a queued or running request. Unknown or completed IDs are harmless.
@@ -1248,6 +1373,51 @@ impl Engine {
             .store(ms, Ordering::Relaxed);
     }
 
+    /// Have every load report state the counts the engine published `ms`
+    /// milliseconds before the report is read (0 clears, a minute at most):
+    /// an engine whose counters trail its intake. The requests are served
+    /// on time. A lag set on an engine that had none starts from the report
+    /// that stands; one set over another keeps the history it has, and a
+    /// cleared one gives the history's room back.
+    pub(crate) fn fault_load_lag_ms(&self, ms: u64) {
+        let faults = &self.shared.faults;
+        let ms = ms.min(MAX_LOAD_LAG_MS);
+        let mut history = faults
+            .load_history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let was = faults.load_lag_ms.swap(ms, Ordering::Relaxed);
+        if ms == 0 {
+            *history = VecDeque::new();
+        } else if was == 0 {
+            let standing = self
+                .shared
+                .snapshot
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            history.clear();
+            history.push_back((Instant::now(), standing));
+        }
+    }
+
+    /// Have every load report state what a report reads now, until the hook
+    /// is turned off: an engine that serves its requests while its counters
+    /// stand still. Set again while it is set, the report that stands stays.
+    pub(crate) fn fault_load_freeze(&self, on: bool) {
+        let faults = &self.shared.faults;
+        let mut standing = faults
+            .load_standing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !on {
+            *standing = None;
+        } else if standing.is_none() {
+            *standing = Some(self.load_at(Instant::now()));
+        }
+        faults.load_frozen.store(on, Ordering::Relaxed);
+    }
+
     /// Let at most `per_sec` new requests per second into the engine (0
     /// clears); the rest wait their turn, unseen by the load record.
     pub(crate) fn fault_admit_per_sec(&self, per_sec: u64) {
@@ -1285,7 +1455,9 @@ impl Engine {
     /// failure, or a cut when it names a token count), then the admission
     /// delay and rate. `Ok(true)` when the fault asks for a `finish=error`
     /// completion, counted as a cut; `Err` is the status to answer. The
-    /// engine never runs the prompt: nothing is admitted, no record is left.
+    /// engine runs no prompt here: nothing is admitted, no record is left
+    /// (a prefill worker under `--prefill-engine` submits its prompt after
+    /// these hooks).
     pub(crate) async fn admit_without_tokens(&self) -> Result<bool, u16> {
         let mut finish_error = false;
         if let Some(fault) = self.inject() {
@@ -1328,6 +1500,51 @@ impl Engine {
     pub(crate) fn resume(&self) {
         self.shared.faults.paused.store(false, Ordering::Relaxed);
         self.shared.resume.notify_one();
+        self.shared.resumed.notify_waiters();
+    }
+
+    /// Returns once the engine is not paused: an answer the worker sends
+    /// without the actor (a scripted one) waits here, as a request queued on
+    /// the paused engine waits for its passes.
+    pub(crate) async fn until_resumed(&self) {
+        loop {
+            // Taken ahead of the read: a resume between the read and the
+            // wait still wakes it.
+            let resumed = self.shared.resumed.notified();
+            if !self.shared.faults.paused.load(Ordering::Relaxed) {
+                return;
+            }
+            resumed.await;
+        }
+    }
+
+    /// Answer every load poll of this engine with `status` instead of a
+    /// report (0 clears): a worker whose load call fails, or with 501 one
+    /// that does not implement it. Its requests are served, and what it
+    /// pushes is no poll.
+    pub(crate) fn fault_load_fail(&self, status: u16) {
+        self.shared
+            .faults
+            .load_fail_status
+            .store(status, Ordering::Relaxed);
+    }
+
+    /// The status the load-fail hook answers a load poll with, while set.
+    pub(crate) fn load_refused(&self) -> Option<u16> {
+        let status = self.shared.faults.load_fail_status.load(Ordering::Relaxed);
+        (status != 0).then_some(status)
+    }
+
+    /// Push no load report of this engine while `on`: no load record on a
+    /// KV-event stream, no scheduler stats on a ZMQ rank's outputs. Its
+    /// load polls are answered and its requests are served.
+    pub(crate) fn fault_load_mute(&self, on: bool) {
+        self.shared.faults.load_muted.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the load-mute hook withholds what this engine pushes.
+    pub(crate) fn load_muted(&self) -> bool {
+        self.shared.faults.load_muted.load(Ordering::Relaxed)
     }
 
     /// How long the engine has produced nothing while it holds requests
@@ -1436,6 +1653,8 @@ impl Engine {
             admit_delay_ms: f.admit_delay_ms.load(Ordering::Relaxed),
             admit_per_sec: f.admit_per_sec.load(Ordering::Relaxed),
             paused: f.paused.load(Ordering::Relaxed),
+            load_fail_status: f.load_fail_status.load(Ordering::Relaxed),
+            load_muted: f.load_muted.load(Ordering::Relaxed),
             generation: f.generation.load(Ordering::Relaxed),
             restarts: f.restarts.load(Ordering::Relaxed),
             fail,
@@ -1443,6 +1662,8 @@ impl Engine {
             cut_total: f.cut_total.load(Ordering::Relaxed),
             stalled_total: f.stalled_total.load(Ordering::Relaxed),
             cold_shape_ms: f.cold_shape_ms.load(Ordering::Relaxed),
+            load_lag_ms: f.load_lag_ms.load(Ordering::Relaxed),
+            load_frozen: f.load_frozen.load(Ordering::Relaxed),
         }
     }
 
@@ -1543,22 +1764,65 @@ impl Engine {
     /// the read: an idle engine builds no new snapshot, and the one it
     /// published when its last pass ended would carry that pass's rate for
     /// as long as the engine sits idle (a paused one too), where a servicer's
-    /// tracker drops its samples after a minute (`PREFILL_RATE_TTL`).
+    /// tracker drops its samples after a minute (`PREFILL_RATE_TTL`). Under
+    /// the load-freeze hook it is the report that stood when the hook was
+    /// set, whole.
     pub fn load(&self) -> LoadSnapshot {
-        self.load_at(Instant::now())
+        let faults = &self.shared.faults;
+        let standing = if faults.load_frozen.load(Ordering::Relaxed) {
+            faults
+                .load_standing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        } else {
+            None
+        };
+        standing.unwrap_or_else(|| self.load_at(Instant::now()))
     }
 
-    /// [`Self::load`] as read at `now` (a test reads a minute ahead).
+    /// The engine's own counts, whatever the load-lag and load-freeze hooks
+    /// have a report state: the ground truth the admin API's fleet states.
+    pub(crate) fn load_truth(&self) -> LoadSnapshot {
+        self.load_behind(Instant::now(), Duration::ZERO)
+    }
+
+    /// [`Self::load`] as read at `now` (a test reads a minute ahead), under
+    /// the lag of the load-lag hook.
     fn load_at(&self, now: Instant) -> LoadSnapshot {
-        let published = self
-            .shared
-            .snapshot
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut snapshot = published.snapshot.clone();
+        let lag = self.shared.faults.load_lag_ms.load(Ordering::Relaxed);
+        self.load_behind(now, Duration::from_millis(lag))
+    }
+
+    /// The report that stood `lag` before `now`, or the oldest kept where
+    /// the hook was set later than that; with no lag, the engine's own.
+    fn load_behind(&self, now: Instant, lag: Duration) -> LoadSnapshot {
+        let as_of = now.checked_sub(lag).unwrap_or(now);
+        let trailing = if lag.is_zero() {
+            None
+        } else {
+            let history = self
+                .shared
+                .faults
+                .load_history
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let reached = history.partition_point(|(at, _)| *at <= as_of);
+            history
+                .get(reached.saturating_sub(1))
+                .map(|(_, published)| published.clone())
+        };
+        let published = trailing.unwrap_or_else(|| {
+            self.shared
+                .snapshot
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        });
+        let mut snapshot = published.snapshot;
         let expired = published
             .prefill_at
-            .is_none_or(|at| now.saturating_duration_since(at) > PREFILL_RATE_TTL);
+            .is_none_or(|at| as_of.saturating_duration_since(at) > PREFILL_RATE_TTL);
         if expired {
             snapshot.prefill_throughput = None;
         }
@@ -1576,25 +1840,30 @@ impl Engine {
     /// dedups any overlap by `sequence_number`).
     pub fn subscribe_kv(&self, start_seq: u64) -> KvEventStream {
         let live_rx = self.shared.kv_tx.subscribe();
-        let replay: Vec<common::KvEventBatch> = {
+        // Handles to the batches past `start_seq` (the buffer runs in sequence
+        // order) are taken under its lock; the stream copies a batch only
+        // while another holder keeps it.
+        let replay: Vec<Arc<common::KvEventBatch>> = {
             let buf = self
                 .shared
                 .kv_replay
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            buf.iter()
-                .filter(|b| b.sequence_number > start_seq)
-                .cloned()
-                .collect()
+            let first = buf.partition_point(|b| b.sequence_number <= start_seq);
+            buf.range(first..).cloned().collect()
         };
-        let replay_stream = stream::iter(replay.into_iter().map(Ok));
+        let replay_stream = stream::iter(
+            replay
+                .into_iter()
+                .map(|batch| Ok(Arc::unwrap_or_clone(batch))),
+        );
         let live_stream = stream::unfold(live_rx, |mut rx| async move {
             loop {
                 match rx.recv().await {
                     // A batch lost on the wire (drop hook) never reaches a live
                     // subscriber; it waits in the replay buffer.
                     Ok(item) if item.dropped => continue,
-                    Ok(item) => return Some((Ok(item.batch), rx)),
+                    Ok(item) => return Some((Ok(Arc::unwrap_or_clone(item.batch)), rx)),
                     // A lagged slow consumer leaves a gap; the gateway detects it
                     // and reconnects, replaying from the buffer. Skip and continue.
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1688,16 +1957,19 @@ async fn run(
         // The step's outputs become observable only after its simulated time,
         // plus the fixed per-request overhead when one is calibrated (every
         // event of a stream shifts by the same amount, so order is kept).
+        let mut sends = step.sends;
         if params.request_overhead_ms > 0.0 {
             let at = Instant::now() + Duration::from_secs_f64(params.request_overhead_ms / 1000.0);
-            for (tx, ev) in step.sends {
+            for (tx, ev) in sends.drain(..) {
                 let _ = shared.deliver_tx.send((at, tx, ev));
             }
         } else {
-            for (tx, ev) in step.sends {
+            for (tx, ev) in sends.drain(..) {
                 let _ = tx.send(ev);
             }
         }
+        // The emptied vector goes back for the next pass to fill.
+        state.spare_sends = sends;
         if step.cleared || !step.inserted.is_empty() || !step.evicted.is_empty() {
             let mut mirror = shared
                 .cache_mirror
@@ -1728,13 +2000,20 @@ async fn run(
             });
         }
         if let Some(batch) = step.batch {
-            {
+            // One batch for the replay buffer and every transport. The buffer
+            // lets go of the batch it drops at its bound after the lock, as it
+            // may hold the last handle.
+            let batch = Arc::new(batch);
+            let evicted = {
                 let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
-                buf.push_back(batch.clone());
+                buf.push_back(Arc::clone(&batch));
+                let mut evicted = None;
                 while buf.len() > params.kv_replay_capacity {
-                    buf.pop_front();
+                    evicted = buf.pop_front();
                 }
-            }
+                evicted
+            };
+            drop(evicted);
             let faults = &shared.faults;
             let dropped = faults
                 .drop_batches
@@ -1831,10 +2110,13 @@ fn handle_msg(
     msg: EngineMsg,
 ) {
     match msg {
-        EngineMsg::Request(req) => {
+        EngineMsg::Request(req, key_ids) => {
+            // The prompt is hashed once: the oracle reads its keys, the
+            // waiting request holds them.
+            let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
+            let (keys, rolling_hash) = prompt_blocks(ids, params.block_size as usize);
             let oracle_tokens = if params.prefix_cache {
-                let keys = prompt_blocks(&req.prompt_token_ids, params.block_size as usize).0;
-                let fleet_best = fleet_engines()
+                let fleet_best = fleet_shared()
                     .iter()
                     .map(|e| e.match_prefix(&keys))
                     .max()
@@ -1874,7 +2156,7 @@ fn handle_msg(
             if state.is_idle() {
                 shared.note_output();
             }
-            state.enqueue_with_oracle(req, params, oracle_tokens);
+            state.enqueue_with_oracle(req, key_ids, (keys, rolling_hash), params, oracle_tokens);
             shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
         }
         EngineMsg::Abort(request_id) => {
@@ -1924,6 +2206,9 @@ struct RunningReq {
     /// Tokens to (re)compute: the prompt, extended by the output generated
     /// before a preemption.
     seq_prompt: Vec<u32>,
+    /// The ids the cache keys `seq_prompt` by, where they differ from it
+    /// ([`Engine::submit_keyed`]), extended as it is by a preemption.
+    seq_key: Option<Vec<u32>>,
     /// Content keys of `seq_prompt`'s full blocks.
     seq_keys: Vec<u64>,
     /// Prompt / cached tokens as reported on the stream (constant per request).
@@ -1991,6 +2276,9 @@ struct Resume {
 /// A request admitted to the queue but not yet running.
 struct WaitingReq {
     req: NewRequest,
+    /// The ids the cache keys the prompt by, where they differ from it
+    /// ([`Engine::submit_keyed`]).
+    key_ids: Option<Vec<u32>>,
     /// Content keys of the prompt's full blocks and the hash of every token.
     keys: Vec<u64>,
     rolling_hash: u64,
@@ -2024,14 +2312,14 @@ struct Admitted {
 /// counts every physical block: referenced, idle-cached and anonymous.
 #[derive(Default)]
 struct BlockPool {
-    refs: HashMap<u64, u32>,
-    tick_of: HashMap<u64, u64>,
+    refs: KeyMap<u32>,
+    tick_of: KeyMap<u64>,
     free_lru: BTreeSet<(u64, u64)>,
     tick: u64,
     allocated: u64,
     /// The KV cache groups that stored each cached block, one bit per group
     /// index, so an eviction is published once per group as vLLM does.
-    groups: HashMap<u64, u8>,
+    groups: KeyMap<u8>,
 }
 
 impl BlockPool {
@@ -2171,6 +2459,11 @@ impl BlockPool {
 struct SchedulerState {
     running: Vec<RunningReq>,
     waiting: VecDeque<WaitingReq>,
+    /// How many entries, running or queued, stand under each request id (the
+    /// `n` choices of one request share it), by the hash of the id: an abort
+    /// of an id this engine holds nothing of reads neither list. Two ids of
+    /// one hash share a count, which costs an abort a longer walk alone.
+    held_ids: KeyMap<usize>,
     pool: BlockPool,
     kv_seq: u64,
     kv_event_id: u64,
@@ -2185,6 +2478,10 @@ struct SchedulerState {
     /// The longest prompt any pass has run: the shapes the engine has built
     /// for (the cold-shape hook holds before a longer one).
     longest_run: u32,
+    /// The sends vector of the last pass, emptied and handed back by the
+    /// engine loop: the next pass fills it, so a pass that sends allocates
+    /// no new vector.
+    spare_sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)>,
 }
 
 /// The result of one pass.
@@ -2230,11 +2527,19 @@ fn blocks_for(tokens: u32, block_size: u32) -> u64 {
     u64::from(tokens.div_ceil(block_size.max(1)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The entries `abort` read on this thread to compare their id. A test
+    /// reads it to pin where an abort stops reading.
+    static ABORT_ENTRIES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl SchedulerState {
     fn new() -> Self {
         Self {
             running: Vec::new(),
             waiting: VecDeque::new(),
+            held_ids: KeyMap::default(),
             pool: BlockPool::default(),
             kv_seq: 0,
             kv_event_id: 0,
@@ -2244,6 +2549,7 @@ impl SchedulerState {
             preemptions: 0,
             reset_pending: false,
             longest_run: 0,
+            spare_sends: Vec::new(),
         }
     }
 
@@ -2286,6 +2592,16 @@ impl SchedulerState {
         self.running.len() + self.waiting.len()
     }
 
+    /// One entry of `request_id` left: it finished or its client went away.
+    fn forget(held_ids: &mut KeyMap<usize>, request_id: &str) {
+        if let Entry::Occupied(mut held) = held_ids.entry(fnv_hash_str(request_id)) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+    }
+
     /// Remove every running or queued entry carrying `request_id` (the `n`
     /// choices of one request share it), releasing the blocks of the running
     /// ones, and return each entry's event sink with its `abort` completion;
@@ -2295,9 +2611,17 @@ impl SchedulerState {
         request_id: &str,
         p: &EngineParams,
     ) -> Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)> {
-        let mut gone = Vec::new();
+        // An id under whose hash nothing is counted ends here: neither list
+        // is read.
+        let key = fnv_hash_str(request_id);
+        let Some(held) = self.held_ids.remove(&key) else {
+            return Vec::new();
+        };
+        let mut gone = Vec::with_capacity(held);
         let mut index = 0;
-        while index < self.running.len() {
+        while gone.len() < held && index < self.running.len() {
+            #[cfg(test)]
+            ABORT_ENTRIES_READ.set(ABORT_ENTRIES_READ.get() + 1);
             if self.running[index].request_id != request_id {
                 index += 1;
                 continue;
@@ -2306,17 +2630,35 @@ impl SchedulerState {
             self.release(&r, p);
             gone.push((r.events, r.prompt_tokens, r.generated, r.cached_tokens));
         }
-        let mut index = 0;
-        while index < self.waiting.len() {
-            if self.waiting[index].req.request_id != request_id {
-                index += 1;
-                continue;
+        // Each queued entry is read once; choices that stand side by side
+        // leave by one shift of the queue.
+        let (mut start, mut at) = (0, 0);
+        while gone.len() < held && start < self.waiting.len() {
+            let hit = self.waiting.get(at).is_some_and(|w| {
+                #[cfg(test)]
+                ABORT_ENTRIES_READ.set(ABORT_ENTRIES_READ.get() + 1);
+                w.req.request_id == request_id
+            });
+            if hit {
+                at += 1;
+                if gone.len() + (at - start) < held {
+                    continue;
+                }
             }
-            let Some(w) = self.waiting.remove(index) else {
-                break;
-            };
-            let (generated, cached) = w.resume.map_or((0, 0), |r| (r.generated, r.cached_tokens));
-            gone.push((w.req.events, w.prompt_tokens, generated, cached));
+            if at > start {
+                for w in self.waiting.drain(start..at) {
+                    let (generated, cached) =
+                        w.resume.map_or((0, 0), |r| (r.generated, r.cached_tokens));
+                    gone.push((w.req.events, w.prompt_tokens, generated, cached));
+                }
+            }
+            // What stands behind a run was read already: it is not of the id.
+            start += 1;
+            at = start;
+        }
+        // Entries of another id of the same hash stay counted.
+        if gone.len() < held {
+            self.held_ids.insert(key, held - gone.len());
         }
         gone.into_iter()
             .map(
@@ -2338,15 +2680,31 @@ impl SchedulerState {
     /// Queue a request with no oracle information (tests).
     #[cfg(test)]
     fn enqueue(&mut self, req: NewRequest, p: &EngineParams) {
-        self.enqueue_with_oracle(req, p, 0);
+        self.enqueue_hashed(req, p, 0);
+    }
+
+    /// Hash the prompt, then queue the request with `oracle_tokens` (tests).
+    #[cfg(test)]
+    fn enqueue_hashed(&mut self, req: NewRequest, p: &EngineParams, oracle_tokens: u32) {
+        let (keys, rolling_hash) = prompt_blocks(&req.prompt_token_ids, p.block_size as usize);
+        self.enqueue_with_oracle(req, None, (keys, rolling_hash), p, oracle_tokens);
     }
 
     /// Queue a request, recording the queued token-work it contributes, together
     /// with the fleet oracle's cached-token count at arrival (what the
-    /// best-informed router could have obtained).
-    fn enqueue_with_oracle(&mut self, req: NewRequest, p: &EngineParams, oracle_tokens: u32) {
+    /// best-informed router could have obtained). `blocks` are the block keys
+    /// and the rolling hash of the prompt (or of `key_ids` where given), as
+    /// [`prompt_blocks`] reads them.
+    fn enqueue_with_oracle(
+        &mut self,
+        req: NewRequest,
+        key_ids: Option<Vec<u32>>,
+        blocks: (Vec<u64>, u64),
+        p: &EngineParams,
+        oracle_tokens: u32,
+    ) {
         let prompt_tokens = req.prompt_token_ids.len() as u32;
-        let (keys, rolling_hash, _) = prompt_blocks(&req.prompt_token_ids, p.block_size as usize);
+        let (keys, rolling_hash) = blocks;
         let cached_blocks = if p.prefix_cache {
             self.pool.match_prefix(&keys, p)
         } else {
@@ -2355,8 +2713,13 @@ impl SchedulerState {
         // What the shared tier would restore is loaded, not computed.
         let restored_blocks = restorable_blocks(&keys, cached_blocks, prompt_tokens, p);
         let cached = ((cached_blocks + restored_blocks) as u32 * p.block_size).min(prompt_tokens);
+        *self
+            .held_ids
+            .entry(fnv_hash_str(&req.request_id))
+            .or_default() += 1;
         self.waiting.push_back(WaitingReq {
             req,
+            key_ids,
             keys,
             rolling_hash,
             prompt_tokens,
@@ -2429,7 +2792,7 @@ impl SchedulerState {
         let mut spans: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut inserted: Vec<u64> = Vec::new();
         let mut evicted: Vec<u64> = Vec::new();
-        let mut sends: Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)> = Vec::new();
+        let mut sends = std::mem::take(&mut self.spare_sends);
         let mut admitted: Vec<Admitted> = Vec::new();
         let bs = p.block_size.max(1);
 
@@ -2519,7 +2882,14 @@ impl SchedulerState {
         // prefill: its output would go nowhere, and this pass's load report
         // must not count it. A request preempted above whose client left
         // while it ran goes the same way.
-        self.waiting.retain(|w| !w.req.events.is_closed());
+        let held_ids = &mut self.held_ids;
+        self.waiting.retain(|w| {
+            let stays = !w.req.events.is_closed();
+            if !stays {
+                Self::forget(held_ids, &w.req.request_id);
+            }
+            stays
+        });
         while budget > 0 && self.running.len() < p.max_running {
             let Some(front) = self.waiting.front() else {
                 break;
@@ -2645,6 +3015,7 @@ impl SchedulerState {
                 events,
                 seq_keys: w.keys,
                 seq_prompt: prompt_token_ids,
+                seq_key: w.key_ids,
                 prompt_tokens: w.prompt_tokens,
                 cached_tokens: reported_cached,
                 computed: cached,
@@ -2705,8 +3076,8 @@ impl SchedulerState {
         }
 
         // ---- 4. Completion: release references, emit the terminal event ----
-        let mut still = Vec::with_capacity(self.running.len());
-        for r in std::mem::take(&mut self.running) {
+        let mut running = std::mem::take(&mut self.running);
+        running.retain(|r| {
             if r.finished() || r.events.is_closed() {
                 if r.finished() {
                     sends.push((
@@ -2719,12 +3090,19 @@ impl SchedulerState {
                         },
                     ));
                 }
-                self.release(&r, p);
+                self.release(r, p);
+                Self::forget(&mut self.held_ids, &r.request_id);
+                false
             } else {
-                still.push(r);
+                true
             }
-        }
-        self.running = still;
+        });
+        self.running = running;
+        debug_assert_eq!(
+            self.held_ids.values().sum::<usize>(),
+            self.in_flight(),
+            "every running or queued entry is counted under its id"
+        );
 
         // ---- 5. Timing + bookkeeping ----
         // A slower or faster engine's scale stretches both parts, so the
@@ -2853,9 +3231,17 @@ impl SchedulerState {
         };
         self.release(&r, p);
         self.preemptions += 1;
+        let output = &r.output_ids[r.resumed_output as usize..];
         let mut seq = r.seq_prompt;
-        seq.extend_from_slice(&r.output_ids[r.resumed_output as usize..]);
-        let (keys, rolling_hash, _) = prompt_blocks(&seq, p.block_size.max(1) as usize);
+        seq.extend_from_slice(output);
+        let seq_key = r.seq_key.map(|mut ids| {
+            ids.extend_from_slice(output);
+            ids
+        });
+        let (keys, rolling_hash) = prompt_blocks(
+            seq_key.as_deref().unwrap_or(&seq),
+            p.block_size.max(1) as usize,
+        );
         let len = seq.len() as u32;
         let cached_blocks = if p.prefix_cache {
             self.pool.match_prefix(&keys, p)
@@ -2872,6 +3258,7 @@ impl SchedulerState {
                 choice: r.choice,
                 events: r.events,
             },
+            key_ids: seq_key,
             keys,
             rolling_hash,
             prompt_tokens: r.prompt_tokens,
@@ -2909,16 +3296,21 @@ impl SchedulerState {
         let r = &mut self.running[idx];
         let start = r.computed as usize;
         let end = start + chunk as usize;
-        r.pending.reserve(bs);
+        r.pending.reserve(bs.saturating_sub(r.pending.len()));
         for pos in start..end {
             r.pending.push(r.seq_prompt[pos]);
             if r.pending.len() == bs {
                 let index = r.held.len();
                 let key = r.seq_keys[index];
-                let tokens = std::mem::take(&mut r.pending);
                 r.held.push(key);
                 if p.prefix_cache && self.pool.register(key) {
+                    let tokens = std::mem::take(&mut r.pending);
                     stored.push(Completed { index, key, tokens });
+                    if pos + 1 < end {
+                        r.pending.reserve(bs);
+                    }
+                } else {
+                    r.pending.clear();
                 }
             }
         }
@@ -2943,19 +3335,21 @@ impl SchedulerState {
             .output_prefix
             .get(r.generated as usize)
             .copied()
-            .unwrap_or_else(|| next_token(r));
+            .unwrap_or_else(|| next_token(r, p.output_table.as_deref()));
         r.generated += 1;
         r.output_ids.push(token_id);
         r.rolling_hash = fnv_step(r.rolling_hash, token_id);
-        r.pending.reserve(bs);
+        r.pending.reserve(bs.saturating_sub(r.pending.len()));
         r.pending.push(token_id);
         if r.pending.len() == bs {
             let index = r.held.len();
             let key = r.rolling_hash;
-            let tokens = std::mem::take(&mut r.pending);
             r.held.push(key);
             if p.prefix_cache && self.pool.register(key) {
+                let tokens = std::mem::take(&mut r.pending);
                 stored.push(Completed { index, key, tokens });
+            } else {
+                r.pending.clear();
             }
         }
         let r = &mut self.running[idx];
@@ -3109,18 +3503,20 @@ impl SchedulerState {
     }
 }
 
-/// Which backend's load report the transports imitate. The vLLM servicer
-/// fills only `num_running_reqs`, `num_waiting_reqs`, `token_usage` and the
-/// maxima; the gateway's expected-wait then uses its default throughput and
-/// `waiting_reqs × mean prefill` instead of the queued token-work and live
-/// throughput the mock knows. Matching that makes routing on the mock agree
-/// with routing on a vLLM fleet.
+/// The load shape a start names. It is kept so that a start that names one
+/// still runs: both values report the same figures. The vLLM servicer
+/// reports the engine's `num_running_reqs`, `num_waiting_reqs`,
+/// `token_usage`, used-token count and maxima and adds, from its own
+/// bookkeeping, the queued token-work, the generation throughput and the
+/// cache hit rate. Both shapes therefore report every figure the simulator
+/// knows, and the gateway's expected-wait reads the queued token-work and
+/// the live throughput on either.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LoadsLike {
     /// Everything the simulator knows (SGLang-style report).
     #[default]
     Mock,
-    /// Only what the vLLM servicer reports.
+    /// What the vLLM servicer reports: the same figures.
     Vllm,
 }
 
@@ -3137,17 +3533,20 @@ impl std::str::FromStr for LoadsLike {
 }
 
 impl LoadSnapshot {
-    /// The snapshot as a backend of kind `like` would report it.
+    /// A canned worker counts the answers it still has open.
+    pub(crate) fn canned(running: usize) -> Self {
+        Self {
+            num_running_reqs: i32::try_from(running).unwrap_or(i32::MAX),
+            max_total_num_tokens: 1_000_000,
+            ..Self::default()
+        }
+    }
+
+    /// The snapshot as a backend of kind `like` would report it: whole on
+    /// both shapes.
     pub(crate) fn as_reported_by(&self, like: LoadsLike) -> Self {
         match like {
-            LoadsLike::Mock => self.clone(),
-            LoadsLike::Vllm => Self {
-                num_waiting_uncached_tokens: 0,
-                num_used_tokens: 0,
-                gen_throughput: 0.0,
-                cache_hit_rate: 0.0,
-                ..self.clone()
-            },
+            LoadsLike::Mock | LoadsLike::Vllm => self.clone(),
         }
     }
 
@@ -3193,6 +3592,38 @@ fn fnv_hash_str(s: &str) -> u64 {
         h = h.wrapping_mul(FNV_PRIME);
     }
     h
+}
+
+/// A map keyed by an FNV digest (a block key, the hash of a request id),
+/// which is hashed already: [`KeyHasher`] only folds its high half down,
+/// since the map takes its bucket from the low bits.
+type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<KeyHasher>>;
+
+/// The hasher of [`KeyMap`].
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    // Keys are u64 digests and hash via `write_u64`; fold any other input
+    // through the FxHash multiply so the hasher stays total.
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_add(u64::from(b))
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        // FNV-1a's low bits see only the low bits of each byte, and the map
+        // takes its bucket from the low bits: fold the mixed high half down.
+        self.0 = key ^ (key >> 32);
+    }
 }
 
 /// The mask of a cached block without a recorded one: the main-attention
@@ -3274,32 +3705,68 @@ fn hit_over_groups(
 }
 
 /// Chunk `ids` into `block_size`-token blocks, returning each full block's
-/// cumulative-prefix content key, the rolling hash after all tokens, and the
-/// trailing partial block. The partial (< block_size) tail is never a block —
-/// matching real engines, which only cache full pages.
-fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64, Vec<u32>) {
-    let mut h = FNV_OFFSET;
-    let mut keys = Vec::new();
-    let mut pending = Vec::new();
-    for &t in ids {
-        h = fnv_step(h, t);
-        pending.push(t);
-        if block_size > 0 && pending.len() == block_size {
-            keys.push(h);
-            pending.clear();
-        }
+/// cumulative-prefix content key and the rolling hash after all tokens. The
+/// partial (< block_size) tail is never a block — matching real engines,
+/// which only cache full pages.
+fn prompt_blocks(ids: &[u32], block_size: usize) -> (Vec<u64>, u64) {
+    let hash = |h: u64, tokens: &[u32]| tokens.iter().fold(h, |h, &t| fnv_step(h, t));
+    if block_size == 0 {
+        return (Vec::new(), hash(FNV_OFFSET, ids));
     }
-    (keys, h, pending)
+    let blocks = ids.chunks_exact(block_size);
+    let tail = blocks.remainder();
+    let mut keys = Vec::with_capacity(ids.len() / block_size);
+    let mut h = FNV_OFFSET;
+    for block in blocks {
+        h = hash(h, block);
+        keys.push(h);
+    }
+    (keys, hash(h, tail))
 }
+
+/// The synthetic output ids: the draw takes one of `OUTPUT_ID_COUNT` ids
+/// from `OUTPUT_ID_FIRST` on.
+const OUTPUT_ID_FIRST: u32 = 100;
+const OUTPUT_ID_COUNT: u32 = 30_000;
 
 /// A synthetic output token derived from the configured identity and position.
 /// Prompt-seeded requests can intentionally share both prompt and decode blocks.
-fn next_token(r: &RunningReq) -> u32 {
+/// Under `sent` ([`EngineParams::output_table`]) the id drawn gives way to the
+/// one the table holds in its place.
+fn next_token(r: &RunningReq, sent: Option<&[u32]>) -> u32 {
     let mixed = r
         .token_seed
         .wrapping_add(r.generated)
         .wrapping_mul(2_654_435_761);
-    100 + (mixed % 30_000)
+    let slot = mixed % OUTPUT_ID_COUNT;
+    sent.and_then(|sent| sent.get(slot as usize))
+        .copied()
+        .unwrap_or(OUTPUT_ID_FIRST + slot)
+}
+
+/// The table of [`EngineParams::output_table`] for a vocabulary, where
+/// `decodes` says whether a gateway gets text for an id. An id of the draw
+/// that decodes stays the id sent, so an output keeps the ids it has without
+/// the table wherever they decode; one that does not (an id outside the
+/// vocabulary, a special token, an end-of-sequence id) gives way to an id
+/// that does. `None` where every id of the draw decodes, and where none does:
+/// the engine then sends the id drawn.
+pub(crate) fn output_table(decodes: impl Fn(u32) -> bool) -> Option<Arc<[u32]>> {
+    let drawn = OUTPUT_ID_FIRST..OUTPUT_ID_FIRST + OUTPUT_ID_COUNT;
+    let decoded: Vec<u32> = drawn.clone().filter(|&id| decodes(id)).collect();
+    if decoded.is_empty() || decoded.len() == drawn.len() {
+        return None;
+    }
+    let mut spare = decoded.iter().copied().cycle();
+    let mut decoded_ids = decoded.iter().copied().peekable();
+    Some(
+        drawn
+            .map(|id| match decoded_ids.next_if_eq(&id) {
+                Some(id) => id,
+                None => spare.next().unwrap_or(id),
+            })
+            .collect(),
+    )
 }
 
 fn ewma(prev: f64, sample: f64, alpha: f64) -> f64 {
@@ -3313,6 +3780,172 @@ fn ewma(prev: f64, sample: f64, alpha: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page of the request records starts at its cursor: a search finds
+    /// the first record behind it, however many the ring holds, and the page
+    /// is the one a walk from the oldest record gives.
+    #[test]
+    fn a_page_of_the_records_starts_at_its_cursor_however_many_are_held() {
+        let record = |seq: u64| RequestRecord {
+            seq,
+            request_id: String::new(),
+            worker: String::new(),
+            prompt_tokens: 1,
+            cached_tokens: 0,
+            restored_tokens: 0,
+            oracle_tokens: 0,
+            queued_ms: 0.0,
+            running_at_admit: 0,
+            waiting_at_admit: 0,
+            admitted_unix_ms: 0,
+        };
+        let mut reads = Vec::new();
+        for held in [1_000_u64, 64_000] {
+            // The ring as `push_record` leaves it once fifty records left
+            // its front: the numbers 51 to `last`.
+            let last = held + 50;
+            let mut ring = VecDeque::new();
+            for seq in 1..=last {
+                if seq > held {
+                    ring.pop_front();
+                }
+                ring.push_back(record(seq));
+            }
+            // The first page of a cursor older than the ring, the last page
+            // whole and cut short, the empty page behind the last record,
+            // and a page of none.
+            for (cursor, limit, searched) in [
+                (0, 100, false),
+                (last - 100, 100, true),
+                (last - 100, 3, true),
+                (last, 100, true),
+                (last / 2, 0, false),
+            ] {
+                PAGE_START_READS.set(0);
+                let page: Vec<u64> = page_since(&ring, cursor, limit)
+                    .iter()
+                    .map(|r| r.seq)
+                    .collect();
+                reads.push((searched, PAGE_START_READS.get()));
+                let walked: Vec<u64> = ring
+                    .iter()
+                    .map(|r| r.seq)
+                    .filter(|&seq| seq > cursor)
+                    .take(limit)
+                    .collect();
+                assert_eq!(page, walked, "the page behind {cursor} of {held} records");
+            }
+        }
+        // A cursor older than the ring and a page of none start with no
+        // search. A search by halves reads at least one record, and under
+        // 24 of a full ring (500,000).
+        assert!(
+            reads.iter().all(|&(searched, read)| if searched {
+                (1..24).contains(&read)
+            } else {
+                read == 0
+            }),
+            "the starts of the pages read {reads:?} records"
+        );
+    }
+
+    /// `page_since` finds the start of a page by a search, so it rests on
+    /// what `push_record` leaves: every record of the ring holds a number
+    /// above the one ahead of it, whichever worker admitted it, and the
+    /// newest holds the count a cursor reads. This holds both against the
+    /// writer itself. The ring is one static of the process: the case reads
+    /// the whole of it and looks for its own three records by their ids.
+    #[test]
+    fn the_writer_leaves_the_records_in_the_order_of_their_numbers() {
+        // The request id and the worker of each write: two workers, so one
+        // count numbers the records of both.
+        const WRITES: [(&str, &str); 3] = [
+            ("ring-order-0", "ring-order-worker-a"),
+            ("ring-order-1", "ring-order-worker-b"),
+            ("ring-order-2", "ring-order-worker-a"),
+        ];
+        let cursor = records().lock().unwrap_or_else(|p| p.into_inner()).0;
+        for (request_id, worker) in WRITES {
+            push_record(RequestRecord {
+                seq: 0,
+                request_id: request_id.to_string(),
+                worker: worker.to_string(),
+                prompt_tokens: 1,
+                cached_tokens: 0,
+                restored_tokens: 0,
+                oracle_tokens: 0,
+                queued_ms: 0.0,
+                running_at_admit: 0,
+                waiting_at_admit: 0,
+                admitted_unix_ms: 0,
+            });
+        }
+        // The reads under one lock of the ring; the assertions run behind it.
+        let (ascending, newest_holds_count, page) = {
+            let guard = records().lock().unwrap_or_else(|p| p.into_inner());
+            let ring = &guard.1;
+            (
+                ring.iter()
+                    .zip(ring.iter().skip(1))
+                    .all(|(ahead, behind)| ahead.seq < behind.seq),
+                ring.back().map(|newest| newest.seq) == Some(guard.0),
+                page_since(ring, cursor, usize::MAX),
+            )
+        };
+        assert!(
+            ascending,
+            "a record of the ring holds a number at or under the one ahead of it"
+        );
+        // The writer numbers and appends under one lock, so the newest record
+        // holds the count a cursor reads, whatever else writes the ring.
+        assert!(
+            newest_holds_count,
+            "the newest record of the ring does not hold the count a cursor reads"
+        );
+        // The page behind a cursor read ahead of the three holds them in the
+        // order they were written.
+        let mine: Vec<&str> = page
+            .iter()
+            .map(|r| r.request_id.as_str())
+            .filter(|id| WRITES.iter().any(|(written, _)| written == id))
+            .collect();
+        assert_eq!(mine, WRITES.map(|(request_id, _)| request_id));
+    }
+
+    /// The arrival of a request reads the engines of the process for the
+    /// oracle off the shared list and asks `fleet_engines` for no copy of it,
+    /// however many are registered.
+    #[tokio::test]
+    async fn an_arrival_does_not_copy_the_engine_list_however_many_are_registered() {
+        let params = EngineParams {
+            prefix_cache: true,
+            ..EngineParams::default()
+        };
+        let mut engines = Vec::new();
+        let mut cloned = Vec::new();
+        for registered in [1_usize, 10, 100] {
+            while engines.len() < registered {
+                let name = format!("arrival-{}", engines.len());
+                engines.push(Engine::spawn_named(params.clone(), name, true));
+            }
+            let mut state = SchedulerState::new();
+            let (request, _events) = req("arrival", vec![7; 64], 1);
+            FLEET_HANDLES_CLONED.set(0);
+            handle_msg(
+                &mut state,
+                &engines[0].shared,
+                &params,
+                EngineMsg::Request(request, None),
+            );
+            assert_eq!(state.in_flight(), 1, "the arrival is queued");
+            cloned.push(FLEET_HANDLES_CLONED.get());
+        }
+        assert_eq!(
+            cloned,
+            [0, 0, 0],
+            "handles `fleet_engines` copied for one arrival at 1, 10 and 100 engines registered by this case"
+        );
+    }
 
     /// Make a request plus a receiver to observe its events.
     fn req(
@@ -3453,6 +4086,29 @@ mod tests {
             (rate - own).abs() < 1e-6,
             "{rate} vs the pass's own {own}: the first pass's {first} expired by the end"
         );
+    }
+
+    #[test]
+    fn the_requests_that_go_on_stay_in_their_vector_in_order() {
+        let p = EngineParams::default();
+        let mut st = SchedulerState::new();
+        let mut events = Vec::new();
+        // With two requests behind b, a swap_remove of b would read a, d, c.
+        for (id, max_new) in [("a", 8), ("b", 2), ("c", 8), ("d", 8)] {
+            let (r, rx) = req(id, vec![7; 8], max_new);
+            st.enqueue(r, &p);
+            events.push(rx);
+        }
+        st.step(&p);
+        let buffer = st.running.as_ptr();
+        st.step(&p);
+        assert_eq!(
+            st.running.as_ptr(),
+            buffer,
+            "the requests that go on stay in their vector"
+        );
+        let ids: Vec<&str> = st.running.iter().map(|r| &*r.request_id).collect();
+        assert_eq!(ids, ["a", "c", "d"], "b finished and left, the order held");
     }
 
     /// The snapshot's prefill rate: none before any pass prefilled, then
@@ -4118,6 +4774,134 @@ mod tests {
         assert_eq!(st.pool.allocated, st.pool.free_lru.len() as u64);
     }
 
+    /// An abort of an id the engine holds nothing of reads no entry, and the
+    /// abort of a queued request reads none behind it, however long the queue.
+    #[test]
+    fn an_abort_reads_no_entry_it_does_not_need() {
+        let p = EngineParams::default();
+        let mut unknown = Vec::new();
+        let mut oldest = Vec::new();
+        for queued in [100_usize, 800, 6_400] {
+            let mut st = SchedulerState::new();
+            let mut receivers = Vec::new();
+            for i in 0..queued {
+                let (r, rx) = req(&format!("queued-{i}"), vec![7; 4], 1);
+                st.enqueue(r, &p);
+                receivers.push(rx);
+            }
+            ABORT_ENTRIES_READ.set(0);
+            assert!(st.abort("never-queued", &p).is_empty());
+            unknown.push(ABORT_ENTRIES_READ.get());
+            ABORT_ENTRIES_READ.set(0);
+            assert_eq!(st.abort("queued-0", &p).len(), 1);
+            oldest.push(ABORT_ENTRIES_READ.get());
+            assert_eq!(st.in_flight(), queued - 1, "the others stay queued");
+        }
+        assert_eq!(
+            (unknown, oldest),
+            (vec![0, 0, 0], vec![1, 1, 1]),
+            "entries read by an abort of an unknown id and of the oldest queued one at 100, 800 and 6400 queued"
+        );
+    }
+
+    /// The entries counted by request id are the entries in flight, through
+    /// every way an entry comes and goes, and none is left at idle.
+    #[test]
+    fn the_entries_counted_by_id_are_the_entries_in_flight() {
+        let p = EngineParams {
+            block_size: 4,
+            max_batched_tokens: 4,
+            kv_capacity_tokens: 32,
+            ..EngineParams::default()
+        };
+        let counted = |st: &SchedulerState| st.held_ids.values().sum::<usize>();
+        let mut st = SchedulerState::new();
+        let mut receivers = Vec::new();
+        for (id, choices) in [("pair", 2), ("leaver", 1), ("runner", 1)] {
+            for choice in 0..choices {
+                let (mut r, rx) = req(id, vec![7; 4], 2);
+                r.choice = choice;
+                st.enqueue(r, &p);
+                receivers.push((id, rx));
+            }
+        }
+        assert_eq!((counted(&st), st.held_ids[&fnv_hash_str("pair")]), (4, 2));
+        // Admission moves an entry between the lists and a reset moves what
+        // runs back into the queue: the count stays.
+        st.step(&p);
+        st.reset();
+        st.step(&p);
+        assert_eq!(counted(&st), st.in_flight());
+        // A request whose client left goes with the next pass.
+        receivers.retain(|(id, _)| *id != "leaver");
+        st.step(&p);
+        assert!(!st.held_ids.contains_key(&fnv_hash_str("leaver")));
+        assert_eq!(counted(&st), st.in_flight());
+        // An abort takes the entries of its id alone.
+        let aborted = st.abort("pair", &p);
+        assert_eq!(
+            aborted.len(),
+            1,
+            "the one choice of the pair still in flight"
+        );
+        assert!(!st.held_ids.contains_key(&fnv_hash_str("pair")));
+        assert_eq!(counted(&st), st.in_flight());
+        // What is left runs to its end.
+        for _ in 0..64 {
+            st.step(&p);
+            assert_eq!(counted(&st), st.in_flight());
+        }
+        assert!(st.is_idle());
+        assert!(st.held_ids.is_empty(), "nothing is counted at idle");
+    }
+
+    /// Two ids of one hash share a count: the abort of one of them takes its
+    /// own entries and leaves the other counted.
+    #[test]
+    fn an_abort_leaves_another_id_of_its_hash_counted() {
+        let p = EngineParams::default();
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("held", vec![7; 4], 1);
+        st.enqueue(r, &p);
+        // As if a second id of the same hash were queued beside it.
+        let key = fnv_hash_str("held");
+        st.held_ids.insert(key, 2);
+        assert_eq!(st.abort("held", &p).len(), 1);
+        assert_eq!(
+            st.held_ids.get(&key),
+            Some(&1),
+            "the other id stays counted"
+        );
+    }
+
+    /// The choices of one id leave the queue wherever they stand: each entry
+    /// is read once, none behind the last of the id, and the others keep
+    /// their order.
+    #[test]
+    fn an_abort_reads_each_queued_entry_once_up_to_the_last_of_its_id() {
+        let p = EngineParams::default();
+        let mut st = SchedulerState::new();
+        let mut receivers = Vec::new();
+        for id in ["a", "a", "b", "a", "c"] {
+            let (r, rx) = req(id, vec![7; 4], 1);
+            st.enqueue(r, &p);
+            receivers.push(rx);
+        }
+        ABORT_ENTRIES_READ.set(0);
+        assert_eq!(st.abort("a", &p).len(), 3);
+        assert_eq!(
+            ABORT_ENTRIES_READ.get(),
+            4,
+            "a, a, b and a: the tail is not read"
+        );
+        let left: Vec<&str> = st
+            .waiting
+            .iter()
+            .map(|w| w.req.request_id.as_str())
+            .collect();
+        assert_eq!(left, ["b", "c"], "the others keep their order");
+    }
+
     /// Every output starts with the configured prefix; the synthetic ids
     /// follow it.
     #[test]
@@ -4149,6 +4933,61 @@ mod tests {
             tokens[3..].iter().all(|id| (100..30_100).contains(id)),
             "the synthetic ids follow the prefix: {tokens:?}"
         );
+    }
+
+    /// Under a table the engine sends, for each id it draws, the id the
+    /// table holds: an id that decodes stays, one that does not gives way to
+    /// one that does. With no table the ids are the ids drawn.
+    #[test]
+    fn the_output_is_drawn_from_the_ids_that_decode() {
+        let output = |p: &EngineParams| {
+            let mut st = SchedulerState::new();
+            let (r, mut rx) = req("drawn", vec![7; 4], 64);
+            st.enqueue(r, p);
+            let mut tokens = Vec::new();
+            for _ in 0..100_000 {
+                let step = st.step(p);
+                for (tx, ev) in step.sends {
+                    let _ = tx.send(ev);
+                }
+                while let Ok(ev) = rx.try_recv() {
+                    if let GenEvent::Token { token_id, .. } = ev {
+                        tokens.push(token_id);
+                    }
+                }
+                if tokens.len() == 64 {
+                    break;
+                }
+            }
+            tokens
+        };
+        let drawn = output(&EngineParams::default());
+        assert_eq!(drawn.len(), 64);
+        assert!(
+            drawn.iter().any(|id| !(100..5_104).contains(id)),
+            "the draw leaves a small vocabulary: {drawn:?}"
+        );
+
+        // A vocabulary of 5,104 ids whose id 4,000 is a special token.
+        let decodes = |id: u32| id < 5_104 && id != 4_000;
+        let table = output_table(decodes).expect("a table");
+        assert_eq!(table.len(), 30_000);
+        assert!(table.iter().all(|&id| decodes(id)));
+        for id in (100..5_104).filter(|&id| decodes(id)) {
+            assert_eq!(table[id as usize - 100], id, "an id that decodes stays");
+        }
+        let sent = output(&EngineParams {
+            output_table: Some(table),
+            ..EngineParams::default()
+        });
+        assert_eq!(sent.len(), 64);
+        assert!(sent.iter().all(|&id| decodes(id)), "{sent:?}");
+        for (drawn, sent) in drawn.iter().zip(&sent) {
+            assert!(!decodes(*drawn) || drawn == sent, "{drawn} became {sent}");
+        }
+
+        assert!(output_table(|_| true).is_none(), "every id decodes");
+        assert!(output_table(|_| false).is_none(), "no id decodes");
     }
 
     /// Run passes until the given request emits its first Token, returning the
@@ -4231,7 +5070,7 @@ mod tests {
         let p = EngineParams::default();
         let mut st = SchedulerState::new();
         let (r1, rx1) = req("first", vec![9; 64], 1);
-        st.enqueue_with_oracle(r1, &p, 48);
+        st.enqueue_hashed(r1, &p, 48);
         let step = st.step(&p);
         assert_eq!(step.admitted.len(), 1);
         assert_eq!(step.admitted[0].prompt_tokens, 64);
@@ -4247,7 +5086,7 @@ mod tests {
         // The same prompt again: every block is cached, and the last one is
         // recomputed anyway (vLLM's rule), so 48 of 64 tokens are served.
         let (r2, rx2) = req("second", vec![9; 64], 1);
-        st.enqueue_with_oracle(r2, &p, 0);
+        st.enqueue_hashed(r2, &p, 0);
         let step = st.step(&p);
         let admitted = step
             .admitted
@@ -4327,7 +5166,7 @@ mod tests {
             admitted_later.is_empty(),
             "a queued request whose client left is never admitted: {admitted_later:?}"
         );
-        let (keys, _, _) = prompt_blocks(&second_prompt, p.block_size as usize);
+        let (keys, _) = prompt_blocks(&second_prompt, p.block_size as usize);
         assert_eq!(
             st.pool.match_prefix(&keys, &p),
             0,
@@ -4727,7 +5566,7 @@ mod tests {
     }
 
     #[test]
-    fn vllm_like_loads_drop_what_the_vllm_servicer_does_not_report() {
+    fn vllm_like_loads_report_what_the_vllm_servicer_reports() {
         let full = LoadSnapshot {
             num_running_reqs: 30,
             num_waiting_reqs: 2,
@@ -4754,10 +5593,10 @@ mod tests {
         assert_eq!(v.token_usage, 0.59);
         assert_eq!(
             (v.num_waiting_uncached_tokens, v.num_used_tokens),
-            (0, 0),
-            "no queued token-work or used-token count"
+            (20_000, 400_000),
+            "the queued token-work and the used-token count"
         );
-        assert_eq!((v.gen_throughput, v.cache_hit_rate), (0.0, 0.0));
+        assert_eq!((v.gen_throughput, v.cache_hit_rate), (3_000.0, 0.4));
         assert_eq!(
             v.prefill_throughput,
             Some(20_000.0),
@@ -4986,6 +5825,36 @@ mod tests {
         }
     }
 
+    /// Every block of a prompt of one repeated id shares the low bits of its
+    /// FNV digest, and a [`KeyMap`] takes its bucket from the low bits.
+    #[test]
+    fn the_block_keys_of_one_repeated_id_spread_over_the_buckets() {
+        let keys = prompt_blocks(&[42; 16 * 1024], 16).0;
+        let buckets: BTreeSet<u64> = keys
+            .iter()
+            .map(|&key| {
+                let mut hasher = KeyHasher::default();
+                hasher.write_u64(key);
+                hasher.finish() & 2047
+            })
+            .collect();
+        assert_eq!(keys.len(), 1024);
+        assert!(buckets.len() > 512, "{} of 2048 buckets", buckets.len());
+    }
+
+    #[test]
+    fn prompt_blocks_key_each_full_block_and_hash_the_partial_tail() {
+        let after = |tokens: &[u32]| tokens.iter().fold(FNV_OFFSET, |h, &t| fnv_step(h, t));
+        let ids = [7, 8, 9, 10, 11];
+        let keys = vec![after(&ids[..2]), after(&ids[..4])];
+        assert_eq!(prompt_blocks(&ids, 2), (keys.clone(), after(&ids)));
+        assert_eq!(prompt_blocks(&ids[..4], 2), (keys, after(&ids[..4])));
+        assert_eq!(prompt_blocks(&ids, 0), (vec![], after(&ids)));
+        assert_eq!(prompt_blocks(&[], 4), (vec![], FNV_OFFSET));
+        // The keys are sized once, to the full blocks: no growth on the way.
+        assert_eq!(prompt_blocks(&ids, 2).0.capacity(), 2);
+    }
+
     #[test]
     fn prompt_blocks_emit_one_chained_stored_event() {
         let p = EngineParams {
@@ -5019,6 +5888,113 @@ mod tests {
         assert_eq!(stored[0].blocks.len(), 1, "only the third block is new");
         let second_key = Engine::block_keys(&(0..8).collect::<Vec<_>>(), 4)[1];
         assert_eq!(stored[0].parent_block_hash, Some(second_key as i64));
+    }
+
+    /// A filled block starts the next one empty: a stored block hands its
+    /// tokens on and leaves no room behind it (the next token makes the
+    /// room), and a block that is not stored is cleared in place, so a long
+    /// output keeps one block of room.
+    #[test]
+    fn a_filled_block_starts_the_next_one_empty() {
+        let on = EngineParams {
+            block_size: 4,
+            output_prefix: vec![50, 51, 52],
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("on", (0..6).collect(), 3);
+        st.enqueue(r, &on);
+        let batch = st.step(&on).batch.expect("the prompt block is stored");
+        assert_eq!(
+            stored_events(&batch)[0].blocks[0].token_ids,
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(st.running[0].pending, vec![4, 5, 50]);
+        let batch = st
+            .step(&on)
+            .batch
+            .expect("the first output block is stored");
+        assert_eq!(
+            stored_events(&batch)[0].blocks[0].token_ids,
+            vec![4, 5, 50, 51]
+        );
+        assert_eq!(
+            st.running[0].pending.capacity(),
+            0,
+            "no room behind a stored block"
+        );
+
+        let off = EngineParams {
+            prefix_cache: false,
+            ..on
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("off", (0..6).collect(), 9);
+        st.enqueue(r, &off);
+        for pass in 1..=8 {
+            st.step(&off);
+            let room = st.running[0].pending.capacity();
+            assert!(
+                (4..8).contains(&room),
+                "pass {pass}: one block of room, not {room}"
+            );
+        }
+    }
+
+    /// A prompt chunk fills its blocks as the output does: behind a stored
+    /// block inside the chunk the room of the next block is taken at once,
+    /// behind the stored block that ends the chunk none is left, a block that
+    /// is not stored is cleared in place, and a chunk that starts on a part
+    /// block reserves only the rest of it, so a long prompt keeps one block of
+    /// room. Each prompt here is longer than its passes, so no output token
+    /// makes the room.
+    #[test]
+    fn a_prompt_chunk_keeps_one_block_of_room_and_none_behind_its_last_block() {
+        let on = EngineParams {
+            block_size: 8,
+            max_batched_tokens: 10,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("on", (0..30).collect(), 1);
+        st.enqueue(r, &on);
+        st.step(&on);
+        assert_eq!(st.running[0].pending, vec![8, 9]);
+        let room = st.running[0].pending.capacity();
+        assert!(
+            (8..16).contains(&room),
+            "one block of room behind a stored block, not {room}"
+        );
+
+        let tight = EngineParams {
+            max_batched_tokens: 8,
+            ..on.clone()
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("tight", (0..30).collect(), 1);
+        st.enqueue(r, &tight);
+        st.step(&tight);
+        assert_eq!(
+            st.running[0].pending.capacity(),
+            0,
+            "no room behind the stored block that ends the chunk"
+        );
+
+        let off = EngineParams {
+            prefix_cache: false,
+            ..on
+        };
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("off", (0..30).collect(), 1);
+        st.enqueue(r, &off);
+        for pass in 1..=2 {
+            st.step(&off);
+            let room = st.running[0].pending.capacity();
+            assert!(
+                (8..16).contains(&room),
+                "pass {pass}: one block of room, not {room}"
+            );
+        }
     }
 
     /// A hybrid engine's step stores one event per group, each naming the
@@ -5527,6 +6503,29 @@ mod tests {
         assert_eq!((status.drop_pending, status.dropped_total), (0, 1));
     }
 
+    /// The replay buffer holds the published batch itself, not a copy.
+    #[tokio::test]
+    async fn a_published_batch_shares_its_events_with_its_replay_entry() {
+        let engine = live();
+        let mut published = engine.subscribe_published();
+        let _rx = submit(&engine, "a", vec![1; 64]);
+        let item = tokio::time::timeout(Duration::from_secs(5), published.next())
+            .await
+            .expect("a published batch")
+            .expect("the stream stays open");
+        assert!(!item.batch.events.is_empty(), "the batch stores blocks");
+        let replay = engine
+            .shared
+            .kv_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = replay
+            .iter()
+            .find(|entry| entry.sequence_number == item.batch.sequence_number)
+            .expect("the batch waits in the replay buffer");
+        assert_eq!(entry.events.as_ptr(), item.batch.events.as_ptr());
+    }
+
     #[tokio::test]
     async fn duplicate_hook_publishes_a_batch_twice_and_keeps_one_for_replay() {
         let engine = live();
@@ -5762,7 +6761,11 @@ mod tests {
     async fn pause_freezes_the_engine_until_resume() {
         let engine = live();
         engine.pause();
-        let mut rx = submit(&engine, "a", vec![3; 32]);
+        // Forty tokens to make: the request is still in flight when the
+        // silence is read after its first token.
+        let dispatched = Instant::now();
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), rx.recv())
                 .await
@@ -5791,12 +6794,115 @@ mod tests {
         assert!(matches!(event, GenEvent::Token { .. }));
         assert!(!engine.fault_status().paused);
         tokio::task::yield_now().await;
+        // A pass after the resume stamped the silence: it reads at least the
+        // paused time under the time since the dispatch, however late the
+        // test thread reads it.
+        let silence = engine
+            .output_silence()
+            .expect("the request is still in flight");
         assert!(
-            engine
-                .output_silence()
-                .is_none_or(|silence| silence < Duration::from_millis(150)),
-            "a pass ran"
+            silence + Duration::from_millis(150) <= dispatched.elapsed(),
+            "a pass ran: {silence:?}"
         );
+    }
+
+    /// An engine whose counters trail its intake: under the load-lag hook a
+    /// report states the counts of that long ago while the admin API's
+    /// truth states the engine's own, a request leaves the report the lag
+    /// after it ends, and a cleared hook gives the history's room back.
+    #[tokio::test]
+    async fn a_load_lag_reports_the_counts_of_that_long_ago() {
+        let lag = Duration::from_millis(100);
+        let engine = live();
+        engine.fault_load_lag_ms(100);
+        // A snapshot published in the millisecond the hook was set leaves
+        // the report that stood then.
+        let mut busy = LoadSnapshot::idle(&EngineParams::default());
+        busy.num_running_reqs = 7;
+        engine.shared.publish(&SchedulerState::new(), busy);
+        assert_eq!(engine.load().num_running_reqs, 0, "the report that stood");
+        assert_eq!(engine.load_truth().num_running_reqs, 7, "the engine's own");
+
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
+        let mut served = false;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the request is served under the lag")
+                .expect("stream open");
+            if !served {
+                served = true;
+                assert_eq!(
+                    engine.load().num_running_reqs,
+                    0,
+                    "the report from before the request stands"
+                );
+                assert_eq!(engine.load_truth().num_running_reqs, 1, "the truth");
+            }
+            if matches!(event, GenEvent::Done { .. }) {
+                break;
+            }
+        }
+        // The request ran longer than the lag, so entries aged out meanwhile.
+        let ended = Instant::now();
+        assert_eq!(engine.load_truth().num_running_reqs, 0, "it ended");
+        assert_eq!(
+            engine.load_at(ended).num_running_reqs,
+            1,
+            "the report still counts it"
+        );
+        assert_eq!(
+            engine.load_at(ended + lag).num_running_reqs,
+            0,
+            "it leaves the report the lag after its end"
+        );
+        let history = &engine.shared.faults.load_history;
+        let kept = history.lock().unwrap_or_else(|p| p.into_inner()).len();
+        assert!(kept <= 102, "one snapshot a millisecond of the lag: {kept}");
+        engine.fault_load_lag_ms(0);
+        assert_eq!(engine.fault_status().load_lag_ms, 0);
+        let room = history.lock().unwrap_or_else(|p| p.into_inner()).capacity();
+        assert_eq!(room, 0, "a cleared lag gives the history's room back");
+    }
+
+    /// An engine that serves while its counters stand still: under the
+    /// load-freeze hook every report states the one that stood when the
+    /// hook was set while the admin API's truth states the engine's own,
+    /// and a report follows the engine again once the hook is turned off.
+    #[tokio::test]
+    async fn a_load_freeze_holds_the_report_while_the_engine_serves() {
+        let engine = live();
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
+        // The hook is set at the request's first token, and the request
+        // ends under it.
+        let mut frozen = false;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the request is served under the freeze")
+                .expect("stream open");
+            if !frozen {
+                frozen = true;
+                engine.fault_load_freeze(true);
+            }
+            if matches!(event, GenEvent::Done { .. }) {
+                break;
+            }
+        }
+        // Set again while it is set: the report that stands stays.
+        engine.fault_load_freeze(true);
+        assert_eq!(
+            engine.load().num_running_reqs,
+            1,
+            "the report from before the request ended stands"
+        );
+        assert_eq!(engine.load_truth().num_running_reqs, 0, "the truth");
+        assert!(engine.fault_status().load_frozen);
+        engine.fault_load_freeze(false);
+        assert_eq!(engine.load().num_running_reqs, 0, "off: its own count");
+        assert!(!engine.fault_status().load_frozen);
     }
 
     /// A kernel built for a new shape: the engine holds before the pass that
@@ -5827,18 +6933,22 @@ mod tests {
         let engine = live();
         // A 16-token prompt runs before the hook is set: a shape run.
         let mut rx = submit(&engine, "short", vec![3; 16]);
-        assert!(first_token_after(&mut rx).await < Duration::from_millis(500));
+        first_token_after(&mut rx).await;
         drain(&mut rx).await;
-        engine.fault_cold_shape_ms(400);
-        assert_eq!(engine.fault_status().cold_shape_ms, 400);
+        // Where no hold may come the hook stands at 4 s, so a first token
+        // inside that shows none was paid; the holds themselves take 400 ms.
+        engine.fault_cold_shape_ms(4_000);
+        assert_eq!(engine.fault_status().cold_shape_ms, 4_000);
         // The same length again: no hold.
         let mut rx = submit(&engine, "short-again", vec![3; 16]);
         assert!(
-            first_token_after(&mut rx).await < Duration::from_millis(300),
+            first_token_after(&mut rx).await < Duration::from_secs(4),
             "a shape run before the hook was set runs at once"
         );
         drain(&mut rx).await;
         // A longer prompt: the hold, with the engine silent on it meanwhile.
+        engine.fault_cold_shape_ms(400);
+        let submitted = Instant::now();
         let mut rx = submit(&engine, "long", vec![3; 64]);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let silence = engine.output_silence().expect("a request is in flight");
@@ -5846,19 +6956,24 @@ mod tests {
             silence >= Duration::from_millis(150),
             "silent while it builds: {silence:?}"
         );
-        let waited = first_token_after(&mut rx).await;
+        first_token_after(&mut rx).await;
+        // Timed from ahead of the submit: the 400 ms hold lies inside however
+        // late the test thread reads, and a hold at the 4 s set before does not.
+        let waited = submitted.elapsed();
         assert!(
-            (Duration::from_millis(150)..Duration::from_secs(2)).contains(&waited),
-            "the first token came {waited:?} after 200 ms of the hold"
+            (Duration::from_millis(400)..Duration::from_secs(4)).contains(&waited),
+            "the first token came {waited:?} after the submit"
         );
         drain(&mut rx).await;
         // Once: another 64-token prompt runs at once; a longer one holds again.
+        engine.fault_cold_shape_ms(4_000);
         let mut rx = submit(&engine, "long-again", vec![3; 64]);
         assert!(
-            first_token_after(&mut rx).await < Duration::from_millis(300),
+            first_token_after(&mut rx).await < Duration::from_secs(4),
             "a shape built once is built"
         );
         drain(&mut rx).await;
+        engine.fault_cold_shape_ms(400);
         let mut rx = submit(&engine, "longer", vec![3; 96]);
         assert!(
             first_token_after(&mut rx).await >= Duration::from_millis(400),
@@ -5873,7 +6988,9 @@ mod tests {
     async fn output_silence_is_none_while_idle_and_counts_from_the_dispatch() {
         let engine = live();
         assert_eq!(engine.output_silence(), None, "nothing in flight");
-        let mut rx = submit(&engine, "a", vec![3; 32]);
+        // Forty tokens to make: the request is still in flight at the read.
+        let (request, mut rx) = req("a", vec![3; 32], 40);
+        engine.submit(request);
         let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("a token")
@@ -5881,10 +6998,8 @@ mod tests {
         assert!(matches!(first, GenEvent::Token { .. }));
         tokio::task::yield_now().await;
         assert!(
-            engine
-                .output_silence()
-                .is_none_or(|silence| silence < Duration::from_secs(1)),
-            "a running engine is never silent for long"
+            engine.output_silence().is_some(),
+            "the request is still in flight"
         );
         while let Some(event) = rx.recv().await {
             if matches!(event, GenEvent::Done { .. }) {
@@ -5951,14 +7066,13 @@ mod tests {
 
     #[tokio::test]
     async fn admission_hooks_hold_and_pace_requests_before_the_engine_sees_them() {
+        use futures::FutureExt;
+
         let engine = live();
-        // Neither hook set: a request is admitted at once.
-        let t0 = Instant::now();
-        engine.admit().await;
+        // Neither hook set: a request is admitted at once, on its first poll.
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
+            engine.admit().now_or_never().is_some(),
+            "admitted without a wait"
         );
         // The hold: every admission waits the delay.
         engine.fault_admit_delay_ms(150);
@@ -5985,12 +7099,9 @@ mod tests {
         assert_eq!((status.admit_delay_ms, status.admit_per_sec), (0, 10));
         // Cleared: at once again.
         engine.fault_admit_per_sec(0);
-        let t0 = Instant::now();
-        engine.admit().await;
         assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t0.elapsed()
+            engine.admit().now_or_never().is_some(),
+            "admitted without a wait once cleared"
         );
     }
 

@@ -29,6 +29,8 @@ use super::series;
 pub(super) enum DiscoveryKind {
     #[cfg(any(test, feature = "kubernetes"))]
     Kubernetes,
+    #[cfg(any(test, feature = "kubernetes"))]
+    InferencePool,
     #[cfg(any(test, feature = "file"))]
     File,
     #[cfg(any(test, feature = "slurm"))]
@@ -48,6 +50,10 @@ impl DiscoveryKind {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
             DiscoveryKind::Kubernetes => "kubernetes",
+            #[cfg(any(test, feature = "kubernetes"))]
+            DiscoveryKind::InferencePool => {
+                smg_worker::inference_pool::INFERENCE_POOL_DISCOVERY_PROVIDER
+            }
             #[cfg(any(test, feature = "file"))]
             DiscoveryKind::File => "file",
             #[cfg(any(test, feature = "slurm"))]
@@ -62,6 +68,8 @@ impl DiscoveryKind {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
             DiscoveryKind::Kubernetes => series::DISCOVERY_KUBERNETES,
+            #[cfg(any(test, feature = "kubernetes"))]
+            DiscoveryKind::InferencePool => series::DISCOVERY_INFERENCE_POOL,
             #[cfg(any(test, feature = "file"))]
             DiscoveryKind::File => series::DISCOVERY_FILE,
             #[cfg(any(test, feature = "slurm"))]
@@ -145,7 +153,9 @@ pub(super) struct DiscoveredWorker {
     /// there, which the reconciler removes and re-registers. The same instance
     /// republished with a different [`Self::fingerprint`] is updated in place.
     ///
-    /// Kubernetes uses `{pod_uid}:{port}`: one Pod can serve several ports, and
+    /// Kubernetes uses `{pod_uid}:{port}`, and an `InferencePool` projection
+    /// `{namespace}/{name}:{pod_uid}:{port}` so a backend that moves to
+    /// another pool is a new instance. One Pod can serve several ports, and
     /// a Pod *recreated* at the same address — a rescheduled StatefulSet Pod,
     /// say — gets a new UID. A container restart inside one Pod (a crash, an
     /// OOM kill, a failed liveness probe) keeps the UID and the IP, so it is
@@ -162,10 +172,31 @@ pub(super) struct DiscoveredWorker {
     pub(super) kv_connector: Option<String>,
     pub(super) kv_role: Option<String>,
     pub(super) kv_engine_id: Option<String>,
-    /// Labels a provider keeps writing for compatibility with what it wrote
-    /// before discovery became provider-neutral — Kubernetes' Pod name and UID.
-    /// The reconciler writes them verbatim and never interprets them. They are
-    /// not configuration, so they do not move the fingerprint.
+    /// The worker's explicit prefill/decode pairing protocol, where the
+    /// provider's source states one. Kubernetes reads it from a Pod label.
+    /// The reconciler puts it on the worker spec, where it outranks the
+    /// protocol an engine reports about itself.
+    pub(super) pairing_protocol: Option<String>,
+    /// Short digest tag identifying out-of-band transport configuration (such
+    /// as a Gateway API `BackendTLSPolicy` for an `InferencePool`). Hashed into
+    /// [`Self::fingerprint`] when present so CA or client-certificate rotation
+    /// triggers an in-place worker upsert, without placing any policy digest
+    /// onto worker labels.
+    pub(super) transport_tag: Option<String>,
+    /// Full 32-byte `BackendTlsPolicyConfig` BLAKE3 digest carried out-of-band
+    /// on the registration job (outside `WorkerSpec` and labels) so the
+    /// registration workflow verifies the live `PoolBackendTlsRegistry` matches
+    /// the policy stamped into [`Self::fingerprint`] before probing and before
+    /// committing.
+    pub(super) expected_pool_tls_digest: Option<[u8; 32]>,
+    /// Labels a provider writes verbatim on the worker: Kubernetes' Pod name
+    /// and UID, kept for compatibility with what it wrote before discovery
+    /// became provider-neutral, and an `InferencePool` projection's
+    /// `smg.ai/inference-pool` label, which request routing scopes by. The
+    /// reconciler never interprets them, and they do not move the
+    /// fingerprint, so a label whose value can change for the same instance
+    /// must be derived from [`Self::discovery_id`] (as the pool label is) or
+    /// become a typed field.
     pub(super) compat_labels: BTreeMap<String, String>,
 }
 
@@ -202,6 +233,9 @@ impl DiscoveredWorker {
             kv_connector,
             kv_role,
             kv_engine_id,
+            pairing_protocol,
+            transport_tag,
+            expected_pool_tls_digest: _, // already hashed via `transport_tag`
         } = self;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"smg-discovered-worker-spec/v1");
@@ -215,6 +249,19 @@ impl DiscoveredWorker {
         hash_field(&mut hasher, kv_connector.as_deref());
         hash_field(&mut hasher, kv_role.as_deref());
         hash_field(&mut hasher, kv_engine_id.as_deref());
+        // Written only where stated, under a tag of its own: a worker that
+        // states no pairing protocol keeps the fingerprint it had before
+        // the field was read, so adding the field re-registers nobody.
+        if let Some(protocol) = pairing_protocol {
+            hasher.update(b"pairing_protocol");
+            hash_field(&mut hasher, Some(protocol));
+        }
+        // Written only where stated, under a tag of its own: a worker with no
+        // out-of-band transport configuration keeps its earlier fingerprint.
+        if let Some(tag) = transport_tag {
+            hasher.update(b"transport_tag");
+            hash_field(&mut hasher, Some(tag));
+        }
         hasher.finalize().to_hex().to_string()
     }
 }
@@ -237,139 +284,5 @@ fn hash_field(hasher: &mut blake3::Hasher, value: Option<&str>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Each provider's kind stamps its own name on a worker and on a series.
-    #[test]
-    fn each_kind_has_its_own_labels() {
-        let kinds = [
-            DiscoveryKind::Kubernetes,
-            DiscoveryKind::File,
-            DiscoveryKind::Slurm,
-            DiscoveryKind::Consul,
-        ];
-        let labels = kinds.map(|kind| (kind.as_label(), kind.metric_label()));
-        assert_eq!(
-            labels,
-            [
-                ("kubernetes", "kubernetes"),
-                ("file", "file"),
-                ("slurm", "slurm"),
-                ("consul", "consul"),
-            ]
-        );
-    }
-
-    fn worker_at(url: &str) -> DiscoveredWorker {
-        DiscoveredWorker {
-            discovery_id: "id-1".to_string(),
-            endpoint: Endpoint::parse_with_rank(url).expect(url).0,
-            worker_type: WorkerType::Regular,
-            bootstrap_port: None,
-            model_id_override: None,
-            kv_connector: None,
-            kv_role: None,
-            kv_engine_id: None,
-            compat_labels: BTreeMap::new(),
-        }
-    }
-
-    #[test]
-    fn fingerprint_is_deterministic_and_spelling_insensitive() {
-        let a = worker_at("10.0.0.1:8080");
-        assert_eq!(a.fingerprint(), a.clone().fingerprint());
-        // Two spellings that parse to one endpoint register identically.
-        assert_eq!(
-            worker_at("[::1]:8080").fingerprint(),
-            worker_at("[0:0:0:0:0:0:0:1]:8080").fingerprint()
-        );
-    }
-
-    /// Every configuration field moves the fingerprint, so a change to any of
-    /// them is a change the source made to this worker.
-    #[test]
-    fn every_configuration_field_moves_the_fingerprint() {
-        let base = worker_at("10.0.0.1:8080");
-        let variants = [
-            DiscoveredWorker {
-                endpoint: Endpoint::parse("grpc://10.0.0.1:8080").unwrap(),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                worker_type: WorkerType::Prefill,
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                bootstrap_port: Some(9000),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                model_id_override: Some("m".to_string()),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                kv_connector: Some("c".to_string()),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                kv_role: Some("r".to_string()),
-                ..base.clone()
-            },
-            DiscoveredWorker {
-                kv_engine_id: Some("e".to_string()),
-                ..base.clone()
-            },
-        ];
-        let mut seen = vec![base.fingerprint()];
-        for variant in &variants {
-            let hash = variant.fingerprint();
-            assert!(!seen.contains(&hash), "{variant:?} collided");
-            seen.push(hash);
-        }
-    }
-
-    /// Identity and compatibility labels are set aside in the hash. Otherwise a
-    /// new instance at the same address and an edit to the configuration would
-    /// be indistinguishable, and a provider's bookkeeping labels could force
-    /// replacements.
-    #[test]
-    fn identity_and_compat_labels_do_not_move_the_fingerprint() {
-        let base = worker_at("10.0.0.1:8080");
-        let renamed = DiscoveredWorker {
-            discovery_id: "id-2".to_string(),
-            compat_labels: BTreeMap::from([("k".to_string(), "v".to_string())]),
-            ..base.clone()
-        };
-        assert_eq!(base.fingerprint(), renamed.fingerprint());
-    }
-
-    /// The length prefix is what keeps a value from forging a field boundary.
-    /// The presence byte alone separates `"ab"|"c"` from `"a"|"bc"`, but not a
-    /// value that contains the presence byte itself: without lengths, both of
-    /// these encode as `\x01 a \x01 b \x01 c`. Provider input is operator-written
-    /// text, so a control byte in it is not hypothetical.
-    #[test]
-    fn a_value_cannot_forge_a_field_boundary() {
-        let left = DiscoveredWorker {
-            kv_connector: Some("a\u{1}b".to_string()),
-            kv_role: Some("c".to_string()),
-            ..worker_at("10.0.0.1:8080")
-        };
-        let right = DiscoveredWorker {
-            kv_connector: Some("a".to_string()),
-            kv_role: Some("b\u{1}c".to_string()),
-            ..worker_at("10.0.0.1:8080")
-        };
-        assert_ne!(left.fingerprint(), right.fingerprint());
-
-        // Absent and empty are different answers, which the presence byte
-        // (not the length) guarantees.
-        let absent = worker_at("10.0.0.1:8080");
-        let empty = DiscoveredWorker {
-            kv_role: Some(String::new()),
-            ..absent.clone()
-        };
-        assert_ne!(absent.fingerprint(), empty.fingerprint());
-    }
-}
+#[path = "../tests/unit/provider/tests.rs"]
+mod tests;

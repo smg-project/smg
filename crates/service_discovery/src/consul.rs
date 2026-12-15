@@ -337,6 +337,16 @@ impl ConsulProviderConfig {
         Ok(config)
     }
 
+    /// The resolved service URL, datacenter and reconciliation interval, without credentials.
+    #[must_use]
+    pub fn catalog_settings(&self) -> (&str, Option<&str>, Duration) {
+        (
+            self.url.as_str(),
+            self.datacenter.as_deref(),
+            self.check_interval,
+        )
+    }
+
     /// The HTTP client of every query.
     fn client(&self) -> Result<reqwest::Client, String> {
         let https = self.url.scheme() == "https";
@@ -572,6 +582,11 @@ impl Entry {
             kv_connector: meta.kv_connector,
             kv_role: meta.kv_role,
             kv_engine_id: meta.kv_engine_id,
+            // Instance metadata carries no pairing protocol: only the one an
+            // engine reports about itself applies.
+            pairing_protocol: None,
+            transport_tag: None,
+            expected_pool_tls_digest: None,
             compat_labels: BTreeMap::new(),
         })
     }
@@ -936,4 +951,5 @@ impl ConsulDiscovery {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/consul/tests.rs"]
 mod tests;

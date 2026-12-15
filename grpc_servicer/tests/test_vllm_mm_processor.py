@@ -431,6 +431,9 @@ class TestMmSettings:
             mm_turbojpeg=None,
             mm_fetch_timeout_ms=None,
             mm_video_fetch_timeout_ms=None,
+            mm_fetch_max_retries=None,
+            mm_fetch_initial_backoff_ms=None,
+            mm_fetch_max_backoff_ms=None,
             mm_allow_private_media_hosts=None,
             model="m",
         )
@@ -751,22 +754,33 @@ class TestInProcessConstruction:
         mm_processor.InProcessMediaProcessor(self._engine({"image": {}}), max_video_frames=64)
         assert loaded["media_io_kwargs"] == {"image": {}}
 
-    def test_the_served_familys_short_side_floor_is_read_at_construction(self, monkeypatch, caplog):
+    def test_a_fetched_image_reaches_the_engines_processor_as_fetched(self, monkeypatch, caplog):
+        # The engine's processor floors a small image by its own rule: a raise
+        # here first would move the size it lands on.
         caplog.set_level(logging.INFO)
         self._stub_vllm(monkeypatch, {})
         engine = self._engine(None)
         engine.model_config.model = "/models/ckpt"
         engine.model_config.hf_config = types.SimpleNamespace(model_type="minimax_m3_vl")
         p = mm_processor.InProcessMediaProcessor(engine)
-        assert p._short_side_floor.floor == 112
-        assert (p._short_side_floor.factor, p._short_side_floor.max_pixels) == (28, 451584)
-        assert "images below a 112 px short side are raised" in caplog.text
-        caplog.clear()
-        engine = self._engine(None)
-        engine.model_config.model = "Qwen/Qwen3-VL-8B-Instruct"
-        engine.model_config.hf_config = types.SimpleNamespace(model_type="qwen3_vl")
-        assert mm_processor.InProcessMediaProcessor(engine)._short_side_floor is None
-        assert "short side" not in caplog.text
+
+        class _Image:
+            def __init__(self, width, height):
+                self.size = (width, height)
+
+            def resize(self, size, resample):
+                return _Image(*size)
+
+        fetched = _Image(16, 16)
+
+        async def fetch_image(url):
+            return fetched
+
+        p._connector = types.SimpleNamespace(fetch_image_async=fetch_image)
+        image = run(p._fetch(0, _Item("image", "https://a/1.png")))
+        assert image.size == (16, 16)
+        assert image is fetched
+        assert "raised" not in caplog.text
 
 
 class TestRedisClient:
@@ -1224,45 +1238,6 @@ class TestProcess:
         with pytest.raises(ValueError, match="multimodal placeholder validation failed: Expected"):
             run(p.process([1, 2, 3], None, [_Item("image", "https://a/1.png")], 0.0))
 
-    def test_a_fetched_image_below_the_familys_floor_is_raised_before_the_renderer(self):
-        from smg_grpc_servicer.vllm.short_side_floor import FloorRule
-
-        M3_RULE = FloorRule(floor=112, factor=28, min_pixels=3136, max_pixels=451584)
-
-        class _Image:
-            def __init__(self, width, height):
-                self.size = (width, height)
-
-            def resize(self, size, resample):
-                assert resample == 3  # bicubic
-                return _Image(*size)
-
-        for size, floor, expected in [
-            ((16, 16), M3_RULE, (112, 112)),
-            ((1, 1), M3_RULE, (112, 112)),
-            ((400, 20), M3_RULE, (2240, 112)),
-            ((400, 112), M3_RULE, (400, 112)),
-            ((16, 16), None, (16, 16)),
-        ]:
-            renderer = self._Renderer()
-            p = self.processor(renderer)
-            fetched = _Image(*size)
-
-            async def fetch_image(url, fetched=fetched):
-                return fetched
-
-            p._connector.fetch_image_async = fetch_image
-            p._short_side_floor = floor
-            run(p.process([1, 2, 3], None, [_Item("image", "https://a/1.png")], 0.0))
-            (image,) = renderer.calls[0]["multi_modal_data"]["image"]
-            assert image.size == expected
-            if expected == size:
-                assert image is fetched
-
-    def test_a_processor_built_without_init_raises_nothing(self):
-        # The class default: a processor stood up without __init__ has no floor.
-        assert self.processor(self._Renderer())._short_side_floor is None
-
 
 @pytest.mark.usefixtures("the_python_vllm_servicer_chosen")
 class TestServicerWiring:
@@ -1362,3 +1337,94 @@ def test_fetch_timeout_precedence_and_validation(name, default, caplog):
     for raw in ("0", "-1"):
         with pytest.raises(ValueError, match=flag):
             mm_processor.MmSettings.from_args(parser.parse_args([flag, raw])).resolve(env={})
+
+
+def test_fetch_retry_precedence_and_validation(caplog):
+    """Fetch retry settings default to disabled (0 retries), resolve as flag > env > default,
+    and reject invalid or inverted backoff bounds."""
+    parser = argparse.ArgumentParser()
+    mm_processor.add_mm_arguments(parser)
+    requested = mm_processor.MmSettings.from_args(parser.parse_args([]))
+
+    defaults = requested.resolve(env={})
+    assert defaults.fetch_max_retries == 0
+    assert defaults.fetch_initial_backoff_ms == 50
+    assert defaults.fetch_max_backoff_ms == 5000
+
+    blank = requested.resolve(
+        env={
+            "SMG_VLLM_MM_FETCH_MAX_RETRIES": " ",
+            "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": " ",
+            "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": " ",
+        }
+    )
+    assert blank.fetch_max_retries == 0
+    assert blank.fetch_initial_backoff_ms == 50
+    assert blank.fetch_max_backoff_ms == 5000
+
+    from_env = requested.resolve(
+        env={
+            "SMG_VLLM_MM_FETCH_MAX_RETRIES": "3",
+            "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": "100",
+            "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": "2000",
+        }
+    )
+    assert from_env.fetch_max_retries == 3
+    assert from_env.fetch_initial_backoff_ms == 100
+    assert from_env.fetch_max_backoff_ms == 2000
+    assert not [r for r in caplog.records if "deprecated" in r.getMessage()]
+
+    explicit = mm_processor.MmSettings.from_args(
+        parser.parse_args(
+            [
+                "--mm-fetch-max-retries",
+                "0",
+                "--mm-fetch-initial-backoff-ms",
+                "25",
+                "--mm-fetch-max-backoff-ms",
+                "25",
+            ]
+        )
+    ).resolve(
+        env={
+            "SMG_VLLM_MM_FETCH_MAX_RETRIES": "bad",
+            "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": "bad",
+            "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": "bad",
+        }
+    )
+    assert explicit.fetch_max_retries == 0
+    assert explicit.fetch_initial_backoff_ms == 25
+    assert explicit.fetch_max_backoff_ms == 25
+
+    assert requested.resolve(env={"SMG_VLLM_MM_FETCH_MAX_RETRIES": "0"}).fetch_max_retries == 0
+    for raw in ("-1", "invalid", "1.5"):
+        with pytest.raises(ValueError, match="SMG_VLLM_MM_FETCH_MAX_RETRIES"):
+            requested.resolve(env={"SMG_VLLM_MM_FETCH_MAX_RETRIES": raw})
+    with pytest.raises(ValueError, match="--mm-fetch-max-retries"):
+        mm_processor.MmSettings.from_args(
+            parser.parse_args(["--mm-fetch-max-retries", "-1"])
+        ).resolve(env={})
+
+    for name in ("fetch_initial_backoff_ms", "fetch_max_backoff_ms"):
+        flag = "--mm-" + name.replace("_", "-")
+        env_name = "SMG_VLLM_MM_" + name.upper()
+        for raw in ("0", "-1", "invalid", "1.5"):
+            with pytest.raises(ValueError, match=env_name):
+                requested.resolve(env={env_name: raw})
+        for raw in ("0", "-1"):
+            with pytest.raises(ValueError, match=flag):
+                mm_processor.MmSettings.from_args(parser.parse_args([flag, raw])).resolve(env={})
+
+    with pytest.raises(ValueError, match="--mm-fetch-max-backoff-ms"):
+        mm_processor.MmSettings.from_args(
+            parser.parse_args(
+                ["--mm-fetch-initial-backoff-ms", "500", "--mm-fetch-max-backoff-ms", "200"]
+            )
+        ).resolve(env={})
+    with pytest.raises(ValueError, match="SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS"):
+        requested.resolve(
+            env={
+                "SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS": "500",
+                "SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS": "200",
+            }
+        )

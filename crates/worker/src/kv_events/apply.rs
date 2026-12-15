@@ -209,14 +209,14 @@ pub fn apply_counted<I: BlockIndex>(
     apply_events(&batch.events, worker_id, indexer, worker_blocks);
     let took = started.elapsed();
     record_not_indexed(worker_url, &worker_blocks.counters, &counters_before);
-    if stored_blocks > 0 {
-        Metrics::record_kv_event_blocks(worker_url, stored_op, stored_blocks);
-    }
-    if removed_blocks > 0 {
-        Metrics::record_kv_event_blocks(worker_url, "removed", removed_blocks);
-    }
-    record_lag(worker_url, batch.timestamp);
-    Metrics::record_kv_event_batch(worker_url, disposition);
+    Metrics::record_kv_event_applied(
+        worker_url,
+        stored_op,
+        stored_blocks,
+        removed_blocks,
+        batch_lag(batch.timestamp),
+        disposition,
+    );
     took
 }
 
@@ -238,19 +238,18 @@ fn record_not_indexed(worker_url: &str, after: &WorkerIndexCounters, before: &Wo
     }
 }
 
-/// Age of a batch when applied, from the publisher's wall-clock stamp.
-fn record_lag(worker_url: &str, published_at: f64) {
+/// Age of a batch when applied, from the publisher's wall-clock stamp; none
+/// for an unstamped batch or a stamp ahead of this clock.
+fn batch_lag(published_at: f64) -> Option<f64> {
     if published_at <= 0.0 {
-        return;
+        return None;
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
     let lag = now - published_at;
-    if lag.is_finite() && lag >= 0.0 {
-        Metrics::record_kv_event_lag(worker_url, lag);
-    }
+    (lag.is_finite() && lag >= 0.0).then_some(lag)
 }
 
 /// Convert proto `KvBlocksStored` and apply to the indexer.
@@ -306,6 +305,7 @@ fn apply_stored<I: BlockIndex>(
                 Ok(()) => Some((None, blocks.len())),
                 Err(ApplyError::ArenaCapReached { placed }) => {
                     note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
+                    worker_blocks.note_declined(&blocks, placed, tier);
                     Some((None, placed))
                 }
                 Err(e) => {
@@ -320,6 +320,7 @@ fn apply_stored<I: BlockIndex>(
         }
         Err(ApplyError::ArenaCapReached { placed }) => {
             note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
+            worker_blocks.note_declined(&blocks, placed, tier);
             Some((parent_seq_hash, placed))
         }
     };
@@ -761,10 +762,10 @@ pub struct WorkerIndexCounters {
     pub parentless_stores: u64,
     /// Blocks placed in chains started over without their parent.
     pub parentless_blocks: u64,
-    /// Stores the index declined because a run's child table or hash array would outgrow
-    /// an arena chunk, and the blocks they left out (the leading blocks a declined store
-    /// placed are not among them); `smg_kv_index_cap_refusals` counts the stores over the
-    /// index, these are per worker.
+    /// Stores the index declined because a run's child table or hash array would outgrow an arena
+    /// chunk or the arena or the run slab is at its end, and the blocks they left out (the leading
+    /// blocks a declined store placed are not among them); `smg_kv_index_cap_refusals` counts the
+    /// stores over the index, these are per worker.
     pub cap_refused_stores: u64,
     /// Blocks left out of a store that reached an arena cap.
     pub cap_refused_blocks: u64,
@@ -1028,6 +1029,14 @@ impl GroupsShown {
 /// store or on a second store of an indexed hash; an indexed block without
 /// an entry is a single device copy. A worker that never duplicates and
 /// never offloads pays one lookup per stored block and no memory.
+///
+/// Where the index declines a store at a size cap, the copy the store
+/// announced for each block it left out is forgotten, on the host tier too,
+/// unless the worker holds the block from an earlier store. A later device
+/// store of a forgotten block counts its device copy alone, and the removal
+/// of that copy evicts the block while the engine may still hold the host
+/// one: the index then names the worker for fewer blocks than it holds,
+/// never for one it does not hold.
 #[derive(Default)]
 pub struct WorkerIndexState<H: HeldBlocks> {
     /// The indexer's caller-owned reverse map for this worker.
@@ -1063,6 +1072,53 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         self.copies.clear();
         self.record_before_clear = self.block_of_record;
         self.block_of_record = 0;
+    }
+
+    /// [`Self::index_emptied`], for an index that may hold another group
+    /// view for the worker since it emptied the worker's blocks. A state
+    /// that holds a view takes the index's view of `worker_id`: the rules
+    /// write that one from here on. A state that holds none takes none: it
+    /// asks the index for one where the rules first need it, as before.
+    pub fn index_emptied_in<I: BlockIndex<Held = H>>(&mut self, indexer: &I, worker_id: u32) {
+        self.index_emptied();
+        if self.groups.is_some() {
+            self.groups = Some(indexer.groups(worker_id));
+        }
+    }
+
+    /// Run `apply` with `lent` as the worker's reverse map, for a caller
+    /// that keeps that map elsewhere between its calls.
+    ///
+    /// For the call the state holds the lent map in `blocks`, and `lent`
+    /// holds the state's own map, its value at rest. At the call's end the
+    /// two are exchanged again, behind an `apply` that unwinds too: the
+    /// lender gets what stands in `blocks` then. That is the lent map as
+    /// `apply` left it, or the map `apply` put in its place: an index's
+    /// clear may leave a new, empty one. What the state keeps beside the
+    /// map stands as far as `apply` got.
+    ///
+    /// Returns `apply`'s answer and the number of blocks `blocks` held at
+    /// the call's end.
+    pub fn holding<R>(&mut self, lent: &mut H, apply: impl FnOnce(&mut Self) -> R) -> (R, usize) {
+        /// The state with a lent map in it. Dropped, it exchanges the
+        /// state's map and the lender's again, behind an `apply` that
+        /// unwound too.
+        struct Held<'a, H: HeldBlocks> {
+            state: &'a mut WorkerIndexState<H>,
+            lent: &'a mut H,
+        }
+
+        impl<H: HeldBlocks> Drop for Held<'_, H> {
+            fn drop(&mut self) {
+                std::mem::swap(&mut self.state.blocks, self.lent);
+            }
+        }
+
+        std::mem::swap(&mut self.blocks, lent);
+        let held = Held { state: self, lent };
+        let answer = apply(held.state);
+        let blocks = held.state.blocks.len();
+        (answer, blocks)
     }
 
     /// The worker's block of record: tokens per block of the widest block
@@ -1162,6 +1218,11 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
     fn note_stored(&mut self, blocks: &[StoredBlock], tier: IndexedTier) {
         for block in blocks {
             let indexed = self.blocks.contains_key(block.seq_hash);
+            // With no entry open, a device copy of a block the index lacks
+            // opens none: the look-up is skipped, as a removal skips it.
+            if tier == IndexedTier::Device && !indexed && self.copies.is_empty() {
+                continue;
+            }
             let entry = match self.copies.entry(block.seq_hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(vacant) => match tier {
@@ -1180,6 +1241,27 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                 *count += 1;
             } else {
                 self.counters.capped_copies += 1;
+            }
+        }
+    }
+
+    /// Take back the copy [`Self::note_stored`] counted on `tier` for each
+    /// block the index left out of a store, the ones past the `placed` it
+    /// took: such a block stands in no index and counts no copy, and an
+    /// entry with no copy left goes. One copy goes a listing, also where
+    /// the count stood at its cap and took none. A block the worker holds
+    /// from an earlier store keeps the copy the store announces.
+    fn note_declined(&mut self, blocks: &[StoredBlock], placed: usize, tier: IndexedTier) {
+        for block in blocks.iter().skip(placed) {
+            if self.blocks.contains_key(block.seq_hash) {
+                continue;
+            }
+            if let Entry::Occupied(mut entry) = self.copies.entry(block.seq_hash) {
+                let count = entry.get_mut().on(tier);
+                *count = count.saturating_sub(1);
+                if entry.get().none() {
+                    entry.remove();
+                }
             }
         }
     }

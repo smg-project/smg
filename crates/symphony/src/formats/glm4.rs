@@ -40,7 +40,7 @@ pub fn glm4() -> Format {
         .transition("call", "call_open", "call")
         .calls(CallSyntax::Keyed(keyed::Tags::GLM4))
         .opens_turn("<|assistant|>")
-        .with_layout(super::thought_layout("</think>", "\n"))
+        .with_layout(super::thought_layout("</think>", "\n", "\n"))
 }
 
 #[cfg(test)]

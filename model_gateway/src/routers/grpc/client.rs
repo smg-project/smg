@@ -15,7 +15,7 @@ use smg_grpc_client::{
     MlxEngineClient, OutputConstraint, SglangGenerateRequestOptions, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
-use smg_worker::identity::basic::RuntimeType;
+use smg_worker::{identity::basic::RuntimeType, worker::EngineDial};
 
 use crate::{
     observability::otel_trace::OtelTraceInjector,
@@ -108,25 +108,35 @@ impl GrpcClient {
         url: &str,
         runtime_type: &str,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::connect_with(url, runtime_type, &EngineDial::default()).await
+    }
+
+    /// [`Self::connect`] over a channel that sends the worker's API key of
+    /// `dial` on every call.
+    pub async fn connect_with(
+        url: &str,
+        runtime_type: &str,
+        dial: &EngineDial,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // Every RPC carries the current span's W3C trace context in its
         // metadata, so the engine side can continue the gateway's trace (a
         // no-op while tracing is off).
-        let trace_injector: BoxedTraceInjector = Arc::new(OtelTraceInjector);
+        let traces: BoxedTraceInjector = Arc::new(OtelTraceInjector);
         match runtime_type {
             "sglang" => Ok(Self::Sglang(
-                SglangSchedulerClient::connect_with_trace_injector(url, trace_injector).await?,
+                SglangSchedulerClient::connect_with(url, traces, dial).await?,
             )),
             "vllm" => Ok(Self::Vllm(
-                VllmEngineClient::connect_with_trace_injector(url, trace_injector).await?,
+                VllmEngineClient::connect_with(url, traces, dial).await?,
             )),
             "trtllm" | "tensorrt-llm" => Ok(Self::Trtllm(
-                TrtllmServiceClient::connect_with_trace_injector(url, trace_injector).await?,
+                TrtllmServiceClient::connect_with(url, traces, dial).await?,
             )),
             "mlx" => Ok(Self::Mlx(
-                MlxEngineClient::connect_with_trace_injector(url, trace_injector).await?,
+                MlxEngineClient::connect_with(url, traces, dial).await?,
             )),
             "tokenspeed" => Ok(Self::TokenSpeed(
-                TokenSpeedSchedulerClient::connect_with_trace_injector(url, trace_injector).await?,
+                TokenSpeedSchedulerClient::connect_with(url, traces, dial).await?,
             )),
             _ => Err(format!("Unknown runtime type: {runtime_type}").into()),
         }
@@ -593,7 +603,11 @@ impl GrpcClient {
                         multimodal_inputs: sglang_mm,
                         tool_call_constraint: constraint.tool,
                         format_set_aside: constraint.set_aside,
-                        require_reasoning,
+                        // Mirror the ZMQ SGLang lane (`backend_client.rs`): a grammar led with
+                        // the thought for the first token needs no reasoning gate in front of it,
+                        // otherwise SGLang's `ReasonerGrammarBackend` defers grammar enforcement
+                        // behind its reasoning parser.
+                        require_reasoning: require_reasoning && !first_token_grammar,
                     },
                 )?;
                 req.extra_mm_inputs = extras;
@@ -646,7 +660,7 @@ impl GrpcClient {
                 })
             }
         }?;
-        request.set_grammar_from_first_token(first_token_grammar);
+        request.set_grammar_from_first_token(first_token_grammar, require_reasoning);
         Ok(request)
     }
 
@@ -821,34 +835,5 @@ fn engine_multimodal<T>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The predicate and the connect name the same runtimes. A connect
-    /// with a wire dials, and nothing listens here. A connect with none
-    /// refuses the name ahead of the dial.
-    #[tokio::test]
-    async fn the_client_has_a_wire_for_each_runtime_its_connect_takes() {
-        let all = [
-            RuntimeType::Unspecified,
-            RuntimeType::Sglang,
-            RuntimeType::Vllm,
-            RuntimeType::Trtllm,
-            RuntimeType::Mlx,
-            RuntimeType::TokenSpeed,
-            RuntimeType::Generic,
-            RuntimeType::External,
-        ];
-        for runtime in all {
-            let refused = GrpcClient::connect("grpc://127.0.0.1:1", &runtime.to_string()).await;
-            let refused = refused.err().map(|error| error.to_string());
-            let refused = refused.expect("nothing listens");
-            let takes_the_name = !refused.starts_with("Unknown runtime type");
-            assert_eq!(
-                GrpcClient::has_wire(runtime),
-                takes_the_name,
-                "{runtime}: {refused}"
-            );
-        }
-    }
-}
+#[path = "../../../tests/unit/routers/grpc/client/tests.rs"]
+mod tests;

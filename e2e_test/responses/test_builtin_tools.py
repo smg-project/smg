@@ -20,7 +20,7 @@ import openai
 import pytest
 import yaml
 from infra import BRAVE_MCP_HOST, BRAVE_MCP_PORT, BRAVE_MCP_URL
-from infra.constants import DEFAULT_ROUTER_TIMEOUT
+from infra.constants import DEFAULT_ROUTER_TIMEOUT, get_gpu_vendor
 from infra.mcp_readiness import wait_for_single_mcp_registration
 from infra.streams import collect_streamed_response
 from infra.web_search import skip_if_web_search_found_nothing
@@ -142,6 +142,8 @@ def gateway_with_mcp_config_grpc(require_brave_server, mcp_config_file):
     try:
         workers = start_workers("openai/gpt-oss-20b", engine, mode=ConnectionMode.GRPC, count=1)
     except Exception as e:
+        if get_gpu_vendor() == "amd":
+            raise
         pytest.skip(f"gRPC worker not available: {e}")
 
     gateway = None
@@ -667,7 +669,7 @@ class TestWebSearchStreamingEvents:
 # gRPC Backend Integration Tests (require Brave MCP server + gRPC worker)
 # =============================================================================
 # These tests run the same builtin tool routing tests against gRPC backend
-# to verify the harmony router produces the same events as the regular router.
+# to verify a Harmony-format model produces the same events as the other models.
 
 
 @pytest.mark.engine("sglang")
@@ -677,7 +679,7 @@ class TestWebSearchStreamingEvents:
 class TestBuiltinToolRoutingGrpc:
     """Full integration tests for built-in tool routing on gRPC backend.
 
-    These tests verify the complete flow on gRPC/harmony router:
+    These tests verify the complete flow on the gRPC router with a Harmony-format model:
     1. Client sends {type: "web_search_preview"}
     2. Gateway routes to configured MCP server (Brave)
     3. Response contains web_search_call (not mcp_call)
@@ -751,7 +753,7 @@ class TestWebSearchStreamingEventsGrpc:
     """Test web_search_call SSE streaming events with builtin routing on gRPC.
 
     These tests verify the streaming event sequence for web search when
-    using builtin tool routing on gRPC backend (harmony router).
+    using builtin tool routing on gRPC backend (a Harmony-format model).
     Should produce the same events as the regular router:
     - response.web_search_call.in_progress
     - response.web_search_call.searching

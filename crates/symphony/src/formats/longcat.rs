@@ -44,7 +44,7 @@ pub fn longcat() -> Format {
         .transition("call", "call_open", "call")
         .calls(CallSyntax::Keyed(keyed::Tags::LONGCAT))
         .opens_turn("<longcat_assistant>")
-        .with_layout(super::thought_layout("</longcat_think>", "\n"))
+        .with_layout(super::thought_layout("</longcat_think>", "\n", "\n"))
 }
 
 #[cfg(test)]

@@ -1,11 +1,5 @@
-//! Tokenizer registration workflow
-//!
-//! This module provides a workflow for registering tokenizers asynchronously.
-//! Tokenizers can be loaded from local paths or downloaded from HuggingFace.
-//!
-//! This is the **single source of truth** for tokenizer registration. All paths
-//! (startup, worker connection, API) should use this workflow to ensure consistent
-//! behavior (validation, caching, deduplication).
+//! Startup, worker registration and API requests should use this workflow so validation,
+//! deduplication and caching agree.
 
 use std::{sync::Arc, time::Duration};
 
@@ -13,6 +7,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
+    chat_template::ChatTemplateLoadError,
     factory,
     registry::{LoadOutcome, TokenizerRegistry},
     traits::Tokenizer,
@@ -29,7 +24,10 @@ use wfaas::{
     WorkflowContext, WorkflowDefinition, WorkflowError, WorkflowResult,
 };
 
-use super::data::{require_app_context, TokenizerWorkflowData};
+use super::{
+    data::{require_app_context, TokenizerWorkflowData},
+    tokenizer_shares::{self, FilesRead},
+};
 use crate::{
     app_context::AppContext,
     config::{TokenizerCacheConfig, TEMPLATE_PARSER},
@@ -46,51 +44,40 @@ use crate::{
     workflow::steps::local::ReleaseTokenizerStep,
 };
 
-/// Configuration for adding a tokenizer
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenizerConfigRequest {
     /// Pre-generated UUID for this tokenizer
     pub id: String,
-    /// User-provided name (what to register under in the registry)
+    /// Nonempty, user-provided registry name.
     pub name: String,
-    /// Source: either a local path or HuggingFace model ID
+    /// Nonempty local path or Hugging Face model ID.
     pub source: String,
-    /// Optional path to chat template file
     pub chat_template_path: Option<String>,
-    /// Optional cache configuration. If provided, wraps tokenizer with CachedTokenizer.
+    /// Enabling L0 or L1 wraps the tokenizer in `CachedTokenizer`.
     #[serde(default)]
     pub cache_config: Option<TokenizerCacheConfig>,
-    /// If true, the workflow fails when a tokenizer with the same name already exists.
-    /// If false (default), the workflow succeeds and returns the existing tokenizer's ID.
-    /// API callers should set this to true.
+    /// API callers should set this to `true` to fail on duplicate names. By default (`false`),
+    /// the step succeeds on a duplicate and uses the existing ID.
     #[serde(default)]
     pub fail_on_duplicate: bool,
-    /// Whether a worker's registration asked for the load: an entry it loads
-    /// afresh is the worker's (recorded by the loader under the registry's
-    /// per-name lock, before the entry is published), released with its
-    /// model's last worker, by the load itself when that worker left while
-    /// it ran; the startup entry's and an operator's requests leave this
-    /// false.
+    /// Worker registration sets this so a new entry is released with the model's last worker.
+    /// Startup and operator requests leave it false.
     #[serde(skip)]
     pub for_worker: bool,
 }
 
-/// Configuration for removing a tokenizer
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenizerRemovalRequest {
     /// UUID of the tokenizer to remove
     pub id: String,
 }
 
-/// Why a served model's tokenizer will not register on its own: the terminal
-/// outcome of its last load, kept per model so that a request for the model
-/// is answered with that fact (503 `tokenizer_load_failed`, no `Retry-After`)
-/// instead of the retry hint of a load still in flight.
+/// For a served model missing its tokenizer, a recorded failure yields HTTP 503
+/// `tokenizer_load_failed` without `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenizerLoadFailure {
-    /// Nothing to load from: no `tokenizer_path`, `model_path` or `model_id`
-    /// among the worker's labels, and no `--tokenizer-path` or
-    /// `--model-path` in the router configuration.
+    /// Neither the worker labels (`tokenizer_path`, `model_path`, `model_id`) nor the router
+    /// flags (`--tokenizer-path`, `--model-path`) supply a nonempty source.
     NoSource,
     /// The registration workflow failed; its error, for the log.
     Failed(String),
@@ -100,8 +87,7 @@ pub enum TokenizerLoadFailure {
 }
 
 impl TokenizerLoadFailure {
-    /// The reason as a response names it: the class only, never a path or an
-    /// error text (the gateway's log line for the model has those).
+    /// Expose only the failure class in responses. Paths and error text belong in the gateway log.
     pub fn reason(&self) -> &'static str {
         match self {
             Self::NoSource => {
@@ -113,23 +99,15 @@ impl TokenizerLoadFailure {
     }
 }
 
-/// A model's tokenizer loads: how many are in flight (accepted, not ended)
-/// and the terminal outcome of the last one, when it ended without a
-/// tokenizer.
 #[derive(Debug, Default)]
 struct ModelLoadState {
     in_flight: u32,
     failure: Option<TokenizerLoadFailure>,
 }
 
-/// The tokenizer loads of the served models, by model id: the loads in
-/// flight and the last terminal failure. A model with a load in flight is
-/// pending, whatever was recorded before (the load decides when it ends); a
-/// model without one and without a registered tokenizer is pending too,
-/// until a failure is recorded: its load skipped for lack of a source, the
-/// last of its loads failed for good, or its tokenizer removed. A load that
-/// is accepted or succeeds clears the record (a worker re-registering with a
-/// usable path, an operator's `POST /v1/tokenizers`).
+/// A model is pending while any accepted load is in flight, regardless of earlier failures.
+/// With autoload enabled, requests for a served model missing its tokenizer get a retry hint
+/// unless a [`TokenizerLoadFailure`] is recorded.
 #[derive(Debug, Default)]
 pub struct TokenizerLoadFailures {
     by_model: DashMap<String, ModelLoadState>,
@@ -140,19 +118,16 @@ impl TokenizerLoadFailures {
         Self::default()
     }
 
-    /// A load for the model is handed to the queue: the model is pending
-    /// until it ends, whatever was recorded. Counted with the queue slot held
-    /// and the hand-over right behind it, so a job that ends at once finds
-    /// its count to release.
+    /// Count the load and clear any failure while holding the queue slot, just before handoff.
+    /// Even a job that finishes immediately must find its count.
     pub fn load_started(&self, model: &str) {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         state.in_flight += 1;
         state.failure = None;
     }
 
-    /// A load for the model ended; `true` when it was the last one in flight
-    /// (the moment its failure counts). A load that was never counted (none
-    /// is, outside [`Self::load_started`]) leaves no state behind.
+    /// Returns `true` when no loads remain for this model, including when [`Self::load_started`]
+    /// was never called. In that case this creates no state.
     pub fn load_ended(&self, model: &str) -> bool {
         let Some(mut state) = self.by_model.get_mut(model) else {
             return true;
@@ -164,9 +139,8 @@ impl TokenizerLoadFailures {
         last
     }
 
-    /// Records the model's failure, unless a load is in flight (that load
-    /// decides); `true` when the model was not in that state before (the
-    /// moment to log it: once per model and entry).
+    /// Ignore failures while a load is in flight. Otherwise return `true` only when the failure
+    /// changes or first appears, so callers can log it once per model and entry.
     pub fn record(&self, model: &str, failure: TokenizerLoadFailure) -> bool {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         if state.in_flight > 0 {
@@ -177,8 +151,7 @@ impl TokenizerLoadFailures {
         newly
     }
 
-    /// Forgets the model's failure, a load having succeeded; `true` when
-    /// there was one.
+    /// Clear the failure after success. Returns whether there was one.
     pub fn clear(&self, model: &str) -> bool {
         let Some(mut state) = self.by_model.get_mut(model) else {
             return false;
@@ -204,15 +177,9 @@ impl TokenizerLoadFailures {
     }
 }
 
-/// Notes the end of a tokenizer registration job for `model` (the autoload a
-/// worker's registration starts, an operator's request and the start-up load
-/// alike): a success clears the model's record; a failure is recorded, and
-/// logged once per model and entry, when it was the model's last load in
-/// flight, the model is served and the registry holds no tokenizer for it (a
-/// failed duplicate registration takes nothing away; a name no served model
-/// carries is nobody's request). Requests for a recorded model are answered
-/// 503 `tokenizer_load_failed` without a retry hint until a tokenizer
-/// registers.
+/// Call when a worker, operator or startup registration job ends. Success clears the failure.
+/// Record a failure only for the last load in flight of a served model without a tokenizer.
+/// A failed duplicate leaves the existing registration intact.
 pub fn note_tokenizer_load_outcome(
     failures: &TokenizerLoadFailures,
     registry: &TokenizerRegistry,
@@ -245,10 +212,7 @@ pub fn note_tokenizer_load_outcome(
     }
 }
 
-/// Notes the removal of the tokenizer `name` (`DELETE /v1/tokenizers/{id}`):
-/// for a model still served nothing reloads it on its own, so the model's
-/// requests are answered 503 `tokenizer_load_failed` without a retry hint
-/// until a tokenizer registers; logged once per model and entry.
+/// Record [`TokenizerLoadFailure::Removed`] for a still-served model unless a load is in flight.
 pub fn note_tokenizer_removed(
     failures: &TokenizerLoadFailures,
     workers: &WorkerRegistry,
@@ -262,17 +226,6 @@ pub fn note_tokenizer_removed(
     }
 }
 
-// ============================================================================
-// Workflow Steps
-// ============================================================================
-
-/// Load the tokenizer from source (local path or HuggingFace)
-///
-/// This step handles:
-/// - Input validation (via registry.load())
-/// - Deduplication (returns success if already exists)
-/// - Loading from local path or HuggingFace
-/// - Optional caching layer wrapping
 pub struct LoadTokenizerStep;
 
 #[async_trait]
@@ -296,7 +249,6 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
             }
         );
 
-        // Clone needed values before async move
         let id = config.id.clone();
         let name = config.name.clone();
         let source = config.source.clone();
@@ -304,8 +256,6 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
 
-        // Load the tokenizer using the registry's load method
-        // This handles: validation, deduplication, and loading
         let result = app_context
             .tokenizer_registry
             .load(&id, &name, &source, || {
@@ -325,9 +275,8 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         cache_cfg,
                     )
                     .await?;
-                    // Recorded under the registry's per-name lock, before the
-                    // entry is published: a reader that sees the entry sees
-                    // the record.
+                    // Record ownership under the per-name lock before publication so readers
+                    // can identify worker-loaded entries as soon as they appear.
                     if for_worker {
                         app_context.worker_loaded_tokenizers.insert(id);
                     }
@@ -339,14 +288,12 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         match result {
             Ok(outcome) => {
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
-                // A worker's load looks at the worker registry again once it
-                // has published: the removal of the model's last worker while
-                // the load ran found no entry to take.
+                // Recheck after publication. If the last worker left mid-load, its removal
+                // could not release the unpublished entry.
                 if for_worker && matches!(outcome, LoadOutcome::Loaded { .. }) {
                     ReleaseTokenizerStep::release_if_unserved(&app_context, &name);
                 }
 
-                // Store vocab size in typed data
                 if let Some(size) = vocab_size {
                     context.data.vocab_size = Some(size);
                 }
@@ -364,14 +311,13 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true // Network/IO errors are retryable
+        true
     }
 }
 
-/// The tokenizer of `source` with its chat template, the loader the registry
-/// runs for [`LoadTokenizerStep`]: the local path or the hub first, a serving
-/// worker's bundle when that fails, wrapped in the cache when one is
-/// configured.
+/// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
+/// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
+/// an untrusted registration source.
 async fn load_tokenizer(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -380,13 +326,20 @@ async fn load_tokenizer(
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let base_tokenizer = match factory::create_tokenizer_async_with_chat_template(
-        source,
-        chat_template,
-    )
-    .await
-    {
+    let config = &app_context.router_config;
+    // Only the source selected at startup may execute checkpoint code.
+    let trust_remote_code = config.trust_remote_code.then(|| {
+        config
+            .tokenizer_path
+            .as_deref()
+            .or(config.model_path.as_deref())
+            == Some(source)
+    });
+    let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
         Ok(tok) => tok,
+        Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
+            return Err(error.to_string())
+        }
         Err(local_err) => {
             debug!(
                     "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
@@ -406,10 +359,33 @@ async fn load_tokenizer(
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
 }
 
-/// What a load that ended means for the step: a tokenizer loaded is logged
-/// with the template hint; one the registry already held is logged, or is
-/// the failure the request asks for on a duplicate. Returns the vocabulary
-/// size of the tokenizer under the outcome's id.
+/// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
+/// With remote code disabled (`None`), the factory skips Python renderer discovery.
+async fn load_from_source(
+    source: &str,
+    chat_template: Option<&str>,
+    trust_remote_code: Option<bool>,
+) -> anyhow::Result<Arc<dyn Tokenizer>> {
+    let read = {
+        let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
+        move || FilesRead::of(&source, chat_template.as_deref())
+    };
+    tokenizer_shares::shares(trust_remote_code)
+        .load(read, || async move {
+            match trust_remote_code {
+                Some(trust) => {
+                    factory::create_registered_tokenizer(source, chat_template, trust).await
+                }
+                None => {
+                    factory::create_tokenizer_async_with_chat_template(source, chat_template).await
+                }
+            }
+        })
+        .await
+}
+
+/// Look up vocabulary size by the outcome ID, which can differ from the requested ID
+/// on a duplicate.
 fn note_load_outcome(
     app_context: &AppContext,
     config: &TokenizerConfigRequest,
@@ -417,7 +393,6 @@ fn note_load_outcome(
 ) -> WorkflowResult<Option<usize>> {
     let name = &config.name;
 
-    // Get vocab size for logging
     let vocab_size = app_context
         .tokenizer_registry
         .get_by_id(outcome.id())
@@ -467,9 +442,12 @@ fn with_optional_cache(
     }
 }
 
+/// With remote code disabled, use the blocking factory's `Readings::Released` rules
+/// and skip marking the bundle as lacking Python modules.
 fn load_tokenizer_from_bundle(
     bundle: &StreamBundle,
     chat_template_path: Option<&str>,
+    trust_remote_code: bool,
 ) -> Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), String> {
     tokenizer_bundle::with_extracted_bundle(bundle, |tokenizer_dir| {
         let tokenizer_path = tokenizer_dir.to_string_lossy().into_owned();
@@ -478,9 +456,18 @@ fn load_tokenizer_from_bundle(
             tokenizer_path
         );
 
-        let tokenizer =
+        let tokenizer = if trust_remote_code {
             factory::create_tokenizer_with_chat_template(&tokenizer_path, chat_template_path)
-                .map_err(|e| format!("tokenizer load failed: {e}"))?;
+        } else {
+            factory::create_tokenizer_with_chat_template_blocking(
+                &tokenizer_path,
+                chat_template_path,
+            )
+        }
+        .map_err(|e| format!("tokenizer load failed: {e}"))?;
+        if trust_remote_code {
+            factory::note_worker_bundle(&*tokenizer, tokenizer_dir);
+        }
 
         let mm_config = try_load_multimodal_config(tokenizer_dir);
 
@@ -489,10 +476,8 @@ fn load_tokenizer_from_bundle(
     .map_err(|e| format!("bundle extraction/load failed: {e}"))
 }
 
-/// Best-effort read of `config.json` + `preprocessor_config.json` from a
-/// tokenizer bundle. Returns `None` only if `config.json` is missing or
-/// unparsable; `preprocessor_config.json` is optional because each image
-/// processor supplies its own model-specific defaults.
+/// Return `None` only if `config.json` is missing, unreadable or fails to parse as JSON.
+/// Image processors supply model-specific defaults, so `preprocessor_config.json` is optional.
 fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<MultimodalModelConfig> {
     let config_path = tokenizer_dir.join("config.json");
     if !config_path.exists() {
@@ -547,8 +532,6 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
-/// Fetch a tokenizer from a serving gRPC worker when local loading fails,
-/// trying sources in the order returned by [`tokenizer_workers`].
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -563,10 +546,8 @@ async fn fetch_tokenizer_from_worker(
         ));
     }
 
-    // A failed job keeps this error, so it names the first failure alone: a
-    // fleet that cannot serve the tokenizer would name every worker in each.
-    // For the same reason a fetch warns of its first bundle that fails to
-    // load, not of each.
+    // A failed job retains its error. Keep just the first failure to bound its size.
+    // For bundle installation errors, warn only on the first per fetch for the same reason.
     let mut first_failure: Option<String> = None;
     let mut load_warned = false;
     let mut keep_first = |failure: String| {
@@ -598,9 +579,11 @@ async fn fetch_tokenizer_from_worker(
             app_context,
             tokenizer_id,
             model_id,
-            &bundle,
+            bundle,
             chat_template_path,
-        ) {
+        )
+        .await
+        {
             Ok(tokenizer) => return Ok(tokenizer),
             Err(e) => {
                 let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
@@ -619,9 +602,6 @@ async fn fetch_tokenizer_from_worker(
     ))
 }
 
-/// The tokenizer bundle `worker` serves over its gRPC client, or the failure
-/// the fetch reports for it: no gRPC client, a client that fails to build, a
-/// worker that does not implement the call or fails it.
 async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     let runtime = worker.metadata().spec.runtime_type;
 
@@ -672,17 +652,21 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     Ok(bundle)
 }
 
-/// The tokenizer of a bundle a worker served, loaded with the chat template;
-/// a multimodal configuration the bundle carries is registered under the
-/// tokenizer's id on the way.
-fn install_bundle(
+/// Unpack and parse on the blocking pool, as for local sources. Register any multimodal
+/// configuration under the tokenizer ID.
+async fn install_bundle(
     app_context: &AppContext,
     tokenizer_id: &str,
     model_id: &str,
-    bundle: &StreamBundle,
+    bundle: StreamBundle,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let (tokenizer, mm_config) = load_tokenizer_from_bundle(bundle, chat_template_path)?;
+    let chat_template_path = chat_template_path.map(str::to_owned);
+    let trust_remote_code = app_context.router_config.trust_remote_code;
+    let (tokenizer, mm_config) = on_the_pool(move || {
+        load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
+    })
+    .await?;
     if let Some(cfg) = mm_config {
         app_context
             .multimodal_config_registry
@@ -696,13 +680,15 @@ fn install_bundle(
     Ok(tokenizer)
 }
 
-// ============================================================================
-// Workflow Builder
-// ============================================================================
+/// Propagate a panic to the caller so the engine ends the attempt without retrying.
+async fn on_the_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|ended| std::panic::resume_unwind(ended.into_panic()))
+}
 
-/// A tokenizer that ships a `response_template` is read with its table only when the parser
-/// flags name `hf` (see `routers::grpc::regular::symphony`): says so once per tokenizer when
-/// they do not, so the choice is a known one.
+/// `routers::grpc::regular::symphony` reads with the `response_template` table only for `hf`.
+/// Hint once per new registration if it ships the template and neither parser flag names `hf`.
 fn hint_response_template(app_context: &AppContext, model: &str, tokenizer_id: &str) {
     let ships_template = app_context
         .tokenizer_registry
@@ -719,22 +705,12 @@ fn hint_response_template(app_context: &AppContext, model: &str, tokenizer_id: &
         info!(
             model,
             "the tokenizer ships a response_template; --tool-call-parser {TEMPLATE_PARSER} and \
-             --reasoning-parser {TEMPLATE_PARSER} read with it under --parser symphony"
+             --reasoning-parser {TEMPLATE_PARSER} read with it"
         );
     }
 }
 
-/// Create the tokenizer registration workflow
-///
-/// This workflow loads and registers a tokenizer. The single LoadTokenizerStep handles:
-/// - Input validation (empty name/source)
-/// - Deduplication (returns success if already exists)
-/// - Loading from local path or HuggingFace
-/// - Optional caching layer wrapping
-///
-/// Configuration:
-/// - 3 retries with 2s backoff (for network issues)
-/// - 5 minute timeout (HuggingFace downloads can be slow)
+/// Retry for network and I/O failures.
 pub fn create_tokenizer_registration_workflow() -> WorkflowDefinition<TokenizerWorkflowData> {
     WorkflowDefinition::new("tokenizer_registration", "Tokenizer Registration").add_step(
         StepDefinition::new(
@@ -751,7 +727,6 @@ pub fn create_tokenizer_registration_workflow() -> WorkflowDefinition<TokenizerW
     )
 }
 
-/// Helper to create initial workflow data for tokenizer registration
 pub fn create_tokenizer_workflow_data(
     config: TokenizerConfigRequest,
     app_context: Arc<AppContext>,
@@ -764,484 +739,9 @@ pub fn create_tokenizer_workflow_data(
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    /// A directory holding a small real tokenizer (a two-token WordLevel
-    /// `tokenizer.json`): a source the registration step loads from disk.
-    pub(crate) fn tokenizer_dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("tokenizer.json"),
-            r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
-                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
-                "decoder": null, "model": {"type": "WordLevel", "vocab": {"hello": 0, "<unk>": 1},
-                "unk_token": "<unk>"}}"#,
-        )
-        .unwrap();
-        dir
-    }
-}
+#[path = "../../tests/unit/workflow/tokenizer_registration/test_support.rs"]
+pub(crate) mod test_support;
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::{model_card::ModelCard, worker::WorkerType};
-    use smg_worker::test_support::no_health_check;
-    use wfaas::WorkflowInstanceId;
-
-    use super::*;
-    use crate::{
-        app_context::testing::app_context_for_tests, config::RouterConfig,
-        routers::grpc::backend_client::BasicWorkerBuilder,
-    };
-
-    #[test]
-    fn tokenizer_sources_prefer_ready_and_skip_unhealthy_workers() {
-        use WorkerStatus::{Draining, Failed, NotReady, Pending, Ready};
-
-        let registry = WorkerRegistry::new();
-        for status in [Failed, Pending, Draining, NotReady, Ready] {
-            let worker = BasicWorkerBuilder::new(format!("grpc://{status}:30000"))
-                .model(ModelCard::new("m"))
-                .connection_mode(ConnectionMode::Grpc)
-                .status(status)
-                .build();
-            registry.register(Arc::new(worker)).unwrap();
-        }
-        let workers = tokenizer_workers(&registry, "m");
-        let statuses: Vec<_> = workers.iter().map(|worker| worker.status()).collect();
-        assert_eq!(statuses, [Ready, Pending]);
-    }
-
-    #[test]
-    fn worker_tokenizer_bundle_preserves_configured_template() {
-        use std::io::{Cursor, Write};
-
-        use sha2::{Digest, Sha256};
-        use zip::{write::SimpleFileOptions, ZipWriter};
-
-        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, data) in [
-            (
-                "tokenizer.json",
-                serde_json::json!({
-                    "version":"1.0", "truncation":null, "padding":null, "added_tokens":[],
-                    "normalizer":null, "pre_tokenizer":{"type":"Whitespace"},
-                    "post_processor":null, "decoder":null,
-                    "model":{"type":"BPE", "vocab":{"hello":0}, "merges":[]}
-                }),
-            ),
-            (
-                "tokenizer_config.json",
-                serde_json::json!({"chat_template":"worker_default"}),
-            ),
-        ] {
-            archive
-                .start_file(name, SimpleFileOptions::default())
-                .unwrap();
-            archive.write_all(data.to_string().as_bytes()).unwrap();
-        }
-        let compressed_data = archive.finish().unwrap().into_inner();
-        let bundle = StreamBundle {
-            sha256: Sha256::digest(&compressed_data)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-            compressed_data,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let template = dir.path().join("override.jinja");
-        std::fs::write(&template, "router_override").unwrap();
-        let messages = [serde_json::json!({"role":"user", "content":"hello"})];
-        let (default, _) = load_tokenizer_from_bundle(&bundle, None).unwrap();
-        assert_eq!(
-            default
-                .apply_chat_template(&messages, Default::default())
-                .unwrap(),
-            "worker_default"
-        );
-        let (overridden, _) = load_tokenizer_from_bundle(&bundle, template.to_str()).unwrap();
-        assert_eq!(
-            overridden
-                .apply_chat_template(&messages, Default::default())
-                .unwrap(),
-            "router_override"
-        );
-        let missing = dir.path().join("missing.jinja");
-        assert!(
-            load_tokenizer_from_bundle(&bundle, missing.to_str()).is_err(),
-            "an invalid configured override must not silently use the worker default"
-        );
-    }
-
-    #[test]
-    fn test_tokenizer_config_request_serialization() {
-        let config = TokenizerConfigRequest {
-            id: "test-uuid-1234".to_string(),
-            name: "test-model".to_string(),
-            source: "meta-llama/Llama-2-7b-hf".to_string(),
-            chat_template_path: None,
-            cache_config: None,
-            fail_on_duplicate: false,
-            for_worker: false,
-        };
-
-        let json = serde_json::to_string(&config).unwrap();
-        let parsed: TokenizerConfigRequest = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(parsed.id, "test-uuid-1234");
-        assert_eq!(parsed.name, "test-model");
-        assert_eq!(parsed.source, "meta-llama/Llama-2-7b-hf");
-        assert!(parsed.chat_template_path.is_none());
-        assert!(parsed.cache_config.is_none());
-        assert!(!parsed.fail_on_duplicate);
-    }
-
-    #[test]
-    fn test_tokenizer_config_request_fail_on_duplicate_defaults_to_false() {
-        // Test that fail_on_duplicate defaults to false when not specified in JSON
-        let json = r#"{
-            "id": "test-uuid",
-            "name": "test-model",
-            "source": "/path/to/tokenizer"
-        }"#;
-        let parsed: TokenizerConfigRequest = serde_json::from_str(json).unwrap();
-        assert!(!parsed.fail_on_duplicate);
-    }
-
-    #[test]
-    fn test_tokenizer_config_request_fail_on_duplicate_true() {
-        let config = TokenizerConfigRequest {
-            id: "test-uuid-1234".to_string(),
-            name: "test-model".to_string(),
-            source: "meta-llama/Llama-2-7b-hf".to_string(),
-            chat_template_path: None,
-            cache_config: None,
-            fail_on_duplicate: true,
-            for_worker: false,
-        };
-
-        let json = serde_json::to_string(&config).unwrap();
-        let parsed: TokenizerConfigRequest = serde_json::from_str(&json).unwrap();
-        assert!(parsed.fail_on_duplicate);
-    }
-
-    #[test]
-    fn test_tokenizer_config_request_with_cache() {
-        let config = TokenizerConfigRequest {
-            id: "test-uuid-1234".to_string(),
-            name: "test-model".to_string(),
-            source: "meta-llama/Llama-2-7b-hf".to_string(),
-            chat_template_path: None,
-            cache_config: Some(TokenizerCacheConfig {
-                enable_l0: true,
-                l0_max_entries: 1000,
-                l0_max_memory: 256 * 1024 * 1024,
-                enable_l1: false,
-                l1_max_memory: 0,
-            }),
-            fail_on_duplicate: false,
-            for_worker: false,
-        };
-
-        let json = serde_json::to_string(&config).unwrap();
-        let parsed: TokenizerConfigRequest = serde_json::from_str(&json).unwrap();
-
-        assert!(parsed.cache_config.is_some());
-        let cache = parsed.cache_config.unwrap();
-        assert!(cache.enable_l0);
-        assert_eq!(cache.l0_max_entries, 1000);
-        assert!(!cache.enable_l1);
-    }
-
-    #[test]
-    fn test_workflow_creation() {
-        let mut workflow = create_tokenizer_registration_workflow();
-        assert_eq!(workflow.id.to_string(), "tokenizer_registration");
-        // Validate the workflow DAG
-        workflow
-            .validate()
-            .expect("Workflow validation should pass");
-    }
-
-    /// A worker registry serving `model`.
-    fn serving(model: &str) -> WorkerRegistry {
-        let workers = WorkerRegistry::new();
-        workers
-            .register(Arc::new(
-                BasicWorkerBuilder::new("grpc://worker:30000")
-                    .worker_type(WorkerType::Regular)
-                    .connection_mode(ConnectionMode::Grpc)
-                    .model(ModelCard::new(model))
-                    .health_config(no_health_check())
-                    .build(),
-            ))
-            .expect("register worker");
-        workers
-    }
-
-    /// A failed load is recorded once per model and entry (the log line's
-    /// allowance), a different reason is a new entry, and the next load,
-    /// accepted or succeeding, clears the record.
-    #[test]
-    fn a_load_failure_is_recorded_once_per_entry_and_cleared_by_the_next_load() {
-        let failures = TokenizerLoadFailures::new();
-        let registry = TokenizerRegistry::new();
-        let workers = serving("m");
-        let error = "Workflow failed at step load_tokenizer: boom".to_string();
-        assert_eq!(failures.get("m"), None);
-
-        failures.load_started("m");
-        assert_eq!(failures.get("m"), None);
-        note_tokenizer_load_outcome(&failures, &registry, &workers, "m", &Err(error.clone()));
-        assert_eq!(
-            failures.get("m"),
-            Some(TokenizerLoadFailure::Failed(error.clone()))
-        );
-        assert!(!failures.record("m", TokenizerLoadFailure::Failed(error.clone())));
-        assert!(failures.record("m", TokenizerLoadFailure::NoSource));
-        assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
-        assert_eq!(failures.get("other"), None);
-
-        failures.load_started("m");
-        assert_eq!(failures.get("m"), None, "a load accepted: pending again");
-        note_tokenizer_load_outcome(
-            &failures,
-            &registry,
-            &workers,
-            "m",
-            &Ok("m completed".to_string()),
-        );
-        assert_eq!(failures.get("m"), None);
-        assert!(!failures.clear("m"));
-    }
-
-    /// While another load of the model is in flight, neither a registration
-    /// without a path nor an earlier load's failure is recorded: the last
-    /// load decides.
-    #[test]
-    fn a_failure_is_not_recorded_while_another_load_of_the_model_is_in_flight() {
-        let failures = TokenizerLoadFailures::new();
-        let registry = TokenizerRegistry::new();
-        let workers = serving("m");
-
-        failures.load_started("m");
-        assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
-        assert_eq!(failures.get("m"), None);
-
-        failures.load_started("m");
-        note_tokenizer_load_outcome(
-            &failures,
-            &registry,
-            &workers,
-            "m",
-            &Err("first".to_string()),
-        );
-        assert_eq!(failures.get("m"), None, "a load is still in flight");
-        note_tokenizer_load_outcome(
-            &failures,
-            &registry,
-            &workers,
-            "m",
-            &Err("second".to_string()),
-        );
-        assert_eq!(
-            failures.get("m"),
-            Some(TokenizerLoadFailure::Failed("second".to_string()))
-        );
-    }
-
-    /// A load that ended without a count (none is taken outside the queue's
-    /// hand-over) leaves no state behind, and the model records as before.
-    #[test]
-    fn a_load_that_ended_without_a_count_leaves_nothing_behind() {
-        let failures = TokenizerLoadFailures::new();
-        assert!(failures.load_ended("m"));
-        assert_eq!(failures.get("m"), None);
-        assert!(failures.record("m", TokenizerLoadFailure::NoSource));
-        assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
-        failures.load_started("m");
-        assert_eq!(
-            failures.get("m"),
-            None,
-            "pending while the load is in flight"
-        );
-        assert!(failures.load_ended("m"));
-        assert_eq!(
-            failures.get("m"),
-            None,
-            "the load that ended left no record"
-        );
-    }
-
-    /// A failed load of a name no served model carries (the start-up load,
-    /// named by its source; an operator's registration of another name) is
-    /// nobody's request: nothing is recorded.
-    #[test]
-    fn a_failed_load_of_a_name_nobody_serves_is_not_recorded() {
-        let failures = TokenizerLoadFailures::new();
-        let registry = TokenizerRegistry::new();
-        let workers = WorkerRegistry::new();
-        failures.load_started("/models/x");
-        note_tokenizer_load_outcome(
-            &failures,
-            &registry,
-            &workers,
-            "/models/x",
-            &Err("boom".to_string()),
-        );
-        assert_eq!(failures.get("/models/x"), None);
-    }
-
-    /// A registration that fails for a model whose tokenizer the registry
-    /// holds (a duplicate) takes nothing away and is not recorded.
-    #[tokio::test]
-    async fn a_failed_duplicate_registration_of_a_registered_tokenizer_is_no_failure() {
-        let failures = TokenizerLoadFailures::new();
-        let registry = TokenizerRegistry::new();
-        let workers = serving("m");
-        registry
-            .load("id", "m", "mock", || async {
-                factory::create_tokenizer_with_chat_template("mock", None)
-                    .map_err(|e| e.to_string())
-            })
-            .await
-            .expect("the mock tokenizer loads");
-        failures.load_started("m");
-        note_tokenizer_load_outcome(
-            &failures,
-            &registry,
-            &workers,
-            "m",
-            &Err("Tokenizer 'm' already exists (id: id)".to_string()),
-        );
-        assert_eq!(failures.get("m"), None);
-    }
-
-    /// A tokenizer removed while its model is served is recorded, once; one
-    /// of a name nobody serves is not.
-    #[test]
-    fn a_removed_tokenizer_is_recorded_only_for_a_served_model() {
-        let failures = TokenizerLoadFailures::new();
-        let workers = serving("m");
-        note_tokenizer_removed(&failures, &workers, "m");
-        assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
-        assert!(!failures.record("m", TokenizerLoadFailure::Removed));
-        note_tokenizer_removed(&failures, &workers, "other");
-        assert_eq!(failures.get("other"), None);
-    }
-
-    /// The application context the step runs on, its worker registry given.
-    fn app_context(workers: WorkerRegistry) -> Arc<AppContext> {
-        app_context_for_tests(
-            RouterConfig::builder()
-                .round_robin_policy()
-                .build_unchecked(),
-            Arc::new(workers),
-            None,
-        )
-    }
-
-    /// The registration step run for the tokenizer of `source` under `id`
-    /// and `name`.
-    async fn load(
-        app_context: &Arc<AppContext>,
-        id: &str,
-        name: &str,
-        source: &str,
-        for_worker: bool,
-    ) {
-        let request = TokenizerConfigRequest {
-            id: id.to_string(),
-            name: name.to_string(),
-            source: source.to_string(),
-            chat_template_path: None,
-            cache_config: None,
-            fail_on_duplicate: false,
-            for_worker,
-        };
-        let mut context = WorkflowContext::new(
-            WorkflowInstanceId::new(),
-            create_tokenizer_workflow_data(request, Arc::clone(app_context)),
-        );
-        let result = LoadTokenizerStep
-            .execute(&mut context)
-            .await
-            .expect("the step runs");
-        assert_eq!(result, StepResult::Success);
-    }
-
-    /// The record follows a worker's fresh load alone: the entry loaded
-    /// afresh for a worker is recorded, one the registry already held is
-    /// not, and a startup or operator load records nothing and stays
-    /// whether or not a worker serves its model.
-    #[tokio::test]
-    async fn the_record_follows_a_workers_fresh_load_alone() {
-        let dir = test_support::tokenizer_dir();
-        let source = dir.path().to_str().unwrap();
-        let app_context = app_context(serving("m"));
-        load(&app_context, "t1", "m", source, true).await;
-        assert!(app_context.worker_loaded_tokenizers.contains("t1"));
-
-        load(&app_context, "t2", "m", source, true).await;
-        assert_eq!(
-            app_context.tokenizer_registry.get_by_name("m").unwrap().id,
-            "t1",
-            "the entry the registry held stays"
-        );
-        assert!(!app_context.worker_loaded_tokenizers.contains("t2"));
-        assert!(app_context.worker_loaded_tokenizers.contains("t1"));
-
-        load(&app_context, "s1", "n", source, false).await;
-        assert!(
-            app_context.tokenizer_registry.get_by_name("n").is_some(),
-            "a startup or operator entry stays for a model no worker serves"
-        );
-        assert!(!app_context.worker_loaded_tokenizers.contains("s1"));
-    }
-
-    /// A worker's load that publishes after the model's last worker left
-    /// (that removal's release found no entry to take) releases its entry
-    /// at once, record and all.
-    #[tokio::test]
-    async fn a_workers_load_that_publishes_after_its_last_worker_left_releases_the_entry() {
-        let dir = test_support::tokenizer_dir();
-        let app_context = app_context(WorkerRegistry::new());
-        load(&app_context, "t1", "m", dir.path().to_str().unwrap(), true).await;
-        assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
-        assert_eq!(app_context.tokenizer_registry.len(), 0);
-        assert!(!app_context.worker_loaded_tokenizers.contains("t1"));
-    }
-
-    /// A failed job keeps the fetch error: it names the first failure, not
-    /// one for every worker tried.
-    #[tokio::test]
-    async fn a_failed_fetch_names_its_first_failure_alone() {
-        let workers = WorkerRegistry::new();
-        // The ready worker is tried first, though it registers second.
-        for (url, status) in [
-            ("grpc://127.0.0.1:9", WorkerStatus::Pending),
-            ("grpc://127.0.0.1:11", WorkerStatus::Ready),
-        ] {
-            workers
-                .register(Arc::new(
-                    BasicWorkerBuilder::new(url)
-                        .worker_type(WorkerType::Regular)
-                        .connection_mode(ConnectionMode::Grpc)
-                        .model(ModelCard::new("m"))
-                        .health_config(no_health_check())
-                        .status(status)
-                        .build(),
-                ))
-                .expect("register worker");
-        }
-        let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
-            .await
-            .err()
-            .expect("no worker serves a tokenizer");
-        assert!(
-            error.contains("from 2 ready or pending gRPC worker(s), first failure: "),
-            "{error}"
-        );
-        assert!(error.contains("grpc://127.0.0.1:11 (runtime"), "{error}");
-        assert!(!error.contains("grpc://127.0.0.1:9 (runtime"), "{error}");
-    }
-}
+#[path = "../../tests/unit/workflow/tokenizer_registration/tests.rs"]
+mod tests;

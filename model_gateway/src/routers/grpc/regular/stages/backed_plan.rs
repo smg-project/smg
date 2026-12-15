@@ -1,19 +1,7 @@
-//! The backend `GenerateRequest` the chat and Messages stages build alike
-//! once the worker is known, and the stamp a retry re-mints it from. The
-//! sequence is one ([`build`]): the request id stamped for the attempt
-//! (`helpers::resolve_request_id_stamp`), the forced call's grammar shaped
-//! for the worker (the bare calls behind a reasoning parser's gate, the
-//! thought and then the calls from the first token: the worker's
-//! `constrained_decoding_start` label, `utils::tool_constraints_for_worker`),
-//! the request built by the client for the stage's request type, the
-//! sampling defaults, the stops and the PD metadata
-//! (`helpers::finish_generate_request`), and the attempt stamp, which carries
-//! the unshaped constraint, or what derives the table's tag for a start (the
-//! `auto` tag, a JSON answer's), so a retry gives the worker it selects the
-//! same shaping (`helpers::ToolConstraintStamp`). Each stage keeps what
-//! differs ([`Inputs`]): the request its client builds from, the sampling
-//! mask, the id prefix, and where its media is assembled and its reasoning
-//! decision taken.
+//! Build the backend generate request and its retry stamp after the worker
+//! is selected. Chat and Messages share the request ID, sampling defaults,
+//! stop tokens and PD handoff. Dynamic constraint stamps regenerate a table's
+//! tag for the retry worker's grammar start and vocabulary.
 
 use std::sync::Arc;
 
@@ -30,11 +18,10 @@ use crate::routers::{
         client::GenerateRequestBuildOptions,
         common::stages::helpers::{self, SamplingDefaultsMask, TagForStart},
         context::{
-            stage_output, AttemptStamp, ClientSelection, ExecutionPlan, PlanSettings,
-            RequestContext, RequestType,
+            stage_output, AttemptStamp, ClientSelection, EncodeOutputs, ExecutionPlan,
+            PlanSettings, RequestContext, RequestType,
         },
         proto_wrapper::{MultimodalData, ProtoGenerateRequest},
-        utils,
     },
 };
 
@@ -50,6 +37,10 @@ pub(crate) struct Inputs<'a> {
     /// The rendered prompt; it rides on the wire only when the request
     /// carries media (`helpers::wire_prompt_text`).
     pub processed_text: String,
+    /// A chat request's `return_prompt_text`: a request that sends no media
+    /// keeps the rendered prompt for its answer
+    /// (`ResponseState::prompt_text`).
+    pub return_prompt_text: bool,
     pub token_ids: Vec<u32>,
     /// The constraint as the request carries it, before the worker's shaping.
     pub tool_constraints: Option<(String, String)>,
@@ -96,7 +87,8 @@ pub(crate) fn build(
         function,
         id_prefix,
         model,
-        processed_text,
+        mut processed_text,
+        return_prompt_text,
         token_ids,
         tool_constraints,
         format_set_aside,
@@ -118,32 +110,29 @@ pub(crate) fn build(
         disaggregated,
     );
 
-    // Now that the worker is known, a forced call's grammar takes the shape
-    // its engine needs: the bare calls behind a reasoning parser's gate, the
-    // thought and then the calls from the first token (the worker's
-    // `constrained_decoding_start` label; see `utils::tool_constraints_for_worker`).
-    // The unshaped constraint stays on the attempt stamp, or what derives the
-    // table's tag for a start (the `auto` tag, a JSON answer's): a retry gives
-    // the worker it selects the same shaping (`helpers::ToolConstraintStamp`).
-    let tool_parser = ctx
-        .components
-        .parser_resolver
-        .tool_parser_for(ctx.state.parser_names.as_ref(), model);
-    let unshaped_tool_constraints = tool_constraints.clone();
-    let (tool_constraints, led_for_first_token) = utils::tool_constraints_for_worker(
-        &ctx.components.tool_parser_factory,
-        tool_parser.as_deref(),
-        tool_constraints,
-        ctx.state.workers.as_ref(),
-    )
-    .map_err(|e| {
-        error!(function = function, error = %e, "Failed to shape the tool constraint for the worker");
-        error::internal_error("invalid_tool_constraint", format!("Invalid tool constraint: {e}"))
-    })?;
+    // Only a fixed structural tag needs a copy for retries. A table derives its
+    // tag again for the selected worker, and a JSON schema needs no stamp.
+    let unshaped_tool_constraints = tool_constraints
+        .as_ref()
+        .filter(|(kind, _)| table_tag.is_none() && kind == "structural_tag")
+        .cloned();
 
     // The ids are the prompt; the text rides along only when the request
     // carries media (see `helpers::wire_prompt_text`).
-    let carries_media = multimodal_data.is_some() || ctx.state.multimodal_refs.is_some();
+    // Prepared input owns the references after ingress removes them from the
+    // legacy media builder. P still needs the rendered text to expand anchors.
+    let carries_media = multimodal_data.is_some()
+        || ctx.state.multimodal_refs.is_some()
+        || matches!(
+            ctx.state.encode_outputs.as_ref(),
+            Some(EncodeOutputs::PreparedInput(_))
+        );
+    // A request that asked for its rendered prompt and sends no media keeps
+    // the text the wire lets go: it moves to the response state, for the
+    // answer.
+    if return_prompt_text && !carries_media {
+        ctx.state.response.prompt_text = Some(std::mem::take(&mut processed_text));
+    }
     let mut proto_request = build_request(
         builder_client,
         request_id,
@@ -154,7 +143,7 @@ pub(crate) fn build(
             tool_constraints,
             format_set_aside,
             require_reasoning,
-            first_token_grammar: first_token_tag || led_for_first_token,
+            first_token_grammar: first_token_tag,
         },
     )
     .map_err(|e| {
@@ -193,11 +182,15 @@ pub(crate) fn build(
     )?;
 
     let tool_constraint = match table_tag {
-        Some(table_tag) => helpers::ToolConstraintStamp::capture_table(table_tag, &proto_request),
+        Some(table_tag) => helpers::ToolConstraintStamp::capture_table(
+            table_tag,
+            require_reasoning,
+            &proto_request,
+        ),
         None => helpers::ToolConstraintStamp::capture(
             unshaped_tool_constraints,
-            tool_parser.as_deref(),
             first_token_tag,
+            require_reasoning,
             &proto_request,
             own_format(&ctx.input.request_type, format_set_aside),
         ),
@@ -254,66 +247,5 @@ fn thinking_mode_kwargs(
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    /// Match the rendered tri-state mode (the typed toggle, else the profile's
-    /// reading of `reasoning_effort`) and leave other template switches untouched.
-    #[test]
-    fn minimax_thinking_mode_matches_template_precedence() {
-        for (mut body, expected) in [
-            (json!({}), None),
-            (json!({"thinking": {"type": "adaptive"}}), None),
-            (
-                json!({"thinking": {"type": "enabled"}}),
-                Some(json!("enabled")),
-            ),
-            (
-                json!({"thinking": {"type": "disabled"}}),
-                Some(json!("disabled")),
-            ),
-            (
-                json!({"thinking": {"type": "enabled"}, "chat_template_kwargs": {"thinking_mode": "adaptive"}}),
-                Some(json!("adaptive")),
-            ),
-            (
-                json!({"thinking": {"type": "disabled"}, "chat_template_kwargs": {"thinking_mode": "enabled"}}),
-                Some(json!("enabled")),
-            ),
-            (
-                json!({"chat_template_kwargs": {"thinking_mode": null}}),
-                Some(json!(null)),
-            ),
-            // The profile's reading of the effort: `none` is thinking off under
-            // MiniMax; `minimal` is its lowest level, thinking on, so the
-            // template's default mode stands.
-            (json!({"reasoning_effort": "none"}), Some(json!("disabled"))),
-            (json!({"reasoning_effort": "minimal"}), None),
-            (json!({"reasoning_effort": "high"}), None),
-        ] {
-            body["model"] = json!("minimax-m3");
-            body["messages"] = json!([]);
-            let request = RequestType::Chat(Arc::new(serde_json::from_value(body).unwrap()));
-            let actual = thinking_mode_kwargs(
-                &request,
-                ProviderProfile::Minimax,
-                Some(ThinkingKeyName::ThinkingMode),
-            )
-            .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap());
-            assert_eq!(actual, expected.map(|mode| json!({"thinking_mode": mode})));
-            for key in [
-                None,
-                Some(ThinkingKeyName::EnableThinking),
-                Some(ThinkingKeyName::Thinking),
-                Some(ThinkingKeyName::ReasoningEffort),
-            ] {
-                assert_eq!(
-                    thinking_mode_kwargs(&request, ProviderProfile::Minimax, key),
-                    None
-                );
-            }
-        }
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/regular/stages/backed_plan/tests.rs"]
+mod tests;

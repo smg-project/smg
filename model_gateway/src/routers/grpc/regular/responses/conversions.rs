@@ -3,39 +3,51 @@
 //! This module implements the conversion approach where:
 //! 1. ResponsesRequest → ChatCompletionRequest (for backend processing)
 //! 2. ChatCompletionResponse → ResponsesResponse (for client response)
-//!
-//! This allows the gRPC router to reuse the existing chat pipeline infrastructure
-//! without requiring Python backend changes.
 
-use std::sync::Arc;
+use std::{borrow::Cow, cell::Cell, collections::HashSet, ops::Range, sync::Arc};
 
+use llm_tokenizer::{
+    traits::{AppendedStep, DecoderChain},
+    CachedTokenizer, HuggingFaceTokenizer, TokenizerTrait,
+};
 use openai_protocol::{
     chat::{
         AssistantReasoning, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
         MessageContent,
     },
     common::{
-        ContentPart, FunctionCallResponse, ImageUrl, JsonSchemaFormat, ResponseFormat, Tool,
-        ToolCall, ToolChoice, ToolChoiceValue, Usage,
+        ChatLogProbs, ChatLogProbsContent, ContentPart, FunctionCallResponse, ImageUrl,
+        JsonSchemaFormat, ResponseFormat, Tool, ToolCall, ToolChoice, ToolChoiceValue, TopLogProb,
+        Usage,
     },
     profile::ProviderProfile,
     responses::{
         CustomToolCallOutputContent, CustomToolInputContentPart, IncludeField, ResponseContentPart,
         ResponseInput, ResponseInputOutputItem, ResponseOutputItem,
-        ResponseReasoningContent::ReasoningText, ResponseUsage, ResponsesRequest,
+        ResponseReasoningContent::ReasoningText, ResponseTool, ResponseUsage, ResponsesRequest,
         ResponsesResponse, ResponsesUsage, StringOrContentParts, TextConfig, TextFormat,
     },
     UNKNOWN_MODEL_ID,
 };
-use tracing::warn;
+use symphony::{DropReason, Event, Events};
+use tracing::{debug, warn};
 
-use crate::routers::grpc::common::responses::{
-    history::hosted_call_result,
-    streaming::OutputItemKind,
-    utils::{
-        custom_tool_input, custom_tool_names, cut_call, decode_reasoning_content,
-        encode_reasoning_content, extract_tools_from_response_tools, function_call_status,
-        generation_failure_error, resolve_function_identity, response_status,
+use crate::routers::{
+    common::responses_compat::{format_agent_message_text, lower_call_id_less_tool_output_parts},
+    grpc::{
+        common::responses::{
+            history::hosted_call_result,
+            streaming::OutputItemKind,
+            utils::{
+                custom_tool_input, custom_tool_names, cut_call, decode_reasoning_content,
+                encode_reasoning_content, extract_tools_from_response_tools, function_call_status,
+                generation_failure_error, resolve_function_identity, response_status,
+            },
+        },
+        proto_wrapper::ProtoOutputLogProbs,
+        regular::processor::{RankLayout, ResponseProcessor, SCORE_LAYOUT},
+        spec::ChatResponseSpec,
+        utils::{in_chunks, requested_alternatives},
     },
 };
 
@@ -102,16 +114,102 @@ pub(crate) fn responses_to_chat(
     responses_to_chat_with_tools(req, None)
 }
 
-/// [`responses_to_chat`] for the MCP tool loop: the MCP tools the loop offers
-/// join the request's function tools while that list is being built, so the
-/// request holds one list, wrapped once, and no iteration copies the schemas
-/// again. The list is present even when both are empty, as the loop has
-/// always sent it.
-pub(super) fn responses_to_chat_with_mcp_tools(
+/// What a tool loop has folded of its request so far: the chat messages of
+/// the instructions and of the first `items` input items. The loop grows its
+/// request at the end alone (`build_next_request`), so a later turn folds the
+/// items behind those and copies no earlier item again.
+#[derive(Default)]
+pub(super) struct FoldedInput {
+    messages: Vec<ChatMessage>,
+    items: usize,
+    started: bool,
+    /// The fold met no image: each turn hands its messages to the request
+    /// and keeps nothing; a turn folds from the start unless the request
+    /// came back (`take_back`).
+    lent: bool,
+}
+
+impl FoldedInput {
+    /// Takes back the request the last turn sent where nothing else holds it
+    /// any more: its messages are the fold of the items that turn saw, which
+    /// nothing changes behind the `Arc`, so the next turn folds the items
+    /// behind them alone. A request still held elsewhere is left to its
+    /// holder, and the next turn folds from the start.
+    pub(super) fn take_back(&mut self, request: Arc<ChatCompletionRequest>) {
+        if !self.lent {
+            return;
+        }
+        if let Some(request) = Arc::into_inner(request) {
+            self.messages = request.messages;
+            self.started = true;
+        }
+    }
+}
+
+/// [`responses_to_chat`] for a turn of the MCP tool loop. The MCP tools the
+/// loop offers join the request's function tools while that list is being
+/// built, so the request holds one list, wrapped once, and no iteration copies
+/// the schemas again; the list is present even when both are empty, as the
+/// loop has always sent it. The input is folded over what the turns before
+/// this one folded: the fold is a left fold over the input items, so the
+/// messages kept from the last turn are the fold of the items that turn saw,
+/// and this turn folds the items behind them alone. The request holds a
+/// copy of the kept messages; an image's text is shared between the two, so
+/// it is copied once a request, not once a turn. A plain text input converts
+/// as it always did: the loop turns it into items on its first build. A loop
+/// whose first fold holds no image keeps no copy, since a copy shares no
+/// other text: each turn hands the folded messages to its request and takes
+/// them back behind the turn ([`FoldedInput::take_back`]); a turn whose
+/// request did not come back folds from the start, as the whole conversion
+/// does.
+pub(super) fn responses_to_chat_in_tool_loop(
     req: &ResponsesRequest,
     mcp_chat_tools: &[Tool],
+    folded: &mut FoldedInput,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    responses_to_chat_with_tools(req, Some(mcp_chat_tools))
+    let ResponseInput::Items(items) = &req.input else {
+        return responses_to_chat_with_tools(req, Some(mcp_chat_tools));
+    };
+    if !folded.started || items.len() < folded.items {
+        folded.messages.clear();
+        folded.items = 0;
+        folded.started = true;
+        push_instructions(&mut folded.messages, req);
+    }
+    for item in items.iter().skip(folded.items) {
+        push_item(&mut folded.messages, item)?;
+        folded.items += 1;
+    }
+    if folded.lent || !folded.messages.iter().any(holds_image) {
+        folded.lent = true;
+        folded.started = false;
+        let messages = std::mem::take(&mut folded.messages);
+        return chat_request_over(req, messages, Some(mcp_chat_tools));
+    }
+    chat_request_over(req, folded.messages.clone(), Some(mcp_chat_tools))
+}
+
+/// Whether a folded message holds an image, the part whose text a copy of
+/// the message shares. An image part of a user message alone counts: a loop
+/// whose first fold holds another media part, or an image in a message of
+/// another role, lends its messages as a loop with no image does.
+fn holds_image(message: &ChatMessage) -> bool {
+    matches!(
+        message,
+        ChatMessage::User { content: MessageContent::Parts(parts), .. }
+            if parts.iter().any(|part| matches!(part, ContentPart::ImageUrl { .. }))
+    )
+}
+
+/// The system message of the request's instructions, where it has them.
+fn push_instructions(messages: &mut Vec<ChatMessage>, req: &ResponsesRequest) {
+    if let Some(instructions) = &req.instructions {
+        messages.push(ChatMessage::System {
+            content: MessageContent::Text(instructions.clone()),
+            name: None,
+            ext: Default::default(),
+        });
+    }
 }
 
 fn responses_to_chat_with_tools(
@@ -121,13 +219,7 @@ fn responses_to_chat_with_tools(
     let mut messages = Vec::new();
 
     // 1. Add system message if instructions provided
-    if let Some(instructions) = &req.instructions {
-        messages.push(ChatMessage::System {
-            content: MessageContent::Text(instructions.clone()),
-            name: None,
-            ext: Default::default(),
-        });
-    }
+    push_instructions(&mut messages, req);
 
     // 2. Convert input to chat messages
     match &req.input {
@@ -149,6 +241,16 @@ fn responses_to_chat_with_tools(
         }
     }
 
+    chat_request_over(req, messages, mcp_chat_tools)
+}
+
+/// The chat request over the folded messages of `req`: the tail both roads of
+/// the conversion share.
+fn chat_request_over(
+    req: &ResponsesRequest,
+    messages: Vec<ChatMessage>,
+    mcp_chat_tools: Option<&[Tool]>,
+) -> Result<ChatCompletionRequest, ConversionError> {
     // Ensure we have at least one message
     if messages.is_empty() {
         return Err(ConversionError::NoMessages);
@@ -156,7 +258,7 @@ fn responses_to_chat_with_tools(
 
     // 3. Extract function tools from ResponseTools; the tool loop's MCP tools
     // join them here, while the list is still being built (see
-    // `responses_to_chat_with_mcp_tools` and `chat_tools`).
+    // `responses_to_chat_in_tool_loop` and `chat_tools`).
     let (tools, tool_choice) = chat_tools(req, mcp_chat_tools);
 
     // 4. Build ChatCompletionRequest
@@ -191,6 +293,24 @@ fn push_item(
     item: &ResponseInputOutputItem,
 ) -> Result<(), ConversionError> {
     match item {
+        ResponseInputOutputItem::AdditionalTools { .. }
+        | ResponseInputOutputItem::ToolSearchCall { .. }
+        | ResponseInputOutputItem::ToolSearchOutput { .. }
+        | ResponseInputOutputItem::WebSearchCall { .. } => {}
+        ResponseInputOutputItem::AgentMessage {
+            author,
+            recipient,
+            content,
+            ..
+        } => {
+            let text = format_agent_message_text(author, recipient, content).map_err(|part| {
+                ConversionError::UnsupportedContentPart {
+                    part,
+                    why: "only plaintext \"input_text\" parts are carried in an agent_message",
+                }
+            })?;
+            push_role_message(messages, "user", MessageContent::Text(text))?;
+        }
         ResponseInputOutputItem::SimpleInputMessage { content, role, .. } => {
             let content = match content {
                 StringOrContentParts::String(s) => MessageContent::Text(s.clone()),
@@ -242,17 +362,29 @@ fn push_item(
             }
         }
         ResponseInputOutputItem::FunctionCallOutput {
-            call_id, output, ..
+            call_id,
+            name,
+            namespace,
+            output,
+            ..
         } => {
-            // Function call output - add as tool message
-            // Note: The function name is looked up from prev_outputs in Harmony path
-            // For Chat path, we just use the call_id
-            messages.push(tool_result(
-                call_id,
-                output
-                    .to_text_only()
-                    .map_err(ConversionError::UnsupportedToolOutput)?,
-            ));
+            if let Some(call_id) = call_id.as_deref().filter(|id| !id.is_empty()) {
+                // Function call output - add as tool message
+                // The Chat path uses the call_id alone
+                messages.push(tool_result(
+                    call_id,
+                    output
+                        .to_text_only()
+                        .map_err(ConversionError::UnsupportedToolOutput)?,
+                ));
+            } else {
+                let parts = lower_call_id_less_tool_output_parts(
+                    name.as_deref(),
+                    namespace.as_deref(),
+                    output.clone(),
+                );
+                push_role_message(messages, "user", response_parts_to_message_content(&parts)?)?;
+            }
         }
         // A hosted tool call of a stored turn replays as the
         // assistant's call and, once it ran, its result: the
@@ -333,6 +465,11 @@ fn push_item(
         ResponseInputOutputItem::LocalShellCall { .. }
         | ResponseInputOutputItem::LocalShellCallOutput { .. } => {
             return unsupported(None);
+        }
+        ResponseInputOutputItem::Program { .. } | ResponseInputOutputItem::ProgramOutput { .. } => {
+            return unsupported(Some(
+                "Programmatic tool calling item reached chat conversion",
+            ));
         }
     }
     Ok(())
@@ -428,6 +565,16 @@ fn chat_tools(
     (tools, tool_choice)
 }
 
+/// Only `include` asks for scores. `top_logprobs` sets the number of alternatives.
+/// This gateway's streamed events do not carry logprobs yet.
+fn wants_output_text_logprobs(req: &ResponsesRequest) -> bool {
+    !req.stream.unwrap_or(false)
+        && req
+            .include
+            .as_deref()
+            .is_some_and(|fields| fields.contains(&IncludeField::MessageOutputTextLogprobs))
+}
+
 /// The chat request of the converted messages and tools, with the sampling,
 /// streaming and reasoning fields the Responses request sets.
 fn chat_request(
@@ -438,6 +585,7 @@ fn chat_request(
     tool_choice: Option<ToolChoice>,
 ) -> ChatCompletionRequest {
     let is_streaming = req.stream.unwrap_or(false);
+    let logprobs = wants_output_text_logprobs(req);
     ChatCompletionRequest {
         messages,
         model,
@@ -466,7 +614,10 @@ fn chat_request(
             None
         },
         parallel_tool_calls: req.parallel_tool_calls,
-        top_logprobs: req.top_logprobs,
+        logprobs,
+        // MLX disables scoring at zero. An omitted count requests the sampled
+        // score and leaves the answer's list of alternatives empty.
+        top_logprobs: req.top_logprobs.filter(|&count| logprobs && count > 0),
         top_p: req.top_p,
         // The engine's stop list and the gateway's own trim of a matched
         // sequence both read the chat request's `stop`, on every turn.
@@ -691,15 +842,20 @@ fn merge_message_content(a: MessageContent, b: MessageContent) -> MessageContent
             a.push_str(&b);
             MessageContent::Text(a)
         }
-        (a, b) => MessageContent::Parts(
-            [a, b]
-                .into_iter()
-                .flat_map(|content| match content {
-                    MessageContent::Text(text) => vec![ContentPart::Text { text }],
-                    MessageContent::Parts(parts) => parts,
-                })
-                .collect(),
-        ),
+        // Add the parts of `b` to the list `a` already holds instead of
+        // building a new list from both: the parts held move only when the
+        // list grows, not at every merge of a turn of many items.
+        (a, b) => {
+            let mut parts = match a {
+                MessageContent::Text(text) => vec![ContentPart::Text { text }],
+                MessageContent::Parts(parts) => parts,
+            };
+            match b {
+                MessageContent::Text(text) => parts.push(ContentPart::Text { text }),
+                MessageContent::Parts(more) => parts.extend(more),
+            }
+            MessageContent::Parts(parts)
+        }
     }
 }
 
@@ -740,7 +896,7 @@ fn role_to_chat_message(role: &str, content: MessageContent) -> ChatMessage {
 /// Map TextConfig from Responses API to ResponseFormat for Chat API
 ///
 /// Converts the structured output configuration from the Responses API format
-/// to the Chat API format for non-Harmony models.
+/// to the Chat API format.
 fn map_text_to_response_format(text: Option<&TextConfig>) -> Option<ResponseFormat> {
     let text_config = text?;
     let format = text_config.format.as_ref()?;
@@ -775,6 +931,7 @@ fn map_text_to_response_format(text: Option<&TextConfig>) -> Option<ResponseForm
 pub(crate) fn chat_to_responses(
     chat_resp: &ChatCompletionResponse,
     original_req: &ResponsesRequest,
+    effective_tools: Option<&[ResponseTool]>,
     response_id_override: Option<String>,
 ) -> Result<ResponsesResponse, String> {
     // Extract the first choice (responses API doesn't support n>1)
@@ -787,7 +944,7 @@ pub(crate) fn chat_to_responses(
     // order), so items replayed in emitted order rebuild the same turn.
     let mut output: Vec<ResponseOutputItem> = Vec::new();
     output.extend(reasoning_output_item(choice, original_req));
-    output.extend(message_output_item(choice));
+    output.extend(message_output_item(choice, original_req, &chat_resp.id)?);
     // The cut-call read comes before the calls become items: a custom tool's
     // item carries no status.
     let cut = cut_call(
@@ -799,7 +956,7 @@ pub(crate) fn chat_to_responses(
             .flatten()
             .map(|call| call.function.arguments.as_deref().unwrap_or_default()),
     );
-    push_tool_call_output_items(&mut output, choice, original_req);
+    push_tool_call_output_items(&mut output, choice, effective_tools);
 
     let (status, incomplete_details) = response_status(choice.finish_reason.as_deref(), cut);
     let usage = chat_resp.usage.as_ref().map(responses_usage);
@@ -824,6 +981,8 @@ pub(crate) fn chat_to_responses(
 
 /// The assistant's reasoning as the turn's first output item, when it
 /// reasoned: with the opaque encrypted copy when the request asked for it.
+/// Text or a call after it closed it; a generation that failed before
+/// either leaves it in progress, as the streamed turn does.
 fn reasoning_output_item(
     choice: &ChatChoice,
     original_req: &ResponsesRequest,
@@ -836,7 +995,11 @@ fn reasoning_output_item(
     let content = vec![ReasoningText {
         text: reasoning.clone(),
     }];
-    let status = Some("completed".to_string());
+    let message = &choice.message;
+    let followed = message.content.as_deref().is_some_and(|c| !c.is_empty())
+        || message.tool_calls.as_deref().is_some_and(|c| !c.is_empty());
+    let open = matches!(choice.finish_reason.as_deref(), Some("failed" | "error")) && !followed;
+    let status = Some(if open { "in_progress" } else { "completed" }.to_string());
     let include_encrypted = original_req
         .include
         .as_deref()
@@ -856,18 +1019,42 @@ fn reasoning_output_item(
 
 /// The assistant's text as a message item, when it said any; a generation
 /// that failed leaves the message in progress.
-fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
-    let content = choice.message.content.as_ref()?;
-    if content.is_empty() {
-        return None;
-    }
-    Some(ResponseOutputItem::Message {
+fn message_output_item(
+    choice: &ChatChoice,
+    request: &ResponsesRequest,
+    request_id: &str,
+) -> Result<Option<ResponseOutputItem>, String> {
+    let Some(content) = choice
+        .message
+        .content
+        .as_ref()
+        .filter(|text| !text.is_empty())
+    else {
+        return Ok(None);
+    };
+    let requested = wants_output_text_logprobs(request);
+    let logprobs = match choice.logprobs.as_ref() {
+        Some(ChatLogProbs::Detailed {
+            content: Some(rows),
+            ..
+        }) if requested && scores_cover_text(rows, content) => {
+            let entries = serde_json::to_value(rows)
+                .map_err(|error| format!("Failed to serialize output text logprobs: {error}"))?;
+            Some(ChatLogProbs::Raw(entries))
+        }
+        _ if requested => {
+            debug!(request_id, "Withheld requested output text logprobs");
+            None
+        }
+        _ => None,
+    };
+    Ok(Some(ResponseOutputItem::Message {
         id: OutputItemKind::Message.new_id(),
         role: "assistant".to_string(),
         content: vec![ResponseContentPart::OutputText {
             text: content.clone(),
             annotations: vec![],
-            logprobs: choice.logprobs.clone(),
+            logprobs,
         }],
         status: if matches!(choice.finish_reason.as_deref(), Some("failed" | "error")) {
             "in_progress"
@@ -876,7 +1063,799 @@ fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
         }
         .to_string(),
         phase: None,
+    }))
+}
+
+fn scores_cover_text(rows: &[ChatLogProbsContent], text: &str) -> bool {
+    let mut remaining = text.as_bytes();
+    for row in rows {
+        let Some(bytes) = row.bytes.as_deref().filter(|bytes| !bytes.is_empty()) else {
+            return false;
+        };
+        let Some(rest) = remaining.strip_prefix(bytes) else {
+            return false;
+        };
+        if row.top_logprobs.iter().any(|entry| entry.bytes.is_none()) {
+            return false;
+        }
+        remaining = rest;
+    }
+    remaining.is_empty()
+}
+
+impl ResponseProcessor {
+    /// Each generated ID needs one finite sample in order, even when hidden.
+    /// Whole visible tokens must spell the answer, with alternatives decoded at the same positions.
+    pub(in super::super) async fn output_text_logprobs(
+        request_id: &str,
+        events: &Events<'_>,
+        ids: &[u32],
+        scores: ProtoOutputLogProbs<'_>,
+        tokenizer: &Arc<dyn TokenizerTrait>,
+        skip_special_tokens: bool,
+        request: &ChatResponseSpec,
+    ) -> Result<Option<ChatLogProbs>, String> {
+        if !request.logprobs {
+            return Ok(None);
+        }
+        let layout = SCORE_LAYOUT.with(Cell::get);
+        let Some(alternatives_at) = checked_alternative_limits(
+            request_id,
+            scores,
+            ids,
+            requested_alternatives(request.top_logprobs),
+            layout,
+        ) else {
+            return Ok(None);
+        };
+        let spans = answer_spans(events);
+        let Some(last) = spans.last() else {
+            debug!(request_id, "No answer spans to score");
+            return Ok(None);
+        };
+        let source = events.text();
+        let Some((text, mut ends, windows)) =
+            token_boundaries(ids, tokenizer, skip_special_tokens, &source, last.end).await?
+        else {
+            debug!(request_id, "Scores cannot follow the tokenizer's decoder");
+            return Ok(None);
+        };
+        if !text
+            .get(..last.end)
+            .is_some_and(|prefix| source.starts_with(prefix))
+        {
+            debug!(
+                request_id,
+                "Scoring decoder did not reproduce the parsed text"
+            );
+            return Ok(None);
+        }
+        let decoder = ScoreDecoder {
+            windows,
+            tokenizer: tokenizer.as_ref(),
+            skip_special_tokens,
+            chain: decoder_chain(tokenizer.as_ref()).ok().flatten(),
+        };
+        let Some(positions) = visible_positions(ids, &text, &mut ends, &spans, &decoder).await?
+        else {
+            debug!(
+                request_id,
+                "Scored tokens did not align with the answer spans"
+            );
+            return Ok(None);
+        };
+        let mut rows = Vec::with_capacity(positions.len());
+        let mut first_invalid = None;
+        let mut ranked = Vec::new();
+        let incomplete = in_chunks(positions.len(), |chunk| {
+            for &index in &positions[chunk] {
+                let Some(score) = scores.position(index) else {
+                    return Ok::<_, String>(true);
+                };
+                let bytes = &text.as_bytes()[ends[index]..ends[index + 1]];
+                let token = String::from_utf8_lossy(bytes).into_owned();
+                let candidates = ranked_alternatives(
+                    &mut ranked,
+                    score.top_logprobs.iter(),
+                    alternatives_at(index),
+                );
+                let mut top_logprobs = Vec::with_capacity(candidates.len());
+                for &(id, logprob) in candidates {
+                    let (token, bytes) = if id == score.token_id {
+                        (token.clone(), bytes.to_vec())
+                    } else {
+                        let bytes = match decoder.alternative_bytes(index, id, &text, ends[index]) {
+                            Ok(bytes) => bytes,
+                            Err(_) => {
+                                first_invalid.get_or_insert(id);
+                                continue;
+                            }
+                        };
+                        (String::from_utf8_lossy(&bytes).into_owned(), bytes)
+                    };
+                    top_logprobs.push(TopLogProb {
+                        token,
+                        logprob,
+                        bytes: Some(bytes),
+                    });
+                }
+                rows.push(ChatLogProbsContent {
+                    token,
+                    logprob: score.logprob,
+                    bytes: Some(bytes.to_vec()),
+                    top_logprobs,
+                });
+            }
+            Ok(false)
+        })
+        .await?;
+        if let Some(token_id) = first_invalid {
+            warn!(
+                request_id,
+                token_id, "Skipped undecodable logprob alternative"
+            );
+        }
+        Ok((!incomplete).then_some(ChatLogProbs::Detailed {
+            content: Some(rows),
+            refusal: None,
+        }))
+    }
+}
+
+fn ranked_alternatives(
+    ranked: &mut Vec<(u32, f32)>,
+    entries: impl Iterator<Item = (u32, f32)>,
+    limit: usize,
+) -> &[(u32, f32)] {
+    ranked.clear();
+    ranked.extend(entries.take(limit).filter(|(_, p)| p.is_finite()));
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked
+}
+
+// A missing row shifts every later position. Within a complete set of rows,
+// unpaired candidate IDs and values invalidate just their own row.
+fn checked_alternative_limits(
+    request_id: &str,
+    scores: ProtoOutputLogProbs<'_>,
+    ids: &[u32],
+    requested: usize,
+    layout: RankLayout,
+) -> Option<impl Fn(usize) -> usize> {
+    let mut unpaired = HashSet::new();
+    macro_rules! columns {
+        ($rows:ident) => {{
+            let ranked = &$rows.top_logprobs;
+            if requested > 0 && ranked.len() == ids.len() {
+                for (index, row) in ranked.iter().enumerate() {
+                    if row.values.len() != row.token_ids.len() {
+                        unpaired.insert(index);
+                    }
+                }
+            }
+            (
+                $rows.token_ids.len(),
+                $rows.token_logprobs.len(),
+                ranked.len(),
+            )
+        }};
+    }
+    let (sampled_ids, sampled_scores, ranked_rows) = match scores {
+        ProtoOutputLogProbs::Sglang(rows) => columns!(rows),
+        ProtoOutputLogProbs::Vllm(rows) => columns!(rows),
+        ProtoOutputLogProbs::Mlx(rows) => columns!(rows),
+        ProtoOutputLogProbs::TokenSpeed(rows) => columns!(rows),
+        ProtoOutputLogProbs::Trtllm(rows) => (rows.len(), rows.len(), rows.len()),
+    };
+    if sampled_ids != ids.len()
+        || sampled_scores != ids.len()
+        || !scores
+            .positions()
+            .map(|row| row.token_id)
+            .eq(ids.iter().copied())
+    {
+        warn!(
+            request_id,
+            generated = ids.len(),
+            sampled_ids,
+            sampled_scores,
+            "Engine logprobs do not match the generated tokens"
+        );
+        return None;
+    }
+    if let Some(index) = scores.positions().position(|row| !row.logprob.is_finite()) {
+        warn!(
+            request_id,
+            index, "Engine returned a non-finite sampled logprob"
+        );
+        return None;
+    }
+    let shifted = ranked_rows != ids.len();
+    if requested > 0 && ranked_rows > 0 && (shifted || !unpaired.is_empty()) {
+        warn!(
+            request_id,
+            sampled_ids,
+            ranked_rows,
+            unpaired = unpaired.len(),
+            "Skipped misaligned logprob alternatives"
+        );
+    }
+    let legacy = layout == RankLayout::LegacyVllm;
+    if requested > 0 && ranked_rows > 0 && legacy {
+        warn!(
+            request_id,
+            "Skipped logprob alternatives from a vLLM servicer without ranked output rows"
+        );
+    }
+    Some(move |index| {
+        if legacy || shifted || unpaired.contains(&index) {
+            0
+        } else {
+            requested
+        }
     })
+}
+
+/// `Err` for a Hugging Face decoder the scores cannot follow.
+fn decoder_chain(mut tokenizer: &dyn TokenizerTrait) -> Result<Option<DecoderChain<'_>>, ()> {
+    while let Some(cached) = tokenizer.as_any().downcast_ref::<CachedTokenizer>() {
+        tokenizer = cached.inner().as_ref();
+    }
+    let Some(hf) = tokenizer.as_any().downcast_ref::<HuggingFaceTokenizer>() else {
+        return Ok(None);
+    };
+    let pipeline = hf.tokenizers_pipeline();
+    match DecoderChain::new(pipeline) {
+        None if pipeline.get_decoder().is_some() => Err(()),
+        chain => Ok(chain),
+    }
+}
+
+#[derive(Default)]
+struct DecoderWindows {
+    context: Vec<u32>,
+    ranges: Vec<Range<usize>>,
+    skipped: HashSet<u32>,
+    flushed_at: Option<usize>,
+}
+
+impl DecoderWindows {
+    /// Windows that share a start cover one stretch of the stream: each
+    /// begins where the chain allows within its stretch.
+    fn shorten(&mut self, chain: &DecoderChain<'_>) {
+        let mut index = 0;
+        while index < self.ranges.len() {
+            let start = self.ranges[index].start;
+            let count = self.ranges[index..]
+                .iter()
+                .take_while(|range| !range.is_empty() && range.start == start)
+                .count();
+            let stretch = &mut self.ranges[index..index + count];
+            index += count.max(1);
+            let Some(end) = stretch.last().map(|range| range.end) else {
+                continue;
+            };
+            if end == start + 1 {
+                continue;
+            }
+            let starts = chain.window_starts(&self.context[start..end]);
+            for range in stretch {
+                if let Some(from) = starts[range.end - 1 - start] {
+                    range.start = range.start.max(start + from);
+                }
+            }
+        }
+    }
+}
+
+/// The bytes of `text[..at]` that begin a character `at` cuts.
+fn pending_at(text: &str, at: usize) -> &[u8] {
+    let mut start = at;
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    &text.as_bytes()[start..at]
+}
+
+enum RawSplit {
+    Lengths(Vec<usize>),
+    CutToken,
+}
+
+/// Samples and alternatives use the same byte boundaries and decoder context.
+struct ScoreDecoder<'a> {
+    windows: DecoderWindows,
+    tokenizer: &'a dyn TokenizerTrait,
+    skip_special_tokens: bool,
+    chain: Option<DecoderChain<'a>>,
+}
+
+impl ScoreDecoder<'_> {
+    fn window(&self, index: usize) -> &[u32] {
+        self.windows
+            .ranges
+            .get(index)
+            .map_or(&[][..], |range| &self.windows.context[range.clone()])
+    }
+
+    fn decode_at(
+        &self,
+        index: usize,
+        id: u32,
+        skip: bool,
+        pending: &[u8],
+    ) -> anyhow::Result<Vec<u8>> {
+        let window = self.window(index);
+        if window.is_empty() {
+            return self.tokenizer.decode(&[id], skip).map(String::into_bytes);
+        }
+        // A rewrite can cross the emitted prefix. Keep the unfinished character
+        // in the window, but never replay the completed bytes ahead of it.
+        let held = self
+            .chain
+            .as_ref()
+            .map_or(0, |chain| chain.pending_tokens(pending, id));
+        let mut prefix_index = window.len().saturating_sub(held);
+        let mut prefix = self.tokenizer.decode(&window[..prefix_index], skip)?;
+        let mut ids = window.to_vec();
+        let text =
+            match self
+                .tokenizer
+                .decode_step(id, &mut ids, &mut prefix, &mut prefix_index, skip)?
+            {
+                Some(text) => text,
+                None => self
+                    .tokenizer
+                    .finish_decode(&mut ids, &mut prefix, &mut prefix_index, skip)?
+                    .into_text(),
+            };
+        // A later rewrite can leave the first character intact. Only that
+        // complete character proves the pending bytes still belong to earlier IDs.
+        let mut bytes = text.into_bytes();
+        if let Some(rest) = bytes.strip_prefix(pending).filter(|_| !pending.is_empty()) {
+            let continuation = rest.iter().take_while(|&&b| b & 0xc0 == 0x80).count();
+            if self
+                .chain
+                .as_ref()
+                .and_then(|chain| chain.raw_bytes(id, false))
+                .is_some_and(|raw| raw.starts_with(&rest[..continuation]))
+            {
+                bytes.drain(..pending.len());
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn sampled_raw(&self, index: usize, id: u32) -> Option<(Vec<u8>, bool)> {
+        if self.windows.skipped.contains(&id) {
+            return Some((Vec::new(), true));
+        }
+        if let Some(bytes) = self.tokenizer.token_bytes(id) {
+            return Some((bytes, true));
+        }
+        let chain = self.chain.as_ref()?;
+        Some((chain.raw_bytes(id, self.window(index).is_empty())?, false))
+    }
+
+    /// A held release can split inside a character only when all the pieces agree.
+    fn raw_split(&self, start: usize, ids: &[u32], release: &str) -> Option<RawSplit> {
+        let mut raw = Vec::with_capacity(release.len());
+        let mut exact = true;
+        let mut lengths = Vec::with_capacity(ids.len());
+        for (index, &id) in (start..).zip(ids) {
+            let (bytes, own) = self.sampled_raw(index, id)?;
+            exact &= own;
+            raw.extend_from_slice(&bytes);
+            lengths.push(bytes.len());
+        }
+        let kept = if exact {
+            0..raw.len()
+        } else {
+            let chain = self.chain.as_ref()?;
+            if self.windows.flushed_at == Some(start + ids.len())
+                && chain.end_cuts_token(&raw, &lengths)
+            {
+                return Some(RawSplit::CutToken);
+            }
+            let unskipped = |id: &u32| !self.windows.skipped.contains(id);
+            let window = self.window(start).iter().copied().filter(unskipped);
+            let ids = ids.iter().copied().filter(unskipped);
+            chain.preserved_range(window, ids, &[], &raw)?
+        };
+        if raw[kept.clone()] != *release.as_bytes() {
+            return None;
+        }
+        let mut offset = 0;
+        for length in &mut lengths {
+            let end = offset + *length;
+            *length = end.min(kept.end).saturating_sub(offset.max(kept.start));
+            offset = end;
+        }
+        Some(RawSplit::Lengths(lengths))
+    }
+
+    fn preserved_bytes(
+        &self,
+        index: usize,
+        id: u32,
+        pending: &[u8],
+        mut raw: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        let window = self.window(index).iter().copied();
+        let kept = self
+            .chain
+            .as_ref()?
+            .preserved_range(window, [id], pending, &raw)?;
+        raw.truncate(kept.end);
+        raw.drain(..kept.start);
+        Some(raw)
+    }
+
+    /// Once a score ends inside a character, the following pieces must
+    /// supply its actual continuation bytes before any later rewrite.
+    fn held_bytes(
+        &self,
+        index: usize,
+        id: u32,
+        pending: &[u8],
+        rest: &[u8],
+        ends: bool,
+    ) -> Result<Vec<u8>, String> {
+        if let Some((raw, exact)) = self.sampled_raw(index, id) {
+            let shifted = raw
+                .iter()
+                .zip(rest)
+                .take_while(|&(_, &byte)| byte & 0xc0 == 0x80)
+                .any(|(sampled, emitted)| sampled != emitted);
+            if exact || shifted {
+                return Ok(raw);
+            }
+            if let Some(kept) = self.preserved_bytes(index, id, pending, raw) {
+                return Ok(kept);
+            }
+        }
+        if ends {
+            return Ok(rest.to_vec());
+        }
+        self.decode_at(index, id, self.skip_special_tokens, pending)
+            .map_err(|error| format!("Failed to decode scored token {id}: {error}"))
+    }
+
+    /// What the alternative `id` writes at `index`, after `text[..at]`: its
+    /// raw bytes where no later stage changes them, else the decoder's text.
+    fn alternative_bytes(
+        &self,
+        index: usize,
+        id: u32,
+        text: &str,
+        at: usize,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = self.tokenizer.token_bytes(id) {
+            return Ok(bytes);
+        }
+        let window = self.window(index);
+        let pending = pending_at(text, at);
+        let raw = self
+            .chain
+            .as_ref()
+            .and_then(|chain| chain.raw_bytes(id, window.is_empty()));
+        if let Some(bytes) = raw.and_then(|raw| self.preserved_bytes(index, id, pending, raw)) {
+            return Ok(bytes);
+        }
+        let decode = |skip| {
+            self.decode_at(index, id, skip, pending)
+                .map_err(|error| format!("Failed to decode alternative token {id}: {error}"))
+        };
+        let skip = self.skip_special_tokens;
+        let bytes = decode(skip)?;
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+        if self.tokenizer.id_to_token(id).is_none() {
+            return Err(format!("Unknown alternative token {id}"));
+        }
+        let skipped = skip
+            && self
+                .tokenizer
+                .decode(&[id], true)
+                .map_err(|error| error.to_string())?
+                .is_empty();
+        Ok(if skipped { decode(false)? } else { Vec::new() })
+    }
+}
+
+fn answer_spans(events: &Events<'_>) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut offset = 0_usize;
+    let mut refused_end = 0_usize;
+    for event in events {
+        let (part, visible) = match event {
+            Event::Content(part) | Event::Malformed { text: part, .. } => (part, true),
+            Event::Dropped { text, why } => {
+                offset += text.text.len();
+                if *why == DropReason::MalformedCall {
+                    refused_end = offset;
+                }
+                continue;
+            }
+            Event::Reasoning(part)
+            | Event::ToolCallStart { source: part, .. }
+            | Event::ToolCallArguments { source: part, .. }
+            | Event::ToolCallEnd { source: part, .. } => (part, false),
+            Event::ReasoningStart | Event::ReasoningEnd | Event::Finish { .. } => continue,
+        };
+        // A refused call released at the end repeats bytes already counted as dropped.
+        if visible && part.tokens.is_none() {
+            let Some(start) = refused_end.checked_sub(part.text.len()) else {
+                return Vec::new();
+            };
+            offset = start;
+        }
+        let end = offset + part.text.len();
+        if visible && end > offset {
+            match spans.last_mut() {
+                Some(previous) if previous.end == offset => previous.end = end,
+                _ => spans.push(offset..end),
+            }
+        }
+        offset = end;
+    }
+    spans
+}
+
+/// The stop decoder can release several tokens at once or just the prefix of one.
+/// Exact ranks can be checked against the parser text without replaying the decoder.
+async fn token_boundaries<'a>(
+    ids: &[u32],
+    tokenizer: &Arc<dyn TokenizerTrait>,
+    skip_special_tokens: bool,
+    source: &'a str,
+    last_byte: usize,
+) -> Result<Option<(Cow<'a, str>, Vec<usize>, DecoderWindows)>, String> {
+    use std::panic::resume_unwind;
+
+    use tokio_util::task::AbortOnDropHandle;
+
+    let mut ends = Vec::with_capacity(ids.len() + 1);
+    ends.push(0);
+    let mut end = 0;
+    in_chunks(ids.len(), |chunk| {
+        for &id in &ids[chunk] {
+            let Some(bytes) = tokenizer.token_bytes(id) else {
+                return Ok::<_, String>(true);
+            };
+            if !source.as_bytes()[end..].starts_with(&bytes) {
+                return Ok(true);
+            }
+            end += bytes.len();
+            ends.push(end);
+            if end >= last_byte {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await?;
+    if end >= last_byte {
+        return Ok(Some((
+            Cow::Borrowed(source),
+            ends,
+            DecoderWindows::default(),
+        )));
+    }
+    // Inspecting the chain can build a deferred tokenizer model.
+    ends.truncate(1);
+    let ids = ids.to_vec();
+    let tokenizer = Arc::clone(tokenizer);
+    let task = tokio::task::spawn_blocking(move || {
+        let Ok(chain) = decoder_chain(tokenizer.as_ref()) else {
+            return Ok(None);
+        };
+        let (text, ends, mut windows) = replay_boundaries(
+            &ids,
+            tokenizer.as_ref(),
+            skip_special_tokens,
+            last_byte,
+            chain.as_ref(),
+            ends,
+        )?;
+        if let Some(chain) = chain {
+            windows.shorten(&chain);
+        }
+        Ok::<_, String>(Some((text, ends, windows)))
+    });
+    let boundaries =
+        AbortOnDropHandle::new(task)
+            .await
+            .map_err(|error| match error.try_into_panic() {
+                Ok(payload) => resume_unwind(payload),
+                Err(error) => format!("Failed to prepare logprob decoder windows: {error}"),
+            })??;
+    Ok(boundaries.map(|(text, ends, windows)| (Cow::Owned(text), ends, windows)))
+}
+
+fn replay_boundaries(
+    ids: &[u32],
+    tokenizer: &dyn TokenizerTrait,
+    skip: bool,
+    last_byte: usize,
+    chain: Option<&DecoderChain<'_>>,
+    mut ends: Vec<usize>,
+) -> Result<(String, Vec<usize>, DecoderWindows), String> {
+    let mut text = String::with_capacity(last_byte);
+    let mut windows = DecoderWindows::default();
+    let mut start = 0;
+    let mut retained = Vec::new();
+    let mut prefix = String::new();
+    let mut prefix_index = 0;
+    let mut incremental = tokenizer.incremental_decoder(skip);
+    for (index, &id) in ids.iter().enumerate() {
+        if start < windows.context.len() {
+            windows.ranges.resize(index, 0..0);
+            windows.ranges.push(start..windows.context.len());
+        }
+        if windows.skipped.contains(&id) {
+            ends.push(text.len());
+            continue;
+        }
+        let step = match &mut incremental {
+            Some(decoder) => decoder
+                .step_into(id, &mut text)
+                .map(|appended| AppendedStep {
+                    appended,
+                    prefix_mismatch: false,
+                }),
+            // A skipped render keeps the decoder's state only when the window
+            // already ends in U+FFFD, as it does after a piece that holds.
+            None if retained.len() > prefix_index
+                && chain.is_some_and(|c| {
+                    retained
+                        .last()
+                        .is_some_and(|&last| c.holds_after_prefix(last))
+                        && c.holds_after_prefix(id)
+                }) =>
+            {
+                retained.push(id);
+                Ok(AppendedStep::default())
+            }
+            None => tokenizer.decode_step_into(
+                id,
+                &mut retained,
+                &mut prefix,
+                &mut prefix_index,
+                skip,
+                false,
+                &mut text,
+            ),
+        }
+        .map_err(|error| format!("Failed to decode scored token {id}: {error}"))?;
+        ends.push(text.len());
+        if text.len() >= last_byte {
+            return Ok((text, ends, windows));
+        }
+        if retained.is_empty() {
+            if !step.appended
+                && skip
+                && tokenizer
+                    .decode(&[id], true)
+                    .is_ok_and(|piece| piece.is_empty())
+            {
+                windows.skipped.insert(id);
+            }
+            continue;
+        }
+        if step.appended || step.prefix_mismatch {
+            // A rewrite can drain the window even when its remainder is empty.
+            start = windows.context.len();
+            windows.context.extend(
+                retained
+                    .iter()
+                    .copied()
+                    .filter(|id| !windows.skipped.contains(id)),
+            );
+            continue;
+        }
+        // An empty first WordPiece or Metaspace token still takes a position.
+        // A skipped special leaves even a fresh window empty.
+        let mut single = Vec::new();
+        let step = tokenizer.decode_step(id, &mut single, &mut String::new(), &mut 0, skip);
+        if matches!(step, Ok(None)) && single.is_empty() {
+            windows.skipped.insert(id);
+        } else {
+            windows.context.push(id);
+        }
+    }
+    let finish = match incremental {
+        Some(mut decoder) => decoder.finish_into(&mut text).map(|_| ()),
+        None => tokenizer
+            .finish_unseeded_decode(&mut retained, &mut prefix, &mut prefix_index, skip)
+            .map(|tail| text.push_str(&tail.into_text())),
+    };
+    finish.map_err(|error| format!("Failed to finish decoding scored tokens: {error}"))?;
+    windows.flushed_at = Some(ids.len());
+    if let Some(end) = ends.last_mut() {
+        *end = text.len();
+    }
+    Ok((text, ends, windows))
+}
+
+/// One emission can finish several tokens, or only a prefix of one at the
+/// end of input. Split it in token-sized steps so even a long hold yields.
+async fn visible_positions(
+    ids: &[u32],
+    text: &str,
+    ends: &mut [usize],
+    spans: &[Range<usize>],
+    decoder: &ScoreDecoder<'_>,
+) -> Result<Option<Vec<usize>>, String> {
+    let mut visible = spans.iter().peekable();
+    let mut positions = Vec::new();
+    let mut group_end = 0;
+    let mut byte_end = 0;
+    let mut split = false;
+    let mut raw_lengths = None;
+    let incomplete = in_chunks(ends.len() - 1, |chunk| {
+        for index in chunk {
+            let start = ends[index];
+            while visible.next_if(|span| span.end <= start).is_some() {}
+            let Some(span) = visible.peek() else {
+                break;
+            };
+            if index == group_end {
+                let Some(held) = ends[index + 1..].iter().position(|&end| end > start) else {
+                    return Ok::<_, String>(true);
+                };
+                group_end = index + held + 1;
+                byte_end = ends[group_end];
+                split = byte_end > span.start
+                    && (held > 0
+                        || group_end == ends.len() - 1
+                        || text
+                            .get(start..byte_end)
+                            .is_some_and(|part| part.contains(char::REPLACEMENT_CHARACTER)));
+                let raw = split
+                    .then(|| text.get(start..byte_end))
+                    .flatten()
+                    .and_then(|release| decoder.raw_split(index, &ids[index..group_end], release));
+                raw_lengths = match raw {
+                    Some(RawSplit::Lengths(lengths)) => Some(lengths.into_iter()),
+                    Some(RawSplit::CutToken) => return Ok(true),
+                    None => None,
+                };
+            }
+            if split {
+                let mut end = start;
+                if let Some(length) = raw_lengths.as_mut().and_then(Iterator::next) {
+                    end += length;
+                } else if start < byte_end {
+                    let rest = &text.as_bytes()[start..byte_end];
+                    let ends_release = index + 1 == group_end;
+                    let pending = pending_at(text, start);
+                    let bytes =
+                        decoder.held_bytes(index, ids[index], pending, rest, ends_release)?;
+                    if !rest.starts_with(&bytes) {
+                        return Ok(true);
+                    }
+                    end += bytes.len();
+                }
+                if index + 1 == group_end && end != byte_end {
+                    return Ok(true);
+                }
+                ends[index + 1] = end;
+            }
+            let end = ends[index + 1];
+            if start == end || end <= span.start {
+                continue;
+            }
+            if start < span.start || end > span.end {
+                return Ok(true);
+            }
+            positions.push(index);
+        }
+        Ok(false)
+    })
+    .await?;
+    Ok((!incomplete).then_some(positions))
 }
 
 /// The assistant's tool calls as output items, in their order; a call to a
@@ -884,15 +1863,15 @@ fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
 fn push_tool_call_output_items(
     output: &mut Vec<ResponseOutputItem>,
     choice: &ChatChoice,
-    original_req: &ResponsesRequest,
+    effective_tools: Option<&[ResponseTool]>,
 ) {
     let Some(tool_calls) = &choice.message.tool_calls else {
         return;
     };
-    let custom_names = custom_tool_names(original_req.tools.as_deref());
+    let custom_names = custom_tool_names(effective_tools);
     for tool_call in tool_calls {
         let (name, namespace) =
-            resolve_function_identity(original_req.tools.as_deref(), &tool_call.function.name);
+            resolve_function_identity(effective_tools, &tool_call.function.name);
         if custom_names.contains(&tool_call.function.name) {
             output.push(ResponseOutputItem::CustomToolCall {
                 call_id: tool_call.id.clone(),
@@ -928,1260 +1907,5 @@ pub(super) fn responses_usage(usage: &Usage) -> ResponsesUsage {
 }
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::{
-        chat::ChatCompletionMessage,
-        common::{StreamOptions, StringOrArray},
-        responses::ReasoningEffort,
-    };
-
-    use super::*;
-    use crate::routers::grpc::common::responses::utils::{
-        assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
-    };
-
-    #[test]
-    fn chat_to_responses_serializes_responses_api_usage() {
-        let chat_response = ChatCompletionResponse::builder("chatcmpl_test", "test-model")
-            .choices(vec![ChatChoice {
-                index: 0,
-                message: ChatCompletionMessage {
-                    role: "assistant".to_string(),
-                    content: Some("done".to_string()),
-                    refusal: None,
-                    annotations: Vec::new(),
-                    tool_calls: None,
-                    reasoning_content: None,
-                },
-                logprobs: None,
-                finish_reason: Some("stop".to_string()),
-                matched_stop: None,
-                hidden_states: None,
-            }])
-            .usage(responses_api_test_usage())
-            .build();
-
-        let response = chat_to_responses(
-            &chat_response,
-            &ResponsesRequest::default(),
-            Some("resp_test".to_string()),
-        )
-        .expect("chat response should convert");
-        let wire = serde_json::to_value(response).expect("response should serialize");
-        assert_responses_api_usage(&wire);
-    }
-
-    /// The public API returns these fields on every Response object (the
-    /// schema marks `error`, `instructions`, `top_p` and both usage detail
-    /// blocks required); a plain chat completion without reasoning or cache
-    /// hits must still produce all of them.
-    #[test]
-    fn chat_to_responses_carries_the_always_present_fields() {
-        let chat_response = ChatCompletionResponse::builder("chatcmpl_plain", "test-model")
-            .choices(vec![ChatChoice {
-                index: 0,
-                message: ChatCompletionMessage {
-                    role: "assistant".to_string(),
-                    content: Some("done".to_string()),
-                    refusal: None,
-                    annotations: Vec::new(),
-                    tool_calls: None,
-                    reasoning_content: None,
-                },
-                logprobs: None,
-                finish_reason: Some("stop".to_string()),
-                matched_stop: None,
-                hidden_states: None,
-            }])
-            .usage(Usage::from_counts(5, 3))
-            .build();
-
-        let response = chat_to_responses(
-            &chat_response,
-            &ResponsesRequest::default(),
-            Some("resp_plain".to_string()),
-        )
-        .expect("chat response should convert");
-        let wire = serde_json::to_value(response).expect("response should serialize");
-        let body = wire.as_object().expect("object");
-
-        for key in [
-            "error",
-            "instructions",
-            "incomplete_details",
-            "previous_response_id",
-            "user",
-            "safety_identifier",
-            "prompt_cache_key",
-            "prompt_cache_retention",
-            "max_tool_calls",
-        ] {
-            assert_eq!(
-                body.get(key),
-                Some(&serde_json::Value::Null),
-                "{key} must be present and null"
-            );
-        }
-        assert_eq!(body["top_p"], serde_json::json!(1.0));
-        assert_eq!(body["truncation"], "disabled");
-        assert_eq!(body["service_tier"], "default");
-        assert_eq!(body["top_logprobs"], 0);
-        assert_eq!(body["background"], false);
-        assert_eq!(body["frequency_penalty"], serde_json::json!(0.0));
-        assert_eq!(body["presence_penalty"], serde_json::json!(0.0));
-        assert_eq!(
-            body["reasoning"],
-            serde_json::json!({"effort": null, "summary": null})
-        );
-        assert_eq!(
-            body["text"],
-            serde_json::json!({"format": {"type": "text"}, "verbosity": "medium"})
-        );
-        assert!(
-            body["completed_at"].is_i64(),
-            "completed responses are stamped"
-        );
-        assert_eq!(
-            body["usage"]["input_tokens_details"],
-            serde_json::json!({"cached_tokens": 0})
-        );
-        assert_eq!(
-            body["usage"]["output_tokens_details"],
-            serde_json::json!({"reasoning_tokens": 0})
-        );
-    }
-
-    /// The assistant's reasoning is the turn's first output item, ahead of
-    /// its message, and carries the opaque encrypted copy only when the
-    /// request asked for it.
-    #[test]
-    fn a_reasoning_turn_leads_the_output_and_carries_its_encrypted_copy_only_when_asked() {
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","content":"done",
-                "reasoning_content":"because"},"finish_reason":"stop"}]
-        }))
-        .unwrap();
-
-        let plain = serde_json::to_value(
-            chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(plain["output"][0]["type"], "reasoning");
-        assert!(
-            plain["output"][0]["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("rs_")),
-            "{plain}"
-        );
-        assert_eq!(plain["output"][0]["content"][0]["text"], "because");
-        assert!(
-            plain["output"][0]["encrypted_content"].is_null(),
-            "the encrypted copy comes only when asked for"
-        );
-        assert_eq!(plain["output"][1]["type"], "message");
-        assert_eq!(plain["output"][1]["content"][0]["text"], "done");
-
-        let asking = ResponsesRequest {
-            include: Some(vec![IncludeField::ReasoningEncryptedContent]),
-            ..Default::default()
-        };
-        let encrypted =
-            serde_json::to_value(chat_to_responses(&chat, &asking, None).unwrap()).unwrap();
-        assert_eq!(encrypted["output"][0]["content"][0]["text"], "because");
-        assert!(
-            encrypted["output"][0]["encrypted_content"].is_string(),
-            "the request asked for the encrypted copy"
-        );
-    }
-
-    /// A Responses request for `model`, from its input items.
-    fn items_request(model: &str, input: serde_json::Value) -> ResponsesRequest {
-        serde_json::from_value(serde_json::json!({"model": model, "input": input}))
-            .expect("a responses request")
-    }
-
-    /// The conversion's refusal of `input` for a model under the DeepSeek
-    /// contract.
-    fn refused_under_deepseek(input: serde_json::Value) -> String {
-        responses_to_chat(&items_request("deepseek-flash", input))
-            .expect_err("a tool result without its call is a malformed history")
-            .to_string()
-    }
-
-    /// The call ids of the assistant turn at `index` of a converted history.
-    fn issued_call_ids(chat: &ChatCompletionRequest, index: usize) -> Vec<&str> {
-        match &chat.messages[index] {
-            ChatMessage::Assistant {
-                tool_calls: Some(calls),
-                ..
-            } => calls.iter().map(|call| call.id.as_str()).collect(),
-            other => panic!("expected an assistant turn with calls, got {other:?}"),
-        }
-    }
-
-    /// The call id the tool message at `index` of a converted history answers.
-    fn answered_call_id(chat: &ChatCompletionRequest, index: usize) -> &str {
-        match &chat.messages[index] {
-            ChatMessage::Tool { tool_call_id, .. } => tool_call_id,
-            other => panic!("expected a tool message, got {other:?}"),
-        }
-    }
-
-    /// A tool result under a call id the previous turn did not issue is a
-    /// malformed history under the DeepSeek contract (as under OpenAI's): the
-    /// conversion refuses it in the public API's words, naming the id; the
-    /// right id converts, and a model under no such contract converts either
-    /// way.
-    #[test]
-    fn a_tool_result_under_an_unknown_call_id_does_not_convert_under_the_deepseek_contract() {
-        let with_call = |call_id: &str| {
-            serde_json::json!([
-                {"type": "message", "role": "user", "content": "Add 17 and 25."},
-                {"type": "function_call", "call_id": "call_1", "name": "add_integers",
-                 "arguments": "{\"a\":17,\"b\":25}"},
-                {"type": "function_call_output", "call_id": call_id, "output": "42"}
-            ])
-        };
-        assert_eq!(
-            refused_under_deepseek(with_call("call_doesnotexist")),
-            "No tool call found for function call output with call_id 'call_doesnotexist'"
-        );
-        assert!(responses_to_chat(&items_request("deepseek-flash", with_call("call_1"))).is_ok());
-        assert!(responses_to_chat(&items_request(
-            "local-model",
-            with_call("call_doesnotexist")
-        ))
-        .is_ok());
-    }
-
-    /// A result with no call before it answers nothing: refused in the same
-    /// words after the user's message and as the only item. The stored turns
-    /// a request continues arrive with their calls, and the loader drops a
-    /// stored result whose call did not survive the reload, so such a result
-    /// is the client's, not a reload that lost the call; a model under no
-    /// such contract converts it either way.
-    #[test]
-    fn an_orphan_tool_result_does_not_convert_under_the_deepseek_contract() {
-        let after_user = serde_json::json!([
-            {"type": "message", "role": "user", "content": "Add 17 and 25."},
-            {"type": "function_call_output", "call_id": "call_a", "output": "42"}
-        ]);
-        let alone = serde_json::json!([
-            {"type": "function_call_output", "call_id": "call_a", "output": "42"}
-        ]);
-        for input in [after_user, alone] {
-            assert_eq!(
-                refused_under_deepseek(input.clone()),
-                "No tool call found for function call output with call_id 'call_a'"
-            );
-            assert!(responses_to_chat(&items_request("local-model", input)).is_ok());
-        }
-    }
-
-    /// A result ahead of the call it names, or ahead of a later call and its
-    /// result, has no call before it either.
-    #[test]
-    fn a_tool_result_ahead_of_its_call_does_not_convert_under_the_deepseek_contract() {
-        let before_its_call = serde_json::json!([
-            {"type": "function_call_output", "call_id": "call_a", "output": "42"},
-            {"type": "function_call", "call_id": "call_a", "name": "add_integers",
-             "arguments": "{\"a\":17,\"b\":25}"}
-        ]);
-        let before_a_later_call = serde_json::json!([
-            {"type": "function_call_output", "call_id": "call_a", "output": "42"},
-            {"type": "function_call", "call_id": "call_m", "name": "lookup", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "call_m", "output": "ok"}
-        ]);
-        for input in [before_its_call, before_a_later_call] {
-            assert_eq!(
-                refused_under_deepseek(input),
-                "No tool call found for function call output with call_id 'call_a'"
-            );
-        }
-    }
-
-    /// The call and the result that answers it convert to the assistant's
-    /// call and the tool message under its id.
-    #[test]
-    fn a_matching_call_and_result_convert_under_the_deepseek_contract() {
-        let chat = responses_to_chat(&items_request(
-            "deepseek-flash",
-            serde_json::json!([
-                {"type": "message", "role": "user", "content": "Add 17 and 25."},
-                {"type": "function_call", "call_id": "call_a", "name": "add_integers",
-                 "arguments": "{\"a\":17,\"b\":25}"},
-                {"type": "function_call_output", "call_id": "call_a", "output": "42"}
-            ]),
-        ))
-        .expect("a paired result converts");
-        assert_eq!(chat.messages.len(), 3);
-        assert_eq!(issued_call_ids(&chat, 1), ["call_a"]);
-        assert_eq!(answered_call_id(&chat, 2), "call_a");
-    }
-
-    /// Two calls in one turn and a result for one of them: the result answers
-    /// a call the turn issued, so it converts, both calls in the one assistant
-    /// turn (the call still without a result is the model's to answer, not
-    /// this rule's subject); a result for neither call is refused.
-    #[test]
-    fn a_result_for_one_of_two_calls_converts_under_the_deepseek_contract() {
-        let two_calls = |call_id: &str| {
-            serde_json::json!([
-                {"type": "message", "role": "user", "content": "Add 17 and 25, then 3 and 4."},
-                {"type": "function_call", "call_id": "call_a", "name": "add_integers",
-                 "arguments": "{\"a\":17,\"b\":25}"},
-                {"type": "function_call", "call_id": "call_b", "name": "add_integers",
-                 "arguments": "{\"a\":3,\"b\":4}"},
-                {"type": "function_call_output", "call_id": call_id, "output": "7"}
-            ])
-        };
-        let chat = responses_to_chat(&items_request("deepseek-flash", two_calls("call_b")))
-            .expect("a result for one of the turn's calls converts");
-        assert_eq!(chat.messages.len(), 3);
-        assert_eq!(issued_call_ids(&chat, 1), ["call_a", "call_b"]);
-        assert_eq!(answered_call_id(&chat, 2), "call_b");
-        assert_eq!(
-            refused_under_deepseek(two_calls("call_c")),
-            "No tool call found for function call output with call_id 'call_c'"
-        );
-    }
-
-    #[test]
-    fn test_text_input_conversion() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("Hello, world!".to_string()),
-            instructions: Some("You are a helpful assistant.".to_string()),
-            model: "gpt-4".to_string(),
-            temperature: Some(0.7),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.messages.len(), 2); // system + user
-        assert_eq!(chat_req.model, "gpt-4");
-        assert_eq!(chat_req.temperature, Some(0.7));
-    }
-
-    /// The stop sequences a Responses request sets are the chat request's, in
-    /// the string form and in the list form: the engine's stop list and the
-    /// gateway's own trim of a matched sequence both read them there.
-    #[test]
-    fn a_responses_request_s_stop_sequences_reach_the_chat_request_in_both_forms() {
-        let as_string = ResponsesRequest {
-            input: ResponseInput::Text("Count from 1 to 10.".to_string()),
-            model: "local-model".to_string(),
-            stop: Some(StringOrArray::String(",".to_string())),
-            ..Default::default()
-        };
-        let chat = responses_to_chat(&as_string).unwrap();
-        assert_eq!(
-            chat.stop,
-            Some(StringOrArray::String(",".to_string())),
-            "a stop string is the chat request's stop"
-        );
-
-        let as_list = ResponsesRequest {
-            stop: Some(StringOrArray::Array(vec![
-                ",".to_string(),
-                "10".to_string(),
-            ])),
-            ..as_string
-        };
-        let chat = responses_to_chat(&as_list).unwrap();
-        assert_eq!(
-            chat.stop,
-            Some(StringOrArray::Array(vec![
-                ",".to_string(),
-                "10".to_string()
-            ])),
-            "a stop list is the chat request's stop"
-        );
-    }
-
-    #[test]
-    fn test_reasoning_effort_flows_through() {
-        use openai_protocol::responses::ResponseReasoningParam;
-
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            reasoning: Some(ResponseReasoningParam {
-                effort: Some(ReasoningEffort::High),
-                summary: None,
-                mode: None,
-                context: None,
-                generate_summary: None,
-            }),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.reasoning_effort.as_deref(), Some("high"));
-    }
-
-    /// The outer OpenAI tiers reach the Chat pipeline verbatim, where `none`
-    /// already means thinking off.
-    #[test]
-    fn test_reasoning_effort_outer_tiers_flow_through() {
-        use openai_protocol::responses::ResponseReasoningParam;
-
-        for effort in [
-            ReasoningEffort::None,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ] {
-            let req = ResponsesRequest {
-                input: ResponseInput::Text("hi".to_string()),
-                reasoning: Some(ResponseReasoningParam {
-                    effort: Some(effort),
-                    summary: None,
-                    mode: None,
-                    context: None,
-                    generate_summary: None,
-                }),
-                ..Default::default()
-            };
-
-            let chat_req = responses_to_chat(&req).unwrap();
-            assert_eq!(chat_req.reasoning_effort.as_deref(), Some(effort.as_str()));
-        }
-    }
-
-    #[test]
-    fn test_reasoning_effort_absent_when_reasoning_none() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.reasoning_effort, None);
-    }
-
-    /// The five sampling knobs a Responses request sets are the chat
-    /// request's. Three of them are plain values with serde defaults on the
-    /// Responses request (`top_k` -1, `min_p` 0, `repetition_penalty` 1) and
-    /// cross only when set: an unset knob stays `None`, so the model's own
-    /// defaults still fill it.
-    #[test]
-    fn a_responses_request_s_sampling_knobs_reach_the_chat_request_only_when_set() {
-        let unset = ResponsesRequest {
-            input: ResponseInput::Text("What is 2+2?".to_string()),
-            model: "local-model".to_string(),
-            ..Default::default()
-        };
-        let chat = responses_to_chat(&unset).unwrap();
-        assert_eq!(chat.frequency_penalty, None, "no frequency_penalty was set");
-        assert_eq!(chat.presence_penalty, None, "no presence_penalty was set");
-        assert_eq!(
-            chat.top_k, None,
-            "the serde default -1 is not a top_k the client set"
-        );
-        assert_eq!(
-            chat.min_p, None,
-            "the serde default 0 is not a min_p the client set"
-        );
-        assert_eq!(
-            chat.repetition_penalty, None,
-            "the serde default 1 is not a repetition_penalty the client set"
-        );
-
-        let set = ResponsesRequest {
-            frequency_penalty: Some(0.5),
-            presence_penalty: Some(0.3),
-            top_k: 40,
-            min_p: 0.05,
-            repetition_penalty: 1.1,
-            ..unset
-        };
-        let chat = responses_to_chat(&set).unwrap();
-        assert_eq!(
-            chat.frequency_penalty,
-            Some(0.5),
-            "frequency_penalty crosses as set"
-        );
-        assert_eq!(
-            chat.presence_penalty,
-            Some(0.3),
-            "presence_penalty crosses as set"
-        );
-        assert_eq!(chat.top_k, Some(40), "top_k crosses as set");
-        assert_eq!(chat.min_p, Some(0.05), "min_p crosses as set");
-        assert_eq!(
-            chat.repetition_penalty,
-            Some(1.1),
-            "repetition_penalty crosses as set"
-        );
-    }
-
-    #[test]
-    fn test_items_input_conversion() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Items(vec![
-                ResponseInputOutputItem::Message {
-                    id: "msg_1".to_string(),
-                    role: "user".to_string(),
-                    content: vec![ResponseContentPart::InputText {
-                        text: "Hello!".to_string(),
-                    }],
-                    status: None,
-                    phase: None,
-                },
-                ResponseInputOutputItem::Message {
-                    id: "msg_2".to_string(),
-                    role: "assistant".to_string(),
-                    content: vec![ResponseContentPart::OutputText {
-                        text: "Hi there!".to_string(),
-                        annotations: vec![],
-                        logprobs: None,
-                    }],
-                    status: None,
-                    phase: None,
-                },
-            ]),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.messages.len(), 2); // user + assistant
-    }
-
-    #[test]
-    fn test_function_call_history_uses_call_id_for_chat_tool_messages() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Items(vec![ResponseInputOutputItem::FunctionToolCall {
-                id: Some("fc_item_id".to_string()),
-                call_id: "call_tool_id".to_string(),
-                name: "lookup".to_string(),
-                namespace: Some("weather".to_string()),
-                arguments: "{\"q\":\"rust\"}".to_string(),
-                output: Some("done".to_string()),
-                status: Some("completed".to_string()),
-            }]),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.messages.len(), 2);
-
-        match &chat_req.messages[0] {
-            ChatMessage::Assistant {
-                tool_calls: Some(tool_calls),
-                ..
-            } => {
-                assert_eq!(tool_calls[0].id, "call_tool_id");
-                assert_eq!(tool_calls[0].function.name, "weather.lookup");
-            }
-            other => panic!("expected assistant tool call, got {other:?}"),
-        }
-
-        match &chat_req.messages[1] {
-            ChatMessage::Tool { tool_call_id, .. } => {
-                assert_eq!(tool_call_id, "call_tool_id");
-            }
-            other => panic!("expected tool message, got {other:?}"),
-        }
-    }
-
-    /// A hosted tool call of a stored turn replays as the call and its result;
-    /// the tools listing stored next to it says nothing to the model.
-    #[test]
-    fn stored_hosted_tool_calls_replay_as_a_call_and_its_result() {
-        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "m",
-            "input": [
-                {"role": "user", "content": "search it"},
-                {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []},
-                {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "wiki",
-                 "arguments": "{\"q\":\"rust\"}", "output": "found", "status": "completed"},
-                {"type": "message", "id": "msg_a", "role": "assistant",
-                 "content": [{"type": "output_text", "text": "Found it.", "annotations": []}]}
-            ]
-        }))
-        .unwrap();
-
-        let chat_req = responses_to_chat(&req).unwrap();
-
-        assert_eq!(chat_req.messages.len(), 4, "{:?}", chat_req.messages);
-        match &chat_req.messages[1] {
-            ChatMessage::Assistant {
-                tool_calls: Some(tool_calls),
-                ..
-            } => {
-                assert_eq!(tool_calls[0].id, "mcp_1");
-                assert_eq!(tool_calls[0].function.name, "search");
-                assert_eq!(
-                    tool_calls[0].function.arguments.as_deref(),
-                    Some("{\"q\":\"rust\"}")
-                );
-            }
-            other => panic!("expected the assistant's call, got {other:?}"),
-        }
-        match &chat_req.messages[2] {
-            ChatMessage::Tool {
-                tool_call_id,
-                content,
-            } => {
-                assert_eq!(tool_call_id, "mcp_1");
-                assert!(matches!(content, MessageContent::Text(text) if text == "found"));
-            }
-            other => panic!("expected the call's result, got {other:?}"),
-        }
-    }
-
-    /// A hosted tool call that failed stores an empty output and the failure
-    /// under `error`: it replays as the call and a result that says the call
-    /// failed, not as a successful empty result.
-    #[test]
-    fn a_failed_stored_hosted_tool_call_replays_its_error_as_the_result() {
-        for (error, expected) in [
-            (
-                serde_json::json!({"type": "mcp_tool_execution_error", "content": "wiki is down"}),
-                "The tool call failed: wiki is down",
-            ),
-            (
-                serde_json::json!({"type": "http_error", "code": 503, "message": "unavailable"}),
-                "The tool call failed (HTTP 503): unavailable",
-            ),
-            (
-                serde_json::json!("legacy text"),
-                "The tool call failed: legacy text",
-            ),
-        ] {
-            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-                "model": "m",
-                "input": [
-                    {"role": "user", "content": "search it"},
-                    {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "wiki",
-                     "arguments": "{}", "output": "", "status": "failed", "error": error}
-                ]
-            }))
-            .unwrap();
-            let chat_req = responses_to_chat(&req).unwrap();
-            assert_eq!(chat_req.messages.len(), 3, "{:?}", chat_req.messages);
-            match &chat_req.messages[2] {
-                ChatMessage::Tool {
-                    tool_call_id,
-                    content,
-                } => {
-                    assert_eq!(tool_call_id, "mcp_1");
-                    assert!(
-                        matches!(content, MessageContent::Text(text) if text == expected),
-                        "{content:?}"
-                    );
-                }
-                other => panic!("expected the failure as the result, got {other:?}"),
-            }
-        }
-        // A failed call with no error text still says it failed.
-        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "m",
-            "input": [
-                {"role": "user", "content": "search it"},
-                {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "wiki",
-                 "arguments": "{}", "status": "failed"}
-            ]
-        }))
-        .unwrap();
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert!(
-            matches!(&chat_req.messages[2], ChatMessage::Tool { content: MessageContent::Text(text), .. } if text == "The tool call failed."),
-            "{:?}",
-            chat_req.messages
-        );
-    }
-
-    /// A Responses request's `json_schema` text format keeps its description in
-    /// the Chat request the gRPC path builds from it.
-    #[test]
-    fn a_json_schema_text_format_keeps_its_description() {
-        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "m",
-            "input": "Name a city.",
-            "text": {"format": {
-                "type": "json_schema", "name": "city",
-                "description": "A city and its country.",
-                "schema": {"type": "object"}, "strict": true
-            }}
-        }))
-        .unwrap();
-        let chat_req = responses_to_chat(&req).unwrap();
-        let Some(ResponseFormat::JsonSchema { json_schema }) = &chat_req.response_format else {
-            panic!(
-                "expected a json_schema format, got {:?}",
-                chat_req.response_format
-            );
-        };
-        assert_eq!(
-            json_schema.description.as_deref(),
-            Some("A city and its country.")
-        );
-        assert_eq!(json_schema.name, "city");
-    }
-
-    #[test]
-    fn test_empty_input_error() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Text(String::new()),
-            ..Default::default()
-        };
-
-        // Empty text should still create a user message, so this should succeed
-        let result = responses_to_chat(&req);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_stream_options_include_obfuscation_roundtrip() {
-        // Regression: ensure caller-provided stream_options (e.g. `include_obfuscation`)
-        // are preserved through the Responses → Chat conversion when streaming.
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            stream: Some(true),
-            stream_options: Some(StreamOptions {
-                include_usage: None,
-                include_obfuscation: Some(false),
-                ..StreamOptions::default()
-            }),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert!(chat_req.stream);
-        let opts = chat_req
-            .stream_options
-            .expect("stream_options populated when streaming");
-        // Caller-provided value is preserved verbatim.
-        assert_eq!(opts.include_obfuscation, Some(false));
-        // include_usage defaults to true when absent so downstream consumers
-        // still emit the usage block at end-of-stream.
-        assert_eq!(opts.include_usage, Some(true));
-    }
-
-    #[test]
-    fn test_stream_options_caller_include_usage_preserved() {
-        // Caller-set `include_usage` must not be clobbered by the conversion layer.
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            stream: Some(true),
-            stream_options: Some(StreamOptions {
-                include_usage: Some(false),
-                include_obfuscation: Some(true),
-                ..StreamOptions::default()
-            }),
-            ..Default::default()
-        };
-
-        let opts = responses_to_chat(&req).unwrap().stream_options.unwrap();
-        assert_eq!(opts.include_usage, Some(false));
-        assert_eq!(opts.include_obfuscation, Some(true));
-    }
-
-    #[test]
-    fn test_stream_options_unknown_fields_survive_grpc_chat_builder() {
-        // Regression: the gRPC path rebuilds a ChatCompletionRequest field by
-        // field, so engine-specific streaming options carried in the catch-all
-        // map must survive the conversion and reach the SSE assembler, which is
-        // what renders usage chunks in gRPC mode.
-        let mut extra = serde_json::Map::new();
-        extra.insert(
-            "step_usage_chunks".to_string(),
-            serde_json::Value::String("all".to_string()),
-        );
-
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            stream: Some(true),
-            stream_options: Some(StreamOptions {
-                include_usage: Some(true),
-                other: extra,
-                ..StreamOptions::default()
-            }),
-            ..Default::default()
-        };
-
-        let opts = responses_to_chat(&req).unwrap().stream_options.unwrap();
-        assert_eq!(
-            opts.other.get("step_usage_chunks").and_then(|v| v.as_str()),
-            Some("all")
-        );
-    }
-
-    #[test]
-    fn test_stream_options_non_streaming_dropped() {
-        // stream=false must produce None stream_options even if caller set it.
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            stream: Some(false),
-            stream_options: Some(StreamOptions {
-                include_usage: Some(true),
-                include_obfuscation: Some(false),
-                ..StreamOptions::default()
-            }),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert!(!chat_req.stream);
-        assert!(chat_req.stream_options.is_none());
-    }
-
-    #[test]
-    fn test_image_generation_call_input_rejected() {
-        // Regression: `image_generation_call` items are server-produced
-        // output (populated via the shared MCP transformer) and must not
-        // be round-tripped back into the chat conversion as input.
-        // The regular gRPC path — used by non-Harmony text LLMs that only do
-        // function calling — rejects this variant with the same contract as
-        // sibling hosted-tool items (Computer/Shell/Custom/ApplyPatch).
-        let req = ResponsesRequest {
-            input: ResponseInput::Items(vec![ResponseInputOutputItem::ImageGenerationCall {
-                id: "ig_test".to_string(),
-                action: None,
-                background: None,
-                output_format: None,
-                quality: None,
-                result: Some("base64data".to_string()),
-                revised_prompt: Some("a cat".to_string()),
-                size: None,
-                status: None,
-            }]),
-            ..Default::default()
-        };
-
-        let result = responses_to_chat(&req);
-        assert_eq!(result.unwrap_err(), ConversionError::UnsupportedItem);
-    }
-
-    /// A message item's `input_file`, and an `input_image` that names only a
-    /// `file_id`, have no form in the chat pipeline: the conversion refuses
-    /// the request under the chat route's `unsupported_content_part`, naming
-    /// the part, instead of answering as if the part had not been sent. An
-    /// `input_image` with a URL converts to an `image_url` part as before,
-    /// and the refusal of an item kind keeps `convert_request_failed`.
-    #[test]
-    fn a_part_the_chat_pipeline_has_no_form_for_is_refused_not_dropped() {
-        let message = |parts: serde_json::Value| serde_json::json!([{"type": "message", "role": "user", "content": parts}]);
-        let file = responses_to_chat(&items_request(
-            "local-model",
-            message(serde_json::json!([
-                {"type": "input_text", "text": "Summarize the attached document."},
-                {"type": "input_file", "file_data": "JVBERi0xLjQK", "filename": "a.pdf"}
-            ])),
-        ))
-        .expect_err("a file part has no chat form");
-        assert_eq!(file.code(), "unsupported_content_part");
-        assert!(file.to_string().contains("\"input_file\""), "{file}");
-
-        let by_id = responses_to_chat(&items_request(
-            "local-model",
-            message(serde_json::json!([
-                {"type": "input_image", "file_id": "file_123", "detail": "auto"}
-            ])),
-        ))
-        .expect_err("an image named by a file_id alone has no chat form");
-        assert_eq!(by_id.code(), "unsupported_content_part");
-        assert!(by_id.to_string().contains("\"input_image\""), "{by_id}");
-
-        let simple = responses_to_chat(&items_request(
-            "local-model",
-            serde_json::json!([{"role": "user", "content": [
-                {"type": "input_file", "file_id": "file_123"}
-            ]}]),
-        ))
-        .expect_err("a simple input message is read the same way");
-        assert_eq!(simple.code(), "unsupported_content_part");
-
-        let chat = responses_to_chat(&items_request(
-            "local-model",
-            message(serde_json::json!([
-                {"type": "input_text", "text": "What is in the picture?"},
-                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
-            ])),
-        ))
-        .expect("an image with a URL converts");
-        match &chat.messages[0] {
-            ChatMessage::User {
-                content: MessageContent::Parts(parts),
-                ..
-            } => {
-                assert!(
-                    matches!(&parts[0], ContentPart::Text { text } if text == "What is in the picture?")
-                );
-                assert!(matches!(
-                    &parts[1],
-                    ContentPart::ImageUrl { image_url } if *image_url.url == "data:image/png;base64,iVBORw0KGgo="
-                ));
-            }
-            other => panic!("the user turn carries parts: {other:?}"),
-        }
-        assert_eq!(
-            ConversionError::UnsupportedItem.code(),
-            "convert_request_failed"
-        );
-        assert_eq!(ConversionError::NoMessages.code(), "convert_request_failed");
-        // A function output with a part the text-only chat path cannot carry
-        // is a content-part refusal too (it used to answer convert_request_failed).
-        assert_eq!(
-            ConversionError::UnsupportedToolOutput("image".to_string()).code(),
-            "unsupported_content_part"
-        );
-    }
-
-    /// A `developer` item folds into the leading system message as text, so a
-    /// media part in it has nowhere to go: the conversion refuses the request
-    /// under `unsupported_content_part`, naming the part, instead of folding
-    /// the text and dropping the image (the request used to answer 200 as if
-    /// the part had not been sent). A text-only developer item folds as
-    /// before, in the message form and in the simple-input form.
-    #[test]
-    fn a_media_part_in_a_developer_item_is_refused_not_folded_away() {
-        let developer = |parts: serde_json::Value| serde_json::json!([{"type": "message", "role": "developer", "content": parts}]);
-        let image = responses_to_chat(&items_request(
-            "local-model",
-            developer(serde_json::json!([
-                {"type": "input_text", "text": "Describe what you see."},
-                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
-            ])),
-        ))
-        .expect_err("a developer item's image has no place in the fold");
-        assert_eq!(image.code(), "unsupported_content_part");
-        assert!(image.to_string().contains("\"input_image\""), "{image}");
-        assert!(image.to_string().contains("developer message"), "{image}");
-
-        let simple = responses_to_chat(&items_request(
-            "local-model",
-            serde_json::json!([{"role": "developer", "content": [
-                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
-            ]}]),
-        ))
-        .expect_err("a simple developer message is read the same way");
-        assert_eq!(simple.code(), "unsupported_content_part");
-
-        let chat = responses_to_chat(&items_request(
-            "local-model",
-            serde_json::json!([
-                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Answer in French."}]},
-                {"role": "developer", "content": "Keep it short."},
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]}
-            ]),
-        ))
-        .expect("text-only developer items fold");
-        assert_eq!(chat.messages.len(), 2, "{:?}", chat.messages);
-        match &chat.messages[0] {
-            ChatMessage::System {
-                content: MessageContent::Text(text),
-                ..
-            } => assert_eq!(
-                text,
-                "Developer instructions:\nAnswer in French.\n\nDeveloper instructions:\nKeep it short."
-            ),
-            other => panic!("the developer turns fold into the leading system message: {other:?}"),
-        }
-    }
-
-    /// A function output with a part that has no text (an image, a file, a
-    /// refusal) is refused under the chat route's `unsupported_content_part`,
-    /// and the refusal names the part, as the refusal of a message part does;
-    /// it used to answer one fixed message whatever the part was.
-    #[test]
-    fn a_function_output_part_without_text_is_refused_by_name() {
-        let input = serde_json::json!([
-            {"type": "message", "role": "user", "content": "What is in the picture?"},
-            {"type": "function_call", "call_id": "call_1", "name": "take_picture", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "call_1", "output": [
-                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
-            ]}
-        ]);
-        let refused = responses_to_chat(&items_request("local-model", input))
-            .expect_err("an image part in a function output has no text form");
-        assert_eq!(refused.code(), "unsupported_content_part");
-        assert_eq!(
-            refused.to_string(),
-            "Unsupported content part type \"input_image\" in a function output for text-only backends: only text parts are carried as a tool result"
-        );
-    }
-
-    #[test]
-    fn namespace_chat_response_roundtrips_identity() {
-        let request: ResponsesRequest = namespace_test_request();
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_weather","type":"function","function":{"name":"weather.lookup","arguments":"{}"}}
-            ]},"finish_reason":"tool_calls"}]
-        })).unwrap();
-        let response = chat_to_responses(&chat, &request, None).unwrap();
-        let wire = serde_json::to_value(&response.output[0]).unwrap();
-        assert_eq!(wire["name"], "lookup");
-        assert_eq!(wire["namespace"], "weather");
-        let mut replay = request;
-        replay.input = ResponseInput::Items(vec![serde_json::from_value(wire).unwrap()]);
-        let converted = responses_to_chat(&replay).unwrap();
-        let wire = serde_json::to_value(converted).unwrap();
-        assert_eq!(
-            wire["messages"][0]["tool_calls"][0]["function"]["name"],
-            "weather.lookup"
-        );
-        assert_eq!(wire["tools"][0]["function"]["name"], "weather.lookup");
-    }
-    #[test]
-    fn generated_tool_calls_complete_the_response_without_executing_tools() {
-        let request = ResponsesRequest::default();
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{}"}},
-                {"id":"call_time","type":"function","function":{"name":"time","arguments":"{}"}}
-            ]},"finish_reason":"tool_calls"}]
-        })).unwrap();
-        let wire = serde_json::to_value(chat_to_responses(&chat, &request, None).unwrap()).unwrap();
-        assert_eq!(wire["status"], "completed");
-        assert_eq!(wire["output"].as_array().unwrap().len(), 2);
-        for (item, call_id) in wire["output"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(["call_weather", "call_time"])
-        {
-            assert_eq!(item["status"], "completed");
-            assert_eq!(item["call_id"], call_id);
-            assert_eq!(item["arguments"], "{}");
-        }
-    }
-
-    /// A call the parser did not read whole, delivered under `tool_calls` with arguments that
-    /// are no JSON value (a tagged syntax that refused bytes inside the call writes no close for
-    /// it): the item is `incomplete`, and so is the response, with no stated reason, as a call
-    /// cut by an abort leaves it.
-    #[test]
-    fn a_generated_call_the_parser_did_not_read_whole_leaves_the_response_incomplete() {
-        let request = ResponsesRequest::default();
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_add","type":"function","function":{"name":"add_integers","arguments":""}}
-            ]},"finish_reason":"tool_calls"}]
-        })).unwrap();
-        let wire = serde_json::to_value(chat_to_responses(&chat, &request, None).unwrap()).unwrap();
-        assert_eq!(wire["status"], "incomplete", "{wire}");
-        assert_eq!(
-            wire["incomplete_details"],
-            serde_json::Value::Null,
-            "{wire}"
-        );
-        assert_eq!(wire["output"][0]["type"], "function_call", "{wire}");
-        assert_eq!(wire["output"][0]["status"], "incomplete", "{wire}");
-        assert_eq!(wire["output"][0]["arguments"], "", "{wire}");
-    }
-
-    #[test]
-    fn failed_generation_does_not_complete_partial_messages_or_tool_calls() {
-        for finish_reason in ["failed", "error"] {
-            let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-                "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-                "choices":[{"index":0,"message":{"role":"assistant","content":"Partial reply","tool_calls":[
-                    {"id":"call_weather","type":"function","function":{
-                        "name":"weather","arguments":"{\"city\":"
-                    }}
-                ]},"finish_reason":finish_reason}]
-            }))
-            .unwrap();
-            let response = chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap();
-            let wire = serde_json::to_value(response).unwrap();
-            assert_eq!(wire["status"], "failed", "{finish_reason}");
-            assert_eq!(wire["output"].as_array().unwrap().len(), 2);
-            assert_eq!(wire["output"][0]["type"], "message");
-            assert_eq!(
-                wire["output"][0]["status"], "in_progress",
-                "{finish_reason}"
-            );
-            assert_eq!(wire["output"][0]["content"][0]["text"], "Partial reply");
-            let item = &wire["output"][1];
-            assert_eq!(item["status"], "in_progress", "{finish_reason}");
-            assert_eq!(item["call_id"], "call_weather");
-            assert_eq!(item["arguments"], "{\"city\":");
-        }
-    }
-
-    #[test]
-    fn length_truncated_tool_call_preserves_earlier_completed_calls() {
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{}"}},
-                {"id":"call_time","type":"function","function":{"name":"time","arguments":"{\"tz\":"}}
-            ]},"finish_reason":"length"}]
-        })).unwrap();
-        let response = chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap();
-        let wire = serde_json::to_value(response).unwrap();
-        assert_eq!(wire["status"], "incomplete");
-        assert_eq!(wire["incomplete_details"]["reason"], "max_output_tokens");
-        assert_eq!(wire["output"].as_array().unwrap().len(), 2);
-        assert_eq!(wire["output"][0]["status"], "completed");
-        assert_eq!(wire["output"][0]["arguments"], "{}");
-        assert_eq!(wire["output"][1]["status"], "incomplete");
-        assert_eq!(wire["output"][1]["call_id"], "call_time");
-        assert_eq!(wire["output"][1]["arguments"], "{\"tz\":");
-    }
-
-    #[test]
-    fn length_finish_preserves_a_fully_parsed_tool_call() {
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{}"}}
-            ]},"finish_reason":"length"}]
-        })).unwrap();
-        let wire = serde_json::to_value(
-            chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(wire["status"], "incomplete");
-        assert_eq!(wire["output"][0]["status"], "completed");
-        assert_eq!(wire["output"][0]["arguments"], "{}");
-    }
-
-    #[test]
-    fn a_cut_call_under_a_finish_other_than_length_leaves_the_response_incomplete() {
-        for finish_reason in [
-            serde_json::json!("abort"),
-            serde_json::json!("stop"),
-            serde_json::json!(null),
-        ] {
-            let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-                "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-                "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                    {"id":"call_time","type":"function","function":{"name":"time","arguments":"{\"tz\":"}}
-                ]},"finish_reason":finish_reason}]
-            }))
-            .unwrap();
-            let wire = serde_json::to_value(
-                chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(wire["status"], "incomplete", "{finish_reason}");
-            assert!(wire["incomplete_details"].is_null(), "{finish_reason}");
-            assert_eq!(wire["output"][0]["status"], "incomplete", "{finish_reason}");
-            assert_eq!(
-                wire["output"][0]["arguments"], "{\"tz\":",
-                "{finish_reason}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_cut_custom_tool_call_leaves_the_response_incomplete_too() {
-        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "test-model", "input": "hi",
-            "tools": [{"type": "custom", "name": "emit_command"}]
-        }))
-        .unwrap();
-        for finish_reason in [
-            serde_json::json!("abort"),
-            serde_json::json!("stop"),
-            serde_json::json!(null),
-        ] {
-            let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-                "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-                "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                    {"id":"call_c","type":"function","function":{"name":"emit_command","arguments":"{\"input\": \"pw"}}
-                ]},"finish_reason":finish_reason}]
-            }))
-            .unwrap();
-            let wire =
-                serde_json::to_value(chat_to_responses(&chat, &request, None).unwrap()).unwrap();
-            assert_eq!(wire["status"], "incomplete", "{finish_reason}");
-            assert!(wire["incomplete_details"].is_null(), "{finish_reason}");
-            assert_eq!(
-                wire["output"][0]["type"], "custom_tool_call",
-                "{finish_reason}"
-            );
-            assert_eq!(wire["output"][0]["call_id"], "call_c", "{finish_reason}");
-            let id = wire["output"][0]["id"].as_str().unwrap_or_default();
-            assert!(id.starts_with("ctc_"), "{finish_reason}: {wire}");
-        }
-    }
-
-    /// The MCP tool loop's conversion: the request's function tools and the
-    /// MCP tools are one list (nothing is wrapped twice), `tool_choice: none`
-    /// withholds the request's own tools and keeps the MCP tools offered, and a
-    /// request without either still carries an (empty) list, as the loop has
-    /// always sent one; the plain conversion carries none.
-    #[test]
-    fn the_tool_loop_offers_the_mcp_tools_in_one_list_with_the_request_s_function_tools() {
-        use openai_protocol::responses::{ResponsesToolChoice, ToolChoiceOptions};
-        let mcp: Tool = serde_json::from_value(serde_json::json!({
-            "type": "function",
-            "function": {"name": "mcp_echo", "parameters": {"type": "object", "properties": {}}}
-        }))
-        .unwrap();
-        let names = |chat: &ChatCompletionRequest| {
-            chat.tools.as_deref().map(|tools| {
-                tools
-                    .iter()
-                    .map(|tool| tool.function.name.clone())
-                    .collect::<Vec<_>>()
-            })
-        };
-
-        let request = namespace_test_request();
-        let chat = responses_to_chat_with_mcp_tools(&request, std::slice::from_ref(&mcp)).unwrap();
-        assert_eq!(
-            names(&chat).unwrap(),
-            ["weather.lookup", "travel.lookup", "mcp_echo"]
-        );
-
-        let mut forbidden = namespace_test_request();
-        forbidden.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
-        let chat =
-            responses_to_chat_with_mcp_tools(&forbidden, std::slice::from_ref(&mcp)).unwrap();
-        assert_eq!(names(&chat).unwrap(), ["mcp_echo"]);
-
-        let bare: ResponsesRequest =
-            serde_json::from_value(serde_json::json!({"model": "test-model", "input": "hi"}))
-                .unwrap();
-        assert_eq!(
-            names(&responses_to_chat_with_mcp_tools(&bare, &[]).unwrap()),
-            Some(Vec::new())
-        );
-        assert_eq!(names(&responses_to_chat(&bare).unwrap()), None);
-    }
-
-    /// The message content of an input item's parts: no part is an empty
-    /// string, one text part is that text, one part of another kind stays a
-    /// one-part list, and several parts stay a list in their order.
-    #[test]
-    fn input_parts_become_text_or_an_ordered_list() {
-        let text = |text: &str| ResponseContentPart::InputText {
-            text: text.to_string(),
-        };
-        let image = ResponseContentPart::InputImage {
-            image_url: Some("https://example.com/a.png".to_string()),
-            file_id: None,
-            detail: None,
-        };
-        assert_eq!(
-            response_parts_to_message_content(&[]).unwrap(),
-            MessageContent::Text(String::new())
-        );
-        assert_eq!(
-            response_parts_to_message_content(&[text("one")]).unwrap(),
-            MessageContent::Text("one".to_string())
-        );
-        let lone_image = response_parts_to_message_content(std::slice::from_ref(&image)).unwrap();
-        assert!(
-            matches!(&lone_image, MessageContent::Parts(parts) if parts.len() == 1 && matches!(parts[0], ContentPart::ImageUrl { .. })),
-            "a lone part of another kind stays a one-part list, got {lone_image:?}"
-        );
-        let several =
-            response_parts_to_message_content(&[text("first"), image, text("last")]).unwrap();
-        let MessageContent::Parts(parts) = several else {
-            panic!("several parts stay a list, got {several:?}");
-        };
-        assert_eq!(parts.len(), 3);
-        assert!(matches!(&parts[0], ContentPart::Text { text } if text == "first"));
-        assert!(matches!(&parts[1], ContentPart::ImageUrl { .. }));
-        assert!(matches!(&parts[2], ContentPart::Text { text } if text == "last"));
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/regular/responses/conversions/tests.rs"]
+mod tests;

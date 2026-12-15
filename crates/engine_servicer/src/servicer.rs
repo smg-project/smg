@@ -11,7 +11,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock, PoisonError, RwLock,
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -28,12 +28,27 @@ use tracing::{info, warn};
 use crate::{
     engine_link::{ConnectInputs, EngineLink},
     health::HealthReporter,
-    kv_events::{KvEventRelay, LoadFromState, RankLoads},
+    kv_events::{KvEventRelay, LoadFromState, LoadSource, RankLoads},
     load_tracker::LoadTracker,
     metrics::{MetricsListener, ServicerMetrics, ServicerState, Snapshot},
     requests::RequestRegistry,
     ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
 };
+
+/// Close remaining listener connections once the lifecycle owner's drain grace expires.
+pub(crate) async fn serve_with_grace<E: std::fmt::Display>(
+    serving: impl Future<Output = Result<(), E>>,
+    shutdown: Shutdown,
+) -> Result<(), String> {
+    let forced = async { tokio::time::sleep(shutdown.await).await };
+    tokio::select! {
+        result = serving => result.map_err(|error| error.to_string()),
+        () = forced => {
+            warn!("gRPC servicer closed its remaining connections after the drain grace");
+            Ok(())
+        }
+    }
+}
 
 /// The proto integers a handshake figure is read into, each with the value
 /// it saturates at.
@@ -74,11 +89,39 @@ pub(crate) enum RequestOrigin {
     HealthProbe,
 }
 
+/// Lifecycle state of a servicer's KV-event relay.
+#[derive(Clone)]
+pub(crate) enum KvRelayState {
+    /// Multi-node `tcp://` transport is awaiting the engine handshake before
+    /// per-rank publisher endpoints are known; early `SubscribeKvEvents` calls
+    /// receive `UNAVAILABLE` so the gateway retries instead of giving up
+    /// permanently on `UNIMPLEMENTED`.
+    Pending,
+    /// Relay is active and ready to serve `SubscribeKvEvents`.
+    Ready(Arc<KvEventRelay>),
+    /// KV events are disabled (or handshake discovery declined to install a
+    /// relay); `SubscribeKvEvents` returns `UNIMPLEMENTED`.
+    Disabled,
+}
+
+impl From<Option<Arc<KvEventRelay>>> for KvRelayState {
+    fn from(relay: Option<Arc<KvEventRelay>>) -> Self {
+        match relay {
+            Some(relay) => Self::Ready(relay),
+            None => Self::Disabled,
+        }
+    }
+}
+
 /// The half of a servicer's state every wire shares.
 pub(crate) struct Shared {
-    /// The KV-event relay for the engine's ZMQ publisher; `None` when events
-    /// are off (`SubscribeKvEvents` is then UNIMPLEMENTED).
-    pub(crate) kv_relay: Option<Arc<KvEventRelay>>,
+    /// The KV-event relay state for the engine's ZMQ publishers: `Disabled`
+    /// when events are off, `Pending` while a `tcp://` servicer awaits the
+    /// engine handshake, or `Ready` once installed.
+    kv_relay: RwLock<KvRelayState>,
+    /// Load source installed by `Server::start`, re-attached if a wire installs
+    /// a handshake-discovered `KvEventRelay` after boot.
+    kv_load_source: OnceLock<Arc<dyn LoadSource>>,
     /// The local tokenizer directory `GetTokenizer` bundles; `None` when none
     /// resolved.
     pub(crate) tokenizer_dir: Option<String>,
@@ -104,21 +147,24 @@ impl Shared {
     /// A servicer about to start: serving, the engine link unset, no request
     /// admitted yet.
     pub(crate) fn new(
-        kv_relay: Option<Arc<KvEventRelay>>,
+        kv_relay: impl Into<KvRelayState>,
         metrics: Arc<ServicerMetrics>,
         tokenizer_dir: Option<String>,
         warmup_nonce: Option<String>,
     ) -> Self {
+        let engine = EngineLink::default();
+        let loads = LoadTracker::new(engine.load_signal.clone());
         Self {
-            kv_relay,
+            kv_relay: RwLock::new(kv_relay.into()),
+            kv_load_source: OnceLock::new(),
             tokenizer_dir,
-            engine: EngineLink::default(),
+            engine,
             metrics,
             registry: Arc::new(RequestRegistry::with_warmup_nonce(warmup_nonce)),
             serving: AtomicBool::new(true),
             started: Instant::now(),
             started_at: SystemTime::now(),
-            loads: LoadTracker::default(),
+            loads,
         }
     }
 
@@ -199,7 +245,7 @@ impl Shared {
     /// else the launcher's figure before the engines are up, else one. Not
     /// the handshake's `data_parallel_size`: ranks launched independently
     /// each report a size of one, so a four-rank engine read as one rank and
-    /// the gateway's `--dp-aware` expanded nothing.
+    /// the gateway registered one worker for it.
     pub(crate) fn rank_count(&self, launcher: i32) -> usize {
         self.engine
             .client
@@ -227,16 +273,77 @@ impl Shared {
         }
     }
 
+    /// Current lifecycle state of the KV-event relay (`Pending`, `Ready`, or
+    /// `Disabled`).
+    pub(crate) fn kv_relay_state(&self) -> KvRelayState {
+        self.kv_relay
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The active KV-event relay, or `None` when disabled or still pending
+    /// handshake discovery.
+    pub(crate) fn kv_relay(&self) -> Option<Arc<KvEventRelay>> {
+        match self.kv_relay_state() {
+            KvRelayState::Ready(relay) => Some(relay),
+            KvRelayState::Pending | KvRelayState::Disabled => None,
+        }
+    }
+
+    /// Record the servicer's load source for the current relay and any relay
+    /// installed later after handshake.
+    pub(crate) fn set_kv_load_source(&self, source: Arc<dyn LoadSource>) {
+        let _ = self.kv_load_source.set(Arc::clone(&source));
+        if let Some(relay) = self.kv_relay() {
+            relay.set_load_source(source);
+        }
+    }
+
+    /// Install a handshake-discovered KV-event relay, attach the servicer's
+    /// load source, and start subscribing on the current Tokio runtime.
+    pub(crate) fn install_kv_relay(&self, relay: Arc<KvEventRelay>) {
+        if let Some(source) = self.kv_load_source.get() {
+            relay.set_load_source(Arc::clone(source));
+        }
+        relay.start_at_boot();
+        // Drop any replaced relay outside the write guard so its Drop impl
+        // never runs while holding the `kv_relay` lock.
+        let _replaced = std::mem::replace(
+            &mut *self
+                .kv_relay
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            KvRelayState::Ready(relay),
+        );
+    }
+
+    /// Mark KV-event relay discovery complete with no relay installed (events
+    /// disabled or declined), transitioning `Pending` to `Disabled` so
+    /// subsequent `SubscribeKvEvents` calls return `UNIMPLEMENTED`.
+    pub(crate) fn disable_kv_relay(&self) {
+        let _replaced = std::mem::replace(
+            &mut *self
+                .kv_relay
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            KvRelayState::Disabled,
+        );
+    }
+
     /// Whether the KV-event relay's subscriptions have reached the engine's
     /// publishers, or there is none to wait for (events off, a relay told to
-    /// start lazily, one that gave up). The lifecycle owner holds its planned
-    /// warm-up until then, so the warm-up's batches start the relay's
-    /// history and a gateway that subscribes later gets the engine's whole
-    /// life.
+    /// start lazily, one that gave up). Returns `false` while a `tcp://`
+    /// servicer is still `Pending` handshake discovery. The lifecycle owner
+    /// holds its planned warm-up until then, so the warm-up's batches start
+    /// the relay's history and a gateway that subscribes later gets the
+    /// engine's whole life.
     pub(crate) fn kv_relay_subscribed(&self) -> bool {
-        self.kv_relay
-            .as_ref()
-            .is_none_or(|relay| relay.subscribed())
+        match self.kv_relay_state() {
+            KvRelayState::Pending => false,
+            KvRelayState::Ready(relay) => relay.subscribed(),
+            KvRelayState::Disabled => true,
+        }
     }
 
     /// SERVING only once the engine link is up and alive and the lifecycle
@@ -399,9 +506,7 @@ impl Server {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let shared = state.shared();
-        if let Some(relay) = &shared.kv_relay {
-            relay.set_load_source(Arc::new(LoadFromState(Arc::downgrade(state))));
-        }
+        shared.set_kv_load_source(Arc::new(LoadFromState(Arc::downgrade(state))));
         let metrics_listener = config
             .metrics_bind_address
             .as_deref()
@@ -424,7 +529,7 @@ impl Server {
             &["", service_name],
             Arc::new(move || health_state.shared().is_serving()),
         );
-        let kv_relay = shared.kv_relay.clone();
+        let kv_relay = shared.kv_relay();
         let silence = config.silence_bounds();
         let ServicerConfig {
             bind_address,
@@ -441,8 +546,10 @@ impl Server {
             move |listener: TcpListener, shutdown: Shutdown, last_error| async move {
                 // The KV-event relay follows the publisher from the start,
                 // before any gateway asks, so its history and live-block
-                // record cover the engine's whole life.
-                if let Some(relay) = &kv_relay {
+                // record cover the engine's whole life. Move `kv_relay` here so
+                // this closure does not pin an extra `Arc` if a wire later
+                // replaces the boot relay with handshake-discovered sources.
+                if let Some(relay) = kv_relay {
                     relay.start_at_boot();
                 }
                 // The address as the engines logged it before the start
@@ -461,6 +568,7 @@ impl Server {
                     ipc_base_url,
                     handshake_address,
                     engine_count,
+                    parallel_config: Default::default(),
                     startup_timeout: engine_startup_timeout,
                     startup_ceiling: engine_startup_ceiling,
                     silence,
@@ -498,17 +606,7 @@ impl Server {
                         }),
                         shutdown.clone().map(|_| ()),
                     );
-                let forced = async move {
-                    let grace = shutdown.await;
-                    tokio::time::sleep(grace).await;
-                };
-                let result = tokio::select! {
-                    result = graceful => result.map_err(|error| error.to_string()),
-                    () = forced => {
-                        warn!("gRPC servicer closed its remaining connections after the drain grace");
-                        Ok(())
-                    }
-                };
+                let result = serve_with_grace(graceful, shutdown).await;
                 // The handshake endpoint goes with the server, not with the
                 // runtime: a connect still waiting for its engine is ended
                 // here, so its socket drops while the runtime can still run
@@ -567,240 +665,5 @@ impl Server {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::mpsc;
-
-    use super::*;
-    use crate::{metrics::Identity, record_error};
-
-    fn shared() -> Shared {
-        let metrics = ServicerMetrics::new(
-            &Identity {
-                model: "m".to_string(),
-                wire: "test",
-                ranks: 1,
-                max_model_len: 8,
-                matches_string_stops: false,
-                processes_media: false,
-            },
-            false,
-        )
-        .expect("metrics without a listener");
-        Shared::new(None, metrics, None, None)
-    }
-
-    /// Before the engine is up every reader answers from the launcher's
-    /// figures alone: no capacity, the launcher's window or none, the
-    /// launcher's version or `unknown`, the launcher's ranks or one.
-    #[test]
-    fn the_handshake_readers_fall_back_to_the_launcher_before_the_engine_is_up() {
-        let shared = shared();
-        assert!(shared.ready().is_none());
-        assert_eq!(shared.kv_capacity_tokens(), 0);
-        assert_eq!(shared.running_window(64), 64);
-        assert_eq!(shared.running_window(0), 0);
-        assert_eq!(shared.engine_version("0.5.1", "wire-"), "0.5.1");
-        assert_eq!(shared.engine_version("", "wire-"), "unknown");
-        assert_eq!(shared.rank_count(4), 4);
-        assert_eq!(shared.rank_count(0), 1);
-        assert_eq!(shared.rank_count(-2), 1);
-    }
-
-    /// The stop waits only for an endpoint file of its own: a path nothing
-    /// holds yet. A file already there is an earlier process's, and an
-    /// address that names no file leaves nothing to wait for.
-    #[tokio::test]
-    async fn the_stop_waits_only_for_a_handshake_endpoint_of_its_own() {
-        use std::os::unix::net::UnixListener;
-
-        let dir = tempfile::tempdir().expect("a temporary directory");
-        let path = dir.path().join("handshake");
-        let address = format!("ipc://{}", path.display());
-        assert_eq!(
-            own_handshake_endpoint(&address).await,
-            Some(path.display().to_string())
-        );
-
-        std::fs::write(&path, b"").expect("an earlier process's file");
-        assert_eq!(own_handshake_endpoint(&address).await, None);
-        assert_eq!(own_handshake_endpoint("tcp://127.0.0.1:5555").await, None);
-
-        std::fs::remove_file(&path).expect("the file goes");
-        let listener = UnixListener::bind(&path).expect("a listener");
-        assert_eq!(
-            own_handshake_endpoint(&address).await,
-            None,
-            "a socket a listener answers at is a live process's"
-        );
-        drop(listener);
-        // The bind sequence sweeps a leftover on Linux alone.
-        let swept = cfg!(target_os = "linux").then(|| path.display().to_string());
-        assert_eq!(
-            own_handshake_endpoint(&address).await,
-            swept,
-            "a leftover socket reads as free where the bind sequence sweeps it"
-        );
-    }
-
-    /// The drain switch closes admission with health; the readiness switch
-    /// admits the owner's own warm-up requests alone, and its release admits
-    /// everyone again.
-    #[test]
-    fn the_two_switches_differ_in_admission() {
-        let shared = shared();
-        assert!(shared.registry.is_accepting());
-        assert!(!shared.is_serving(), "no engine link yet");
-        assert_eq!(shared.health_message("healthy"), "Engine is starting");
-        assert_eq!(shared.snapshot().state, Some(ServicerState::Starting));
-
-        shared.set_ready(false);
-        assert!(
-            shared.registry.is_accepting(),
-            "readiness held: a hold is not a drain"
-        );
-        assert_eq!(shared.health_message("healthy"), "Warming up");
-        let refused = shared
-            .registry
-            .register("chatcmpl-1")
-            .err()
-            .expect("a foreign request is refused while readiness is held");
-        assert_eq!(refused.message(), "servicer is warming up");
-        let (own, _cancel) = shared
-            .registry
-            .register("smg-warmup-1")
-            .expect("the warm-up's own request is admitted");
-        drop(own);
-
-        shared.set_serving(false);
-        assert!(!shared.registry.is_accepting(), "a drain closes admission");
-        assert_eq!(shared.health_message("healthy"), "Draining");
-        assert_eq!(shared.snapshot().state, Some(ServicerState::Draining));
-
-        shared.set_serving(true);
-        assert!(shared.registry.is_accepting());
-        assert_eq!(shared.health_message("healthy"), "Engine is starting");
-        assert_eq!(
-            shared
-                .registry
-                .register("chatcmpl-2")
-                .err()
-                .expect("lifting the drain does not lift the readiness hold")
-                .message(),
-            "servicer is warming up"
-        );
-
-        shared.set_ready(true);
-        let (foreign, _cancel) = shared
-            .registry
-            .register("chatcmpl-2")
-            .expect("the release admits every request again");
-        drop(foreign);
-    }
-
-    /// Without a link the engine is "still connecting"; a recorded failure
-    /// names itself.
-    #[test]
-    fn the_engine_error_reads_the_link() {
-        let shared = shared();
-        assert!(!shared.engine_ready());
-        let status = shared.engine().err().expect("no client yet");
-        assert_eq!(status.code(), tonic::Code::Unavailable);
-        assert_eq!(status.message(), "engine is still connecting");
-
-        shared.engine.fail("refused".to_string());
-        let status = shared.engine().err().expect("still no client");
-        assert_eq!(status.message(), "engine connection failed: refused");
-        assert_eq!(shared.health_message("healthy"), "Engine connection failed");
-        assert_eq!(shared.snapshot().state, Some(ServicerState::EngineDown));
-    }
-
-    /// A wire of the shared state alone: no engine, no load figures.
-    struct TestState(Shared);
-
-    impl WireState for TestState {
-        fn shared(&self) -> &Shared {
-            &self.0
-        }
-    }
-
-    impl RankLoads for TestState {
-        fn rank_load(
-            &self,
-            _dp_rank: Option<i32>,
-        ) -> Option<smg_grpc_client::common_proto::EngineLoad> {
-            None
-        }
-
-        fn engine_link(&self) -> &EngineLink {
-            &self.0.engine
-        }
-
-        fn rank_count(&self) -> usize {
-            1
-        }
-    }
-
-    /// Once the listener is bound, the start hands the wire's connect the
-    /// inputs the configuration said and runs it on the server runtime; what
-    /// the connect records in its error slot is the server's last error.
-    #[test]
-    fn the_start_hands_the_connect_the_configurations_inputs_once_bound() {
-        let state = Arc::new(TestState(shared()));
-        let mut config =
-            ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "tcp://127.0.0.1:1");
-        config.engine_count = 3;
-        config.engine_startup_timeout = Duration::from_secs(7);
-        config.engine_startup_ceiling = None;
-        config.engine_silence_timeout = Duration::from_secs(11);
-        config.engine_prefill_tokens_per_sec = 500;
-        let (seen_tx, seen_rx) = mpsc::channel();
-        let server = Server::start(
-            "smg-test-servicer",
-            config,
-            "test.Service",
-            "Test",
-            &state,
-            Routes::default(),
-            move |inputs| async move {
-                record_error(&inputs.last_error, "the test's connect failed".to_string());
-                let _ = seen_tx.send((
-                    inputs.ipc_base_url,
-                    inputs.handshake_address,
-                    inputs.engine_count,
-                    inputs.startup_timeout,
-                    inputs.startup_ceiling,
-                    inputs.silence.window,
-                    inputs.silence.prefill_tokens_per_sec,
-                    std::thread::current().name().map(str::to_string),
-                ));
-            },
-        )
-        .expect("the server starts");
-        let (ipc, handshake, engines, timeout, ceiling, window, rate, thread) = seen_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the connect ran");
-        assert_eq!(ipc, "ipc:///tmp/engine");
-        assert_eq!(handshake, "tcp://127.0.0.1:1");
-        assert_eq!(engines, 3);
-        assert_eq!(timeout, Duration::from_secs(7));
-        assert_eq!(ceiling, None);
-        assert_eq!(window, Duration::from_secs(11));
-        assert_eq!(rate, 500);
-        assert_eq!(
-            thread.as_deref(),
-            Some("smg-servicer-rt"),
-            "the server runtime"
-        );
-        assert!(server.running());
-        assert_eq!(
-            server
-                .last_error()
-                .expect("the slot is readable")
-                .as_deref(),
-            Some("the test's connect failed")
-        );
-        server
-            .stop(&state.0, Duration::from_secs(5))
-            .expect("the server stops");
-    }
-}
+#[path = "../tests/unit/servicer/tests.rs"]
+mod tests;

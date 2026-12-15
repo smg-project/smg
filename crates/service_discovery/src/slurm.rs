@@ -383,6 +383,9 @@ async fn poll(
                 kv_connector: None,
                 kv_role: None,
                 kv_engine_id: None,
+                pairing_protocol: None,
+                transport_tag: None,
+                expected_pool_tls_digest: None,
                 compat_labels: BTreeMap::new(),
             });
         }
@@ -901,4 +904,5 @@ impl SlurmDiscovery {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/slurm/tests.rs"]
 mod tests;

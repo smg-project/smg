@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from infra.constants import ConnectionMode, Runtime, zmq_backend
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 
 # setup_backend pulls in the cloud SDKs; skip if the env lacks them.
 setup_backend = pytest.importorskip("fixtures.setup_backend")

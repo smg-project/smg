@@ -14,7 +14,7 @@ use tonic::Status;
 use super::{embed, generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries, rank_entry, Capacity, RankFigures},
+    load_report::{mean, rank_entries, rank_entry, RankFigures},
     proto_json::{insert_capacity, struct_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
@@ -46,6 +46,12 @@ pub(super) async fn health_check_with(
             message: state.shared.health_message(PASSED).to_string(),
         };
     }
+    if state.prepared.get().is_some_and(|runtime| !runtime.ready()) {
+        return sg::HealthCheckResponse {
+            healthy: false,
+            message: "prepared runtime unhealthy or quarantined".to_string(),
+        };
+    }
     if health_probe::disaggregated_role(&state.model.server_args_json) {
         return sg::HealthCheckResponse {
             healthy: true,
@@ -61,7 +67,10 @@ pub(super) async fn health_check_with(
             }
         }
     };
-    let verdict = health_probe::run(timeout, || client.last_output_at(), probe(state)).await;
+    // The probe is a whole generate request: boxed, it leaves the future of
+    // the health check small.
+    let probe = Box::pin(probe(state));
+    let verdict = health_probe::run(timeout, || client.last_output_at(), probe).await;
     sg::HealthCheckResponse {
         healthy: verdict.healthy(),
         message: match verdict {
@@ -155,6 +164,32 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
     let ready = state.shared.ready();
     let max_total_num_tokens = state.shared.kv_capacity_tokens();
     let mut server_args = struct_from_json(&model.server_args_json);
+    if let Some(config) = &state.managed_config {
+        let managed_ready = state.prepared.get().is_some_and(|runtime| runtime.ready());
+        let capability = config.capabilities(managed_ready);
+        for (key, value) in [
+            (
+                "sglang_prepared",
+                serde_json::to_string(&capability).unwrap_or_default(),
+            ),
+            (
+                "sglang_prepared_key",
+                smg_grpc_client::sglang_managed::prepared_pairing_key(&capability),
+            ),
+        ] {
+            server_args.fields.insert(
+                key.into(),
+                prost_types::Value {
+                    kind: Some(prost_types::value::Kind::StringValue(value)),
+                },
+            );
+        }
+    }
+    // The servicer writes the key itself because the launcher's package has
+    // its own version.
+    server_args
+        .fields
+        .extend([engine_zmq_adapter::cache_partition_fields_arg()]);
     if state.media.is_some() {
         for (key, value) in [
             ("mm_processor", "smg"),
@@ -211,15 +246,15 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
 /// `include` sections have no source on this wire.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsResponse, Status> {
     let client = state.shared.engine()?;
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
+    let kv_capacity = state.shared.kv_capacity_tokens();
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
     let (loads, aggregate) = rank_entries(
         client.get_loads().loads,
-        capacity.max_total_num_tokens,
+        kv_capacity,
         ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity),
-        |dp_rank| unreported_entry(state, dp_rank, &capacity),
+        |load, figures| reported_entry(state, load, figures, kv_capacity),
+        |dp_rank| unreported_entry(state, dp_rank, kv_capacity),
     );
     let aggregate = sg::AggregateMetrics {
         total_running_reqs: aggregate.running,
@@ -247,14 +282,14 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
 /// engine makes it a rank); a rank past the connected ones has no entry.
 pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<sg::SchedulerLoad> {
     let client = state.shared.engine().ok()?;
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
+    let kv_capacity = state.shared.kv_capacity_tokens();
     rank_entry(
         |index| client.rank_load(index),
-        capacity.max_total_num_tokens,
+        kv_capacity,
         state.shared.rank_count(state.model.data_parallel_size),
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity),
-        |rank| unreported_entry(state, rank, &capacity),
+        |load, figures| reported_entry(state, load, figures, kv_capacity),
+        |rank| unreported_entry(state, rank, kv_capacity),
     )
 }
 
@@ -266,7 +301,7 @@ fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
-    capacity: &Capacity,
+    max_total_num_tokens: i32,
 ) -> sg::SchedulerLoad {
     let estimate = state
         .shared
@@ -278,8 +313,8 @@ fn reported_entry(
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
         num_used_tokens: figures.used_tokens,
-        max_total_num_tokens: capacity.max_total_num_tokens,
-        max_running_requests: capacity.max_running_requests,
+        max_total_num_tokens,
+        max_running_requests: state.rank_window(figures.dp_rank),
         token_usage: figures.usage,
         utilization: figures.usage,
         num_waiting_uncached_tokens: estimate.queued_token_work,
@@ -292,12 +327,12 @@ fn reported_entry(
 
 /// A connected rank no load tail has reported yet: a zero-filled entry with
 /// the servicer's own figures for the rank (see [`rank_entries`]).
-fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> sg::SchedulerLoad {
+fn unreported_entry(state: &State, dp_rank: i32, max_total_num_tokens: i32) -> sg::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     sg::SchedulerLoad {
         dp_rank,
-        max_running_requests: capacity.max_running_requests,
-        max_total_num_tokens: capacity.max_total_num_tokens,
+        max_running_requests: state.rank_window(dp_rank),
+        max_total_num_tokens,
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,

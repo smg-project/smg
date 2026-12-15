@@ -390,10 +390,11 @@ class VllmWorkerLauncher(WorkerLauncher):
 
         SMG (the router) binds the tcp handshake + ipc data-plane sockets it
         derives from the ipc:// worker URL; the engines connect in. An
-        engine-level ``--data-parallel-size N`` (after ``--``) launches a
-        grouped worker: N engines on one socket set, balanced by the
-        connector. The default stays one standalone engine per worker;
-        running several workers is dense data parallelism.
+        engine-level ``--data-parallel-size N`` (after ``--``) launches an
+        engine group: N engines on one socket set, which the router, given
+        their count, registers as one worker per engine. The default stays
+        one standalone engine per worker; running several workers is dense
+        data parallelism.
         """
         engine_dp = _backend_arg_int(backend_args, "--data-parallel-size", 1)
         rpc_port = _zmq_handshake_port(_zmq_ipc_url(port))
@@ -452,10 +453,11 @@ class TokenspeedWorkerLauncher(WorkerLauncher):
 
         SMG (the router) binds the tcp handshake + ipc data-plane sockets it
         derives from the ipc:// worker URL; the engines connect in. An
-        engine-level ``--data-parallel-size N`` (after ``--``) launches a
-        grouped worker: N ranks on one socket set, each dialing with its own
-        identity (``--zmq-engine-index`` is the group's base). The default
-        stays one standalone engine per worker.
+        engine-level ``--data-parallel-size N`` (after ``--``) launches an
+        engine group: N ranks on one socket set, each dialing with its own
+        identity (``--zmq-engine-index`` is the group's base), which the
+        router, given their count, registers as one worker per rank. The
+        default stays one standalone engine per worker.
 
         Two ports are the launcher's to own, or co-located workers collide:
 
@@ -929,6 +931,14 @@ def _require_rust_servicer_hook(explicit: bool = True) -> None:
     require_upstream_hook(explicit=explicit)
 
 
+_POLICY_SPEC_SWITCHES = (
+    "--print-policy-spec",
+    "--check-policy-spec",
+    "--router-print-policy-spec",
+    "--router-check-policy-spec",
+)
+
+
 def parse_serve_args(
     argv: list[str] | None = None,
 ) -> tuple[str, argparse.Namespace, list[str]]:
@@ -954,6 +964,11 @@ def parse_serve_args(
     RouterArgs.add_cli_args(pre_parser, use_router_prefix=True, exclude_host_port=True)
     serve_router_args, backend_args = pre_parser.parse_known_args(argv)
     backend = serve_router_args.backend
+    # The policy spec switches start nothing, and this command starts workers
+    # first, so it takes neither: no worker is handed one either.
+    for switch in _POLICY_SPEC_SWITCHES:
+        if switch in backend_args:
+            pre_parser.error(f"{switch} is taken by smg launch alone, not by smg serve")
 
     # ZMQ direct-backend is a same-host engine connection; vLLM EngineCore,
     # TokenSpeed and SGLang speak a supported ZMQ wire protocol.
@@ -1105,7 +1120,8 @@ class ServeOrchestrator:
             # router must await N engines per worker handshake.
             engine_dp = _backend_arg_int(self.backend_args, "--data-parallel-size", 1)
             if engine_dp > 1:
-                router_args.zmq_engine_count = engine_dp
+                router_args.engine_count = engine_dp
+                router_args.zmq_engine_count = None
         # Router-level retries and circuit breaker are redundant when there is a
         # single worker — per-worker resilience already handles failures — so
         # disable them by default for dp<=1. Users who want them must run dp>1.

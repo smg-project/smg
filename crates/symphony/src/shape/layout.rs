@@ -158,7 +158,9 @@ impl Written {
 /// call is `lead`, the region's terminal, `header`, `before`, the parameters (each as `parameter`
 /// says, `between` two of them), `after`, `trailer` and `close`. The text `between` and `after`
 /// begin with alike follows every parameter (the newline a template writes after each), so a call
-/// that writes no parameter has `before` and then the rest of `after`.
+/// that writes no parameter has `before` and then the rest of `after`. Under the JSON syntax
+/// ([`CallSyntax::Json`]) a call is the table's opening marker, `header`, the arguments, `trailer`
+/// and the closing marker, and no other part is written.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CallLayout {
     /// What the template writes before the call's terminal, where a call is the first thing the
@@ -268,8 +270,9 @@ pub struct Layout {
 /// Why a layout does not fit a table.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    /// The table's calls are not given as data, or their arguments are neither tagged parameters
-    /// nor one JSON value, the two ways of writing them a layout knows.
+    /// The table's calls are neither given as data nor the JSON syntax's, or the arguments of
+    /// calls given as data are neither tagged parameters nor one JSON value, the two ways of
+    /// writing them a layout knows.
     #[error("the table's calls are not tagged parameters or a JSON value given as data")]
     Calls,
     /// A layout that writes a parameter, or text around the parameters, for arguments that are
@@ -289,7 +292,8 @@ pub enum LayoutError {
     /// search for parameters would find one.
     #[error("the text {0} the parameters holds the literal a parameter's tag begins with")]
     Trigger(&'static str),
-    /// A terminal the layout names that has no such row in the table.
+    /// A terminal the layout names that has no such row in the table; or, under the JSON syntax, a
+    /// close named for a call at all: such a call ends with the table's closing marker alone.
     #[error("the {0} is no terminal that closes it in the table")]
     Close(&'static str),
     /// A thought or an answer the table has no state for.
@@ -346,10 +350,20 @@ impl Layout {
     /// terminal with a row out of the call's state, or, for none, the table's stop row closes the
     /// call; and the table has a thought and an answer where the layout writes them, the stop
     /// ending the answer only where a stop token closes it, and a close the layout names for
-    /// either a terminal with a row out of its state.
+    /// either a terminal with a row out of its state. A table of the JSON syntax
+    /// ([`CallSyntax::Json`]) fits a layout whose call writes nothing, or a header that holds the
+    /// name once and no other place, with its trailer, and no other part and no close (the
+    /// table's markers open and close each call); its thought and its answer are held the same
+    /// way. The header's text is not read back as the object the syntax reads: that it spells
+    /// one is for whoever gives the layout to get right.
     pub fn check(&self, format: &Format) -> Result<(), LayoutError> {
-        let Some(CallSyntax::Shaped(shape)) = format.call_syntax() else {
-            return Err(LayoutError::Calls);
+        let shape = match format.call_syntax() {
+            Some(CallSyntax::Shaped(shape)) => shape,
+            Some(CallSyntax::Json) => {
+                self.json_parts()?;
+                return self.check_rows(format);
+            }
+            _ => return Err(LayoutError::Calls),
         };
         let tag = match &shape.arguments {
             Arguments::Params { tag, .. } => Some(tag),
@@ -437,6 +451,53 @@ impl Layout {
             }
         }
         self.check_rows(format)
+    }
+
+    /// The call a layout may write for a table of the JSON syntax, the one question
+    /// [`Self::check`] and [`Self::json_call`] ask: `Ok(false)` for a call that writes nothing,
+    /// `Ok(true)` for a header that holds the name once and no other place, with its trailer. No
+    /// part beside the two is written, and no close is named: the table's markers open and close
+    /// each call.
+    fn json_parts(&self) -> Result<bool, LayoutError> {
+        let call = &self.call;
+        if !call.lead.0.is_empty() {
+            return Err(LayoutError::Places("lead"));
+        }
+        let header = &call.header;
+        let written = !header.0.is_empty() || !call.trailer.is_empty();
+        if written
+            && (header.places(Slot::Name) != 1
+                || header.places(Slot::Key) + header.places(Slot::Value) > 0
+                || header.indexes() > 0)
+        {
+            return Err(LayoutError::Places("header"));
+        }
+        if !call.parameter.0.is_empty()
+            || !call.before.is_empty()
+            || !call.between.is_empty()
+            || !call.after.is_empty()
+        {
+            return Err(LayoutError::JsonArguments);
+        }
+        if call.close.is_some() {
+            return Err(LayoutError::Close("call's close"));
+        }
+        Ok(written)
+    }
+
+    /// What the layout writes around the arguments of a call to `name` under the JSON syntax: the
+    /// header, `name` in its place, and the trailer. `name` is the text of the name as a JSON
+    /// string, without the quotes, which the header writes. `None` where the call the layout
+    /// writes is not one [`Self::check`] holds for the syntax, or writes nothing: the call then
+    /// takes the family's spelling.
+    pub(crate) fn json_call(&self, name: &str) -> Option<(String, &str)> {
+        match self.json_parts() {
+            Ok(true) => Some((
+                self.call.header.around_the_index(name).0,
+                &self.call.trailer,
+            )),
+            _ => None,
+        }
     }
 
     /// The header as written for a call to `name` after `terminal`, if the shape's header reads it
@@ -537,7 +598,12 @@ impl Layout {
         };
         match &self.call.close {
             Some(close) if !closes(calls, close) => return Err(LayoutError::Close("call's close")),
-            None if !format.stop_closes(calls) => return Err(LayoutError::Close("call's stop")),
+            // Under the JSON syntax the table's closing marker ends each call.
+            None if !format.stop_closes(calls)
+                && !matches!(format.call_syntax(), Some(CallSyntax::Json)) =>
+            {
+                return Err(LayoutError::Close("call's stop"));
+            }
             _ => {}
         }
         if let Some(thought) = &self.thought {
@@ -894,13 +960,13 @@ mod tests {
     }
 
     #[test]
-    fn only_calls_given_as_data_have_a_layout() {
+    fn only_calls_given_as_data_or_under_the_json_syntax_have_a_layout() {
         let plain = Format::new("plain")
             .terminal("open", "<c")
             .state("outside", Emits::Content)
             .state("call", Emits::Arguments)
             .transition("outside", "open", "call")
-            .calls(CallSyntax::Json);
+            .calls(CallSyntax::JsonList);
         assert_eq!(layout().check(&plain), Err(LayoutError::Calls));
     }
 

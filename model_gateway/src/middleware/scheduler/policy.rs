@@ -3,10 +3,17 @@
 //! Trait-shaped so a future store-backed implementation (with async lookup +
 //! sync cache) can land without touching the admission middleware.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use super::{Class, SchedulerSettings};
-use crate::tenant::TenantKey;
+use crate::{
+    config::RouterConfig,
+    middleware::auth::AuthConfig,
+    tenant::{is_canonical_serving_tenant_key, TenantKey, MAX_TENANT_ID_LEN},
+};
 
 /// Per-tenant policy. The single field today is [`Self::max_class`]; future
 /// non-breaking additions: `weight: u32`, `slot_quota: Option<usize>`,
@@ -76,6 +83,66 @@ impl TenantPolicyResolver for StaticTenantPolicyResolver {
     }
 }
 
+/// The serving identities of one set of keys: the configuration's, or the
+/// ones in force after a reload. The request path keeps every scheduler
+/// override.
+#[derive(Default)]
+pub(crate) struct ServingTenants {
+    authenticated: HashSet<TenantKey>,
+    trust_header: bool,
+}
+
+impl ServingTenants {
+    pub(crate) fn from_config(config: &RouterConfig) -> Self {
+        let keys = AuthConfig::with_tenant_keys(config.api_key.clone(), &config.tenant_api_keys);
+        Self {
+            authenticated: keys.tenant_keys(),
+            trust_header: config.tenant_resolution.trust_tenant_header,
+        }
+    }
+
+    /// These tenants with the authenticated ones `keys` hold now.
+    pub(crate) fn served_by(&self, keys: &AuthConfig) -> Self {
+        Self {
+            authenticated: keys.tenant_keys(),
+            trust_header: self.trust_header,
+        }
+    }
+
+    /// With serving auth, the keys exhaust the callers. Otherwise an unlisted
+    /// IP can take the default under the same wildcard as a band-zero probe.
+    pub(crate) fn candidates<'a>(
+        &'a self,
+        classes: Option<&'a StaticTenantPolicyResolver>,
+    ) -> (i32, impl Iterator<Item = &'a str>) {
+        let open = classes.filter(|_| self.authenticated.is_empty());
+        let unlisted = open.map_or(0, |resolver| resolver.default.max_class.band().max(0));
+        let overrides = open
+            .into_iter()
+            .flat_map(|resolver| resolver.policies.keys());
+        let keys = self.authenticated.iter().chain(overrides);
+        (unlisted, keys.map(TenantKey::as_str))
+    }
+
+    pub(crate) fn band_for(
+        &self,
+        classes: Option<&StaticTenantPolicyResolver>,
+        key: &str,
+    ) -> Option<i32> {
+        let tenant = TenantKey::new(key);
+        let resolves = if self.authenticated.is_empty() {
+            is_canonical_serving_tenant_key(key)
+                && !key.starts_with("auth:")
+                && key
+                    .strip_prefix("header:")
+                    .is_none_or(|id| self.trust_header && id.len() <= MAX_TENANT_ID_LEN)
+        } else {
+            self.authenticated.contains(&tenant)
+        };
+        resolves.then(|| classes.map_or(0, |resolver| resolver.policy(&tenant).max_class.band()))
+    }
+}
+
 impl TenantPolicyResolver for Arc<dyn TenantPolicyResolver> {
     fn policy(&self, tenant: &TenantKey) -> TenantPolicy {
         (**self).policy(tenant)
@@ -83,58 +150,5 @@ impl TenantPolicyResolver for Arc<dyn TenantPolicyResolver> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::middleware::scheduler::{PrioritySchedulerYaml, TenantPolicyConfig};
-
-    #[test]
-    fn test_empty_resolver_returns_default() {
-        let resolver = StaticTenantPolicyResolver::with_default(Class::Default);
-        let policy = resolver.policy(&TenantKey::new("anonymous"));
-        assert_eq!(policy.max_class, Class::Default);
-    }
-
-    #[test]
-    fn test_known_tenant_overrides_default() {
-        let mut tenant_policies = HashMap::new();
-        tenant_policies.insert(
-            "auth:acme".to_string(),
-            TenantPolicyConfig {
-                max_class: Class::Interactive,
-            },
-        );
-        let yaml = PrioritySchedulerYaml {
-            classes: Default::default(),
-            tenant_policies,
-        };
-        let settings =
-            SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, Some(&yaml)).unwrap();
-        let resolver = StaticTenantPolicyResolver::from_settings(&settings);
-
-        let known = resolver.policy(&TenantKey::new("auth:acme"));
-        assert_eq!(known.max_class, Class::Interactive);
-
-        // Unknown tenant still gets the default.
-        let unknown = resolver.policy(&TenantKey::new("anonymous"));
-        assert_eq!(unknown.max_class, Class::Default);
-    }
-
-    #[test]
-    fn test_resolver_trait_object_dispatches() {
-        let resolver: Arc<dyn TenantPolicyResolver> =
-            Arc::new(StaticTenantPolicyResolver::with_default(Class::Interactive));
-        // Dispatch through the &dyn TenantPolicyResolver impl on Arc.
-        let policy = resolver.policy(&TenantKey::new("anything"));
-        assert_eq!(policy.max_class, Class::Interactive);
-    }
-
-    #[test]
-    fn test_clamp_via_min_with_resolved_policy() {
-        // Demonstrate the admission-time clamp: effective = min(header, policy.max_class).
-        let resolver = StaticTenantPolicyResolver::with_default(Class::Default);
-        let header_class = Class::Interactive; // client asked for interactive
-        let policy = resolver.policy(&TenantKey::new("anonymous"));
-        let effective = std::cmp::min(header_class, policy.max_class);
-        assert_eq!(effective, Class::Default);
-    }
-}
+#[path = "../../../tests/unit/middleware/scheduler/policy/tests.rs"]
+mod tests;

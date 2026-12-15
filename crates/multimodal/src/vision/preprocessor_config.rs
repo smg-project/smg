@@ -23,6 +23,10 @@ pub struct PatchSize {
 /// normalized to `{"height": H, "width": W}` so every existing accessor keeps
 /// working. Without this the whole config fails to deserialize with
 /// "invalid type: sequence, expected a map".
+///
+/// One bare whole number (`"size": 224`, the older spelling some checkpoints
+/// still hold) is the shortest edge, exactly as the one-element sequence
+/// `[224]` is. A float, a negative number and a string stay an error.
 fn deserialize_size<'de, D>(deserializer: D) -> Result<Option<HashMap<String, u32>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -32,6 +36,7 @@ where
     enum SizeSpec {
         Map(HashMap<String, u32>),
         Pair(Vec<u32>),
+        Bare(u32),
     }
 
     let Some(spec) = Option::<SizeSpec>::deserialize(deserializer)? else {
@@ -39,6 +44,7 @@ where
     };
 
     match spec {
+        SizeSpec::Bare(edge) => Ok(Some(HashMap::from([("shortest_edge".to_string(), edge)]))),
         SizeSpec::Map(map) => Ok(Some(map)),
         SizeSpec::Pair(dims) => match dims.as_slice() {
             [height, width] => Ok(Some(HashMap::from([
@@ -54,6 +60,32 @@ where
             )),
         },
     }
+}
+
+/// Custom deserializer for `crop_size`: a mapping passes through untouched, and
+/// one bare whole number (`"crop_size": 224`) is the square of that side, as
+/// the reference image processors read it. A float, a negative number and a
+/// string stay an error.
+fn deserialize_crop_size<'de, D>(deserializer: D) -> Result<Option<HashMap<String, u32>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    #[serde(expecting = "crop_size must be a map or one whole number")]
+    enum CropSpec {
+        Map(HashMap<String, u32>),
+        Bare(u32),
+    }
+
+    Ok(
+        Option::<CropSpec>::deserialize(deserializer)?.map(|spec| match spec {
+            CropSpec::Map(map) => map,
+            CropSpec::Bare(side) => {
+                HashMap::from([("height".to_string(), side), ("width".to_string(), side)])
+            }
+        }),
+    )
 }
 
 /// Custom deserializer for patch_size that handles both integer and dict formats.
@@ -187,12 +219,14 @@ pub struct PreProcessorConfig {
     pub resampling: Option<usize>,
 
     /// Target size for resizing
-    /// Can be {"height": H, "width": W}, {"shortest_edge": S}, or [H, W]
+    /// Can be {"height": H, "width": W}, {"shortest_edge": S}, [H, W], or one
+    /// bare whole number S (the shortest edge)
     #[serde(default, deserialize_with = "deserialize_size")]
     pub size: Option<HashMap<String, u32>>,
 
-    /// Target size for center cropping
-    #[serde(default)]
+    /// Target size for center cropping: {"height": H, "width": W}, or one bare
+    /// whole number (the square of that side)
+    #[serde(default, deserialize_with = "deserialize_crop_size")]
     pub crop_size: Option<HashMap<String, u32>>,
 
     // =====================
@@ -223,7 +257,8 @@ pub struct PreProcessorConfig {
     #[serde(default)]
     pub num_crops: Option<usize>,
 
-    /// Phi4-Vision: dynamic HD max crops
+    /// The crop budget of an upstream Phi4-Vision config. No processor of this
+    /// crate applies it; Inkling2 refuses a config that sets it.
     #[serde(default)]
     pub dynamic_hd: Option<usize>,
 
@@ -336,7 +371,7 @@ impl PreProcessorConfig {
     /// Get patch size as a simple usize.
     ///
     /// Returns the height value from PatchSize if available, falling back to provided default.
-    pub fn get_patch_size(&self, default: usize) -> usize {
+    pub(crate) fn get_patch_size(&self, default: usize) -> usize {
         self.patch_size
             .as_ref()
             .and_then(|p| p.height)
@@ -355,7 +390,7 @@ impl PreProcessorConfig {
     }
 
     /// Get image mean as fixed array, with fallback to CLIP defaults.
-    pub fn get_image_mean(&self) -> [f64; 3] {
+    pub(crate) fn get_image_mean(&self) -> [f64; 3] {
         self.image_mean
             .as_ref()
             .and_then(|v| {
@@ -369,7 +404,7 @@ impl PreProcessorConfig {
     }
 
     /// Get image std as fixed array, with fallback to CLIP defaults.
-    pub fn get_image_std(&self) -> [f64; 3] {
+    pub(crate) fn get_image_std(&self) -> [f64; 3] {
         self.image_std
             .as_ref()
             .and_then(|v| {
@@ -386,7 +421,7 @@ impl PreProcessorConfig {
     ///
     /// Handles both `{"height": H, "width": W}` and `{"shortest_edge": S}` formats.
     /// Returns (height, width).
-    pub fn get_target_size(&self) -> Option<(u32, u32)> {
+    pub(crate) fn get_target_size(&self) -> Option<(u32, u32)> {
         self.size.as_ref().map(|s| {
             // Try explicit height/width first
             let h = s
@@ -403,9 +438,21 @@ impl PreProcessorConfig {
         })
     }
 
+    /// The (height, width) of a `size` that spells both and no shortest edge:
+    /// the exact size the reference's CLIP-style resize gives the image, the
+    /// aspect not kept. A side of zero is no size to resize to.
+    pub(crate) fn get_exact_size(&self) -> Option<(u32, u32)> {
+        let size = self.size.as_ref()?;
+        if size.contains_key("shortest_edge") {
+            return None;
+        }
+        let (height, width) = (*size.get("height")?, *size.get("width")?);
+        (height > 0 && width > 0).then_some((height, width))
+    }
+
     /// Get a scalar value from the `size` map, such as `shortest_edge` or
     /// `longest_edge`.
-    pub fn get_size_value(&self, key: &str) -> Option<usize> {
+    pub(crate) fn get_size_value(&self, key: &str) -> Option<usize> {
         self.size
             .as_ref()
             .and_then(|s| s.get(key))
@@ -416,14 +463,14 @@ impl PreProcessorConfig {
         self.get_size_value("shortest_edge")
     }
 
-    pub fn get_longest_edge(&self) -> Option<usize> {
+    pub(crate) fn get_longest_edge(&self) -> Option<usize> {
         self.get_size_value("longest_edge")
     }
 
     /// Get crop size.
     ///
     /// Returns (height, width).
-    pub fn get_crop_size(&self) -> Option<(u32, u32)> {
+    pub(crate) fn get_crop_size(&self) -> Option<(u32, u32)> {
         self.crop_size.as_ref().map(|s| {
             let h = s.get("height").copied().unwrap_or(224);
             let w = s.get("width").copied().unwrap_or(224);
@@ -432,7 +479,7 @@ impl PreProcessorConfig {
     }
 
     /// Get rescale factor with default.
-    pub fn get_rescale_factor(&self) -> f64 {
+    pub(crate) fn get_rescale_factor(&self) -> f64 {
         self.rescale_factor.unwrap_or(1.0 / 255.0)
     }
 
@@ -452,7 +499,7 @@ impl PreProcessorConfig {
     /// swallows a type mismatch into `None`, and a silent default would change an alignment
     /// factor or the token geometry, so the gateway's placeholder count would disagree with the
     /// serving engine's with no trace.
-    pub fn extra_usize(&self, key: &str) -> Result<Option<usize>, &serde_json::Value> {
+    pub(crate) fn extra_usize(&self, key: &str) -> Result<Option<usize>, &serde_json::Value> {
         let Some(value) = self.extra.get(key) else {
             return Ok(None);
         };
@@ -468,8 +515,8 @@ impl PreProcessorConfig {
     }
 
     // Common default values
-    pub const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
-    pub const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
+    pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
+    pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 }
 
 #[cfg(test)]
@@ -478,6 +525,41 @@ mod tests {
     use crate::vision::transforms::{
         TransparentBgConfig, TransparentBgFillStage, TransparentBgPattern,
     };
+
+    #[test]
+    fn a_bare_size_is_the_shortest_edge_and_a_bare_crop_size_the_square() {
+        let bare = PreProcessorConfig::from_json(r#"{"size": 224, "crop_size": 224}"#).unwrap();
+        assert_eq!(bare.get_shortest_edge(), Some(224));
+        assert_eq!(bare.get_crop_size(), Some((224, 224)));
+
+        let spelled = PreProcessorConfig::from_json(
+            r#"{"size": [224], "crop_size": {"height": 224, "width": 224}}"#,
+        )
+        .unwrap();
+        assert_eq!(bare.size, spelled.size);
+        assert_eq!(bare.crop_size, spelled.crop_size);
+    }
+
+    #[test]
+    fn a_size_or_crop_size_that_is_no_whole_number_stays_an_error() {
+        for key in ["size", "crop_size"] {
+            for value in ["224.0", "224.5", "-224", r#""224""#, "true"] {
+                let json = format!(r#"{{"{key}": {value}}}"#);
+                assert!(PreProcessorConfig::from_json(&json).is_err(), "{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_crop_size_says_what_it_takes() {
+        let error = PreProcessorConfig::from_json(r#"{"crop_size": "224"}"#).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("crop_size must be a map or one whole number"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn test_parse_clip_config() {

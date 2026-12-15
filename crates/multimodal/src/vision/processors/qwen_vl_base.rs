@@ -38,20 +38,21 @@ use crate::{
         execution::{scope as parallel_scope, task_count},
         preprocessor_config::PreProcessorConfig,
         processor::{
-            ModelSpecificValue, PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor,
+            reserve_video_buffer, ModelSpecificValue, PreprocessedEncoderInputs, VideoBuffer,
+            VideoClipOptions, VisionPreProcessor,
         },
         rgb_runs,
         transforms::{
-            par_threads, pil_to_filter, resize, resize_bicubic_torch_aa,
-            resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, round_half_to_even,
-            TransformError,
+            buffer_over_decoder_limit, par_threads, pil_to_filter, resize, resize_bicubic_torch_aa,
+            resize_bicubic_torch_aa_pooled, resize_bicubic_torch_aa_rgb, resize_rgb_bytes,
+            rgb_bytes, round_half_to_even, ClipBicubic, TransformError, TENSOR_PIXEL_BYTES,
         },
     },
 };
 
 /// Configuration for a Qwen VL processor variant.
 #[derive(Debug, Clone)]
-pub struct QwenVLConfig {
+pub(crate) struct QwenVLConfig {
     /// Vision encoder patch size
     pub patch_size: usize,
     /// Merge size for token reduction
@@ -86,7 +87,7 @@ impl QwenVLConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QwenVideoResizeMode {
+pub(crate) enum QwenVideoResizeMode {
     TotalVolume,
     PerFrame,
 }
@@ -94,7 +95,7 @@ pub enum QwenVideoResizeMode {
 /// What a clip's `video_second_per_grid`, the time one temporal patch spans
 /// in the position ids, divides the temporal patch size by.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum QwenVideoTiming {
+pub(crate) enum QwenVideoTiming {
     /// The rate the clip was sampled at, which the Qwen2-VL line's
     /// processors read from the video metadata.
     SampledRate,
@@ -123,6 +124,25 @@ struct QwenImagePlan {
     tokens: usize,
 }
 
+impl QwenImagePlan {
+    /// `image` resized to the target, or `None` where it has the target's
+    /// size. BICUBIC, the family's default, runs the torchvision `uint8`
+    /// kernel its reference processors run, on x86-64 into a buffer of the
+    /// crate's pool that the caller offers back once it has laid the patches
+    /// out ([`buffer_pool::recycle_image`]); elsewhere the torch rows allocate
+    /// their own and the pool turns them away. Another filter keeps the SIMD
+    /// resize.
+    fn resized(&self, image: &DynamicImage, filter: FilterType) -> Option<DynamicImage> {
+        self.needs_resize.then(|| {
+            if filter == FilterType::CatmullRom {
+                resize_bicubic_torch_aa_pooled(image, self.target_width, self.target_height)
+            } else {
+                resize(image, self.target_width, self.target_height, filter)
+            }
+        })
+    }
+}
+
 struct QwenVideoPlan {
     original_size: (u32, u32),
     target_width: u32,
@@ -138,6 +158,20 @@ struct QwenVideoPlan {
     filter: FilterType,
     do_resize: bool,
     norm: PixelNorm,
+}
+
+impl QwenVideoPlan {
+    /// The kernels the frames of a clip share: built once for `frames` frames
+    /// of `width` x `height`, the first frame's size, where the family's
+    /// BICUBIC resizes them. A clip of one frame shares none.
+    fn shared_resize(&self, frames: usize, width: u32, height: u32) -> Option<ClipBicubic> {
+        if self.do_resize && self.filter == FilterType::CatmullRom {
+            let target = (self.target_width, self.target_height);
+            ClipBicubic::torch_aa(frames, (width, height), target)
+        } else {
+            None
+        }
+    }
 }
 
 /// The per-channel normalization the patch bytes carry, in the reference
@@ -198,6 +232,215 @@ pub(super) fn pixel_norm(
 /// a patch of up to 32 pixels a side (3 KiB).
 const PLANES_SCRATCH: usize = 3 * 32 * 32;
 
+/// How a band layout splits the rows of a sub-patch into its three channel
+/// planes, chosen once a call from the patch side: the run each row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubPatchSplit {
+    /// A splitter call a row: a run under eight pixels has no vector step to
+    /// gain from one call, so the image layouts keep a call a row for it.
+    Rows,
+    /// One call for all the rows, each row split in place
+    /// ([`rgb_runs::RgbSplitter::split_rows_short`]): runs of eight to
+    /// fifteen pixels.
+    Short,
+    /// One call for all the rows ([`rgb_runs::RgbSplitter::split_rows`]).
+    Whole,
+}
+
+impl SubPatchSplit {
+    /// The split of the image layouts for `patch_size`.
+    fn for_image(patch_size: usize) -> Self {
+        match patch_size {
+            0..rgb_runs::SHORT_RUN => Self::Rows,
+            rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN => Self::Short,
+            _ => Self::Whole,
+        }
+    }
+
+    /// The split of the video layout for `patch_size`, which takes one call
+    /// for a sub-patch's rows at every side.
+    fn for_video(patch_size: usize) -> Self {
+        if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch_size) {
+            Self::Short
+        } else {
+            Self::Whole
+        }
+    }
+}
+
+/// One [`SubPatchSplit`], for a band layout compiled once for each: the
+/// `patch_size` rows of the sub-patch whose first pixel is pixel `first` of
+/// `raw` (interleaved RGB rows `width` pixels wide, so the rows lie `width`
+/// pixels apart) into `planes`, red, green and blue, each
+/// `patch_size * patch_size` bytes, row after row.
+trait SplitSubPatch {
+    fn split(
+        splitter: rgb_runs::RgbSplitter,
+        raw: &[u8],
+        width: usize,
+        first: usize,
+        patch_size: usize,
+        planes: [&mut [u8]; 3],
+    );
+
+    /// [`split`](Self::split) into each of `copies` planes laid back to back
+    /// in each channel (the temporal copies of a still image).
+    #[inline(always)]
+    fn split_copies(
+        splitter: rgb_runs::RgbSplitter,
+        raw: &[u8],
+        width: usize,
+        first: usize,
+        patch_size: usize,
+        copies: usize,
+        [red, green, blue]: [&mut [u8]; 3],
+    ) {
+        let plane = patch_size * patch_size;
+        for tp in 0..copies {
+            let at = tp * plane..(tp + 1) * plane;
+            Self::split(
+                splitter,
+                raw,
+                width,
+                first,
+                patch_size,
+                [&mut red[at.clone()], &mut green[at.clone()], &mut blue[at]],
+            );
+        }
+    }
+}
+
+/// [`SubPatchSplit::Rows`].
+struct SplitByRows;
+/// [`SubPatchSplit::Short`].
+struct SplitShortRows;
+/// [`SubPatchSplit::Whole`].
+struct SplitWholeRows;
+
+impl SplitSubPatch for SplitByRows {
+    #[inline(always)]
+    fn split(
+        splitter: rgb_runs::RgbSplitter,
+        raw: &[u8],
+        width: usize,
+        first: usize,
+        patch_size: usize,
+        [red, green, blue]: [&mut [u8]; 3],
+    ) {
+        for py in 0..patch_size {
+            let row = first + py * width;
+            let at = py * patch_size;
+            splitter.split(
+                &raw[row * 3..(row + patch_size) * 3],
+                &mut red[at..at + patch_size],
+                &mut green[at..at + patch_size],
+                &mut blue[at..at + patch_size],
+            );
+        }
+    }
+
+    /// Each row split once a copy before the next row, as the image patch
+    /// bytes have always been written.
+    #[inline(always)]
+    fn split_copies(
+        splitter: rgb_runs::RgbSplitter,
+        raw: &[u8],
+        width: usize,
+        first: usize,
+        patch_size: usize,
+        copies: usize,
+        [red, green, blue]: [&mut [u8]; 3],
+    ) {
+        for py in 0..patch_size {
+            let row = first + py * width;
+            let pixels = &raw[row * 3..(row + patch_size) * 3];
+            for tp in 0..copies {
+                let at = tp * patch_size * patch_size + py * patch_size;
+                splitter.split(
+                    pixels,
+                    &mut red[at..at + patch_size],
+                    &mut green[at..at + patch_size],
+                    &mut blue[at..at + patch_size],
+                );
+            }
+        }
+    }
+}
+
+/// The source bytes from a sub-patch's first row to the end of its last.
+#[inline]
+fn sub_patch_rows(raw: &[u8], width: usize, first: usize, patch_size: usize) -> &[u8] {
+    debug_assert!(
+        patch_size > 0,
+        "a sub-patch has rows: a zero patch size is refused before any band is laid out"
+    );
+    let end = first + (patch_size - 1) * width + patch_size;
+    &raw[first * 3..end * 3]
+}
+
+impl SplitSubPatch for SplitShortRows {
+    #[inline(always)]
+    fn split(
+        splitter: rgb_runs::RgbSplitter,
+        raw: &[u8],
+        width: usize,
+        first: usize,
+        patch_size: usize,
+        [red, green, blue]: [&mut [u8]; 3],
+    ) {
+        splitter.split_rows_short(
+            sub_patch_rows(raw, width, first, patch_size),
+            width,
+            red,
+            green,
+            blue,
+            patch_size,
+        );
+    }
+}
+
+impl SplitSubPatch for SplitWholeRows {
+    #[inline(always)]
+    fn split(
+        splitter: rgb_runs::RgbSplitter,
+        raw: &[u8],
+        width: usize,
+        first: usize,
+        patch_size: usize,
+        [red, green, blue]: [&mut [u8]; 3],
+    ) {
+        splitter.split_rows(
+            sub_patch_rows(raw, width, first, patch_size),
+            width,
+            red,
+            green,
+            blue,
+            patch_size,
+        );
+    }
+}
+
+/// `$body` with `$S` the [`SplitSubPatch`] that `$split` names: one match a
+/// call, ahead of the bands, each arm a layout compiled for its split.
+macro_rules! with_split {
+    ($split:expr, $S:ident => $body:expr) => {
+        match $split {
+            SubPatchSplit::Rows => {
+                type $S = SplitByRows;
+                $body
+            }
+            SubPatchSplit::Short => {
+                type $S = SplitShortRows;
+                $body
+            }
+            SubPatchSplit::Whole => {
+                type $S = SplitWholeRows;
+                $body
+            }
+        }
+    };
+}
+
 fn dispatch_patch_blocks<T: Send + Sync>(
     region: &mut [T],
     n_blocks: usize,
@@ -231,7 +474,13 @@ fn resize_rgb_frame_to_raw(
     target_width: u32,
     target_height: u32,
     filter: FilterType,
+    shared: Option<&ClipBicubic>,
 ) -> Result<Vec<u8>, TransformError> {
+    // A frame of the size the clip's kernels were built for runs over them.
+    let (width, height) = (frame.width, frame.height);
+    if let Some(resized) = shared.and_then(|pair| pair.resize(width, height, frame.data)) {
+        return Ok(resized);
+    }
     // BICUBIC (Qwen default) uses the torchvision `uint8` kernel the family's
     // reference processors run, same as the image path; other filters keep
     // the SIMD resizer.
@@ -262,6 +511,7 @@ fn prepare_video_rgb_frame<'a>(
     target_height: u32,
     filter: FilterType,
     do_resize: bool,
+    shared: Option<&ClipBicubic>,
 ) -> Result<VideoFrameRgb<'a>, TransformError> {
     if do_resize && (frame.width != target_width || frame.height != target_height) {
         Ok(VideoFrameRgb {
@@ -272,6 +522,7 @@ fn prepare_video_rgb_frame<'a>(
                 target_width,
                 target_height,
                 filter,
+                shared,
             )?),
         })
     } else {
@@ -283,14 +534,24 @@ fn prepare_video_rgb_frame<'a>(
     }
 }
 
+impl QwenVideoPlan {
+    fn reserve_buffers(&self) -> Result<(), TransformError> {
+        reserve_video_buffer(VideoBuffer::OutputElements(self.output_values))?;
+        if self.do_resize && self.original_size != (self.target_width, self.target_height) {
+            // Parallel temporal groups can hold resized RGB frames together. The
+            // patch count includes every padded RGB frame, bounding their bytes.
+            reserve_video_buffer(VideoBuffer::ScratchBytes(self.output_values))?;
+        }
+        Ok(())
+    }
+}
+
 fn prepare_video_rgb_chunk<'a>(
     frames: &[RgbFrameRef<'a>],
     temporal_index: usize,
     temporal_patch_size: usize,
-    target_width: u32,
-    target_height: u32,
-    filter: FilterType,
-    do_resize: bool,
+    plan: &QwenVideoPlan,
+    shared: Option<&ClipBicubic>,
 ) -> Result<Vec<VideoFrameRgb<'a>>, TransformError> {
     let mut prepared = Vec::with_capacity(temporal_patch_size);
     prepare_video_frame_chunk(
@@ -301,10 +562,11 @@ fn prepare_video_rgb_chunk<'a>(
         |frame_index| {
             prepare_video_rgb_frame(
                 frames[frame_index],
-                target_width,
-                target_height,
-                filter,
-                do_resize,
+                plan.target_width,
+                plan.target_height,
+                plan.filter,
+                plan.do_resize,
+                shared,
             )
         },
     )?;
@@ -340,7 +602,16 @@ fn resize_dynamic_frame_to_raw(
     target_width: u32,
     target_height: u32,
     filter: FilterType,
+    shared: Option<&ClipBicubic>,
 ) -> (usize, usize, Vec<u8>) {
+    // A frame of the size the clip's kernels were built for runs over them.
+    let (width, height) = frame.dimensions();
+    let shared = shared
+        .filter(|pair| pair.takes(width, height))
+        .and_then(|pair| pair.resize(width, height, &rgb_bytes(frame).2));
+    if let Some(resized) = shared {
+        return (target_width as usize, target_height as usize, resized);
+    }
     let resized = if filter == FilterType::CatmullRom {
         resize_bicubic_torch_aa(frame, target_width, target_height)
     } else {
@@ -363,6 +634,9 @@ pub struct QwenVLProcessorBase {
     allow_video_dimensions_below_factor: bool,
     raise_rounded_sides_to_factor: bool,
     video_timing: QwenVideoTiming,
+    /// A frame size `(height, width)` the family planned for one clip, taken
+    /// in place of the size `smart_resize_video` gives.
+    video_frame_target: Option<(usize, usize)>,
     transforms: QwenTransforms,
 }
 
@@ -398,26 +672,30 @@ impl QwenTransforms {
 impl QwenVLProcessorBase {
     /// Create a new processor with the given configuration and the default
     /// preprocessor config's transforms.
-    pub fn new(config: QwenVLConfig) -> Self {
+    pub(crate) fn new(config: QwenVLConfig) -> Self {
         Self::from_configs(config, &PreProcessorConfig::default())
     }
 
     /// Create a processor with the given configuration and the transforms
     /// `preprocessor_config` sets (resize filter, resize switch,
     /// normalization).
-    pub fn from_configs(config: QwenVLConfig, preprocessor_config: &PreProcessorConfig) -> Self {
+    pub(crate) fn from_configs(
+        config: QwenVLConfig,
+        preprocessor_config: &PreProcessorConfig,
+    ) -> Self {
         Self {
             transforms: QwenTransforms::resolve(&config, preprocessor_config),
             config,
             allow_video_dimensions_below_factor: false,
             raise_rounded_sides_to_factor: false,
             video_timing: QwenVideoTiming::SampledRate,
+            video_frame_target: None,
         }
     }
 
     /// Resolve the transforms from `config`, keeping this processor's
     /// geometry.
-    pub fn with_preprocessor_config(mut self, config: &PreProcessorConfig) -> Self {
+    pub(crate) fn with_preprocessor_config(mut self, config: &PreProcessorConfig) -> Self {
         self.transforms = QwenTransforms::resolve(&self.config, config);
         self
     }
@@ -446,6 +724,19 @@ impl QwenVLProcessorBase {
         self
     }
 
+    /// This processor for one clip whose frames are resized to `height` by
+    /// `width`, a size on the patch grid. The clip still passes the checks of
+    /// `smart_resize_video`.
+    pub(super) fn with_video_frame_target(mut self, height: usize, width: usize) -> Self {
+        self.video_frame_target = Some((height, width));
+        self
+    }
+
+    /// Return the explicit `(height, width)` video frame target set for one clip, if any.
+    pub(super) fn video_frame_target(&self) -> Option<(usize, usize)> {
+        self.video_frame_target
+    }
+
     /// Whether frames are resized to the planned grid (`do_resize`).
     pub(super) fn resizes(&self) -> bool {
         self.transforms.do_resize
@@ -463,10 +754,14 @@ impl QwenVLProcessorBase {
 
     /// Allow non-zero video dimensions below the patch-alignment factor.
     ///
-    /// Some model families upscale these inputs to the minimum aligned size,
-    /// while Qwen processors reject them. This opt-in preserves the Qwen
-    /// default and lets wrappers select the model-specific behavior.
-    pub fn allow_video_dimensions_below_factor(mut self) -> Self {
+    /// Some model families raise each side of such a clip to the minimum
+    /// aligned size, and this opt-in lets their wrappers select that
+    /// behavior. Without it [`smart_resize_video`](Self::smart_resize_video)
+    /// scales the clip up first where the budget is the clip's volume, as
+    /// the reference of that road does, and sizes each frame from its own
+    /// dimensions where the budget is per frame, as that road's reference
+    /// does.
+    pub(crate) fn allow_video_dimensions_below_factor(mut self) -> Self {
         self.allow_video_dimensions_below_factor = true;
         self
     }
@@ -480,7 +775,7 @@ impl QwenVLProcessorBase {
     /// MiniMax-M3 reference takes `max(factor, round(...))` on each side first,
     /// so such an image keeps its rounded long side (28x112) and skips the
     /// scale-up. This opt-in selects the latter; the default is the Qwen rule.
-    pub fn raise_rounded_sides_to_factor(mut self) -> Self {
+    pub(crate) fn raise_rounded_sides_to_factor(mut self) -> Self {
         self.raise_rounded_sides_to_factor = true;
         self
     }
@@ -510,7 +805,7 @@ impl QwenVLProcessorBase {
         self.config.video_min_pixels
     }
 
-    pub fn video_max_pixels(&self) -> usize {
+    pub(crate) fn video_max_pixels(&self) -> usize {
         self.config.video_max_pixels
     }
 
@@ -535,7 +830,7 @@ impl QwenVLProcessorBase {
 
     /// Divide a clip's temporal patch size by `timing`'s rate for its
     /// `video_second_per_grid`, rather than by the rate it was sampled at.
-    pub fn with_video_timing(mut self, timing: QwenVideoTiming) -> Self {
+    pub(crate) fn with_video_timing(mut self, timing: QwenVideoTiming) -> Self {
         self.video_timing = timing;
         self
     }
@@ -549,8 +844,8 @@ impl QwenVLProcessorBase {
     ) -> Result<QwenVideoPlan, TransformError> {
         let temporal_patch_size = self.config.temporal_patch_size;
         let padded_frames = frame_count.div_ceil(temporal_patch_size) * temporal_patch_size;
-        let (target_height, target_width) =
-            self.smart_resize_video(frame_count, height as usize, width as usize)?;
+        let sized = self.smart_resize_video(frame_count, height as usize, width as usize)?;
+        let (target_height, target_width) = self.video_frame_target.unwrap_or(sized);
         let (grid_t, grid_h, grid_w) =
             self.calculate_grid_thw(target_height, target_width, padded_frames);
         let patch_features =
@@ -668,7 +963,7 @@ impl QwenVLProcessorBase {
     /// # Errors
     /// - If height or width is zero
     /// - If aspect ratio exceeds 200:1
-    pub fn smart_resize(
+    pub(crate) fn smart_resize(
         &self,
         height: usize,
         width: usize,
@@ -733,15 +1028,42 @@ impl QwenVLProcessorBase {
         h_bar = h_bar.max(factor);
         w_bar = w_bar.max(factor);
 
+        // The resized image is held to the allocation limit of the image
+        // decoder by the largest buffer it becomes, the float patch tensor of
+        // the image laid over the whole temporal patch: a pixel budget that
+        // plans past it is refused here, before any buffer is built.
+        let pixel_bytes = TENSOR_PIXEL_BYTES.saturating_mul(self.config.temporal_patch_size as u64);
+        if let Some((bytes, limit)) =
+            buffer_over_decoder_limit(w_bar as u64, h_bar as u64, pixel_bytes)
+        {
+            return Err(TransformError::InvalidShape {
+                expected: format!(
+                    "a resized image whose float tensor is at most {limit} bytes (the image decoder's limit for one decoded image), not {h_bar}x{w_bar} of {bytes} bytes"
+                ),
+                actual: vec![height, width],
+            });
+        }
+
         Ok((h_bar, w_bar))
     }
 
     /// Smart resize for Qwen3-style video processors.
     ///
-    /// `TotalVolume` applies the pixel budget to the padded sampled video
-    /// volume (`T * H * W`), while `PerFrame` applies it to each frame's
-    /// spatial area (`H * W`).
-    pub fn smart_resize_video(
+    /// `TotalVolume` applies the pixel budget to the sampled video volume
+    /// (`T * H * W`, with `T` rounded half to even to the temporal patch as
+    /// the reference rounds it), while `PerFrame` applies it to each
+    /// frame's spatial area (`H * W`).
+    ///
+    /// A clip with a side below the factor is scaled up first in
+    /// `TotalVolume`, both sides by the larger of `factor / height` and
+    /// `factor / width`, truncated, as the reference scales it, and every
+    /// later test reads the scaled size. `PerFrame` rounds each side as it
+    /// stands, as its reference does: a side at or under half the factor
+    /// rounds to zero, the frame reads under the least area and is sized
+    /// from its own dimensions. A processor that opted in through
+    /// [`allow_video_dimensions_below_factor`](Self::allow_video_dimensions_below_factor)
+    /// raises each rounded side to the factor in both modes.
+    pub(crate) fn smart_resize_video(
         &self,
         num_frames: usize,
         height: usize,
@@ -763,12 +1085,29 @@ impl QwenVLProcessorBase {
             });
         }
 
-        if !self.allow_video_dimensions_below_factor && (height < factor || width < factor) {
-            return Err(TransformError::InvalidShape {
-                expected: format!("height and width >= factor ({factor})"),
-                actual: vec![height, width],
-            });
-        }
+        let given = [height, width];
+        let (height, width) = if !self.allow_video_dimensions_below_factor
+            && (height < factor || width < factor)
+        {
+            match self.config.video_resize_mode {
+                // The reference scales both sides by the larger of the two
+                // ratios and truncates, in this order of operations, so the
+                // ratio bound, the rounding and the budget below read the
+                // size it reads.
+                QwenVideoResizeMode::TotalVolume => {
+                    let scale = (factor as f64 / height as f64).max(factor as f64 / width as f64);
+                    (
+                        (height as f64 * scale) as usize,
+                        (width as f64 * scale) as usize,
+                    )
+                }
+                // The per-frame reference tests the ratio alone and rounds
+                // each side as it stands.
+                QwenVideoResizeMode::PerFrame => (height, width),
+            }
+        } else {
+            (height, width)
+        };
 
         let max_dim = height.max(width) as f64;
         let min_dim = height.min(width) as f64;
@@ -776,22 +1115,37 @@ impl QwenVLProcessorBase {
         if aspect_ratio > 200.0 {
             return Err(TransformError::InvalidShape {
                 expected: "aspect ratio < 200:1".to_string(),
-                actual: vec![height, width],
+                actual: given.to_vec(),
             });
         }
 
         let mut h_bar = round_half_to_even(height as f64 / factor as f64) as usize * factor;
         let mut w_bar = round_half_to_even(width as f64 / factor as f64) as usize * factor;
-        h_bar = h_bar.max(factor);
-        w_bar = w_bar.max(factor);
+        // The per-frame reference does not raise a rounded side to the
+        // factor: a side at or under half the factor rounds to zero, the
+        // frame reads under the least area and the arm below sizes it from
+        // its own dimensions.
+        let keeps_zero = !self.allow_video_dimensions_below_factor
+            && self.config.video_resize_mode == QwenVideoResizeMode::PerFrame;
+        if !keeps_zero {
+            h_bar = h_bar.max(factor);
+            w_bar = w_bar.max(factor);
+        }
 
         let (budget_scale, resized_pixels) = match self.config.video_resize_mode {
             QwenVideoResizeMode::TotalVolume => {
-                let padded_frames = num_frames.div_ceil(self.config.temporal_patch_size)
-                    * self.config.temporal_patch_size;
+                // The reference tests the volume with the frame count
+                // rounded half to even to the temporal patch (five frames
+                // count as four), not padded up as the grid is. A clip
+                // shorter than one temporal patch, which the reference
+                // refuses, counts as one patch.
+                let temporal = self.config.temporal_patch_size;
+                let counted_frames =
+                    (round_half_to_even(num_frames as f64 / temporal as f64) as usize * temporal)
+                        .max(temporal);
                 (
                     num_frames as f64,
-                    padded_frames as f64 * h_bar as f64 * w_bar as f64,
+                    counted_frames as f64 * h_bar as f64 * w_bar as f64,
                 )
             }
             QwenVideoResizeMode::PerFrame => (1.0, h_bar as f64 * w_bar as f64),
@@ -807,6 +1161,26 @@ impl QwenVLProcessorBase {
             let beta = (self.config.video_min_pixels as f64 / source_pixels).sqrt();
             h_bar = ((height as f64 * beta / factor as f64).ceil() as usize) * factor;
             w_bar = ((width as f64 * beta / factor as f64).ceil() as usize) * factor;
+        }
+
+        // A side that rounded to nothing is lifted to one factor, as the
+        // image road lifts it: with a per-frame least area of zero the arm
+        // above never fires. Every other side stands at the factor or above.
+        h_bar = h_bar.max(factor);
+        w_bar = w_bar.max(factor);
+
+        // Every frame is held to the allocation limit of the image decoder by
+        // its share of the float patch tensor, as the image plan holds its
+        // image: a pixel budget that plans past it is refused here, before
+        // any frame buffer is built, as a shape error, so the gateway answers
+        // the clip once and runs no second pass of this plan.
+        if let Some((bytes, limit)) =
+            buffer_over_decoder_limit(w_bar as u64, h_bar as u64, TENSOR_PIXEL_BYTES)
+        {
+            let [given_h, given_w] = given;
+            return Err(TransformError::ShapeError(format!(
+                "a {given_w}x{given_h} frame resizes to {w_bar}x{h_bar} with a float tensor of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
+            )));
         }
 
         Ok((h_bar, w_bar))
@@ -1100,18 +1474,33 @@ impl QwenVLProcessorBase {
         let region = output.get_mut(base_idx..end_idx).ok_or_else(|| {
             TransformError::ShapeError("Qwen video patch output range out of bounds".to_string())
         })?;
-        dispatch_patch_blocks(region, n_blocks, block_out, |block_start, band| {
-            Self::patchify_video_rgb_block_band(
-                frames,
-                width,
-                patch_size,
-                merge_size,
-                merged_patch,
-                pc_blocks,
-                block_start,
-                band,
-            );
-        });
+        if SubPatchSplit::for_video(patch_size) == SubPatchSplit::Short {
+            dispatch_patch_blocks(region, n_blocks, block_out, |block_start, band| {
+                Self::patchify_video_rgb_block_band_short(
+                    frames,
+                    width,
+                    patch_size,
+                    merge_size,
+                    merged_patch,
+                    pc_blocks,
+                    block_start,
+                    band,
+                );
+            });
+        } else {
+            dispatch_patch_blocks(region, n_blocks, block_out, |block_start, band| {
+                Self::patchify_video_rgb_block_band(
+                    frames,
+                    width,
+                    patch_size,
+                    merge_size,
+                    merged_patch,
+                    pc_blocks,
+                    block_start,
+                    band,
+                );
+            });
+        }
         *out_idx = end_idx;
 
         Ok(())
@@ -1149,17 +1538,73 @@ impl QwenVLProcessorBase {
                     let (green, blue) = rest.split_at_mut(channel);
                     for (tp, frame) in frames.iter().enumerate() {
                         let raw = frame.data.as_ref();
-                        for py in 0..patch_size {
-                            let row = (y0 + mh * patch_size + py) * width + x0 + mw * patch_size;
-                            let pixels = &raw[row * 3..(row + patch_size) * 3];
-                            let at = tp * patch_size * patch_size + py * patch_size;
-                            splitter.split(
-                                pixels,
-                                &mut red[at..at + patch_size],
-                                &mut green[at..at + patch_size],
-                                &mut blue[at..at + patch_size],
-                            );
-                        }
+                        // The patch's rows lie a frame width apart.
+                        let first = (y0 + mh * patch_size) * width + x0 + mw * patch_size;
+                        let end = first + (patch_size - 1) * width + patch_size;
+                        let at = tp * patch_size * patch_size;
+                        let plane = at..at + patch_size * patch_size;
+                        splitter.split_rows(
+                            &raw[first * 3..end * 3],
+                            width,
+                            &mut red[plane.clone()],
+                            &mut green[plane.clone()],
+                            &mut blue[plane],
+                            patch_size,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Self::patchify_video_rgb_block_band`] for patch sides of eight to
+    /// fifteen pixels, each sub-patch split by
+    /// [`rgb_runs::RgbSplitter::split_rows_short`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "RGB video patchifier: frame window + grid dims + output band"
+    )]
+    fn patchify_video_rgb_block_band_short(
+        frames: &[VideoFrameRgb<'_>],
+        width: usize,
+        patch_size: usize,
+        merge_size: usize,
+        merged_patch: usize,
+        pc_blocks: usize,
+        block_start: usize,
+        band: &mut [u8],
+    ) {
+        let block_out = merge_size * merge_size * 3 * frames.len() * patch_size * patch_size;
+        // One sub-patch's channel block: `[temporal, patch_h, patch_w]`.
+        let channel = frames.len() * patch_size * patch_size;
+        let splitter = rgb_runs::RgbSplitter::detect();
+        for (bi, chunk) in band.chunks_mut(block_out).enumerate() {
+            let blk = block_start + bi;
+            let pr = blk / pc_blocks;
+            let pc = blk % pc_blocks;
+            let y0 = pr * merged_patch;
+            let x0 = pc * merged_patch;
+
+            for mh in 0..merge_size {
+                for mw in 0..merge_size {
+                    let base = (mh * merge_size + mw) * 3 * channel;
+                    let (red, rest) = chunk[base..base + 3 * channel].split_at_mut(channel);
+                    let (green, blue) = rest.split_at_mut(channel);
+                    for (tp, frame) in frames.iter().enumerate() {
+                        let raw = frame.data.as_ref();
+                        // The patch's rows lie a frame width apart.
+                        let first = (y0 + mh * patch_size) * width + x0 + mw * patch_size;
+                        let end = first + (patch_size - 1) * width + patch_size;
+                        let at = tp * patch_size * patch_size;
+                        let plane = at..at + patch_size * patch_size;
+                        splitter.split_rows_short(
+                            &raw[first * 3..end * 3],
+                            width,
+                            &mut red[plane.clone()],
+                            &mut green[plane.clone()],
+                            &mut blue[plane],
+                            patch_size,
+                        );
                     }
                 }
             }
@@ -1205,19 +1650,22 @@ impl QwenVLProcessorBase {
         let region = output.get_mut(base_idx..end_idx).ok_or_else(|| {
             TransformError::ShapeError("Qwen image patch output range out of bounds".to_string())
         })?;
-        dispatch_patch_blocks(region, n_blocks, block_out, |block_start, band| {
-            Self::patchify_image_rgb_block_band(
-                raw,
-                width,
-                patch_size,
-                merge_size,
-                temporal_patch_size,
-                merged_patch,
-                pc_blocks,
-                block_start,
-                band,
-            );
-        });
+        with_split!(
+            SubPatchSplit::for_image(patch_size),
+            S => dispatch_patch_blocks(region, n_blocks, block_out, |block_start, band| {
+                Self::patchify_image_rgb_block_band::<S>(
+                    raw,
+                    width,
+                    patch_size,
+                    merge_size,
+                    temporal_patch_size,
+                    merged_patch,
+                    pc_blocks,
+                    block_start,
+                    band,
+                );
+            })
+        );
         *out_idx = end_idx;
 
         Ok(())
@@ -1227,7 +1675,7 @@ impl QwenVLProcessorBase {
         clippy::too_many_arguments,
         reason = "RGB image patchifier: raw bytes + grid dims + output band"
     )]
-    fn patchify_image_rgb_block_band(
+    fn patchify_image_rgb_block_band<S: SplitSubPatch>(
         raw: &[u8],
         width: usize,
         patch_size: usize,
@@ -1251,25 +1699,21 @@ impl QwenVLProcessorBase {
 
             for mh in 0..merge_size {
                 for mw in 0..merge_size {
-                    // The sub-patch's three channel blocks, written row by
-                    // row from the source row's three channel runs; the
-                    // temporal copies repeat the row.
+                    // The sub-patch's three channel blocks, each temporal
+                    // copy split from the source rows.
                     let base = (mh * merge_size + mw) * 3 * channel;
                     let (red, rest) = chunk[base..base + 3 * channel].split_at_mut(channel);
                     let (green, blue) = rest.split_at_mut(channel);
-                    for py in 0..patch_size {
-                        let row = (y0 + mh * patch_size + py) * width + x0 + mw * patch_size;
-                        let pixels = &raw[row * 3..(row + patch_size) * 3];
-                        for tp in 0..temporal_patch_size {
-                            let at = tp * patch_size * patch_size + py * patch_size;
-                            splitter.split(
-                                pixels,
-                                &mut red[at..at + patch_size],
-                                &mut green[at..at + patch_size],
-                                &mut blue[at..at + patch_size],
-                            );
-                        }
-                    }
+                    let first = (y0 + mh * patch_size) * width + x0 + mw * patch_size;
+                    S::split_copies(
+                        splitter,
+                        raw,
+                        width,
+                        first,
+                        patch_size,
+                        temporal_patch_size,
+                        [red, green, blue],
+                    );
                 }
             }
         }
@@ -1462,19 +1906,15 @@ impl QwenVLProcessorBase {
         // One image's resize and patch layout into its band: the work of one
         // task, whether it runs here or on the pool.
         let per_image = |image: &DynamicImage, plan: &QwenImagePlan, band: &mut [u8]| {
-            let resized;
-            let img_ref = if plan.needs_resize {
-                resized = if filter == FilterType::CatmullRom {
-                    resize_bicubic_torch_aa(image, plan.target_width, plan.target_height)
-                } else {
-                    resize(image, plan.target_width, plan.target_height, filter)
-                };
-                &resized
-            } else {
-                image
-            };
-            self.patchify_image_rgb_wire_into(img_ref, plan.grid_h, plan.grid_w, band, writer)
-                .err()
+            let resized = plan.resized(image, filter);
+            let img_ref = resized.as_ref().unwrap_or(image);
+            let outcome =
+                self.patchify_image_rgb_wire_into(img_ref, plan.grid_h, plan.grid_w, band, writer);
+            // The resized pixels have been read for the last time.
+            if let Some(resized) = resized {
+                buffer_pool::recycle_image(resized);
+            }
+            outcome.err()
         };
         let parallel_tasks = task_count(wire_len, images.len(), 1);
         if parallel_tasks <= 1 {
@@ -1573,20 +2013,23 @@ impl QwenVLProcessorBase {
                 output.len()
             )));
         }
-        dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
-            Self::patchify_image_rgb_wire_block_band(
-                raw,
-                width,
-                patch_size,
-                merge_size,
-                temporal_patch_size,
-                merged_patch,
-                pc_blocks,
-                block_start,
-                band,
-                writer,
-            );
-        });
+        with_split!(
+            SubPatchSplit::for_image(patch_size),
+            S => dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
+                Self::patchify_image_rgb_wire_block_band::<S>(
+                    raw,
+                    width,
+                    patch_size,
+                    merge_size,
+                    temporal_patch_size,
+                    merged_patch,
+                    pc_blocks,
+                    block_start,
+                    band,
+                    writer,
+                );
+            })
+        );
         Ok(())
     }
 
@@ -1594,7 +2037,7 @@ impl QwenVLProcessorBase {
         clippy::too_many_arguments,
         reason = "RGB image patchifier to the wire: raw bytes + grid dims + output band + the writer"
     )]
-    fn patchify_image_rgb_wire_block_band(
+    fn patchify_image_rgb_wire_block_band<S: SplitSubPatch>(
         raw: &[u8],
         width: usize,
         patch_size: usize,
@@ -1640,17 +2083,8 @@ impl QwenVLProcessorBase {
                     {
                         let (red, rest) = planes.split_at_mut(plane);
                         let (green, blue) = rest.split_at_mut(plane);
-                        for py in 0..patch_size {
-                            let row = (y0 + mh * patch_size + py) * width + x0 + mw * patch_size;
-                            let pixels = &raw[row * 3..(row + patch_size) * 3];
-                            let at = py * patch_size;
-                            splitter.split(
-                                pixels,
-                                &mut red[at..at + patch_size],
-                                &mut green[at..at + patch_size],
-                                &mut blue[at..at + patch_size],
-                            );
-                        }
+                        let first = (y0 + mh * patch_size) * width + x0 + mw * patch_size;
+                        S::split(splitter, raw, width, first, patch_size, [red, green, blue]);
                     }
                     let base = (mh * merge_size + mw) * 3 * channel;
                     for (c, source) in planes.chunks(plane).enumerate() {
@@ -1717,20 +2151,8 @@ impl VisionPreProcessor for QwenVLProcessorBase {
         // One image's resize and patch layout into its band: the work of one
         // task, whether it runs here or on the pool.
         let per_image = |image: &DynamicImage, plan: &QwenImagePlan, band: &mut [u8]| {
-            // BICUBIC (Qwen default) uses the torchvision `uint8` kernel the
-            // family's reference processors run; other filters keep the SIMD
-            // path.
-            let resized;
-            let img_ref = if plan.needs_resize {
-                resized = if filter == FilterType::CatmullRom {
-                    resize_bicubic_torch_aa(image, plan.target_width, plan.target_height)
-                } else {
-                    resize(image, plan.target_width, plan.target_height, filter)
-                };
-                &resized
-            } else {
-                image
-            };
+            let resized = plan.resized(image, filter);
+            let img_ref = resized.as_ref().unwrap_or(image);
             // Patchify directly from RGB bytes to avoid the intermediate
             // [C,H,W] tensor allocation. This matches the tensor path's
             // channel/temporal/spatial order.
@@ -1738,6 +2160,10 @@ impl VisionPreProcessor for QwenVLProcessorBase {
             let outcome =
                 self.patchify_image_rgb_into(img_ref, plan.grid_h, plan.grid_w, band, &mut out_idx);
             debug_assert!(outcome.is_err() || out_idx == band.len());
+            // The resized pixels have been read for the last time.
+            if let Some(resized) = resized {
+                buffer_pool::recycle_image(resized);
+            }
             outcome.err()
         };
         let parallel_tasks = task_count(total_patch_values, images.len(), 1);
@@ -1808,6 +2234,8 @@ impl VisionPreProcessor for QwenVLProcessorBase {
 
         let (width, height) = frames[0].dimensions();
         let plan = self.plan_video(frames.len(), width, height, clip)?;
+        plan.reserve_buffers()?;
+        let shared = plan.shared_resize(frames.len(), width, height);
         let temporal_patch_size = self.config.temporal_patch_size;
         // A pooled buffer, written end to end by the chunks below.
         let mut all_patches =
@@ -1831,6 +2259,7 @@ impl VisionPreProcessor for QwenVLProcessorBase {
                             plan.target_width,
                             plan.target_height,
                             plan.filter,
+                            shared.as_ref(),
                         );
                         Ok(VideoFrameRgb {
                             width,
@@ -1868,10 +2297,6 @@ impl VisionPreProcessor for QwenVLProcessorBase {
         TransformError::if_empty(frames)?;
 
         let plan = self.plan_video(frames.len(), frames[0].width, frames[0].height, clip)?;
-        let temporal_patch_size = self.config.temporal_patch_size;
-        // A pooled buffer, written end to end by the bands below.
-        let mut all_patches =
-            buffer_pool::try_take(plan.output_values).map_err(|error| self.refused(error))?;
         for frame in frames {
             let expected_len = (frame.width as usize)
                 .checked_mul(frame.height as usize)
@@ -1893,6 +2318,12 @@ impl VisionPreProcessor for QwenVLProcessorBase {
             }
         }
 
+        plan.reserve_buffers()?;
+        let shared = plan.shared_resize(frames.len(), frames[0].width, frames[0].height);
+        let temporal_patch_size = self.config.temporal_patch_size;
+        // A pooled buffer, written end to end by the bands below.
+        let mut all_patches =
+            buffer_pool::try_take(plan.output_values).map_err(|error| self.refused(error))?;
         let values_per_group = plan.grid_h * plan.grid_w * plan.patch_features;
         // The temporal groups from `first_group` on, into `output_band`: the
         // work of one band, whether it runs here or on the pool.
@@ -1906,10 +2337,8 @@ impl VisionPreProcessor for QwenVLProcessorBase {
                     frames,
                     temporal_index,
                     temporal_patch_size,
-                    plan.target_width,
-                    plan.target_height,
-                    plan.filter,
-                    plan.do_resize,
+                    &plan,
+                    shared.as_ref(),
                 )?;
                 let mut output_index = 0;
                 self.patchify_video_rgb_chunk_into(
@@ -2382,7 +2811,9 @@ mod tests {
         let split_blocks = n_blocks / 2;
         let split_at = split_blocks * block_out;
         let (first, second) = actual.split_at_mut(split_at);
-        QwenVLProcessorBase::patchify_image_rgb_block_band(
+        // The split the layout takes at this patch side.
+        assert_eq!(SubPatchSplit::for_image(patch_size), SubPatchSplit::Rows);
+        QwenVLProcessorBase::patchify_image_rgb_block_band::<SplitByRows>(
             raw.as_ref(),
             width,
             patch_size,
@@ -2393,7 +2824,7 @@ mod tests {
             0,
             first,
         );
-        QwenVLProcessorBase::patchify_image_rgb_block_band(
+        QwenVLProcessorBase::patchify_image_rgb_block_band::<SplitByRows>(
             raw.as_ref(),
             width,
             patch_size,
@@ -2481,6 +2912,50 @@ mod tests {
     }
 
     #[test]
+    fn tiny_video_reserves_upsampled_patches_before_allocation() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        use crate::vision::processor::with_video_memory_reservation;
+
+        let side = 28 * 235;
+        let processor = QwenVLProcessorBase::new(QwenVLConfig {
+            video_min_pixels: 2 * side * side,
+            video_max_pixels: 2 * side * side,
+            ..create_test_config()
+        });
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let pixels = [0; 8 * 8 * 3];
+        let frame = RgbFrameRef {
+            width: 8,
+            height: 8,
+            data: &pixels,
+        };
+        let planned = processor
+            .plan_video(2, frame.width, frame.height, &clip)
+            .unwrap();
+        assert!(planned.output_values >= 240 * 1024 * 1024);
+
+        let seen = Arc::new(AtomicUsize::new(0));
+        let budget_seen = Arc::clone(&seen);
+        let error = with_video_memory_reservation(
+            Some(Arc::new(move |buffer| {
+                let VideoBuffer::OutputElements(elements) = buffer else {
+                    panic!("expected the patch allocation");
+                };
+                budget_seen.store(elements, Ordering::Relaxed);
+                Err("test byte budget exhausted".into())
+            })),
+            || processor.preprocess_video_rgb(&[frame, frame], &clip),
+        )
+        .unwrap_err();
+        assert!(matches!(error, TransformError::CpuBudgetExhausted(_)));
+        assert_eq!(seen.load(Ordering::Relaxed), planned.output_values);
+    }
+
+    #[test]
     fn test_qwen_vl_base_factor() {
         let processor = QwenVLProcessorBase::new(create_test_config());
         assert_eq!(processor.get_factor(), 28); // 14 * 2
@@ -2490,13 +2965,78 @@ mod tests {
     fn test_video_dimension_guards() {
         let qwen = QwenVLProcessorBase::new(create_test_config());
         let permissive = qwen.clone().allow_video_dimensions_below_factor();
-        for (height, width) in [(20, 100), (100, 20), (1, 1), (27, 28), (28, 27)] {
-            assert!(matches!(
-                qwen.smart_resize_video(2, height, width),
-                Err(TransformError::InvalidShape { .. })
-            ));
+        let per_frame = QwenVLProcessorBase::new(QwenVLConfig {
+            video_resize_mode: QwenVideoResizeMode::PerFrame,
+            ..create_test_config()
+        });
+        // A side under the factor: the total-volume road scales the clip up
+        // first and takes the size the reference's own `smart_resize` gives
+        // for it, the per-frame road takes the size its reference's own
+        // per-frame function gives for the frame as it stands, and the
+        // opt-in sizes it from its own dimensions.
+        for (height, width, scaled, framed) in [
+            (20, 100, (168, 728), (224, 1008)),
+            (100, 20, (728, 168), (1008, 224)),
+            (1, 1, (336, 336), (448, 448)),
+            (27, 28, (336, 336), (448, 476)),
+            (28, 27, (336, 336), (476, 448)),
+        ] {
+            assert_eq!(
+                qwen.smart_resize_video(2, height, width).unwrap(),
+                scaled,
+                "{width} x {height}"
+            );
+            assert_eq!(
+                per_frame.smart_resize_video(2, height, width).unwrap(),
+                framed,
+                "{width} x {height} a frame"
+            );
             assert!(permissive.smart_resize_video(2, height, width).is_ok());
         }
+        // The zero corner of the per-frame road, under bounds small enough
+        // to show it (3,136 to 12,845,056 pixels a frame): a side under half
+        // the factor, or at half of it, rounds to zero, so the frame reads
+        // under the least area and is sized from its own dimensions, where a
+        // side raised to the factor first would leave it as wide as it came.
+        // With no least area the zero side is lifted to one factor.
+        let small_bounds = |video_min_pixels| {
+            QwenVLProcessorBase::new(QwenVLConfig {
+                video_resize_mode: QwenVideoResizeMode::PerFrame,
+                video_min_pixels,
+                video_max_pixels: 12_845_056,
+                ..create_test_config()
+            })
+        };
+        for (height, width, framed) in [
+            (13, 2600, (28, 812)),
+            (14, 2800, (28, 812)),
+            (12, 20, (56, 84)),
+            (1, 1, (56, 56)),
+        ] {
+            assert_eq!(
+                small_bounds(3136)
+                    .smart_resize_video(2, height, width)
+                    .unwrap(),
+                framed,
+                "{width} x {height} a frame"
+            );
+        }
+        assert_eq!(
+            small_bounds(0).smart_resize_video(2, 13, 2600).unwrap(),
+            (28, 2604)
+        );
+        assert!(matches!(
+            per_frame.smart_resize_video(2, 2, 401),
+            Err(TransformError::InvalidShape { expected, actual })
+                if expected.contains("aspect ratio") && actual == [2, 401]
+        ));
+        // A side ratio past the bound stays refused on the scaled size, and
+        // the refusal names the size the caller gave.
+        assert!(matches!(
+            qwen.smart_resize_video(2, 2, 401),
+            Err(TransformError::InvalidShape { expected, actual })
+                if expected.contains("aspect ratio") && actual == [2, 401]
+        ));
         for processor in [&qwen, &permissive] {
             for (height, width) in [(0, 100), (100, 0), (0, 0)] {
                 assert!(matches!(
@@ -2568,6 +3108,28 @@ mod tests {
         // Hugging Face uses the padded frame count for the threshold, but the
         // actual frame count for beta. Preserve that behavior for parity.
         assert_eq!((height, width), (4096, 4096));
+    }
+
+    #[test]
+    fn a_portrait_frame_is_held_to_the_limit_by_its_height() {
+        // A portrait frame of 3500 by 14000, whole factors inside a budget
+        // this large, plans as it stands: its float tensor passes the limit
+        // the image decoder admits for one decoded image while a square of
+        // its width fits it, so the frame is read by both of its sides. The
+        // plan alone is read, no buffer is built.
+        let processor = QwenVLProcessorBase::new(QwenVLConfig {
+            video_max_pixels: 1 << 30,
+            ..create_test_config()
+        });
+        let (height, width) = (14_000_u64, 3_500_u64);
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(width * width * TENSOR_PIXEL_BYTES <= limit);
+        assert!(width * height * TENSOR_PIXEL_BYTES > limit);
+        assert!(processor.smart_resize_video(2, 14_000, 3_500).is_err());
+        // The default budget shrinks the same frame within the limit.
+        assert!(QwenVLProcessorBase::new(create_test_config())
+            .smart_resize_video(2, 14_000, 3_500)
+            .is_ok());
     }
 
     #[test]
@@ -2877,5 +3439,401 @@ mod buffer_pool_tests {
             );
             assert!(second == reference, "the bytes differ on the reused buffer");
         });
+    }
+
+    /// A photo that needs a resize takes the resized pixels from the pool and
+    /// offers them back once its patches are laid out: on an empty pool the
+    /// resized pixels' buffer is back behind the run, and on an empty pool and
+    /// on a pool whose buffers hold the sentinel two photos of two sizes in a
+    /// row write the bytes of the photo resized on fresh buffers, on the wire
+    /// path and on the patch-bytes path. The reference's resize takes nothing
+    /// from the pool, which fills every buffer it hands out with the sentinel
+    /// in a debug build: a byte the pooled resize leaves unwritten differs.
+    #[test]
+    fn a_resized_photo_takes_its_pixels_from_the_pool_and_hands_them_back() {
+        use crate::{buffer_pool::SMALLEST, vision::execution::on_caller};
+        let processor = QwenVLProcessorBase::new(create_test_config());
+        let wire = |image: &DynamicImage| {
+            processor
+                .preprocess_wire(&[image], EncoderDtype::Float32)
+                .expect("one-pass")
+                .expect("preprocessed")
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .expect("the wire moves out")
+        };
+        let patches = |image: &DynamicImage| {
+            processor
+                .preprocess(&[image])
+                .expect("preprocessed")
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Uint8)
+                .expect("the patch bytes")
+        };
+        let check = |path: &str, run: &dyn Fn(&DynamicImage) -> Vec<u8>| {
+            let primed: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+            for class in 0..8 {
+                primed.recycle(vec![SENTINEL; SMALLEST << class]);
+            }
+            // 700x500 resizes its height alone; 610x650 then resizes both
+            // axes into the buffer the first photo handed back.
+            for (width, height) in [(700, 500), (610, 650)] {
+                let image = gradient(width, height, 9);
+                let batch = processor.plan_image_batch(&[&image]).expect("planned");
+                let plan = &batch.plans[0];
+                assert!(plan.needs_resize);
+                let resized = plan.target_width as usize * plan.target_height as usize * 3;
+                // The photo at the target's size needs no resize of its own.
+                let expected = run(&resize_bicubic_torch_aa(
+                    &image,
+                    plan.target_width,
+                    plan.target_height,
+                ));
+                let empty: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+                let on_empty = buffer_pool::with_pool(empty, || on_caller(|| run(&image)));
+                // Off x86-64 the resize rows allocate vectors of their exact
+                // length, which the pool does not keep.
+                if cfg!(target_arch = "x86_64") {
+                    assert!(
+                        empty.held() >= resized,
+                        "{path} {width}x{height}: the resized pixels came back to the pool"
+                    );
+                }
+                assert!(
+                    on_empty == expected,
+                    "{path} {width}x{height}: the pooled resize differs from the fresh one"
+                );
+                let written = buffer_pool::with_pool(primed, || on_caller(|| run(&image)));
+                assert!(
+                    written == expected,
+                    "{path} {width}x{height}: a byte of the pooled resize was left unwritten"
+                );
+            }
+        };
+        check("wire", &wire);
+        check("patch bytes", &patches);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use image::{DynamicImage, RgbImage};
+
+    use super::{tests::create_test_config, *};
+    use crate::{
+        encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype},
+        vision::execution::on_caller,
+    };
+
+    /// An image whose every byte is a hash of its offset, so a byte taken
+    /// from another row, column or channel reads another value in all but
+    /// about one place in 256.
+    fn hashed(width: usize, height: usize) -> DynamicImage {
+        hashed_from(width, height, 0)
+    }
+
+    /// [`hashed`] with the offsets counted from `seed`, for a second frame.
+    fn hashed_from(width: usize, height: usize, seed: usize) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width as u32, height as u32, |x, y| {
+            let at = seed + (y as usize * width + x as usize) * 3;
+            image::Rgb([0, 1, 2].map(|c| (((at + c) as u64 * 2_654_435_761) >> 13) as u8))
+        }))
+    }
+
+    /// The patch bytes by their definition, one index at a time: block by
+    /// block of the merged grid, its sub-patches in order, each as its three
+    /// channels, each channel as `temporal` copies of its `patch` rows of
+    /// `patch` pixels.
+    fn reference_patches(
+        rgb: &[u8],
+        width: usize,
+        grid: (usize, usize),
+        (patch, merge, temporal): (usize, usize, usize),
+    ) -> Vec<u8> {
+        reference_clip_patches(&vec![rgb; temporal], width, grid, (patch, merge))
+    }
+
+    /// [`reference_patches`] of a clip: temporal copy `t` of each channel
+    /// reads frame `t`.
+    fn reference_clip_patches(
+        frames: &[&[u8]],
+        width: usize,
+        (grid_h, grid_w): (usize, usize),
+        (patch, merge): (usize, usize),
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for pr in 0..grid_h / merge {
+            for pc in 0..grid_w / merge {
+                for mh in 0..merge {
+                    for mw in 0..merge {
+                        for c in 0..3 {
+                            for rgb in frames {
+                                for py in 0..patch {
+                                    for px in 0..patch {
+                                        let y = (pr * merge + mh) * patch + py;
+                                        let x = (pc * merge + mw) * patch + px;
+                                        out.push(rgb[(y * width + x) * 3 + c]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Both image patch layouts, the patch bytes and the one-pass wire in
+    /// each float dtype, against [`reference_patches`] and the norm's table
+    /// words: patch sides that take every split a band chooses (a call a row
+    /// under eight pixels, in-place steps from eight to fifteen, every one of
+    /// them, one call from sixteen) and one wider than the wire's planes on
+    /// the stack, merge and temporal sizes of one to three, grids of one
+    /// block and of several, and two grids large enough to be split into
+    /// bands, each laid out on the caller's thread and again through the
+    /// pool, which splits them where it has threads to spare.
+    #[test]
+    fn every_image_patch_layout_puts_each_byte_where_its_definition_does() {
+        let mut cases = Vec::new();
+        for patch in [1, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 33] {
+            for merge in 1..=3 {
+                for temporal in 1..=3 {
+                    for blocks in [(1, 1), (2, 3)] {
+                        let grid = (blocks.0 * merge, blocks.1 * merge);
+                        cases.push((patch, merge, temporal, grid));
+                    }
+                }
+            }
+        }
+        cases.push((14, 2, 2, (40, 42)));
+        cases.push((16, 2, 2, (34, 36)));
+        for (patch, merge, temporal, (grid_h, grid_w)) in cases {
+            let processor = QwenVLProcessorBase::new(QwenVLConfig {
+                patch_size: patch,
+                merge_size: merge,
+                temporal_patch_size: temporal,
+                ..create_test_config()
+            });
+            let (width, height) = (grid_w * patch, grid_h * patch);
+            let image = hashed(width, height);
+            let (_, _, rgb) = rgb_bytes(&image);
+            let expected =
+                reference_patches(&rgb, width, (grid_h, grid_w), (patch, merge, temporal));
+            let case =
+                format!("patch {patch} merge {merge} temporal {temporal} grid {grid_h}x{grid_w}");
+            let table = processor.transforms.norm.table_f32();
+            // Each channel's run of `temporal * patch * patch` cells.
+            let run = temporal * patch * patch;
+            // The wire each dtype owes, built once for both threads.
+            let wires = [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ]
+            .map(|dtype| {
+                let mut wire = Vec::with_capacity(expected.len() * 4);
+                for (i, &byte) in expected.iter().enumerate() {
+                    let value = table[i / run % 3][usize::from(byte)];
+                    match dtype {
+                        EncoderDtype::BFloat16 => {
+                            wire.extend_from_slice(&f32_to_bf16_bits(value).to_le_bytes());
+                        }
+                        EncoderDtype::Float16 => {
+                            wire.extend_from_slice(&f32_to_f16_bits(value).to_le_bytes());
+                        }
+                        _ => wire.extend_from_slice(&value.to_bits().to_le_bytes()),
+                    }
+                }
+                (dtype, wire)
+            });
+            for caller in [true, false] {
+                let lay = |out: &mut Vec<u8>| {
+                    let mut written = 0;
+                    processor
+                        .patchify_image_rgb_into(&image, grid_h, grid_w, out, &mut written)
+                        .expect("laid out");
+                };
+                let mut bytes = vec![0u8; expected.len()];
+                if caller {
+                    on_caller(|| lay(&mut bytes));
+                } else {
+                    lay(&mut bytes);
+                }
+                assert!(bytes == expected, "{case} caller {caller}: patch bytes");
+                for (dtype, expected_wire) in &wires {
+                    let writer = WireWriter::new(&processor.transforms.norm, *dtype)
+                        .expect("a float writer");
+                    let mut wire = vec![0u8; expected_wire.len()];
+                    let write = |wire: &mut [u8]| {
+                        processor
+                            .patchify_image_rgb_wire_into(&image, grid_h, grid_w, wire, &writer)
+                            .expect("written");
+                    };
+                    if caller {
+                        on_caller(|| write(&mut wire));
+                    } else {
+                        write(&mut wire);
+                    }
+                    assert!(
+                        wire == *expected_wire,
+                        "{case} caller {caller}: {dtype} wire"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The three layouts of one sub-patch grid at `patch` with merge 2 and
+    /// temporal 2, laid out on the caller's thread: the image patch bytes,
+    /// the image wire in bfloat16, and the video patch bytes of a clip of two
+    /// frames.
+    fn three_layouts(patch: usize) -> [(Vec<u8>, Vec<u8>); 3] {
+        let (merge, temporal, (grid_h, grid_w)) = (2, 2, (2, 4));
+        let processor = QwenVLProcessorBase::new(QwenVLConfig {
+            patch_size: patch,
+            merge_size: merge,
+            temporal_patch_size: temporal,
+            ..create_test_config()
+        });
+        let (width, height) = (grid_w * patch, grid_h * patch);
+        let image = hashed(width, height);
+        let second = hashed_from(width, height, 7);
+        let (_, _, rgb) = rgb_bytes(&image);
+        let (_, _, rgb2) = rgb_bytes(&second);
+        let expected = reference_patches(&rgb, width, (grid_h, grid_w), (patch, merge, temporal));
+        let clip = reference_clip_patches(
+            &[&rgb[..], &rgb2[..]],
+            width,
+            (grid_h, grid_w),
+            (patch, merge),
+        );
+        let table = processor.transforms.norm.table_f32();
+        let run = temporal * patch * patch;
+        let expected_wire: Vec<u8> = expected
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &byte)| {
+                f32_to_bf16_bits(table[i / run % 3][usize::from(byte)]).to_le_bytes()
+            })
+            .collect();
+        on_caller(|| {
+            let mut bytes = vec![0u8; expected.len()];
+            let mut written = 0;
+            processor
+                .patchify_image_rgb_into(&image, grid_h, grid_w, &mut bytes, &mut written)
+                .expect("laid out");
+            let writer = WireWriter::new(&processor.transforms.norm, EncoderDtype::BFloat16)
+                .expect("a float writer");
+            let mut wire = vec![0u8; expected_wire.len()];
+            processor
+                .patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut wire, &writer)
+                .expect("written");
+            let frames = [&rgb[..], &rgb2[..]].map(|data| VideoFrameRgb {
+                width,
+                height,
+                data: Cow::Borrowed(data),
+            });
+            let mut video = vec![0u8; clip.len()];
+            let mut written = 0;
+            processor
+                .patchify_video_rgb_chunk_into(&frames, grid_h, grid_w, &mut video, &mut written)
+                .expect("laid out");
+            [(bytes, expected), (wire, expected_wire), (video, clip)]
+        })
+    }
+
+    /// Every patch side from 1 to 33, on the image patch bytes, the image
+    /// wire and the video layout, against the layout's definition, which is
+    /// what a split a row writes.
+    #[test]
+    fn every_patch_side_from_1_to_33_lays_out_as_its_definition() {
+        for patch in 1..=33 {
+            for (layout, (got, expected)) in ["image bytes", "image wire", "video"]
+                .into_iter()
+                .zip(three_layouts(patch))
+            {
+                assert!(got == expected, "patch {patch}: {layout}");
+            }
+        }
+    }
+
+    /// The split each layout takes at every patch side from 1 to 40, where no
+    /// byte tells them apart: a call a row under eight pixels (image layouts;
+    /// the video layout takes one call there as before), in-place steps from
+    /// eight to fifteen, one step a row at eight and two past it, and one
+    /// call from sixteen. Only this test sees the path: side 8 sent to the
+    /// row loop, side 15 to the whole split, the video layout's short band
+    /// calling `split_rows`, or the short split going back to a call a row
+    /// writes the same bytes, and every byte test passes.
+    #[test]
+    fn each_patch_side_takes_the_split_of_its_run() {
+        use crate::vision::rgb_runs::{split_counts, RgbSplitter, SHORT_RUN, WHOLE_RUN};
+        for patch in 1..=40 {
+            let image = SubPatchSplit::for_image(patch);
+            let video = SubPatchSplit::for_video(patch);
+            let (image_expected, video_expected) = match patch {
+                1..SHORT_RUN => (SubPatchSplit::Rows, SubPatchSplit::Whole),
+                SHORT_RUN..WHOLE_RUN => (SubPatchSplit::Short, SubPatchSplit::Short),
+                _ => (SubPatchSplit::Whole, SubPatchSplit::Whole),
+            };
+            assert_eq!(
+                (image, video),
+                (image_expected, video_expected),
+                "patch {patch}"
+            );
+            let before = split_counts();
+            let _ = three_layouts(patch);
+            let after = split_counts();
+            // Each layout splits 2 x 4 sub-patches; the image patch bytes split
+            // each temporal copy, the wire and the video one plane a frame.
+            let calls = |split| match split {
+                SubPatchSplit::Rows => 0,
+                _ => 8 * 2 + 8 + 8 * 2,
+            };
+            let (short, whole) = match image {
+                SubPatchSplit::Short => (calls(image), 0),
+                SubPatchSplit::Whole => (0, calls(image)),
+                SubPatchSplit::Rows => (0, 8 * 2),
+            };
+            assert_eq!(
+                (after.short - before.short, after.whole - before.whole),
+                (short, whole),
+                "patch {patch}: calls of each split"
+            );
+            // The vector kernels run where AVX2 is left to the runtime test
+            // (`kernel_or_plain!`); a build with AVX2 on for all of its code
+            // runs the plain form, which takes no eight-pixel step.
+            let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
+                && RgbSplitter::detect().is_vector();
+            let steps = if kernels && image == SubPatchSplit::Short {
+                short * patch * if patch > SHORT_RUN { 2 } else { 1 }
+            } else {
+                // A row of eight to fifteen pixels split a call a row
+                // takes the same steps inside `split`; none here.
+                0
+            };
+            assert_eq!(
+                after.eight_steps - before.eight_steps,
+                steps,
+                "patch {patch}: in-place eight-pixel steps"
+            );
+            // The split of one run is entered once a row by the image
+            // layouts' row loop (the patch bytes' two temporal copies and
+            // the wire, eight sub-patches each) and by nothing from eight
+            // pixels up: a short split that called it a row would take the
+            // same eight-pixel steps and count as the same short calls.
+            if kernels {
+                let entries = match image {
+                    SubPatchSplit::Rows => (8 * 2 + 8) * patch,
+                    _ => 0,
+                };
+                assert_eq!(
+                    after.one_run_entries - before.one_run_entries,
+                    entries,
+                    "patch {patch}: entries of the split of one run"
+                );
+            }
+        }
     }
 }

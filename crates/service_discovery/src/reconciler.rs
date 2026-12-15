@@ -19,9 +19,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use openai_protocol::worker::WorkerSpec;
+use openai_protocol::worker::{WorkerSpec, WorkerStatus};
 use smg_worker::{
-    identity::endpoint::{Endpoint, EndpointKey},
+    identity::{
+        basic::ConnectionMode,
+        endpoint::{Endpoint, EndpointKey},
+    },
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
     registry::{WorkerId, WorkerOrigin},
 };
@@ -97,6 +100,23 @@ pub(super) struct OwnedWorker {
     /// Revision guard for removal: a concurrently replaced worker is skipped
     /// and re-evaluated on the next pass instead of removed blindly.
     pub(super) revision: u64,
+    /// Whether a removal drains it, and whether an addition would bring it
+    /// back.
+    pub(super) drain: Drain,
+}
+
+/// What a removal in flight means for an owned worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Drain {
+    /// No removal drains it.
+    None,
+    /// A removal drains it, and an addition would put it back in service.
+    Reclaimable,
+    /// A removal drains it and an addition is not to bring it back: the
+    /// registration workflow does not activate a ZMQ worker (it waits for
+    /// the worker's connect signal), and a `DELETE` holds the worker's own
+    /// URL (a DP rank's carries its rank) and removes what stands there.
+    Final,
 }
 
 /// One canonical endpoint to remove, carrying every registry worker that
@@ -125,6 +145,7 @@ pub(super) struct RemovalTarget {
 /// statically configured workers carry no provider label and are never
 /// touched, and neither are workers another provider owns.
 fn owned_workers(host: &dyn DiscoveryHost, kind: DiscoveryKind) -> Vec<OwnedWorker> {
+    let jobs = host.jobs();
     host.workers()
         .into_iter()
         .filter_map(|(worker_id, worker)| {
@@ -157,12 +178,24 @@ fn owned_workers(host: &dyn DiscoveryHost, kind: DiscoveryKind) -> Vec<OwnedWork
                     return None;
                 }
             };
+            let drain = if worker.status() != WorkerStatus::Draining {
+                Drain::None
+            } else if *worker.connection_mode() == ConnectionMode::Zmq
+                || jobs
+                    .as_ref()
+                    .is_some_and(|jobs| jobs.job_in_flight(worker.url()))
+            {
+                Drain::Final
+            } else {
+                Drain::Reclaimable
+            };
             Some(OwnedWorker {
                 worker_id,
                 discovery_id,
                 spec_hash,
                 endpoint,
                 revision: worker.revision(),
+                drain,
             })
         })
         .collect()
@@ -187,9 +220,11 @@ pub(super) struct ReconcileActions {
 ///
 /// An owned worker is current when it is the instance the provider describes
 /// (same `discovery_id`) registered with the configuration it now publishes
-/// (same fingerprint). An endpoint with a current worker is left alone, and
-/// one without is added. Owned workers that are not current are handled by
-/// what they are:
+/// (same fingerprint), and no removal drains it that an addition reverses:
+/// published again, such a worker is added again, the Upsert puts it back in
+/// service, and the removal, pinned to what it selected, leaves it. An
+/// endpoint with a current worker is left alone, and one without is added.
+/// Owned workers that are not current are handled by what they are:
 ///
 /// - **A different instance** (or none recorded) is removed, and the published
 ///   one added in its place.
@@ -218,6 +253,8 @@ pub(super) fn compute_actions(
     // Endpoints with a current registration, and the owned workers that are
     // not current, each marked with whether it is the published instance.
     let mut has_current: HashSet<EndpointKey> = HashSet::new();
+    let mut draining: HashSet<EndpointKey> = HashSet::new();
+    let mut leaving: HashSet<EndpointKey> = HashSet::new();
     let mut not_current: Vec<(EndpointKey, &OwnedWorker, bool)> = Vec::new();
     for worker in registered {
         let key = worker.endpoint.key();
@@ -226,7 +263,11 @@ pub(super) fn compute_actions(
                 if worker.discovery_id.as_deref() == Some(published.discovery_id.as_str()) =>
             {
                 if worker.spec_hash.as_deref() == fingerprints.get(&key).map(String::as_str) {
-                    has_current.insert(key);
+                    match worker.drain {
+                        Drain::None => has_current.insert(key),
+                        Drain::Reclaimable => draining.insert(key),
+                        Drain::Final => leaving.insert(key),
+                    };
                 } else {
                     not_current.push((key, worker, true));
                 }
@@ -234,6 +275,12 @@ pub(super) fn compute_actions(
             _ => not_current.push((key, worker, false)),
         }
     }
+    // The ranks of a DP group share one endpoint, and its add is what puts a
+    // draining rank back: a sibling the drain did not mark must not hide it.
+    has_current.retain(|key| !draining.contains(key));
+    // That add would put back every rank, so a rank an addition is not to
+    // bring back keeps the endpoint as it stands, and each removal runs on.
+    has_current.extend(leaving);
 
     // DP-rank expansions share one canonical endpoint: remove it once, but keep
     // every rank's own `(worker_id, revision)` so the guard cannot drop the
@@ -325,8 +372,68 @@ fn build_worker_spec(
     spec.kv_connector.clone_from(&worker.kv_connector);
     spec.kv_role.clone_from(&worker.kv_role);
     spec.kv_engine_id.clone_from(&worker.kv_engine_id);
+    // On the spec it is the explicit protocol, which the pairing prefers to
+    // the one an engine reports about itself (a worker label): what the
+    // source states for its rollout outranks what the engine was started
+    // with.
+    spec.pairing_protocol.clone_from(&worker.pairing_protocol);
     host.stamp(&mut spec);
     spec
+}
+
+/// Drops desired entries whose canonical endpoint is already held by a worker
+/// that this provider does not own (manual, static, another discovery provider,
+/// or mesh-imported), recording a conflict skip for each.
+///
+/// Called by `InferencePool` discovery before [`reconcile`] so an `Upsert`
+/// never overwrites a foreign worker at the same Pod address and two providers
+/// never flap on one address.
+#[cfg(any(test, feature = "kubernetes"))]
+pub(super) fn drop_foreign_addresses(
+    desired: &mut DesiredState,
+    host: &dyn DiscoveryHost,
+    kind: DiscoveryKind,
+) {
+    if desired.workers.is_empty() {
+        return;
+    }
+    let foreign_keys: HashSet<EndpointKey> = host
+        .workers()
+        .into_iter()
+        .filter_map(|(worker_id, worker)| {
+            let is_owned = host.origin_of(&worker_id) == Some(WorkerOrigin::Local)
+                && worker
+                    .metadata()
+                    .spec
+                    .labels
+                    .get(DISCOVERY_PROVIDER_LABEL)
+                    .map(String::as_str)
+                    == Some(kind.as_label());
+            if is_owned {
+                return None;
+            }
+            Endpoint::parse_with_rank(worker.url())
+                .ok()
+                .map(|(endpoint, _)| endpoint.key())
+        })
+        .collect();
+    if foreign_keys.is_empty() {
+        return;
+    }
+    desired.workers.retain(|key, worker| {
+        if foreign_keys.contains(key) {
+            warn!(
+                provider = kind.as_label(),
+                discovery_id = %worker.discovery_id,
+                endpoint = %worker.endpoint.redacted(),
+                "Skipping discovered worker because address is already owned by another source"
+            );
+            series::record_skip(kind.metric_label(), series::DISCOVERY_SKIP_CONFLICT);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 /// One reconcile pass: diff the workers a provider published against the
@@ -369,10 +476,20 @@ pub(super) async fn reconcile(
         .iter()
         .filter(|target| !in_flight(&target.endpoint.lookup_form()))
         .collect();
+    // A worker listed again is added under the hold of the removal that
+    // drains it: a scheme-less address is published in the form its removal
+    // was asked under. A registration's hold is the queue's to refuse.
+    let draining: HashSet<EndpointKey> = registered
+        .iter()
+        .filter(|worker| worker.drain == Drain::Reclaimable)
+        .map(|worker| worker.endpoint.key())
+        .collect();
     let additions: Vec<&DiscoveredWorker> = actions
         .add
         .iter()
-        .filter(|worker| !in_flight(&worker.endpoint.render()))
+        .filter(|worker| {
+            draining.contains(&worker.endpoint.key()) || !in_flight(&worker.endpoint.render())
+        })
         .collect();
 
     if removals.is_empty() && additions.is_empty() {
@@ -418,21 +535,48 @@ pub(super) async fn reconcile(
         }
     }
 
+    #[cfg(any(test, feature = "kubernetes"))]
+    let registered_urls: HashSet<String> =
+        if kind == DiscoveryKind::InferencePool && !additions.is_empty() {
+            registered
+                .iter()
+                .map(|worker| worker.endpoint.render())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
     for worker in additions {
         info!(
             "Registering worker {} ({:?}) as {}",
             worker.endpoint, worker.worker_type, worker.discovery_id
         );
         let spec = build_worker_spec(worker, kind, host);
+        // Brand-new `InferencePool` URLs (including scheme transitions such as
+        // `http://` -> `https://` at a shared `EndpointKey`) register with
+        // `CreateOnly` so a concurrent manual/foreign `POST /workers` at that
+        // exact URL cannot be overwritten at commit time; updates and draining
+        // reclaims at an already-owned exact URL keep `Upsert`.
+        #[cfg(any(test, feature = "kubernetes"))]
+        let registration_mode = if kind == DiscoveryKind::InferencePool
+            && !registered_urls.contains(&worker.endpoint.render())
+        {
+            WorkerRegistrationMode::CreateOnly
+        } else {
+            WorkerRegistrationMode::Upsert
+        };
+        #[cfg(not(any(test, feature = "kubernetes")))]
+        let registration_mode = WorkerRegistrationMode::Upsert;
         // The status read above and this submission are two steps, and the
         // pass can wait for a queue slot between them: the claim is taken
         // with the check, so a registration that took the URL since (a
         // `POST`'s) keeps it, and the next pass adds what is still missing.
         match jobs
-            .add_worker(
+            .add_worker_with_pool_tls_digest(
                 spec,
-                WorkerRegistrationMode::Upsert,
+                registration_mode,
                 WorkerJobAsker::Discovery,
+                worker.expected_pool_tls_digest,
             )
             .await
         {
@@ -458,4 +602,5 @@ pub(super) async fn reconcile(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/reconciler/tests.rs"]
 mod tests;

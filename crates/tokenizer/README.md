@@ -15,8 +15,8 @@ Key capabilities:
 - stop sequence handling via `StopSequenceDecoder` with token-level and string-level triggers
 - optional Jinja2 chat-template rendering that matches Hugging Face semantics
 
-The implementation deliberately keeps the surface area small—metrics, batching, or SentencePiece
-support mentioned in earlier drafts do **not** exist today. This document reflects the actual code
+The implementation deliberately keeps the surface area small—SentencePiece (`.model`) support
+mentioned in earlier drafts does **not** exist today. This document reflects the actual code
 as of `tokenizer/src/*`.
 
 ## Source Map
@@ -92,8 +92,9 @@ as of `tokenizer/src/*`.
 
 ### Native Inkling2 requests (`encoders/inkling2.rs`)
 
-The tokenizer selects the native renderer only for `Inkling2ForConditionalGeneration` or model type
-`inkling2`. It uses the checkpoint's `tokenizer.json`, not a built-in
+The tokenizer selects the native renderer only for `Inkling2ForConditionalGeneration` or
+`Inkling2LoopForConditionalGeneration`, or model type `inkling2` or `inkling2_loop`. It uses the
+checkpoint's `tokenizer.json`, not a built-in
 OpenAI vocabulary or a Jinja template. Loading validates the structural token IDs.
 
 Use `apply_chat_template_with_encoding` and run its deferred `EncodeJob`. The
@@ -137,8 +138,8 @@ Direct typed thinking, tool-error and tool-call parts also require support in th
 gateway's request schema.
 
 ### TiktokenTokenizer (`tiktoken.rs`)
-- Wraps the `tiktoken-rs` `CoreBPE` builders (`cl100k_base`, `p50k_base`, `p50k_edit`, `r50k_base`).
-- `from_model_name` heuristically maps OpenAI model IDs (e.g. `gpt-4`, `text-davinci-003`) to those
+- Wraps the `tiktoken-rs` `CoreBPE` builders (`cl100k_base`, `o200k_base`, `p50k_base`, `p50k_edit`, `r50k_base`).
+- `from_model_name` heuristically maps OpenAI model IDs (e.g. `gpt-4o`, `gpt-4`, `text-davinci-003`) to those
   bases. Unknown model names return an error rather than silently defaulting.
 - `from_dir` loads hub-hosted tiktoken models (e.g. Kimi K2, DeepSeek) from a directory containing
   `tiktoken.model` and `tokenizer_config.json`, with full vocab maps and chat template support.
@@ -167,10 +168,16 @@ gateway's request schema.
       without tools (`processor_chat_template`, one read): the tiktoken backend does so for every
       vocabulary format it loads (`tiktoken.model`, `*.tiktoken`, `tekken.json`), as the engine's
       processor and the conversion of the same checkpoint do.
-   2. Strings that look like OpenAI model names (`gpt-*`, `davinci`, `curie`, `babbage`, `ada`) use
-      `TiktokenTokenizer`.
+   2. Strings that look like OpenAI model names (`gpt-` followed by a digit, `chatgpt-*`,
+      `o1`/`o3`/`o4`-style names, `davinci`, `curie`, `babbage`, `ada`, their `text-` names,
+      `code-davinci` and `code-cushman`) try `TiktokenTokenizer` first; a name it has no
+      mapping for (`o4` is one) falls through to the Hugging Face Hub download below.
    3. Everything else attempts a Hugging Face Hub download via `download_tokenizer_from_hf`.
-- Chat templates can be injected with `create_tokenizer_with_chat_template`.
+- Chat templates can be injected with `create_tokenizer_with_chat_template`. It reads the files
+  beside the tokenizer as a gateway that runs remote code does, where `create_tokenizer{,_async}`,
+  `create_tokenizer_from_file`, `create_tokenizer_async_with_chat_template` and
+  `create_tokenizer_with_chat_template_blocking` read them as the release before the Python chat
+  renderer did.
 - Async creation uses `tokio` for network access. The blocking variant reuses or spins up a runtime
   when called from synchronous contexts.
 - SentencePiece (`.model`) and GGUF files are detected but currently return a clear `not supported`
@@ -193,6 +200,68 @@ gateway's request schema.
   `anyhow::Error`, keeping parity with Hugging Face error messages.
 - The tokenizer wrapper stores both the template string and its detected content format so callers
   can pre-transform message content correctly.
+
+### Python chat renderer fallback
+
+For text requests to `/v1/chat/completions`, SMG selects the renderer when
+it registers the tokenizer. Existing native selection rules take precedence,
+including the Rust renderer for DeepSeek V4.1. Otherwise SMG uses the explicit
+chat template or discovers Jinja in the checkpoint. Jinja load and render
+errors are reported through the existing error paths.
+
+Python fallback is disabled by default. Pass `--trust-remote-code` at SMG
+startup to authorize the tokenizer source specified by `--tokenizer-path` or,
+when it is unset, `--model-path`. A registration must use that same source
+value to enable Python. When there is no Jinja, SMG loads that checkpoint
+with Transformers `AutoTokenizer` and `trust_remote_code=True`. Put
+`python3`, Transformers, and the tokenizer's Python dependencies in the
+gateway environment. A Hub registration uses one resolved commit for its
+tokenizer files and Python modules. SMG stages symlinked Python modules with
+their relative paths intact before loading them. A local registration uses
+the supplied directory or the directory beside the tokenizer file. An
+existing snapshot directory can pin a specific revision. Clients send
+messages and template kwargs through the existing API.
+
+The gateway reuses one Python process per loaded tokenizer and renders one
+conversation at a time with `tokenize=False`. It passes text strings, parsed
+history tool arguments, and tool definitions. SMG encodes the returned prompt
+with its tokenizer and `add_special_tokens=false`. If there is no custom
+override, chat reports the missing renderer while the tokenizer remains
+available for plain text encoding. On a trusted registration, SMG logs a
+warning if the checkpoint advertises Jinja that SMG cannot select.
+
+Symphony uses the selected format table to read the initial reasoning state
+from the Python-rendered assistant prefix. The prefix must use framing and
+reasoning markers the table recognizes, such as `<|im_start|>assistant`
+followed by `<think>` for `qwen3_tagged`.
+
+A request has 30 seconds to queue and receive its render reply. Once the
+request reaches the subprocess, the exchange has its own 30-second budget.
+SMG drains the reply even after the caller times out. An exchange timeout
+or pipe failure stops the child. The next render starts a replacement from
+the same checkpoint after a one-second backoff. A later tokenizer
+registration retries a failed Python startup.
+
+This release covers text tokenizers that return one prompt string and have a
+vocabulary SMG can load. Worker-only bundles lack the Python modules. Support
+for `AutoProcessor`, multimodal inputs and outputs, standalone encoder scripts
+such as `encoding/encoding.py::encode_messages()`, and Python token IDs or
+segment boundaries is deferred.
+
+Run the process and template argument tests with standard `python3`.
+
+```sh
+cargo test -p llm-tokenizer --lib python_chat
+```
+
+Run the portable offline regression with Transformers installed.
+
+```sh
+cargo test -p smg-gateway-tests --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
+```
+
+Set `SMG_TEST_PYTHON_CHAT_CHECKPOINT` to a local checkpoint and drop the skip
+to run the same token-ID comparison with that checkpoint.
 
 ## Streaming and Stateful Helpers
 ### `DecodeStream` (`stream.rs`)
@@ -224,6 +293,37 @@ The caching subsystem provides multi-level caching for tokenizer results:
 - `CachedTokenizer`: Wrapper that adds caching to any tokenizer implementation
 - `TokenizerFingerprint`: Content-based fingerprinting for cache key generation
 
+### What an L1 key is and what a longer text costs
+
+- **Keys.** A lookup scans the input for the tokenizer's special tokens and takes a key at every
+  boundary: the blake3 digest of the text since the boundary before, keyed by that boundary's key (the
+  first key is a digest of the `add_special_tokens` flag). A key names the flag and every segment up to
+  its boundary, so two inputs share a key where they share that prefix. The scan and the keys run on the
+  calling thread: every lookup reads the whole input in the scan and reads it again up to its deepest
+  boundary for the keys, a cost that grows with the length of the text and that the encoder's thread
+  pool does not shorten.
+- **A hit** reuses the ids of the deepest boundary it finds and encodes only the text behind it, on the
+  thread pool where that text is long enough. It also stores up to two prefixes: the next boundary behind
+  the match and the deepest boundary of the input, where the next turn can match.
+- **A miss** encodes the input segment by segment, on the thread pool where the text up to the deepest
+  boundary is long enough, and stores the prefixes at boundaries of geometrically spaced token lengths
+  and at the deepest.
+- **Memory.** An entry keeps the ids of its whole prefix, not its text, and is charged those ids and a
+  fixed overhead against `l1_max_memory` (the gateway's `--tokenizer-cache-l1-max-memory`). Every turn
+  stores its conversation's history again, so a conversation takes room in proportion to its length
+  times its turns; a full cache makes room for an insert by evicting the oldest of a sample of entries,
+  as many times as it takes.
+- **When it pays.** A hit saves the encode of the prefix it matches: the earlier turns, when the next
+  turn of a conversation reaches the same process while the turn before is still cached, or a system
+  prompt (with its tool schemas) that many requests share, which the first requests that carry it store
+  and later ones match. A request whose cached prefix is short against its text (a new conversation
+  behind a shared system prompt, a turn served by another replica, a turn whose prefix was evicted)
+  pays the lookup and the stores on top of encoding most of the text, and can take longer than with the
+  cache off. `cargo bench -p llm-tokenizer --bench prefix_cache` measures the next turn, the miss and a
+  working set twice the budget against the cache off; `PREFIX_BENCH_SCENARIOS=agent` runs instead the
+  group of long conversations, with rows for the turn before missing, for the shared system prompt
+  alone cached and for turns split between two caches.
+
 ## Testing
 - Unit tests cover the mock tokenizer, the `Tokenizer` wrapper, incremental decoding helpers, and
   stop-sequence behaviour (`tests.rs`, `sequence.rs`, `stop.rs`, `tiktoken.rs`, `factory.rs`,
@@ -251,13 +351,16 @@ line and exit without them; `encode_cost` (`ENCODE_BENCH_TOKENIZERS`, `ENCODE_BE
 `RUSTFLAGS="-C llvm-args=-enable-machine-outliner=never -C llvm-args=-align-all-functions=6"` (every function on a 64-byte
 boundary, the placement rule the gate file describes), so a pair built without them can read differently. On a pull request
 the workflow builds the pull request's bench binary and the base branch's (the merge commit's first parent) with
-`scripts/bench_gate.py build --gates .github/bench-gates/tokenizer.toml --out <binary> -- cargo bench -p smg --features tokenizers-v1 --bench tokenizer_benchmark --no-run`
+`scripts/bench_gate.py build --gates .github/bench-gates/tokenizer.toml --out <binary> -- cargo bench -p smg --bench tokenizer_benchmark --no-run`
 (`--out` is the path the built executable is copied to; the base with `--sources-from <head>`, so the two differ in the
 measured code alone), then runs them interleaved and compares them with
 `scripts/bench_gate.py run --gates .github/bench-gates/tokenizer.toml --base <binary> --pr <binary> --out <dir> --cwd model_gateway`
 (`--out` is the directory for `results.json` and `gate.md`); the job fails on a gated regression. A push to `main`, the
-weekly schedule and a manual dispatch run the single `cargo bench -p smg --features tokenizers-v1 --bench tokenizer_benchmark`
-without the gate.
+weekly schedule and a manual dispatch run the single `cargo bench -p smg --bench tokenizer_benchmark`
+without the gate. Both are the default build, so the encode rows measure the encoder a default build ships; with the
+`tokenizers-v1` feature the opt-in pipeline would serve this bench's encodes. Every encode row encodes one text again
+and again, so it measures that encoder's warm road (behind the first call its per-thread piece cache answers the pieces
+of the text); no row of the gate times the first encode of a text.
 
 ### Against other implementations
 
@@ -273,7 +376,10 @@ adapter per implementation, so every implementation runs the same cells on the s
   the reference's time divided by SMG's, minus one: positive means SMG is faster.
 - **decode**: a full decode of 2,048 ids of a 32k-token text (30 repetitions); the same ids stepped through one
   `Sequence` (incremental decode and the latency of the first delta); 64 interleaved streams of 256 steps (the step
-  and the first delta as wall time).
+  and the first delta as wall time). The incremental decode figures below (the 1.16.0 run) were measured with the
+  clock read around every step inside the timed stream, so each implementation's figure holds two clock reads, a
+  conversion and a push per token on top of the stream's cost, and that column's margins and changes read closer
+  to zero than the streams' own; the harness has since timed the stream whole (`benches/compare/README.md`).
 - **batch**: the first 1,000 texts of the parity corpus through `encode_batch` on one thread.
 - **load and memory**: one process per implementation and family: the load time and the resident memory after it, the
   high-water mark after one encode of a 1M-token text, and the resident memory per thread with 64 threads alive: its
@@ -307,7 +413,9 @@ two of the `tokenizers` crate's other model types (BERT base, WordPiece; T5 smal
 BERT base itself since 1.16.0 and hands T5 small to that crate, and the reference hands it both.
 
 Setup: one x86-64 core per cell with its sibling idle, release builds (opt-level 3, fat LTO, one codegen unit; the
-fastokens stack under its own workspace's profile, thin LTO), three rounds and eight on the edge cells, medians. Measured
+fastokens stack under its own workspace's profile, thin LTO), three rounds and eight on the edge cells, medians. A batch
+change between the two releases is shown where both hold ten rounds or every round of one stands beyond every round of
+the other, and reads `-` otherwise. Measured
 on the SMG 1.16.0 release candidate, commit 378df2a52 (2026-11-18); v1.15.0 is the crate at the `v1.15.0` tag, built by
 the same toolchain. Other work ran on the machine's other cores during part of the run, so absolute figures may read
 high; the implementations of a cell run within the same minute, so the margins hold. Numbers are nanoseconds per token
@@ -413,7 +521,7 @@ difference between implementations.
 | MiniMax M3 | -4.9 % | +0.4 % | +0.0 % | -20.0 % | +0.8 % | +29.2 % |
 | MiMo V2.6 | -6.8 % | +0.3 % | +0.0 % | -18.0 % | -6.9 % | +32.6 % |
 | Mistral (tekken) | -12.9 % | +0.1 % | +0.0 % | -2.4 % | +100.8 % | +10.8 % |
-| Gemma 3 | -0.8 % | +0.9 % | +0.0 % | -15.0 % | -7.1 % | +8.9 % |
+| Gemma 3 | -0.8 % | +0.9 % | +0.0 % | -15.0 % | -7.1 % | - |
 | Gemma 4 | +2.5 % | +1.6 % | -0.4 % | -15.0 % | -5.1 % | +49.1 % |
 | Llama 2 (byte fallback) | +2.0 % | +0.7 % | -3.6 % | +0.0 % | +2.8 % | +6.6 % |
 | Kimi K3 | -9.7 % | -0.3 % | +0.0 % | +0.0 % | +0.0 % | +48.6 % |
@@ -446,7 +554,7 @@ difference between implementations.
 - Of 192 encode cells SMG 1.16.0 reads a lower time than every reference in the csv files (fastokens, tiktoken-rs, tokenizers, v1) on 127: 42 of 96 cold and 85 of 96 warm; SMG v1.15.0 in the same rounds reads 83.
 - Against v1.15.0, cold: of 96 encode cells 91 read faster and 0 slower by more than 5 %, 5 within it; the median change is -17.3 %.
 - Against v1.15.0, warm: of 96 encode cells 95 read faster and 0 slower by more than 5 %, 1 within it; the median change is -23.7 %.
-- Against v1.15.0, decode, streaming and batch: of 96 cells 47 read faster and 2 slower by more than 5 %, 47 within it. Slower: Mistral (tekken), 64 streams: first delta, 241.0 against 120.0 ns (+100.8 %); Llama 3.2, 64 streams: first delta, 120.0 against 110.0 ns (+9.1 %, one step of the clock). The step and first-delta cells read a clock that moves in steps of about 10 ns; 9 of the faster cells differ by one step or less.
+- Against v1.15.0, decode, streaming and batch: of 95 cells 46 read faster and 2 slower by more than 5 %, 47 within it. Slower: Mistral (tekken), 64 streams: first delta, 241.0 against 120.0 ns (+100.8 %); Llama 3.2, 64 streams: first delta, 120.0 against 110.0 ns (+9.1 %, one step of the clock). The step and first-delta cells read a clock that moves in steps of about 10 ns; 9 of the faster cells differ by one step or less.
 - Against fastokens, cold: of 96 encode cells SMG is ahead beyond the placement band (20 %) on 40 and behind beyond it on 36; 20 read inside the band (the margins run from -43 % to +1647 %).
 - Against fastokens, warm: of 96 encode cells SMG is ahead beyond the placement band (20 %) on 82 and behind beyond it on 0; 14 read inside the band (the margins run from -14 % to +6873 %).
 - Against v1, cold: of 72 encode cells SMG is ahead beyond the placement band (20 %) on 66 and behind beyond it on 0; 6 read inside the band (the margins run from +9 % to +2120 %).
@@ -469,8 +577,8 @@ difference between implementations.
 - `Encoding::Plain` is a general-purpose `Vec<u32>` container used by mock tokenizers and cache merge logic.
 - Built-in `TiktokenTokenizer` models (via `from_model_name`) keep no text-to-id map, so
   `token_to_id` returns `None`; `id_to_token` reads the encoder and answers. Hub-loaded models (via `from_dir`) answer both.
-- There is no metrics or batching layer inside this module; the router records metrics elsewhere.
-- Dynamic batching / sequence pooling code that earlier READMEs mentioned never landed in Rust.
+- The crate keeps process-lifetime activity counters, which the gateway exports (see
+  [Prometheus cache activity](#prometheus-cache-activity)); there is no dynamic batching layer.
 
 ## Usage Examples
 ```rust
@@ -518,7 +626,7 @@ match stop.finish()? {
 
 ```rust
 // Apply a chat template when one is bundled with the tokenizer
-use llm_tokenizer::{chat_template::ChatTemplateParams, HuggingFaceTokenizer};
+use llm_tokenizer::{chat_template::ChatTemplateParams, HuggingFaceTokenizer, TokenizerTrait as _};
 
 let hf = HuggingFaceTokenizer::from_file_with_chat_template(
     "./tokenizer.json",
@@ -532,9 +640,7 @@ let prompt = hf.apply_chat_template(
     &messages,
     ChatTemplateParams {
         add_generation_prompt: true,
-        tools: None,
-        documents: None,
-        template_kwargs: None,
+        ..Default::default()
     },
 )?;
 ```
@@ -552,6 +658,7 @@ The gateway exports process-lifetime totals across tokenizer instances on `/metr
 | `smg_tokenizer_cache_reused_bytes_total` | `layer=l0` or `l1` | UTF-8 input bytes served by hits: whole input for L0, matched prefix for L1 |
 | `smg_tokenizer_encode_path_loads_total` | `path=v1`, `native` or `tokenizers` | Hugging Face tokenizers loaded, by the encode path chosen at load (see `encode_path.rs`); a tokenizer loaded twice counts twice |
 | `smg_tokenizer_encode_fallbacks_total` | `reason=piece_declined` | Inputs the direct byte-level encoder gave up to `tokenizers` after the load's choice |
+| `smg_detokenize_prefix_mismatch_total` | `kind=byte_run` or `decoder` | Incremental decode steps and end-of-input finishes whose output no longer started with the text already decoded: `byte_run`, an invalid byte collapsed a byte-fallback run already decoded; `decoder`, another decoder step rewrote decoded text |
 
 Labels are fixed; no model IDs or prompt text are retained. L0 hits bypass L1,
 so each layer's hit ratio uses its own lookup count. Disabled layers have no

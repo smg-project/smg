@@ -1,0 +1,54 @@
+# One model served two ways, beside two admissions that no binding names:
+# one reads the prefill and decode roles, and the other the single role.
+# Both admissions are off.
+apiVersion: smg.policy/v1
+generation: 1
+view:
+  max_report_age_ms: 15000
+profiles:
+  prefill:
+    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    score: []
+    pick: round-robin
+  decode:
+    filter: [healthy, not-overloaded, has-room, not-tried]
+    score: []
+    pick: round-robin
+  single:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+plans:
+  pd-pair: { pairing: strict }
+admissions:
+  pairs:
+    load_limits:
+      prefill:
+        - limit: 4
+          metrics: [{ name: load.queued }, { name: sent.requests }]
+      decode:
+        - limit: 8
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 10, max: 30 }
+      queues:
+        - priority: -1
+          size: 500
+          timeout_ms: 60000
+  singles:
+    load_limits:
+      single:
+        - limit: 4
+          metrics: [{ name: load.queued }, { name: sent.requests }]
+    scheduler:
+      retry_after_s: { min: 5, max: 15 }
+      queues:
+        - priority: -1
+          size: 100
+          timeout_ms: 30000
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill, decode: decode }
+  - match: { model: "*" }
+    profile: single

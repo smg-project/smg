@@ -8,6 +8,7 @@ import pytest
 from infra.constants import ConnectionMode, WorkerType
 from infra.gateway import build_epd_mode_args
 from infra.model_specs import get_model_spec
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker
 
 

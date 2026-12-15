@@ -203,6 +203,18 @@ pub trait GenerationRequest: Send + Sync {
     /// Extract text content for routing decisions
     fn extract_text_for_routing(&self) -> String;
 
+    /// The text the routing policies key on: by default the text of
+    /// [`Self::extract_text_for_routing`]. A protocol whose content holds
+    /// parts that are no text (an image, a clip, a file) writes a marker at
+    /// the place of each, so two requests part where a backend's prefix
+    /// cache parts them. Every reader of the routing text sees the markers:
+    /// a reader of the prompt's size counts each as one word of 256
+    /// characters. A reader that must count the words of the text alone
+    /// reads `extract_text_for_routing`.
+    fn routing_text(&self) -> String {
+        self.extract_text_for_routing()
+    }
+
     /// Token IDs for routing when the request is already tokenized.
     /// Some(_) routes on the token radix tree instead of the decimal-string
     /// rendering of the same IDs.
@@ -213,6 +225,14 @@ pub trait GenerationRequest: Send + Sync {
     /// Client-provided request id, when the protocol carries one. Routing may
     /// derive a session-affinity key from it; a batch reports its first id.
     fn rid(&self) -> Option<&str> {
+        None
+    }
+
+    /// The most tokens the answer may hold, as the request states the
+    /// limit. `None` where the body states none, and for a protocol that
+    /// generates no text. A request states one limit, whatever its count of
+    /// samples or prompts: the limit of one answer.
+    fn max_output_tokens(&self) -> Option<u32> {
         None
     }
 
@@ -340,6 +360,34 @@ pub(crate) fn invalid(
     e
 }
 
+/// The most prompts one batch may hold: a completion's `prompt`, or the
+/// `input` of an embeddings or a classify request, given as an array of
+/// prompts, or a generate request's `input_ids` or `input_embeds` given as a
+/// batch. Each prompt of a batch is one more prompt the workers serve (on
+/// the gRPC router its own request to a worker), so the bound settles how
+/// many prompts one batch can ask of the workers. The public API states the
+/// same bound for an embedding's input. The questions of a decisions request
+/// are held to it too: each is scored as a prompt of its own.
+pub(crate) const MAX_BATCH_PROMPTS: usize = 2048;
+
+/// Refuses a batch of more than [`MAX_BATCH_PROMPTS`] prompts; `field` is the
+/// request field the message names.
+pub(crate) fn validate_batch_len(
+    field: &str,
+    len: usize,
+) -> Result<(), validator::ValidationError> {
+    if len > MAX_BATCH_PROMPTS {
+        return Err(invalid(
+            "array_above_max_length",
+            format!(
+                "Invalid '{field}': array too long. Expected an array with maximum length \
+                 {MAX_BATCH_PROMPTS}, but got an array with length {len} instead."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The parameter under which a validation error of a rule checked across
 /// fields names the field the refusal is about: the error envelope's
 /// `param`. The validator crate files such a rule's error under the whole
@@ -441,7 +489,35 @@ pub fn validate_logit_bias(bias: &HashMap<String, f32>) -> Result<(), validator:
     Ok(())
 }
 
-/// Validates stop sequences (max 4, non-empty strings)
+/// The longest stop sequence, in bytes, any form of the API takes. Every
+/// stop sequence of a request is compiled into its stop matcher, and the
+/// output that may still begin one is matched against it, so the bound
+/// settles the memory and the work one stop sequence can ask of that
+/// matcher, and with the count bound of a form what one request can ask.
+pub(crate) const MAX_STOP_SEQUENCE_BYTES: usize = 1024;
+
+/// Refuses a stop sequence longer than [`MAX_STOP_SEQUENCE_BYTES`]; `field`
+/// is the request field the message names. Every form checks its stop
+/// sequences here.
+pub(crate) fn validate_stop_sequence_len(
+    field: &str,
+    stop: &str,
+) -> Result<(), validator::ValidationError> {
+    if stop.len() > MAX_STOP_SEQUENCE_BYTES {
+        return Err(invalid(
+            "stop_sequence_too_long",
+            format!(
+                "Invalid '{field}': each stop sequence must be at most \
+                 {MAX_STOP_SEQUENCE_BYTES} bytes, but one is {} bytes.",
+                stop.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates stop sequences (max 4, non-empty strings, each at most
+/// `MAX_STOP_SEQUENCE_BYTES` bytes)
 /// Used by both ChatCompletionRequest and ResponsesRequest
 pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationError> {
     match stop {
@@ -451,6 +527,7 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
                     "stop sequences cannot be empty",
                 ));
             }
+            validate_stop_sequence_len("stop", s)?;
         }
         StringOrArray::Array(arr) => {
             if arr.len() > 4 {
@@ -468,6 +545,7 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
                         "stop sequences cannot be empty",
                     ));
                 }
+                validate_stop_sequence_len("stop", s)?;
             }
         }
     }
@@ -599,12 +677,19 @@ pub struct ImageUrl {
     /// The image's URL or `data:` URL, shared with every reader of the
     /// request (the media plan among them) instead of copied.
     pub url: Arc<String>,
+    /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>, // "auto", "low", or "high"
+    pub detail: Option<String>,
     /// MiniMax-M3 extension: cap the image's long side before preprocessing.
     ///
     /// For M3 router preprocessing, any positive cap is accepted (default 2016).
-    /// Branch on the source size: shrink if its long side exceeds the cap;
+    /// The image takes the model processor's aligned size: a source under
+    /// 168 x 168 in area, or under 168 on its short side, is enlarged; both
+    /// sides are rounded up to a multiple of 28; and a side over the cap,
+    /// which is first rounded down to a multiple of 28, scales both sides
+    /// back, each keeping 28 at least. Where the source or that size passes
+    /// an aspect ratio of 200:1, or that size 12,845,056 pixels, branch on
+    /// the source size instead: shrink if its long side exceeds the cap;
     /// otherwise raise a short side below 112. Then round both sides to the
     /// nearest multiple of 28, so the aligned long side can exceed the cap.
     /// Outputs above 12,845,056 pixels are rejected; the legacy `max_pixels`
@@ -632,6 +717,15 @@ pub struct InputAudio {
 pub struct VideoUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
     pub url: Arc<String>,
+    /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
+    ///
+    /// For MiniMax-M3 video clips without an explicit `max_long_side_pixel`,
+    /// `"low"` and `"high"` map to per-frame long-side caps of 504 and 1288
+    /// respectively. `"auto"` / `"default"` (or unset) defer to request-level
+    /// `mm_processor_kwargs` sizing (`request_long_sides`) when configured,
+    /// falling back to the 672 modality default otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// MiniMax-M3 extension: frames per second to sample the clip at.
     ///
     /// Valid range is 0.2 to 5.0 inclusive.
@@ -2643,6 +2737,7 @@ mod tests {
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
                     url: "u".to_string().into(),
+                    detail: Some("high".to_string()),
                     fps: None,
                     max_long_side_pixel: None,
                 },
@@ -3788,6 +3883,53 @@ mod tests {
         assert_eq!(routing_text_of_input(&json!([[1, 2], [3]])), "");
         assert_eq!(routing_text_of_input(&json!({"text": "x"})), "");
         assert_eq!(routing_text_of_input(&json!(7)), "");
+    }
+
+    /// Each body states its output limit under its own field's name, and
+    /// one reader answers them all. A chat body's current field stands
+    /// ahead of its deprecated one. A body that names no limit states none,
+    /// and so does a protocol that generates no text.
+    #[test]
+    fn a_body_states_its_output_limit_through_one_reader() {
+        use crate::{
+            chat::ChatCompletionRequest, completion::CompletionRequest,
+            embedding::EmbeddingRequest, generate::GenerateRequest, messages::CreateMessageRequest,
+            responses::ResponsesRequest,
+        };
+
+        fn limit<T: GenerationRequest + de::DeserializeOwned>(body: Value) -> Option<u32> {
+            let request: T = serde_json::from_value(body).expect("a body of its protocol");
+            request.max_output_tokens()
+        }
+        let chat = |fields: Value| {
+            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            let extra = fields.as_object().expect("an object").clone();
+            body.as_object_mut().expect("an object").extend(extra);
+            limit::<ChatCompletionRequest>(body)
+        };
+        assert_eq!(chat(json!({"max_completion_tokens": 64})), Some(64));
+        assert_eq!(chat(json!({"max_tokens": 32})), Some(32));
+        assert_eq!(
+            chat(json!({"max_completion_tokens": 64, "max_tokens": 32})),
+            Some(64),
+            "the current field ahead of the deprecated one"
+        );
+        assert_eq!(chat(json!({})), None);
+
+        let completion = json!({"model": "m", "prompt": "hi", "max_tokens": 16});
+        assert_eq!(limit::<CompletionRequest>(completion), Some(16));
+        let messages = json!({"model": "m", "max_tokens": 8, "messages": []});
+        assert_eq!(limit::<CreateMessageRequest>(messages), Some(8));
+        let responses = json!({"model": "m", "input": "hi", "max_output_tokens": 128});
+        assert_eq!(limit::<ResponsesRequest>(responses), Some(128));
+        let generate =
+            json!({"model": "m", "text": "hi", "sampling_params": {"max_new_tokens": 4}});
+        assert_eq!(limit::<GenerateRequest>(generate), Some(4));
+        let unbounded = json!({"model": "m", "text": "hi"});
+        assert_eq!(limit::<GenerateRequest>(unbounded), None);
+
+        let embedding = json!({"model": "m", "input": "hi"});
+        assert_eq!(limit::<EmbeddingRequest>(embedding), None);
     }
 
     /// The type names the validation messages print, one per JSON shape.

@@ -51,12 +51,13 @@ use smg::{
         grpc::backend_client::BasicWorkerBuilder,
         RouterFactory, RouterTrait,
     },
+    wasm::module_manager::WasmModuleManager,
     workflow::Job,
 };
 use smg_data_connector::{
     MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage, StorageBundle,
 };
-use smg_policy_controller::stages::StageRegistry;
+use smg_grand_central::stages::StageRegistry;
 use smg_worker::{
     health::liveness,
     identity::basic::{RuntimeType, Worker, WorkerType},
@@ -453,77 +454,82 @@ impl AppTestContext {
 }
 
 tokio::task_local! {
-    /// The table of stages a test lent the policy engine of the contexts it
+    /// The table of stages a test lent the Grand Central of the contexts it
     /// builds ([`with_policy_stages`]).
     static POLICY_STAGES: StageRegistry;
 }
 
-/// Runs `test` with `stages` lent to the policy engine of every context it
+/// Runs `test` with `stages` lent to the Grand Central of every context it
 /// builds by [`create_test_context`] or one of its siblings in this file,
-/// which [`AppTestContext`] and the gRPC harness call. The builders of
-/// `test_app` start no engine and read no table. Where a context's
-/// configuration runs the policy controller
-/// (`policy_controller: true`), this harness starts the engine by the
+/// which [`AppTestContext`] and the gRPC harness call. The contexts of
+/// `test_app` read no table: where the run's value starts their engine
+/// ([`GRAND_CENTRAL_ENV`]), it stands over the stock one inside this call
+/// too. Where a context's configuration runs Grand Central
+/// (`grand_central: true`), this harness starts the engine by the
 /// gateway's own start, over the document in force (a supplied one,
 /// `policy_spec`, too) validated against `stages`. It is the table a host
 /// brings a served gateway (`smg::server::Extensions::policy_stages`): the
 /// stock stages and the test's own, so the document may name both. Outside
-/// this call a context's engine is started over the stock table.
+/// this call a context's engine is started over the stock table. The lent
+/// table says the default configuration's words and holds its judge
+/// (`RouterConfig::stage_table`): a context's own configuration never
+/// judges a lent table.
 ///
 /// The table is lent to the task that awaits this call: a context built on a
 /// task the test spawned does not see it.
 pub async fn with_policy_stages<T>(stages: StageRegistry, test: impl Future<Output = T>) -> T {
+    let stages = RouterConfig::default().stage_table(Some(stages));
     POLICY_STAGES.scope(stages, test).await
 }
 
-/// The environment value that runs a test run's contexts under the policy
-/// controller, whatever their configuration says:
-/// `SMG_TEST_POLICY_CONTROLLER=on`. It reaches the contexts built by
+/// The environment value that runs a test run's contexts under Grand
+/// Central, whatever their configuration says:
+/// `SMG_TEST_GRAND_CENTRAL=on`. It reaches the contexts built by
 /// [`create_test_context`] or one of its siblings in this file, which
-/// [`AppTestContext`] and the gRPC harness call: a test binary built on
-/// them runs on the policy engine with no change to its tests. The
-/// builders of `test_app` (`create_test_app`, `create_test_app_context`
-/// and `create_test_app_context_with_config`) do not read it and start
-/// no engine: a case built on them runs on the classic policies under
-/// the value too.
-pub const POLICY_CONTROLLER_ENV: &str = "SMG_TEST_POLICY_CONTROLLER";
+/// [`AppTestContext`] and the gRPC harness call, and the contexts of
+/// `test_app` (`create_test_app_context` and
+/// `create_test_app_context_with_config`): a test binary built on them
+/// runs on Grand Central with no change to its tests. `test_app`'s
+/// `create_test_app` wraps a router the test built in an app with a
+/// context of its own, which places no request and reads no value.
+pub const GRAND_CENTRAL_ENV: &str = "SMG_TEST_GRAND_CENTRAL";
 
-/// Whether this run turns the policy controller on for the contexts the
-/// value reaches ([`POLICY_CONTROLLER_ENV`]).
-pub fn policy_controller_forced() -> bool {
-    std::env::var(POLICY_CONTROLLER_ENV).is_ok_and(|value| value == "on")
+/// Whether this run turns Grand Central on for the contexts the
+/// value reaches ([`GRAND_CENTRAL_ENV`]).
+pub fn grand_central_forced() -> bool {
+    std::env::var(GRAND_CENTRAL_ENV).is_ok_and(|value| value == "on")
 }
 
-/// Starts the policy engine of a context this harness builds, where its
-/// configuration runs the policy controller: by the gateway's own start
-/// ([`AppContextBuilder::start_policy_engine_by_hand`]), over the table the
+/// Starts the Grand Central of a context this harness builds, where its
+/// configuration runs Grand Central: by the gateway's own start
+/// ([`AppContextBuilder::start_engine_by_hand`]), over the table the
 /// test lent ([`with_policy_stages`]) or else the stock one. A refused
-/// document fails the test with the refusal's words. With the policy
-/// controller off nothing is started.
+/// document fails the test with the refusal's words. With Grand
+/// Central off nothing is started.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
 )]
-fn start_policy_engine(
+fn start_engine(
     config: &RouterConfig,
     policies: &PolicyRegistry,
     registry: &Arc<WorkerRegistry>,
     monitor: &WorkerMonitor,
 ) {
     let start = |stages: Option<&StageRegistry>| {
-        AppContextBuilder::start_policy_engine_by_hand(config, stages, policies, registry, monitor)
+        AppContextBuilder::start_engine_by_hand(config, stages, policies, registry, monitor)
     };
     POLICY_STAGES
         .try_with(|stages| start(Some(stages)))
         .unwrap_or_else(|_| start(None))
-        .expect("the policy engine starts");
+        .expect("Grand Central starts");
 }
 
 /// Shared `AppContext` construction tail for the `create_test_context_*`
 /// family below: registries, storage backends, worker monitor, job queue,
 /// workflow engines, OpenAI-mode external worker registration, and MCP
 /// orchestrator startup are identical across all of them. Only the
-/// tokenizer registry, whether the legacy parser factories are built, the
+/// tokenizer registry, the
 /// rate-limit manager, and MCP config vary by caller, so those are the only
 /// parameters.
 #[expect(
@@ -534,15 +540,14 @@ fn start_policy_engine(
 async fn build_test_app_context(
     mut config: RouterConfig,
     tokenizer_registry: Arc<TokenizerRegistry>,
-    legacy_parsers: bool,
     rate_limit_manager: Option<Arc<smg::rate_limit::RateLimitManager>>,
     mcp_config: smg_mcp::McpConfig,
     storages: Option<StorageBundle>,
 ) -> Arc<AppContext> {
     use smg_mcp::McpOrchestrator;
 
-    if policy_controller_forced() {
-        config.policy_controller = true;
+    if grand_central_forced() {
+        config.grand_central = true;
     }
 
     // See `test_app::create_test_app_context`: no environment proxy in a test's path.
@@ -575,7 +580,7 @@ async fn build_test_app_context(
     // `AppContextBuilder::from_config` builds it: under its pairing mode
     // (without it a test router pairs under the default mode whatever its
     // configuration says), and with no classic policy where the
-    // configuration runs the policy controller.
+    // configuration runs Grand Central.
     let worker_registry = Arc::new(WorkerRegistry::new());
     let policy_registry = Arc::new(PolicyRegistry::of_config(&config));
 
@@ -600,15 +605,15 @@ async fn build_test_app_context(
         config.disable_load_monitoring,
     )));
 
-    // The policy engine behind the load monitor, as the server's builder
+    // Grand Central behind the load monitor, as the server's builder
     // starts it: nothing where the configuration leaves the controller off.
     if let Some(monitor) = &worker_monitor {
-        start_policy_engine(&config, &policy_registry, &worker_registry, monitor);
+        start_engine(&config, &policy_registry, &worker_registry, monitor);
     }
 
     // Create empty OnceLock for worker job queue, workflow engines, and mcp orchestrator
     let worker_job_queue = Arc::new(OnceLock::new());
-    let workflow_engines = Arc::new(OnceLock::new());
+    let workflow_engines = Arc::default();
     let mcp_orchestrator_lock = Arc::new(OnceLock::new());
 
     let app_context = Arc::new(
@@ -619,12 +624,16 @@ async fn build_test_app_context(
             .router_config(config.clone())
             .client(client)
             .rate_limiter(rate_limiter)
+            // The module manager where the configuration enables wasm, as
+            // the server's builder makes it: an app over a context without
+            // one attaches no wasm hook.
+            .wasm_manager(
+                config
+                    .enable_wasm
+                    .then(|| Arc::new(WasmModuleManager::with_default_config())),
+            )
             .rate_limit_manager(rate_limit_manager)
             .tokenizer_registry(tokenizer_registry)
-            // `Default` builds each factory: naming its type would make this
-            // crate depend on the legacy parser crates.
-            .reasoning_parser_factory(legacy_parsers.then(Default::default))
-            .tool_parser_factory(legacy_parsers.then(Default::default))
             .worker_registry(worker_registry)
             .policy_registry(policy_registry)
             .response_storage(response_storage)
@@ -718,11 +727,8 @@ pub fn create_test_context(
     create_test_context_with_tokenizer_registry(config, Arc::new(TokenizerRegistry::new()))
 }
 
-/// Same as [`create_test_context`], but with a caller-supplied tokenizer
-/// registry instead of an always-empty one, and real (not `None`) parser
-/// factories -- `GrpcRouter::new` requires both to be `Some`. For tests that
-/// build a real gRPC router (e.g. against a gRPC mock worker, which has no
-/// tokenizer artifacts of its own to autoload from).
+/// A test context using the caller's tokenizers, including tokenizers for
+/// gRPC mock workers that have no tokenizer artifacts to load.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -755,7 +761,6 @@ pub fn create_test_context_with_rate_limiter(
         build_test_app_context(
             config,
             tokenizer_registry,
-            true,
             rate_limit_manager,
             empty_mcp_config(),
             None,
@@ -827,27 +832,12 @@ pub fn create_test_context_with_storages(
         build_test_app_context(
             config,
             tokenizer_registry,
-            true,
             tenant_rate_limit_manager,
             empty_mcp_config(),
             Some(storages),
         )
         .await
     })
-}
-
-/// Helper function to create AppContext for tests with parser factories initialized
-pub fn create_test_context_with_parsers(
-    config: RouterConfig,
-) -> Pin<Box<dyn Future<Output = Arc<AppContext>> + Send>> {
-    Box::pin(build_test_app_context(
-        config,
-        Arc::new(TokenizerRegistry::new()),
-        true,
-        None,
-        empty_mcp_config(),
-        None,
-    ))
 }
 
 /// Helper function to create AppContext for tests with MCP config from file
@@ -867,7 +857,6 @@ pub fn create_test_context_with_mcp_config(
         build_test_app_context(
             config,
             Arc::new(TokenizerRegistry::new()),
-            false,
             None,
             mcp_config,
             None,

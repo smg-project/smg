@@ -23,7 +23,7 @@ impl DiscoveryHost for AppContext {
     }
 
     fn stamp(&self, spec: &mut WorkerSpec) {
-        spec.api_key.clone_from(&self.router_config.api_key);
+        spec.api_key = self.router_config.worker_key_for(&spec.url);
         spec.max_connection_attempts = self
             .router_config
             .connection_attempt_budget(RouterConfig::DISCOVERED_WORKER_ATTEMPTS_PER_SUCCESS);
@@ -37,4 +37,5 @@ impl DiscoveryHost for AppContext {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/discovery_host/tests.rs"]
 mod tests;

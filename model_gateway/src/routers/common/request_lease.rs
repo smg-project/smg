@@ -9,13 +9,11 @@ use crate::{
     config::types::RetryConfig, observability::metrics::Metrics, policies::CacheNamespace,
 };
 
-/// When a [`RequestLease`] lets go of the parsed request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReleasePoint {
     /// Retries disabled: release at dispatch, once the upstream bytes exist.
     AfterDispatch,
-    /// Retries enabled: keep the request for replay; released when the lease
-    /// drops, at retry-window close (first non-retryable response).
+    /// With retries, keep for replay until lease drop at the first non-retryable response.
     AtRetryClose,
 }
 
@@ -38,7 +36,6 @@ pub(crate) struct RoutingDerivatives {
     pub cache_namespace: Option<CacheNamespace>,
 }
 
-/// Borrowed view of the leased request and its routing derivatives.
 #[derive(Clone, Copy)]
 pub(crate) struct LeaseView<'a, T> {
     pub request: &'a T,
@@ -48,13 +45,8 @@ pub(crate) struct LeaseView<'a, T> {
     pub cache_namespace: Option<CacheNamespace>,
 }
 
-/// Single owner of a request's dispatch-phase memory: the parsed request,
-/// its routing derivatives, and the memoized serialized upstream body.
-///
-/// Invariant: the parsed request and its derivatives live exactly until the
-/// lease's release point — [`ReleasePoint::AfterDispatch`] frees them the
-/// moment the upstream bytes exist, [`ReleasePoint::AtRetryClose`] keeps them
-/// for retry replay until the lease drops.
+/// Sole owner of the parsed request and routing derivatives until [`ReleasePoint`].
+/// The lease also caches the serialized upstream body.
 pub(crate) struct RequestLease<T> {
     inner: Mutex<Inner<T>>,
     release: ReleasePoint,
@@ -77,8 +69,7 @@ enum SerializedBody {
 }
 
 impl SerializedBody {
-    /// One upstream rendering of the request; PD sides differ only in
-    /// injected fields, so the larger side stands for both.
+    /// Count one rendering in bytes. PD sides differ only by injected fields, so use the larger.
     fn released_len(&self) -> usize {
         match self {
             Self::None => 0,
@@ -103,33 +94,28 @@ impl<T> RequestLease<T> {
         self.release
     }
 
-    /// Run `f` over the leased request and derivatives. Valid only before
-    /// release; the closure keeps the borrow synchronous by construction.
+    /// Borrow synchronously under the lock, only before release.
     pub(crate) fn with_view<R>(&self, f: impl FnOnce(LeaseView<'_, T>) -> R) -> R {
         let inner = self.lock();
         f(Self::view(&inner))
     }
 
-    /// Serialize the upstream body from the leased request, memoizing the
-    /// bytes for [`Self::body`]. Calling again (a later retry attempt whose
-    /// worker may shape the body differently) refreshes the memo.
+    /// Each successful call refreshes [`Self::body`]. A retry's worker may need different bytes.
     pub(crate) fn serialize_with<E>(
         &self,
         f: impl FnOnce(LeaseView<'_, T>) -> Result<Vec<u8>, E>,
     ) -> Result<Bytes, E> {
         let mut inner = self.lock();
         let mut buf = f(Self::view(&inner))?;
-        // The frozen memo can outlive dispatch (retry replay); never let it
-        // drag growth slack along.
+        // Retry replay can keep these bytes alive past dispatch. Trim spare capacity first.
         trim_serialization_slack(&mut buf);
         let body = Bytes::from(buf);
         inner.body = SerializedBody::Single(body.clone());
         Ok(body)
     }
 
-    /// Two-side (PD) variant of [`Self::serialize_with`]: both side bodies come
-    /// from one pass over the leased request, and the closure's intermediate
-    /// trees die with it.
+    /// PD variant of [`Self::serialize_with`]. Produce both bodies in one pass so
+    /// intermediate trees can drop with the closure.
     pub(crate) fn serialize_sides_with<E>(
         &self,
         f: impl FnOnce(LeaseView<'_, T>) -> Result<(Vec<u8>, Vec<u8>), E>,
@@ -143,8 +129,7 @@ impl<T> RequestLease<T> {
         Ok(sides)
     }
 
-    /// Memoized upstream body from the last single-body serialization; the
-    /// handle is cheap and safe to hand to (re)dispatch attempts.
+    /// A cheap handle for redispatch if the cached body is a single rendering.
     #[cfg_attr(
         not(test),
         expect(
@@ -159,9 +144,8 @@ impl<T> RequestLease<T> {
         }
     }
 
-    /// Under `AfterDispatch`, free the parsed request and derivatives and
-    /// count the serialized size as released early; under `AtRetryClose` a
-    /// no-op — release happens when the lease drops.
+    /// Call once upstream bytes exist. [`ReleasePoint::AfterDispatch`] releases the request
+    /// and records its serialized size as freed early. `AtRetryClose` does nothing here.
     pub(crate) fn release_dispatch(&self) {
         if self.release != ReleasePoint::AfterDispatch {
             return;
@@ -197,178 +181,11 @@ impl<T> RequestLease<T> {
     }
 }
 
-/// Shared drop-probe idiom for release tests: a probed request type plus
-/// loopback stubs gated on the probe's weak count.
+/// Release tests gate loopback stubs on the request probe's weak count.
 #[cfg(test)]
-pub(crate) mod test_probe {
-    use std::{
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc, Weak,
-        },
-        time::Duration,
-    };
-
-    use axum::http::header::CONTENT_TYPE;
-    use openai_protocol::common::GenerationRequest;
-
-    /// Typed request carrying a drop probe; tests watch the `Arc` count to
-    /// observe exactly when a router frees the parsed body.
-    #[derive(serde::Serialize)]
-    pub(crate) struct DropProbeRequest {
-        pub text: String,
-        #[serde(skip)]
-        pub _probe: Arc<()>,
-    }
-
-    impl GenerationRequest for DropProbeRequest {
-        fn is_stream(&self) -> bool {
-            false
-        }
-
-        fn get_model(&self) -> Option<&str> {
-            None
-        }
-
-        fn extract_text_for_routing(&self) -> String {
-            self.text.clone()
-        }
-    }
-
-    /// Loopback POST /generate stub that answers `{}` only after every probe
-    /// clone outside the test is gone (or after five seconds, leaving
-    /// `released` false).
-    pub(crate) async fn spawn_release_gated_stub(probe: Weak<()>) -> (String, Arc<AtomicBool>) {
-        spawn_release_gated_stub_with_deadline(probe, Duration::from_secs(5)).await
-    }
-
-    /// [`spawn_release_gated_stub`] with the stub's own answer `deadline` away
-    /// instead of five seconds: far out, the stub answers only once the test
-    /// lets go of the probe, so a verdict can wait for that answer under a
-    /// hang guard instead of a clock.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test stub server lives for the duration of the test process"
-    )]
-    pub(crate) async fn spawn_release_gated_stub_with_deadline(
-        probe: Weak<()>,
-        deadline: Duration,
-    ) -> (String, Arc<AtomicBool>) {
-        let released = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&released);
-        let app = axum::Router::new().route(
-            "/generate",
-            axum::routing::post(move || {
-                let probe = probe.clone();
-                let flag = Arc::clone(&flag);
-                async move {
-                    let answer_by = tokio::time::Instant::now() + deadline;
-                    while probe.strong_count() > 1 && tokio::time::Instant::now() < answer_by {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                    }
-                    flag.store(probe.strong_count() <= 1, Ordering::SeqCst);
-                    ([(CONTENT_TYPE, "application/json")], "{}")
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{addr}"), released)
-    }
-
-    /// Loopback POST /generate stub answering `{}` immediately.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test stub server lives for the duration of the test process"
-    )]
-    pub(crate) async fn spawn_immediate_stub() -> String {
-        let app = axum::Router::new().route(
-            "/generate",
-            axum::routing::post(|| async { ([(CONTENT_TYPE, "application/json")], "{}") }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
-    }
-}
+#[path = "../../../tests/unit/routers/common/request_lease/test_probe.rs"]
+pub(crate) mod test_probe;
 
 #[cfg(test)]
-mod tests {
-    use std::{convert::Infallible, sync::Arc};
-
-    use super::*;
-
-    fn lease(release: ReleasePoint) -> (RequestLease<Arc<()>>, std::sync::Weak<()>) {
-        let probe = Arc::new(());
-        let weak = Arc::downgrade(&probe);
-        (
-            RequestLease::new(probe, RoutingDerivatives::default(), release),
-            weak,
-        )
-    }
-
-    #[test]
-    fn after_dispatch_release_frees_request_and_memo() {
-        let (lease, probe) = lease(ReleasePoint::AfterDispatch);
-        let body = lease
-            .serialize_with(|_| Ok::<_, Infallible>(b"abcd".to_vec()))
-            .unwrap();
-        assert_eq!(probe.strong_count(), 1);
-        assert_eq!(lease.body(), Some(body.clone()));
-
-        lease.release_dispatch();
-
-        assert_eq!(probe.strong_count(), 0, "release must free the request");
-        assert_eq!(lease.body(), None, "release must drop the memo handle");
-        assert_eq!(body.as_ref(), b"abcd", "caller handles stay valid");
-    }
-
-    #[test]
-    fn at_retry_close_keeps_request_until_drop() {
-        let (lease, probe) = lease(ReleasePoint::AtRetryClose);
-        lease
-            .serialize_with(|_| Ok::<_, Infallible>(b"abcd".to_vec()))
-            .unwrap();
-
-        lease.release_dispatch();
-
-        assert_eq!(probe.strong_count(), 1, "request must survive for replay");
-        assert!(lease.body().is_some());
-
-        drop(lease);
-        assert_eq!(probe.strong_count(), 0, "drop closes the lease");
-    }
-
-    #[test]
-    fn serialize_refreshes_the_memo_per_attempt() {
-        let (lease, _probe) = lease(ReleasePoint::AtRetryClose);
-        lease
-            .serialize_with(|_| Ok::<_, Infallible>(b"first".to_vec()))
-            .unwrap();
-        lease
-            .serialize_with(|_| Ok::<_, Infallible>(b"second".to_vec()))
-            .unwrap();
-        assert_eq!(lease.body().as_deref(), Some(b"second".as_slice()));
-    }
-
-    #[test]
-    fn sides_serialize_from_one_view_and_release_together() {
-        let (lease, probe) = lease(ReleasePoint::AfterDispatch);
-        let (prefill, decode) = lease
-            .serialize_sides_with(|_| Ok::<_, Infallible>((b"pp".to_vec(), b"dddd".to_vec())))
-            .unwrap();
-        assert_eq!(lease.body(), None, "sides are not a single-body memo");
-
-        lease.release_dispatch();
-
-        assert_eq!(probe.strong_count(), 0);
-        assert_eq!(prefill.as_ref(), b"pp");
-        assert_eq!(decode.as_ref(), b"dddd");
-    }
-}
+#[path = "../../../tests/unit/routers/common/request_lease/tests.rs"]
+mod tests;
