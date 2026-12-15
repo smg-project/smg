@@ -616,6 +616,107 @@ fn the_alias_that_gives_a_models_table_is_said_once_per_model_at_registration() 
     assert_eq!(said(&two, grpc, &none), None, "the model's second worker");
 }
 
+/// The registration of a gRPC or ZMQ model's first worker warns that the plain table reads the
+/// model when nothing selects a table for it: no parser name, no registry row for its name, no
+/// mark of its card, no alias. A parser label, a parser flag, a listed name, a card that marks a
+/// table, an alias the registry knows, an HTTP worker and the model's second worker say nothing.
+#[test]
+fn a_model_nothing_selects_a_table_for_is_said_to_read_as_plain_once_per_model() {
+    use crate::routers::grpc::regular::symphony::read_by_alias;
+
+    let by_alias = read_by_alias([("plain-alias/Qwen3-8B", "house-aliased")]);
+    let none = Names::default();
+    let registry = WorkerRegistry::new();
+    let said = |card: &ModelCard, mode, flags: &Names| {
+        read_as_plain(card, mode, flags, &by_alias, &registry)
+    };
+
+    let unlisted = ModelCard::new("my-org/a-fine-tune");
+    for mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
+        let message = said(&unlisted, mode, &none).expect("the model's first worker says so");
+        assert!(
+            message.contains("the table 'plain' reads model 'my-org/a-fine-tune'")
+                && message.contains("content keeps its reasoning and tool calls")
+                && message.contains("a tool_parser or reasoning_parser label on its workers")
+                && !message.contains("  "),
+            "{message}"
+        );
+    }
+
+    let grpc = ConnectionMode::Grpc;
+    let mut labeled = unlisted.clone();
+    labeled.tool_parser = Some("mistral_v13".to_string());
+    let tool_flag = Names {
+        table: None,
+        tool: Some("mistral_v13".to_string()),
+        reasoning: None,
+    };
+    let reasoning_flag = Names {
+        table: None,
+        tool: None,
+        reasoning: Some("qwen3".to_string()),
+    };
+    let template_flag = Names {
+        table: None,
+        tool: Some(crate::config::TEMPLATE_PARSER.to_string()),
+        reasoning: None,
+    };
+    assert_eq!(said(&labeled, grpc, &none), None, "a parser label");
+    assert_eq!(
+        said(&unlisted, grpc, &template_flag),
+        None,
+        "the template flag"
+    );
+    assert_eq!(said(&unlisted, grpc, &tool_flag), None, "a tool flag");
+    assert_eq!(
+        said(&unlisted, grpc, &reasoning_flag),
+        None,
+        "a reasoning flag"
+    );
+    assert_eq!(
+        said(&ModelCard::new("Qwen/Qwen3-8B"), grpc, &none),
+        None,
+        "a listed name"
+    );
+    assert_eq!(
+        said(&ModelCard::new("allenai/BAR-2x7B-Base"), grpc, &none),
+        None,
+        "a name the registry lists with the plain table"
+    );
+    assert_eq!(
+        said(
+            &ModelCard::new("my-org/oss-ft").with_hf_model_type("gpt_oss"),
+            grpc,
+            &none
+        ),
+        None,
+        "a card that marks a table"
+    );
+    assert_eq!(
+        said(&ModelCard::new("house-aliased"), grpc, &none),
+        None,
+        "an alias"
+    );
+    assert_eq!(
+        said(&unlisted, ConnectionMode::Http, &none),
+        None,
+        "an HTTP worker"
+    );
+
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://plain:1")
+                .model(unlisted.clone())
+                .build(),
+        ))
+        .expect("register");
+    assert_eq!(
+        said(&unlisted, grpc, &none),
+        None,
+        "the model's second worker"
+    );
+}
+
 fn make_app_context() -> Arc<AppContext> {
     app_context_with(
         RouterConfig::builder()

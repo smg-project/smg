@@ -24,8 +24,9 @@ use crate::{
                 mm_settings, pool_processes_media_refs, registration_lacks_media_processing,
             },
             regular::symphony::{
-                check_names, labels_select_nothing, read_over_by_the_mark,
-                set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias,
+                check_names, labels_select_nothing, read_as_plain_by_default,
+                read_over_by_the_mark, set_aside_by_the_registry, table_label_read,
+                tables_by_alias, ByAlias,
             },
             utils::{ModelNames, Names, ParserResolver},
             zmq_client::zmq_handshake_address,
@@ -112,6 +113,15 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             if let Some(set_aside) = set_aside {
                 warn!(model = %model_card.id, "{set_aside}");
             }
+        }
+        if let Some(message) = read_as_plain(
+            &model_card,
+            *connection_mode,
+            &flags,
+            &app_context.by_alias,
+            &app_context.worker_registry,
+        ) {
+            warn!(model = %model_card.id, worker = %Endpoint::redacted_str(&config.url), "{message}");
         }
 
         validate_zmq_handshake_address(
@@ -440,6 +450,41 @@ fn read_by_an_alias(
         )
     });
     Some((read, set_aside))
+}
+
+/// A gRPC or ZMQ model that nothing selects a table for (no mark of its card, no parser name, no
+/// registry row for its name, no `--model-alias` the registry knows) is read with the plain table
+/// (`regular::symphony::names::read_as_plain_by_default`): its reasoning and tool calls stay in
+/// the response's content. The registration of the model's first worker says so: `None` for the
+/// model's later workers, a model read any other way, an HTTP worker. Workers of one model
+/// registering at the same moment may each say it, as the checks above may.
+fn read_as_plain(
+    card: &ModelCard,
+    connection_mode: ConnectionMode,
+    flags: &Names,
+    by_alias: &[ByAlias],
+    registry: &WorkerRegistry,
+) -> Option<String> {
+    if connection_mode == ConnectionMode::Http || !registry.get_by_model(&card.id).is_empty() {
+        return None;
+    }
+    let names = ModelNames {
+        labels: card_names(card),
+        flags,
+        by_alias,
+    };
+    read_as_plain_by_default(&names, &card.id).then(|| {
+        format!(
+            "the table 'plain' reads model '{}': its card marks no table, no parser name is set \
+             for it, the registry does not list its name and no --model-alias maps it to a \
+             listed model, so the response's content keeps its reasoning and tool calls. If the \
+             model writes them, a tool_parser or reasoning_parser label on its workers names \
+             its table for this model alone, or a --model-alias can map it to a listed \
+             checkpoint of its family; --reasoning-parser alone names a table for every model \
+             the registry does not list, and --tool-call-parser for every model",
+            card.id,
+        )
+    })
 }
 
 /// Reject a ZMQ worker whose TCP handshake address is unusable or already

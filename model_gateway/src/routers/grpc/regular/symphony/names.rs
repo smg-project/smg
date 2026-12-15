@@ -146,6 +146,17 @@ pub(crate) fn table_label_read(names: &ModelNames<'_>, model: &str) -> &'static 
     }
 }
 
+/// Whether [`decision`] reads `model` with the plain table only because nothing selects another:
+/// no mark of its cards, no name of the labels or the flags, no registry row for its name and no
+/// alias. The plain table finds no reasoning and no tool call in a response. Registration warns of it once per model
+/// (`workflow::steps::local::check_local_worker`).
+pub(crate) fn read_as_plain_by_default(names: &ModelNames<'_>, model: &str) -> bool {
+    labels_select_nothing(&names.labels)
+        && selector(names.flags).is_none()
+        && for_model_shared(model).is_none()
+        && by_alias(names, model).is_none()
+}
+
 /// The checkpoint table and the different table a fleet-wide reasoning flag would select.
 /// Registration reports the checkpoint's precedence once per model.
 pub(crate) fn set_aside_by_the_registry(flags: &Names, model: &str) -> Option<(Table, Table)> {
