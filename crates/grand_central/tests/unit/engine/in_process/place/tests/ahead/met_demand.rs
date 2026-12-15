@@ -1,14 +1,7 @@
-//! The cases of a single request whose hard demand every worker of its
-//! list meets, asked through the call ([`not_plain`]). Under a preset
-//! that asks a plain request no decision first, it lands where its
-//! decision landed it and where a request that states no demand lands, and
-//! no decision is made for it once the list's records stand, whatever the
-//! kind of its demand. One that states a key follows the key. A retry is
-//! asked its decision, as it was. So is a request whose demand a worker of
-//! its list fails, under any picker but the crate's own rotation: that
-//! rotation's cases stand apart ([`unmet_demand`]).
-//!
-//! [`unmet_demand`]: super::unmet_demand
+//! For an otherwise plain first attempt under an `AHEAD` preset, list records
+//! showing that every worker meets the demand let placement proceed as without it.
+//! A key still governs placement. If a worker fails the demand, only the built-in
+//! rotation can pick directly among those that meet it (see [`super::unmet_demand`]).
 
 use super::*;
 use crate::{
@@ -16,11 +9,10 @@ use crate::{
     engine::demands::References,
 };
 
-/// The runtime each case's request is held to.
+/// The runtime required by `over` when `held` is true.
 pub(super) const HELD: u32 = 7;
 
-/// The presets that ask a plain single request no decision first and name
-/// it no target: its place, its draw, or whether it states a key.
+/// Presets that ask for a place, draw or key first on a plain single request.
 const AHEAD: [&str; 5] = [
     "round_robin",
     "random",
@@ -29,8 +21,6 @@ const AHEAD: [&str; 5] = [
     "manual",
 ];
 
-/// A list of `size` workers as a host publishes it with the facts of
-/// each: `facts_at` writes what the worker at a place states.
 pub(super) fn stating_facts(
     size: usize,
     facts_at: impl Fn(usize, &mut FixedFacts),
@@ -45,8 +35,6 @@ pub(super) fn stating_facts(
     (list, members)
 }
 
-/// A list of `size` workers as a host publishes it with a fact of each:
-/// the worker at a place states the runtime `runtime_at` names for it.
 pub(super) fn stating(
     size: usize,
     runtime_at: impl Fn(usize) -> u32,
@@ -54,9 +42,7 @@ pub(super) fn stating(
     stating_facts(size, |at, facts| facts.demands.runtime = runtime_at(at))
 }
 
-/// A demand a decision judges behind a request's runtime: its name, the
-/// demand, what a worker that meets it states, and what one that fails it
-/// states.
+/// The two callbacks set facts that satisfy and fail the named demand, respectively.
 pub(super) type Kind = (
     &'static str,
     Demands,
@@ -64,10 +50,8 @@ pub(super) type Kind = (
     fn(&mut FixedFacts),
 );
 
-/// Each kind of demand behind the runtime, in the order a decision judges
-/// them. A worker that states nothing fails each but the window's: it
-/// takes a request of any size, so the worker that fails that demand
-/// states a window narrower than the request's input.
+/// Decision order after runtime. Empty facts fail all these demands except the window.
+/// An unstated window accepts any size, so the failing case sets one smaller than the input.
 pub(super) fn kinds() -> [Kind; 6] {
     let none = Demands::default();
     let nothing: fn(&mut FixedFacts) = |_| {};
@@ -134,8 +118,6 @@ pub(super) fn kinds() -> [Kind; 6] {
     ]
 }
 
-/// A request over `members`: held to [`HELD`], or one that states no
-/// demand.
 pub(super) fn over(members: &PublishedList, held: bool) -> PlaceRequest<'_> {
     PlaceRequest {
         demands: Demands {
@@ -146,14 +128,6 @@ pub(super) fn over(members: &PublishedList, held: bool) -> PlaceRequest<'_> {
     }
 }
 
-/// A request whose demand every worker of its list meets lands where its
-/// decision landed it, and where a request that states no demand lands.
-/// Under the two presets whose pick the list alone tells, three engines of
-/// one document start a list of five at the same turn, its fourth worker
-/// not ready. One is asked twenty held requests through the call. One is
-/// asked the decision of each such request, as the call asked it before.
-/// One is asked twenty requests that state no demand. The three land on
-/// the same workers in the same order.
 #[test]
 fn a_met_demand_lands_where_its_decision_landed_it() {
     for name in ["round_robin", "passthrough"] {
@@ -184,14 +158,8 @@ fn a_met_demand_lands_where_its_decision_landed_it() {
     }
 }
 
-/// No decision is made for a request whose demand its whole list meets,
-/// once the list's records stand. Under a picker that notes each whole
-/// decision and steps the list's word at each pick alone, the first held
-/// request of a list nothing was asked of is decided: that decision makes
-/// the list's records. Each of the twelve requests behind it is one pick,
-/// in the list's turn: twelve steps of the word, and no decision more.
-/// Over a second list, whose records stand ahead of its first request, no
-/// request is decided.
+/// On an untouched list the first decision builds the records. Preloading them
+/// lets even the first held request use one pick here.
 #[test]
 fn a_met_demand_is_asked_no_decision_once_the_records_stand() {
     let (engine, budgets) = by_turn(EventSet::NONE, false);
@@ -229,11 +197,6 @@ fn a_met_demand_is_asked_no_decision_once_the_records_stand() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// Under each stock preset a request whose demand every worker of its list
-/// meets is placed, as a request that states no demand is, on a worker that
-/// is ready. Over a list of four whose second worker is not ready, twelve
-/// held requests and twelve that state no demand each land on one of the
-/// three others.
 #[test]
 fn a_met_demand_is_placed_under_each_stock_preset() {
     for name in PRESETS {
@@ -252,15 +215,6 @@ fn a_met_demand_is_placed_under_each_stock_preset() {
     }
 }
 
-/// A request whose demand a worker of its list fails goes to no such
-/// worker, under any stock preset. Over a list of four whose first worker
-/// states another runtime, held requests under each stock preset land on
-/// the three others alone: forty under each preset that asks a plain
-/// request no decision first, where a pick that read no demand would take
-/// the first worker. Under a host's own picker that takes turns, which
-/// notes each whole decision, each of twelve such requests is one, as it
-/// was, and none steps the list's word: the pick among the workers that
-/// meet a demand is the crate's own rotation's alone.
 #[test]
 fn a_demand_a_worker_fails_keeps_its_request_from_that_worker() {
     let other = |at: usize| if at == 0 { HELD + 1 } else { HELD };
@@ -288,11 +242,6 @@ fn a_demand_a_worker_fails_keeps_its_request_from_that_worker() {
     assert_eq!(word.load(atomic::Ordering::Relaxed), 0, "no pick alone");
 }
 
-/// A request that states a route's rule keeps its demand. Under the preset
-/// whose single request is asked whether it states a key, the rule takes
-/// the second and the fourth worker of a list of four, and the second
-/// states another runtime than the request is held to: each of twelve held
-/// requests lands on the fourth.
 #[test]
 fn a_ruled_request_keeps_its_demand() {
     let engine = hosted(preset("manual"));
@@ -311,15 +260,7 @@ fn a_ruled_request_keeps_its_demand() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// A keyed request whose demand every worker of its list meets follows
-/// its key, as a keyed request that states no demand does. Under the
-/// preset whose single request is asked whether it states a key, each of
-/// six keys is pinned to a worker of its own, busier than the workers no
-/// key holds: a request that states the key and a rule that takes that
-/// worker alone is placed and sent there. Three requests of the key then
-/// land there: one that states no demand, one held through the call, and
-/// one held that is asked its decision, as the call asked it before. A
-/// request that read no key would land on an idle worker.
+/// Make each pinned worker busy so a request that ignores its key would pick an idle one.
 #[test]
 fn a_keyed_request_whose_demand_is_met_follows_its_key() {
     let engine = hosted(preset("manual"));
@@ -357,14 +298,8 @@ fn a_keyed_request_whose_demand_is_met_follows_its_key() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// A retry whose demand every worker of its list meets is asked its
-/// decision, as it was, and that decision reads what the retry tried.
-/// Under each preset that asks a plain request no decision first, over a
-/// list of four whose records stand, forty held requests that name the
-/// first worker as tried land on the three others. Under the picker that
-/// notes each whole decision, each of twelve such requests is one, and so
-/// is each of twelve held requests of a second attempt that name nothing
-/// tried: none steps the list's word.
+/// Even with records showing a match, either a tried ID or a nonzero attempt
+/// requires a whole decision under the host's `ByTurn` picker.
 #[test]
 fn a_retry_whose_demand_is_met_is_decided_as_it_was() {
     for name in AHEAD {
@@ -405,11 +340,6 @@ fn a_retry_whose_demand_is_met_is_decided_as_it_was() {
     assert_eq!(word.load(atomic::Ordering::Relaxed), 0, "no pick alone");
 }
 
-/// Each kind of demand behind a request's runtime is asked no decision
-/// where every worker of the list meets it. Under the picker that notes
-/// each whole decision, a list of four whose records stand is asked eight
-/// requests of each kind: each is one pick in the list's turn, and no
-/// decision is made.
 #[test]
 fn each_kind_of_met_demand_is_asked_no_decision() {
     let (engine, budgets) = by_turn(EventSet::NONE, false);
@@ -433,12 +363,6 @@ fn each_kind_of_met_demand_is_asked_no_decision() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// Under a host's own picker, each kind of demand behind a request's
-/// runtime is decided, as it was, where a worker of the list fails it.
-/// Under the picker that notes each whole decision, the first worker of a
-/// list of four fails the demand and the list's records stand: each of
-/// eight requests of a kind is one decision that lands on another worker,
-/// and none steps the list's word.
 #[test]
 fn a_demand_a_worker_fails_behind_the_runtime_is_decided() {
     let (engine, budgets) = by_turn(EventSet::NONE, false);
