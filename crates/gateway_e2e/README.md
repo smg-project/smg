@@ -86,7 +86,7 @@ A run that is refused so ends with exit code 2, and so does a run with a name th
 
 ## A failed cell
 
-A cell that fails prints one line for each expectation that did not hold.
+A cell that fails prints one line for each expectation that did not hold, and one for each finding of the rules every cell keeps ([`docs/invariants.md`](docs/invariants.md)).
 This is a copy of the first cell that expects the wrong worker:
 
 ```text

@@ -2441,3 +2441,86 @@ fn the_listing_holds_every_token_under_its_id() {
         "two tokens on one id: no listing"
     );
 }
+
+/// A head or tail fragment blocks pre-formation only when every byte of the
+/// fragment matches, whether the piece takes the short or the long segment.
+/// The fragment merges rank ahead of the character's own merges, so a
+/// matching fragment that fails to block changes the merged ids against the
+/// model, while a near-miss blocked by mistake merges to the same ids and
+/// only `answered` catches it; every near-miss shares the boundary byte of a
+/// fragment so it passes the rule's bit filter and reaches the byte compare.
+#[test]
+fn fragment_rules_match_every_byte_on_short_and_long_pieces() {
+    let (_, alphabet) = alphabet_vocab();
+    let ch = "中";
+    let zhong = mapped(&alphabet, ch.as_bytes());
+    let [e4, b8, ad] = [0, 1, 2].map(|i| zhong.chars().nth(i).expect("a byte").to_string());
+    let e4b8 = format!("{e4}{b8}");
+    // Two-byte heads (`ab`, `dc`) and a one-byte head (`z`) ending in `e4`,
+    // and two-byte tails (`xy`, `zw`) and a one-byte tail (`q`) starting with
+    // `ad`, all ranked ahead of `(e4, b8)` and `(e4b8, ad)` so the model's
+    // ids differ whenever a matching fragment fails to block pre-formation.
+    let a = mapped(&alphabet, b"a");
+    let b = mapped(&alphabet, b"b");
+    let c = mapped(&alphabet, b"c");
+    let d = mapped(&alphabet, b"d");
+    let x = mapped(&alphabet, b"x");
+    let y = mapped(&alphabet, b"y");
+    let w = mapped(&alphabet, b"w");
+    let z = mapped(&alphabet, b"z");
+    let q = mapped(&alphabet, b"q");
+    let ab = format!("{a}{b}");
+    let dc = format!("{d}{c}");
+    let xy = format!("{x}{y}");
+    let zw = format!("{z}{w}");
+    let bpe = model_with(
+        &[
+            (&a, &b),
+            (&d, &c),
+            (&x, &y),
+            (&z, &w),
+            (&ab, &e4),
+            (&dc, &e4),
+            (&z, &e4),
+            (&ad, &xy),
+            (&ad, &zw),
+            (&ad, &q),
+            (&e4, &b8),
+            (&e4b8, &ad),
+            (&zhong, &zhong),
+        ]
+        .map(|(l, r)| (l.as_str(), r.as_str())),
+        false,
+    );
+    let table = table_of(&bpe);
+    assert_eq!(table.preformed_characters(), 1);
+    let cases = [
+        // Exact matches of 1-byte and 2-byte head and tail fragments block pre-formation.
+        (format!("ab{ch}m"), false),
+        (format!("dc{ch}m"), false),
+        (format!("z{ch}m"), false),
+        (format!("m{ch}xy"), false),
+        (format!("m{ch}zw"), false),
+        (format!("m{ch}q"), false),
+        // Near-misses whose boundary byte (`b`, `c`, `z`, `x`) passes the rule's
+        // bit filter and reaches the fragment compare let the character pre-form.
+        (format!("cb{ch}m"), true),
+        (format!("ac{ch}m"), true),
+        (format!("m{ch}zy"), true),
+        (format!("m{ch}xz"), true),
+        // Short (<= 32 B) and long (> 32 B) repeats hitting head and tail checks.
+        (format!("{ch}xy").repeat(6), false),
+        (format!("ab{ch}").repeat(6), false),
+        (format!("{ch}xz").repeat(6), true),
+        (format!("cb{ch}").repeat(6), true),
+        (format!("{ch}xy").repeat(10), false),
+        (format!("ab{ch}").repeat(10), false),
+        (format!("{ch}xz").repeat(10), true),
+        (format!("cb{ch}").repeat(10), true),
+    ];
+    for (piece, expected_answered) in &cases {
+        let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
+        assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
+        assert_eq!(answered, *expected_answered, "{piece}");
+    }
+}

@@ -1,10 +1,4 @@
-//! The cases of the binding a pair's request takes on the pair route, in a
-//! gateway alone. Under a supplied document whose bindings name a sessions
-//! rule each, beside a match on the request, a pair is decoded by the key of
-//! its own binding. Under a spec whose two bindings the estimate of a
-//! prompt's uncached tokens tells apart, a generate request of token ids,
-//! and one of text, takes the binding its estimate names. So does a pair
-//! that names its profile, under a last binding that takes a name.
+//! Binding selection on the PD route with the gateway's own engine.
 
 use std::{collections::BTreeSet, sync::PoisonError, time::Duration};
 
@@ -36,20 +30,15 @@ use crate::{
     tenant::TenantKey,
 };
 
-// ---- a sessions key beside a match on the request -------------------------------
+// Both headers carry values so the test can distinguish which key controls the decode.
 
-/// The rows of the cases that key a pair by its own binding. A row names
-/// what its pairs carry under `x-tier`, or nothing, then the header their
-/// own binding keys them by, then the header the other binding keys by.
+/// Optional `x-tier`, the matching binding's key header, then the other binding's key header.
 pub(super) const KEYED_ROWS: [(Option<&str>, &str, &str); 2] = [
     (Some("talk"), "x-talk", "x-chat"),
     (None, "x-chat", "x-talk"),
 ];
 
-/// A spec whose two `pd-pair` bindings name a sessions rule each, told
-/// apart by a header of the request. A pair under `x-tier: talk` is keyed
-/// by the header `x-talk`, and every other pair by `x-chat`. Each binding
-/// decodes by the hash ring over its key, and takes its prefills in turn.
+/// `x-tier: talk` selects `x-talk` for the decode ring. Other requests use `x-chat`.
 pub(super) fn keyed_by_binding() -> PolicySpec {
     let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"ring"}"#;
     let text = format!(
@@ -68,9 +57,7 @@ pub(super) fn keyed_by_binding() -> PolicySpec {
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// The headers of the pair `n` of a row: the row's value of `x-tier` where
-/// it has one, one value under the header `kept`, the same for the whole
-/// row, and a value of the pair's own under the header `varied`.
+/// Keep one key fixed across the row and vary the other per pair.
 pub(super) fn stating(
     tier: Option<&'static str>,
     kept: &'static str,
@@ -87,8 +74,6 @@ pub(super) fn stating(
     stated
 }
 
-/// The decode engine of one pair whose request carries `stated`, by its
-/// address. The pair is selected as the route selects it, and let go.
 async fn decode_under(router: &PDRouter, stated: &HeaderMap) -> String {
     let inputs = PlacementInputs {
         headers: Some(stated),
@@ -103,12 +88,6 @@ async fn decode_under(router: &PDRouter, stated: &HeaderMap) -> String {
     decode.url().to_owned()
 }
 
-/// Under a supplied spec whose two `pd-pair` bindings name a sessions rule
-/// each, beside a match on a header of the request, the engine decodes a
-/// pair of the pair route by the key of the pair's own binding. The
-/// gateway's own start takes the spec. Every pair carries a value under
-/// both key headers. Sixteen pairs of one key keep one decode, whatever
-/// the other header says, and sixteen keys take more than one.
 #[tokio::test]
 async fn a_pair_is_decoded_by_the_key_of_its_own_binding_beside_a_request_match() {
     let (router, _monitor) = pair_router_under(keyed_by_binding(), None);
@@ -131,16 +110,12 @@ async fn a_pair_is_decoded_by_the_key_of_its_own_binding_beside_a_request_match(
     }
 }
 
-// ---- a match by the estimate of a prompt's uncached tokens ---------------------------------
+// The cold binding starts at two blocks' worth of uncached tokens.
 
-/// The block size of the model's index of cache events in tokens, and the
-/// bound of the first binding's estimate under [`estimating_router`]: two
-/// blocks.
+/// Tokens per block in the model's cache index.
 const BLOCK: usize = 16;
 const BOUND: usize = 2 * BLOCK;
 
-/// A scorer that ranks every worker alike and says its profile's name for
-/// each request it is shown.
 #[derive(Debug)]
 struct SaysProfile(Said, &'static str);
 
@@ -158,26 +133,9 @@ impl Scorer for SaysProfile {
     }
 }
 
-/// A pair router over two prefills and two decodes, each a server that
-/// answers, under a spec whose two `pd-pair` bindings are told apart by the
-/// estimate of a prompt's uncached tokens. A pair estimated at [`BOUND`]
-/// tokens or more takes the first binding, whose prefill profile says
-/// `cold`. Every other pair takes the second, whose prefill profile says
-/// `warm`. The spec is checked as a gateway checks the one it hosts, over
-/// its own table with those scorers more.
-///
-/// With `named` the last binding lets a request name its profile
-/// (`override: allowed`). The spec holds a third profile for such a name,
-/// whose scorer says `named`: one name decides both sides of a pair.
-///
-/// The registry is the one a gateway makes where Grand Central places its
-/// requests: its pair sides answer what the spec in force reads of a
-/// request, so the route reads each body's prompt. The engine is set by
-/// hand, with the caches that a gateway's start hands its own
-/// (`AppContext::engine_caches`): the monitor of the workers' cache events,
-/// which keeps the model's index and its block size. The index is handed
-/// back with what the two profiles said and the four workers' addresses,
-/// the two prefills first.
+/// The policy registry must expose the spec's prompt requirements to the route. Supply the
+/// event monitor as in `AppContextBuilder::engine_caches`. Addresses list both prefills first.
+/// With `named`, only the warm binding allows an override, which selects both sides.
 async fn estimating_router(named: bool) -> (PDRouter, Said, Arc<KvIndex>, [String; 4]) {
     let said = Said::default();
     let mut stages = StageRegistry::builtin();
@@ -240,9 +198,7 @@ async fn estimating_router(named: bool) -> (PDRouter, Said, Arc<KvIndex>, [Strin
     (router, said, index, workers)
 }
 
-/// The cache events of the worker at `url` store the first block of the
-/// token prompts that [`decided_by`] sends: the index learns that the
-/// worker holds it.
+/// Token IDs must match the first block of the test prompts.
 fn stores_first_block(index: &KvIndex, url: &str) {
     let held = KvBlock {
         block_hash: 1,
@@ -265,14 +221,9 @@ fn stores_first_block(index: &KvIndex, url: &str) {
     feed.apply(index, &batch);
 }
 
-/// How long the case waits for a list's holders to be read again: the
-/// engine reads them off a table that stands for a second, and a busy
-/// machine may take longer.
+/// The holders table lasts one second. A busy machine may take longer to refresh it.
 const READ_WITHIN: Duration = Duration::from_secs(10);
 
-/// The profiles that say a word for one generate request of `body`
-/// through the pair route, answered whole. The request carries `stated`,
-/// its headers.
 async fn decided_by(
     router: &PDRouter,
     said: &Said,
@@ -291,38 +242,19 @@ async fn decided_by(
     words
 }
 
-/// The estimate of a prompt's uncached tokens chooses a pair's binding on
-/// the pair route. A generate request of token ids states them, and the
-/// engine reads the estimate off the workers' cache events, over the
-/// pair's prefills. While no prefill holds a block a prompt is estimated
-/// whole: a pair at the bound takes the first binding, and a shorter one
-/// the second. A decode that stores the prompt's first block changes
-/// nothing: what a decode holds is not read. Once a prefill's events store
-/// that block the estimate is what lies past it: the pair at the bound
-/// takes the second binding, and a pair one block longer the first. The
-/// engine reads a list's holders off a table that stands for a second, so
-/// the pair at the bound is asked again until the prefill's block is read.
-/// A wait that runs out says the pair's last reading.
-///
-/// A generate request of text states its text. The engine sizes it at four
-/// bytes a token and estimates it whole, whatever a prefill holds: the
-/// index holds blocks of token ids.
+/// Only blocks held by prefills reduce the estimate for token IDs. Text has no indexed IDs,
+/// so the full prompt counts at four bytes per token.
 #[tokio::test]
 async fn a_pair_takes_the_binding_its_estimated_uncached_tokens_name() {
     let (router, said, index, workers) = estimating_router(false).await;
     let ids = |tokens: usize| json!({ "input_ids": vec![7; tokens] });
     let text = |bytes: usize| json!({ "text": "x".repeat(bytes) });
     let decided = |body| decided_by(&router, &said, None, body);
-    // No prefill holds a block: a prompt is estimated whole.
     assert_eq!(decided(ids(BOUND)).await, ["cold"], "no block is held");
     assert_eq!(decided(ids(BOUND - 1)).await, ["warm"], "no block is held");
-    // A decode's events store the first block: nothing is read of it. The
-    // model's first block reads the list's table again at once, so this
-    // ask reads a fresh table and needs no wait.
+    // The first block in the model's index forces a fresh lookup on the next request.
     stores_first_block(&index, &workers[2]);
     assert_eq!(decided(ids(BOUND)).await, ["cold"], "a decode holds it");
-    // A prefill's events store it: the estimate lies past the block, once
-    // the list's table of holders is read again.
     stores_first_block(&index, &workers[1]);
     let mut last = Vec::new();
     let read = async {
@@ -340,19 +272,12 @@ async fn a_pair_takes_the_binding_its_estimated_uncached_tokens_name() {
     assert_eq!(past, ["cold"], "a block past it");
     let under = decided(ids(BOUND + BLOCK - 1)).await;
     assert_eq!(under, ["warm"], "under the bound past the block");
-    // Text is sized at four bytes a token and estimated whole.
     let at_bound = decided(text(4 * BOUND)).await;
     assert_eq!(at_bound, ["cold"], "text at the bound");
     let under = decided(text(4 * BOUND - 1)).await;
     assert_eq!(under, ["warm"], "text under it");
 }
 
-/// A pair that names its profile is placed under the binding its estimate
-/// names. The last binding lets a request name its profile, and the first
-/// takes no name. A prompt at the bound is the first binding's: its prefill
-/// profile says `cold`, whatever the request names. A shorter prompt is the
-/// last binding's, and the profile it names decides both of its sides. With
-/// no name that binding's own prefill profile says `warm`.
 #[tokio::test]
 async fn a_pair_that_names_its_profile_takes_the_binding_its_estimate_names() {
     let (router, said, _index, _workers) = estimating_router(true).await;
