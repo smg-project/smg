@@ -90,7 +90,7 @@ once_cell = { version = "1.21.4", optional = true }
 openmetrics-parser = { version = "0.4.4", optional = true }
 parking_lot = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
-quanta = { version = "0.12", optional = true }
+quanta = { version = "0.13", optional = true }
 reqwest = { workspace = true, optional = true, features = ["blocking", "http2", "json", "rustls-no-provider"] }
 rustc-hash = { version = "2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
