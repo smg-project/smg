@@ -36,12 +36,12 @@ use crate::{
     SIZED,
 };
 
-/// The controller omits the load snapshot if any stage keeps reports. The resident
-/// scorer uses the snapshot without keeping reports.
+/// The controller omits the load snapshot if any stage keeps reports. The resident scorer
+/// gets it here, so the gate on the spare engine check is stale.
 const READS_KEPT_LOADS: bool = false;
 
-/// The store shares session pins across generations. A random redraw could still match
-/// the old row one time in six here.
+/// Reapplying `manual` preserves pins, so this gate is stale. Reusing a seed can repeat
+/// a row without a pin. An independent draw would match one time in six.
 const KEEPS_PINS_ACROSS_AN_APPLY: bool = false;
 
 /// Maximum encoded `DecideRequest` size in bytes.
@@ -421,8 +421,8 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             );
         }
 
-        // Ignoring load gives the busy row one chance in six. All 64 picks would miss it
-        // less than once in 100,000 runs.
+        // The picker draws two of five engines. With load ignored, 64 independent uniform
+        // picks would all miss the busy engine with probability (4/5)^64, under one in a million.
         harness
             .apply("power_of_two")
             .expect("a preset of this build applies");
@@ -545,7 +545,9 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "two turns of a rotation name each row twice: {turns:?}"
         );
 
-        // Gateway constraints apply before any stage. This exclusion models a failed connection.
+        // An exclusion models a failed connection. The soft `not-tried` filter skips that row
+        // while another survives. A zero subset hint and an HTTP-only request each empty
+        // this gRPC-only pool before any stage runs, so the shed names the constraint.
         let shunned = first;
         let mut others = HashSet::new();
         for n in (0u64..).take(4 * ranks) {
@@ -562,7 +564,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             ranks - 1,
             "a rotation under an exclusion names every other row: {others:?}"
         );
-        // No row here supports HTTP. The shed names the constraint that emptied the pool.
         let mut hinted = nth("subset-hint", 0);
         hinted.constraints.get_or_insert_default().subset_hint = Some(0);
         let mut narrowed = nth("wires", 0);
@@ -625,7 +626,8 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             );
         }
 
-        // The tried list forces a draw between the busy engine and one idle row.
+        // A tried rank rules out its siblings here. If both unlisted rows survive, the busy
+        // row wins on leases, zero to two. Expected wait only breaks ties.
         let (other, _) = booked.first().copied().expect("a kept lease");
         let mut tried: Vec<u64> = booked
             .iter()
