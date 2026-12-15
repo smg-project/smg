@@ -185,8 +185,7 @@ fn under_the_uncached_credit_a_pick_of_a_heads_holder_states_the_head() {
     assert_eq!(stated_kept(1, &but_last), head(16, 64));
 }
 
-/// Holders remain live at the time limit. Classic reads the clock once for lookup and write.
-/// The engine passes the decision instant to both.
+/// Holders stay live at the limit. Lookup and write share the decision instant, as in Classic.
 #[test]
 fn a_placement_holder_lives_by_the_decisions_instant() {
     let (affinity, _, _) = lending_placed(false);
