@@ -222,7 +222,9 @@ fn an_old_leaders_completion_cannot_refund_its_successors_spending() {
         let charge = Charged::first(on.limits_of(0), 0, 0b10, 7, 10);
         assert!(charge.any());
         let issued = store
-            .issue_decided(record, |held| on.charged(Key::Lease(held.id.0), charge))
+            .issue_decided(record, |held| {
+                assert!(on.charged(Key::Lease(held.id.0), charge));
+            })
             .expect("a charge under the old term");
         let mut decider = store.at_work();
         assert_eq!(decider.look(), LookOutcome::Quiet);
