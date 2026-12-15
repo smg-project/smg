@@ -173,7 +173,16 @@ impl Drop for Place<'_> {
     }
 }
 
-/// How a claim was obtained.
+/// What one try inside the wait came to.
+enum Try {
+    Claimed,
+    /// The window is full, or an older place is in line for the rooms.
+    Full,
+    /// The plan is wider than the window: no release makes it fit.
+    Wider,
+}
+
+/// How a claim was obtained, or why none was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Claim {
     /// The rooms were free on the first try.
@@ -182,10 +191,13 @@ enum Claim {
     Waited,
     /// The wait deadline passed with the window still full.
     Refused,
+    /// A try found the plan wider than the window.
+    Wider,
 }
 
-/// Retry `try_claim` until it succeeds or `wait` elapses: again as soon as
-/// `wake` fires, and at least every [`CLAIM_RETRY_INTERVAL`].
+/// Retry `try_claim` until it claims, finds the plan wider than the window,
+/// or `wait` elapses: again as soon as `wake` fires, and at least every
+/// [`CLAIM_RETRY_INTERVAL`].
 ///
 /// The claim itself is what makes admission safe under concurrency, so this
 /// never reads a count: every attempt is the same all-or-nothing reservation,
@@ -193,7 +205,7 @@ enum Claim {
 async fn claim_within(
     wait: Duration,
     wake: Option<&Notify>,
-    try_claim: impl Fn() -> bool,
+    mut try_claim: impl FnMut() -> Try,
 ) -> Claim {
     let deadline = Instant::now() + wait;
     let mut first = true;
@@ -201,12 +213,11 @@ async fn claim_within(
         // Registered before the try, so a room released between this try and
         // the wait below still wakes it.
         let woken = wake.map(Notify::notified);
-        if try_claim() {
-            return if first {
-                Claim::Immediate
-            } else {
-                Claim::Waited
-            };
+        match try_claim() {
+            Try::Claimed if first => return Claim::Immediate,
+            Try::Claimed => return Claim::Waited,
+            Try::Wider => return Claim::Wider,
+            Try::Full => {}
         }
         first = false;
         let now = Instant::now();
@@ -236,29 +247,11 @@ pub(crate) async fn admit_decode(
     rooms: usize,
 ) -> Result<Option<PdAdmissionGuard>, Response> {
     // `None` (unreported, or a nonsense zero) leaves admission to the engine.
-    let Some(window) = admission_window(decode.as_ref()).map(usize::from) else {
+    let Some(mut window) = admission_window(decode.as_ref()).map(usize::from) else {
         return Ok(None);
     };
     // Even a plan with no counted sub-requests posts one room.
     let rooms = rooms.max(1);
-
-    if rooms > window {
-        let limit = never_fits();
-        debug!(
-            worker = decode.redacted_url(),
-            model_id,
-            window,
-            ?limit,
-            rooms,
-            "PD plan exceeds the selected decode window"
-        );
-        return Err(match limit {
-            Some((needed, widest)) => {
-                overload::refuse_wider_than_decode_window(model_id, widest, needed)
-            }
-            None => overload::shed_pd_admission(decode.redacted_url(), model_id, window, rooms),
-        });
-    }
 
     let wait = admission_wait();
     // The place is taken before the first try, so a request that arrives
@@ -269,11 +262,17 @@ pub(crate) async fn admit_decode(
     // included.
     let place = Place::take(decode.as_ref(), rooms);
     let wake = place.wake();
-    // Each try reads the window again: a load record may narrow it meanwhile.
+    // A load record may narrow the window during the wait, so each try reads
+    // it once and that reading decides the try and names the answer.
     let claim = claim_within(wait, wake.as_deref(), || {
-        place.may_claim()
-            && admission_window(decode.as_ref())
-                .is_some_and(|window| decode.try_admit_pd(rooms, usize::from(window)))
+        window = admission_window(decode.as_ref()).map_or(window, usize::from);
+        if rooms > window {
+            Try::Wider
+        } else if place.may_claim() && decode.try_admit_pd(rooms, window) {
+            Try::Claimed
+        } else {
+            Try::Full
+        }
     })
     .await;
     drop(place);
@@ -309,6 +308,23 @@ pub(crate) async fn admit_decode(
                 window,
                 rooms,
             ))
+        }
+        Claim::Wider => {
+            let limit = never_fits();
+            debug!(
+                worker = decode.redacted_url(),
+                model_id,
+                window,
+                ?limit,
+                rooms,
+                "PD plan exceeds the selected decode window"
+            );
+            Err(match limit {
+                Some((needed, widest)) => {
+                    overload::refuse_wider_than_decode_window(model_id, widest, needed)
+                }
+                None => overload::shed_pd_admission(decode.redacted_url(), model_id, window, rooms),
+            })
         }
     }
 }
@@ -386,9 +402,9 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
         None if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) => {}
         None => warn!(
             worker = worker.redacted_url(),
-            "PD admission is off for this decode worker: it reports no running window (no \
-             `max_num_seqs` or `max_running_requests` label), so a burst wider than its \
-             scheduler runs at once queues at the engine instead of waiting at the gateway"
+            "PD admission is off for this decode worker until a load record states its running \
+             window (it has no `max_num_seqs` or `max_running_requests` label): until then a \
+             burst wider than its scheduler runs at once queues at the engine, not at the gateway"
         ),
     }
 }

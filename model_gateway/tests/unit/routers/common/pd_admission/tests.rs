@@ -397,9 +397,10 @@ async fn a_freed_room_admits_the_waiting_request() {
         claimed.store(0, AtomicOrdering::SeqCst);
     };
     let gate = claim_within(Duration::from_secs(30), None, || {
-        claimed
-            .compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
-            .is_ok()
+        match claimed.compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst) {
+            Ok(_) => Try::Claimed,
+            Err(_) => Try::Full,
+        }
     });
 
     let ((), claim) = tokio::join!(free_a_room, gate);
@@ -407,18 +408,23 @@ async fn a_freed_room_admits_the_waiting_request() {
     assert_eq!(claim, Claim::Waited);
 }
 
-/// A record that narrows the window while a request waits binds its claim.
-#[tokio::test(start_paused = true)]
-async fn a_window_narrowed_while_a_request_waits_binds_its_claim() {
-    let decode = decode_worker("http://d-narrowed:8000", None);
-    let stating = |max_running_requests| WorkerLoadResponse {
+/// A one-rank load record that states `window`.
+fn stating(window: i32) -> WorkerLoadResponse {
+    WorkerLoadResponse {
         dp_rank_count: 1,
         loads: vec![SchedulerLoadSnapshot {
-            max_running_requests,
+            max_running_requests: window,
             ..Default::default()
         }],
         ..Default::default()
-    };
+    }
+}
+
+/// A record that narrows the window while a request waits binds its claim,
+/// and the shed names the window it was refused under.
+#[tokio::test(start_paused = true)]
+async fn a_window_narrowed_while_a_request_waits_binds_its_claim() {
+    let decode = decode_worker("http://d-narrowed:8000", None);
     decode.record_running_window(&stating(2));
     let first = admit_alone(&decode, 1).await;
     let _second = admit_alone(&decode, 1).await;
@@ -430,14 +436,44 @@ async fn a_window_narrowed_while_a_request_waits_binds_its_claim() {
     };
     let (claim, ()) = tokio::join!(admit_alone(&decode, 1), narrow_then_free);
 
-    assert!(claim.is_err(), "one room held under a window of one");
+    let body = json_of(claim.expect_err("one room held under a window of one")).await;
+    let message = body["error"]["message"].as_str().expect("error message");
+    assert!(
+        message.ends_with("within its running window of 1"),
+        "{message:?}"
+    );
+}
+
+/// A waiting plan that a narrowed window can no longer fit is answered at
+/// once, as it would have been on arrival, not at the end of the wait.
+#[tokio::test(start_paused = true)]
+async fn a_plan_a_narrowed_window_cannot_fit_stops_waiting_at_once() {
+    let decode = decode_worker("http://d-narrowed-wide:8000", None);
+    decode.record_running_window(&stating(2));
+    let _held = admit_alone(&decode, 1).await;
+    let started = Instant::now();
+
+    let narrow = async {
+        tokio::task::yield_now().await;
+        decode.record_running_window(&stating(1));
+    };
+    let (refused, ()) = tokio::join!(admit_alone(&decode, 2), narrow);
+
+    let response = refused.expect_err("two rooms never fit a window of one");
+    assert!(
+        started.elapsed() < admission_wait(),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(decode.pd_waiting_rooms(), 0, "the place is given back");
 }
 
 /// A window that never frees sheds at the deadline, not before it.
 #[tokio::test(start_paused = true)]
 async fn a_full_window_sheds_at_the_deadline() {
     let started = Instant::now();
-    let claim = claim_within(Duration::from_secs(30), None, || false).await;
+    let claim = claim_within(Duration::from_secs(30), None, || Try::Full).await;
     assert_eq!(claim, Claim::Refused);
     assert!(
         started.elapsed() >= Duration::from_secs(30),
@@ -450,7 +486,7 @@ async fn a_full_window_sheds_at_the_deadline() {
 #[tokio::test(start_paused = true)]
 async fn a_zero_wait_sheds_without_sleeping() {
     let started = Instant::now();
-    let claim = claim_within(Duration::ZERO, None, || false).await;
+    let claim = claim_within(Duration::ZERO, None, || Try::Full).await;
     assert_eq!(claim, Claim::Refused);
     assert_eq!(started.elapsed(), Duration::ZERO);
 }
