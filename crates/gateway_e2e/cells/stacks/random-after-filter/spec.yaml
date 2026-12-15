@@ -1,0 +1,7 @@
+# The picker draws at random among the workers the overload verdict
+# leaves open.
+apiVersion: smg.policy/v1
+profiles:
+  draw:
+    filter: [has-capacity]
+    pick: random
