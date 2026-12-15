@@ -219,6 +219,7 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
         mark_reads_over_the_names(
             card,
             "grpc://user:secret@a:1",
+            &["grpc://user:secret@a:1"],
             connection_mode,
             flags,
             registry,
@@ -329,7 +330,14 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
 #[test]
 fn the_table_the_cards_mark_is_the_models_at_registration() {
     let said = |card: &ModelCard, flags: &Names, registry: &WorkerRegistry| {
-        mark_reads_over_the_names(card, "grpc://b:1", ConnectionMode::Grpc, flags, registry)
+        mark_reads_over_the_names(
+            card,
+            "grpc://b:1",
+            &["grpc://b:1"],
+            ConnectionMode::Grpc,
+            flags,
+            registry,
+        )
     };
     let flags = Names {
         table: None,
@@ -377,8 +385,9 @@ fn the_table_the_cards_mark_is_the_models_at_registration() {
 }
 
 /// Workers of one model whose cards mark different tables are warned about, in either
-/// registration order, and the registration says the table requests read: the first mark among
-/// the registered workers. A worker replaced at its address leaves the walk.
+/// registration order, and the registration says the table requests then read: the first mark
+/// among the registered workers, where a re-registered worker moves last. A worker replaced at its
+/// address leaves the walk, as does one serving the model under an alias the registration takes.
 #[test]
 fn cards_of_one_model_that_mark_different_tables_are_warned_and_the_first_mark_is_said() {
     use crate::observability::logging::test_support::every_line;
@@ -406,20 +415,88 @@ fn cards_of_one_model_that_mark_different_tables_are_warned_and_the_first_mark_i
             .expect("register");
         warn_on_conflicting_parser_overrides(then, "grpc://b:1", &registry);
         assert!(logs.contain("mark different tables"), "{read}");
-        let said =
-            mark_reads_over_the_names(then, "grpc://b:1", ConnectionMode::Grpc, &flags, &registry)
-                .expect("the later worker's label is said");
+        let say = |card: &ModelCard, url: &str, registry: &WorkerRegistry| {
+            mark_reads_over_the_names(card, url, &[url], ConnectionMode::Grpc, &flags, registry)
+                .expect("the worker's label is said")
+        };
+        let read_now = |registry: &WorkerRegistry| {
+            ParserResolver::card_names_among(&registry.get_by_model("served"), "served")
+                .table
+                .map(|table| table.name())
+        };
+        let said = say(then, "grpc://b:1", &registry);
         assert!(said.contains(&format!("the table '{read}'")), "{said}");
 
         // The same card replacing the registered worker at its address reads with its own mark.
-        let replaced =
-            mark_reads_over_the_names(then, "grpc://a:1", ConnectionMode::Grpc, &flags, &registry)
-                .expect("the replacement's label is said");
+        let replaced = say(then, "grpc://a:1", &registry);
         assert!(
             replaced.contains(&format!("the table '{own}'")),
             "{replaced}"
         );
+
+        // Requests read what the registrations said: the first worker's mark, then, once it
+        // re-registers and so moves last, the other's.
+        let register = |card: &ModelCard, url: &str| {
+            registry.register_or_replace(Arc::new(
+                BasicWorkerBuilder::new(url).model(card.clone()).build(),
+            ));
+        };
+        register(then, "grpc://b:1");
+        assert_eq!(read_now(&registry), Some(read));
+        let said = say(first, "grpc://a:1", &registry);
+        assert!(said.contains(&format!("the table '{own}'")), "{said}");
+        register(first, "grpc://a:1");
+        assert_eq!(read_now(&registry), Some(own));
     }
+
+    // A worker serving the model under an alias leaves the walk: the registration takes the
+    // alias from it, and requests then read the incoming card's own mark.
+    let registry = WorkerRegistry::new();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://a:1")
+                .model(
+                    ModelCard::new("openai/gpt-oss-20b")
+                        .with_hf_model_type("gpt_oss")
+                        .with_alias("served"),
+                )
+                .build(),
+        ))
+        .expect("register");
+    let mut v41_gpt_oss_label = v41.clone();
+    v41_gpt_oss_label.tool_parser = Some("gpt_oss".to_string());
+    let said = mark_reads_over_the_names(
+        &v41_gpt_oss_label,
+        "grpc://b:1",
+        &["grpc://b:1"],
+        ConnectionMode::Grpc,
+        &flags,
+        &registry,
+    )
+    .expect("the label the V4.1 mark reads over is said");
+    assert!(said.contains("the table 'deepseek_v4.1'"), "{said}");
+    // Rank workers at a registered plain worker's base replace only their own addresses: the
+    // plain worker, a peer's import, stays and leads the walk.
+    let registry = WorkerRegistry::new();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://a:1")
+                .model(gpt_oss.clone())
+                .build(),
+        ))
+        .expect("register");
+    let mut unmarked = ModelCard::new("served");
+    unmarked.tool_parser = Some("deepseek_v4.1".to_string());
+    let said = mark_reads_over_the_names(
+        &unmarked,
+        "grpc://a:1",
+        &["grpc://a:1@0", "grpc://a:1@1"],
+        ConnectionMode::Grpc,
+        &flags,
+        &registry,
+    )
+    .expect("the import's mark reads over the label");
+    assert!(said.contains("the table 'gpt_oss'"), "{said}");
 }
 
 /// The table a worker's registration resolves is published by the registration step, once the

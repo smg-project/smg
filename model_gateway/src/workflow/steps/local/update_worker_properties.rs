@@ -156,12 +156,17 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 };
                 let (models, card_fields) =
                     models_for_labels(worker.as_ref(), existing, &updated_labels);
-                // A parser override the labels now name is checked as at
-                // registration: it must be one the gateway reads with, and a
-                // peer of the model with another one is warned about.
-                if card_fields
-                    .iter()
-                    .any(|field| matches!(*field, "tool_parser" | "reasoning_parser"))
+                // A parser override the labels now name, or a model type or
+                // architectures that may mark another table, is checked as at
+                // registration: an override must be one the gateway reads
+                // with, and a peer of the model with another one, or another
+                // mark, is warned about.
+                if card_fields.iter().any(|field| {
+                    matches!(
+                        *field,
+                        "tool_parser" | "reasoning_parser" | "hf_model_type" | "architectures"
+                    )
+                })
                 {
                     for card in models.iter() {
                         validate_parser_overrides(

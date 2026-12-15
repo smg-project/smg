@@ -92,9 +92,11 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         ) {
             warn!(model = %model_card.id, worker = %Endpoint::redacted_str(&config.url), "{message}");
         }
+        let incoming: Vec<&str> = workers.iter().map(|worker| worker.url()).collect();
         if let Some(message) = mark_reads_over_the_names(
             &model_card,
             first.metadata().base_url(),
+            &incoming,
             *connection_mode,
             &flags,
             &app_context.worker_registry,
@@ -205,6 +207,10 @@ pub(super) fn warn_on_conflicting_parser_overrides(
         if existing.base_url() == join_base(worker_url) {
             continue;
         }
+        // A worker serving the model under an alias loses it to this registration.
+        if !stays_in_model(existing.as_ref(), &card.id) {
+            continue;
+        }
         let Some(existing_card) = existing.metadata().spec.models.find(&card.id) else {
             continue;
         };
@@ -270,6 +276,14 @@ pub(super) fn validate_parser_overrides(card: &ModelCard, worker_url: &str) -> R
             card.id
         )
     })
+}
+
+/// Whether `worker` stays a member of model `id` once a worker registers under that canonical id:
+/// a card of its own has the id, or it has no card at all, as the request walk counts it. A
+/// worker that serves `id` only as an alias loses it to the registration.
+fn stays_in_model(worker: &dyn Worker, id: &str) -> bool {
+    let models = &worker.metadata().spec.models;
+    models.is_wildcard() || models.iter().any(|own| own.id == id)
 }
 
 /// The table the facts of `card` mark (`symphony::formats::table_for_card`).
@@ -346,14 +360,17 @@ fn registry_reads_over_the_flags(
 /// worker's own at every worker that carries them and, at the registration that brings the
 /// model's first mark, the names its registered workers carry and the gateway's flags, which
 /// every model shares. The model's mark is the walk's (`ParserResolver::card_names_among`): the
-/// first a registered worker's card marks, in the registry's order, else the card in hand's,
-/// which the registry appends after them (the worker it replaces at `base`, its normalized
-/// address, is left out). `None`
+/// first a card of the model's own registered workers marks, in the registry's order, else the
+/// card in hand's, which the registry appends after them. Left out are the workers at the
+/// `incoming` addresses, which this registration replaces (creation refuses one that would
+/// leave another of the node's workers standing), and those that serve the model under an alias,
+/// which the registration takes from them. `base` names the worker. `None`
 /// for a model no card marks, names that select the marked table, no name at all, an HTTP
 /// worker.
 fn mark_reads_over_the_names(
     card: &ModelCard,
     base: &str,
+    incoming: &[&str],
     connection_mode: ConnectionMode,
     flags: &Names,
     registry: &WorkerRegistry,
@@ -363,11 +380,14 @@ fn mark_reads_over_the_names(
     }
     let labels = card_names(card);
     // The model's mark is the walk's: a registered worker's card first, whose names the walk
-    // offers too, then the card in hand. The worker replaced at its address leaves the walk.
+    // offers too, then the card in hand. The workers this registration replaces, and those of
+    // an alias it takes over, leave the walk.
     let registered: Vec<_> = registry
         .get_by_model(&card.id)
         .iter()
-        .filter(|worker| worker.base_url() != base)
+        .filter(|worker| {
+            !incoming.contains(&worker.url()) && stays_in_model(worker.as_ref(), &card.id)
+        })
         .cloned()
         .collect();
     let kept = ParserResolver::card_names_among(&registered, &card.id);
