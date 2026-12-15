@@ -3721,7 +3721,7 @@ impl Router {
         // generation holds, so with one among them nothing is kept, and
         // each question below walks the generation's pool to its first yes
         // at every decision.
-        let generation = self.worker_registry.global_generation();
+        let (generation, held_back_edit) = self.worker_registry.fleet_and_held_back_body_edit();
         let kept = generation.body_facts(kept_body_facts);
         let live = || generation.pool(RoutingPool::HttpRegular);
         decide_body_path(&BodyPathInputs {
@@ -3738,10 +3738,11 @@ impl Router {
                     Some(facts) => facts.aliased,
                     None => live().iter().any(names_an_alias),
                 },
-            worker_mutates_body: match kept {
-                Some(facts) => facts.mutates,
-                None => live().iter().any(|worker| worker.mutates_request()),
-            },
+            worker_mutates_body: held_back_edit
+                || match kept {
+                    Some(facts) => facts.mutates,
+                    None => live().iter().any(|worker| worker.mutates_request()),
+                },
             wasm_request_hooks,
             content_length: header_utils::content_length(Some(headers)).map(|len| len as u64),
             // The model sits inside the unread body, so any per-model retry
@@ -3768,17 +3769,17 @@ impl Router {
     /// whether it streams or buffers. The classic road asks the model-less
     /// id's policy and reads no worker for a name.
     ///
-    /// `None` where the fleet serves several models, counted as the body's
-    /// path counts them ([`Self::request_body_path`]): untagged workers
-    /// beside a model make two. A fleet of untagged workers names the
-    /// model-less id itself, and one with no HTTP worker names nobody: the
-    /// request is placed under that id, as before.
-    fn worker_of_the_served_model(&self) -> Option<Arc<dyn Worker>> {
-        if self.worker_registry.model_count() > 1 {
-            return None;
-        }
+    /// `Err` is why the fleet it reads names nobody: several models, which
+    /// untagged workers beside a model make, or no HTTP worker. A typed
+    /// request is then placed under the model-less id, which a fleet of
+    /// untagged workers names itself, and a streamed body is read first.
+    fn worker_of_the_served_model(&self) -> Result<Arc<dyn Worker>, &'static str> {
         let fleet = self.worker_registry.global_generation();
-        fleet.pool(RoutingPool::HttpRegular).first().cloned()
+        if fleet.routing().several_models() {
+            return Err(REASON_MODEL_AMBIGUOUS);
+        }
+        let first = fleet.pool(RoutingPool::HttpRegular).first().cloned();
+        first.ok_or(REASON_NO_AVAILABLE_WORKER)
     }
 
     /// What a streamed request states where the engine decides or a
@@ -3865,10 +3866,17 @@ impl Router {
             };
             // The engine finds a request's binding by its model. The route
             // states the one this fleet serves, as a typed request names it.
+            // A fleet that names none says nothing of the body's model, and
+            // a fleet published next may serve it: the body is read first.
             named_by = self.worker_of_the_served_model();
-            served = named_by
-                .as_deref()
-                .map_or(model_id, |worker| worker.model_id());
+            let named = match named_by.as_deref() {
+                Ok(named) => named,
+                Err(&reason) => {
+                    Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
+                    return Err(req);
+                }
+            };
+            served = named.model_id();
             let decider = own.decider(&self.policy_registry);
             // Wait without reading the body, then ask again with the ticket.
             let mut hold = placement::RequestHold::default();
@@ -4649,7 +4657,10 @@ pub(super) mod usage_frame;
 mod tests {
     use std::{
         net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+            mpsc as thread_mpsc,
+        },
     };
 
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
@@ -7064,12 +7075,14 @@ mod tests {
     /// A regular worker of another type around a built-in one. It answers
     /// [`Worker::as_any`] with the worker it wraps, says whether it
     /// rewrites its body from a flag that changes on the handle, and counts
-    /// how often it is asked.
+    /// how often it is asked. A test may pause its next metadata read.
     #[derive(Debug)]
     struct Wrapper {
         inner: BasicWorker,
         mutates: AtomicBool,
         asked: AtomicUsize,
+        metadata_pause:
+            parking_lot::Mutex<Option<(thread_mpsc::Sender<()>, thread_mpsc::Receiver<()>)>>,
     }
 
     impl Wrapper {
@@ -7078,6 +7091,7 @@ mod tests {
                 inner: plain_worker(url),
                 mutates: AtomicBool::new(false),
                 asked: AtomicUsize::new(0),
+                metadata_pause: parking_lot::Mutex::new(None),
             }
         }
     }
@@ -7133,6 +7147,13 @@ mod tests {
             self.inner.increment_processed();
         }
         fn metadata(&self) -> &WorkerMetadata {
+            let pause = self.metadata_pause.lock().take();
+            if let Some((reached, resume)) = pause {
+                reached.send(()).expect("the test waits for the pause");
+                resume
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the test lets the read go");
+            }
             self.inner.metadata()
         }
         fn circuit_breaker_state(&self) -> CircuitState {
@@ -7217,6 +7238,54 @@ mod tests {
             );
         }
         assert_eq!(counted.asked.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    /// A worker a batch holds back from the fleet is routable already, so a
+    /// body edit of its own buffers the body before the fleet shows it.
+    #[test]
+    fn the_body_decision_counts_the_body_edit_of_a_worker_a_batch_holds_back() {
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
+        let registry = &router.worker_registry;
+        registry.register_or_replace(Arc::new(Wrapper::around("http://worker1:8080")));
+        let headers = headers_with_content_length(Some("64"));
+        let editing = Arc::new(Wrapper::around("http://worker2:8080"));
+        editing.mutates.store(true, AtomicOrdering::SeqCst);
+
+        let path = registry.batch_membership(2, || {
+            registry.register_or_replace(editing);
+            router.request_body_path(&headers, false)
+        });
+        assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
+    }
+
+    /// A batch publishing mid-decision leaves its edit in the flag or the fleet read.
+    #[test]
+    fn the_body_decision_counts_a_body_edit_published_while_it_decides() {
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
+        let registry = &router.worker_registry;
+        let standing = Arc::new(Wrapper::around("http://worker1:8080"));
+        registry.register_or_replace(Arc::clone(&standing) as Arc<dyn Worker>);
+        let headers = headers_with_content_length(Some("64"));
+        let editing = Arc::new(Wrapper::around("http://worker2:8080"));
+        editing.mutates.store(true, AtomicOrdering::SeqCst);
+        let (reached, at_pause) = thread_mpsc::channel();
+        let (resume, paused) = thread_mpsc::channel();
+
+        let path = std::thread::scope(|scope| {
+            let decision = registry.batch_membership(2, || {
+                registry.register_or_replace(editing);
+                // The decision pauses as it walks the fleet it read.
+                *standing.metadata_pause.lock() = Some((reached, paused));
+                let decision = scope.spawn(|| router.request_body_path(&headers, false));
+                at_pause
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the decision reads the fleet");
+                decision
+            });
+            resume.send(()).expect("the decision waits");
+            decision.join().expect("the decision ends")
+        });
+        assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
     }
 
     #[test]
