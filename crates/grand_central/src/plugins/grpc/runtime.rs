@@ -6,6 +6,7 @@
 use std::{
     any::Any,
     borrow::Cow,
+    cell::RefMut,
     error::Error,
     fmt,
     future::Future,
@@ -40,7 +41,7 @@ use tower::service_fn;
 
 use super::{config::Transport, view};
 use crate::{
-    plugins::shared::OpenDecisions,
+    plugins::shared::{Budget, OpenDecisions},
     service::proto::{self, policy_plugin_client::PolicyPluginClient},
 };
 
@@ -895,9 +896,8 @@ impl Runtime {
         (self.clock)()
     }
 
-    /// The open decisions the runtime was built over.
-    pub(crate) fn decisions(&self) -> &OpenDecisions {
-        &self.decisions
+    pub(super) fn decision_budget(&self) -> RefMut<'_, Budget> {
+        self.decisions.on_this_thread()
     }
 
     /// A lane of this runtime to `peer`: its frames are counted on this

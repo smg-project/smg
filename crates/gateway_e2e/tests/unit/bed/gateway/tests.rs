@@ -1,7 +1,12 @@
+use std::time::Duration;
+
 use serde_json::json;
 
 use super::*;
-use crate::bed::{tests::bed_of, topology::WorkerPlace};
+use crate::bed::{
+    tests::{bed_of, writing},
+    topology::WorkerPlace,
+};
 
 /// The gateway's worker list, in the shape the gateway answers it.
 fn worker_list() -> Value {
@@ -103,6 +108,32 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
 }
 
 #[test]
+fn a_gateway_under_the_controller_dials_it_and_is_given_no_worker() {
+    let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+    bed.controller = Some("127.0.0.1:7200".to_string());
+    let text = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+";
+    let cell = cell::parse(text).unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let words: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let address = words
+        .iter()
+        .position(|word| word == "--grand-central-address");
+    assert_eq!(words[address.unwrap() + 1], "127.0.0.1:7200");
+    for absent in ["--worker-urls", "--load-monitor-interval-ms"] {
+        assert!(!words.iter().any(|word| word == absent), "{absent}");
+    }
+}
+
+#[test]
 fn a_gateway_is_reached_by_its_name_and_the_first_one_where_none_is_named() {
     let mut bed = bed_of(&[]);
     let gateway = |name: &str, port: u16| Gateway {
@@ -148,4 +179,50 @@ expect: [{ answers: { of: read, status: 200 } }]
     let words: Vec<_> = command.as_std().get_args().collect();
     let urls = words.iter().position(|word| *word == "--worker-urls");
     assert_eq!(words[urls.unwrap() + 1..], ["http://127.0.0.1:7001"]);
+}
+
+/// It loads a gRPC worker's tokenizer after it lists the worker healthy.
+#[tokio::test]
+async fn a_gateway_of_grpc_workers_is_not_up_before_it_answers_ready() {
+    let urls = ["grpc://127.0.0.1:7001".to_string()];
+    let list = json!({ "workers": [{ "url": urls[0], "is_healthy": true }] }).to_string();
+    let gateway = writing(move |number| match number {
+        0 => format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}",
+            list.len()
+        ),
+        _ => "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            .to_string(),
+    });
+    let mut bed = bed_of(&[]);
+    let client = http::client().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let waited = bed
+        .until_serves(&client, &gateway, &urls, true, deadline)
+        .await;
+    let refused = format!("{:#}", waited.unwrap_err());
+    assert!(refused.contains("/readiness not ready"), "{refused}");
+}
+
+/// A gRPC worker's model info may name no tokenizer, so the gateway of a
+/// cell with one is handed the harness's, among the harness's own words.
+#[test]
+fn a_gateway_of_grpc_workers_is_handed_the_harness_tokenizer() {
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let cell = cell::parse(
+        "
+shows: A cell.
+workers: [{ name: a, wire: grpc }]
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+",
+    )
+    .unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let words: Vec<_> = command.as_std().get_args().collect();
+    let urls = words
+        .iter()
+        .position(|word| *word == "--worker-urls")
+        .unwrap();
+    assert_eq!(words[urls - 2..urls], ["--tokenizer-path", TOKENIZER]);
 }

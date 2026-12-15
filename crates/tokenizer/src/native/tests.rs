@@ -4079,14 +4079,16 @@ fn a_load_walks_merges_in_learned_order_and_no_others() {
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn an_alias_on_a_proven_id_encodes_as_the_merge_of_its_own_bytes() {
+    use std::collections::btree_map::Entry;
+
     let learned = learned_merges_for_files(300);
     let (mut vocab, _) = alphabet_vocab_for_files();
     let mut products = Vec::new();
     for (a, b) in &learned {
         let id = vocab.len();
         let joined = format!("{a}{b}");
-        if !vocab.contains_key(&joined) {
-            vocab.insert(joined, id);
+        if let Entry::Vacant(slot) = vocab.entry(joined) {
+            slot.insert(id);
             products.push(id);
         }
     }
@@ -7706,6 +7708,161 @@ fn the_sentencepiece_pieces_end_at_every_cut_under_each_alignment_to_a_block() {
     assert!(cuts_between_blocks > 0);
 }
 
+/// Asserts that `chars` merges the raw `piece` to the ids `model` gives the
+/// piece in the vocabulary's form (each space the word marker), and that
+/// `CharSymbols::merge` gives that form the same ids.
+fn assert_the_raw_merge_is_the_models(model: &ModelWrapper, chars: &CharSymbols, piece: &str) {
+    let formed = piece.replace(' ', &WORD_MARKER.to_string());
+    let expected: Vec<u32> = if formed.is_empty() {
+        Vec::new()
+    } else {
+        let tokens = model.tokenize(&formed).expect("the model tokenizes it");
+        tokens.iter().map(|token| token.id).collect()
+    };
+    let (mut symbols, mut raw_ids, mut formed_ids) = (Vec::new(), Vec::new(), Vec::new());
+    chars.merge_raw(piece, &mut symbols, &mut raw_ids);
+    chars.merge(&formed, &mut symbols, &mut formed_ids);
+    assert_eq!(raw_ids, expected, "raw {piece:?}");
+    assert_eq!(formed_ids, expected, "formed {formed:?}");
+}
+
+/// A piece the sentencepiece path merges is read from its raw text, a space
+/// as the word marker: its ids are those the model gives its text in the
+/// vocabulary's form, and those `CharSymbols::merge` gives that text, over
+/// fixed pieces (an empty one, spaces alone, a marker of its own, a tab and
+/// a newline beside a space, and four spaces that are not U+0020, which stay
+/// themselves) and random pieces, every third led by a marker. The random
+/// pieces are checked to hold spaces, tabs, newlines and characters that
+/// fall back to their bytes.
+#[test]
+fn a_raw_piece_merges_to_the_ids_of_its_text_in_the_vocabularys_form() {
+    let mut state = 0x5EED_0FA5_FACE_0001u64;
+    let model = ModelWrapper::BPE(sentencepiece_model(&mut state));
+    let chars = CharSymbols::from_model(&model, Marker::Never, None).expect("the path takes it");
+    for piece in [
+        " the cat",
+        "x",
+        "",
+        "  ",
+        "\u{2581}y z",
+        "a\tb c",
+        " \n ",
+        "a\u{2009}b c",
+        "\u{1680}a b",
+        "a\u{2028} b",
+        "a\u{a0}b",
+    ] {
+        assert_the_raw_merge_is_the_models(&model, &chars, piece);
+    }
+    let (mut spaces, mut tabs, mut newlines, mut fallbacks) = (0, 0, 0, 0);
+    for len in 1..400 {
+        let mut piece = random_text(&mut state, len % 40 + 1, &[]);
+        if len % 3 == 0 {
+            piece.insert(0, WORD_MARKER);
+        }
+        spaces += piece.matches(' ').count();
+        tabs += piece.matches('\t').count();
+        newlines += piece.matches('\n').count();
+        fallbacks += piece
+            .chars()
+            .filter(|&c| c != ' ' && model.token_to_id(&c.to_string()).is_none())
+            .count();
+        assert_the_raw_merge_is_the_models(&model, &chars, &piece);
+    }
+    assert!(
+        spaces > 0 && tabs > 0 && newlines > 0 && fallbacks > 0,
+        "{spaces} spaces, {tabs} tabs, {newlines} newlines, {fallbacks} fallbacks"
+    );
+}
+
+/// The raw merge agrees with the model on byte-fallback vocabularies a file
+/// may hold though no trainer writes them, each built in memory: one with no
+/// token for the bare marker (the marker falls back to its bytes), one with
+/// a space token and tokens that hold a space (no space reaches the merge),
+/// one with holes in its ids and an id past its length, and one whose
+/// character `q` shares its id with `\u{e9}`. The alias is on a token no
+/// merge takes; an alias on a merge's token is not covered here.
+#[test]
+fn a_raw_piece_merges_as_the_model_does_over_hostile_vocabularies() {
+    let hostile = |marker: bool, spaced: bool, stride: u32, aliases: bool| {
+        let mut vocab = Vocab::default();
+        let mut merges = Merges::new();
+        let mut next = 0;
+        let mut add = |vocab: &mut Vocab, token: &str| {
+            vocab.insert(token.to_owned(), next * stride);
+            next += 1;
+        };
+        add(&mut vocab, "<unk>");
+        for byte in 0..=255u8 {
+            add(&mut vocab, &format!("<0x{byte:02X}>"));
+        }
+        for token in ["a", "b", "c", "\u{e9}"] {
+            add(&mut vocab, token);
+        }
+        let mut pairs = vec![("a", "b"), ("ab", "c")];
+        if marker {
+            add(&mut vocab, "\u{2581}");
+            pairs.extend([("\u{2581}", "ab"), ("\u{2581}ab", "c"), ("c", "\u{2581}")]);
+        }
+        if spaced {
+            add(&mut vocab, " ");
+            pairs.extend([("a", " "), ("a ", "b")]);
+        }
+        for (left, right) in pairs {
+            let product = format!("{left}{right}");
+            add(&mut vocab, &product);
+            merges.push((left.to_owned(), right.to_owned()));
+        }
+        if stride > 1 {
+            vocab.insert("abc".to_owned(), 1_000_000);
+        }
+        if aliases {
+            vocab.insert("q".to_owned(), vocab["\u{e9}"]);
+        }
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .byte_fallback(true)
+            .unk_token("<unk>".to_owned())
+            .fuse_unk(true)
+            .build()
+            .expect("a byte-fallback BPE");
+        ModelWrapper::BPE(bpe)
+    };
+    let alphabet = [
+        'a',
+        'b',
+        'c',
+        'd',
+        'q',
+        ' ',
+        WORD_MARKER,
+        '\u{e9}',
+        '\t',
+        '\u{4e2d}',
+    ];
+    let mut state = 0x5EED_0FA5_FACE_0002u64;
+    let pieces: Vec<String> = (0..300)
+        .map(|len| {
+            (0..len % 24)
+                .map(|_| alphabet[(pseudo_random(&mut state) % alphabet.len() as u64) as usize])
+                .collect()
+        })
+        .collect();
+    for (marker, spaced, stride, aliases) in [
+        (false, false, 1, false),
+        (true, true, 1, false),
+        (true, false, 3, false),
+        (true, true, 1, true),
+    ] {
+        let model = hostile(marker, spaced, stride, aliases);
+        let chars =
+            CharSymbols::from_model(&model, Marker::Never, None).expect("the path takes it");
+        for piece in &pieces {
+            assert_the_raw_merge_is_the_models(&model, &chars, piece);
+        }
+    }
+}
+
 #[test]
 fn a_tiktoken_vocabulary_outside_the_path_declines() {
     let mut state = 0x1234_5678_9ABC_DEF1u64;
@@ -8421,6 +8578,44 @@ fn sentencepiece_shapes_outside_the_path_are_declined() {
         "the token \"a<0x41>\" spells a byte token inside it"
     );
     assert!(NativeEncoder::from_tokenizer(&small(&["ab"], "")).is_ok());
+    // A spelling anywhere in a token declines: at its start, its end, after
+    // a `<` or a `<0` that starts none, in lower-case hex, cut short, and a
+    // `<0x` with no digits; a token that holds `<` and `<0` but no `<0x`
+    // stays, as does a byte token's spelling in the other case (`<0X41>`).
+    for token in [
+        "<0x41>b",
+        "ba<0x41>",
+        "<<0x41>",
+        "<0<0x41>",
+        "<0x4a>",
+        "<0x4",
+        "<0x",
+        "\u{2581}<0x41>",
+        "<0x41><0x42>",
+        "<0x123>",
+        "<0xG1>",
+    ] {
+        assert_eq!(
+            declined(&small(&[token], "")),
+            format!("the token {token:?} spells a byte token inside it"),
+            "{token:?}"
+        );
+    }
+    for token in ["<s>", "<", "<0", "x<0", "a<b", "<0X41>", "0x41>", "<<"] {
+        let tokenizer = small(&[token], "");
+        assert!(
+            NativeEncoder::from_tokenizer(&tokenizer).is_ok(),
+            "{token:?}"
+        );
+        // The walk that notes `<0` bridges every pair of the token, those
+        // after the note too: a kept token has no cut inside it.
+        let chars = CharSymbols::from_model(tokenizer.get_model(), Marker::Never, None)
+            .expect("the path takes it");
+        assert!(
+            (1..token.len()).all(|p| !chars.cuts_at(token.as_bytes(), p)),
+            "{token:?}"
+        );
+    }
 }
 
 /// A piece no vocabulary token cuts can be the whole text: the thread's

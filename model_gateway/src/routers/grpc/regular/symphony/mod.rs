@@ -2,6 +2,7 @@
 mod constraint;
 mod names;
 mod reader;
+mod stops;
 pub(crate) mod telemetry;
 pub(crate) mod template;
 #[cfg(test)]
@@ -65,4 +66,5 @@ pub(crate) use self::{
         Reading,
     },
     reader::{asked, assign_for, engine_finish, finished, handing_on, Assignment, Delta, Reader},
+    stops::StopRest,
 };

@@ -6,9 +6,8 @@
 //! the survivors with the fewest requests in flight, `passthrough` the first
 //! survivor, and `round-robin` each survivor once a row over a whole cycle.
 //! Every target of a drawn picker is a survivor, named once, and a two-draw
-//! picker names both its draws, the better first. Where the hard filters
-//! keep a row only once a veto is lifted, every picker takes a row with the
-//! fewest requests in flight.
+//! picker names both its draws, the better first. These rules still apply
+//! after lifting overload. Only lifting liveness forces the fewest in flight.
 //!
 //! The scorers are those that read a row's count and report alone. The
 //! generated values are small multiples of powers of two, so the engine's
@@ -21,8 +20,8 @@ use serde_json::{json, Map, Value};
 use smg_grand_central::{
     document::PolicySpec,
     engine::{
-        Candidate, Constraints, Decision, Engine, LoadRow, PoolFacts, RequestFacts, Role, Scratch,
-        WorkerId,
+        Candidate, Constraints, Decision, Engine, LiftedVeto, LoadRow, PoolFacts, RequestFacts,
+        Role, Scratch, WorkerId,
     },
 };
 
@@ -95,17 +94,18 @@ impl Filter {
         }
     }
 
-    fn keeps(self, row: &Candidate, lifted: Lifted) -> bool {
+    fn keeps(self, row: &Candidate, lifted: LiftedVeto) -> bool {
         let health = row.health;
+        let passes_load = !health.overloaded || lifted != LiftedVeto::None;
         match self {
             Self::Healthy => {
                 health.healthy
                     && !health.breaker_open
-                    && (!health.stalled || lifted.stall)
+                    && (!health.stalled || lifted == LiftedVeto::Liveness)
                     && !health.draining
             }
-            Self::NotOverloaded => !health.overloaded || lifted.overload,
-            Self::HasCapacity => row.has_capacity && (!health.overloaded || lifted.overload),
+            Self::NotOverloaded => passes_load,
+            Self::HasCapacity => row.has_capacity && passes_load,
             Self::HasRoom => row.has_room,
         }
     }
@@ -114,20 +114,6 @@ impl Filter {
     fn soft(self) -> bool {
         self == Self::HasRoom
     }
-}
-
-/// The vetoes a pass sets aside.
-#[derive(Clone, Copy)]
-struct Lifted {
-    overload: bool,
-    stall: bool,
-}
-
-impl Lifted {
-    const NONE: Self = Self {
-        overload: false,
-        stall: false,
-    };
 }
 
 /// A value `least-cost` sums.
@@ -510,8 +496,8 @@ impl Profile {
 
     /// The rows every hard filter keeps, narrowed by each soft filter that
     /// keeps one of them.
-    fn survivors(&self, pool: &[Candidate]) -> Vec<usize> {
-        let hard = self.hard_survivors(pool);
+    fn survivors(&self, pool: &[Candidate]) -> (Vec<usize>, LiftedVeto) {
+        let (hard, lifted) = self.hard_survivors(pool);
         let soft: Vec<usize> = hard
             .iter()
             .copied()
@@ -519,23 +505,19 @@ impl Profile {
                 self.filters
                     .iter()
                     .filter(|filter| filter.soft())
-                    .all(|filter| filter.keeps(&pool[i], Lifted::NONE))
+                    .all(|filter| filter.keeps(&pool[i], lifted))
             })
             .collect();
-        if soft.is_empty() {
-            hard
-        } else {
-            soft
-        }
+        (if soft.is_empty() { hard } else { soft }, lifted)
     }
 
     /// Where the hard filters keep no row, the last resort: a pass with the
     /// overload veto lifted, where it ran and a row is overloaded, then one
     /// with a stalled row's doubt lifted too, where the health filter ran
     /// and a row is refused for that doubt alone.
-    fn hard_survivors(&self, pool: &[Candidate]) -> Vec<usize> {
-        let mut emptied_by = match self.hard_pass(pool, Lifted::NONE) {
-            Ok(rows) => return rows,
+    fn hard_survivors(&self, pool: &[Candidate]) -> (Vec<usize>, LiftedVeto) {
+        let mut emptied_by = match self.hard_pass(pool, LiftedVeto::None) {
+            Ok(rows) => return (rows, LiftedVeto::None),
             Err(filter) => filter,
         };
         let overloaded = pool.iter().any(|row| row.health.overloaded);
@@ -543,12 +525,8 @@ impl Profile {
             && (self.ran_by(Filter::NotOverloaded, emptied_by)
                 || self.ran_by(Filter::HasCapacity, emptied_by))
         {
-            let lifted = Lifted {
-                overload: true,
-                stall: false,
-            };
-            match self.hard_pass(pool, lifted) {
-                Ok(rows) => return rows,
+            match self.hard_pass(pool, LiftedVeto::Overload) {
+                Ok(rows) => return (rows, LiftedVeto::Overload),
                 Err(filter) => emptied_by = filter,
             }
         }
@@ -557,17 +535,15 @@ impl Profile {
             health.stalled && health.healthy && !health.breaker_open && !health.draining
         });
         if stalled_alone && self.ran_by(Filter::Healthy, emptied_by) {
-            let lifted = Lifted {
-                overload: true,
-                stall: true,
-            };
-            return self.hard_pass(pool, lifted).unwrap_or_default();
+            if let Ok(rows) = self.hard_pass(pool, LiftedVeto::Liveness) {
+                return (rows, LiftedVeto::Liveness);
+            }
         }
-        Vec::new()
+        (Vec::new(), LiftedVeto::None)
     }
 
     /// The rows every hard filter keeps, or the first filter that keeps none.
-    fn hard_pass(&self, pool: &[Candidate], lifted: Lifted) -> Result<Vec<usize>, Filter> {
+    fn hard_pass(&self, pool: &[Candidate], lifted: LiftedVeto) -> Result<Vec<usize>, Filter> {
         let mut rows: Vec<usize> = (0..pool.len()).collect();
         for &filter in self.filters.iter().filter(|filter| !filter.soft()) {
             rows.retain(|&i| filter.keeps(&pool[i], lifted));
@@ -576,12 +552,6 @@ impl Profile {
             }
         }
         Ok(rows)
-    }
-
-    /// Whether the hard filters keep a row only with a veto lifted: the
-    /// engine then picks the fewest requests in flight, whatever the picker.
-    fn steers(&self, pool: &[Candidate]) -> bool {
-        self.hard_pass(pool, Lifted::NONE).is_err()
     }
 
     /// Whether `veto` is a hard filter at or before `emptied_by`.
@@ -725,7 +695,7 @@ struct Case {
     engine: Engine,
     pool: Vec<Candidate>,
     survivors: Vec<usize>,
-    steered: bool,
+    lifted: LiftedVeto,
     scratch: Scratch,
 }
 
@@ -738,21 +708,23 @@ impl Case {
     }
 
     fn of(number: u64, profile: Profile, pool: Vec<Candidate>) -> Self {
+        let (survivors, lifted) = profile.survivors(&pool);
         Self {
             number,
             engine: profile.engine(),
-            survivors: profile.survivors(&pool),
-            steered: profile.steers(&pool),
+            survivors,
+            lifted,
             profile,
             pool,
             scratch: Scratch::new(),
         }
     }
 
-    /// The engine's targets for the request of `seed`: a shed exactly where
-    /// nothing survives, else each target a survivor named once, led in a
-    /// steered pool by a survivor with the fewest requests in flight, and
-    /// elsewhere keeping the two-draw rule.
+    fn uses_picker(&self) -> bool {
+        self.lifted != LiftedVeto::Liveness
+    }
+
+    /// A shed exactly where nothing survives, else distinct survivors under the expected veto.
     fn targets(&mut self, seed: u64) -> Vec<usize> {
         let mut facts = RequestFacts::default();
         facts.model = "m";
@@ -772,6 +744,7 @@ impl Case {
         let targets: Vec<usize> = decision
             .pick()
             .map(|pick| {
+                assert_eq!(pick.trace.lifted, self.lifted, "{self}");
                 pick.targets
                     .iter()
                     .map(|target| target.position as usize)
@@ -795,17 +768,16 @@ impl Case {
                 "target {target} of {targets:?} is no fresh survivor of {survivors:?}\n{self}"
             );
         }
-        if let (true, Some(&pick)) = (self.steered, targets.first()) {
-            let fewest = fewest_in_flight(&self.pool, survivors);
-            assert!(fewest.contains(&pick), "steered to {pick}\n{self}");
-        }
-        assert!(
-            self.steered
-                || self
-                    .profile
+        if self.uses_picker() {
+            assert!(
+                self.profile
                     .keeps_the_two_draw_rule(&self.pool, survivors, &targets),
-            "{targets:?} breaks the two-draw rule\n{self}"
-        );
+                "{targets:?} breaks the two-draw rule\n{self}"
+            );
+        } else {
+            let fewest = fewest_in_flight(&self.pool, survivors);
+            assert!(fewest.contains(&targets[0]), "picked {targets:?}\n{self}");
+        }
         targets
     }
 }
@@ -830,7 +802,7 @@ fn best_picks_a_row_the_reference_scores_best() {
         let mut case = Case::new(number, Picker::Best);
         let best = case.profile.best(&case.pool, &case.survivors);
         for seed in 1..=4 {
-            if let (false, Some(&pick)) = (case.steered, case.targets(seed).first()) {
+            if let (true, Some(&pick)) = (case.uses_picker(), case.targets(seed).first()) {
                 assert!(best.contains(&pick), "picked {pick}, best {best:?}\n{case}");
             }
         }
@@ -844,7 +816,7 @@ fn count_first_picks_the_best_of_the_fewest_in_flight() {
         let fewest = fewest_in_flight(&case.pool, &case.survivors);
         let best = case.profile.best(&case.pool, &fewest);
         for seed in 1..=4 {
-            if let (false, Some(&pick)) = (case.steered, case.targets(seed).first()) {
+            if let (true, Some(&pick)) = (case.uses_picker(), case.targets(seed).first()) {
                 assert!(best.contains(&pick), "picked {pick}, best {best:?}\n{case}");
             }
         }
@@ -856,7 +828,7 @@ fn passthrough_picks_the_first_survivor() {
     for number in 0..CASES {
         let mut case = Case::new(number, Picker::Passthrough);
         let targets = case.targets(1);
-        if !case.steered {
+        if case.uses_picker() {
             assert_eq!(targets.first(), case.survivors.first(), "{case}");
         }
     }
@@ -879,7 +851,9 @@ fn round_robin_picks_each_survivor_once_a_row_over_a_cycle() {
         let expected: Vec<usize> = (0..rows)
             .map(|i| usize::from(case.survivors.contains(&i)) * rows)
             .collect();
-        assert!(case.steered || picks == expected, "{picks:?}\n{case}");
+        if case.uses_picker() {
+            assert_eq!(picks, expected, "{case}");
+        }
     }
 }
 
@@ -895,10 +869,8 @@ fn every_target_of_a_drawn_pick_is_a_survivor_named_once() {
     }
 }
 
-/// Two rows a lifted veto keeps, the busier first and scored best: every
-/// picker takes the second.
 #[test]
-fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
+fn only_liveness_replaces_the_picker_with_fewest_in_flight() {
     let refused_by = [Filter::Healthy, Filter::NotOverloaded, Filter::HasCapacity];
     for (number, (veto, picker)) in refused_by
         .into_iter()
@@ -910,16 +882,21 @@ fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
             row.health.stalled = veto == Filter::Healthy;
             row.health.overloaded = veto != Filter::Healthy;
         }
-        let profile = Profile {
+        let profile = || Profile {
             filters: vec![veto],
             scorers: vec![busier_costs_less()],
             picker,
         };
-        let mut case = Case::of(number as u64, profile, pool);
-        assert!(case.steered, "{case}");
+        let mut case = Case::of(number as u64, profile(), pool);
+        let mut ready = Case::of(number as u64, profile(), pool_in_flight(&[3, 1]));
         assert_eq!(case.profile.best(&case.pool, &[0, 1]), [0], "{case}");
         for seed in 1..=4 {
-            assert_eq!(case.targets(seed).first(), Some(&1), "{case}");
+            let targets = case.targets(seed);
+            match (veto, picker) {
+                (Filter::Healthy, _) => assert_eq!(targets[0], 1, "{case}"),
+                (_, Picker::Best) => assert_eq!(targets[0], 0, "{case}"),
+                _ => assert_eq!(targets, ready.targets(seed), "{case}"),
+            }
         }
     }
 }

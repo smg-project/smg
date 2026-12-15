@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "binding 0"
+  - "the pd-pair plan takes a profile for each side, not one name"

@@ -63,10 +63,7 @@ use crate::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
         GatewayId,
     },
-    worker_host::{
-        reach::{ListReach, Take},
-        Members,
-    },
+    worker_host::{reach::ListReach, Members},
 };
 
 /// What a frame says of its gateway: who asks, the wires it states, and
@@ -147,19 +144,7 @@ impl GatewayPlaces {
         self.undialed = 0;
         let mut narrowed = false;
         if asking.subset == Some(0) || !reach.whole(asking.wires) {
-            let mut dialed = 0_usize;
-            // The one rule of a gateway's view of a worker: a gateway
-            // reads it too, of the workers its own veto would leave it.
-            for (place, worker) in (0_u32..).zip(reach.workers()) {
-                match worker.taken_by(asking.gateway, asking.wires) {
-                    Take::Unreached => {}
-                    Take::Unshared => dialed += 1,
-                    Take::Place => {
-                        dialed += 1;
-                        self.places.push(place);
-                    }
-                }
-            }
+            let dialed = reach.append_places(asking.gateway, asking.wires, &mut self.places);
             if dialed == 0 {
                 return Taken::Unreached;
             }
@@ -174,11 +159,11 @@ impl GatewayPlaces {
             }
             // The list's host-local workers can all be the asking
             // gateway's own: it then takes every place, and states none.
-            narrowed = self.places.len() != reach.workers().len();
+            narrowed = self.places.len() != reach.worker_count();
         }
         // By `for_each`: the store's read of a run is one pass of its own.
         vetoes.for_each(|StandingVeto { place, held }| {
-            debug_assert!((place as usize) < reach.workers().len(), "of the list");
+            debug_assert!((place as usize) < reach.worker_count(), "of the list");
             if narrowed && self.places.binary_search(&place).is_err() {
                 return;
             }

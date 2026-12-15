@@ -1,7 +1,7 @@
 //! How a registration reaches a worker before it knows what the worker is:
 //! the addresses its probes ask, the HTTP probe and the gRPC reach.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use reqwest::{
@@ -14,16 +14,13 @@ use super::{
     runtimes::{listed, GRPC_RUNTIMES},
 };
 use crate::{
-    connection::{
-        backend_tls::PoolTlsPolicyGuard,
-        engine::{EngineConnector, HealthAnswer},
-        http_client::STALE_POOL_TLS_POLICY,
-    },
+    connection::engine::{EngineConnection, EngineConnector, HealthAnswer},
     identity::{
         basic::RuntimeType,
-        endpoint::{strip_protocol, strip_scheme, Endpoint},
+        endpoint::{grpc_base_url, strip_protocol, strip_scheme, Endpoint},
         metadata::http_route_url,
     },
+    worker::EngineDial,
 };
 
 /// The scheme `url` starts with, lowercased: a word of scheme characters
@@ -128,7 +125,7 @@ pub async fn try_http_reachable(
 /// states one. The key is sent as a bearer token, as on every later request
 /// to the worker, so an engine whose health route asks for the key answers
 /// the check. The error names the status and no part of the request.
-pub(super) async fn http_reachable_with(
+pub async fn http_reachable_with(
     url: &str,
     timeout_secs: u64,
     client: &Client,
@@ -228,7 +225,41 @@ pub async fn grpc_health_answer(
     timeout_secs: u64,
     runtime: RuntimeType,
 ) -> Result<HealthAnswer, String> {
-    grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, None).await
+    let dial = EngineDial::default();
+    grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, &dial).await
+}
+
+// A revoked policy ends registration even if the probe failed, timed out or allows a fallback.
+pub(super) async fn grpc_probe<T>(
+    dial: &EngineDial,
+    probe: impl Future<Output = T>,
+) -> Result<T, String> {
+    let current = || {
+        dial.policy_guard().map_or(Ok(()), |policy| {
+            policy
+                .check()
+                .map_err(|e| format!("{e} ({POOL_TLS_SUPERSEDED})"))
+        })
+    };
+    current()?;
+    let result = probe.await;
+    current()?;
+    Ok(result)
+}
+
+/// Check the original address before normalization and the live policy on both sides of a host's dial.
+pub async fn connect_grpc_for_probe(
+    connector: &dyn EngineConnector,
+    url: &str,
+    runtime: RuntimeType,
+    dial: &EngineDial,
+) -> Result<Arc<dyn EngineConnection>, String> {
+    dial.check_grpc(url)?;
+    grpc_probe(
+        dial,
+        connector.connect_grpc_with(&grpc_base_url(url), runtime, dial),
+    )
+    .await?
 }
 
 pub(super) async fn grpc_health_answer_guarded(
@@ -236,25 +267,21 @@ pub(super) async fn grpc_health_answer_guarded(
     grpc_url: &str,
     timeout_secs: u64,
     runtime: RuntimeType,
-    policy_guard: Option<&PoolTlsPolicyGuard>,
+    dial: &EngineDial,
 ) -> Result<HealthAnswer, String> {
-    if policy_guard.is_some_and(|guard| !guard.is_current()) {
-        return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
-    }
-    let connect_future = connector.connect_grpc(grpc_url, runtime);
-    let connection = tokio::time::timeout(Duration::from_secs(timeout_secs), connect_future)
-        .await
+    let timeout = Duration::from_secs(timeout_secs);
+    let connect = connect_grpc_for_probe(connector, grpc_url, runtime, dial);
+    let connection = grpc_probe(dial, tokio::time::timeout(timeout, connect))
+        .await?
         .map_err(|_| "gRPC connection timeout".to_string())?
         .map_err(|e| format!("gRPC connection failed: {e}"))?;
-    if policy_guard.is_some_and(|guard| !guard.is_current()) {
-        return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
-    }
-
-    let health_future = connection.health_answer();
-    tokio::time::timeout(Duration::from_secs(timeout_secs), health_future)
-        .await
-        .map_err(|_| "gRPC health check timeout".to_string())?
-        .map_err(|e| format!("gRPC health check failed: {e}"))
+    grpc_probe(
+        dial,
+        tokio::time::timeout(timeout, connection.health_answer()),
+    )
+    .await?
+    .map_err(|_| "gRPC health check timeout".to_string())?
+    .map_err(|e| format!("gRPC health check failed: {e}"))
 }
 
 /// A loading or draining engine identifies its transport before it can serve.
@@ -348,16 +375,18 @@ pub async fn try_grpc_reachable(
     url: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    try_grpc_reachable_guarded(connector, url, timeout_secs, None).await
+    try_grpc_reachable_with(connector, url, timeout_secs, &EngineDial::default()).await
 }
 
-pub(super) async fn try_grpc_reachable_guarded(
+/// [`try_grpc_reachable`] with a key on each health call when configured.
+/// The transport probe sends no RPC or key.
+pub async fn try_grpc_reachable_with(
     connector: &dyn EngineConnector,
     url: &str,
     timeout_secs: u64,
-    policy_guard: Option<&PoolTlsPolicyGuard>,
+    dial: &EngineDial,
 ) -> Result<(), String> {
-    probe_grpc(connector, url, timeout_secs, policy_guard, |answer| {
+    probe_grpc(connector, url, timeout_secs, dial, |answer| {
         require_healthy(&answer)
     })
     .await
@@ -368,33 +397,23 @@ pub(super) async fn probe_grpc<T>(
     connector: &dyn EngineConnector,
     url: &str,
     timeout_secs: u64,
-    policy_guard: Option<&PoolTlsPolicyGuard>,
+    dial: &EngineDial,
     accept: fn(HealthAnswer) -> Result<T, String>,
 ) -> Result<T, String> {
+    dial.check_grpc(url)?;
     let grpc_url = grpc_reachable_url(url)?;
     let timeout = Duration::from_secs(timeout_secs);
 
     let reachability = Box::pin(async {
-        if policy_guard.is_some_and(|guard| !guard.is_current()) {
-            return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
-        }
         grpc_transport_reachable(connector, &grpc_url, timeout_secs).await?;
-        if policy_guard.is_some_and(|guard| !guard.is_current()) {
-            return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
-        }
 
         let checks = FuturesUnordered::new();
         for (index, runtime) in GRPC_RUNTIMES.iter().copied().enumerate() {
             let grpc_url = &grpc_url;
             checks.push(async move {
-                let answer = grpc_health_answer_guarded(
-                    connector,
-                    grpc_url,
-                    timeout_secs,
-                    runtime,
-                    policy_guard,
-                )
-                .await;
+                let answer =
+                    grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, dial)
+                        .await;
                 (index, answer.and_then(accept))
             });
         }
@@ -402,8 +421,8 @@ pub(super) async fn probe_grpc<T>(
         first_success_or_all_errors(checks, &GRPC_RUNTIMES).await
     });
 
-    tokio::time::timeout(timeout, reachability)
-        .await
+    grpc_probe(dial, tokio::time::timeout(timeout, reachability))
+        .await?
         .map_err(|_| "gRPC reachability timeout".to_string())?
 }
 

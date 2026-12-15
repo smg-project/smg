@@ -123,83 +123,48 @@ async fn generate_e2e_translates_and_streams_vllm_proto() {
     engine_task.await.unwrap();
 }
 
-/// The sampled token also ranks first — the common case under greedy or
-/// low-temperature decoding. The engine repeats it in the ranked columns,
-/// so the shaped list must carry it once and still return `k` candidates.
 #[test]
-fn shape_top_logprobs_dedups_sampled_token_at_rank_one() {
-    let entries = vec![
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 20,
-            logprob: -0.3,
-            rank: 2,
-        },
-    ];
-    assert_eq!(
-        shape_top_logprobs(&entries, 2),
-        vllm::TopLogProbs {
-            values: vec![-0.1, -0.3],
-            token_ids: vec![10, 20],
-        }
-    );
-    assert_eq!(
-        shape_top_logprobs(&entries, 1),
-        vllm::TopLogProbs {
-            values: vec![-0.1],
-            token_ids: vec![10],
-        }
-    );
+fn output_logprobs_keep_each_returned_rank_once() {
+    // (requested ranks, the sample's rank, ranks the engine filled)
+    for (count, sample_rank, filled) in [
+        (0, 1, 0),
+        (1, 1, 1),
+        (1, 5, 1),
+        (5, 3, 5),
+        (5, 5, 5),
+        (5, 6, 5),
+        (20, 21, 20),
+        (2, 1, 1),
+        (5, 2, 3),
+        (3, 4, 2),
+    ] {
+        let entries: Vec<_> = std::iter::once(sample_rank)
+            .chain(1..=filled)
+            .map(|rank| TokenLogprob {
+                token_id: rank * 10,
+                logprob: -(rank as f32),
+                rank,
+            })
+            .collect();
+        let row = shape_output_top_logprobs(&entries, count as usize);
+        let ranks: Vec<_> = (1..=filled).collect();
+        assert_eq!(
+            row.token_ids,
+            ranks.iter().map(|rank| rank * 10).collect::<Vec<_>>(),
+            "count={count}, sample={sample_rank}, filled={filled}"
+        );
+        assert_eq!(
+            row.values,
+            ranks.iter().map(|&rank| -(rank as f32)).collect::<Vec<_>>()
+        );
+    }
 }
 
-/// A sampled token outside the top-k leads the list and the ranked
-/// candidates follow in order, truncated to the requested count.
-#[test]
-fn shape_top_logprobs_keeps_sampled_token_outside_top_k() {
-    let entries = vec![
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.5,
-            rank: 5,
-        },
-        TokenLogprob {
-            token_id: 20,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 30,
-            logprob: -0.3,
-            rank: 2,
-        },
-    ];
-    assert_eq!(
-        shape_top_logprobs(&entries, 2),
-        vllm::TopLogProbs {
-            values: vec![-0.5, -0.1],
-            token_ids: vec![10, 20],
-        }
-    );
-}
-
-/// With `logprobs=k`, each position's ranked candidates are shaped into
-/// `top_logprobs`, taking the sampled entry plus the leading candidates up
-/// to the requested count (matching the gRPC servicer's `islice` behaviour).
 #[tokio::test]
-async fn generate_shapes_top_logprobs_to_requested_count() {
+async fn generate_keeps_all_requested_logprobs_beside_an_outside_sample() {
     let (client, engine, _dir) = connected_pair(RuntimeType::Vllm).await;
 
-    // One position with the sampled token (actual vocab rank) first, then
-    // the engine's ranked candidates. The wire carries `k + 1` entries.
+    // EngineCore sends the sample before the ranks. The response has separate columns.
     let position = PositionLogprobs {
         entries: vec![
             TokenLogprob {
@@ -269,11 +234,9 @@ async fn generate_shapes_top_logprobs_to_requested_count() {
     };
     let mut stream = client.generate_vllm(req).await.expect("generate");
 
-    // The requested count is 2, so `top_logprobs` keeps the sampled entry
-    // plus the leading candidate (the third entry is dropped).
     let expected_top = vec![vllm::TopLogProbs {
-        values: vec![-0.5, -0.1],
-        token_ids: vec![10, 20],
+        values: vec![-0.1, -0.3],
+        token_ids: vec![20, 30],
     }];
 
     // The finish tick carried a token, so the delta streams as a chunk.

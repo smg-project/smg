@@ -84,16 +84,58 @@ use crate::{
 #[derive(Debug, Default)]
 pub(crate) struct FrameBuffers {
     lists: Lists,
+    /// Empty between frames: an item's key borrows its frame.
+    keys: Vec<Identity<'static>>,
+    placement: PlacementBuffers,
+}
+
+#[derive(Debug, Default)]
+struct PlacementBuffers {
     places: GatewayPlaces,
     decode_places: GatewayPlaces,
     encoder_places: GatewayPlaces,
     joins: Joins,
-    /// Empty between frames: an item's key borrows its frame.
-    keys: Vec<Identity<'static>>,
     placed: EncodePlaced,
 }
 
 impl FrameBuffers {
+    /// The front and the document `frame` is decided under: `world`'s own, or for a frame that
+    /// names a profile (`DecideRequest.named_profile`) what `world`'s engine holds for the name
+    /// under the binding taking the frame at `phase`; `None` where [`Loaded::naming`] declines
+    /// ([`declined`]). A pick under a named profile is filed and told by `world`'s own ([`issue`]):
+    /// the two hold the same stage objects, each profile at its own place, under one generation.
+    #[inline(always)]
+    fn deciding<'w>(
+        &mut self,
+        world: &'w StoreSnapshot,
+        objects: &Objects<Members>,
+        frame: &Checked,
+        phase: Phase,
+        left: Duration,
+    ) -> Option<(Loaded<'w, 'w>, &'w AppliedSpec)> {
+        let front = world.front();
+        if !frame.names_profile() {
+            return Some((front, world.spec()));
+        }
+        named_front(front, objects, frame, phase, left, &mut self.lists)
+    }
+
+    fn read<'a>(&'a mut self, frame: &'a Checked) -> (FrameLists<'a>, &'a mut PlacementBuffers) {
+        (self.lists.of(frame), &mut self.placement)
+    }
+
+    fn with_items<T>(
+        &mut self,
+        frame: &Checked,
+        decide: impl FnOnce(EncodeItems<'_>, &mut Self) -> T,
+    ) -> T {
+        // The keys in the engine's form, on the thread's buffer for them.
+        let keys = frame.item_keys(mem::take(&mut self.keys));
+        let decided = decide(frame.items(&keys), self);
+        self.keys = spent_keys(keys);
+        decided
+    }
+
     /// The answer of `request`, an encode request: the frame's id and, where
     /// `decision` (the thread's one decision of `request`) is a pick, each
     /// item's encoder as the thread's last encode decision placed it
@@ -105,7 +147,7 @@ impl FrameBuffers {
         request: Box<Checked>,
         decision: &Decision,
     ) -> (Vec<u8>, Option<ItemsPlaced>) {
-        request.into_answer(decision, &self.placed)
+        request.into_answer(decision, &self.placement.placed)
     }
 }
 
@@ -173,31 +215,10 @@ fn row_moved(
     row_word(objects, generation, prefill, place).is_some_and(moved)
 }
 
-/// The front and the document `frame` is decided under: `world`'s own, or for a frame that names a
-/// profile (`DecideRequest.named_profile`) what `world`'s engine holds for the name under the
-/// binding taking the frame at `phase`; `None` where [`Loaded::naming`] declines ([`declined`]).
-/// A pick under a named profile is filed and told by `world`'s own ([`issue`]): the two hold the
-/// same stage objects, each profile at its own place, under one generation.
-#[inline(always)]
-fn deciding<'w>(
-    world: &'w StoreSnapshot,
-    objects: &Objects<Members>,
-    frame: &Checked,
-    phase: Phase,
-    left: Duration,
-    lists: &mut Lists,
-) -> Option<(Loaded<'w, 'w>, &'w AppliedSpec)> {
-    let front = world.front();
-    if !frame.names_profile() {
-        return Some((front, world.spec()));
-    }
-    named_front(front, objects, frame, phase, left, lists)
-}
-
-/// [`deciding`] for a frame that names a profile. Its request is made over no list, for
-/// [`Loaded::naming`] alone. Each list of the frame's model is read under `world`'s document first,
-/// so a list's cell keeps that document's value for the frames that name none, as a host's own
-/// process does ([`InProcess::place_overriding`](crate::engine::InProcess::place_overriding)).
+/// [`FrameBuffers::deciding`] for a frame that names a profile. Its request is made over no list,
+/// for [`Loaded::naming`] alone. Each list of the frame's model is read under `world`'s document
+/// first, so a list's cell keeps that document's value for the frames that name none, as a host's
+/// own process does ([`InProcess::place_overriding`](crate::engine::InProcess::place_overriding)).
 #[cold]
 #[inline(never)]
 fn named_front<'w>(
@@ -324,7 +345,7 @@ fn decide_at(
         place,
         ..
     } = *taken;
-    let under = deciding(world, objects, frame, phase, left, &mut buffers.lists);
+    let under = buffers.deciding(world, objects, frame, phase, left);
     let Some((front, spec)) = under else {
         let none = Booked {
             session: Session::NONE,
@@ -345,13 +366,8 @@ fn decide_at(
         place.apply_waiting();
     }
     let role = phase.role();
-    let FrameBuffers {
-        lists,
-        places,
-        joins,
-        ..
-    } = buffers;
-    let read = lists.of(frame);
+    let (read, placement) = buffers.read(frame);
+    let PlacementBuffers { places, joins, .. } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let (decision, said) = match generation.as_ref() {
@@ -666,7 +682,7 @@ fn taken_of<'a>(
 ) -> Taken<'a> {
     // Each place a veto or a hold states is one of `records`, and it is
     // read in `reach`.
-    debug_assert_eq!(reach.workers().len(), records.len(), "one list");
+    debug_assert_eq!(reach.worker_count(), records.len(), "one list");
     let ids = records.by_id();
     match leaving {
         None => places.taken_under(joins, reach, asking, vetoes, Listed { of, ids }, now),
@@ -906,21 +922,9 @@ pub(crate) fn decide_encode(
     loads: &Arc<LoadSnapshot>,
     own: &Part,
 ) -> Result<(Decision, PairBooked), DecisionRefused> {
-    // The keys in the engine's form, on the thread's buffer for them.
-    let keys = taken.request.item_keys(mem::take(&mut buffers.keys));
-    let items = taken.request.items(&keys);
-    let decided = decide_sides(
-        Some(items),
-        store,
-        world,
-        objects,
-        taken,
-        buffers,
-        loads,
-        own,
-    );
-    buffers.keys = spent_keys(keys);
-    decided
+    buffers.with_items(taken.request, |items, room| {
+        decide_sides(Some(items), store, world, objects, taken, room, loads, own)
+    })
 }
 
 /// [`decide_pair`], and with `items` [`decide_encode`]: one order of
@@ -950,8 +954,7 @@ fn decide_sides(
         ..
     } = *taken;
     // A pair's binding is found at its prefill, an encode request's too.
-    let lists = &mut buffers.lists;
-    let under = deciding(world, objects, frame, Phase::Prefill, left, lists);
+    let under = buffers.deciding(world, objects, frame, Phase::Prefill, left);
     let Some((front, spec)) = under else {
         let none = PairBooked {
             said: [None; 2],
@@ -974,18 +977,16 @@ fn decide_sides(
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }
-    let FrameBuffers {
-        lists,
+    // An encode request with a key takes its encoders' list as a third.
+    let keyed = items.is_some_and(|items| !items.keys.is_empty());
+    let (read, placement) = buffers.read(frame);
+    let PlacementBuffers {
         places,
         decode_places,
         encoder_places,
         joins,
         placed,
-        ..
-    } = buffers;
-    // An encode request with a key takes its encoders' list as a third.
-    let keyed = items.is_some_and(|items| !items.keys.is_empty());
-    let read = lists.of(frame);
+    } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     // The room for what each side's shadow says behind a pair's first
@@ -1465,9 +1466,10 @@ fn found_by(
 
 /// Whether the decode call `taken` asks again a decode its request names: its frame names its
 /// worker, and the decode side of the binding that takes the call's own request reads that number
-/// under the spec that decides the call ([`sides_named`], [`deciding`]), whatever spec decided the
-/// pair's first frame and whatever it counted: the lease keeps neither. Such a call is refused as
-/// one whose decode never stood chosen, and its gateway sends the decode the first decision named:
+/// under the spec that decides the call ([`sides_named`], [`FrameBuffers::deciding`]),
+/// whatever spec decided the pair's first frame and whatever it counted: the lease keeps
+/// neither. Such a call is refused as one whose decode never stood chosen, and its gateway sends
+/// the decode the first decision named:
 /// decided again, it would be picked by the routing value, off the named worker. A host's own
 /// process refuses the same call (`Placement::decode_again`) and, under a spec that matches by a
 /// fact of the request, sends no later decode for a pair that names its decode (`place_asked`).
@@ -1484,12 +1486,11 @@ pub(crate) fn names_decode(
     if frame.named_worker().is_none() {
         return false;
     }
-    let lists = &mut buffers.lists;
-    let under = deciding(world, objects, frame, Phase::Prefill, taken.left, lists);
+    let under = buffers.deciding(world, objects, frame, Phase::Prefill, taken.left);
     let Some((_, spec)) = under else {
         return false;
     };
-    let find = || found_by(spec, frame, &lists.of(frame), Phase::Prefill);
+    let find = || found_by(spec, frame, &buffers.read(frame).0, Phase::Prefill);
     sides_named(spec, frame, find).0[1]
 }
 
@@ -1909,8 +1910,7 @@ pub(crate) fn decide_decode(
     // The call states its request's name again: its lease keeps none. The binding is found at the
     // pair's prefill, as at its first frame; a name it cannot take declines the call, and the
     // decode its first decision chose stands.
-    let lists = &mut buffers.lists;
-    let under = deciding(world, objects, frame, Phase::Prefill, left, lists);
+    let under = buffers.deciding(world, objects, frame, Phase::Prefill, left);
     let Some((front, spec)) = under else {
         return Ok((declined(frame, world), (Session::NONE, 0, [None; 2])));
     };
@@ -1922,13 +1922,12 @@ pub(crate) fn decide_decode(
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }
-    let FrameBuffers {
-        lists,
+    let (read, placement) = buffers.read(frame);
+    let PlacementBuffers {
         decode_places,
         joins,
         ..
-    } = buffers;
-    let read = lists.of(frame);
+    } = placement;
     let (prefill, prefill_row) = (held_pair.prefill, held_pair.prefill_row);
     let (claimed, issued_micros) = (held_pair.claimed, held_pair.issued_micros);
     let decode_placing = if held_pair.untold {
