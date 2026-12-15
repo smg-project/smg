@@ -22,6 +22,7 @@ use crate::{
     },
 };
 
+mod led_before;
 mod trued;
 
 /// The document of generation `generation` whose first binding names the

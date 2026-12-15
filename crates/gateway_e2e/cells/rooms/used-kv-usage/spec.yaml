@@ -1,0 +1,9 @@
+# A worker has room while its whole KV usage is at most 700 thousandths.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.kv_usage_permille: 1 }
+          capacity_per_worker: 700
+    pick: round-robin

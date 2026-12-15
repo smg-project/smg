@@ -1,26 +1,18 @@
-//! The cases of a retry's place picked on its call's first ask, ahead of
-//! the request's making (`PoolMembers::pick_retry`): that a retry which is plain but
-//! for its attempt, the workers it tried, its route's rule and a demand
-//! every worker of its list meets is picked with no request made, off
-//! those workers and among the ones its rule takes, and that its places
-//! are the ones its whole decision answers, under a rule too. And which
-//! retries are made as before: one under a document that keeps a sample,
-//! one whose pick keeps nobody, one whose rule refuses a decision's count
-//! of workers, one whose demand a worker fails, one that names a worker it
-//! tried over a list where an engine holds several workers, one that
-//! states a rule under the picker that picks in a list's order with a
-//! worker it tried behind its pick, and one under a host's own picker.
-//! And that a rule which refuses at the call's ask the pick it took hands
-//! the retry no worker it tried while another can be sent to.
+//! On the first ask, `PoolMembers::pick_retry` may answer an otherwise plain retry
+//! without making the request. The attempt, tried IDs, route rule and a demand met
+//! by the entire list need not prevent a pick.
+//! With `not-tried`, the pick skips tried workers before checking the rule. It can
+//! ask the rule up to `MAX_TARGETS` times. The call rechecks an accepted pick.
+//! If the pick keeps nobody, the whole decision can reuse a tried worker when
+//! no alternative remains. Sampling forces a whole decision for comparison.
+//! Paired lists share addresses and therefore worker IDs. Ranges use (start, count).
 
 use super::{super::target::Counted, *};
 use crate::engine::in_process::single::tests::engines;
 
-/// The header a view lists and no stage reads: a request that is made is
-/// shown it, and a pick reads no header.
+/// Only making the request reads this header. The view lists it but no stage reads it.
 const SHOWN: &str = "x-shown";
 
-/// The document of the preset `name` with [`SHOWN`] in its view.
 fn shown(name: &str) -> PolicySpec {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
@@ -28,15 +20,11 @@ fn shown(name: &str) -> PolicySpec {
     document
 }
 
-/// The ids of `list`'s workers, in the list's order: what a retry names a
-/// worker it tried by.
 fn ids_of(list: &[Arc<dyn Worker>]) -> Vec<WorkerId> {
     let id = |worker: &Arc<dyn Worker>| worker_id(worker.as_ref());
     list.iter().map(id).collect()
 }
 
-/// A retry over `lent` that tried `tried`, with its headers read of
-/// `shown`.
 fn retry<'a>(
     lent: LentList<'a>,
     tried: &'a [WorkerId],
@@ -50,10 +38,7 @@ fn retry<'a>(
     }
 }
 
-/// A host's own picker that places by itself in its list's order and takes
-/// no turn: its pick alone names the first worker its caller's test keeps.
-/// A whole decision of it names the workers the filters keep, in the
-/// list's order, and notes the budget it was given.
+/// A host picker with passthrough order and no rotation. Only whole decisions record budgets.
 #[derive(Debug)]
 struct FirstKept {
     budgets: Budgets,
@@ -70,7 +55,6 @@ impl Picker for FirstKept {
         "first-kept"
     }
 
-    // A picker that places by itself refuses by no report.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -105,8 +89,6 @@ impl Picker for FirstKept {
     }
 }
 
-/// The `random` preset with [`FirstKept`] in its pick's place, and the
-/// budget each of its whole decisions was given.
 fn first_kept() -> (&'static InProcess, Budgets) {
     let budgets = Budgets::default();
     let told = Arc::clone(&budgets);
@@ -126,10 +108,7 @@ fn first_kept() -> (&'static InProcess, Budgets) {
     (hosted(engine), budgets)
 }
 
-/// A document says once whether one pick may answer a retry of it. It may
-/// under the presets whose picker picks in its list's order or draws. It
-/// may not under the rotation, whose retry turns the set it is left, under
-/// a host's own picker, or where the document keeps a sample.
+/// Round robin needs a whole decision to rotate the remaining set.
 #[test]
 fn a_document_says_whether_one_pick_may_answer_a_retry() {
     for (name, picks) in [
@@ -148,16 +127,6 @@ fn a_document_says_whether_one_pick_may_answer_a_retry() {
     assert!(!own.in_force().picks_retries, "a host's own picker");
 }
 
-/// A retry that is plain but for its attempt and the workers it tried is
-/// one pick under `passthrough`, as a first attempt is: no request is
-/// made, so the header its document's view lists is never read. The pick
-/// is the list's first worker that the retry did not try and that is
-/// eligible. Over lists of 2, 3, 8 and 64 workers, a retry that tried the
-/// first workers of its list lands behind them, and one that tried the
-/// last lands on the first. A retry that states its number and names
-/// nobody lands on the first too. A worker that is not ready is passed
-/// over, tried or not. The placement names the profile's label and no
-/// routing value, and owes nothing.
 #[test]
 fn a_plain_retry_is_picked_off_the_workers_it_tried() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -166,7 +135,6 @@ fn a_plain_retry_is_picked_off_the_workers_it_tried() {
         let list = pool(size);
         let members = PublishedList::new(Arc::clone(&list));
         let ids = ids_of(&list);
-        // Where a retry that tried `tried` lands, with no request made.
         let picked = |tried: &[WorkerId]| {
             let shown = Counted::of(&[]);
             let placement = engine.place(&retry(members.lent(), tried, &shown));
@@ -195,28 +163,14 @@ fn a_plain_retry_is_picked_off_the_workers_it_tried() {
     }
 }
 
-/// The places picked for a retry are the places its whole decision
-/// answers. Two engines hold lists of the same workers under one
-/// `passthrough` document, but that the second keeps a sample of its
-/// decisions: the first picks a plain retry's place, and the second makes
-/// each retry and decides it whole. A retry lands on the same worker under
-/// either, or is shed the same: over lists of 1, 2, 3, 8 and 64 workers,
-/// each with every worker ready and with one that is not, for a retry that
-/// tried nobody, the first worker, the first two, one in the middle, the
-/// last, all but the last and every worker.
-///
-/// Where every worker is ready the place is stated here too: the first
-/// worker that the retry did not try, and the list's first where it tried
-/// them all. That retry's pick keeps nobody, and its decision hands it a
-/// worker it tried, under either document.
+/// With all workers ready, passthrough takes the first untried worker or, if all
+/// were tried, falls back to the first worker.
 #[test]
 fn the_places_picked_for_a_retry_are_the_places_its_decision_answers() {
     let picking = shown("passthrough");
     let mut making = shown("passthrough");
     making.explain.sample = 1;
     for size in [1_usize, 2, 3, 8, 64] {
-        // Each run of the list's workers a retry tried: where it starts
-        // and how many workers it holds.
         let runs = [
             (0, 0),
             (0, 1),
@@ -235,8 +189,6 @@ fn the_places_picked_for_a_retry_are_the_places_its_decision_answers() {
                 }
                 PublishedList::new(Arc::clone(list))
             });
-            // The two lists hold workers of the same addresses, and so of
-            // the same ids.
             let ids = ids_of(&lists[0]);
             for (from, held) in runs {
                 let what = format!("{size} workers, out {out:?}, tried {held} from {from}");
@@ -260,18 +212,8 @@ fn the_places_picked_for_a_retry_are_the_places_its_decision_answers() {
     }
 }
 
-/// Under a picker that draws, a retry's pick is drawn among the workers
-/// that pass and that it did not try, as its whole decision draws it:
-/// under `random`, and under `best` where no stage orders the rows. Over
-/// lists of 3, 8 and 64 workers one of which is not ready, the retries
-/// that tried the first worker land on every other worker that is ready
-/// and on no other: picked, and made under the same document with a
-/// sample kept. A pick draws by its thread and a decision by a seed of its
-/// own: the two keep one rule and no one order.
-///
-/// Over 64 ready workers no request is made of 256 such retries: eight
-/// draws in a row land on the one worker tried once in a hundred million
-/// million retries.
+/// Like `random`, `best` draws when no stage orders the rows. With 64 ready workers,
+/// hitting the one tried worker on all eight draws is unlikely enough to expect no fallback.
 #[test]
 fn a_drawn_retry_takes_every_worker_it_did_not_try_and_no_other() {
     for pick in ["random", "best"] {
@@ -317,11 +259,6 @@ fn a_drawn_retry_takes_every_worker_it_did_not_try_and_no_other() {
     }
 }
 
-/// A profile that does not list `not-tried` keeps the workers a retry
-/// tried, and so does its retry's pick. Under `passthrough` without that
-/// filter a retry that tried the first worker of its list is picked on
-/// that worker again, with no request made. Under the same document with a
-/// sample kept the retry is made, and its decision names that worker too.
 #[test]
 fn a_profile_that_lists_no_tried_filter_keeps_the_workers_tried() {
     let mut document = shown("passthrough");
@@ -346,14 +283,8 @@ fn a_profile_that_lists_no_tried_filter_keeps_the_workers_tried() {
     }
 }
 
-/// A retry whose pick keeps nobody is decided whole in the ask that asked
-/// the pick, which is the call's first: a budget sheds no first decision.
-/// A retry that tried every worker of a list of 256 has its pick ask each
-/// of them and keep nobody, which takes longer than the one microsecond
-/// the retry states. Its whole decision stands behind the pick in that
-/// ask, with all of the budget, and hands the retry the list's first
-/// worker again. Asked as the call's second decision, it would be shed
-/// under `budget`.
+/// Scanning 256 tried workers is intended to outlast 1 µs. The fallback decision
+/// still belongs to the first ask and gets the full budget.
 #[test]
 fn a_budget_sheds_no_decision_behind_a_retrys_pick() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -370,21 +301,6 @@ fn a_budget_sheds_no_decision_behind_a_retrys_pick() {
     assert!(shown.every.get() > 0, "the retry is made");
 }
 
-/// A retry that states its route's rule is picked among the workers the
-/// rule takes. Under `passthrough`, over 4 workers, a retry that tried the
-/// first worker and whose rule takes every worker lands on the second, with
-/// no request made: the rule is asked of that worker at the pick, and of
-/// the pick once more.
-///
-/// A worker the rule refuses is passed, as one the retry tried is. A retry
-/// that tried the third worker, under a rule that takes the third and the
-/// fourth alone, lands on the fourth with no request made. The rule was
-/// asked of the first, the second and the fourth worker at the pick, and
-/// of the fourth once more: of the worker tried it was not asked.
-///
-/// Where the rule takes the worker tried alone, the pick keeps nobody: the
-/// retry is made, and its decision among the rule's workers hands it that
-/// worker again, since no other is left.
 #[test]
 fn a_retry_is_picked_among_the_workers_its_rule_takes() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -392,8 +308,6 @@ fn a_retry_is_picked_among_the_workers_its_rule_takes() {
     let members = PublishedList::new(Arc::clone(&list));
     let ids = ids_of(&list);
     let asked = Cell::new(0);
-    // Where a retry that tried `tried` lands under a rule that takes the
-    // workers at `takes`, and whether its request was made.
     let placed = |tried: &[WorkerId], takes: &[usize]| {
         asked.set(0);
         let admits = |worker: &dyn Worker| {
@@ -416,14 +330,7 @@ fn a_retry_is_picked_among_the_workers_its_rule_takes() {
     assert_eq!(placed(&ids[2..3], &[2]), (2, true), "no other is left");
 }
 
-/// A retry's pick asks its rule of as many workers as a decision names
-/// targets, and of no more. Under `passthrough`, over 8 workers, a retry
-/// tried the first. Under a rule that takes the fifth worker alone, the
-/// pick asks it of the second, the third and the fourth, which it refuses,
-/// and of the fifth: the retry lands there with no request made, and the
-/// rule was asked of its pick once more. Under a rule that takes the sixth
-/// alone, the pick's four calls are all refused and it keeps nobody: the
-/// retry is made, and the workers the rule takes are found as before.
+/// If the last allowed rule call also refuses, the whole decision takes over.
 #[test]
 fn a_retrys_pick_asks_its_rule_of_a_decisions_count_of_workers() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -453,12 +360,8 @@ fn a_retrys_pick_asks_its_rule_of_a_decisions_count_of_workers() {
     }
 }
 
-/// A rule that panics at a retry's pick reaches the retry's caller, as one
-/// that panics at a first attempt's pick does: the caller is handed the
-/// rule's own panic, by its words. The engine counts no fault of its own,
-/// the rule is asked no more, and no request is made behind the panic.
-/// Under `passthrough`, over 4 workers, a retry that tried the first
-/// worker has its rule asked of the second, where the rule panics.
+/// A route rule's panic belongs to the caller, even during a pick. Propagate it
+/// unchanged without counting an engine fault or continuing the retry.
 #[test]
 fn a_rule_that_panics_at_a_retrys_pick_reaches_its_caller() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -487,20 +390,8 @@ fn a_rule_that_panics_at_a_retrys_pick_reaches_its_caller() {
     assert_eq!(shown.every.get(), 0, "no request is made behind it");
 }
 
-/// Under the picker that picks in a list's order, a retry that states a
-/// rule is picked only where each worker it tried stands ahead of the
-/// pick: the call asks a rule that refuses the pick on of the list behind
-/// it, and that walk leaves no worker out. Under `passthrough`, over 4
-/// workers and a rule that takes them all, a retry that tried the first
-/// two lands on the third with no request made. One that tried the third
-/// would be picked at the first, ahead of the worker it tried: it is made,
-/// and its decision names the first worker. So is one that tried the first
-/// and the third, which lands on the second, and one that names a worker
-/// its list does not hold.
-///
-/// A picker that draws is asked on of no list, so its retry is picked
-/// wherever the worker it tried stands: under `random`, over 3 workers, a
-/// retry that tried the last is picked with no request made, ahead of it.
+/// If the rule changes its answer, passthrough continues without checking tried IDs.
+/// All tried IDs must precede this pick. Random draws have no such walk.
 #[test]
 fn a_ruled_retry_is_picked_in_order_behind_the_workers_it_tried() {
     let list = pool(4);
@@ -510,8 +401,6 @@ fn a_ruled_retry_is_picked_in_order_behind_the_workers_it_tried() {
     let longer = pool(5);
     let apart = [worker_id(longer[4].as_ref())];
     let admits = |_: &dyn Worker| true;
-    // Where a retry over `list`, published as `members`, that tried `tried`
-    // lands under `engine` and the rule, and whether its request was made.
     let placed = |engine: &'static InProcess,
                   members: &PublishedList,
                   list: &[Arc<dyn Worker>],
@@ -544,29 +433,13 @@ fn a_ruled_retry_is_picked_in_order_behind_the_workers_it_tried() {
     assert!(picked > 0, "no drawn retry was picked ahead of its worker");
 }
 
-/// A rule may refuse at the call's ask the worker it took at a retry's
-/// pick, and the retry is then handed no worker it tried while another
-/// can be sent to. The rule here takes every worker but the first it is
-/// asked of, which it refuses from its second call on: a retry's pick is
-/// taken at the pick and refused at the call's ask.
-///
-/// Under `passthrough` the call asks such a rule on of the list behind the
-/// pick. Over 3 workers, a retry that tried the first is picked at the
-/// second, behind the worker it tried: the rule refuses that pick at the
-/// call's ask, and the walk hands the third, with no request made. A
-/// retry that tried the second worker would be picked at the first, ahead
-/// of it, so it is made: its decision passes the first, which the rule now
-/// refuses, and the second it tried, and hands the third.
-///
-/// Under `random` the call decides again behind such a pick, off the
-/// workers tried: a retry that tried the second of 3 workers lands on the
-/// one of the other two that its rule did not refuse, by a decision.
+/// On recheck the rule may reject its first choice. A draw then needs a new decision
+/// that still avoids tried workers while a sendable alternative remains.
 #[test]
 fn a_rule_that_turns_on_a_retrys_pick_hands_it_no_worker_it_tried() {
     let list = pool(3);
     let members = PublishedList::new(Arc::clone(&list));
     let ids = ids_of(&list);
-    // The first worker the rule was asked of, and whether it refused it.
     let (first, turned) = (Cell::new(None), Cell::new(false));
     let admits = |worker: &dyn Worker| {
         let id = worker_id(worker);
@@ -577,8 +450,6 @@ fn a_rule_that_turns_on_a_retrys_pick_hands_it_no_worker_it_tried() {
         turned.set(turned.get() || refused == id);
         refused != id
     };
-    // Where a retry that tried `tried` lands under `engine` and a rule
-    // that was asked of nobody yet, and whether its request was made.
     let placed = |engine: &'static InProcess, tried: &[WorkerId]| {
         first.set(None);
         turned.set(false);
@@ -601,8 +472,7 @@ fn a_rule_that_turns_on_a_retrys_pick_hands_it_no_worker_it_tried() {
     for _ in 0..32 {
         let (at, made) = placed(drawn, &ids[1..2]);
         assert_ne!(at, 1, "the worker tried");
-        // A retry all of whose draws land on the worker it tried is made
-        // at once: its rule is asked of its decision's target alone.
+        // If all draws hit the tried worker, only the decision's target sees the rule.
         if turned.get() {
             let refused = first
                 .get()
@@ -615,15 +485,6 @@ fn a_rule_that_turns_on_a_retrys_pick_hands_it_no_worker_it_tried() {
     assert!(turns > 0, "no pick was refused at the call's ask");
 }
 
-/// The places picked for a retry under its route's rule are the places its
-/// whole decision answers there. Two engines hold lists of the same
-/// workers under one `passthrough` document, but that the second keeps a
-/// sample of its decisions and so makes each retry. Over lists of 2, 3, 8
-/// and 64 workers, under a rule that refuses the first worker, one in the
-/// middle, the first two or all but the last, a retry that tried nobody,
-/// the first worker or the last lands on the same worker under either, or
-/// is shed the same. Where the rule takes a worker the retry did not try,
-/// that is the first such worker of the list's order.
 #[test]
 fn the_places_picked_under_a_rule_are_the_places_its_decision_answers() {
     let picking = shown("passthrough");
@@ -635,11 +496,7 @@ fn the_places_picked_under_a_rule_are_the_places_its_decision_answers() {
         let members = lists
             .each_ref()
             .map(|list| PublishedList::new(Arc::clone(list)));
-        // The two lists hold workers of the same addresses, and so of the
-        // same ids.
         let ids = ids_of(&lists[0]);
-        // Each run of the list's workers a rule refuses, and each a retry
-        // tried: where it starts and how many workers it holds.
         let refused = [(0, 1), (size / 2, 1), (0, size.min(2)), (0, size - 1)];
         let tried = [(0, 0), (0, 1), (size - 1, 1)];
         for (out, wide) in refused {
@@ -667,15 +524,8 @@ fn the_places_picked_under_a_rule_are_the_places_its_decision_answers() {
     }
 }
 
-/// Under a picker that draws, a retry's pick is drawn among the workers
-/// its rule takes: a draw that lands on a worker the rule refuses is drawn
-/// again, as one that lands on a worker tried is. Under `random`, over
-/// three workers, a retry tried the first, and its rule refuses the
-/// second. Every retry lands on the third. One picked with no request made
-/// had its rule asked of each draw that landed on the second worker or the
-/// third, of four at the most, and of its pick once more. A retry whose
-/// draws keep nobody, or whose rule refused four of them, is made, and its
-/// decision names the third worker too.
+/// A refusal allows another draw until the pick runs out of draws or rule calls.
+/// Either limit leaves an unsuccessful pick to the whole decision.
 #[test]
 fn a_drawn_retry_is_drawn_among_the_workers_its_rule_takes() {
     let engine = hosted(engine_of(&shown("random")));
@@ -687,8 +537,7 @@ fn a_drawn_retry_is_drawn_among_the_workers_its_rule_takes() {
         asked.set(asked.get() + 1);
         worker_id(worker) != ids[1]
     };
-    // The retries picked with no request made, and those of them whose
-    // rule refused a draw.
+    // More than two calls on a successful pick means the rule refused a draw.
     let (mut picked, mut passed) = (0, 0);
     for _ in 0..64 {
         asked.set(0);
@@ -713,16 +562,8 @@ fn a_drawn_retry_is_drawn_among_the_workers_its_rule_takes() {
     );
 }
 
-/// A retry that states a hard demand is picked where every worker of its
-/// list meets the demand, by the list's own entry. A retry stays on the
-/// runtime its first attempt's worker registered, and a list of one
-/// runtime holds no other worker. Under `passthrough`, over 4 workers that
-/// each state one runtime, a retry that demands that runtime and tried the
-/// first worker lands on the second, with no request made.
-///
-/// Where a worker of the list states another runtime, the retry is made
-/// and decided whole, held to the workers that meet its demand: over a
-/// list whose second worker states another runtime it lands on the third.
+/// The retry stays on the first attempt's runtime. Unless the list records show all
+/// workers match, a whole decision must restrict this retry to matching workers.
 #[test]
 fn a_retry_is_picked_where_every_worker_meets_its_demand() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -751,14 +592,8 @@ fn a_retry_is_picked_where_every_worker_meets_its_demand() {
     }
 }
 
-/// Over a list where an engine holds several workers, a retry that names
-/// a worker it tried is made and decided whole: there the worker names
-/// every worker of its engine, and a pick reads no engine. Under
-/// `passthrough`, over an engine of two ranks and two workers that stand
-/// alone, a retry that tried the first rank lands past the second rank,
-/// on the first worker that stands alone, and its request is made. A
-/// retry that names nobody is picked over the same list: on its first
-/// worker, with no request made.
+/// On a ranked list, excluding a tried worker requires a whole decision because
+/// the pick cannot identify its engine's other ranks. Naming nobody avoids that check.
 #[test]
 fn a_retry_over_an_engines_ranks_is_made_and_leaves_the_engine() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -777,13 +612,8 @@ fn a_retry_over_an_engines_ranks_is_made_and_leaves_the_engine() {
     }
 }
 
-/// A host's own picker that places by itself is asked for its `pick` at a
-/// retry, as before: no word it says of itself tells that its pick over
-/// the workers a test keeps is the one its whole decision names. Under one
-/// that picks in its list's order and takes no turn, a first attempt is
-/// one pick and counts no whole decision. Each retry counts one, which is
-/// given all of the budget the retry states, and lands past the worker it
-/// tried.
+/// A host picker that can place a first attempt alone gives no guarantee that
+/// its standalone retry pick would agree with its whole decision.
 #[test]
 fn a_retry_under_a_hosts_own_picker_is_its_whole_decisions() {
     let (engine, budgets) = first_kept();
