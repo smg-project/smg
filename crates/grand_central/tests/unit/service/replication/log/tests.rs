@@ -600,14 +600,22 @@ fn a_limited_policy_and_its_replacement_count_even_if_no_sample_reached_the_log(
         log.generation(None, 3);
         assert_eq!(
             log.spending_through(),
-            replaced,
-            "a later policy owes no copy"
+            replaced.map(|_| log.head().seq),
+            "only the latest policy carries the removal's document"
         );
         log.restart(at(1, 2)).expect("a new history");
-        assert_eq!(log.spending_through(), None);
+        assert_eq!(
+            log.spending_through(),
+            Some(1),
+            "limits may stand before a cut"
+        );
         log.term_rose(3);
         log.generation(None, 1);
-        assert_eq!(log.spending_through(), (policy == Some(true)).then_some(3));
+        assert_eq!(
+            log.spending_through(),
+            Some(3),
+            "a policy after a cut counts"
+        );
     }
 }
 

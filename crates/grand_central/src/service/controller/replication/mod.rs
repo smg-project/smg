@@ -1238,7 +1238,7 @@ impl Feed {
         self.ack(behind);
     }
 
-    /// A handoff waits for each missing copy or the policy removing the limits.
+    /// A handoff waits for each missing copy or the latest policy since the limits left.
     /// Reconnects keep each installed prefix and worker writes never extend the wait.
     fn baseline(&mut self, from: u64, copies: impl Iterator<Item = u64>, installed: &[u64]) {
         let mut copies = copies.peekable();

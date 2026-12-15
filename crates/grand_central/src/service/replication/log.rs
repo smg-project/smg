@@ -111,13 +111,11 @@ struct Kept {
     /// restart's. The ring let go every number from it up to the floor's ([`Log::passed`]).
     #[cfg(feature = "controller")]
     since: u64,
-    /// Last copy or policy since limits first applied, even if removed before sampling.
-    /// The policy that removes the limits counts once; a later unlimited one does not.
+    /// Last copy or policy since limits first applied or a snapshot's cut, even if removed
+    /// before sampling. A policy after the removal counts too: only the latest one carries a
+    /// document.
     #[cfg(feature = "controller")]
     spending: Option<u64>,
-    /// Whether the latest policy has limits.
-    #[cfg(feature = "controller")]
-    limited: bool,
 }
 
 impl Kept {
@@ -129,8 +127,6 @@ impl Kept {
             since: 0,
             #[cfg(feature = "controller")]
             spending: None,
-            #[cfg(feature = "controller")]
-            limited: false,
         }
     }
 
@@ -167,14 +163,8 @@ impl Kept {
     #[cfg(feature = "controller")]
     fn record_spending(&mut self, entry: &Entry, limited: impl FnOnce(u64) -> bool) {
         let counts = match entry.event {
-            Event::RateLimits { .. } => {
-                self.limited = true;
-                true
-            }
-            Event::Generation { generation } => {
-                let before = mem::replace(&mut self.limited, limited(generation));
-                before || self.limited
-            }
+            Event::RateLimits { .. } => true,
+            Event::Generation { generation } => self.spending.is_some() || limited(generation),
             _ => false,
         };
         if counts {
@@ -193,14 +183,22 @@ impl Kept {
         self.events.push_back(entry);
     }
 
-    fn restart(&mut self, at: Position) {
+    fn start(&mut self, at: Position) {
         self.events.clear();
         self.floor = at;
         #[cfg(feature = "controller")]
         {
             self.since = at.seq;
             self.spending = None;
-            self.limited = false;
+        }
+    }
+
+    /// Limits may have stood before the cut in entries this ring never held.
+    fn restart(&mut self, at: Position) {
+        self.start(at);
+        #[cfg(feature = "controller")]
+        {
+            self.spending = Some(at.seq);
         }
     }
 }
@@ -293,7 +291,7 @@ impl Ring {
             seq: first,
             term: 0,
         };
-        self.watched.restart(at);
+        self.watched.start(at);
         self.head = at;
         self.first = at;
         self.unnamed = self.unnamed.max(first);

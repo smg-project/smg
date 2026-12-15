@@ -5,15 +5,22 @@ use super::{
 
 #[test]
 fn copies_bind_the_budget_for_the_whole_time_between_sampling_and_installation() {
-    let make = |share, seconds| {
-        Limit::new(RateLimitBy::Admission, Some(120), None, share).bursting(seconds)
+    let make = |tokens, share, seconds| {
+        Limit::new(RateLimitBy::Admission, None, Some(tokens), share).bursting(seconds)
     };
-    let full = make(1.0, 60).fixed_budget_digest();
+    let full = make(60, 1.0, 60).fixed_budget_digest();
     assert!(full.is_some());
-    for (share, seconds, same) in [(1.0, 60, true), (0.5, 60, false), (1.0, 30, false)] {
-        assert_eq!(make(share, seconds).fixed_budget_digest() == full, same);
+    for (tokens, share, seconds, same) in [
+        (60, 1.0, 60, true),
+        (60, 0.5, 60, false),
+        (60, 1.0, 30, false),
+        // The same bucket, but one request may ask up to 120 tokens of it.
+        (120, 0.5, 60, false),
+    ] {
+        let digest = make(tokens, share, seconds).fixed_budget_digest();
+        assert_eq!(digest == full, same, "{tokens} tokens at share {share}");
     }
-    let moving = make(1.0, 60).following();
+    let moving = make(60, 1.0, 60).following();
     moving.turn(1, SECOND);
     assert!(moving.fixed_budget_digest().is_none());
 }
@@ -192,24 +199,32 @@ fn a_sweep_overlapping_an_install_cannot_return_places_from_the_new_table() {
     thread::scope(|scope| {
         let first = &tenants.shards[0].0;
         let second = tenants.shards[1].0.lock();
-        scope.spawn(|| limit.sweep(MINUTE));
-        while !first.lock().counters.is_empty() {
-            thread::yield_now();
-        }
+        let sweep = scope.spawn(|| limit.sweep(MINUTE));
+        spin_until(&sweep, || first.lock().counters.is_empty());
         assert_eq!(
             tenants.held.load(Relaxed),
             0,
             "the first shard gave its place back"
         );
-        scope.spawn(|| assert!(ready.install(&limit, MINUTE)));
-        while !first.is_locked() {
-            thread::yield_now();
-        }
+        let install = scope.spawn(|| assert!(ready.install(&limit, MINUTE)));
+        spin_until(&install, || first.is_locked());
         drop(second);
     });
     let (sampled, ..) = sample(&limit, MINUTE).expect("the installed table");
     assert_eq!(sampled, keys);
     assert_eq!(tenants.held.load(Relaxed), sampled.len());
+}
+
+/// Fails, rather than spins, where `worker` ends before `done` holds.
+fn spin_until(worker: &thread::ScopedJoinHandle<'_, ()>, done: impl Fn() -> bool) {
+    loop {
+        let ended = worker.is_finished();
+        if done() {
+            return;
+        }
+        assert!(!ended, "the worker ended first");
+        thread::yield_now();
+    }
 }
 
 #[test]

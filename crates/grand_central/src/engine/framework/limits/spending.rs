@@ -2,18 +2,26 @@
 
 use std::mem;
 
-use super::{Counter, Counters, Limit, RateLimitBy, Relaxed, Slot, Tenants, SHARDS, TENANTS};
+use super::{
+    Amount, Counter, Counters, Limit, RateLimitBy, Relaxed, Slot, Tenants, SHARDS, TENANTS,
+};
 
 impl Limit {
-    /// What every build agrees on about the budget: its amounts, not the document around it.
+    /// What every build agrees on about the budget: each field of its amounts, not the document.
     pub(crate) fn fixed_budget_digest(&self) -> Option<String> {
         if self.follows() {
             return None;
         }
         let mut hash = blake3::Hasher::new();
-        for amount in &self.budget.0 {
-            for value in [&amount.whole, &amount.bucket, &amount.a_micro] {
-                hash.update(&value.get().to_be_bytes());
+        for Amount {
+            whole,
+            bucket,
+            a_micro,
+            stated,
+        } in &self.budget.0
+        {
+            for value in [whole.get(), bucket.get(), a_micro.get(), *stated] {
+                hash.update(&value.to_be_bytes());
             }
         }
         Some(format!("blake3:{}", hash.finalize()))

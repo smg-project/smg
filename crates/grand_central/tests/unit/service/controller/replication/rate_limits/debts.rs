@@ -88,12 +88,53 @@ fn a_negotiated_stream_idles_where_the_sample_of_a_limits_entry_is_gone() {
         .expect("a sample")
         .wake(at + BEAT);
     *source.samples.lock() = None;
+    let placed = feed.place;
     let step = feed.replay(at, wake, || at);
     assert!(matches!(step, Step::Idle), "{step:?}");
+    assert_eq!(feed.place, placed);
     let set = source
         .sample(leader.term, at, false, || at)
         .expect("the next sample");
     let live = batch(feed.replay(at, set.wake(at + BEAT), || at));
+    assert_eq!(
+        live.first_seq,
+        placed.seq + 1,
+        "the pending copy goes first"
+    );
     assert!(!live.events.is_empty());
     assert_eq!(copies(&live).len(), live.events.len());
+}
+
+/// The policy removing the limits, replaced before replay sends it, lands with its replacement.
+#[test]
+fn a_removal_sent_without_its_document_lands_with_the_policy_that_carries_it() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let documents = Arc::clone(source.documents.as_ref().expect("the door"));
+    let mut feed = follows_from(&source, &leader, START, true);
+    batch(feed.look(leader.at));
+    feed.ack(feed.place.seq);
+    documents
+        .apply(PLAIN.into(), Format::Yaml)
+        .expect("the limits removed");
+    let removal = leader.log.head().seq;
+    documents
+        .apply(PLAIN.replace("random", "round-robin").into(), Format::Yaml)
+        .expect("another policy with no limit");
+    feed.backlog = 1;
+    let pointer = batch(feed.look(leader.at));
+    assert_eq!((pointer.first_seq, pointer.events.len()), (removal, 1));
+    assert!(matches!(
+        &pointer.events[0].event,
+        Some(Sent::Generation(told)) if told.document.is_none()
+    ));
+    feed.ack(removal);
+    assert_eq!(
+        feed.said.load(Ordering::Relaxed),
+        removal - 1,
+        "the standby still runs the limits"
+    );
+    batch(feed.look(leader.at));
+    feed.ack(removal + 1);
+    assert_eq!(feed.said.load(Ordering::Relaxed), removal + 1);
 }
