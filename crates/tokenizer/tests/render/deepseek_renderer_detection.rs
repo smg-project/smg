@@ -779,6 +779,49 @@ DEFAULT_REASONING_EFFORT = "high""#;
             "{out}"
         );
         assert!(!render(&v4, json!({"type": "text"}), false).contains("Response Format"));
+
+        // An empty schema is a schema: DeepSeek's API writes its block, where
+        // a message's own empty `response_format` is read as none (the
+        // reference encoder's truthiness). Before, V4.1 wrote no block.
+        let empty = json!({"type": "json_schema", "json_schema": {"name": "r", "schema": {}}});
+        for (name, tokenizer) in [("V4.1", &v41), ("V4", &v4)] {
+            for system in [false, true] {
+                let out = render(tokenizer, empty.clone(), system);
+                assert!(out.contains(&block("{}")), "{name} {system}: {out}");
+            }
+        }
+
+        // A developer message beside a system message: V4 joins the two with
+        // a blank line, and puts its JSON prompt after them with another
+        // (both texts are deepseek-recipe's, character for character).
+        let mixed = [
+            json!({"role": "system", "content": "A."}),
+            json!({"role": "developer", "content": "B."}),
+            json!({"role": "user", "content": "Reply in json."}),
+        ];
+        for (format, tail) in [
+            (None, "A.\n\nB.<｜User｜>"),
+            (
+                Some(json!({"type": "json_object"})),
+                "A.\n\nB.\n\nYou are a helpful assistant designed to output JSON.\n## Response Format:\n\nReply with JSON object ONLY.<｜User｜>",
+            ),
+        ] {
+            let kwargs: HashMap<String, serde_json::Value> = format
+                .clone()
+                .map(|format| HashMap::from([("response_format".to_string(), format)]))
+                .unwrap_or_default();
+            let out = v4
+                .apply_chat_template(
+                    &mixed,
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        template_kwargs: Some(&kwargs),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(out.contains(tail), "{format:?}: {out}");
+        }
     }
 
     /// Messages reach the encoders as DeepSeek's API hands them there

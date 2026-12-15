@@ -449,6 +449,7 @@ fn render_message<'m>(
     index: usize,
     messages: &'m [Value],
     carried_tools: Option<&Option<Vec<&'m Value>>>,
+    carried_response_format: Option<&'m Value>,
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     last_user_idx: Option<usize>,
@@ -458,6 +459,9 @@ fn render_message<'m>(
     let mut turn = Turn::read(index, messages)?;
     if let Some(tools) = carried_tools {
         turn.tools.clone_from(tools);
+    }
+    if let Some(format) = carried_response_format {
+        turn.response_format = Some(format);
     }
     let mut prompt = render_prefix(&turn, thinking_mode, reasoning_effort, effort_table);
     match turn.role {
@@ -722,7 +726,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages.to_vec(), None, thinking_mode, params)
+    render_messages(messages.to_vec(), None, None, thinking_mode, params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -737,6 +741,7 @@ pub fn encode_messages(
 pub(crate) fn render_messages(
     mut messages: Vec<Value>,
     request_tools: Option<&[Value]>,
+    request_response_format: Option<&Value>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
@@ -747,9 +752,14 @@ pub(crate) fn render_messages(
     // or moves a system turn while tools are defined, and a turn that reads
     // as a system turn only once its marks (in a key or a value) are stripped
     // stands ahead of it.
+    // The request's response format rides on the same message, after the
+    // tools, as DeepSeek's API writes it: any JSON schema, an empty one
+    // included, where a message's own `response_format` is read by its
+    // truthiness as the reference encoder reads it.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
+    let carries = request_tools.is_some() || request_response_format.is_some();
     let mut carrier_rank = 0;
-    if request_tools.is_some() {
+    if carries {
         match messages.iter().position(|m| text(m, "role") == "system") {
             Some(index) => {
                 carrier_rank = marks::without_marks(&messages[..index])
@@ -784,7 +794,7 @@ pub(crate) fn render_messages(
         let last_user_idx = find_last_turn_index(&full_messages);
         full_messages = drop_thinking_messages(full_messages, last_user_idx, KEPT_ROLES);
     }
-    let carrier = request_tools.as_ref().and_then(|_| {
+    let carrier = carries.then_some(()).and_then(|()| {
         full_messages
             .iter()
             .enumerate()
@@ -802,6 +812,7 @@ pub(crate) fn render_messages(
             idx,
             &full_messages,
             (carrier == Some(idx)).then_some(&carried_tools),
+            request_response_format.filter(|_| carrier == Some(idx)),
             thinking_mode,
             effective_drop_thinking,
             last_user_idx,
@@ -1291,6 +1302,7 @@ mod tests {
             0,
             &msgs,
             None,
+            None,
             ThinkingMode::Chat,
             true,
             find_last_turn_index(&msgs),
@@ -1621,7 +1633,7 @@ mod tests {
     }
 
     fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
-        render_messages(messages, tools, ThinkingMode::Chat, &params(None)).unwrap()
+        render_messages(messages, tools, None, ThinkingMode::Chat, &params(None)).unwrap()
     }
 
     fn weather_tools() -> Vec<Value> {

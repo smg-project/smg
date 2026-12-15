@@ -4999,22 +4999,18 @@ fn apply_deepseek_v41(
     // stand, and it renders them on that first system message.
     let mut msgs: Vec<serde_json::Value> = messages.to_vec();
     normalize_v41_messages(&mut msgs);
-    if let Some(format) = deepseek_api_response_format(params) {
-        let schema = match format {
-            DeepseekResponseFormat::JsonObject => serde_json::json!({"type": "json_object"}),
-            DeepseekResponseFormat::JsonSchema(schema) => schema.clone(),
-        };
-        if msgs
+    let request_response_format = deepseek_api_response_format(params).map(|format| match format {
+        DeepseekResponseFormat::JsonObject => serde_json::json!({"type": "json_object"}),
+        DeepseekResponseFormat::JsonSchema(schema) => schema.clone(),
+    });
+    if request_response_format.is_some()
+        && msgs
             .first()
             .and_then(|m| m.get("role"))
             .and_then(serde_json::Value::as_str)
             != Some("system")
-        {
-            msgs.insert(0, serde_json::json!({ "role": "system", "content": "" }));
-        }
-        if let Some(first) = msgs[0].as_object_mut() {
-            first.insert("response_format".into(), schema);
-        }
+    {
+        msgs.insert(0, serde_json::json!({ "role": "system", "content": "" }));
     }
 
     let effort_kwarg = params
@@ -5080,8 +5076,14 @@ fn apply_deepseek_v41(
         reasoning_effort,
         effort_table,
     };
-    deepseek_v41::render_messages(msgs, params.tools, thinking_mode, &encode_params)
-        .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
+    deepseek_v41::render_messages(
+        msgs,
+        params.tools,
+        request_response_format.as_ref(),
+        thinking_mode,
+        &encode_params,
+    )
+    .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }
 
 #[cfg(test)]
