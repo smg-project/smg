@@ -4,6 +4,7 @@
 //! the decider may apply a release as it finishes work, or the next read may.
 
 use super::*;
+use crate::tracking::lease::Dispatch;
 
 /// A gateway can stall past renewal, so the fence must still show the decision's term at send.
 #[tokio::test]
@@ -108,6 +109,49 @@ async fn an_answer_queued_before_its_request_is_asked_again_leaves_with_the_ende
     assert_eq!((first.request_id.as_slice(), lease.id), (&[1][..], id(1)));
     assert!(store.get(gateway, LeaseId(id(1))).is_none());
     assert_eq!(store.live(gateway), 3);
+}
+
+/// A gateway reads its answer, reports the dispatch and ends the stream. Asking again then ends no lease.
+#[tokio::test]
+async fn a_request_asked_again_after_its_dispatch_keeps_its_lease() {
+    let (step, at_read, release) = hold();
+    let bed = bed_with((1, 8), None, [step]).await;
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let later = bed.store.apply(hearing(&heard, 2));
+    later.expect("a later generation");
+    let _seat = bed.welcomed(NAME, 1);
+    let (_frames, mut stream) = two_queued(&bed, at_read, &release).await;
+    let gateway = told(NAME).gateway();
+    let id = |count: u64| 1 << 32 | count;
+    let first = match timeout(PATIENCE, stream.next()).await {
+        Ok(Some(Ok(answer))) => answer,
+        other => panic!("an answer within the case's patience: {other:?}"),
+    };
+    assert_eq!(first.request_id.as_slice(), &[1][..]);
+    let sent = LeaseId(lease_of(&first).id);
+    let store: &MemoryStore = bed.store.as_ref();
+    assert!(store.dispatched(gateway, sent, Dispatch::default(), bed.now()));
+    drop(stream);
+    let mut repeat = frame(1, 1);
+    repeat.again = true;
+    let (sender, mut answers) = mpsc::channel(1);
+    let job = Job {
+        request: Checked::new(repeat).expect("a frame the record holds"),
+        gateway,
+        received: bed.now(),
+        answers: sender,
+    };
+    assert!(bed.shared.deciders.submit(job).is_none());
+    let anew = timeout(PATIENCE, answers.recv()).await;
+    let leased = matches!(anew, Ok(Some(Decided::Decision { lease: Some(_), .. })));
+    assert!(leased, "{anew:?}");
+    // Only the unread lease of request 2 ends: the engine hears nothing of the dispatched one.
+    let abandoned = (id(2), Some(ReleaseReason::Abandoned));
+    assert_eq!(heard.lock()[3..], [abandoned, (id(4), None)]);
+    assert!(store.get(gateway, sent).is_some());
+    assert_eq!(store.live(gateway), 3);
+    let again = [0, 1].map(|ended| bed.count(DecideCounter::AskedAgain(ended)));
+    assert_eq!(again, [1, 0]);
 }
 
 /// On drop the engine must hear of each unread lease's abandonment exactly once.

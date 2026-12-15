@@ -70,7 +70,6 @@ use crate::{
     tracking::lease::{LeaseId, ReleaseReason, DISPATCH_TTL},
 };
 
-mod dropped_answers;
 mod leases;
 mod tickets;
 mod wakes;
