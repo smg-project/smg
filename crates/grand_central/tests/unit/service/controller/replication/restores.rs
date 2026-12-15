@@ -985,3 +985,89 @@ fn a_frame_the_fence_drops_after_its_build_is_followed_by_the_word_to_resync() {
     }
     assert!(owed.is_some());
 }
+
+/// A heartbeat the fence drops moves nothing: the reopened stream sends no word.
+#[test]
+fn a_heartbeat_the_fence_drops_is_not_followed_by_the_word_to_resync() {
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    let _first = source
+        .sample(leader.term, leader.at, true, || leader.at)
+        .expect("the first set");
+    let late = source.fence.turns_at(leader.at).expect("the lease") + Duration::from_micros(1);
+    let mut owed = None;
+    source.names(leader.term, STANDBY.to_owned(), |answer| {
+        owed = Some(answer);
+    });
+    let beat = leader.at + BEAT;
+    let calls = Cell::new(0);
+    let counting = || {
+        calls.set(calls.get() + 1);
+        beat
+    };
+    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
+    assert!(matches!(feed.look(leader.at), Step::Batch(_)));
+    match feed.look_with(counting) {
+        Step::Batch(sent) => assert!(sent.events.is_empty() && !sent.resync_required),
+        other => panic!("the heartbeat, not {other:?}"),
+    }
+    let last = calls.replace(0);
+    let closing = || {
+        calls.set(calls.get() + 1);
+        if calls.get() < last {
+            beat
+        } else {
+            late
+        }
+    };
+    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
+    assert!(matches!(feed.look(leader.at), Step::Batch(_)));
+    assert!(matches!(feed.look_with(closing), Step::Idle));
+    // The renewal reopens the fence under the same term.
+    assert!(matches!(feed.look(beat), Step::Idle));
+    assert!(owed.is_some());
+}
+
+/// A cut that ends in a lapse is owed again where the fence reopens, at every point of its look.
+#[test]
+fn a_cut_the_fence_ends_is_still_owed_where_it_reopens() {
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    let _first = source
+        .sample(leader.term, leader.at, true, || leader.at)
+        .expect("the first set");
+    let late = source.fence.turns_at(leader.at).expect("the lease") + Duration::from_micros(1);
+    let mut owed = None;
+    source.names(leader.term, STANDBY.to_owned(), |answer| {
+        owed = Some(answer);
+    });
+    let calls = Cell::new(0);
+    let counting = || {
+        calls.set(calls.get() + 1);
+        leader.at
+    };
+    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
+    feed.restore = Restore::Cut(Why::Dropped);
+    assert!(matches!(feed.look_with(counting), Step::Batch(_)));
+    let last = calls.get();
+    for lapses_at in 1..=last {
+        calls.set(0);
+        let lapsing = || {
+            calls.set(calls.get() + 1);
+            if calls.get() < lapses_at {
+                leader.at
+            } else {
+                late
+            }
+        };
+        let mut feed = rate_limits::follows_from(&source, &leader, START, true);
+        feed.restore = Restore::Cut(Why::Dropped);
+        if matches!(feed.look_with(lapsing), Step::Idle) {
+            assert!(
+                !matches!(feed.restore, Restore::No),
+                "the cut is lost when the fence closes at clock call {lapses_at}"
+            );
+        }
+    }
+    assert!(owed.is_some());
+}

@@ -1434,7 +1434,12 @@ impl Feed {
                 self.room = Some(freed);
                 self.idle_until(self.beat + BEAT)
             }
-            Err(status) => Step::Close(status),
+            // The cut stays owed: a stream that idles through a lapse sends it
+            // where the fence reopens.
+            Err(status) => {
+                self.restore = Restore::Cut(why);
+                Step::Close(status)
+            }
         }
     }
 
@@ -1496,7 +1501,10 @@ impl Feed {
                         "replication frame exceeds 4 MiB",
                     ));
                 }
-                self.left(clock(), true).unwrap_or(Step::Batch(batch))
+                // A heartbeat moves nothing, so dropping it owes no word.
+                let moved =
+                    !batch.events.is_empty() || batch.resync_required || batch.snapshot.is_some();
+                self.left(clock(), moved).unwrap_or(Step::Batch(batch))
             }
             Step::Close(status) => self.left(clock(), false).unwrap_or(Step::Close(status)),
             Step::Idle => Step::Idle,
@@ -1504,7 +1512,8 @@ impl Feed {
     }
 
     /// The leave's step where this replica no longer leads the feed's term. A `built` frame
-    /// moved the place it is dropped with: the stream re-syncs where the fence reopens.
+    /// moved state (events, the word or a part) and is dropped with it: the stream re-syncs
+    /// where the fence reopens.
     fn left(&mut self, now: Instant, built: bool) -> Option<Step> {
         if self.source.fence.leader_term(now) == Some(self.term) {
             return None;
