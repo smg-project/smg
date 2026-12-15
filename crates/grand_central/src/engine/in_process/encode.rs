@@ -421,9 +421,12 @@ impl EncodeLists<'_> {
     ///   due is said as skipped, as beside a pair that was shed.
     /// - `stepped` steps a request sized by its prefills' column ([`PairStep`]): a step that
     ///   answers is the decision, with no encoder placed. Every other request hands [`NoStep`].
+    /// - `late`, the request as the engine's own call made it, reads no worker verdict where its
+    ///   controller passed it ([`Made::passed`]). It states no hint, places or mask of its own,
+    ///   so none is left to its pair.
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's inputs, the encode side's, the admission's step and the decision's room"
+        reason = "a pair's inputs, the encode side's, the call's request, the admission's step and the decision's room"
     )]
     fn decide_over<'p, const TREES: bool>(
         &self,
@@ -455,8 +458,7 @@ impl EncodeLists<'_> {
         let demanded = !request.constraints.demands.is_none();
         if left_to_its_pair(&request.constraints) {
             placed.clear();
-            let sides = (prefill, decode);
-            pair.decide_over(engine, sides, loads, now, request, late, None, into);
+            pair.decide_over(engine, (prefill, decode), loads, now, request, None, into);
             return;
         }
         // Each side reads the count of the key's requests under the name its session is

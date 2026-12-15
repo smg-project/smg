@@ -925,8 +925,7 @@ impl<'a> PairLists<'a> {
         // The decision's room is this entry's own, which answers it as a
         // value.
         let mut decision = undecided();
-        let room = &mut decision;
-        self.decide_over(engine, sides, loads, now, request, None, held, room);
+        self.decide_over(engine, sides, loads, now, request, held, &mut decision);
         debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
         decision
     }
@@ -945,7 +944,6 @@ impl<'a> PairLists<'a> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         request: &mut Request<'_>,
-        late: Option<&Made<'_, '_>>,
         held: Option<&Target>,
         room: &mut Decision,
     ) {
@@ -955,7 +953,7 @@ impl<'a> PairLists<'a> {
         if held.is_none() {
             let (facts, lists) = (&request.facts, [sides.0, sides.1]);
             if let Some(sized) = hold::pair_inside(engine, facts, lists, None, loads, now) {
-                self.decide_sizing_over(engine, sides, loads, now, request, late, sized, room);
+                self.decide_sizing_over(engine, sides, loads, now, request, sized, room);
                 return;
             }
         }
@@ -987,7 +985,7 @@ impl<'a> PairLists<'a> {
             counted,
             None,
             false,
-            late,
+            None,
             NoStep,
             room,
         );
@@ -1023,7 +1021,6 @@ impl<'a> PairLists<'a> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         request: &mut Request<'_>,
-        late: Option<&Made<'_, '_>>,
         load_limits: &Arc<LoadLimits>,
         room: &mut Decision,
     ) {
@@ -1056,7 +1053,7 @@ impl<'a> PairLists<'a> {
             SessionCountedUnder::default,
             None,
             false,
-            late,
+            None,
             stepped,
             room,
         );
@@ -1120,6 +1117,9 @@ impl<'a> PairLists<'a> {
     /// `decided`: a call that reads another key than that decision read
     /// takes the request off no count of the key.
     ///
+    /// `late` is the request as the engine's own call made it: one its
+    /// controller passed reads no worker verdict ([`Made::passed`]).
+    ///
     /// The decision is written into `room`, which the caller lends, and
     /// each road here writes it once. Answered as a value, a pair's
     /// decision was copied out of the columns' road and twice out of the
@@ -1129,7 +1129,7 @@ impl<'a> PairLists<'a> {
     /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word and its own room"
+        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word, its call's request and its own room"
     )]
     fn decide_sides<'p, 'h, const TREES: bool>(
         &self,
@@ -2820,12 +2820,12 @@ pub(super) fn judge_first(
 /// side's shadow said beside it, and a decode decided again what its
 /// decode side's said, for the caller to count. A request declined for
 /// its wires has no shadow: no profile decided it. `unread` is the word
-/// of the decision's trace, and `room` is where the decision is written
-/// ([`PairLists::decide_sides`]).
+/// of the decision's trace, `late` the call's request, and `room` is where
+/// the decision is written ([`PairLists::decide_sides`]).
 #[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word and its own room"
+    reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word, its call's request and its own room"
 )]
 fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
@@ -3042,11 +3042,10 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// `unread` says that nobody reads the best rows of the decision's trace
 /// ([`PairLists::decide_sides`]): the engine's own call says it of a first
 /// decision it keeps behind a placement. `late` is the request as that
-/// call made it, for an admission's two roads alone: each reads off it
-/// whether the decision is its call's first ask, and the hold the ticket
-/// the pair's host hands back. The decision is handed the word and not
-/// the request: handed the request, it kept one register more through the
-/// placing call, 1 to 7 instructions a decision, counted with Callgrind.
+/// call made it. An admission's two roads read off it whether the decision
+/// is its call's first ask, and the hold the ticket the pair's host hands
+/// back. The sides' decision reads no worker verdict where the request's
+/// controller passed it ([`Made::passed`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its call's request and its answer's room"
@@ -3263,7 +3262,7 @@ pub(super) fn decided_again<'p, 'h>(
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its shadows' word and its answer's room"
+    reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its call's request, its shadows' word and its answer's room"
 )]
 fn decided_beside<'p, 'h>(
     own: Loaded<'_, '_>,
