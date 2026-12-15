@@ -384,7 +384,7 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
     drop((first, first_wait, again));
 }
 
-/// The upper queue's four-ticket limit also caps both queues together.
+/// For arrivals, the upper queue limit is four. The original queue size caps the total at four.
 fn engine_over(under: &Value) -> &'static InProcess {
     let document = holding(stock("round_robin"), 1, one_per_worker(), 4);
     let queues = json!([

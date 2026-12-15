@@ -889,8 +889,8 @@ fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     first.sent(Side::Prefill);
     assert_eq!(held(engine), (vec![1.0, 1.0], 0), "the prefill is a send");
 
-    // Three more pairs exhaust this host's half of each prefill. The next decode still counts
-    // at issue, but its prefill books nothing before send.
+    // Three more pairs exhaust this host's half of each prefill. The next pair gets `WouldHold`,
+    // so its prefill books nothing before send. Its decode still counts at issue.
     let fitted: Vec<_> = (0..3).map(|_| place()).collect();
     assert_eq!(held(engine), (vec![4.0, 4.0], 3));
     assert_eq!(stood(engine).0, [[2.0, 2.0], [2.0, 2.0]]);
