@@ -177,6 +177,7 @@ impl WorkerCapacity {
         // Initial compute: synchronous over the current registry state,
         // so callers see a valid `current()` immediately after spawn.
         let workers = healthy_workers(&registry);
+        let mut moves = window_moves(&workers);
         let (initial_capacity, initial_source) = recompute(&settings, &workers);
 
         let (watch_tx, _initial_rx) = watch::channel(initial_capacity);
@@ -210,6 +211,7 @@ impl WorkerCapacity {
                     weak_registry.clone(),
                     task_settings.clone(),
                     &mut events,
+                    &mut moves,
                     resync,
                 ))
                 .catch_unwind()
@@ -238,6 +240,24 @@ impl WorkerCapacity {
     }
 }
 
+/// The moves of the windows `workers` hold, subscribed before the windows are
+/// read, so a move made after that read is still told.
+fn window_moves(workers: &[Arc<dyn Worker>]) -> Vec<watch::Receiver<u16>> {
+    workers
+        .iter()
+        .filter_map(|worker| worker.running_window_moves())
+        .collect()
+}
+
+/// Resolves once a window in `moves` moves, or its worker is gone.
+async fn window_moved(moves: &mut [watch::Receiver<u16>]) {
+    if moves.is_empty() {
+        return std::future::pending().await;
+    }
+    let told = moves.iter_mut().map(|moves| Box::pin(moves.changed()));
+    let _ = futures::future::select_all(told).await;
+}
+
 /// Filter the registry to healthy workers only. Allocates a Vec so we
 /// don't hold the registry's internal locks while iterating.
 fn healthy_workers<G: Generation>(registry: &WorkerRegistry<G>) -> Vec<Arc<dyn Worker>> {
@@ -253,6 +273,7 @@ async fn run_event_loop<G: Generation>(
     registry: Weak<WorkerRegistry<G>>,
     settings: CapacityTrackerSettings,
     events: &mut broadcast::Receiver<WorkerEvent>,
+    moves: &mut Vec<watch::Receiver<u16>>,
     resync: bool,
 ) {
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -265,10 +286,15 @@ async fn run_event_loop<G: Generation>(
     let mut wait_for_event = !resync;
     loop {
         if wait_for_event {
-            // Wait for a mutation before taking another snapshot. The initial
-            // value was already computed synchronously by `spawn`.
-            match events.recv().await {
-                Ok(_event) => {}
+            // Wait for a mutation or a window a load record moved before
+            // taking another snapshot. The initial value was already computed
+            // synchronously by `spawn`.
+            let received = tokio::select! {
+                received = events.recv() => received.map(|_event| ()),
+                () = window_moved(moves) => Ok(()),
+            };
+            match received {
+                Ok(()) => {}
                 Err(RecvError::Lagged(n)) => {
                     tracing::warn!(
                         skipped = n,
@@ -325,6 +351,7 @@ async fn run_event_loop<G: Generation>(
         );
 
         let workers = healthy_workers(&r);
+        *moves = window_moves(&workers);
         #[cfg(test)]
         t.recompute_count.fetch_add(1, Ordering::Relaxed);
         let (new_capacity, new_source) = recompute(&settings, &workers);
@@ -587,7 +614,43 @@ mod tests {
 
     use tokio::time::timeout;
 
-    use crate::{test_support::WorkerRegistry, worker::WorkerStatus};
+    use crate::{
+        load::state::{LoadOutcome, LoadState},
+        test_support::{ready_worker, WorkerRegistry},
+        worker::WorkerStatus,
+    };
+
+    #[tokio::test]
+    async fn test_event_task_recomputes_when_a_record_moves_a_window() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = ready_worker("http://w1:8000", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let settings = CapacityTrackerSettings {
+            slots_per_worker: 64,
+            ..Default::default()
+        };
+        let tracker = WorkerCapacity::spawn(Arc::clone(&registry), settings);
+        assert_eq!(tracker.source(), CapacitySource::Mixed);
+        let mut rx = tracker.watch();
+        let state = LoadState::new(Arc::clone(&registry));
+
+        for window in [32, 16] {
+            let record = WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    max_running_requests: window,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let report = LoadOutcome::report(Arc::new(record));
+            let _ = state.publish(vec![(Arc::clone(&worker), report)]);
+            let told = timeout(Duration::from_secs(2), rx.changed()).await;
+            assert!(told.is_ok(), "no recompute after a record stated {window}");
+            assert_eq!(i32::from(*rx.borrow_and_update()), window);
+        }
+        assert_eq!(tracker.source(), CapacitySource::WorkerReported);
+    }
 
     #[tokio::test]
     async fn test_event_task_recomputes_on_registered() {

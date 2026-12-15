@@ -56,7 +56,10 @@ use std::{
 
 use axum::response::Response;
 use smg_worker::identity::basic::{Worker, WorkerType};
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
 use tracing::{debug, warn};
 
 use crate::{observability::metrics::Metrics, routers::common::overload};
@@ -396,6 +399,8 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
     if !matches!(worker.worker_type(), WorkerType::Decode) {
         return;
     }
+    // Subscribed before the read, so a move made after it is still published.
+    let moves = worker.running_window_moves();
     let window = admission_window(worker);
     Metrics::set_pd_admission_window(worker.url(), window);
     match window {
@@ -413,6 +418,25 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
              runs at once queues at the engine, not at the gateway"
         ),
     }
+    if let Some(moves) = moves.filter(|_| !PD_ADMISSION_DISABLED.load(Ordering::Relaxed)) {
+        publish_window_moves(worker.url(), moves);
+    }
+}
+
+/// Publish each window a load record moves the worker at `url` to, as the
+/// gate reads it, until the worker is gone.
+fn publish_window_moves(url: &str, mut moves: watch::Receiver<u16>) {
+    let url = url.to_owned();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ends when the worker, which holds the sender, is dropped"
+    )]
+    tokio::spawn(async move {
+        while moves.changed().await.is_ok() {
+            let window = *moves.borrow_and_update();
+            Metrics::set_pd_admission_window(&url, Some(window));
+        }
+    });
 }
 
 #[cfg(test)]

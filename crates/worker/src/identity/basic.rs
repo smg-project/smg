@@ -12,7 +12,7 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use tokio::{
-    sync::{mpsc, Notify, OnceCell},
+    sync::{mpsc, watch, Notify, OnceCell},
     task::AbortHandle,
     time,
 };
@@ -451,6 +451,12 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// [`Self::max_running_requests`]. No-op for implementations that keep
     /// none.
     fn record_running_window(&self, _load: &WorkerLoadResponse) {}
+
+    /// Told of each move a load record makes to [`Self::max_running_requests`],
+    /// which no registry event says. `None` when no record can move it.
+    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+        None
+    }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST
     /// relay). Reads the `realtime` label (`"true"`) populated via
@@ -1891,6 +1897,11 @@ impl Worker for BasicWorker {
 
     fn record_running_window(&self, load: &WorkerLoadResponse) {
         self.reported_window.record(load);
+    }
+
+    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+        let labelled = self.metadata.running_window.is_some();
+        (!labelled).then(|| self.reported_window.moves())
     }
 
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {

@@ -7,6 +7,8 @@ use std::{
     sync::atomic::{AtomicU16, Ordering},
 };
 
+use tokio::sync::watch;
+
 use crate::worker::WorkerLoadResponse;
 
 /// The labels that name a worker's running window, the two spellings engines
@@ -37,20 +39,47 @@ pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<
 
 /// The running window a worker's newest complete load record states. Each
 /// worker holds its own: a replacement at the same URL starts with none.
-#[derive(Debug, Default)]
-pub(crate) struct ReportedWindow(AtomicU16);
+///
+/// A record moves the window with no registry event, so each move is also
+/// sent on a watch for whoever derived a value from the window before it.
+/// Requests read the atomic, which takes no lock.
+#[derive(Debug)]
+pub(crate) struct ReportedWindow {
+    window: AtomicU16,
+    moves: watch::Sender<u16>,
+}
 
 impl ReportedWindow {
+    fn new(window: u16) -> Self {
+        Self {
+            window: AtomicU16::new(window),
+            moves: watch::Sender::new(window),
+        }
+    }
+
     pub(crate) fn get(&self) -> Option<u16> {
-        NonZeroU16::new(self.0.load(Ordering::Relaxed)).map(NonZeroU16::get)
+        NonZeroU16::new(self.window.load(Ordering::Relaxed)).map(NonZeroU16::get)
     }
 
     /// Keep the window `load` states; a record that states none leaves the
     /// window kept before.
     pub(crate) fn record(&self, load: &WorkerLoadResponse) {
         if let Some(window) = stated_window(load) {
-            self.0.store(window, Ordering::Relaxed);
+            if self.window.swap(window, Ordering::Relaxed) != window {
+                self.moves.send_replace(window);
+            }
         }
+    }
+
+    /// A receiver told of each later move, with the window it moved to.
+    pub(crate) fn moves(&self) -> watch::Receiver<u16> {
+        self.moves.subscribe()
+    }
+}
+
+impl Default for ReportedWindow {
+    fn default() -> Self {
+        Self::new(0)
     }
 }
 
@@ -71,7 +100,7 @@ fn stated_window(load: &WorkerLoadResponse) -> Option<u16> {
 
 impl Clone for ReportedWindow {
     fn clone(&self) -> Self {
-        Self(AtomicU16::new(self.0.load(Ordering::Relaxed)))
+        Self::new(self.window.load(Ordering::Relaxed))
     }
 }
 
@@ -117,6 +146,26 @@ mod tests {
                 stated_window(&record(windows, ranks)),
                 stated,
                 "{windows:?} of {ranks} ranks"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_record_that_moves_the_window_tells_its_receivers() {
+        let window = ReportedWindow::default();
+        let mut moves = window.moves();
+        for (windows, moved) in [
+            (&[4, 4][..], Some(8)),
+            (&[4, 4][..], None),
+            (&[4, 0][..], None),
+            (&[2, 2][..], Some(4)),
+        ] {
+            window.record(&record(windows, 2));
+            let told = moves.has_changed().expect("the window is alive");
+            assert_eq!(
+                told.then(|| *moves.borrow_and_update()),
+                moved,
+                "{windows:?}"
             );
         }
     }

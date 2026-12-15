@@ -505,8 +505,8 @@ async fn a_zero_wait_sheds_without_sleeping() {
 
 /// A decode worker that reports no window is announced once, as a WARN,
 /// with the gauge at zero; one that reports a window publishes it.
-#[test]
-fn an_unreported_window_is_announced_and_published_as_zero() {
+#[tokio::test]
+async fn an_unreported_window_is_announced_and_published_as_zero() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
     use crate::observability::metrics::test_support::render_with_recorder;
@@ -543,6 +543,31 @@ fn an_unreported_window_is_announced_and_published_as_zero() {
             .unwrap_or_else(|| panic!("no window gauge for {worker}:\n{rendered}"));
         assert!(line.ends_with(value), "{line}");
     }
+}
+
+/// A load record that states the window of a decode worker without a label
+/// moves its gauge from zero to that window.
+#[test]
+fn a_window_a_record_states_moves_the_gauge() {
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let decode = decode_worker("grpc://127.0.0.1:9910", None);
+    let rendered = render_with_recorder(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            announce_decode_window(decode.as_ref());
+            decode.record_running_window(&stating(8));
+            // The publisher, woken by the move, runs before this test resumes.
+            tokio::task::yield_now().await;
+        });
+    });
+    let line = rendered
+        .lines()
+        .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9910\""))
+        .unwrap_or_else(|| panic!("no window gauge:\n{rendered}"));
+    assert!(line.ends_with(" 8"), "{line}");
 }
 
 /// Only decode workers carry the gate's window; a prefill worker without
