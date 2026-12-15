@@ -16,30 +16,17 @@ admissions.{}.scheduler.queues[].preemptible = before_first_byte
 admissions.{}.scheduler.queues[].preemptible = never
 admissions.{}.scheduler.queues[].reserved_share
 admissions.{}.scheduler.size
-admissions.{}.share
 admissions.{}.share = auto
 bindings[].canary.profile.{decode}
 bindings[].canary.profile.{encode}
 bindings[].canary.profile.{prefill}
-bindings[].canary.tenants
-bindings[].match.prompt_tokens.max
-bindings[].match.uncached_tokens
-bindings[].match.uncached_tokens.max
-bindings[].match.uncached_tokens.min
-bindings[].overload.enabled
-bindings[].override
-bindings[].override = allowed
-bindings[].override = locked
-bindings[].plan
 bindings[].plan = epd
 bindings[].plan = pd-pair
-bindings[].plan = single
 bindings[].profile.{decode}
 bindings[].profile.{encode}
 bindings[].profile.{prefill}
 explain
 explain.sample
-generation
 index
 index.{}.kind
 index.{}.kind = hash
@@ -60,7 +47,6 @@ plugins
 plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
-profiles.{}.filter[] = has-capacity
 profiles.{}.filter[] = has-room
 profiles.{}.filter[].has-room
 profiles.{}.filter[].has-room.capacity_per_worker
@@ -131,7 +117,6 @@ profiles.{}.score[].prefix-affinity.spill.rel
 profiles.{}.score[].prefix-affinity.spill.uncached_credit
 profiles.{}.score[].prefix-affinity.temperature
 profiles.{}.score[].prefix-affinity.threshold
-profiles.{}.score[].resident-work.weight
 profiles.{}.score[].session-affinity
 profiles.{}.score[].session-affinity.weight
 profiles.{}.score[].warmup-slice.blocks
@@ -140,21 +125,17 @@ profiles.{}.score[].warmup-slice.miss_share
 profiles.{}.score[].warmup-slice.secs
 profiles.{}.score[].warmup-slice.share
 profiles.{}.score[].warmup-slice.thin_ratio
-profiles.{}.sent_ttl_ms
 sessions.{}.rule_placed
 sessions.{}.rule_placed = told
 sessions.{}.rule_placed = untold
 sessions.{}.sides
 sessions.{}.sides[] = decode
 sessions.{}.sides[] = prefill
-signals
 signals.{}.across_ranks
 signals.{}.across_ranks = max
 signals.{}.across_ranks = mean
 signals.{}.across_ranks = min
 signals.{}.across_ranks = sum
-signals.{}.max_age_ms
-signals.{}.unit
 view.block_size
 view.boundaries
 view.engines
