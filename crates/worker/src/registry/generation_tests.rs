@@ -6,12 +6,26 @@
 //! membership change.
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
+    fmt,
     sync::Weak,
 };
 
+use async_trait::async_trait;
+
 use super::*;
-use crate::test_support::ready_worker;
+use crate::{
+    connection::engine::EngineConnection,
+    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    identity::{
+        basic::{ConnectionMode, WorkerMetadata},
+        error::WorkerResult,
+    },
+    runtime::WorkerRuntime,
+    test_support::ready_worker,
+    worker::{WorkerStatus, WorkerType},
+};
 
 /// The registry and the model a case watches.
 type Watched = (Weak<WorkerRegistry<Counted>>, &'static str);
@@ -338,27 +352,149 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
 /// build that holds it reads one list for its count and its value.
 #[test]
 fn a_refresh_writes_the_cards_under_the_publication_lock() {
-    use std::thread;
-
     use crate::test_support::Members;
 
-    let registry = WorkerRegistry::<Members>::new();
-    let worker = ready_worker("http://a:8000", "m");
-    registry.register(Arc::clone(&worker)).expect("registered");
-    let before = worker.models();
-    let unchanged = thread::scope(|threads| {
-        let publication = registry.global_routing_update.lock();
-        let refresh = threads.spawn(|| registry.refresh_models(&worker, vec![ModelCard::new("n")]));
-        // The refresh holds the overload edge while it waits for the lock.
-        while registry.overload_transitions.try_lock().is_some() && worker.models() == before {
-            thread::yield_now();
-        }
-        let unchanged = worker.models() == before;
-        drop(publication);
-        assert!(refresh.join().expect("the refresh ends"));
-        unchanged
+    let registry = Box::leak(Box::new(WorkerRegistry::<Members>::new()));
+    let watched = Arc::new(WritesCards {
+        inner: ready_worker("http://a:8000", "m"),
+        registry,
+        written_under_lock: parking_lot::Mutex::new(None),
     });
-    assert!(unchanged);
+    let worker = Arc::clone(&watched) as Arc<dyn Worker>;
+    registry.register(Arc::clone(&worker)).expect("registered");
+
+    assert!(registry.refresh_models(&worker, vec![ModelCard::new("n")]));
+    assert_eq!(*watched.written_under_lock.lock(), Some(true));
+}
+
+/// A worker that records whether its registry's publication lock was held
+/// at its last card write.
+struct WritesCards {
+    inner: Arc<dyn Worker>,
+    registry: &'static WorkerRegistry<crate::test_support::Members>,
+    written_under_lock: parking_lot::Mutex<Option<bool>>,
+}
+
+impl fmt::Debug for WritesCards {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.inner, f)
+    }
+}
+
+#[async_trait]
+impl Worker for WritesCards {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.inner.routing_key_inflight(routing_key)
+    }
+
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.inner.increment_routing_key_load(routing_key);
+    }
+
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.inner.decrement_routing_key_load(routing_key);
+    }
+
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+
+    fn metadata(&self) -> &WorkerMetadata {
+        self.inner.metadata()
+    }
+
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+
+    fn models(&self) -> Vec<ModelCard> {
+        self.inner.models()
+    }
+
+    fn set_models(&self, models: Vec<ModelCard>) {
+        *self.written_under_lock.lock() = Some(self.registry.global_routing_update.is_locked());
+        self.inner.set_models(models);
+    }
 }
 
 #[test]

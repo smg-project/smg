@@ -3771,8 +3771,9 @@ impl Router {
     ///
     /// `None` where the fleet it reads shows several models: untagged
     /// workers beside a model make two. A fleet of untagged workers names the
-    /// model-less id itself, and one with no HTTP worker names nobody: the
-    /// request is placed under that id, as before.
+    /// model-less id itself, and one with no HTTP worker names nobody: a
+    /// typed request is placed under that id, as before, and a streamed
+    /// body is read first.
     fn worker_of_the_served_model(&self) -> Option<Arc<dyn Worker>> {
         let fleet = self.worker_registry.global_generation();
         if fleet.routing().several_models() {
@@ -3865,10 +3866,14 @@ impl Router {
             };
             // The engine finds a request's binding by its model. The route
             // states the one this fleet serves, as a typed request names it.
+            // A fleet that names none says nothing of the body's model, and
+            // a fleet published next may serve it: the body is read first.
             named_by = self.worker_of_the_served_model();
-            served = named_by
-                .as_deref()
-                .map_or(model_id, |worker| worker.model_id());
+            let Some(named) = named_by.as_deref() else {
+                Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
+                return Err(req);
+            };
+            served = named.model_id();
             let decider = own.decider(&self.policy_registry);
             // Wait without reading the body, then ask again with the ticket.
             let mut hold = placement::RequestHold::default();

@@ -239,8 +239,9 @@ pub struct WorkerRegistry<G> {
     /// The keys of the model index that hold a worker
     /// ([`Self::indexed_model_count`]), moved under the entry's shard lock.
     indexed_models: AtomicUsize,
-    /// The models the published fleet shows ([`Self::model_count`]), set
-    /// with that fleet.
+    /// The models the published fleet shows, and those of the workers a
+    /// batch holds back from it ([`Self::model_count`]): raised as such a
+    /// worker enters, set with each published fleet.
     fleet_models: AtomicUsize,
     /// Set while a batch holds back a worker that edits the HTTP body
     /// ([`Self::unpublished_worker_edits_body`]).
