@@ -1318,12 +1318,7 @@ impl Controllers {
         if !replica.logs(|r| r.takes().contains(&term)).await {
             return Err(format!("no leading line for term {term}"));
         }
-        let takes = replica.takes();
-        if takes.iter().any(|&taken| taken != term) {
-            return Err(format!(
-                "expected one takeover, to term {term}; the standby led terms {takes:?}"
-            ));
-        }
+        lone_take(&replica.takes(), term)?;
         promotion_after(&replica.log(), term, killed)
             .ok_or_else(|| format!("invalid promotion time or took_unsynced for term {term}"))
     }
@@ -1340,6 +1335,16 @@ impl Controllers {
             .advance(LeaseRead::read(&mut self.lease_file)?)?;
         self.record.check()
     }
+}
+
+/// One takeover is one leading line, in the new term.
+fn lone_take(takes: &[u64], term: u64) -> Result<(), String> {
+    if takes == [term] {
+        return Ok(());
+    }
+    Err(format!(
+        "expected one takeover, to term {term}; the standby led {takes:?}"
+    ))
 }
 
 fn promotion_after(log: &str, term: u64, killed: SystemTime) -> Option<(Duration, bool)> {
