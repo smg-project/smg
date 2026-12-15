@@ -1,5 +1,5 @@
-//! While an untried candidate remains, retries skip the entire engine of a listed tried rank,
-//! even for alternates. As in the classic gateway, the filter yields if all candidates were tried.
+//! A retry skips every rank of a tried engine, even for alternates. As in the classic gateway,
+//! the filter yields when no untried engine has a candidate.
 //! If the registry removes the tried rank first, its siblings stay candidates here. The classic
 //! gateway still excludes them by base address while another candidate is available.
 
@@ -224,8 +224,7 @@ fn only_a_retry_over_ranks_takes_the_threads_list_and_it_grows_once() {
     assert_eq!(kept(), grown, "the list is kept as it grew");
 }
 
-/// Without ranks, `tried_engines` supplies no expanded list. Call `retried` directly here
-/// because the normal entry bypasses it for this list.
+/// Without ranks, `tried_engines` returns `None`, so `retried` uses the request's own `tried` list.
 #[test]
 fn a_retry_decided_over_workers_that_stand_alone_reads_the_requests_own_list() {
     let engine = preset("round_robin");

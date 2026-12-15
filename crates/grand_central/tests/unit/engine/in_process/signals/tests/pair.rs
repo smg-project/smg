@@ -297,7 +297,7 @@ fn each_side_of_a_pair_reads_its_own_lists_values() {
     assert_eq!(converted, [1, 1], "one conversion a list for the snapshot");
 }
 
-/// With or without a lease, use the current call's snapshot, including on a lease-free retry.
+/// Each call uses its own snapshot, with or without a lease and when deciding the decode again.
 #[test]
 fn a_rule_bounded_by_a_named_value_keeps_the_decodes_the_request_fits() {
     let plain = r#"{"score":["least-requests"],"pick":"best"}"#;
@@ -414,7 +414,7 @@ async fn each_rank_row_of_a_polled_engine_reads_its_own_values() {
     }
 }
 
-/// A decode retry skips prefill stages. Fresh lists reveal any lookup of the prefill `ahead` entry.
+/// Deciding the decode again skips prefill stages. Fresh lists reveal any prefill `ahead` lookup.
 #[test]
 fn the_decode_decided_again_reads_the_snapshot_of_its_own_call() {
     let sides = sides(&pair(HELD, READS, READS));
