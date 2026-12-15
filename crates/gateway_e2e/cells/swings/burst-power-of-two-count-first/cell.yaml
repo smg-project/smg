@@ -19,6 +19,8 @@ script:
       report_read: { worker: a, waiting: 8 }
   - until:
       report_read: { worker: b, waiting: 8 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: hold, count: 40, open: true }
   # 100 running each, under the overload thresholds: by score alone slow,
   # with its 40, is the lighter of any pair it is drawn in.
@@ -28,6 +30,7 @@ script:
       report_read: { worker: a, running: 100, waiting: 0 }
   - until:
       report_read: { worker: b, running: 100, waiting: 0 }
+  - wait: { ms: 200 }
   - send: { as: burst, count: 40, at_once: true }
 
 expect:

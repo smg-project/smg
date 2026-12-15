@@ -5,14 +5,16 @@ workers:
   - name: b
 
 script:
-  # 700 thousandths against 100, both under the default overload ceiling
-  # of 800. The running counts mark each phase's reports.
+  # 700 thousandths against 100. The running counts mark each phase's
+  # reports.
   - state_load: { worker: a, load: { num_running_reqs: 1, token_usage: 0.7 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, token_usage: 0.1 } }
   - until:
       report_read: { worker: a, running: 1 }
   - until:
       report_read: { worker: b, running: 1 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: full-a, count: 10 }
   - state_load: { worker: a, load: { num_running_reqs: 2, token_usage: 0.1 } }
   - state_load: { worker: b, load: { num_running_reqs: 2, token_usage: 0.7 } }
@@ -20,6 +22,7 @@ script:
       report_read: { worker: a, running: 2 }
   - until:
       report_read: { worker: b, running: 2 }
+  - wait: { ms: 200 }
   - send: { as: full-b, count: 10 }
 
 expect:

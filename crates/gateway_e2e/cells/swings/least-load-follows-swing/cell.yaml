@@ -12,6 +12,8 @@ script:
       report_read: { worker: a, waiting: 1 }
   - until:
       report_read: { worker: b, waiting: 0 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: queue-on-a, count: 10 }
   # The queue moves to b. Its waiting count of 2, and a's of 0, mark the
   # reports stated after the first phase.
@@ -21,6 +23,7 @@ script:
   - state_load: { worker: a, load: { num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
       report_read: { worker: a, waiting: 0 }
+  - wait: { ms: 200 }
   - send: { as: queue-on-b, count: 10 }
 
 expect:

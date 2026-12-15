@@ -12,15 +12,19 @@ script:
       report_read: { worker: a, running: 1 }
   - until:
       report_read: { worker: b, running: 1 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: room, count: 4 }
   # Two running is over it: a is full.
   - state_load: { worker: a, load: { num_running_reqs: 2 } }
   - until:
       report_read: { worker: a, running: 2 }
+  - wait: { ms: 200 }
   - send: { as: a-full, count: 6 }
   - state_load: { worker: a, load: { num_running_reqs: 0 } }
   - until:
       report_read: { worker: a, running: 0 }
+  - wait: { ms: 200 }
   - send: { as: a-freed, count: 6 }
 
 expect:

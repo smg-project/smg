@@ -9,6 +9,8 @@ script:
       report_read: { worker: a, running: 0, waiting: 0 }
   - until:
       report_read: { worker: b, running: 0, waiting: 0 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: both-under, count: 4 }
   # Eight waiting requests reach the gateway's default threshold of
   # --worker-overload-waiting-requests.
@@ -17,6 +19,7 @@ script:
       report_read: { worker: a, running: 1, waiting: 8 }
   - until:
       metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - wait: { ms: 200 }
   - send: { as: a-over, count: 6 }
   # A running count of 2 marks the report stated after the second phase.
   - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 0 } }
@@ -24,6 +27,7 @@ script:
       report_read: { worker: a, running: 2, waiting: 0 }
   - until:
       metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - wait: { ms: 200 }
   - send: { as: a-back, count: 6 }
 
 expect:

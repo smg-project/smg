@@ -13,6 +13,8 @@ script:
       report_read: { worker: a, running: 1 }
   - until:
       report_read: { worker: b, running: 1 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: heavy-a, count: 10 }
   - state_load: { worker: a, load: { num_running_reqs: 2, num_resident_tokens: 1000 } }
   - state_load: { worker: b, load: { num_running_reqs: 2, num_resident_tokens: 100000 } }
@@ -20,6 +22,7 @@ script:
       report_read: { worker: a, running: 2 }
   - until:
       report_read: { worker: b, running: 2 }
+  - wait: { ms: 200 }
   - send: { as: heavy-b, count: 10 }
 
 expect:

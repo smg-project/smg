@@ -18,6 +18,8 @@ script:
       report_read: { worker: a, waiting: 1 }
   - until:
       report_read: { worker: b, waiting: 2 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   # No worker holds a request yet, so the score sends this one to slow.
   - send: { as: hold, open: true }
   - send: { as: b-longer, count: 10 }
@@ -28,6 +30,7 @@ script:
   - state_load: { worker: a, load: { num_waiting_reqs: 3, num_waiting_uncached_tokens: 2000000 } }
   - until:
       report_read: { worker: a, waiting: 3 }
+  - wait: { ms: 200 }
   - send: { as: a-longer, count: 10 }
 
 expect:

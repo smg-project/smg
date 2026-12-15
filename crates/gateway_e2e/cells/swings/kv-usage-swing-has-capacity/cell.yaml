@@ -15,12 +15,15 @@ script:
       report_read: { worker: b, running: 1, waiting: 0 }
   - until:
       metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: kv-past, count: 6 }
   - state_load: { worker: a, load: { num_running_reqs: 2, token_usage: 0.5 } }
   - until:
       report_read: { worker: a, running: 2, waiting: 0 }
   - until:
       metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - wait: { ms: 200 }
   - send: { as: kv-under, count: 6 }
 
 expect:

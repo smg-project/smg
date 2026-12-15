@@ -13,6 +13,8 @@ script:
       report_read: { worker: a, running: 1, waiting: 8 }
   - until:
       report_read: { worker: b, running: 1, waiting: 8 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: all-over, count: 3 }
   # b alone comes under the thresholds; its running count of 2 marks the
   # report stated after the first phase.
@@ -21,6 +23,7 @@ script:
       report_read: { worker: b, running: 2, waiting: 0 }
   - until:
       metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - wait: { ms: 200 }
   - send: { as: b-under, count: 4 }
 
 expect:

@@ -14,10 +14,15 @@ script:
       report_read: { worker: a, waiting: 0 }
   - until:
       report_read: { worker: b, running: 1, waiting: 8 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: hold, count: 20, open: true }
-  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  # b reports more running than a's twenty, under the overload thresholds:
+  # only the counts in flight favour b.
+  - state_load: { worker: b, load: { num_running_reqs: 100, num_waiting_reqs: 0 } }
   - until:
-      report_read: { worker: b, running: 0, waiting: 0 }
+      report_read: { worker: b, running: 100, waiting: 0 }
+  - wait: { ms: 200 }
   - send: { as: burst, count: 20, at_once: true }
 
 expect:
