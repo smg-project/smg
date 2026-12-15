@@ -1,0 +1,25 @@
+# Both profiles rank by resident tokens; `sliced` adds the warm-up slice,
+# written to divert all it can: every miss and every hit goes to a warming
+# worker, and the age rule is off, so only a thin index makes one warm.
+# Mock workers send no cache events, so the model's index holds no block,
+# and nobody warms where no index holds one: the slice scores all alike.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-profile]
+profiles:
+  plain:
+    filter: [healthy]
+    score:
+      - resident-work: { request_tokens: 0 }
+    pick: best
+  sliced:
+    filter: [healthy]
+    score:
+      - warmup-slice: { weight: 8, secs: 0, share: 1, miss_share: 1, divert_every: 1, thin_ratio: 1 }
+      - resident-work: { request_tokens: 0 }
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-profile, values: [sliced] } }
+    profile: sliced
+  - match: { model: "*" }
+    profile: plain

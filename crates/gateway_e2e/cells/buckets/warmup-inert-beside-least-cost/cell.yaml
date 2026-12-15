@@ -1,0 +1,41 @@
+shows: Beside least-cost, a warm-up slice over an index with no block sends every request where the cost alone sends it, both before and after the costs swap.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 6 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      report_read: { worker: b, waiting: 6 }
+  # Token ids route before any text: a request hashed by its text is never
+  # sliced, so these reach the slice's reading of the index. Two blocks,
+  # each a miss that a slice ruling a worker warming would offer it.
+  - send:
+      as: to-a
+      count: 12
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32" }
+  - state_load: { worker: a, load: { num_waiting_reqs: 6 } }
+  - until:
+      report_read: { worker: a, waiting: 6 }
+  - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: b, waiting: 0 }
+  - send:
+      as: to-b
+      count: 12
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32" }
+
+expect:
+  - answers:
+      of: to-a
+      status: 200
+      worker: { a: 12 }
+  - answers:
+      of: to-b
+      status: 200
+      worker: { b: 12 }
+  - received: { a: 12, b: 12 }

@@ -52,10 +52,6 @@ profiles.{}.score[] = consistent-hash
 profiles.{}.score[] = prefix-affinity
 profiles.{}.score[] = session-affinity
 profiles.{}.score[] = warmup-slice
-profiles.{}.score[].bucket
-profiles.{}.score[].bucket.abs_threshold
-profiles.{}.score[].bucket.adjust_interval_s
-profiles.{}.score[].bucket.rel_threshold
 profiles.{}.score[].bucket.weight
 profiles.{}.score[].consistent-hash
 profiles.{}.score[].consistent-hash.bounded_load
@@ -104,11 +100,6 @@ profiles.{}.score[].prefix-affinity.threshold
 profiles.{}.score[].session-affinity
 profiles.{}.score[].session-affinity.weight
 profiles.{}.score[].warmup-slice.blocks
-profiles.{}.score[].warmup-slice.divert_every
-profiles.{}.score[].warmup-slice.miss_share
-profiles.{}.score[].warmup-slice.secs
-profiles.{}.score[].warmup-slice.share
-profiles.{}.score[].warmup-slice.thin_ratio
 sessions.{}.rule_placed
 sessions.{}.rule_placed = told
 sessions.{}.rule_placed = untold

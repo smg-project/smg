@@ -1,0 +1,31 @@
+shows: Beside resident-work, a bucket stage orders no request of a whole-request worker, so short and long prompts alike go to the lighter worker.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_resident_tokens: 100000 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Set b's tokens last so every snapshot with them also counts a's.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_resident_tokens: 1000 } }
+  - until:
+      report_read: { worker: b, running: 1 }
+  # A stage that sized these would part them: the even split before a
+  # first cut gives each worker its own range of sizes.
+  - send: { as: short, count: 8, prompt_tokens: 256 }
+  # Past the interval, so a stage that booked these would cut by now.
+  - wait: { ms: 1500 }
+  - send: { as: long, count: 8, prompt_tokens: 3072 }
+
+expect:
+  - answers:
+      of: short
+      status: 200
+      worker: { b: 8 }
+  - answers:
+      of: long
+      status: 200
+      worker: { b: 8 }
+  - received: { a: 0, b: 16 }

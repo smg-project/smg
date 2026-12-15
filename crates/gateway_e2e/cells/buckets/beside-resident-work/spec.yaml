@@ -1,0 +1,16 @@
+# The bucket stage is written to act at once and often: a cut falls due each
+# second, and the balance rule spills at any difference. It orders a prefill
+# alone, and these workers serve whole requests, so it scores every worker
+# alike and resident-work decides. Resident-work weighs half of the bucket,
+# so a bucket that ordered these would outweigh it, not tie it.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - bucket: { abs_threshold: 0, rel_threshold: 1, adjust_interval_s: 1 }
+      - resident-work: { request_tokens: 0, weight: 0.5 }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

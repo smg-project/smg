@@ -1,0 +1,48 @@
+shows: Over an index with no block the warm-up slice diverts nothing, so its profile places every request where the profile without it does.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_resident_tokens: 100000 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Set b's tokens last so every snapshot with them also counts a's.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_resident_tokens: 1000 } }
+  - until:
+      report_read: { worker: b, running: 1 }
+  # Token ids route before any text: a request hashed by its text is never
+  # sliced, so these reach the slice's reading of the index.
+  - send:
+      as: plain
+      count: 8
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32" }
+  # A worker the slice took would lead at eight times resident-work's
+  # weight, so the count below would differ from plain's.
+  - send:
+      as: sliced
+      count: 8
+      headers:
+        x-profile: sliced
+        x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32"
+
+expect:
+  - answers:
+      of: plain
+      status: 200
+      worker: { b: 8 }
+  - answers:
+      of: sliced
+      status: 200
+      worker: { b: 8 }
+  - received: { a: 0, b: 16 }
+  # Each profile placed its own eight: the comparison is of two profiles.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: plain }
+      is: 8
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: sliced }
+      is: 8
