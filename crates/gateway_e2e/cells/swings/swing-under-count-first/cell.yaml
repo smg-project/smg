@@ -9,36 +9,34 @@ workers:
   - name: b
 
 script:
-  # slow reports no queue, a a short one and b a long one.
-  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
-  - state_load: { worker: b, load: { num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
+  # Until the load limit counts the workers: see the README (#11676). The
+  # three leave together and the setup binding rotates, so slow holds one
+  # request for the cell's whole length and a and b answer theirs.
+  - send: { as: prime, count: 3, open: true, headers: { x-setup: "on" } }
   - until:
-      report_read: { worker: slow, waiting: 0 }
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
+  # slow states no queue, a a short one and b a long one. The engine
+  # restates the load limit as it takes a report: 3 running of 3 * 64 is
+  # this phase's reports read.
+  - state_load: { worker: slow, load: { num_running_reqs: 1 } }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
   - until:
-      report_read: { worker: a, waiting: 1 }
-  - until:
-      report_read: { worker: b, waiting: 2 }
-  # Decisions read a report a moment after the worker list shows it.
-  - wait: { ms: 200 }
-  # No worker holds a request yet, so the score sends this one to slow.
-  - send: { as: hold, open: true }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.015625 }
   - send: { as: b-longer, count: 10 }
-  # The queues swap: a's waiting count of 3 marks its new report.
-  - state_load: { worker: b, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  # The queues swap, and 5 running of 3 * 64 marks the new reports.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - until:
-      report_read: { worker: b, waiting: 1 }
-  - state_load: { worker: a, load: { num_waiting_reqs: 3, num_waiting_uncached_tokens: 2000000 } }
-  - until:
-      report_read: { worker: a, waiting: 3 }
-  - wait: { ms: 200 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0260416667 }
   - send: { as: a-longer, count: 10 }
 
 expect:
   # The `best` picker would send both phases to slow, the shortest wait.
   - answers: { of: b-longer, status: 200, worker: { a: 10 } }
   - answers: { of: a-longer, status: 200, worker: { b: 10 } }
-  - received: { slow: 1, a: 10, b: 10 }
+  - received: { slow: 1, a: 11, b: 11 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: fewest }
-      is: 21
+      is: 20

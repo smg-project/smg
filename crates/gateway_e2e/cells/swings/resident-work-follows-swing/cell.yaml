@@ -5,28 +5,27 @@ workers:
   - name: b
 
 script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
   # Ten sends at 1,024 tokens each leave the lighter worker under 12,000,
-  # far below 100,000. The running counts mark each phase's reports.
+  # far below 100,000. The engine restates the load limit as it takes a
+  # report: 2 running of 2 * 64 is this phase's reports read.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_resident_tokens: 100000 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_resident_tokens: 1000 } }
   - until:
-      report_read: { worker: a, running: 1 }
-  - until:
-      report_read: { worker: b, running: 1 }
-  # Decisions read a report a moment after the worker list shows it.
-  - wait: { ms: 200 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.015625 }
   - send: { as: heavy-a, count: 10 }
   - state_load: { worker: a, load: { num_running_reqs: 2, num_resident_tokens: 1000 } }
   - state_load: { worker: b, load: { num_running_reqs: 2, num_resident_tokens: 100000 } }
   - until:
-      report_read: { worker: a, running: 2 }
-  - until:
-      report_read: { worker: b, running: 2 }
-  - wait: { ms: 200 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.03125 }
   - send: { as: heavy-b, count: 10 }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   - answers: { of: heavy-a, status: 200, worker: { b: 10 } }
   # Tokens read from the first reports would send these to b as well.
   - answers: { of: heavy-b, status: 200, worker: { a: 10 } }
-  - received: { a: 10, b: 10 }
+  - received: { a: 11, b: 11 }

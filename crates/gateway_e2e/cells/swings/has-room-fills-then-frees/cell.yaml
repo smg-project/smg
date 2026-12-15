@@ -5,31 +5,32 @@ workers:
   - name: b
 
 script:
-  # One running is at the room of one: both have room.
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # One running is at the room of one: both have room. The engine restates
+  # the load limit as it takes a report: 2 running of 2 * 64 is this
+  # phase's reports read.
   - state_load: { worker: a, load: { num_running_reqs: 1 } }
   - state_load: { worker: b, load: { num_running_reqs: 1 } }
   - until:
-      report_read: { worker: a, running: 1 }
-  - until:
-      report_read: { worker: b, running: 1 }
-  # Decisions read a report a moment after the worker list shows it.
-  - wait: { ms: 200 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.015625 }
   - send: { as: room, count: 4 }
   # Two running is over it: a is full.
   - state_load: { worker: a, load: { num_running_reqs: 2 } }
   - until:
-      report_read: { worker: a, running: 2 }
-  - wait: { ms: 200 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0234375 }
   - send: { as: a-full, count: 6 }
   - state_load: { worker: a, load: { num_running_reqs: 0 } }
   - until:
-      report_read: { worker: a, running: 0 }
-  - wait: { ms: 200 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0078125 }
   - send: { as: a-freed, count: 6 }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   - answers: { of: room, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
   - answers: { of: a-full, status: 200, worker: { b: 6 } }
   # A rule that kept a full would send these to b as well.
   - answers: { of: a-freed, status: 200, worker: { a: 3, b: 3 }, in_turn: true }
-  - received: { a: 5, b: 11 }
+  - received: { a: 6, b: 12 }
