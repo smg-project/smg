@@ -1,0 +1,10 @@
+# Each request goes to a worker drawn at random among those under the
+# host's overload thresholds.
+apiVersion: smg.policy/v1
+profiles:
+  draw:
+    filter: [healthy, not-overloaded]
+    pick: random
+bindings:
+  - match: { model: "*" }
+    profile: draw
