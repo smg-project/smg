@@ -1,0 +1,38 @@
+# Each worker may carry one request: its running requests, and the sends no
+# report shows yet. The scheduler holds what finds no room, and a sessions
+# rule pins each key.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+  max_report_age_ms: 5000
+profiles:
+  default:
+    # The load limit holds a request only where no worker has room; it
+    # places nothing. The filter keeps the workers that run no request (a
+    # running request counts 2 against a room of 1), so a key's first
+    # request skips a busy worker, which round-robin alone may give it.
+    filter:
+      - has-room:
+          used: { load.running: 2 }
+          capacity_per_worker: 1
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
+    sessions: sticky

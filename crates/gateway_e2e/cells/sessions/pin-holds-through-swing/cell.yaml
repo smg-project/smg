@@ -1,0 +1,29 @@
+shows: A pinned key stays on its worker after a stated queue makes that worker the busier one, short of overload, where the profile alone moves away.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `b` the busier: the key's first request goes to `a`.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 4 }
+  - send: { as: first, headers: { x-session-id: talk-1 } }
+  # The swing: `a` the busier now, its 7 waiting one short of the default
+  # overload threshold of 8, so the pin stays routable.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 7 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 7 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send: { as: pinned, count: 4, headers: { x-session-id: talk-1 } }
+  # No key: the profile alone takes the idle worker.
+  - send: { as: unkeyed, count: 2 }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: pinned, status: 200, worker: { a: 4 } }
+  - answers: { of: unkeyed, status: 200, worker: { b: 2 } }
+  - received: { a: 5, b: 2 }

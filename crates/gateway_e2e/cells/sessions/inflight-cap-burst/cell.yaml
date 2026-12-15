@@ -1,0 +1,43 @@
+shows: Six requests of one key, each sent while the ones before it run, fill the pin to its cap of two and then spill to the other worker.
+
+workers:
+  # One decode pass every 500 ms: each request runs 8 passes, so the six
+  # are in flight together.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "500", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "500", --decode-per-req-ms, "0"]
+
+script:
+  # A decision reads the key's count on its worker, and the dispatch raises
+  # it after the decision. Requests that leave together race that count, so
+  # each request here leaves once the workers count the one before it.
+  - send: { as: r1, open: true, headers: { x-session-id: talk-1 }, body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] } }
+  - send: { as: r2, open: true, headers: { x-session-id: talk-1 }, body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] } }
+  # Each worker counts the keys it has in flight. The second request
+  # follows the pin under the cap, so one worker holds the key: under a cap
+  # of one, the key would be on both workers here.
+  - until:
+      metric: { name: smg_worker_routing_keys_active, is: 1 }
+      within_ms: 1000
+  - send: { as: r3, open: true, headers: { x-session-id: talk-1 }, body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] } }
+  # The third finds the pin at its cap of two and spills: the key is now on
+  # both workers. Under a cap of three it would still be on one. The six
+  # run 4 seconds, so neither count can drop to the figure in the wait.
+  - until:
+      metric: { name: smg_worker_routing_keys_active, is: 2 }
+      within_ms: 1000
+  - send: { as: r4, open: true, headers: { x-session-id: talk-1 }, body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] } }
+  - send: { as: r5, open: true, headers: { x-session-id: talk-1 }, body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] } }
+  - send: { as: r6, open: true, headers: { x-session-id: talk-1 }, body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] } }
+  # The six end by themselves; the cell ends with none open.
+  - until:
+      report_read: { worker: a, running: 0 }
+  - until:
+      report_read: { worker: b, running: 0 }
+
+expect:
+  - received: { a: 3, b: 3 }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1

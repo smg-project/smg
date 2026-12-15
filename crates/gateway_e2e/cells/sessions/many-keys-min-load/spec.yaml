@@ -1,0 +1,19 @@
+# A random picker, which alone splits forty requests by chance, with a
+# sessions rule that places each new key on the worker with the fewest
+# requests in flight. The rule has no cap, so a key's requests all follow
+# its pin.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  any:
+    pick: random
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    assignment: min_load
+    inflight_cap: 65535
+bindings:
+  - match: { model: "*" }
+    profile: any
+    sessions: sticky

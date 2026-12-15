@@ -1,0 +1,46 @@
+shows: A keyed request that finds every worker overloaded is shed with 503, and once the workers recover the key is back on its first worker.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `b` overloaded: the key's first request goes to `a`.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 8 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: first, headers: { x-session-id: talk-1 } }
+  # Both overloaded: the pin is vetoed with the rest.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+  - send: { as: shed, headers: { x-session-id: talk-1 } }
+  # Both under the thresholds: the shed moved no pin.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - send: { as: back, count: 4, headers: { x-session-id: talk-1 } }
+  # No key: round-robin takes both workers.
+  - send: { as: unkeyed, count: 2 }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers:
+      of: shed
+      status: 503
+      code: worker_overload_protection_shed
+  - answers: { of: back, status: 200, worker: { a: 4 } }
+  - answers: { of: unkeyed, status: 200, worker: { a: 1, b: 1 } }
+  - received: { a: 6, b: 1 }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1
