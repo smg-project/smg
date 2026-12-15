@@ -1579,7 +1579,9 @@ thread_local! {
     /// `RefCell` when no observer fired inside the scope.
     static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
     /// Observer callbacks deferred while `OBSERVER_DEFER_DEPTH > 0` on this
-    /// thread, drained once the outermost transfer / lock scope closes.
+    /// thread, drained when the outermost [`defer_in_flight_observers`] scope
+    /// closes. That scope must outlive any [`InFlightTx`] it wraps: a drain
+    /// inside an open change spins in [`WorkerLoad::in_flight`].
     static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
     /// `InProcess` wake ids whose `GuardHold::release_with` is currently
     /// running `worker.decrement_load()` on this thread, deferring observer
@@ -1634,7 +1636,8 @@ impl Drop for ObserverDeferGuard {
 }
 
 /// Defers [`InFlightMemberObserver`] execution on the current thread until the
-/// returned guard drops with zero open transfers and zero locks held.
+/// returned guard drops. Open it before, and drop it after, any [`InFlightTx`]
+/// it wraps.
 #[inline(always)]
 pub(super) fn defer_in_flight_observers() -> ObserverDeferGuard {
     OBSERVER_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
