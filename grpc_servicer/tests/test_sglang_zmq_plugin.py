@@ -245,9 +245,9 @@ def test_this_releases_grammar_paths_are_named():
     ``_accept_grammar_tokens`` and ``_apply_prefill_grammar`` set a
     ``FINISH_ABORT`` when the grammar raises, and the hook names it. Up to
     0.5.22 the speculative path's abort is bare and the hook writes the
-    message too; 0.5.23 writes its own message and status, which the hook
-    keeps. (The PD decode path needs a device batch; its hook is covered
-    above.)"""
+    message too; 0.5.23 writes its own message, status and ``err_type``: the
+    hook keeps the message and status and replaces the ``err_type``. (The PD
+    decode path needs a device batch; its hook is covered above.)"""
     pytest.importorskip("sglang")
     import pkgutil
 
@@ -275,18 +275,14 @@ def test_this_releases_grammar_paths_are_named():
     assert retained == []
     assert type(spec.to_finish).__name__ == "FINISH_ABORT"
     assert spec.to_finish.err_type == zmq_plugin.GRAMMAR_REJECTED_ERR_TYPE
-    if left_bare:
-        assert spec.to_finish.message == zmq_plugin.GRAMMAR_REJECTED_MESSAGE
-        assert spec.to_finish.status_code is None
-        assert spec.to_finish.to_json() == {
-            "type": "abort",
-            "message": zmq_plugin.GRAMMAR_REJECTED_MESSAGE,
-            "status_code": None,
-            "err_type": zmq_plugin.GRAMMAR_REJECTED_ERR_TYPE,
-        }
-    else:
-        assert isinstance(release_message, str) and release_message
-        assert spec.to_finish.message == release_message
+    # The hook keeps the release's status, keeps its message unless bare, and
+    # replaces its err_type (0.5.23 writes `InternalServerError`).
+    assert spec.to_finish.to_json() == {
+        "type": "abort",
+        "message": zmq_plugin.GRAMMAR_REJECTED_MESSAGE if left_bare else release_message,
+        "status_code": unhooked.to_finish.status_code,
+        "err_type": zmq_plugin.GRAMMAR_REJECTED_ERR_TYPE,
+    }
     prefill = _Req("prefill", _Grammar(rejects=True))
     zmq_plugin.attribute_grammar_abort(
         processor_cls._apply_prefill_grammar, processor, req=prefill, next_token_id=3

@@ -266,14 +266,15 @@ def test_the_ready_response_declares_the_request_structs_field_order():
     assert layouts["TokenizedGenerateReqInput"].index("lora_id") == 21
     assert layouts["TokenizedGenerateReqInput"].index("require_reasoning") == 32
     assert layouts["TokenizedEmbeddingReqInput"].index("dimensions") == 11
-    # The multimodal payload's structs, every slot of which SMG writes.
+    # The multimodal payload's structs: the slots SMG writes lead each one; a
+    # release may append more (0.5.23 adds `identity` and `pad_values`).
     assert layouts["MultimodalProcessorOutput"][:4] == [
         "mm_items",
         "input_ids",
         "padded_input_ids",
         "im_token_id",
     ]
-    assert layouts["MultimodalDataItem"] == [
+    assert layouts["MultimodalDataItem"][:9] == [
         "modality",
         "hash",
         "pad_value",
