@@ -1,0 +1,51 @@
+shows: One key sent under two models' bindings, each with its own sessions rule, keeps a pin under each, and the session table holds two keys.
+
+workers:
+  - name: a1
+  - name: a2
+  - name: b1
+    args: [--model, other-model]
+  - name: b2
+    args: [--model, other-model]
+
+script:
+  # `a2` and `b2` overloaded: the key's first request under each model
+  # goes to `a1` and `b1`.
+  - state_load: { worker: a2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a2, running: 1, waiting: 8 }
+  - until:
+      report_read: { worker: b2, running: 1, waiting: 8 }
+  - send: { as: first-a, headers: { x-session-id: talk-1 } }
+  - send:
+      as: first-b
+      headers: { x-thread-id: talk-1 }
+      body: { model: other-model, messages: [{ role: user, content: hello }] }
+  # Every worker under the thresholds: each model's pin holds, turn by turn.
+  # Under the first model's rule, `other-model` would read no key, and
+  # round-robin would split `again-b` between `b1` and `b2`.
+  - state_load: { worker: a2, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b2, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a2, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b2, running: 0, waiting: 0 }
+  - send: { as: again-a, count: 2, headers: { x-session-id: talk-1 } }
+  - send:
+      as: again-b
+      count: 2
+      headers: { x-thread-id: talk-1 }
+      body: { model: other-model, messages: [{ role: user, content: hello }] }
+  - send: { as: last-a, count: 2, headers: { x-session-id: talk-1 } }
+
+expect:
+  - answers: { of: first-a, status: 200, worker: { a1: 1 } }
+  - answers: { of: first-b, status: 200, worker: { b1: 1 } }
+  - answers: { of: again-a, status: 200, worker: { a1: 2 } }
+  - answers: { of: again-b, status: 200, worker: { b1: 2 } }
+  - answers: { of: last-a, status: 200, worker: { a1: 2 } }
+  - received: { a1: 5, a2: 0, b1: 3, b2: 0 }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 2
