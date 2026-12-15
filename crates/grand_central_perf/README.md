@@ -31,12 +31,25 @@ A build holds its folder alone until the side names it: named by its own path be
 A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
 Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
-A run writes `cells.json`, `results.json`, `summary.md`, `numbers.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
+A run writes `cells.json`, `results.json`, `results.txt`, `summary.md`, `numbers.md`, `scaling.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
 `summary.md` is the table a reviewer reads first: the gated metrics of each cell at each pool size, the rows over a gate first.
 `numbers.md` holds the tables for a pull request's `## Numbers` section.
 `failures.md` names each id over a gate that fails the run, with its base, its head and its gate.
-`grand-central-perf report --out <folder>` prints the pages of a finished run again, and ends with the run's code.
+
+`scaling.md` gives each cell's instructions a candidate at 512 workers over the same at 64, the largest first.
+A ratio over 1 is work that grows faster than the pool, such as a sort or a second pass.
+A ratio is the middle of the head's repeats, and its spread is the largest repeat's less the smallest.
+Where base and head name one folder, the spread takes the base's repeats too: the method's own noise.
+A cell the head did not count at both sizes has no ratio, and the page says why.
+
+`results.txt` holds one line a figure, which a search can find.
+Each of the head's ids gives `RESULT metric=gc_perf.<cell>.<workers>.<metric> value=<middle> unit=<unit> spread=<largest less smallest repeat>`.
+Each cell with a ratio gives `RESULT metric=gc_perf.<cell>.instructions_a_candidate_512_over_64`, and the last line is the largest ratio, `gc_perf.instructions_a_candidate_512_over_64_largest`.
+The run prints these lines at its end. The ratio is reported, and fails no run.
+
+
+`grand-central-perf report --out <folder>` prints the pages of a finished run again, writes its `results.txt` anew, and ends with the run's code.
 Give it the `--gates`, `--bars` and `--fail-on` the run was given.
 
 Useful switches of `run`:

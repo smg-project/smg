@@ -17,7 +17,7 @@ use anyhow::{bail, Result};
 use clap::{builder::PossibleValuesParser, Args, Parser, Subcommand};
 use gateway_perf::stamp;
 use grand_central_perf::{
-    cells::{finished, run_cells, Settings, CELLS_FILE},
+    cells::{finished, run_cells, Settings, CELLS_FILE, RESULT_LINES_FILE},
     programs::{build_base, build_head, Side},
     report::{self, FailingMetrics, METRICS},
     run::{choose, memory_readable, Counters},
@@ -222,9 +222,9 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
     })
 }
 
-/// `report`: a finished run's pages again, by its two files. The records say the cells'
-/// order and the run's warnings, so the exit code is the run's own under the same
-/// gates, bars and failing metrics.
+/// `report`: a finished run's pages again, by its two files, and its result lines written
+/// anew. The records say the cells' order and the run's warnings, so the exit code is
+/// the run's own under the same gates, bars and failing metrics.
 fn run_report(cmd: &ReportCmd) -> Result<i32> {
     let failing = FailingMetrics::new(cmd.fail_on.clone());
     let (pages, warned) = finished(
@@ -233,9 +233,16 @@ fn run_report(cmd: &ReportCmd) -> Result<i32> {
         cmd.bars.as_deref(),
         &failing,
     )?;
+    fs::write(cmd.out.join(RESULT_LINES_FILE), &pages.results)?;
     println!(
-        "{}\n{}\n{}\n{}\n{}",
-        pages.numbers, pages.gate, pages.bars, pages.summary, pages.failures
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        pages.numbers,
+        pages.scaling,
+        pages.gate,
+        pages.bars,
+        pages.summary,
+        pages.failures,
+        pages.results
     );
     if warned > 0 {
         println!("{warned} cells carry a warning ({CELLS_FILE}): the run failed");
