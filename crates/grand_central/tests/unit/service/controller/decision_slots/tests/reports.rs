@@ -1,11 +1,8 @@
-//! The cases of the load reports a decision is given: the snapshot the load
-//! monitor published last, and the document that is given none.
+//! Three requests per nonempty snapshot stay below the fixture's four-request limit per worker.
 
 use super::*;
 
-/// A snapshot as the load monitor publishes it for the bed's three
-/// workers: the one at `idle` reports no queue, and the others are deep
-/// in theirs.
+/// Only `idle` reports zero queued uncached tokens.
 fn reports(idle: usize) -> Arc<LoadSnapshot> {
     let loads = ["w0", "w1", "w2"].iter().enumerate();
     let loads = loads.map(|(at, name)| {
@@ -19,18 +16,10 @@ fn reports(idle: usize) -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(loads.collect())
 }
 
-/// A deciding thread gives each frame's request the newest snapshot
-/// the load monitor published. Under the least-load preset every pick
-/// names the one worker whose report shows no queue. The monitor then
-/// publishes another worker so, and the picks follow at the next frame.
-/// It publishes an empty snapshot, as at its lead's end, and the next
-/// frame reads no report of the one before: its pick is the one worker
-/// that holds no request.
+/// The empty snapshot models loss of leadership. Only the third worker then has no leases.
 #[tokio::test]
 async fn a_decision_reads_the_reports_the_load_monitor_last_published() {
     let mut bed = bed(Some(preset("least_load", 1)), true, (2, 8), []);
-    // Three frames a publication: a worker of the bed runs four requests
-    // at the most.
     for (idle, ids) in [(0, 1..=3u8), (1, 4..=6)] {
         bed.loads.send_replace(reports(idle));
         for id in ids {
@@ -43,9 +32,6 @@ async fn a_decision_reads_the_reports_the_load_monitor_last_published() {
     assert_eq!(picked(&answer), bed.workers[2], "{answer:?}");
 }
 
-/// A snapshot as the load monitor publishes it for the bed's three
-/// workers, each report counting its resident tokens: the one at `idle`
-/// holds none, and the others hold many.
 fn resident_reports(idle: usize) -> Arc<LoadSnapshot> {
     let loads = ["w0", "w1", "w2"].iter().enumerate();
     let loads = loads.map(|(at, name)| {
@@ -56,14 +42,7 @@ fn resident_reports(idle: usize) -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(loads.collect())
 }
 
-/// A document whose scorer is `resident-work` is given the snapshot, as
-/// any document that reads reports: the scorer keeps no number of a
-/// report. The monitor publishes one worker that holds no resident
-/// tokens and the others many, and three frames name that worker,
-/// whatever it holds in flight by then. The monitor then publishes
-/// another worker so, and the picks follow. Given no snapshot, the
-/// scorer would cost each worker by its requests in flight, and three
-/// frames would name three workers.
+/// `resident-work` retains no report values. In-flight counts alone would pick three workers.
 #[tokio::test]
 async fn a_decision_under_the_resident_work_scorer_reads_the_monitors_reports() {
     let document: PolicySpec = serde_json::from_str(
@@ -79,8 +58,6 @@ async fn a_decision_under_the_resident_work_scorer_reads_the_monitors_reports() 
     )
     .expect("a document of this build");
     let mut bed = bed(Some(applied(&document)), true, (2, 8), []);
-    // Three frames a publication: a worker of the bed runs four requests
-    // at the most.
     for (idle, ids) in [(0, 1..=3u8), (1, 4..=6)] {
         bed.loads.send_replace(resident_reports(idle));
         for id in ids {
@@ -90,16 +67,10 @@ async fn a_decision_under_the_resident_work_scorer_reads_the_monitors_reports() 
     }
 }
 
-/// A document with a stage that keeps load reports is given no
-/// snapshot: its engine's own task tells such a stage each report, and
-/// a controller runs no such task yet. The stage is the cases' own
-/// ([`KeepsReports`]). The monitor publishes one worker with no queue
-/// and the others deep in theirs, and three frames still name three
-/// workers, each by the requests it holds. The scorer that reads
-/// reports outweighs the one that keeps them eight to one: given the
-/// snapshot, it would name the worker with no queue three times.
+/// The controller does not run the engine task that feeds stages retaining report values.
 #[tokio::test]
 async fn a_document_with_a_stage_that_keeps_reports_is_given_no_snapshot() {
+    // At this 8-to-1 weight, a snapshot would send all three requests to the empty queue.
     let document: PolicySpec = serde_json::from_str(
         r#"{
               "apiVersion": "smg.policy/v1",
