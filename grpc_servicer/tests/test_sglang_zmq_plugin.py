@@ -267,6 +267,8 @@ def test_this_releases_grammar_paths_are_named():
     assert processor_cls._accept_grammar_tokens(processor, unhooked, [11, 12]) == []
     release_message = unhooked.to_finish.message
     left_bare = release_message in (None, zmq_plugin._BARE_ABORT_MESSAGE)
+    if not left_bare:  # the Rust decoder reads the message as `Option<String>`
+        assert isinstance(release_message, str) and release_message
 
     spec = _Req("spec", _Grammar(rejects=True))
     retained = zmq_plugin.attribute_grammar_abort(
