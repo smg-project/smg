@@ -8578,6 +8578,35 @@ fn sentencepiece_shapes_outside_the_path_are_declined() {
         "the token \"a<0x41>\" spells a byte token inside it"
     );
     assert!(NativeEncoder::from_tokenizer(&small(&["ab"], "")).is_ok());
+    // A spelling anywhere in a token declines: at its start, its end, after
+    // a `<` or a `<0` that starts none, in lower-case hex, cut short, and a
+    // `<0x` with no digits; a token that holds `<` and `<0` but no `<0x`
+    // stays, as does a byte token's spelling in the other case (`<0X41>`).
+    for token in [
+        "<0x41>b",
+        "ba<0x41>",
+        "<<0x41>",
+        "<0<0x41>",
+        "<0x4a>",
+        "<0x4",
+        "<0x",
+        "\u{2581}<0x41>",
+        "<0x41><0x42>",
+        "<0x123>",
+        "<0xG1>",
+    ] {
+        assert_eq!(
+            declined(&small(&[token], "")),
+            format!("the token {token:?} spells a byte token inside it"),
+            "{token:?}"
+        );
+    }
+    for token in ["<s>", "<", "<0", "x<0", "a<b", "<0X41>", "0x41>", "<<"] {
+        assert!(
+            NativeEncoder::from_tokenizer(&small(&[token], "")).is_ok(),
+            "{token:?}"
+        );
+    }
 }
 
 /// A piece no vocabulary token cuts can be the whole text: the thread's
