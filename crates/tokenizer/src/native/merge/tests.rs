@@ -2441,3 +2441,85 @@ fn the_listing_holds_every_token_under_its_id() {
         "two tokens on one id: no listing"
     );
 }
+
+/// A head or tail fragment blocks pre-formation only when every byte of the
+/// fragment matches, whether the piece takes the short or the long segment:
+/// differing at the first, a middle or the last byte lets the character
+/// pre-form, while a full match declines it; both merge to the model's ids.
+#[test]
+fn fragment_rules_match_every_byte_on_short_and_long_pieces() {
+    let (_, alphabet) = alphabet_vocab();
+    let ch = "中";
+    let zhong = mapped(&alphabet, ch.as_bytes());
+    let [e4, b8, ad] = [0, 1, 2].map(|i| zhong.chars().nth(i).expect("a byte").to_string());
+    let e4b8 = format!("{e4}{b8}");
+    // A multi-byte head fragment ending in `e4` (`ab` + `e4`) and a multi-byte
+    // tail fragment starting with `ad` (`ad` + `xy`), plus a 1-byte head/tail,
+    // all merged after `中` so `中` still pre-forms with both a head and a
+    // tail rule.
+    let a = mapped(&alphabet, b"a");
+    let b = mapped(&alphabet, b"b");
+    let x = mapped(&alphabet, b"x");
+    let y = mapped(&alphabet, b"y");
+    let ab = format!("{a}{b}");
+    let xy = format!("{x}{y}");
+    let z_head = mapped(&alphabet, b"z");
+    let q_tail = mapped(&alphabet, b"q");
+    let bpe = model_with(
+        &[
+            (&e4, &b8),
+            (&e4b8, &ad),
+            (&a, &b),
+            (&x, &y),
+            (&ab, &e4),
+            (&ad, &xy),
+            (&z_head, &e4),
+            (&ad, &q_tail),
+            (&zhong, &zhong),
+        ]
+        .map(|(l, r)| (l.as_str(), r.as_str())),
+        false,
+    );
+    let table = table_of(&bpe);
+    assert_eq!(table.preformed_characters(), 1);
+    let cases = [
+        // Exact matches of 1-byte and 2-byte head and tail fragments block pre-formation.
+        (format!("ab{ch}m"), false),
+        (format!("z{ch}m"), false),
+        (format!("m{ch}xy"), false),
+        (format!("m{ch}q"), false),
+        // Near-misses differing at the first or last byte let the character pre-form.
+        (format!("cb{ch}m"), true),
+        (format!("ac{ch}m"), true),
+        (format!("m{ch}zy"), true),
+        (format!("m{ch}xz"), true),
+        // Short (<= 32 B) and long (> 32 B) repeats hitting head and tail checks.
+        (format!("{ch}xy").repeat(6), false),
+        (format!("ab{ch}").repeat(6), false),
+        (format!("{ch}xz").repeat(6), true),
+        (format!("cb{ch}").repeat(6), true),
+        (format!("{ch}xy").repeat(10), false),
+        (format!("ab{ch}").repeat(10), false),
+        (format!("{ch}xz").repeat(10), true),
+        (format!("cb{ch}").repeat(10), true),
+    ];
+    for (piece, expected_answered) in &cases {
+        let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
+        assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
+        assert_eq!(answered, *expected_answered, "{piece}");
+    }
+    // Check `fragment_eq` directly across lengths 0..=20 and every byte position.
+    for len in 0..=20usize {
+        let a: Vec<u8> = (0..len).map(|i| b'a' + (i as u8)).collect();
+        assert!(super::preformed::fragment_eq(&a, &a), "len {len}");
+        assert!(!super::preformed::fragment_eq(&a, &a[..len.saturating_sub(1)]) || len == 0);
+        for pos in 0..len {
+            let mut b = a.clone();
+            b[pos] ^= 1;
+            assert!(
+                !super::preformed::fragment_eq(&a, &b),
+                "len {len} pos {pos}"
+            );
+        }
+    }
+}
