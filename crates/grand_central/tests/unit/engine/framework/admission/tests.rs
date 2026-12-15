@@ -39,6 +39,7 @@ mod drift;
 mod follows;
 mod interleaved;
 mod limited;
+mod load_gates;
 pub(super) mod look;
 mod measure;
 mod ranks;
@@ -345,9 +346,14 @@ fn a_worker_is_overloaded_at_its_limit_and_has_room_again_at_its_reopen_mark() {
     };
     room.staffed(&room.loads(&[(0, 1)], start), start);
     assert!(!room.overloaded(0));
-    assert!(judged(4, 1), "at its limit");
-    assert!(judged(3, 2), "over its reopen mark");
-    assert!(!judged(2, 3), "at its reopen mark");
+    assert!(!judged(3, 1), "over its reopen mark, never crossed");
+    assert!(judged(4, 2), "at its limit");
+    assert!(judged(3, 3), "over its reopen mark");
+    assert!(!judged(2, 4), "at its reopen mark");
+    assert!(
+        !judged(3, 5),
+        "over its reopen mark again, open until the next crossing"
+    );
 }
 
 /// A limit of 100 clears at 29 under a mark of 29 percent, and at 99 under one of 100 percent.

@@ -1,0 +1,32 @@
+shows: Under has-capacity and random the worker the filter leaves out is never drawn, and the two it keeps share the requests.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # `b`'s eight waiting reach the default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 8 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 0 }
+  - send: { as: draws, count: 100 }
+
+expect:
+  # Half of the draws each is 50 of 100; 30 lies four standard deviations
+  # below it. A draw over the whole list would send `b` about 33.
+  - answers:
+      of: draws
+      status: 200
+      worker: { a: { min: 30 }, b: 0, c: { min: 30 } }
+  - received: { a: { min: 30 }, b: 0, c: { min: 30 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: draw }
+      is: 100
