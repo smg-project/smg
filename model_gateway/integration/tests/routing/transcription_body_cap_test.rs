@@ -1,6 +1,5 @@
-//! The transcription route's buffered answer is a worker body like any other:
-//! read under the ingress payload cap, and ended by the request's own timeout
-//! the way the typed routes end it.
+//! Like typed routes, buffered transcription applies the ingress payload cap to the worker
+//! response and the request timeout to the body read.
 
 use std::{
     sync::{
@@ -41,17 +40,13 @@ use crate::common::{test_app::create_test_app_context_with_config, TestRouterCon
 
 const ROUTE: &str = "/v1/audio/transcriptions";
 const MIB: usize = 1 << 20;
-/// One write of the oversized worker.
 const CHUNK: usize = 64 * 1024;
-/// The answering worker's body, three writes.
 const ANSWER: [&str; 3] = [
     "{\"text\":\"the whole",
     " transcription\",",
     "\"language\":\"en\"}",
 ];
 
-/// Sends on drop: the moment the worker's response body is dropped, which is
-/// when the gateway closed the worker connection.
 struct DropSignal(Option<oneshot::Sender<()>>);
 
 impl Drop for DropSignal {
@@ -62,7 +57,6 @@ impl Drop for DropSignal {
     }
 }
 
-/// Serve `app` on a loopback port for the rest of the test process.
 #[expect(
     clippy::disallowed_methods,
     clippy::unwrap_used,
@@ -77,11 +71,9 @@ async fn serve(app: AxumRouter) -> String {
     format!("http://{addr}")
 }
 
-/// A transcription worker whose answer is `total` bytes under
-/// `application/json`, written in [`CHUNK`]s one millisecond apart, so a
-/// reader that stops is noticed within a write or two. Returns the base URL,
-/// the bytes handed to the connection so far, and a receiver that fires when
-/// the worker's body is dropped.
+/// `total` is in bytes. Space writes 1 ms apart so the worker can notice a disconnect within
+/// a write or two. The counter tracks bytes offered to the connection. The receiver signals
+/// when the server drops the body, indicating the gateway closed the connection.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
@@ -107,8 +99,7 @@ async fn spawn_oversized_worker(total: usize) -> (String, Arc<AtomicUsize>, ones
                         Ok::<_, std::io::Error>(chunk)
                     }
                 })
-                // `map` owns `signal`, so the DropSignal fires exactly when
-                // this body stream is dropped by the server end.
+                // `map` holds `signal` until the server drops the body stream.
                 .map(move |item| {
                     let _held = &signal;
                     item
@@ -123,8 +114,6 @@ async fn spawn_oversized_worker(total: usize) -> (String, Arc<AtomicUsize>, ones
     (url, pushed, dropped_rx)
 }
 
-/// A transcription worker whose head and first bytes leave at once and whose
-/// body then never ends, as an engine that stalls mid-answer does.
 async fn spawn_stalled_worker() -> String {
     let handler = |_: Bytes| async {
         let head = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
@@ -138,7 +127,6 @@ async fn spawn_stalled_worker() -> String {
     serve(AxumRouter::new().route(ROUTE, post(handler))).await
 }
 
-/// A transcription worker that answers [`ANSWER`], one write per piece.
 async fn spawn_answering_worker() -> String {
     let handler = |_: Bytes| async {
         let body = stream::iter(ANSWER).then(|piece| async move {
@@ -153,10 +141,8 @@ async fn spawn_answering_worker() -> String {
     serve(AxumRouter::new().route(ROUTE, post(handler))).await
 }
 
-/// An HTTP router over the one worker at `upstream_url` with the payload cap
-/// `cap`; the worker's breaker opens on one failure, and the worker sends
-/// through `client` when the case needs a budget of its own. The config's
-/// port is never bound: the router is driven directly.
+/// The router runs directly, so the configured port stays unbound. Supply `client` to set
+/// a separate request timeout.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
@@ -208,11 +194,7 @@ async fn transcribe(router: &HttpRouter) -> axum::response::Response {
         .await
 }
 
-/// A worker that answers a transcription with more than the payload cap is a
-/// misbehaving worker, as on every typed route: a 502
-/// `upstream_response_too_large` at the cap, none of the body kept, the
-/// worker connection closed, the worker's breaker charged, and the answer
-/// naming the routed worker.
+/// An oversized response counts against the worker's breaker, as on typed routes.
 #[tokio::test]
 async fn an_answer_above_the_cap_is_a_502_and_the_body_is_not_kept() {
     let cap = MIB;
@@ -238,9 +220,7 @@ async fn an_answer_above_the_cap_is_a_502_and_the_body_is_not_kept() {
         .await
         .expect("the worker's body was not dropped: the gateway kept reading past the cap")
         .expect("drop signal sender vanished without firing");
-    // The read stopped at the cap: what the worker had handed to the
-    // connection when the gateway closed it is the cap plus the writes in
-    // flight, nowhere near the body.
+    // Allow for writes already in flight when the gateway stops reading at the cap.
     let pushed = pushed.load(Ordering::SeqCst);
     assert!(
         pushed <= cap + 4 * MIB,
@@ -260,10 +240,7 @@ async fn an_answer_above_the_cap_is_a_502_and_the_body_is_not_kept() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
 }
 
-/// The request's own timeout running out while the transcription body is
-/// read is the request's end, as before the head and as on the typed routes:
-/// a 504 `call_upstream_timeout`, terminal for the retry layer, the worker
-/// charged and named on the answer.
+/// A request timeout during the read is terminal for retries just as it is before headers.
 #[tokio::test]
 async fn a_request_timeout_while_the_body_is_read_ends_the_request_as_a_504() {
     let upstream_url = spawn_stalled_worker().await;
@@ -294,8 +271,6 @@ async fn a_request_timeout_while_the_body_is_read_ends_the_request_as_a_504() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
 }
 
-/// An answer that fits the cap, here exactly, is relayed as it was: status,
-/// bytes, content type and the routed worker's id.
 #[tokio::test]
 async fn an_answer_within_the_cap_is_relayed_byte_for_byte() {
     let upstream_url = spawn_answering_worker().await;
