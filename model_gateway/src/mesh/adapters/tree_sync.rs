@@ -19,6 +19,7 @@
 //! reach into the gossip controller directly.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -422,18 +423,12 @@ const BOUND_CURSOR_MAGIC: u64 = 0x534d_4743_5552_5331;
 
 /// Encode a resume cursor. Bound streams pack a 40B `(0, magic, responder_id, policy_id, skip)`
 /// tuple whose leading zero forces legacy responders to restart cleanly at `0`.
-fn encode_cursor(skip: u64, policy_id: u64, responder_instance_id: u64) -> Vec<u8> {
+fn encode_cursor(skip: u64, policy_id: u64, responder_id: u64) -> Vec<u8> {
     if policy_id == 0 {
         bincode::serialize(&skip).unwrap_or_default()
     } else {
-        bincode::serialize(&(
-            0u64,
-            BOUND_CURSOR_MAGIC,
-            responder_instance_id,
-            policy_id,
-            skip,
-        ))
-        .unwrap_or_default()
+        let bound = (0u64, BOUND_CURSOR_MAGIC, responder_id, policy_id, skip);
+        bincode::serialize(&bound).unwrap_or_default()
     }
 }
 
@@ -455,17 +450,17 @@ fn decode_cursor(cursor: Option<&[u8]>, local_responder_instance_id: u64) -> Dec
         return DecodedCursor::Fresh;
     };
     if bytes.len() == 40 {
-        if let Ok((0, magic, responder_id, policy_id, skip)) =
-            bincode::deserialize::<(u64, u64, u64, u64, u64)>(bytes)
-        {
-            if magic == BOUND_CURSOR_MAGIC
-                && responder_id == local_responder_instance_id
-                && policy_id != 0
+        return match bincode::deserialize::<(u64, u64, u64, u64, u64)>(bytes) {
+            Ok((0, BOUND_CURSOR_MAGIC, rid, pid, skip))
+                if rid == local_responder_instance_id && pid != 0 =>
             {
-                return DecodedCursor::Bound { skip, policy_id };
+                DecodedCursor::Bound {
+                    skip,
+                    policy_id: pid,
+                }
             }
-            return DecodedCursor::Fresh;
-        }
+            _ => DecodedCursor::Fresh,
+        };
     }
     if bytes.len() == 8 {
         if let Ok(skip) = bincode::deserialize::<u64>(bytes) {
@@ -487,7 +482,10 @@ const MAX_COALESCED_REPLAY_HOPS: u8 = 3;
 struct CoalescedDelta {
     delta: TreeDelta,
     replay_hops: u8,
+    revision: u64,
 }
+
+type CoalescedKey = (u64, String, u64);
 
 /// Per-session bookkeeping for an in-flight repair request.
 /// Stored in `outstanding_repairs[(model_id, tree_kind)]` —
@@ -546,20 +544,20 @@ impl RepairProgress {
         target_peer_id: String,
         now: Instant,
         delta: &TreeDelta,
-        replay_hops: u8,
     ) -> Self {
         let mut progress =
             Self::with_trigger_hash(session_id, target_peer_id, now, delta.node_hash);
-        progress.push_coalesced_delta(delta, replay_hops);
+        progress.push_coalesced_delta(delta);
         progress
     }
 
-    fn push_coalesced_delta(&mut self, delta: &TreeDelta, replay_hops: u8) {
+    fn push_coalesced_delta(&mut self, delta: &TreeDelta) {
         if let Some(existing) = self.coalesced_deltas.iter_mut().find(|existing| {
             existing.delta.node_hash == delta.node_hash
                 && existing.delta.worker_url == delta.worker_url
         }) {
-            existing.replay_hops = existing.replay_hops.min(replay_hops);
+            existing.replay_hops = 0;
+            existing.revision = existing.revision.wrapping_add(1);
             return;
         }
         if self.coalesced_deltas.len() >= MAX_COALESCED_DELTAS_PER_REPAIR {
@@ -568,13 +566,14 @@ impl RepairProgress {
         self.coalesced_hashes.insert(delta.node_hash);
         self.coalesced_deltas.push(CoalescedDelta {
             delta: delta.clone(),
-            replay_hops,
+            replay_hops: 0,
+            revision: 0,
         });
     }
 
-    fn retain_coalesced_deltas(&mut self, mut keep: impl FnMut(&CoalescedDelta) -> bool) {
+    fn retain_coalesced_deltas(&mut self, mut keep: impl FnMut(&mut CoalescedDelta) -> bool) {
         let before = self.coalesced_deltas.len();
-        self.coalesced_deltas.retain(|queued| keep(queued));
+        self.coalesced_deltas.retain_mut(|queued| keep(queued));
         if self.coalesced_deltas.len() != before {
             self.coalesced_hashes.clear();
             self.coalesced_hashes
@@ -996,7 +995,7 @@ impl TreeSyncAdapter {
                     epoch = delta.epoch,
                     "unknown remote tenant delta hash, requesting repair",
                 );
-                self.request_repair_for_unknown_hash(model_id, delta, 0);
+                self.request_repair_for_unknown_hash(model_id, delta);
             }
         }
     }
@@ -1177,23 +1176,21 @@ impl TreeSyncAdapter {
         }
     }
 
-    fn apply_coalesced_deltas(
+    fn replay_coalesced_snapshot(
         &self,
         model_id: &str,
         deltas: Vec<CoalescedDelta>,
-    ) -> (usize, Vec<CoalescedDelta>) {
-        let mut applied = 0usize;
-        let mut missed = Vec::new();
-        for queued in deltas {
-            if self.tree.apply_known_remote_insert(
-                model_id,
-                queued.delta.tree_kind,
-                queued.delta.node_hash,
-                &queued.delta.worker_url,
-            ) {
-                applied += 1;
+    ) -> (Vec<CoalescedKey>, Vec<CoalescedKey>) {
+        let (mut applied, mut missed) = (Vec::new(), Vec::new());
+        for q in deltas {
+            let k = (q.delta.node_hash, q.delta.worker_url, q.revision);
+            if self
+                .tree
+                .apply_known_remote_insert(model_id, q.delta.tree_kind, k.0, &k.1)
+            {
+                applied.push(k);
             } else {
-                missed.push(queued);
+                missed.push(k);
             }
         }
         (applied, missed)
@@ -1201,12 +1198,12 @@ impl TreeSyncAdapter {
 
     /// Issue a `tree:req:` repair for an unknown hash, coalescing in-flight
     /// misses per `(model_id, tree_kind)` for completion replay.
-    fn request_repair_for_unknown_hash(&self, model_id: &str, delta: &TreeDelta, replay_hops: u8) {
+    fn request_repair_for_unknown_hash(&self, model_id: &str, delta: &TreeDelta) {
         let tree_kind = delta.tree_kind;
         let node_hash = delta.node_hash;
         let key = (model_id.to_string(), tree_kind);
         if let Some(mut progress) = self.outstanding_repairs.get_mut(&key) {
-            progress.push_coalesced_delta(delta, replay_hops);
+            progress.push_coalesced_delta(delta);
             trace!(
                 model_id,
                 kind = ?tree_kind,
@@ -1249,7 +1246,7 @@ impl TreeSyncAdapter {
         // initiating delta in case the responder only holds a sibling policy).
         match self.outstanding_repairs.entry(key) {
             Entry::Occupied(mut occupied) => {
-                occupied.get_mut().push_coalesced_delta(delta, replay_hops);
+                occupied.get_mut().push_coalesced_delta(delta);
                 trace!(
                     model_id,
                     kind = ?tree_kind,
@@ -1264,7 +1261,6 @@ impl TreeSyncAdapter {
                     target.clone(),
                     Instant::now(),
                     delta,
-                    replay_hops,
                 ));
             }
         }
@@ -1293,9 +1289,9 @@ impl TreeSyncAdapter {
         };
 
         // Serialize page application, alias promotion, and coalesced replay against worker purges.
-        let _purge_guard = self.replay_purge_lock.lock();
+        let mut purge_guard = Some(self.replay_purge_lock.lock());
         let key = (page.model_id.clone(), page.tree_kind);
-        let (non_terminal_snapshot, token_promotions, is_complete) = {
+        let (token_promotions, is_complete, trigger_hash) = {
             let Some(mut entry) = self.outstanding_repairs.get_mut(&key) else {
                 debug!(
                     model_id = %page.model_id,
@@ -1338,18 +1334,12 @@ impl TreeSyncAdapter {
             if page.is_last {
                 entry.terminal_page_index = Some(page.page_index);
             }
-            let is_complete = entry.is_contiguously_complete();
-            // Snapshot queued deltas while keeping them in `entry` so concurrent misses
-            // still deduplicate against all queued pairs and cannot displace them.
-            let non_terminal_snapshot = if !is_complete && !page.entries.is_empty() {
-                entry.coalesced_deltas.clone()
-            } else {
-                Vec::new()
-            };
-            (non_terminal_snapshot, token_promotions, is_complete)
+            let done = entry.is_contiguously_complete();
+            (token_promotions, done, entry.trigger_hash)
         };
 
         let applied = self.tree.apply_repair_page(&page);
+        let has_promotions = !token_promotions.is_empty();
         for (hash, tokens) in token_promotions {
             self.tree
                 .promote_remote_alias(&page.model_id, page.tree_kind, tokens, hash);
@@ -1367,73 +1357,112 @@ impl TreeSyncAdapter {
             "applied tree:page:",
         );
 
+        let replay_snapshot = if is_complete || applied > 0 || has_promotions {
+            self.outstanding_repairs
+                .get(&key)
+                .filter(|e| e.session_id == page.session_id)
+                .map(|e| e.coalesced_deltas.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         if is_complete {
-            if let Some((_, completed)) = self
-                .outstanding_repairs
-                .remove_if(&key, |_, progress| progress.session_id == page.session_id)
-            {
-                let total_coalesced = completed.coalesced_deltas.len();
-                debug!(
-                    model_id = %page.model_id,
-                    kind = ?page.tree_kind,
-                    session_id = %page.session_id,
-                    coalesced = total_coalesced,
-                    "repair session complete",
-                );
-                let (_, missed) =
-                    self.apply_coalesced_deltas(&page.model_id, completed.coalesced_deltas);
-                for queued in missed {
-                    if queued.delta.node_hash == completed.trigger_hash
-                        || queued.replay_hops >= MAX_COALESCED_REPLAY_HOPS
-                        || matches!(
-                            self.tree
-                                .tree_seed_state(&page.model_id, queued.delta.tree_kind),
-                            TreeSeedState::NoPolicy
-                        )
-                    {
-                        continue;
+            let coalesced = replay_snapshot.len();
+            debug!(model_id = %page.model_id, kind = ?page.tree_kind, session_id = %page.session_id, coalesced, "repair session complete");
+            let (applied_keys, missed_keys) =
+                self.replay_coalesced_snapshot(&page.model_id, replay_snapshot);
+            let has_policy = !matches!(
+                self.tree.tree_seed_state(&page.model_id, page.tree_kind),
+                TreeSeedState::NoPolicy
+            );
+            let target = has_policy
+                .then(|| self.peers.alive_peers())
+                .and_then(|alive| alive.choose(&mut rand::rng()).cloned());
+
+            let (mut follow_up, mut no_peers_hash) = (None, None);
+            if let Entry::Occupied(mut occ) = self.outstanding_repairs.entry(key) {
+                if occ.get().session_id == page.session_id {
+                    let progress = occ.get_mut();
+                    progress.retain_coalesced_deltas(|q| {
+                        if !has_policy || has_coalesced_key(&applied_keys, q) {
+                            return false;
+                        }
+                        if has_coalesced_key(&missed_keys, q) {
+                            if q.delta.node_hash == trigger_hash
+                                || q.replay_hops >= MAX_COALESCED_REPLAY_HOPS
+                            {
+                                return false;
+                            }
+                            q.replay_hops += 1;
+                        }
+                        true
+                    });
+                    // Prioritize oldest miss in the highest hop tier over concurrent hop-0 arrivals.
+                    let next = progress
+                        .coalesced_deltas
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(idx, q)| (Reverse(q.replay_hops), *idx))
+                        .map(|(_, q)| q.delta.node_hash);
+                    match (next, target) {
+                        (Some(hash), Some(target)) => {
+                            let sid = Uuid::now_v7();
+                            let req = TreeRepairRequest {
+                                session_id: sid,
+                                requester_peer_id: self.node_name.clone(),
+                                target_peer_id: target.clone(),
+                                model_id: page.model_id.clone(),
+                                tree_kind: page.tree_kind,
+                                cursor: None,
+                                reason: RepairReason::UnknownHash(hash),
+                            };
+                            if let Some(bytes) = encode(&req, |err| {
+                                warn!(model_id = %page.model_id, %err, "failed to serialize tree repair request");
+                            }) {
+                                let now = Instant::now();
+                                progress.session_id = sid;
+                                progress.target_peer_id.clone_from(&target);
+                                progress.started_at = now;
+                                progress.last_activity_at = now;
+                                progress.retry_count = 0;
+                                progress.applied.clear();
+                                progress.terminal_page_index = None;
+                                progress.trigger_hash = hash;
+                                follow_up = Some((target, sid, bytes, hash));
+                            } else {
+                                occ.remove();
+                            }
+                        }
+                        (Some(hash), None) => {
+                            no_peers_hash = Some(hash);
+                            occ.remove();
+                        }
+                        (None, _) => {
+                            occ.remove();
+                        }
                     }
-                    self.request_repair_for_unknown_hash(
-                        &page.model_id,
-                        &queued.delta,
-                        queued.replay_hops + 1,
-                    );
                 }
-            } else {
-                trace!(
-                    model_id = %page.model_id,
-                    kind = ?page.tree_kind,
-                    session_id = %page.session_id,
-                    "repair session completed but current progress changed before cleanup",
-                );
+            }
+            drop(purge_guard.take());
+            if let Some((target, sid, bytes, hash)) = follow_up {
+                let k = format!("{REPAIR_REQUEST_PREFIX}{sid}");
+                self.tree_repair_requests.publish_to(&target, &k, bytes);
+                debug!(model_id = %page.model_id, kind = ?page.tree_kind, hash, target = %target, session_id = %sid, "sent follow-up tree repair request");
+            } else if let Some(hash) = no_peers_hash {
+                warn!(model_id = %page.model_id, kind = ?page.tree_kind, hash, "no alive peers to request repair from; will retry on next unknown delta");
             }
         } else {
-            let applied_keys: Vec<(u64, String)> =
-                if applied > 0 && !non_terminal_snapshot.is_empty() {
-                    non_terminal_snapshot
-                        .into_iter()
-                        .filter(|queued| {
-                            self.tree.apply_known_remote_insert(
-                                &page.model_id,
-                                queued.delta.tree_kind,
-                                queued.delta.node_hash,
-                                &queued.delta.worker_url,
-                            )
-                        })
-                        .map(|queued| (queued.delta.node_hash, queued.delta.worker_url))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+            let (applied_keys, _) = if replay_snapshot.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                self.replay_coalesced_snapshot(&page.model_id, replay_snapshot)
+            };
             if let Some(mut entry) = self.outstanding_repairs.get_mut(&key) {
                 if entry.session_id == page.session_id {
                     entry.last_activity_at = Instant::now();
                     if !applied_keys.is_empty() {
-                        entry.retain_coalesced_deltas(|queued| {
-                            !applied_keys.iter().any(|(h, w)| {
-                                *h == queued.delta.node_hash && w == &queued.delta.worker_url
-                            })
-                        });
+                        entry.retain_coalesced_deltas(|q| !has_coalesced_key(&applied_keys, q));
                     }
                 }
             }
@@ -1501,8 +1530,9 @@ impl TreeSyncAdapter {
                     })
                 {
                     let buffered_deltas = abandoned.coalesced_deltas.len();
-                    let (replayed_deltas, _) =
-                        self.apply_coalesced_deltas(&key.0, abandoned.coalesced_deltas);
+                    let (replayed, _) =
+                        self.replay_coalesced_snapshot(&key.0, abandoned.coalesced_deltas);
+                    let replayed_deltas = replayed.len();
                     error!(
                         model_id = %key.0,
                         kind = ?key.1,
@@ -1621,6 +1651,12 @@ impl TreeSyncAdapter {
             }
         }
     }
+}
+
+fn has_coalesced_key(keys: &[CoalescedKey], queued: &CoalescedDelta) -> bool {
+    keys.iter().any(|(h, w, rev)| {
+        *h == queued.delta.node_hash && *rev == queued.revision && w == &queued.delta.worker_url
+    })
 }
 
 fn collect_matched_page_promotions<'a>(
