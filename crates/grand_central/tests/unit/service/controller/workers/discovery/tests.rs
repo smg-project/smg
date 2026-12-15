@@ -1603,3 +1603,5 @@ async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later
     assert_eq!(read.facts.models, ["served"]);
     Ok(())
 }
+
+mod written_rows;
