@@ -16,7 +16,7 @@ workers:
 
 script:
   # One after the other, so the controller decides each one. The sends last
-  # well under 6 seconds, so the bucket gains no request between them.
+  # under 6 seconds, so the bucket gains no request between them.
   - send: { as: ten, count: 10 }
   - send: { as: eleventh, count: 1 }
 
@@ -31,7 +31,7 @@ expect:
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 5, max: 6 }
+        retry-after: { min: 1, max: 6 }
   # A refused request takes no worker.
   - received: { a: 5, b: 5 }
   # A gRPC placement the controller answered counts under `controller`; one

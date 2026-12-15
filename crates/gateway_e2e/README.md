@@ -149,7 +149,7 @@ Its first request still goes in that band: the idle record can reach the engine 
 
 ## What is not here yet
 
-- A worker speaks HTTP. The gRPC wires follow.
+- A cell with a gRPC worker has only gRPC workers, no `send.to` and no open send with a `body`.
 - A controller runs one replica, and every send goes to the first gateway.
 - A cell uses one plan: a request that one worker answers alone. Pairs follow.
 - No check yet holds the cells against the spec's schema, word by word.

@@ -9,10 +9,10 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 |---|---|
 | `shows` | What the cell shows, in one sentence. |
 | `gateway.args` | Words added to the gateway's command line. |
-| `workers` | The mock workers, each a process of its own that speaks HTTP. |
+| `workers` | The mock workers, each a process of its own that speaks HTTP, or gRPC where `wire` says so. |
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. Nor is one named `since`, `until`, `each` or `fleet`, the words a map of counts by worker holds beside the names. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
-| `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Not supported yet. |
+| `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Unwritten, `http`. A cell with a gRPC worker has only gRPC workers, no `send.to` and no open send with a `body`. |
 | `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. Not supported yet. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
