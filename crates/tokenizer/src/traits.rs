@@ -892,7 +892,10 @@ pub trait Decoder: Send + Sync {
 
     /// A dedicated per-stream decoder, when the backend has a cheaper
     /// algorithm than [`decode_step`](Self::decode_step) (byte-level BPE
-    /// vocabularies do). `None`, the default, means callers use `decode_step`.
+    /// vocabularies do). Each token must decode the same wherever it stands in
+    /// the stream; a decoder that renders the first token differently belongs
+    /// in [`sequence_decoder`](Self::sequence_decoder). `None`, the default,
+    /// means callers use `decode_step`.
     fn incremental_decoder(
         &self,
         skip_special_tokens: bool,
@@ -901,11 +904,12 @@ pub trait Decoder: Send + Sync {
         None
     }
 
-    /// A per-stream decoder for a whole-sequence stream such as
-    /// [`crate::Sequence`]. Unlike [`incremental_decoder`](Self::incremental_decoder),
-    /// this may return a position-dependent decoder (such as standalone
-    /// `Metaspace`) that does not keep a sliding token window for callers
-    /// that replay context boundaries. Defaults to
+    /// A per-stream decoder for a stream that starts at the sequence's first
+    /// token, such as [`crate::Sequence`]. Unlike
+    /// [`incremental_decoder`](Self::incremental_decoder), it may depend on a
+    /// token's position (standalone `Metaspace` renders the first kept token
+    /// differently), so callers that replay context windows must use
+    /// [`incremental_decoder`](Self::incremental_decoder). Defaults to
     /// [`incremental_decoder`](Self::incremental_decoder).
     #[inline]
     fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
