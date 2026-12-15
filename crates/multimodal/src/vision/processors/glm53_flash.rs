@@ -784,7 +784,7 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool>(
 /// where `split_rows` enters the split of one run once a row; on every other
 /// target (AArch64, x86-64 without AVX2) both are a split call a row. The
 /// planes are the same bytes on every target.
-fn splits_short_rows(patch: usize) -> bool {
+pub(super) fn splits_short_rows(patch: usize) -> bool {
     (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch)
 }
 
