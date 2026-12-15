@@ -1,7 +1,10 @@
-//! A controller served over a row's fleet: its configuration, the fleet's
-//! fill with its bands, and the serving thread. A child of the bench's
-//! root: it reads the root's private `Shape`, `Fleet`, `model` and the
-//! common `filled`.
+//! Loopback controller and synthetic fleets. The bands in `fill` set only the gateway
+//! rows' running ceiling (see `READS_LOADS`). The intended reports model ties from leases.
+//!
+//! For wire requests without a prompt size, leases book no token work. Dispatch credits
+//! one request's work (mean prefill) until the member's next report. Gateway rows need
+//! a single least-loaded member. From 128 members, the lowest band would tie and credits
+//! would rotate the pick. Rows without session dispatches would space bands one request apart.
 
 use std::{
     env,
@@ -32,42 +35,31 @@ use tonic::{metadata::AsciiMetadataValue, Request};
 use super::{filled, model, threads::RUNTIME, Fleet, Road, Shape};
 
 const PRESET: &str = "least_load";
-/// The document of a row of hashed prompts: the preset that reads sent
-/// prefixes.
+/// Use the controller's sent-prefix tree for hashed prompts.
 const HASHED_PRESET: &str = "cache_aware";
-/// The budget of tokens a minute that a limited row's admission states: no
-/// run spends it, so no request of the row is refused.
+/// Tokens per minute. No run exhausts this budget.
 const BUDGET: u32 = u32::MAX;
-/// The tokens a worker's sends may hold under a row's load limit: no run
-/// reaches it, so no request of the row is held.
+/// Sent tokens per worker. No run reaches this limit.
 const ROOM: u32 = u32::MAX;
 
-/// The pair plan of the pair count cell: the plan of the engine's own
-/// pair cells (`pair_classes`), least load on each side.
+/// Match the engine's `pair_classes` plan.
 const PAIR_PLAN: &str = r#"{
   "apiVersion": "smg.policy/v1",
   "profiles": {
     "side": { "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-load"], "pick": "best" }
   },
   "bindings": [
-    { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "side", "decode": "side" } }
+    { "plan": "pd-pair", "profile": { "prefill": "side", "decode": "side" } }
   ]
 }"#;
 
-/// The requests every member reports beneath its band: more than a wire row
-/// has decisions ([`wire`] checks each row's count), so no count of leases
-/// on file reaches it and a lease on file moves no row's cost.
+/// Base requests per planned report. Even all the row's leases together must stay
+/// below this so builds with and without leases would see the same costs.
 pub(super) const HELD: u32 = 1 << 21;
-/// The requests between two bands of a row that tells its dispatches,
-/// where a row that tells none has one: twice the floor beneath the bands,
-/// so more than twice a wire row's decisions. A dispatch told is credited
-/// to its member at one request's work (the load stage's mean prefill, a
-/// request naming no size) until that member's next report, and every
-/// dispatch of a row falls on its least member: the credits stay beneath
-/// the next band, and a dispatch told moves no row's place.
+/// Gateway band spacing in requests. Even crediting every dispatch to one member
+/// must leave it below the next band.
 const APART: u32 = 2 * HELD;
 
-/// The seed of the order the members are dealt to their bands in.
 const DEAL: u64 = 0x0B_A4D5;
 
 /// A controller served on its own thread and runtime.
@@ -80,8 +72,7 @@ pub(super) struct Served {
 
 impl Served {
     pub(super) fn stop(self) {
-        // The serve hears the stop unless it already ended, which its
-        // thread's end tells.
+        // Joining also catches a serving thread that failed before the stop.
         drop(self.stop);
         self.thread
             .join()
@@ -97,16 +88,8 @@ fn listener(name: &str, scopes: &[Scope]) -> Listener {
     Listener::of(name.to_owned(), loopback(), scopes.to_vec(), None)
 }
 
-/// The binary's default shape on ephemeral loopback ports. A counted row
-/// asks its members' loads once an hour: at the default interval a poll of
-/// the whole fleet can fall inside a counted window, and its allocator
-/// calls would be read as the decisions'.
-///
-/// Under the regime streams' knob ([`regimes`]) every row's monitor polls
-/// each second, a counted row's too, so that its streams are told at
-/// their shortest interval. Its count then holds the monitor's polls and
-/// the streams' ticks beside the decisions: it is read with four streams
-/// against none, over runs of one length.
+/// Count rows poll hourly to avoid charging a fleet poll's allocations to decisions.
+/// An explicit regime count overrides this, even for zero streams (see [`regimes`]).
 fn config(shape: Shape) -> Config {
     let mut config = Config::of(
         "bench-controller".to_owned(),
@@ -129,26 +112,23 @@ fn config(shape: Shape) -> Config {
     config
 }
 
-/// The regime streams a run holds open beside its rows, where
-/// `DECIDE_STREAM_REGIMES` names a count: the load monitor then polls every
-/// second, and each stream is told every model at that interval, the
-/// shortest a stream is given. A count of 0 opens none under the same
-/// monitor: the row a count of four is read beside.
+/// `DECIDE_STREAM_REGIMES` sets the number of `WatchRegime` streams. The monitor then polls
+/// every second and each watch reports every model at that shortest interval.
+/// Compare four streams against zero at equal run length. Counts include polls,
+/// stream ticks and reader work.
 fn regimes() -> Option<usize> {
     let count = env::var("DECIDE_STREAM_REGIMES").ok()?;
     Some(count.parse().expect("a count of regime streams"))
 }
 
-/// The band of each of `members` rows, a band a request above the one
-/// before it. The rows are dealt in an order shuffled by a fixed seed to
-/// bands of one row and of two by turns; over 512 members to bands of
-/// eight and of sixteen, a sixty-fourth of the rows a unit.
+/// One SplitMix64 draw per swap fixes the shuffle across builds. At 8 and 64 members,
+/// bands alternate between one and two rows. At 512, they alternate between eight and
+/// sixteen so the first alone has more members than a pick has places.
 fn bands(members: u32) -> Vec<u32> {
     let rows = usize::try_from(members).expect("a count that fits");
     let mut order: Vec<usize> = (0..rows).collect();
     let mut state = DEAL;
     for last in (1..rows).rev() {
-        // One value of SplitMix64 a swap: the same order on every build.
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut drawn = state;
         drawn = (drawn ^ (drawn >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -173,12 +153,8 @@ fn bands(members: u32) -> Vec<u32> {
     band_of
 }
 
-/// The health policy of a member of the bench: its probes off. A member's
-/// host resolves nowhere, so every probe of it fails, and a member that
-/// fails the policy's count of probes in a row is taken for unhealthy. A
-/// run longer than that patience found its fleet empty: the row's plan
-/// keeps healthy members alone, and a decision that found none ended the
-/// run. A member with its probes off is asked none and stays ready.
+/// Synthetic hostnames do not resolve. Repeated failed probes would eventually
+/// leave no healthy picks. Keep members ready after connect for the whole run.
 fn unprobed() -> HealthPolicy {
     HealthPolicy {
         probes: false,
@@ -186,9 +162,7 @@ fn unprobed() -> HealthPolicy {
     }
 }
 
-/// What a member of an encode plan's row says of an item's handoff: an
-/// encoder pushes its output and a prefill takes it, over one connector. A
-/// decode says nothing, and neither does a member of any other row.
+/// In encode rows, the encoder pushes to prefill over a shared connector.
 fn offer(road: Road, role: Role) -> EncodeOffer {
     let mut said = EncodeOffer::default();
     if road.encodes() && matches!(role, Role::Encode | Role::Prefill) {
@@ -200,38 +174,11 @@ fn offer(road: Road, role: Role) -> EncodeOffer {
     said
 }
 
-/// The shape's fleet: ready members under the row's preset as generation
-/// 1, written through `objects`, the controller's holder of its worker
-/// objects. No report is written for them ([`READS_LOADS`]):
-/// the bands ([`bands`]) set each member's ceiling alone, at twice the
-/// highest band's report, where a row that tells its dispatches stands its
-/// bands apart ([`APART`]).
-/// A shared fleet is one set of members that serve every model; fleets of
-/// their own are the same count a model, over members that serve it
-/// alone. A pair plan's row holds that many members a side, under the pair
-/// cell's plan. An encode plan's row holds that many encoders too, under
-/// the row's preset on each of its three sides: an encoder pushes an item's
-/// output and a prefill takes it, over one connector ([`offer`]), and every
-/// member of the row names one runtime.
-///
-/// The fill pays each member's HTTP client too. A worker object builds its
-/// client at its first use. Left to the load monitor's first poll, on the
-/// controller's runtime, the builds run beside a row's decisions and are
-/// read as theirs, and a pair's two sides hold both runtime threads of a
-/// count cell for as long as their builds take. A session that opens
-/// meanwhile is read late, and a controller may end a session whose
-/// `Hello` it reads later than its own bound on the wall clock: under an
-/// instruction counter the builds outlast that bound many times over.
-///
-/// A worker's accessor panics where no client builds at all. The fill takes
-/// the first such panic and asks no further member. The monitor's read of
-/// such a worker brings no report, and the row runs on.
-///
-/// No member is probed ([`unprobed`]): each is ready by the connect signal
-/// the fill gives it, for a run of any length.
-///
-/// `catalog` is the controller's own, which a row under a load limit is
-/// validated over ([`sending`]).
+/// Use the controller's stage registry for load limits. Enforced scheduling requires
+/// a host that can hold requests. Try to build HTTP clients before the first poll.
+/// Lazy builds can inflate decision costs and occupy both runtime threads of a pair
+/// count cell. Under instruction counting the controller may close a session if
+/// that delays reading Hello past its deadline.
 fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry, shape: Shape) {
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let fleets: Vec<(String, Vec<String>)> = match shape.fleet {
@@ -265,9 +212,7 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry
             .flat_map(|&(role, name)| (0..shape.members).map(move |index| (role, name, index)));
         for (role, name, index) in rows {
             let key = format!("http://{name}-{fleet}{index}.fleet:8000");
-            // An encoder hands an item to a prefill of its own runtime, so
-            // an encode plan's row names one for every member. A member of
-            // any other row names none, as it did.
+            // Use the same runtime for encoder and prefill so they can hand off the item.
             let engine_kind = if shape.road.encodes() {
                 "bench".to_owned()
             } else {
@@ -322,16 +267,12 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry
     if shape.road.limited() {
         document = limited(&document);
     }
-    // A row under a load limit is validated as the service validates a
-    // document it is handed, over the controller's own catalog: an
-    // admission under `enforce` asks a host that holds requests.
     let spec = match shape.road.sent() {
         Some(term) => AppliedSpec::validate_in(&sending(&document, term), catalog, &[]),
         None => AppliedSpec::validate(&document),
     };
     let spec = spec.expect("the document validates");
     store.apply(spec).expect("above the unbound start");
-    // The first model's members of each side, read off the holder's cut.
     let (first, on_file) = (model(0), objects.checkpoint(store).rows);
     for &(role, _) in sides {
         let serves = |row: &&WorkerRow| row.facts.role == role && row.facts.models.contains(&first);
@@ -339,7 +280,8 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry
         assert_eq!(ids.len(), shape.members as usize, "the {role:?} members");
         filled::filled(&ids, &first);
     }
-    // Asked for the build alone: the monitor's first poll finds the client.
+    // The accessor can panic if no client builds. Stop trying on the first panic.
+    // A poll of such a worker yields no report and the run continues.
     for member in objects.registry().get_all() {
         let built = panic::catch_unwind(AssertUnwindSafe(|| {
             member.http_client();
@@ -350,10 +292,7 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry
     }
 }
 
-/// `document` under a limit of tokens: its first binding names an admission
-/// that is on, with one limit of [`BUDGET`] tokens a minute for the
-/// admission, in `enforce`. The admission states no load limit, so it holds no
-/// request: every decision of the row is charged and placed.
+/// With [`BUDGET`] and no load limit, admission charges each request without holding it.
 fn limited(document: &PolicySpec) -> PolicySpec {
     let mut written = serde_json::to_value(document).expect("the document serializes");
     let limit = serde_json::json!({
@@ -366,31 +305,28 @@ fn limited(document: &PolicySpec) -> PolicySpec {
     serde_json::from_value(written).expect("a well-formed document")
 }
 
-/// `document` under a load limit: its first binding names an admission
-/// that holds every band under zero in one queue, in `enforce`. Its one
-/// load limit reads `term` on the `single` side against [`ROOM`] a worker,
-/// which no run reaches: every request of the row is booked at its filing
-/// and placed, and none takes a ticket.
+/// One enforced queue covers negative priorities. The limit reads `term` on the single
+/// role. With [`ROOM`] per worker, requests are booked at filing and placed without tickets.
 fn sending(document: &PolicySpec, term: &str) -> PolicySpec {
     let mut written = serde_json::to_value(document).expect("the document serializes");
-    let load_limit = serde_json::json!({ "used": { term: 1 }, "capacity_per_worker": ROOM });
+    let load_limit = serde_json::json!({ "limit": ROOM, "metrics": [{ "name": term }] });
     let scheduler = serde_json::json!({
         "mode": "enforce",
         "retry_after_s": { "min": 1, "max": 2 },
-        "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
     });
-    written["admissions"] =
-        serde_json::json!({ "batch": { "load_limits": [load_limit], "scheduler": scheduler } });
+    written["admissions"] = serde_json::json!({ "batch": {
+        "load_limits": { "single": [load_limit] },
+        "scheduler": scheduler
+    } });
     written["bindings"][0]["admission"] = "batch".into();
     serde_json::from_value(written).expect("a well-formed document")
 }
 
 /// Serves a controller over the shape's fleet; returns once it leads.
 pub(super) fn serve(shape: Shape) -> Served {
-    // The stock process's word at its start: it installs no recorder of the
-    // process, and a worker object keeps the handle of its gauge. A row
-    // counted without it builds a key at each lease, which that process
-    // does not.
+    // Match the stock process, which installs no process recorder. Workers keep
+    // gauge handles so the count excludes building a key per lease.
     handles::recorder_installed();
     let (ready, bound) = std_mpsc::channel();
     let thread = thread::Builder::new()
@@ -427,13 +363,11 @@ pub(super) fn serve(shape: Shape) -> Served {
                 let mut readiness = controller.readiness();
                 let (stop, stopped) = oneshot::channel::<()>();
                 let serving = controller.serve(async {
-                    // The bench's drop of its end is the stop.
                     let _ = stopped.await;
                 });
                 let told = async {
                     assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-                    // The regime streams stand from here to the stop, read
-                    // on this runtime: their reader's work counts too.
+                    // Keep the readers on the controller runtime until shutdown.
                     let mut watched = JoinSet::new();
                     for _ in 0..regimes().unwrap_or(0) {
                         let mut client = GrandCentralClient::connect(format!("http://{control}"))

@@ -130,8 +130,9 @@ async fn send_to_worker(
 
     worker::record_router_request(model_id, false);
     let (url, req_headers) = worker::build_request(&*req_ctx.worker, req_ctx.headers.as_ref());
+    let client = req_ctx.worker.http_client();
     let response = worker::send_request(
-        &router.http_client,
+        &client,
         &url,
         &req_headers,
         &req_ctx.request,

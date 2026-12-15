@@ -6,6 +6,20 @@ Section 3 of [the design](design.md), on a page of its own: section 3 and its pa
 
 Section 14 names the parts of it that are on main in part, each with what is missing.
 
+**The target design changes this shape, and it is not built yet.**
+[The target design of the policy spec](design-target-spec.md) is section 17 of the design, and [its table](design-target-spec.md#what-changes-against-main) lists each difference to main.
+It turns four things that this section states as main has them:
+
+- The blocks `overload` and `sessions` leave the binding.
+
+- The filters `not-overloaded` and `has-room`: one filter, `has-capacity`, takes their place.
+
+- The two documents of section 3.2, which name those filters.
+
+- The document that the routing settings build, in section 3.3: it writes the same fields.
+
+Every record, document and table below is main's.
+
 A policy document says how workers are chosen.
 It has a generation number.
 A new document replaces the old one whole, under a number above the old one's.
@@ -23,6 +37,10 @@ pub struct PolicySpec {
     pub signals: BTreeMap<String, SignalSpec>,   // named values of a worker's report that stages read
     pub plugins: BTreeMap<String, NamedPlugin>,  // the loaded plugins the profiles name: section 12
     pub profiles: BTreeMap<String, ProfileSpec>, // the profiles (required, as `apiVersion` is)
+    pub sessions: BTreeMap<String, SessionsSpec>, // the sticky rules, each under a name
+    pub admissions: BTreeMap<String, Admission>, // the admissions a binding can name
+    pub tenants: BTreeMap<String, TenantSpec>,   // the tenant ids a binding or canary can name,
+                                                 // each with its priority and its cap, where written
     pub plans: PlansSpec,                        // rules of the prefill-decode plan
     pub bindings: Vec<BindingSpec>,              // in order; the first match wins; an empty
                                                  // list binds a lone profile under the `single`
@@ -30,6 +48,18 @@ pub struct PolicySpec {
                                                  // profiles
     pub explain: ExplainSpec,                    // which decisions are kept to be explained:
                                                  // every Nth
+}
+
+pub struct ViewSpec {
+    pub headers: Vec<String>,                // request headers a stage may read
+    pub block_size: Option<u32>,             // token block size until a worker publishes one
+    pub boundaries: Vec<u32>,                // token positions for prefix keys
+    pub max_block_hashes: u32,               // most block hashes a request carries
+    pub max_report_age_ms: Option<u64>,      // oldest load report the stages may use
+    pub labels: Vec<String>,                 // worker labels a stage may read
+    pub zones: Vec<String>,                  // zones a stage may tell apart
+    pub engines: Vec<String>,                // runtime families, written `runtimes`
+    pub routing_key: Option<RoutingKeySpec>, // where every binding's requests read their routing key
 }
 
 pub struct ProfileSpec {
@@ -42,39 +72,36 @@ pub struct ProfileSpec {
 
 pub struct BindingSpec {
     pub matcher: Match,                      // which requests the binding takes (written `match`)
-    pub profile: Option<String>,             // the profile of a single decision
+    pub profile: Option<ProfileNames>,       // one name under `single`, a map by side otherwise
     pub plan: Option<PlanName>,              // `single` (default), `pd-pair` or `epd`
-    pub profiles: BTreeMap<String, String>,  // a profile for each side of a pair
+    pub labels: Vec<String>,                 // the labels of the view each worker must carry
     pub overload: Option<OverloadSpec>,      // the overload switch (`enabled`) and shed word (`shed_when_all_vetoed`) of these workers
-    pub routing_key: Option<RoutingKeySpec>, // where a request's routing key is read from
-    pub sessions: Option<SessionsSpec>,      // sticky sessions
+    pub sessions: Option<String>,            // the name of a sticky rule under `sessions`
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
+    pub admission: Option<String>,           // the name of an entry in `admissions`
     // what of an admission and of a canary is built: section 14
 }
 
 pub struct Match {
-    pub model: String,     // an exact id, `prefix*`, `*suffix` or `*`
-    pub phase: Vec<Phase>, // single, prefill, decode, encode; empty covers every phase
+    pub model: String, // an exact id, `prefix*`, `*suffix` or `*`
     // The five fields that read a fact of the request (section 14):
     pub prompt_tokens: Option<Bounds<u32>>, // the prompt's size, a closed range
     // its estimated uncached tokens, a closed range, where the host's engine takes the estimate
     pub uncached_tokens: Option<Bounds<u32>>,
-    pub tenant: Option<String>,             // the request's tenant, under a host that states it
-    pub priority: Option<Bounds<i32>>,      // its priority band, a closed range, under such a host
+    pub tenant: Option<String>,             // an id listed in `tenants`
+    pub priority: Option<Bounds<i32>>,      // a closed range of bands after the tenant's cap
     pub header: Option<HeaderMatch>,        // a header of the view: present, or one value of it
-    // No fact of a request: the labels of the view a worker must carry to take the binding's
-    // requests, under a host whose catalog says that it holds them (below)
-    pub labels: Vec<String>,
 }
 ```
 
-A binding matches a request by its model and its phase.
+A single request passes over a binding of `pd-pair` or `epd`.
 The first match in document order wins.
-A binding may list labels of the view in its match (`match.labels`).
-They choose no request: the binding takes the requests its other fields take.
-The engine over worker lists holds each one to the workers whose rows carry every label, as places of the request (`Constraints::places`), behind the one call the function that decides a made single request makes and ahead of every way that decision runs (`engine/in_process/binding_labels.rs`).
+The spec states its key sources once under `view.routing_key`, and every binding reads them.
+Without that block, a binding reads its sessions rule's headers, or reads no key where it has no rule.
+A binding may list labels of the view under its own `labels` key.
+The engine over worker lists holds each request to the workers whose rows carry every label, as places of the request (`Constraints::places`), behind the one call the function that decides a made single request makes and ahead of every way that decision runs (`engine/in_process/binding_labels.rs`).
 Such a request is made, but for one place.
 A binding that asks nothing but its labels is decided by one pick where the call that places a request states it (`InProcess::place`), under four of the crate's own pickers.
 Under round robin the pick is the next turn of the list's cut (its workers that carry the labels), a rotation that a whole decision held to those workers turns too while it keeps them all.
@@ -96,7 +123,7 @@ A request with no item reads no encoder.
 A draw asks about any worker of its list, so the pair of a labelled binding is asked by no draw (`Engine::hold_to_labels`).
 A labelled pair whose decode's side alone reads a number counts it among the decodes its host lent, whatever their labels, and takes the decode it reaches only where that decode carries them (`Constraints::counted`).
 A number that reaches another sheds the pair under `target-worker`, for the decodes.
-A labelled encode request whose decode's side alone reads a number counts it so too, among the lent decodes that its encode pass admits (`Scratch::counted_places`).
+A labelled encode request whose decode's side alone reads a number counts it so too, among the lent decodes that its encode pass admits (`Scratch::hold_counted_to_vision`).
 The validator takes the field under every plan, over a catalog that says its host holds labels (`StageRegistry::holding_labels`): the stock controller's and the SMG gateway's.
 A binding that says `override: allowed` lets a request name the profile that decides it.
 The validator takes that field in the build of a host that says it hands names (`StageRegistry::naming_profiles`), and refuses it in any other.
@@ -129,7 +156,7 @@ A `pd-pair` binding or an `epd` binding of such a document can say `override: al
 A held document writes the name on that one binding's two sides, and the bindings one model's requests can take may name a decode profile each.
 Beside a pair's canary `override: allowed` stands too: a held document writes no canary on its binding, so no canary draws a request that names another profile.
 A sessions rule that says `issue_session_id` has a request that brings no key issued one.
-The id is one more source of the binding's key, read behind its own under a name no request header bears: `ISSUED_SESSION`, a colon and the header the id comes back under, as in `:session:x-session-id`.
+The id is one more source of that binding's key alone, read behind the spec's own under a name no request header bears: `ISSUED_SESSION`, a colon and the header the id comes back under, as in `:session:x-session-id`.
 An issued key names that source.
 A host that issues ids lends each request a value (`engine::IssuedSession`, in `PlaceRequest::issued_session`).
 The engine asks it under that name alone, and it answers an id derived of the host's own id of the request.
@@ -159,23 +186,30 @@ The decode decided again states that count and asks no list, so its decision fin
 Such a document hashes every prompt whole, and none of its requests is picked or drawn ahead of its making.
 A tenant is compared by its fingerprint, and by its text where the request holds the text.
 A header is found by its place in `view.headers`.
-A tenant and a band are matched under a host whose stage catalog says it states that fact (`StageRegistry::stating_tenants`, `StageRegistry::stating_priorities`).
-Over any other catalog the field is refused as not in this build: such a binding would take no request there.
-The standalone controller says both of itself, over every catalog it is bound over: a decision there takes the two off its client's frame, and it checks no caller.
-A frame that states no tenant is of none, and one that states no band is in band 0.
+A tenant match needs `StageRegistry::stating_tenants` on the host's catalog.
+Every catalog takes a priority match.
+
+The standalone controller declares `stating_tenants` over every catalog it is bound over.
+It takes the tenant from its client's frame and checks no caller.
+A frame that states no tenant is of none.
+A gateway sends the priority its request asks for in the frame, before the cut.
+The controller only applies its [tenant's cap](policy-spec.md#tenants), including when the number is 0.
 
 The engine of a document that states such a field keeps a table with no place in it.
 Each lookup misses that table, as the lookup of a model no binding names does, and the miss reads the bindings in document order with the request's facts.
 A lookup that finds its binding under any other document runs none of that, so such a document pays nothing for the fields.
+
 A host's list of one model's workers keeps the bindings its model's requests can take, where each asks a prompt's size, a band or nothing.
-It keeps none where one of them asks a band under a document that states a tenant's highest band, which cuts the band a match reads.
+Every priority match reads the cut band.
 A plain request of that model that is placed ahead of its maker is then asked by the kept bindings alone, so the document's other bindings cost it nothing.
+
 A host also asks some things of a model alone.
 They are answered where one binding takes the model's every request.
 Where the model's first binding states such a field, `needs_for` answers the union over the bindings its requests can take, and `place_for` says that no pick alone decides the place.
-A question about who holds a prompt (`affinity_rows_cap`, `warm_up_rule_for`) answers there for the first profile among those bindings that reads holders.
-The validator leaves a model's requests one such profile, or several that are named the same rows.
-Over the catalog of a host that asks by the placing calls it takes two that read rows of their own too: that host keeps a table of holders for each, and these questions answer for the first.
+
+The first profile that reads holders supplies the model's `affinity_rows_cap` and `warm_up_rule_for` at that phase.
+All profiles that share a table must read the same rows.
+For `single` bindings, a host that uses the placing calls can keep a table for each set of rows.
 
 Under a `single` binding whose canary profile alone reads who holds a prompt, the same questions answer for the canary's profile.
 The binding's own profile reads no holder there, so the list's one table is the canary's.
@@ -231,15 +265,20 @@ Where none of them takes that request, it asks the shadow of the first, which th
 Each of those decisions hands its sides' shadows the place of the binding it ran under: no lookup stands beside the decision's own, under any document.
 A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
 
-Every host refuses a side that reads who holds a prompt beside such a field, on a binding of either plan.
-A routing key stands there on a binding of either plan, under a host that keys a request by the request's own binding: each of a pair's two decisions reads the key off the sources of the binding its own request takes, and an encode request's pass reads it so too, for its pair's sides alone: an item's own key picks its encoder.
+Under `pd-pair`, each side's first binding that reads holders determines how the host reads its table before a request arrives.
+At the first decision, the matched binding's prefill profile or its canary determines whether to read the column and report overlap.
+If the deciding profile reads no holders, the host skips the prefill column and tree and records no prefill send.
+The decode side uses its own table, including when the host asks for a decode again.
+Every host still refuses holder reads on `epd` sides beside a request match.
+
+The spec's routing key stands there under a binding of either plan, under every host: each of a pair's two decisions reads the key off the sources of the binding its own request takes, and an encode request's pass reads it so too, for its pair's sides alone: an item's own key picks its encoder.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
 On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them, or, where the model's bindings read the ring by two rules, such a profile of the request's own binding.
 A pair that other canary took walks the ring where its decode is decided again under such a binding.
 `override: allowed` is taken there on a binding of either plan, beside a canary too: the profile a request names decides both sides of its pair.
 
-A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
-A sessions rule stands on a binding of either plan: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
+A binding of either plan matches by priority under every catalog and by tenant under a host that states tenants.
+A binding of either plan may name a sessions rule: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
 A host that keys a request by its own binding takes rules of two keys there, and any other host holds a model's bindings of either plan to one key.
 
 ### 3.2 Two documents
@@ -281,7 +320,7 @@ profiles:
 bindings:
   - match: { model: "*" }
     plan: pd-pair
-    profiles: { prefill: prefill, decode: decode }
+    profile: { prefill: prefill, decode: decode }
 ```
 
 ### 3.3 From routing flags to a document
@@ -291,13 +330,17 @@ The crate turns the routing settings into the document they mean.
 The settings include the policy name and its options, the mode, the overload switch and shed word, and the sticky-session options.
 
 ```text
-routing settings ──> RoutingSettings::policy_document() ──> PolicySpec ──> validate ──> AppliedSpec
+routing settings ──> RoutingSettings::policy_document() ──> PolicySpec ──> gateway adds tenant caps ──> validate ──> AppliedSpec
                      (document/routing_settings.rs, a pure function)
 ```
 
 Each of the ten policy names has a preset.
 The presets are in `policies/<name>.rs`, and section 7 lists them.
-A preset also writes what its binding needs: a routing-key policy gets its key sources, and `manual` gets its sessions rule.
+A ring preset writes its sources under `view.routing_key`, and the `manual` preset names its header in its binding's sessions rule.
+The gateway's settings name one list of key sources across all bindings.
+The rings and the sticky override write that list in the view.
+The `manual` policy names its headers in its rules while they are plain headers and no other policy's side reads them.
+The settings refuse two keyed policies whose sides need different lists in the same spec.
 
 The mode and the gateway decide what the document binds:
 
@@ -318,8 +361,8 @@ Where that plan of three sides has no document, the settings say what they said 
 A value the document holds once for every side is among the settings that do so, as a cache block size, where a pair mode's main policy names another than the pair's sides.
 The sticky override is not.
 Its rule stands on the binding of three sides, where it places the pair's two sides, each by its own session, and no item: the gateway's routers share one sticky map, which pins a key a role at a time and has no role for an encoder.
-The binding of every other request holds the rule too, where the override places its requests.
-The encode mode's own binding holds it the same way, so a gateway in that mode starts under the override.
+The binding of every other request names the override's rule too, where the override places its requests.
+The encode mode's own binding names it the same way, so a gateway in that mode starts under the override.
 
 Where the controller's check refuses the document of three sides, the pair binding stands ahead of the binding of every other request, each with the rule.
 Where the check refuses that document too, the mode's own binding stands alone, and in a pair mode a single request is then refused.
@@ -537,11 +580,13 @@ Such a profile's stages keep what they hold, and a decision under way and a new 
 A profile that changed, and a new one, start empty, and read the count of sends that the profiles kept beside them read.
 
 A label writes no signal.
-Into the view it writes only headers the view does not list yet.
+Into the view it writes only headers the view does not list yet, and the spec's routing key where its policy reads one.
+Its keyed side reads the one list of key sources that the settings' other keyed sides read, or names no source, or the settings are refused.
+Where a label needs the key in the view, the manual policy's rules read their headers from that block too.
 A `manual` label adds its key's headers.
-Under the sticky override a label of a policy the override places adds the override's headers, beside a main policy whose binding lists none (`consistent_hashing`).
+A label whose policy the sticky override places adds the override's headers to `view.headers`, even beside a main policy of `consistent_hashing`.
 
-Section 5.1 keeps every profile across a view that differs in its header list alone.
+Section 5.1 keeps every profile across changes confined to `view.headers` and `view.routing_key`.
 So a label that comes or goes resets no stage of another model's profile, wherever its headers stand in the list.
 
 A `cache_aware` label writes its model's own entry of the document's `index` block, where it differs from what the document answers for that model without it.
@@ -585,7 +630,8 @@ A key with nothing under it is refused where a list or a map must stand.
 A list item with nothing in it is refused in a list of the spec's own.
 
 A key with nothing under it reads as a key left out where the field may be null.
-A binding's `profile`, `plan`, `overload`, `routing_key`, `sessions`, `shadow`, `canary` and `admission` may be.
+The view's `routing_key` may be null.
+A binding's `profile`, `plan`, `overload`, `sessions`, `shadow`, `canary` and `admission` may be too.
 
 A local tag, as `!mine`, is refused by its name on a value, a list, a map and a key.
 A global tag is read as YAML reads it.
@@ -665,10 +711,9 @@ The table can also carry the program's own judge of a document (`StageRegistry::
 The check asks the judge first, at every door that validates over the table, and answers a refusal of the judge's as its own.
 A judge builds no stage.
 
-A table can say two things more of its program, and the check asks each behind the judge and ahead of the document's content.
-One is what a caller of the program's requests can be (`StageRegistry::resolving_callers`): the check refuses a binding's tenant, a canary's tenant or a priority band that no request of the program has, in the program's own reason.
-The other is that the program asks a single request at the `single` phase alone (`StageRegistry::asking_singles_at_the_single_phase`): the check refuses a shadow by one profile on a binding whose phase list leaves `single` out.
-A table that says neither is asked nothing.
+A table can say which tenants the program serves (`StageRegistry::resolving_callers`).
+The validator asks it after the judge and before checking the document's content.
+It refuses an id in `tenants`, a binding's tenant or a canary's tenant that no request of the program has, in the program's own words.
 
 **[built]** One default method is shown, `balances_load_against_affinity`: a scorer of a program's own that weighs load against affinity must answer it, because a pair's lift rests on it: the decision of its prefill with the overload filter lifted.
 A scorer that answers yes places a request by who holds the prompt's beginning, and a gate of its own bounds where it sends the request by the workers' load: `prefix-affinity` moves a request off that worker once it is loaded well past the others.

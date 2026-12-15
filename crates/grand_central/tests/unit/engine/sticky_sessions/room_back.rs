@@ -136,7 +136,7 @@ fn a_withdrawn_claim_gives_back_the_room_of_the_entry_it_made_under_no_ttl() {
     table.lookup(s(2), 5, &NO_TTL);
     table.dispatched(s(2), SessionVerdict::Pinned, WorkerId(9), 5);
     // The count stands for the keys no test inserts: the table is full.
-    table.held.keys.store(KEYS, Ordering::Relaxed);
+    table.room.keys.store(KEYS, Ordering::Relaxed);
     let read = table.lookup(s(1), 10, &NO_TTL);
     assert_eq!(table.pins(s(1)), None, "a full table keeps no row");
     // The forgotten worker's key leaves, and room is back.
@@ -200,6 +200,10 @@ fn a_second_call_at_a_claims_instant_keeps_the_entry_it_made_under_no_ttl() {
                 Claim::Standing(WorkerId(1), pinned)
             );
         }
+        let key = s(1).get();
+        let entry = table.shard(key).lock().get(&key).copied();
+        let hidden = entry.map(|entry| entry.hidden_reader);
+        assert_eq!(hidden, Some(true), "a dated second call is hidden: {reads}");
         table.move_claim(s(1), WorkerId(1), WorkerId(0), 10);
         assert_eq!(table.len(), 1, "a second call read the entry: {reads}");
     }
@@ -435,7 +439,7 @@ fn a_request_that_follows_a_claim_on_a_key_made_again_pins_its_key_under_no_ttl(
 /// second request that read the key made again at the same instant: the
 /// key stays, and the second request's claim and dispatch pin it.
 #[test]
-fn a_claim_on_a_key_made_again_stands_behind_another_requests_end_under_no_ttl() {
+fn a_claim_on_a_key_made_again_outlasts_another_requests_end_under_no_ttl() {
     let table = SessionTable::new(0);
     table.lookup(s(1), 5, &NO_TTL);
     table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(9), 5);
@@ -561,7 +565,7 @@ fn a_read_a_full_table_refused_leaves_a_life_begun_since_under_no_ttl() {
     table.lookup(s(2), 5, &NO_TTL);
     table.dispatched(s(2), SessionVerdict::Pinned, WorkerId(9), 5);
     // The count stands for the keys no test inserts: the table is full.
-    table.held.keys.store(KEYS, Ordering::Relaxed);
+    table.room.keys.store(KEYS, Ordering::Relaxed);
     let read = table.lookup(s(1), 10, &NO_TTL);
     assert_eq!(read, [WorkerId(0); 2]);
     assert_eq!(

@@ -1,27 +1,17 @@
-//! Bearer-token auth, keyed by SHA-256 hash of the presented token rather
-//! than the raw value. Hashing first — not a constant-time comparison — is
-//! what makes lookup safe: SHA-256's avalanche property means a guess that's
-//! "close" to a valid token produces an unrelated hash, so there's no
-//! byte-at-a-time timing signal to recover from a plain hash-keyed lookup,
-//! unlike comparing raw secrets.
+//! SHA-256 makes similar bearer tokens yield unrelated lookup keys. That prevents byte-by-byte
+//! inference of the raw token from lookup timing even without a constant-time comparison.
 //!
-//! A bearer that is one of the gateway's own keys ends here: once the caller
-//! is identified ([`DataPlaneCaller`]) the `Authorization` header is removed
-//! from the request, and so is the same key presented under a provider's own
-//! header name (`x-api-key`, `x-goog-api-key`), so no route behind this
-//! middleware reads the gateway's key as the caller's credential for an
-//! upstream. Those upstreams (a self-hosted worker, a third-party provider)
-//! get their own configured key, as they do for a request that carried no
-//! header: the HTTP and PD routers' upstream calls and the external providers apply
-//! the caller's header, else the configured key; an upstream configured
-//! without a key is reached with none. A bearer that is not a gateway key is
-//! refused before that, so a request that reaches a route with its
-//! `Authorization` still on it was not authenticated by this middleware (auth
-//! disabled). The public GET proxies (model and server info, the health
-//! probe) sit outside it: they forward the caller's header as they did and
-//! add no credential of their own, since there "no header" means anonymous.
+//! Behind [`auth_middleware`], a matched gateway key identifies the caller and must never reach
+//! an upstream as the caller's credential. HTTP and PD routers and external providers use the
+//! caller's header if present, otherwise the upstream's configured key, if any. Public GET
+//! proxies for model info, server info and health bypass this middleware. They forward the
+//! caller's header and add no credentials of their own.
 
-use std::{collections::HashMap, fmt::Write as _, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+    sync::Arc,
+};
 
 use arc_swap::ArcSwap;
 use axum::{
@@ -42,32 +32,27 @@ use crate::{
     tenant::{authenticated_tenant_key_from_sha256, DataPlaneCaller, TenantIdentity, TenantKey},
 };
 
-/// Entry in [`AuthConfig`]'s lookup table: the canonical tenant key plus the
-/// configured tenant ID when the key came from `tenant_api_keys`.
+/// Only keys from `tenant_api_keys` carry a configured tenant ID alongside the canonical key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthKeyEntry {
     tenant_key: TenantKey,
     named_tenant_id: Option<Arc<str>>,
 }
 
-/// The configured keys by hash, built at start and swapped whole by a
-/// reload of the key files. The map is shared: the clone axum takes of the
-/// middleware's state on every request is a reference count, whatever the
-/// number of keys, and a request takes the map once.
+/// Axum clones the shared map handle per request at constant cost. Key file reloads swap
+/// in a whole map built the same way as at startup.
 #[derive(Clone)]
 pub struct AuthConfig {
     keys: Arc<ArcSwap<HashMap<[u8; 32], AuthKeyEntry>>>,
 }
 
 impl AuthConfig {
-    /// Single shared key; every caller resolves to the same hash-derived
-    /// identity. Use [`Self::with_tenant_keys`] for per-tenant separation.
+    /// A shared key gives callers one hash-derived identity. See [`Self::with_tenant_keys`].
     pub fn new(api_key: Option<String>) -> Self {
         Self::with_tenant_keys(api_key, &[])
     }
 
-    /// `tenant_api_keys` adds per-tenant keys on top of `api_key`, each
-    /// resolving to its own `auth:<tenant_id>` identity.
+    /// Each tenant key adds an `auth:<tenant_id>` identity alongside the optional shared key.
     pub fn with_tenant_keys(
         api_key: Option<String>,
         tenant_api_keys: &[TenantApiKeyEntry],
@@ -80,8 +65,6 @@ impl AuthConfig {
         }
     }
 
-    /// The keys by hash: the shared key's hash-derived identity, then each
-    /// tenant key's own.
     pub(crate) fn key_map(
         api_key: Option<String>,
         tenant_api_keys: &[TenantApiKeyEntry],
@@ -113,8 +96,7 @@ impl AuthConfig {
         keys
     }
 
-    /// Put `keys` in force and return the map they replace; a request that
-    /// took the previous map finishes under it.
+    /// Returns the old map. Requests that already took it finish under it.
     pub(crate) fn replace(
         &self,
         keys: HashMap<[u8; 32], AuthKeyEntry>,
@@ -122,8 +104,14 @@ impl AuthConfig {
         self.keys.swap(Arc::new(keys))
     }
 
-    /// Whether any key is configured. Empty means [`auth_middleware`]
-    /// passes every request through.
+    pub(crate) fn tenant_keys(&self) -> HashSet<TenantKey> {
+        let keys = self.keys.load();
+        keys.values()
+            .map(|entry| entry.tenant_key.clone())
+            .collect()
+    }
+
+    /// With no keys, [`auth_middleware`] passes every request through.
     pub fn is_enabled(&self) -> bool {
         !self.keys.load().is_empty()
     }
@@ -138,12 +126,8 @@ impl AuthConfig {
             .ok_or_else(|| unauthorized(hash.is_some()))
     }
 
-    /// Whether `token` matches any configured key (shared or per-tenant).
-    /// For callers outside `auth_middleware` that need to distinguish "this
-    /// is one of our own gateway credentials" from "unrecognized token" —
-    /// e.g. `/v1/models`' BYOK short-circuit, which must not treat a
-    /// tenant-scoped key as a foreign upstream-provider credential and
-    /// forward it externally.
+    /// Checks both shared and tenant keys. The `/v1/models` BYOK path must never forward either
+    /// as a caller's provider credential.
     pub fn contains_token(&self, token: &str) -> bool {
         self.keys.load().contains_key(&hash_key(token))
     }
@@ -161,8 +145,7 @@ fn hash_key(key: &str) -> [u8; 32] {
     Sha256::digest(key.as_bytes()).into()
 }
 
-/// The first 16 hex digits of the key's SHA-256: how the access log and the
-/// configuration view name a key without writing it.
+/// The access log and config view use the first 16 SHA-256 hex digits to avoid exposing the key.
 pub fn key_fingerprint(key: &str) -> String {
     fingerprint_of(&hash_key(key))
 }
@@ -177,25 +160,20 @@ pub(crate) fn fingerprint_of(key_hash: &[u8; 32]) -> String {
     id
 }
 
-/// The header names a provider reads its own key from, which an SDK may fill
-/// with the gateway's key beside the bearer (`x-api-key` for the Messages
-/// API's providers, `x-goog-api-key` for Gemini's).
+/// SDKs may repeat the gateway key in `x-api-key` (Messages) or `x-goog-api-key` (Gemini).
 const PROVIDER_KEY_HEADERS: [&str; 2] = ["x-api-key", "x-goog-api-key"];
 
-/// Middleware to validate Bearer token against configured API key(s).
-/// Only active when the router has at least one key configured. A matched
-/// key leaves the request with the caller's identity in its place (see the
-/// module doc).
+/// With keys configured, reject missing or unknown bearers. On success, remove `Authorization`
+/// and store [`DataPlaneCaller`] in request extensions. Remove a provider header in full if
+/// any trimmed text value matches a gateway key. Otherwise the caller's provider key stays.
 pub async fn auth_middleware(
     State(auth_config): State<AuthConfig>,
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    // The map is read once and let go before the inner service runs: a
-    // guard kept across a streaming response would hold one of the thread's
-    // few fast load slots for the response's whole life, and every later
-    // load on that thread, this map's or any other swap's, would pay the
-    // shared count instead.
+    // Use one map for authentication and header removal. Drop the guard before the inner call.
+    // Holding a fast load slot across a stream can force later loads on this thread to use
+    // the shared reference count, even for other `ArcSwap` instances.
     let keys = auth_config.keys.load();
     if !keys.is_empty() {
         let token_hash = bearer_hash(request.headers());
@@ -206,8 +184,6 @@ pub async fn auth_middleware(
             return unauthorized(token_hash.is_some());
         };
 
-        // The access log, when it carries the key: by its fingerprint, never
-        // the key.
         if let (Some(record), Some(hash)) = (
             request.extensions().get::<AccessLogRecord>(),
             token_hash.as_ref(),
@@ -222,13 +198,6 @@ pub async fn auth_middleware(
             None => DataPlaneCaller::new(entry.tenant_key.clone()),
         };
         request.extensions_mut().insert(caller);
-        // The gateway's key is spent: it identifies the caller and nothing
-        // else, and it must not travel on as an upstream's credential; a
-        // gateway key presented a second time under a provider's own header
-        // name goes with it (every value of a repeated header is read, since
-        // the removal takes the whole name), where a caller's own provider
-        // key there stays. The map already in hand answers, not a second
-        // load.
         request.headers_mut().remove(header::AUTHORIZATION);
         for name in PROVIDER_KEY_HEADERS {
             let is_a_gateway_key = request
@@ -247,8 +216,7 @@ pub async fn auth_middleware(
     next.run(request).await
 }
 
-/// Unconditionally rejects with 401 — for route groups that must never fall
-/// back to open just because their auth config happens to be empty.
+/// Always return 401 for routes that must stay closed even with no keys configured.
 pub async fn deny_all_middleware(request: Request<Body>, _next: Next) -> Response {
     let token_presented = request
         .headers()
@@ -259,15 +227,12 @@ pub async fn deny_all_middleware(request: Request<Body>, _next: Next) -> Respons
     unauthorized(token_presented)
 }
 
-/// Internal provenance for serving-plane refusals. Upstream providers may
-/// independently return HTTP 401.
+/// Distinguishes a serving-plane 401 from an upstream provider's 401.
 #[derive(Clone)]
 pub(crate) struct ServingAuthRejected;
 
-/// The serving plane's 401: the `WWW-Authenticate` challenge RFC 6750
-/// requires (`error="invalid_token"` when a token was presented but is not a
-/// configured key) and an OpenAI-style error body, so SDK clients surface a
-/// message instead of a blank error.
+/// Send the RFC 6750 challenge, adding `invalid_token` only for a presented, rejected bearer.
+/// The OpenAI error body gives SDK clients a message to display.
 fn unauthorized(token_presented: bool) -> Response {
     let (challenge, message) = if token_presented {
         (

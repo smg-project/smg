@@ -266,7 +266,7 @@ async fn an_id_kept_in_place_and_one_shared_past_the_bound_serve_alike() {
         unanswered.keep(&kept);
         assert!(unanswered.ids.contains(id.as_slice()));
         assert_eq!(unanswered.oldest_first.len(), 1);
-        unanswered.said(&id);
+        unanswered.forget(&id);
         assert!(unanswered.ids.is_empty() && unanswered.oldest_first.is_empty());
     }
 }
@@ -406,6 +406,20 @@ async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     assert_eq!(link.frames_dropped(), 1);
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
     assert!(states_all(&link, PAGED), "the list is whole, and empty");
+}
+
+/// A report that finds the line over its bound is a fault of the link.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "the report line holds at most LINE reports")]
+fn a_report_that_finds_the_line_over_its_bound_panics() {
+    let link = Link::idle();
+    let mut state = link.shared.state();
+    let over = (0..)
+        .take(LINE + 1)
+        .map(|lease| (Instant::now(), gone(lease)));
+    state.line.extend(over);
+    state.wait(gone(u64::MAX));
 }
 
 /// Whether a frame's reader still takes the mark of the wait under `lease`
@@ -1012,10 +1026,8 @@ fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
         model: String::new(),
         worker_key: u64::MAX,
     };
-    // A pin at its longest takes 41 bytes of its page: its body, and its
-    // entry's tag and length.
     let body = longest.encoded_len();
-    assert_eq!(1 + length_delimiter_len(body) + body, 41);
+    assert_eq!(1 + length_delimiter_len(body) + body, PIN_MAX);
     let page = HelloPage {
         pins: vec![longest; PAGE_PINS],
         last: true,

@@ -14,7 +14,7 @@ fn parts<'a>(
         labels,
         priority: 3,
         cost: 1.5,
-        http_client: Arc::clone(client),
+        http_client: Arc::new(LazyHttpClient::ready(Arc::clone(client))),
         http2: true,
         resilience: ResolvedResilience::default(),
         circuit_breaker: CircuitBreakerConfig::default(),

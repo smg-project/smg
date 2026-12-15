@@ -85,8 +85,8 @@ fn a_pairs_sides_read_the_reports_of_the_snapshot_their_request_is_given() {
         "side": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
       },
       "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "side", "decode": "side" } }
+        { "plan": "pd-pair",
+          "profile": { "prefill": "side", "decode": "side" } }
       ]
     }"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
@@ -557,7 +557,7 @@ pub(super) fn paired_member(
     name: &str,
     role: Role,
     transport: &str,
-    stated: DemandFacts,
+    stated: DemandFacts<()>,
 ) -> WorkerId {
     let key = format!("http://{name}:8000");
     let descriptor = PairingDescriptor {
@@ -641,8 +641,8 @@ fn a_pair_and_its_decode_call_pair_by_the_classes_of_the_documents_pairing() {
               {plans}
               "profiles": {{ "side": {{ "pick": "random" }} }},
               "bindings": [
-                {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-                  "profiles": {{ "prefill": "side", "decode": "side" }} }}
+                {{ "plan": "pd-pair",
+                  "profile": {{ "prefill": "side", "decode": "side" }} }}
               ]
             }}"#
         );
@@ -871,7 +871,7 @@ fn a_decode_call_is_held_to_the_row_its_pairs_first_decision_read_of_the_prefill
     let told = MemoryStore::dispatched(&store, GATEWAY, lease, dispatch, now);
     assert!(told, "the prefill's dispatch files the pair");
     let held = store.held_pair(GATEWAY, lease);
-    let word = held.expect("the laid pair takes a decode side").6;
+    let word = held.expect("the laid pair takes a decode side").prefill_row;
     assert_eq!(word, 0, "a page states no word");
     // Its call takes no worker while nothing moved. Then the prefill's
     // labels are patched to `b` and a decode of `b` joins: the call takes
@@ -1036,8 +1036,8 @@ fn crediting_pair_plan() -> AppliedSpec {
             "decodes": { "pick": "random" }
           },
           "bindings": [
-            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-              "profiles": { "prefill": "prefills", "decode": "decodes" } },
+            { "plan": "pd-pair",
+              "profile": { "prefill": "prefills", "decode": "decodes" } },
             { "profile": "prefills" }
           ]
         }"#;

@@ -57,10 +57,8 @@ impl RemoveFromPolicyRegistryStep {
         }
     }
 
-    /// Closes the encode connections pooled to `url` unless a worker stands
-    /// under it. The pool is keyed by the URL alone: a URL a worker stands
-    /// under again when a removal's close runs keeps its pool, the
-    /// connections dialled before the removal included.
+    /// A new registration at the dial URL keeps the existing pool during cleanup.
+    /// The exact lookup misses ranks registered under `url@rank`.
     pub(crate) fn forget_encode_pool_if_unserved(registry: &WorkerRegistry, url: &str) {
         if registry.get_by_url(url).is_none() {
             TokenSpeedEncoderClient::forget_cached(url);
@@ -123,11 +121,8 @@ impl RemoveFromPolicyRegistryStep {
             app_context
                 .policy_registry
                 .remove_worker_from_policies(worker.url());
-            // Its pooled encode connections go too: the pool is keyed by
-            // this URL and outlived the worker otherwise. A worker
-            // registered under the URL while the cleanups above ran keeps
-            // the pool.
-            Self::forget_encode_pool_if_unserved(&app_context.worker_registry, worker.url());
+            // Ranks share the pool at the dial URL.
+            Self::forget_encode_pool_if_unserved(&app_context.worker_registry, worker.base_url());
         }
 
         // The removed workers' URLs leave their models' trees too, those of

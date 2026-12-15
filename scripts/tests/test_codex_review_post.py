@@ -410,6 +410,82 @@ def test_an_unknown_id_in_still_open_is_ignored():
     assert created["event"] == "APPROVE"
 
 
+def withdrawal_threads():
+    """Three Important findings of Codex on `src/a.rs` and the replies in their threads."""
+
+    def root(comment_id, line):
+        return {
+            "id": comment_id,
+            "in_reply_to_id": None,
+            "user": {"login": post.BOT},
+            "path": "src/a.rs",
+            "line": line,
+            "body": f"{post.MARKER}\n🔴 **Important**: Finding {comment_id}.",
+        }
+
+    def reply(comment_id, root_id, login, body):
+        return {"id": comment_id, "in_reply_to_id": root_id, "user": {"login": login}, "body": body}
+
+    withdrawal = post.render_reply({"reply": "The caller checks it.", "withdraw": True})
+    return [
+        root(1, 11),  # Codex withdrew it for a developer's explanation
+        root(2, 12),  # the same words, by a human and by the legacy login: no withdrawal
+        root(3, 13),  # nobody answered
+        reply(11, 1, "ana", "The caller checks it."),
+        reply(12, 1, post.BOT, withdrawal),
+        # A developer's thanks brings one more reply of Codex, and that reply withdraws nothing.
+        reply(13, 1, "ana", "Thanks."),
+        reply(14, 1, post.BOT, post.render_reply({"reply": "Glad it helped."})),
+        reply(21, 2, "ana", withdrawal),
+        reply(22, 2, post.LEGACY_BOT, withdrawal),
+    ]
+
+
+def later_review(head_sha, output, approved=False):
+    """What Codex posts for a later review of the pull request that holds those threads."""
+    approval = {"id": 5, "state": "APPROVED", "user": {"login": post.BOT}, "body": post.MARKER}
+    api = FakeApi(gets={"repos/o/r/pulls/7/reviews?per_page=100": [approval] if approved else []})
+    prior = post.prior_findings(withdrawal_threads())
+    context = {"mode": "review", "pr": 7, "head_sha": head_sha, "prior_findings": prior}
+    return post.run_post(api, "o/r", context, {"summary": "s", **output}, DIFF)
+
+
+def test_a_finding_codex_withdrew_is_still_handed_with_the_words_of_its_withdrawal():
+    # A later reply in the thread ends no withdrawal, and no other account's words withdraw.
+    prior = post.prior_findings(withdrawal_threads())
+    assert [(f["comment_id"], f.get("withdrawn")) for f in prior] == [
+        (1, "✅ Withdrawn. The caller checks it."),
+        (2, None),
+        (3, None),
+    ]
+
+
+def test_a_withdrawn_finding_brings_no_change_request_back_at_later_heads():
+    # Withdrawn for an explanation with no change of code: each later review still lists it.
+    listed = {"findings": [], "prior_findings_still_open": [1]}
+    assert later_review("head2", listed)["event"] == "APPROVE"
+    assert later_review("head3", listed, approved=True) is None
+
+    # An open finding listed beside it still blocks.
+    both = {"findings": [], "prior_findings_still_open": [1, 3]}
+    assert later_review("head3", both, approved=True)["event"] == "REQUEST_CHANGES"
+
+
+def test_a_withdrawn_finding_whose_defect_is_back_blocks_as_a_new_finding():
+    # Fixed, withdrawn, then brought back by a later push. The review reports the defect anew
+    # on the withdrawn finding's line, as the review prompt has it.
+    again = finding(line=11, body="The caller no longer checks it.")
+    output = {"findings": [again], "prior_findings_still_open": []}
+    assert later_review("head3", output, approved=True)["event"] == "REQUEST_CHANGES"
+
+
+def test_the_review_prompt_names_every_field_of_an_earlier_finding():
+    prompt = Path(__file__).resolve().parents[2] / ".github" / "codex" / "review-prompt.md"
+    named = prompt.read_text(encoding="utf-8")
+    fields = {key for f in post.prior_findings(withdrawal_threads()) for key in f}
+    assert [key for key in sorted(fields) if f"`{key}`" not in named] == []
+
+
 def test_a_draft_pull_request_is_reviewed_like_any_other():
     pr = pr_payload()
     pr["draft"] = True

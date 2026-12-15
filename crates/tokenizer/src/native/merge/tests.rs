@@ -12,8 +12,8 @@ use tokenizers::{
 };
 
 use super::{
-    super::bytes_char, ByteTokens, Merge, MergeTable, BUCKET, HOT_SIDE, PAIR_FILTER_BITS_PER_MERGE,
-    SHORT_PIECE_SMALL, SHORT_PIECE_SYMBOLS, SHORT_PIECE_TINY,
+    super::bytes_char, ByteTokens, Merge, MergeTable, WholeTokens, BUCKET, HOT_SIDE,
+    PAIR_FILTER_BITS_PER_MERGE, SHORT_PIECE_SMALL, SHORT_PIECE_SYMBOLS, SHORT_PIECE_TINY,
 };
 use crate::word_cache::LateBoundModel;
 
@@ -692,6 +692,595 @@ fn a_token_produced_by_two_pairs_merges_as_the_model_does() {
                 "piece {:?} (ignore_merges {ignore_merges})",
                 String::from_utf8_lossy(piece)
             );
+        }
+    }
+}
+
+/// The merges of `bpe` as ids, in rank order: what the file's read hands
+/// `tokens_merged_whole`.
+fn merge_ids(bpe: &BPE) -> Vec<[u32; 3]> {
+    MergeTable::merges_of(&ModelWrapper::BPE(bpe.clone()), bpe).expect("the merges resolve")
+}
+
+/// The 32 merges the gate reads, of bytes no case below uses (pairs over `q..z`),
+/// put first so that a case of a few merges passes the walk's sample.
+fn warmup() -> Vec<(String, String)> {
+    let letters = "qrstuvwxyz";
+    letters
+        .chars()
+        .flat_map(|a| letters.chars().map(move |b| (a.to_string(), b.to_string())))
+        .take(32)
+        .collect()
+}
+
+/// [`model_with`] over the warm-up merges and then `merges`.
+fn warmed(merges: &[(&str, &str)]) -> BPE {
+    let warm = warmup();
+    let all: Vec<(&str, &str)> = warm
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .chain(merges.iter().copied())
+        .collect();
+    model_with(&all, false)
+}
+
+/// What `tokens_merged_whole` proves of `bpe`'s own merges where the load
+/// would ask (`merges_build_up` on its merges), and `None` where it would not.
+fn proven_of(bpe: &BPE) -> (MergeTable, Option<WholeTokens>) {
+    proven_of_list(bpe, &merge_ids(bpe))
+}
+
+/// `list` as the file's read holds it: every listing, a pair listed twice
+/// twice, as ids of `bpe`.
+fn list_ids(bpe: &BPE, list: &[(String, String)]) -> Vec<[u32; 3]> {
+    let id = |token: &str| bpe.token_to_id(token).expect("an entry");
+    list.iter()
+        .map(|(a, b)| [id(a), id(b), id(&format!("{a}{b}"))])
+        .collect()
+}
+
+/// [`proven_of`] over `merges` as the file lists them, the table made of
+/// them as a load makes it of the file's read.
+fn proven_of_list(bpe: &BPE, merges: &[[u32; 3]]) -> (MergeTable, Option<WholeTokens>) {
+    let read = crate::word_cache::ReadBpe {
+        pairs: crate::word_cache::Pairs::new(Some(merges.to_vec().into_boxed_slice())),
+        max_id: None,
+        dense: false,
+        tokens: None,
+        index: None,
+    };
+    let table = MergeTable::from_model(
+        &ModelWrapper::BPE(bpe.clone()),
+        ByteTokens::Alphabet,
+        Some(&read),
+    )
+    .expect("a table of the read");
+    let merges = merges.to_vec();
+    let proven = table
+        .merges_build_up(&merges)
+        .then(|| table.tokens_merged_whole(&merges, bpe.get_vocab_size()));
+    (table, proven)
+}
+
+/// Every token the walk proves merges whole from its bytes.
+fn assert_proven_merge_whole(bpe: &BPE, table: &MergeTable, proven: &WholeTokens) {
+    let (_, alphabet) = alphabet_vocab();
+    for id in 0..bpe.get_vocab_size() as u32 {
+        if proven.holds(id) {
+            let entry = bpe.id_to_token(id).expect("an entry");
+            let raw = unmapped(&alphabet, &entry);
+            assert_eq!(table_ids(table, &raw), [id], "token {id} {entry:?}");
+            assert_eq!(
+                model_ids(bpe, &alphabet, &raw),
+                [id],
+                "token {id} {entry:?}"
+            );
+        }
+    }
+}
+
+/// Every token `tokens_merged_whole` proves, and only those, merges whole
+/// from its bytes where the plain merge says so on the sets the ranks'
+/// proof is tested on: the same comparisons, over a model's merges.
+#[test]
+fn a_token_is_proven_whole_unless_a_pair_across_its_halves_merges_first() {
+    for (merges, whole) in [
+        ([("b", "c"), ("a", "b"), ("c", "d"), ("ab", "cd")], false),
+        ([("b", "c"), ("c", "d"), ("a", "b"), ("ab", "cd")], false),
+        (
+            [("a", "b"), ("ab", "ab"), ("abab", "c"), ("ab", "ababc")],
+            false,
+        ),
+        ([("a", "b"), ("c", "d"), ("b", "c"), ("ab", "cd")], true),
+        ([("ab", "a"), ("a", "b"), ("ab", "b"), ("ab", "abb")], false),
+    ] {
+        let bpe = warmed(&merges);
+        let (table, proven) = proven_of(&bpe);
+        let proven = proven.expect("the warm-up passes the sample");
+        let token = format!("{}{}", merges[3].0, merges[3].1);
+        let id = bpe.token_to_id(&token).expect("the last product");
+        assert_eq!(proven.holds(id), whole, "{merges:?}");
+        assert_eq!(
+            table_ids(&table, token.as_bytes()) == [id],
+            whole,
+            "{merges:?}"
+        );
+        assert_proven_merge_whole(&bpe, &table, &proven);
+    }
+}
+
+/// A product the walk did not prove is no proven half: `xxx` (x a byte of a
+/// multi-byte character) is not the merge of its bytes (`xx` + `x` forms
+/// before `x` + `xx`), so `xxxx` + `xxx` proves nothing of `x` seven times.
+#[test]
+fn an_unproven_product_is_never_a_proven_half() {
+    let x = bytes_char()[0xE2].to_string();
+    let xx = x.repeat(2);
+    let (xxx, xxxx) = (x.repeat(3), x.repeat(4));
+    let c = "c".to_string();
+    let merges = [
+        (x.as_str(), x.as_str()),
+        (x.as_str(), xx.as_str()),
+        (xx.as_str(), xx.as_str()),
+        (xx.as_str(), c.as_str()),
+        (xxxx.as_str(), xxx.as_str()),
+    ];
+    let bpe = warmed(&merges);
+    let (table, proven) = proven_of(&bpe);
+    let proven = proven.expect("the warm-up passes the sample");
+    for token in [&xxx, &x.repeat(7)] {
+        let id = bpe.token_to_id(token).expect("a product");
+        let bytes = vec![0xE2; token.chars().count()];
+        assert_ne!(
+            table_ids(&table, &bytes),
+            [id],
+            "not the merge of its bytes"
+        );
+        assert!(!proven.holds(id), "{} bytes proven", token.chars().count());
+    }
+    assert!(proven.holds(bpe.token_to_id(&xxxx).expect("xxxx")));
+    assert_proven_merge_whole(&bpe, &table, &proven);
+}
+
+/// On a random vocabulary, deep and with pairs that recur, every token the
+/// walk proves merges whole from its bytes, and an id outside the asked
+/// range is never proven.
+#[test]
+fn the_tokens_proven_whole_merge_whole_on_a_random_vocabulary() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let (mut vocab, alphabet) = alphabet_vocab();
+    let pool: &[u8] = b"abcab \xc4\xa0";
+    let corpus: Vec<u8> = (0..4000)
+        .map(|_| pool[next() as usize % pool.len()])
+        .collect();
+    let mut tokens: Vec<String> = mapped(&alphabet, &corpus)
+        .chars()
+        .map(|c| c.to_string())
+        .collect();
+    let mut list = Merges::new();
+    while list.len() < 300 {
+        let i = next() as usize % (tokens.len() - 1);
+        let (a, b) = (tokens[i].clone(), tokens[i + 1].clone());
+        let merged = format!("{a}{b}");
+        // Some pairs are listed again later, and some products are formed
+        // by a second pair, as converted vocabularies have them; none of the
+        // first 64, which a pair listed again would move after its second
+        // listing, out of the order the walk's sample reads.
+        if list.iter().take(64).any(|(x, y)| (x, y) == (&a, &b)) {
+            tokens[i] = merged;
+            tokens.remove(i + 1);
+            continue;
+        }
+        if !vocab.contains_key(&merged) {
+            let id = vocab.len() as u32;
+            vocab.insert(merged.clone(), id);
+        }
+        list.push((a, b));
+        tokens[i] = merged;
+        tokens.remove(i + 1);
+        if next() % 7 == 0 && list.len() > 64 {
+            let again = list[64 + next() as usize % (list.len() - 64)].clone();
+            list.push(again);
+        }
+    }
+    // With the pairs listed again and without them.
+    let mut seen = HashSet::new();
+    let once: Merges = list
+        .iter()
+        .filter(|pair| seen.insert((*pair).clone()))
+        .cloned()
+        .collect();
+    let twice = BPE::builder()
+        .vocab_and_merges(vocab.clone(), list.clone())
+        .build()
+        .expect("a random BPE");
+    let (table, proven) = proven_of_list(&twice, &list_ids(&twice, &list));
+    assert_proven_merge_whole(&twice, &table, &proven.expect("listed twice"));
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, once)
+        .build()
+        .expect("a random BPE");
+    let (table, proven) = proven_of(&bpe);
+    let proven = proven.expect("a list in learned order passes the sample");
+    let size = bpe.get_vocab_size();
+    let mut whole = 0;
+    let mut held = 0;
+    for id in 0..size as u32 {
+        let entry = bpe.id_to_token(id).expect("an entry");
+        let raw = unmapped(&alphabet, &entry);
+        whole += usize::from(table_ids(&table, &raw) == [id] && raw.len() > 1);
+        held += usize::from(proven.holds(id));
+    }
+    assert_proven_merge_whole(&bpe, &table, &proven);
+    assert!(held > 0 && held <= whole, "{held} proven of {whole} whole");
+    // A range short of the vocabulary proves nothing past it.
+    let short = table.tokens_merged_whole(&merge_ids(&bpe), 300);
+    assert!((300..size as u32).all(|id| !short.holds(id)));
+}
+
+/// Merges learned over a stream of `bytes`, in learned order: each joins two
+/// neighbors of the stream as merged so far, until there are `count`.
+fn learned_merges(bytes: &[u8], count: usize, mut state: u64) -> Vec<(String, String)> {
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let (_, alphabet) = alphabet_vocab();
+    let corpus: Vec<u8> = (0..count * 40)
+        .map(|_| bytes[next() as usize % bytes.len()])
+        .collect();
+    let mut tokens: Vec<String> = mapped(&alphabet, &corpus)
+        .chars()
+        .map(|c| c.to_string())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut list = Vec::new();
+    while list.len() < count && tokens.len() > 1 {
+        let i = next() as usize % (tokens.len() - 1);
+        let (a, b) = (tokens[i].clone(), tokens[i + 1].clone());
+        if seen.insert(format!("{a}{b}")) {
+            list.push((a.clone(), b.clone()));
+        }
+        tokens[i] = format!("{a}{b}");
+        tokens.remove(i + 1);
+    }
+    list
+}
+
+fn model_of(list: &[(String, String)]) -> BPE {
+    let merges: Vec<(&str, &str)> = list.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    model_with(&merges, false)
+}
+
+/// A list of merges not in learned order is not walked: reversed or
+/// shuffled its first merges join tokens no earlier merge formed, and the
+/// load reads its sample and walks none of it; a list of fewer merges than
+/// the sample is not read at all. In learned order the same merges are
+/// walked.
+#[test]
+fn merges_out_of_learned_order_are_not_walked() {
+    let learned = learned_merges(b"abcdefgh \xc4\xa0", 600, 0x2545_F491_4F6C_DD1D);
+    let (table, proven) = proven_of(&model_of(&learned));
+    assert_proven_merge_whole(&model_of(&learned), &table, &proven.expect("walked"));
+    let mut reversed = learned.clone();
+    reversed.reverse();
+    let mut shuffled = learned.clone();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for at in (1..shuffled.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        shuffled.swap(at, state as usize % (at + 1));
+    }
+    for (name, list) in [
+        ("reversed", reversed),
+        ("shuffled", shuffled),
+        ("one merge", learned[..1].to_vec()),
+        ("short of the sample", learned[..31].to_vec()),
+        ("none", Vec::new()),
+    ] {
+        let (_, proven) = proven_of(&model_of(&list));
+        assert!(proven.is_none(), "{name}");
+    }
+}
+
+/// [`model_with`] over merges in any order: every product is an entry
+/// before the model is built, so a merge may join products of later ones.
+fn model_any_order(list: &[(String, String)]) -> BPE {
+    let (mut vocab, _) = alphabet_vocab();
+    for (a, b) in list {
+        let id = vocab.len() as u32;
+        vocab.entry(format!("{a}{b}")).or_insert(id);
+    }
+    BPE::builder()
+        .vocab_and_merges(vocab, list.to_vec())
+        .build()
+        .expect("a byte-level BPE")
+}
+
+/// Merges of two bytes each, from the upper 160 characters of the alphabet:
+/// each proves its product at once.
+fn byte_pairs(count: usize) -> Vec<(String, String)> {
+    let chars = &bytes_char()[96..];
+    chars
+        .iter()
+        .flat_map(|&a| chars.iter().map(move |&b| (a.to_string(), b.to_string())))
+        .take(count)
+        .collect()
+}
+
+/// Merges of two two-character tokens of the lower 96 characters, which no
+/// merge forms: none proves anything.
+fn unprovable(count: usize) -> Vec<(String, String)> {
+    let chars = &bytes_char()[..96];
+    let halves: Vec<String> = chars
+        .iter()
+        .flat_map(|&a| chars.iter().map(move |&b| format!("{a}{b}")))
+        .collect();
+    (0..count)
+        .map(|at| {
+            (
+                halves[at % halves.len()].clone(),
+                halves[1 + at / halves.len()].clone(),
+            )
+        })
+        .collect()
+}
+
+/// [`model_any_order`] with every half of `list` an entry too.
+fn model_with_halves(list: &[(String, String)]) -> BPE {
+    let (mut vocab, _) = alphabet_vocab();
+    for (a, b) in list {
+        for token in [a.clone(), b.clone(), format!("{a}{b}")] {
+            let id = vocab.len() as u32;
+            vocab.entry(token).or_insert(id);
+        }
+    }
+    BPE::builder()
+        .vocab_and_merges(vocab, list.to_vec())
+        .build()
+        .expect("a byte-level BPE")
+}
+
+/// The walk judges each window of 4,096 ranks on its own and goes on while
+/// a window proves a quarter of its merges or more: 1,024 merges of bytes in
+/// the first window carry the walk into the second, where it proves the few
+/// merges of bytes listed there, and that window stops it, so merges of
+/// bytes in the third are not proven; 1,023 stop it after the first, so
+/// neither later window's merges of bytes are proven. A stop keeps what the
+/// walk proved before it.
+#[test]
+fn the_walk_stops_after_the_first_window_that_proves_under_a_quarter() {
+    let in_window = |list: &[(String, String)], window: usize| {
+        let ranks = window * 4096..(window + 1) * 4096;
+        list[ranks.start..ranks.end.min(list.len())].to_vec()
+    };
+    for (proving, second_walked) in [(1024, true), (1023, false)] {
+        // Window 1: `proving` merges of bytes, then merges that prove
+        // nothing; windows 2 and 3: ten merges of bytes each, then merges
+        // that prove nothing.
+        let pairs = byte_pairs(proving + 20);
+        let mut list = pairs[..proving].to_vec();
+        let mut filler = unprovable(3 * 4096).into_iter();
+        list.extend(filler.by_ref().take(4096 - proving));
+        for window in 0..2 {
+            list.extend(pairs[proving + 10 * window..proving + 10 * (window + 1)].to_vec());
+            list.extend(filler.by_ref().take(4096 - 10));
+        }
+        assert_eq!(list.len(), 3 * 4096);
+        let bpe = model_with_halves(&list);
+        let (table, proven) = proven_of(&bpe);
+        let proven = proven.expect("a stop keeps the proven tokens");
+        let holds = |(a, b): &(String, String)| {
+            proven.holds(bpe.token_to_id(&format!("{a}{b}")).expect("a product"))
+        };
+        let of_bytes = |window: usize| {
+            in_window(&list, window)
+                .into_iter()
+                .filter(|pair| pairs.contains(pair))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of_bytes(0).len(), proving);
+        assert_eq!((of_bytes(1).len(), of_bytes(2).len()), (10, 10));
+        assert!(of_bytes(0).iter().all(holds), "{proving} proving");
+        assert!(
+            of_bytes(1).iter().all(|pair| holds(pair) == second_walked),
+            "{proving} proving: the second window"
+        );
+        assert!(
+            !of_bytes(2).iter().any(holds),
+            "{proving} proving: the third window"
+        );
+        assert_proven_merge_whole(&bpe, &table, &proven);
+    }
+    // A pair proven before the stop and listed again past it, where the
+    // walk does not reach: the table keeps it there, and the walk proves it
+    // nowhere.
+    let pairs = byte_pairs(1023);
+    let mut list = pairs.clone();
+    list.extend(unprovable(4096 - 1023 + 4200));
+    list.push(pairs[100].clone());
+    let bpe = model_with_halves(&list);
+    let (table, proven) = proven_of_list(&bpe, &list_ids(&bpe, &list));
+    let proven = proven.expect("a stop keeps the proven tokens");
+    let again = format!("{}{}", pairs[100].0, pairs[100].1);
+    assert!(!proven.holds(bpe.token_to_id(&again).expect("a product")));
+    assert!(proven.holds(
+        bpe.token_to_id(&format!("{}{}", pairs[99].0, pairs[99].1))
+            .expect("a product")
+    ));
+    assert_proven_merge_whole(&bpe, &table, &proven);
+}
+
+/// The gate asks for the walk where 24 or more of the first 32 merges build
+/// on bytes and on each other, and only then: a merge joining products of
+/// merges listed after the 32 builds on neither, whatever their ids (here
+/// all inside the grid's window, which holds the byte ids).
+#[test]
+fn the_walk_is_asked_from_24_of_the_first_32_merges_built() {
+    for (built, asked) in [(23, false), (24, true), (25, true)] {
+        let later = byte_pairs(2 * (32 - built) + built);
+        let mut list: Vec<(String, String)> = later[..built].to_vec();
+        let late = &later[built..];
+        for at in 0..32 - built {
+            let (a, b) = (&late[2 * at], &late[2 * at + 1]);
+            list.push((format!("{}{}", a.0, a.1), format!("{}{}", b.0, b.1)));
+        }
+        list.extend(late.iter().cloned());
+        let bpe = model_any_order(&list);
+        assert!(
+            bpe.get_vocab_size() < HOT_SIDE as usize,
+            "ids in the window"
+        );
+        let table = table_of(&bpe);
+        assert_eq!(
+            table.merges_build_up(&merge_ids(&bpe)),
+            asked,
+            "{built} built"
+        );
+    }
+}
+
+/// The gate reads 32 merges: a list of 31 is not walked, of 32 or 33 is.
+#[test]
+fn the_walk_is_asked_from_32_merges() {
+    for (count, asked) in [(31, false), (32, true), (33, true)] {
+        let bpe = model_any_order(&byte_pairs(count));
+        let table = table_of(&bpe);
+        assert_eq!(
+            table.merges_build_up(&merge_ids(&bpe)),
+            asked,
+            "{count} merges"
+        );
+    }
+}
+
+/// A pair listed twice counts at its later rank, where the table keeps it:
+/// it proves nothing at the earlier listing, and its product is proven at
+/// the later one where the proof holds there.
+#[test]
+fn a_pair_listed_again_counts_at_its_later_rank() {
+    let pairs = byte_pairs(40);
+    let (a, b) = pairs[34].clone();
+    let ab = format!("{a}{b}");
+    let c = pairs[35].1.clone();
+    // Listed again after its first listing: proven at the later.
+    let mut list = pairs.clone();
+    list.push((a.clone(), b.clone()));
+    let bpe = model_any_order(&list);
+    let (table, proven) = proven_of_list(&bpe, &list_ids(&bpe, &list));
+    let proven = proven.expect("a pair listed again");
+    assert!(
+        proven.holds(bpe.token_to_id(&ab).expect("ab")),
+        "at its later listing"
+    );
+    assert_proven_merge_whole(&bpe, &table, &proven);
+    // `ab` + `c` listed before `ab` forms, then again after: proven there.
+    let mut list = pairs[..34].to_vec();
+    list.push((ab.clone(), c.clone()));
+    list.push((a, b));
+    list.push((c.clone(), c.clone()));
+    list.push((ab.clone(), c.clone()));
+    let bpe = model_any_order(&list);
+    let (table, proven) = proven_of_list(&bpe, &list_ids(&bpe, &list));
+    let proven = proven.expect("an unproven pair listed again");
+    assert!(proven.holds(bpe.token_to_id(&format!("{ab}{c}")).expect("abc")));
+    assert_proven_merge_whole(&bpe, &table, &proven);
+    // `ab` listed, then `b` + `c`, `ab` + `c`, and `ab` again: the table
+    // keeps `a` + `b` under `b` + `c`, so `abc` merges to `a` `bc`. Taken at
+    // its first listing, `ab` would prove `abc` at `ab` + `c`.
+    let (b2, c2) = (pairs[34].1.clone(), pairs[36].1.clone());
+    let mut list = pairs[..34].to_vec();
+    list.push(pairs[34].clone());
+    list.push((b2.clone(), c2.clone()));
+    list.push((ab.clone(), c2.clone()));
+    list.push(pairs[34].clone());
+    let bpe = model_any_order(&list);
+    let (table, proven) = proven_of_list(&bpe, &list_ids(&bpe, &list));
+    let proven = proven.expect("a pair listed again");
+    let abc = format!("{ab}{c2}");
+    let id = bpe.token_to_id(&abc).expect("abc");
+    let (_, alphabet) = alphabet_vocab();
+    assert_ne!(table_ids(&table, &unmapped(&alphabet, &abc)), [id]);
+    assert!(!proven.holds(id), "proven by the earlier listing");
+    assert_proven_merge_whole(&bpe, &table, &proven);
+}
+
+/// A reversed list of a vocabulary whose ids all sit in the grid's window
+/// is not walked: a half the gate counts as formed is a byte's token or an
+/// earlier merge's product, not any id of the window.
+#[test]
+fn a_reversed_list_inside_the_window_is_not_walked() {
+    let mut list = learned_merges(b"abcdef", 200, 0x51F1_5EED_0000_0001);
+    list.reverse();
+    let bpe = model_any_order(&list);
+    assert!(
+        bpe.get_vocab_size() < HOT_SIDE as usize,
+        "ids in the window"
+    );
+    let (_, proven) = proven_of(&bpe);
+    assert!(proven.is_none());
+}
+
+/// The seed takes a proven entry's ids from the proof, not from a merge of
+/// its bytes: given a proof that claims every entry, an entry its merges
+/// split (`abcd`, which merges to `a` `bc` `d`: `b c` ranks first) is
+/// seeded with its own id where assertions are off, and trips the seed's
+/// check of the proof where they are on. A seed that ignored the proof would
+/// seed the merge's ids and pass the check.
+#[test]
+fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
+    let (_, alphabet) = alphabet_vocab();
+    let bpe = warmed(&[("b", "c"), ("a", "b"), ("c", "d"), ("ab", "cd")]);
+    let table = table_of(&bpe);
+    let id = bpe.token_to_id("abcd").expect("abcd");
+    assert_ne!(
+        table_ids(&table, b"abcd"),
+        [id],
+        "abcd does not merge whole"
+    );
+    let size = bpe.get_vocab_size();
+    let every = WholeTokens(vec![u64::MAX; size.div_ceil(64)].into_boxed_slice());
+    let model = ModelWrapper::BPE(bpe);
+    let seeded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::super::NativeEncoder::vocabulary_seed_proven(
+            &model,
+            None,
+            &alphabet,
+            &table,
+            &every,
+            std::time::Instant::now(),
+        )
+    }));
+    assert_eq!(
+        seeded.is_err(),
+        cfg!(debug_assertions),
+        "the seed checks the proof where debug assertions are on, and only there"
+    );
+    match seeded {
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or_default();
+            assert!(
+                message.contains("proven but not the merge of its bytes"),
+                "{message}"
+            );
+        }
+        Ok((seed, _, _)) => {
+            let key = super::super::short_pieces::ShortPieceKey::of(b"abcd").expect("a key");
+            let mut ids = Vec::new();
+            assert!(seed.ids_into(key, &mut ids));
+            assert_eq!(ids, [id], "the proof's ids");
         }
     }
 }
@@ -1448,6 +2037,80 @@ fn a_rank_vocabulary_pre_forms_its_characters() {
     }
 }
 
+/// A piece of every length from 0 to 600 bytes merges to the model's ids,
+/// whichever segment it takes: 32 symbols up to 32 bytes, 128 beyond (that
+/// no piece outgrows the short segment is checked where a segment is read,
+/// under debug assertions). Every pattern starts with `中`, three bytes and
+/// one symbol, the one character that pre-forms, so the pre-formed path
+/// takes the piece; ASCII and `é` (two bytes, two symbols: it does not
+/// pre-form) fill it. At the border, `中` with `é` pushes 30, 31 and 38
+/// symbols in 32, 33 and 40 bytes, and ten `文` and two ASCII bytes, or
+/// eleven `文` (it does not pre-form: three byte symbols each), push 32
+/// and 33.
+#[test]
+fn a_pre_formed_piece_of_every_length_merges_to_the_models_ids() {
+    let (_, alphabet) = alphabet_vocab();
+    let zhong = mapped(&alphabet, "中".as_bytes());
+    let [e4, b8, ad] = [0, 1, 2].map(|i| zhong.chars().nth(i).expect("a byte").to_string());
+    let e4b8 = format!("{e4}{b8}");
+    let bpe = model_with(
+        &[(&e4, &b8), (&e4b8, &ad), (&zhong, &zhong)].map(|(a, b)| (a.as_str(), b.as_str())),
+        false,
+    );
+    let table = table_of(&bpe);
+    assert_eq!(table.preformed_characters(), 1);
+    let mut empty = Vec::new();
+    assert!(!table.merge_preformed(b"", &mut empty) && empty.is_empty());
+    let units: [&[u8]; 3] = [b"a", "中".as_bytes(), "é".as_bytes()];
+    for len in 0..=600usize {
+        for pattern in [&[1usize][..], &[1, 0], &[1, 2], &[1, 2, 0]] {
+            let mut piece = Vec::new();
+            let mut at = 0;
+            while piece.len() < len {
+                let unit = units[pattern[at % pattern.len()]];
+                if piece.len() + unit.len() <= len {
+                    piece.extend_from_slice(unit);
+                } else {
+                    piece.push(b'a');
+                }
+                at += 1;
+            }
+            assert_eq!(piece.len(), len);
+            let (ids, answered) = table_ids_preformed(&table, &piece);
+            assert_eq!(
+                ids,
+                model_ids(&bpe, &alphabet, &piece),
+                "{len} bytes, pattern {pattern:?}"
+            );
+            assert_eq!(
+                answered,
+                piece.starts_with("中".as_bytes()),
+                "{len} bytes, pattern {pattern:?}"
+            );
+        }
+    }
+    // At the border, answered by the pre-formed path: 30 symbols in 32 bytes
+    // (the fullest short segment merged), 31 in 33, and 38 in 40 (which
+    // would outgrow a short segment).
+    for piece in [
+        "中".to_owned() + &"é".repeat(14) + "a",
+        "中".to_owned() + &"é".repeat(15),
+        "中".to_owned() + &"é".repeat(18) + "a",
+    ] {
+        let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
+        assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
+        assert!(answered, "{piece}");
+    }
+    // 32 and 33 byte symbols with nothing that pre-forms: the first fills
+    // the short segment to its last slot, the second takes 33 slots of the
+    // long one, and the path declines before it merges either.
+    for piece in ["文".repeat(10) + "ab", "文".repeat(11)] {
+        let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
+        assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
+        assert!(!answered, "{piece}");
+    }
+}
+
 #[test]
 fn a_run_of_one_character_overflows_the_stack_arrays_and_a_pair_no_token_holds_is_cut() {
     // 中 pre-forms and (中, 中) merges: a run of n 中 is one segment of n
@@ -1544,7 +2207,7 @@ fn the_read_of_a_section_builds_the_table_the_model_builds() {
     let late = read_of(&bpe);
     let read = late.read().expect("a BPE section leaves a read");
     let merges = MergeTable::merges_of(late.wrapper(), &bpe).expect("the merges resolve");
-    assert_eq!(read.pairs.as_deref(), Some(merges.as_slice()));
+    assert_eq!(read.pairs.get().as_deref(), Some(merges.as_slice()));
     assert_eq!(read.max_id, bpe.get_vocab().values().copied().max());
     let with = MergeTable::from_model(late.wrapper(), ByteTokens::Alphabet, Some(read))
         .expect("the table loads from the read");
@@ -1578,7 +2241,8 @@ fn the_read_of_a_section_builds_the_table_the_model_builds() {
     let late = read_of(&prefixed);
     let read = late.read().expect("a BPE section leaves a read");
     assert_eq!(
-        read.pairs, None,
+        *read.pairs.get(),
+        None,
         "a merge the vocabulary spells otherwise is left to the model"
     );
     assert_eq!(read.max_id, Some(2));
@@ -1600,7 +2264,9 @@ fn a_model_with_more_merges_than_the_keys_carry_is_declined() {
     // keys carry: zeroed memory, refused by its length before an entry is
     // read.
     let read = ReadBpe {
-        pairs: Some(vec![[0u32; 3]; super::MAX_RANKS].into_boxed_slice()),
+        pairs: crate::word_cache::Pairs::new(Some(
+            vec![[0u32; 3]; super::MAX_RANKS].into_boxed_slice(),
+        )),
         max_id: None,
         dense: false,
         tokens: None,

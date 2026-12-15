@@ -51,8 +51,9 @@ async fn execute_passthrough(router: &RouterContext, req_ctx: &RequestContext) -
 
     worker::record_router_request(model_id, true);
     let (url, req_headers) = worker::build_request(&*req_ctx.worker, req_ctx.headers.as_ref());
+    let client = req_ctx.worker.http_client();
     let response = match worker::send_request(
-        &router.http_client,
+        &client,
         &url,
         &req_headers,
         &req_ctx.request,
@@ -291,8 +292,9 @@ async fn send_streaming_request(
     worker::record_router_request(&req_ctx.model_id, true);
 
     let (url, req_headers) = worker::build_request(&*req_ctx.worker, req_ctx.headers.as_ref());
+    let client = req_ctx.worker.http_client();
     let response = worker::send_request(
-        &router.http_client,
+        &client,
         &url,
         &req_headers,
         &req_ctx.request,

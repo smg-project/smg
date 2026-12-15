@@ -107,8 +107,8 @@ pub use host::DiscoveryHost;
 pub use inference_pool::{
     project_inference_pool_endpoints, run_inference_pool_discovery,
     shadowed_inference_pool_endpoints, InferencePoolDiscoveryConfig, InferencePoolEndpoint,
-    InferencePoolTarget, InferencePoolTargetError, ShadowedInferencePoolEndpoint, H2C_APP_PROTOCOL,
-    HTTP_APP_PROTOCOL,
+    InferencePoolTarget, InferencePoolTargetError, PoolTransport, ShadowedInferencePoolEndpoint,
+    H2C_APP_PROTOCOL, HTTP_APP_PROTOCOL,
 };
 #[cfg(feature = "kubernetes")]
 pub use inference_pool_endpoints::{

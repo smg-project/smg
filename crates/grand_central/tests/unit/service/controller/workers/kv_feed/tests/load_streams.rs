@@ -131,14 +131,10 @@ impl Replica {
     }
 }
 
-/// Runs `case` over a replica of the stock controller under `config` and
-/// the mock worker it dials. The worker serves a stream of load records
-/// alone where it is `realistic`, and refuses one as unimplemented where
-/// it is not. The worker crate's series are recorded for the case's
-/// thread, which runs the streams' tasks.
+/// The local recorder counts the worker's streams on the case's thread.
 async fn served<F: Future<Output = ()>>(
     config: Config,
-    realistic: bool,
+    streams_load: bool,
     case: impl FnOnce(Rc<Replica>) -> F,
 ) {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -151,24 +147,25 @@ async fn served<F: Future<Output = ()>>(
     // A port handed out again keeps a finished engine's overrides.
     mock_worker::overrides::fresh_for_port(addr.port());
     let url = format!("grpc://{addr}");
-    let mock = MockConfig {
+    let mock = Arc::new(MockConfig {
         model_id: MODEL.to_owned(),
-        realistic,
+        realistic: true,
         ..MockConfig::default()
-    };
+    });
     let record = WorkerFacts {
         engine_kind: mock.grpc_wire.as_str().to_owned(),
         ..facts(&url, WireModes::GRPC, false)
     };
     let (stop_mock, mock_stopped) = oneshot::channel();
     let mut tasks = JoinSet::new();
-    tasks.spawn(grpc::serve_with_listener_until(
-        Arc::new(mock),
-        listener,
-        async {
-            let _ = mock_stopped.await;
-        },
-    ));
+    let shutdown = async move {
+        let _ = mock_stopped.await;
+    };
+    if streams_load {
+        tasks.spawn(grpc::serve_with_listener_until(mock, listener, shutdown));
+    } else {
+        tasks.spawn(grpc::serve_polled_until(mock, listener, shutdown));
+    }
 
     let controller = Controller::bind(config)
         .await
@@ -216,23 +213,23 @@ async fn held_by_another() -> (tempfile::TempDir, Config, Running) {
     config.election = ElectionConfig {
         lease: LeasePlace::File(directory.path().join("lease")),
         settings: QUICK,
-        advertise: None,
+        ..ElectionConfig::default()
     };
-    let other = election::elector(&config.election, "other@127.0.0.1:1".to_owned())
+    let holder = "other@127.0.0.1:1";
+    let other = election::elector(&config.election, holder.to_owned())
         .await
         .expect("the lease's directory stands");
-    let fence = other.fence();
-    let (standing, _stood) = watch::channel(ElectionObservation::default());
+    let (standing, mut stood) = watch::channel(ElectionObservation::default());
+    let deadline = Instant::now() + WHOLE;
     let held = election::start(other, Arc::new(MemoryStore::new()), standing)
         .expect("the election's thread starts");
-    let leads = async {
-        while fence.leader_term(Instant::now()).is_none() {
-            sleep(POLL).await;
-        }
-    };
-    timeout(WAIT, leads)
-        .await
-        .expect("the other holder takes the lease");
+
+    let taken = stood.wait_for(|seen| seen.holder == holder);
+    let taken = tokio::time::timeout_at(deadline.into(), taken).await;
+    assert!(
+        matches!(taken, Ok(Ok(_))),
+        "the other holder takes the lease before the replica starts"
+    );
     (directory, config, held)
 }
 

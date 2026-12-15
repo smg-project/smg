@@ -1,0 +1,11 @@
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  power_of_two:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - resident-work: { weight: 1.0, request_tokens: 256 }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: power_of_two

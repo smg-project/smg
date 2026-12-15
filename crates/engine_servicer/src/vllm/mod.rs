@@ -63,7 +63,7 @@ use tonic::service::Routes;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
-    kv_events::{record_with_queue, KvEventRelay, RankLoads},
+    kv_events::{record_with_queue, RankLoads},
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
@@ -361,16 +361,13 @@ impl VllmServicerServer {
         // known until the engines report `kv_events_config` at handshake, so
         // the relay is installed in `engine::connect_engine` instead of
         // dialing loopback ports for remote ranks at boot.
-        let kv_relay = if config.servicer.ipc_base_url.starts_with("tcp://") {
-            servicer::KvRelayState::Pending
-        } else {
-            servicer::KvRelayState::from(KvEventRelay::for_publisher(
-                &config.model.kv_events_endpoint,
-                Some(&config.model.kv_events_replay_endpoint),
-                &config.model.kv_events_topic,
-                u32::try_from(config.model.data_parallel_size).unwrap_or(1),
-            ))
-        };
+        let kv_relay = crate::kv_events::boot_relay_state(
+            &config.servicer.ipc_base_url,
+            &config.model.kv_events_endpoint,
+            Some(&config.model.kv_events_replay_endpoint),
+            &config.model.kv_events_topic,
+            u32::try_from(config.model.data_parallel_size).unwrap_or(1),
+        );
         let metrics = ServicerMetrics::new(
             &Identity {
                 model: config.model.served_model_name.clone(),

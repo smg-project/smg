@@ -179,6 +179,10 @@ This is the preset's spec:
 <!-- preset: prefix_hash -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   prefix_hash:
     filter: [healthy, not-overloaded, not-tried]
@@ -192,9 +196,6 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: prefix_hash
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
 ```
 
 A request with an `x-smg-routing-key` header is placed by that key.
@@ -227,23 +228,26 @@ This is the preset's spec:
 <!-- preset: consistent_hashing -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+      - header: x-forwarded-for
+        client: true
+      - header: cookie
+        client: true
+      - header: x-smg-target-worker
+        target: true
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
-    score: [consistent-hash]
+    score:
+      - consistent-hash:
+          session_key_keeps_overloaded_owner: true
     pick: best
 bindings:
   - match: { model: "*" }
     profile: consistent_hashing
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
-        - header: x-forwarded-for
-          client: true
-        - header: cookie
-          client: true
-        - header: x-smg-target-worker
-          target: true
 ```
 
 A request with a value in `x-smg-target-worker` goes to one worker only: the worker at that position among the workers that can take the request, counted from 0.
@@ -252,8 +256,13 @@ Where no worker at all can take the request, it is placed as one that names no w
 A value with a byte other than a tab or printable ASCII names no worker, and its request is placed as one with no such header.
 
 A request with no such header is placed by its `x-smg-routing-key` header.
-With no routing key, the ring uses the client's key: `x-forwarded-for`, or `cookie` where that is absent.
-With neither, every worker scores the same, and `best` picks one at random.
+While the binding steers, this session key keeps its overloaded owner among regular workers.
+With no session key, the ring uses the client's key from `x-forwarded-for`, or `cookie` where that is absent.
+If its owner is overloaded, a client key moves to the next free worker on the ring.
+With neither key, every eligible worker scores the same and `best` picks one at random.
+
+If every worker is overloaded, the ring places client and keyless requests among them.
+
 [The request's key](policy-spec.md#the-requests-key) has the rules of each source.
 
 ## The `index` block
@@ -317,6 +326,7 @@ A prompt shorter than one block is not recorded there.
 A gateway there hears no cache event, so it hashes a prompt's token ids by the spec's `view.block_size`, or by 16 tokens where the spec states none.
 Set that field to the size of your workers' cache blocks.
 With another size no block of a prompt matches the service's index of cache events, for any stage.
+The service's leader writes one warning for each model whose recorded block size is another, with both sizes.
 
 A gateway that has no token ids for a request hashes its text instead, in windows of a fixed number of bytes.
 The service records such a request by its windows, and a window counts as a block.

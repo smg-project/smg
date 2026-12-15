@@ -56,6 +56,46 @@ fn a_whole_pass_answers_the_later_decode_its_request_states() {
     }
 }
 
+/// A request with an entry in the token tree its host lends is decided
+/// inside that tree's walk, which writes the decision into the room the
+/// whole pass lends. The pass states the later decode beside it there and
+/// issues it there, as it issues a decision its road answered as a value:
+/// the answer says the later decode its request states, and it holds a
+/// lease under a document that takes a word on one. A request of that
+/// document that names no entry is answered by the value's road, and the
+/// two roads answer alike.
+#[test]
+fn a_whole_pass_over_a_lent_tree_answers_the_later_decode_and_a_lease() {
+    let (engine, _tree) = lent("cache_aware", Also::Nothing);
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..64).collect();
+    // What the pass answers a request of those tokens: whether its
+    // decision holds a lease, and the later decode it says.
+    let asked = |entry: bool, later: bool| {
+        let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+        let mut stated = request();
+        stated.constraints.decode_later = later;
+        hashes.write_to(&mut stated.facts);
+        let asks = Asks {
+            key: entry.then_some(tokens.as_slice()),
+            ..Asks::of(stated, Some(&members))
+        };
+        let answer = answered(&engine, &asks).whole();
+        let (decided, said) = answer.expect("a whole decision");
+        assert_eq!(asks.keyed.get(), 1, "the entry is asked for once");
+        assert!(decided.decision.pick().is_some(), "a pick");
+        (decided.lease.is_some(), said)
+    };
+    for later in [true, false] {
+        // The value's road: the host names no entry, so no walk decides.
+        let by_value = asked(false, later);
+        assert_eq!(by_value, (true, later), "the value's road");
+        // The room's road: the tree's walk decides, in the room lent.
+        assert_eq!(asked(true, later), by_value, "the room's road");
+    }
+}
+
 /// Under `bucket` no stage orders a single request's rows, so the
 /// request's place is one pick's. The preset takes the issue of a lease,
 /// so the pick is noted: its lease states the request's size and names

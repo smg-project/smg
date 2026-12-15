@@ -1,6 +1,6 @@
 //! The cases of the binding a pair's request takes on the pair route, in a
-//! gateway alone. Under a supplied document whose bindings state a routing
-//! key each, beside a match on the request, a pair is decoded by the key of
+//! gateway alone. Under a supplied document whose bindings name a sessions
+//! rule each, beside a match on the request, a pair is decoded by the key of
 //! its own binding. Under a spec whose two bindings the estimate of a
 //! prompt's uncached tokens tells apart, a generate request of token ids,
 //! and one of text, takes the binding its estimate names. So does a pair
@@ -36,7 +36,7 @@ use crate::{
     tenant::TenantKey,
 };
 
-// ---- a key of a binding's own, beside a match on the request -------------------------------
+// ---- a sessions key beside a match on the request -------------------------------
 
 /// The rows of the cases that key a pair by its own binding. A row names
 /// what its pairs carry under `x-tier`, or nothing, then the header their
@@ -46,22 +46,24 @@ pub(super) const KEYED_ROWS: [(Option<&str>, &str, &str); 2] = [
     (None, "x-chat", "x-talk"),
 ];
 
-/// A spec whose two `pd-pair` bindings state a routing key each, told
+/// A spec whose two `pd-pair` bindings name a sessions rule each, told
 /// apart by a header of the request. A pair under `x-tier: talk` is keyed
 /// by the header `x-talk`, and every other pair by `x-chat`. Each binding
 /// decodes by the hash ring over its key, and takes its prefills in turn.
 pub(super) fn keyed_by_binding() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"ring"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"ring"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-tier","x-talk","x-chat"]}},
             "profiles":{{"turns":{{"pick":"round-robin"}},
                         "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "sessions":{{
+                "talk":{{"sticky_header":"x-talk","inflight_cap":65535,"sides":["decode"]}},
+                "chat":{{"sticky_header":"x-chat","inflight_cap":65535,"sides":["decode"]}}}},
             "bindings":[
                 {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}}}},
-                  {sides},"routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
-                {{"match":{{"model":"*"}},
-                  {sides},"routing_key":{{"sources":[{{"header":"x-chat"}}]}}}}]}}"#
+                  {sides},"sessions":"talk"}},
+                {{"match":{{"model":"*"}},{sides},"sessions":"chat"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -101,7 +103,7 @@ async fn decode_under(router: &PDRouter, stated: &HeaderMap) -> String {
     decode.url().to_owned()
 }
 
-/// Under a supplied spec whose two `pd-pair` bindings state a routing key
+/// Under a supplied spec whose two `pd-pair` bindings name a sessions rule
 /// each, beside a match on a header of the request, the engine decodes a
 /// pair of the pair route by the key of the pair's own binding. The
 /// gateway's own start takes the spec. Every pair carries a value under
@@ -185,7 +187,7 @@ async fn estimating_router(named: bool) -> (PDRouter, Said, Arc<KvIndex>, [Strin
         stages.scorer(word, says).expect("a free name");
     }
     let sides = |prefill: &str| {
-        format!(r#""plan":"pd-pair","profiles":{{"prefill":"{prefill}","decode":"second"}}"#)
+        format!(r#""plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"second"}}"#)
     };
     let takes_a_name = if named {
         r#","override":"allowed""#

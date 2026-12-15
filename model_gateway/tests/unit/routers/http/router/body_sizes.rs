@@ -4,7 +4,8 @@
 //! once a request however often it is placed, that a request under the
 //! tenant rate limiter states the limiter's estimate and is not walked
 //! again, that a route which charges no tenant states no size, and that
-//! the streamed relay hands back a request whose body it would not read.
+//! the streamed relay hands back a request whose body it would not read,
+//! or whose fleet names no model, saying why.
 //! A spec sets the callers' word by an admission that is on and states
 //! such a limit; each case sets it by hand ([`limiting_tokens_on`]).
 
@@ -159,18 +160,14 @@ fn charged_size<T: TenantCharge>(
 
 /// What a request's first placement states of its body on a route that
 /// charges a tenant, with no limiter: nobody sized the body yet.
-fn stated_first<T: TenantCharge>(
-    callers: &Callers,
-    request: &T,
-    headers: Option<&HeaderMap>,
-) -> placement::Stated {
-    stated_of_body(callers, request, Some(&BodyTokens::of(None)), headers, None)
+fn stated_first<T: TenantCharge>(callers: &Callers, request: &T) -> placement::Stated {
+    stated_of_body(callers, request, Some(&BodyTokens::of(None)), None)
 }
 
 /// What a route states of a body it holds: its output limit, and under a
 /// limit of tokens its own size too, by the tenant rate limiter's own
 /// estimate of it: every token id of every sequence, else 1.3 tokens a
-/// word, rounded up. A routing header's ids do not stand for the body.
+/// word, rounded up.
 /// With no such limit no body is walked. Under one a request's cell is
 /// filled once, and a route that holds no cell states no size.
 #[test]
@@ -185,31 +182,27 @@ fn a_route_states_the_limiters_estimate_of_its_body_under_a_limit_of_tokens_alon
     }));
     let text = generate(json!({"model": MODEL, "text": "one two three four"}));
     let limit = placement::Stated::of_limit(Some(64));
-    assert_eq!(stated_first(callers, &batch, None), limit);
-    let unsized_walked = stated_first(callers, &walked, None);
+    assert_eq!(stated_first(callers, &batch), limit);
+    let unsized_walked = stated_first(callers, &walked);
     assert_eq!(unsized_walked, placement::Stated::nothing());
     assert_eq!(walks.load(Ordering::SeqCst), 0, "no body is walked");
 
     limiting_tokens_on(&policies);
     assert_eq!(batch.estimated_input_tokens(None), 5);
-    assert_eq!(stated_first(callers, &batch, None), limit.sized(5));
-    let mut hinted = HeaderMap::new();
-    hinted.insert("x-smg-routing-tokens", HeaderValue::from_static("7,8,9"));
-    let under_a_hint = stated_first(callers, &batch, Some(&hinted));
-    assert_eq!(under_a_hint, limit.sized(5));
+    assert_eq!(stated_first(callers, &batch), limit.sized(5));
     // Four words at 1.3 tokens a word, rounded up.
     assert_eq!(text.estimated_input_tokens(None), 6);
-    assert_eq!(stated_first(callers, &text, None).body_tokens, 6);
+    assert_eq!(stated_first(callers, &text).body_tokens, 6);
     // A request's cell is filled by its first placement and read by the rest.
     let sized = BodyTokens::of(None);
     for _placement in 0..2 {
-        let stated = stated_of_body(callers, &walked, Some(&sized), None, None);
+        let stated = stated_of_body(callers, &walked, Some(&sized), None);
         assert_eq!(stated.body_tokens, 3);
     }
     assert_eq!(walks.load(Ordering::SeqCst), 1, "sized once a request");
     // A route that charges no tenant holds no cell: it states the limit alone.
-    assert_eq!(stated_of_body(callers, &batch, None, None, None), limit);
-    let of_no_tenant = stated_of_body(callers, &walked, None, None, None);
+    assert_eq!(stated_of_body(callers, &batch, None, None), limit);
+    let of_no_tenant = stated_of_body(callers, &walked, None, None);
     assert_eq!(of_no_tenant, placement::Stated::nothing());
     assert_eq!(walks.load(Ordering::SeqCst), 1, "no body is walked");
 }
@@ -253,7 +246,7 @@ async fn a_request_the_limiter_charged_states_the_limiters_estimate() {
     let sized = charged_size(&limiter, &tenant, &walked, None);
     assert_eq!(walks.load(Ordering::SeqCst), 1, "the limiter's walk");
     for _placement in 0..2 {
-        let stated = stated_of_body(callers, &walked, Some(&sized), None, None);
+        let stated = stated_of_body(callers, &walked, Some(&sized), None);
         assert_eq!(stated.body_tokens, 3);
     }
     assert_eq!(walks.load(Ordering::SeqCst), 1, "no second walk");
@@ -359,5 +352,42 @@ async fn a_streamed_request_is_handed_back_under_a_limit_of_tokens() {
         let body = handed_back.await.expect_err("a request to be read");
         let hint = body.headers().get("x-smg-routing-tokens");
         assert_eq!(hint.is_some(), hinted, "the request as it came");
+    }
+}
+
+/// Why a fleet names no model for a streamed body: several models, or no
+/// HTTP worker. Workers of one model name it.
+#[test]
+fn a_fleet_that_names_no_model_says_why() {
+    let serving = |url: &str, model: &str| {
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(model))
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build()
+    };
+    let cases = [
+        ("no worker", vec![], Err(REASON_NO_AVAILABLE_WORKER)),
+        (
+            "two models",
+            vec![serving("http://a:8000", "a"), serving("http://b:8000", "b")],
+            Err(REASON_MODEL_AMBIGUOUS),
+        ),
+        (
+            "an untagged worker beside a model",
+            vec![serving("http://a:8000", "a"), plain_worker("http://u:8000")],
+            Err(REASON_MODEL_AMBIGUOUS),
+        ),
+        (
+            "two workers of one model",
+            vec![serving("http://a:8000", "a"), serving("http://c:8000", "a")],
+            Ok("a"),
+        ),
+    ];
+    for (case, workers, expected) in cases {
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let named = router.worker_of_the_served_model();
+        let found = named.as_deref().map(|worker| worker.model_id());
+        assert_eq!(found.map_err(|&reason| reason), expected, "{case}");
     }
 }

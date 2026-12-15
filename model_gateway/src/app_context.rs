@@ -42,7 +42,7 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
-    middleware::{scheduler::settings_from_config, AuthConfig, TokenBucket},
+    middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
@@ -109,7 +109,14 @@ impl std::error::Error for AppContextBuildError {}
 /// through. The type builds on every target. On one that is neither Linux
 /// nor macOS the validator refuses a controller's address, so no gateway
 /// there holds a follower.
-pub(crate) struct ListFollower(parking_lot::Mutex<Option<LinkKeeper>>);
+pub(crate) struct ListFollower {
+    keeper: parking_lot::Mutex<Option<LinkKeeper>>,
+    /// HTTP client cache for Grand Central followed workers (CA roots only,
+    /// no client identity), retained inside the follower so
+    /// `--secrets-auto-reload` rotates its CA bundle alongside
+    /// `AppContext::worker_client_cache` without enlarging `AppContext`.
+    http_client_cache: Option<Arc<WorkerHttpClientCache>>,
+}
 
 impl ListFollower {
     /// Ends the gateway's side of its controller and waits for it
@@ -121,7 +128,7 @@ impl ListFollower {
     /// is followed while the requests in flight end. A second call finds
     /// nothing to stop.
     pub(crate) async fn stop(&self) {
-        let Some(keeper) = self.0.lock().take() else {
+        let Some(keeper) = self.keeper.lock().take() else {
             return;
         };
         keeper.stop().await;
@@ -132,8 +139,63 @@ impl ListFollower {
     /// readiness waits for. A follower that left its controller answers no,
     /// as one that went with its context does: the gateway is stopping.
     pub(crate) fn has_first_snapshot(&self) -> bool {
-        let keeper = self.0.lock();
+        let keeper = self.keeper.lock();
         keeper.as_ref().is_some_and(LinkKeeper::has_first_snapshot)
+    }
+
+    /// HTTP client cache used by workers followed from this controller.
+    pub(crate) fn http_client_cache(&self) -> Option<Arc<WorkerHttpClientCache>> {
+        self.http_client_cache.clone()
+    }
+}
+
+/// Private erasure trait behind [`WorkflowEnginesSlot`] so [`AppContext`] does
+/// not name `WorkflowEngines` directly in its fields.
+trait ErasedWorkflowEngines: Send + Sync {
+    fn engines(&self) -> &WorkflowEngines;
+    fn into_inner(self: Box<Self>) -> WorkflowEngines;
+}
+
+impl ErasedWorkflowEngines for WorkflowEngines {
+    fn engines(&self) -> &WorkflowEngines {
+        self
+    }
+
+    fn into_inner(self: Box<Self>) -> WorkflowEngines {
+        *self
+    }
+}
+
+/// Type-erased `OnceLock<WorkflowEngines>` that breaks the mutually recursive
+/// `AppContext -> WorkflowEngines -> 7x WorkflowData -> AppContext` auto-trait
+/// cycle (`Send`/`Sync`, while preserving `Unpin`). Keeping `WorkflowEngines`
+/// behind `Box<dyn ErasedWorkflowEngines>` reduces single-threaded `rustc`
+/// frontend, metadata, and monomorphization-collection work, with zero `unsafe`
+/// and identical single-init `OnceLock` semantics.
+#[derive(Default)]
+pub struct WorkflowEnginesSlot(OnceLock<Box<dyn ErasedWorkflowEngines>>);
+
+impl WorkflowEnginesSlot {
+    pub const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub fn get(&self) -> Option<&WorkflowEngines> {
+        self.0.get().map(|v| v.engines())
+    }
+
+    pub fn set(&self, engines: WorkflowEngines) -> Result<(), WorkflowEngines> {
+        self.0
+            .set(Box::new(engines))
+            .map_err(ErasedWorkflowEngines::into_inner)
+    }
+}
+
+impl std::fmt::Debug for WorkflowEnginesSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowEnginesSlot")
+            .field("initialized", &self.0.get().is_some())
+            .finish()
     }
 }
 
@@ -201,7 +263,7 @@ pub struct AppContext {
     /// its workers' registration read, so no context reads what another recorded.
     pub(crate) by_alias: Arc<[ByAlias]>,
     pub worker_job_queue: Arc<OnceLock<Arc<JobQueue>>>,
-    pub workflow_engines: Arc<OnceLock<WorkflowEngines>>,
+    pub workflow_engines: Arc<WorkflowEnginesSlot>,
     pub mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
     pub mcp_format_registry: FormatRegistry,
     pub wasm_manager: Option<Arc<WasmModuleManager>>,
@@ -224,6 +286,27 @@ pub struct AppContext {
     pub webrtc_bind_addr: Option<std::net::IpAddr>,
     /// STUN server for ICE candidate gathering. Defaults to `stun.l.google.com:19302`; `"none"` to disable.
     pub webrtc_stun_server: Option<String>,
+}
+
+impl AppContext {
+    /// Current shared HTTP client for gateway-initiated probes (`/v1/models`,
+    /// worker classification). Preserves an explicitly supplied
+    /// [`AppContextBuilder::client`] (pinned in `worker_client_cache`);
+    /// otherwise follows `worker_client_cache` TLS hot reloads via its lazy
+    /// default slot, falling back to the static startup `client`.
+    pub(crate) fn current_client(&self) -> Arc<Client> {
+        self.worker_client_cache
+            .default_slot()
+            .map_or_else(|_| Arc::new(self.client.clone()), |slot| slot.client())
+    }
+
+    /// HTTP client cache for Grand Central followed workers (CA roots only,
+    /// no client identity), when this gateway follows a controller.
+    pub(crate) fn followed_worker_client_cache(&self) -> Option<Arc<WorkerHttpClientCache>> {
+        self.worker_follower
+            .as_ref()
+            .and_then(|follower| follower.http_client_cache())
+    }
 }
 
 impl std::fmt::Debug for AppContext {
@@ -289,6 +372,8 @@ pub(crate) fn effective_max_concurrent_requests(configured: i32) -> Option<usize
 
 pub struct AppContextBuilder {
     client: Option<Client>,
+    uses_custom_client: bool,
+    default_request_timeout_secs: Option<u64>,
     router_config: Option<RouterConfig>,
     rate_limiter: Option<Arc<TokenBucket>>,
     rate_limit_manager: Option<Arc<RateLimitManager>>,
@@ -305,7 +390,7 @@ pub struct AppContextBuilder {
     conversation_item_storage: Option<Arc<dyn ConversationItemStorage>>,
     worker_monitor: Option<Arc<WorkerMonitor>>,
     worker_job_queue: Option<Arc<OnceLock<Arc<JobQueue>>>>,
-    workflow_engines: Option<Arc<OnceLock<WorkflowEngines>>>,
+    workflow_engines: Option<Arc<WorkflowEnginesSlot>>,
     mcp_orchestrator: Option<Arc<OnceLock<Arc<McpOrchestrator>>>>,
     mcp_format_registry: Option<FormatRegistry>,
     wasm_manager: Option<Arc<WasmModuleManager>>,
@@ -337,12 +422,20 @@ impl WorkflowHost for AppContext {
         !self.follows_controller()
     }
 
+    fn withholds_its_key_from_grpc(&self) -> bool {
+        true
+    }
+
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
         Arc::clone(&self.engine_connector)
     }
 
     fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
         self.pool_backend_tls.get(key)
+    }
+
+    fn pool_backend_tls_registry(&self) -> Option<Arc<PoolBackendTlsRegistry>> {
+        Some(Arc::clone(&self.pool_backend_tls))
     }
 }
 
@@ -360,7 +453,6 @@ impl AppContext {
     }
 
     /// Create AppContext from config with all components initialized
-    /// This is the main entry point that replaces ~194 lines of initialization in server.rs
     pub fn from_config(
         router_config: RouterConfig,
         request_timeout_secs: u64,
@@ -493,6 +585,14 @@ fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
 /// A policy spec in force with its checked form, as a start's check leaves it.
 type SpecInForce = (PolicySpec, AppliedSpec);
 
+/// What a start's check of its spec hands on: the spec in force, the table
+/// it was checked over, and the priority scheduler's caps as it read them.
+type SpecChecked = (
+    Option<SpecInForce>,
+    Option<StageRegistry>,
+    Option<SchedulerSettings>,
+);
+
 impl AppContextBuilder {
     pub fn new() -> Self {
         Self::new_with_connector(None)
@@ -501,6 +601,8 @@ impl AppContextBuilder {
     fn new_with_connector(connector: Option<Arc<dyn EngineConnector>>) -> Self {
         Self {
             client: None,
+            uses_custom_client: false,
+            default_request_timeout_secs: None,
             router_config: None,
             rate_limiter: None,
             rate_limit_manager: None,
@@ -531,6 +633,7 @@ impl AppContextBuilder {
 
     pub fn client(mut self, client: Client) -> Self {
         self.client = Some(client);
+        self.uses_custom_client = true;
         self
     }
 
@@ -614,7 +717,7 @@ impl AppContextBuilder {
         self
     }
 
-    pub fn workflow_engines(mut self, workflow_engines: Arc<OnceLock<WorkflowEngines>>) -> Self {
+    pub fn workflow_engines(mut self, workflow_engines: Arc<WorkflowEnginesSlot>) -> Self {
         self.workflow_engines = Some(workflow_engines);
         self
     }
@@ -734,21 +837,40 @@ impl AppContextBuilder {
             router_config.clone(),
         ));
 
+        let client = self
+            .client
+            .ok_or(AppContextBuildError::MissingField("client"))?;
         let worker_client_cache = Arc::new(WorkerHttpClientCache::new(
             router_config.worker_http_client_settings(),
         ));
+        if self.uses_custom_client {
+            worker_client_cache.pin_default_client(Arc::new(client.clone()));
+        } else if let Some(timeout_secs) = self.default_request_timeout_secs {
+            if timeout_secs != router_config.request_timeout_secs {
+                worker_client_cache.set_default_request_timeout_secs(timeout_secs);
+            }
+        }
         let registration_settings = router_config.registration_settings();
         let gateway_auth = AuthConfig::with_tenant_keys(
             router_config.api_key.clone(),
             &router_config.tenant_api_keys,
         );
+        policy_registry
+            .callers()
+            .follow_serving_keys(gateway_auth.clone());
 
-        let rl = rl_adapter::build_rl_state(&worker_registry, &worker_client_cache, &router_config);
+        // When following a Grand Central controller, gRPC/ZMQ RL control calls
+        // must use the CA-only follower cache so no gateway client certificate
+        // is presented to followed workers (including after TLS rotations).
+        let rl_client_cache = self
+            .worker_follower
+            .as_ref()
+            .and_then(|follower| follower.http_client_cache())
+            .unwrap_or_else(|| Arc::clone(&worker_client_cache));
+        let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
         Ok(AppContext {
             gateway_auth,
-            client: self
-                .client
-                .ok_or(AppContextBuildError::MissingField("client"))?,
+            client,
             router_config,
             rate_limiter: self.rate_limiter,
             rate_limit_manager: self.rate_limit_manager,
@@ -802,8 +924,7 @@ impl AppContextBuilder {
         })
     }
 
-    /// Initialize AppContext from config - creates ALL components
-    /// This replaces ~194 lines of initialization logic from server.rs
+    /// A builder with every component made from `router_config`, ready for [`Self::build`].
     pub async fn from_config(
         router_config: RouterConfig,
         request_timeout_secs: u64,
@@ -834,7 +955,9 @@ impl AppContextBuilder {
         // listener, so a document that is refused ends the start in its own
         // words. The engine is started last, from the document that was
         // checked here.
-        let (policy, policy_stages) = Self::spec_checked(&router_config, policy_stages)?;
+        let (policy, policy_stages, caps) = Self::spec_checked(&router_config, policy_stages)?;
+        ConfigValidator::validate_grand_central_address(&router_config)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
         // The maker of every later spec takes the very table that check
         // read: a spec a worker's `policy` label builds is validated over it.
         // A gateway under a controller is handed none: its workers and their
@@ -847,8 +970,14 @@ impl AppContextBuilder {
         let under_controller = router_config.grand_central_address.is_some();
         let supplied = router_config.policy_spec.is_some();
         let (respec, pushed_stages) = match (policy.is_some(), under_controller) {
-            (true, false) if supplied => (Some(Self::respec(&router_config, None)), policy_stages),
-            (true, false) => (Some(Self::respec(&router_config, policy_stages)), None),
+            (true, false) if supplied => (
+                Some(Self::respec(&router_config, None, caps.clone())),
+                policy_stages,
+            ),
+            (true, false) => (
+                Some(Self::respec(&router_config, policy_stages, caps.clone())),
+                None,
+            ),
             (_, true) => (None, policy_stages),
             (false, false) => (None, None),
         };
@@ -881,7 +1010,7 @@ impl AppContextBuilder {
             .with_wasm_manager(&router_config)
             .with_kv_event_monitor()
             .with_engine(policy, respec, under_controller)?
-            .with_worker_follower(&router_config, pushed_stages)?
+            .with_worker_follower(&router_config, pushed_stages, caps)?
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
             )
@@ -969,6 +1098,7 @@ impl AppContextBuilder {
         let client = build_client(make_builder, tls_required, "HTTP client")?;
 
         self.client = Some(client);
+        self.default_request_timeout_secs = Some(timeout_secs);
         Ok(self)
     }
 
@@ -1136,18 +1266,18 @@ impl AppContextBuilder {
     /// A document that is refused ends the start with the refusal's own
     /// words, before a store is opened and before the gateway listens.
     ///
-    /// A document that reads a request's priority band ends the start too
-    /// where the priority scheduler's settings are not read, with that
-    /// scheduler on or off. An admission that is on and states a load limit
-    /// judges a request by its band, under count-only as well: one of
-    /// rate limits alone reads no band. A binding that matches by a priority
-    /// takes a request by it. This gateway reads a band's class by those
-    /// settings. The refusal names such an admission, or with none the
-    /// first such binding's field, and the settings' own fault: the
-    /// field, its value, which is the file's path for a fault of the file,
-    /// and the reason. It stands ahead of the document's check. Under any
-    /// other document this test ends no start, and the policy registry
-    /// says in one warning that every request is in band 0.
+    /// The priority scheduler's switch is held first, ahead of the
+    /// document's read. Beside a pair that this gateway's flags make wait
+    /// it is refused by the validator's rule, for a configuration that was
+    /// never validated too
+    /// (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
+    ///
+    /// A document makes a request's priority by its own table
+    /// (`view.priority`) and its own `tenants`, so no fault of the priority
+    /// scheduler's settings ends a start here. The document the routing
+    /// settings mean takes those settings' caps where it is built
+    /// (`RouterConfig::policy_document`), and one warning says where they
+    /// were not read.
     ///
     /// The classic policies stay in place with the option off, and with it
     /// on in a gateway whose every router is one provider's
@@ -1193,10 +1323,13 @@ impl AppContextBuilder {
     fn policy_in_force(
         config: &RouterConfig,
         stages: Option<&StageRegistry>,
+        caps: Option<&SchedulerSettings>,
     ) -> Result<Option<(PolicySpec, AppliedSpec)>, String> {
         if !config.grand_central {
             return Ok(None);
         }
+        ConfigValidator::validate_scheduler_beside_a_waiting_pair(config)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
         if !config.engine_decides() {
             info!(
                 "Grand Central on and placing no request: mode = {} places its requests by no routing policy",
@@ -1210,26 +1343,8 @@ impl AppContextBuilder {
         let stock = config.stage_table(None);
         let stages = stages.unwrap_or(&stock);
         let document = config
-            .policy_document_in_force_over(stages)
+            .policy_document_in_force_over(stages, caps)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
-        // A spec that reads a request's band needs one this gateway can
-        // state: an admission that a binding names and that states a load
-        // limit reads it, and so does a binding that matches by a priority.
-        // An admission of limits alone holds no request and reads none. The
-        // scheduler's settings are read here for that one question.
-        let mut admissions = document.admissions.iter();
-        let on = admissions.find(|(name, admission)| {
-            document.names_admission(name) && !admission.load_limits.is_empty()
-        });
-        let on = on.map(|(name, _)| format!("admissions.{name}"));
-        let mut bindings = document.bindings.iter();
-        let banded = bindings.position(|binding| binding.matcher.priority.is_some());
-        let banded = banded.map(|at| format!("bindings[{at}].match.priority"));
-        if let Some(reads) = on.or(banded) {
-            settings_from_config(config).map_err(|unread| {
-                format!("Grand Central: {reads} needs a request's priority band, and this gateway reads none: {unread}")
-            })?;
-        }
         let checked = config.hosted_policy(&document, stages);
         let spec = checked.map_err(|refused| format!("Grand Central: {refused}"))?;
         // A hash entry keys a pair's side at the view's boundaries by the
@@ -1249,21 +1364,21 @@ impl AppContextBuilder {
                 );
             }
         }
-        // The families the routers serve and the document binds no plan
-        // for. The line stands behind the check too. The settings' planner
-        // answered this document's own call above, so it refuses nothing
-        // here that it took there.
+        // Warn about missing plans after validation. The planner already
+        // checked these settings against the same stages.
         let left = config
             .left_out(&document, stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         if !left.is_empty() {
             tracing::warn!("Grand Central: {}", left_out_line(&left));
         }
-        // The overload veto's two words come last, behind the document's
-        // own check and its lines.
+        // Check both overload settings last, after reporting any missing plans.
         config
             .supplied_overload_words()
             .map_err(|refused| format!("Grand Central: {refused}"))?;
+        for warning in config.report_age_warnings(&document) {
+            tracing::warn!("Grand Central: {warning}");
+        }
         Ok(Some((document, spec)))
     }
 
@@ -1273,7 +1388,8 @@ impl AppContextBuilder {
     /// table is made the gateway's first, with this gateway's own words
     /// (`RouterConfig::stage_table`): it lends its ring, states a request's
     /// caller and says what a caller can be. The table comes back for the
-    /// maker of later specs, or for the watch of the spec's file.
+    /// maker of later specs, or for the watch of the spec's file, with the
+    /// priority scheduler's caps, read here once (`RouterConfig::scheduler_caps`).
     ///
     /// A start runs this first, and `--check-policy-spec` runs it alone: a
     /// spec passes that switch exactly where a start takes it. An edit of a
@@ -1282,10 +1398,14 @@ impl AppContextBuilder {
     pub(crate) fn spec_checked(
         config: &RouterConfig,
         stages: Option<StageRegistry>,
-    ) -> Result<(Option<SpecInForce>, Option<StageRegistry>), String> {
+    ) -> Result<SpecChecked, String> {
         let stages = stages.map(|own| config.stage_table(Some(own)));
-        let policy = Self::policy_in_force(config, stages.as_ref())?;
-        Ok((policy, stages))
+        let caps = config
+            .grand_central
+            .then(|| config.scheduler_caps())
+            .flatten();
+        let policy = Self::policy_in_force(config, stages.as_ref(), caps.as_ref())?;
+        Ok((policy, stages, caps))
     }
 
     /// Starts Grand Central over `policy`, where the configuration runs
@@ -1337,20 +1457,25 @@ impl AppContextBuilder {
     /// The maker of every later spec of this process. A spec it makes is
     /// the one the routing settings mean with a model's own policy for each
     /// worker's `policy` label. It is checked as the start checks its own
-    /// (`RouterConfig::hosted_policy_with_labels`). The maker owns a copy of
+    /// (`RouterConfig::hosted_policy_with_caps`). The maker owns a copy of
     /// the settings and `stages`, the table the start was handed, or the
     /// stock one where it was handed none, as `RouterConfig::stage_table`
-    /// makes either.
+    /// makes either, and `caps`, the priority scheduler's caps the start
+    /// read: a label's spec lifts no tenant's cap the start's held.
     ///
     /// The registry is handed it with the engine and puts each spec it makes
     /// in force on that engine. It hands the spec's document with the
     /// checked spec: the trees the engine is lent are sized by that
     /// document.
-    fn respec(config: &RouterConfig, stages: Option<StageRegistry>) -> crate::policies::Respec {
+    fn respec(
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+        caps: Option<SchedulerSettings>,
+    ) -> crate::policies::Respec {
         let config = config.clone();
         let stages = stages.unwrap_or_else(|| config.stage_table(None));
         Box::new(move |labels, generation| {
-            config.hosted_policy_with_labels(labels, generation, &stages)
+            config.hosted_policy_with_caps(labels, generation, &stages, caps.as_ref())
         })
     }
 
@@ -1458,22 +1583,17 @@ impl AppContextBuilder {
     ///
     /// The keeper dials for the life of the context, and waits and dials
     /// again while the controller is away: the start waits for no list. The
-    /// dial is plain. The address is held to the validator's refusals here
-    /// too, for a configuration that was never validated. Without an
-    /// address no follower is started: a gateway alone watches its own spec
-    /// file where it was started with one ([`Self::with_spec_watch`]), over
-    /// the same `stages`.
+    /// dial is under TLS where `grand_central_ca_cert_path` is set, and
+    /// plain otherwise. Without an address, the gateway watches its own
+    /// spec file if it has one, using the same `stages`.
     fn with_worker_follower(
         mut self,
         config: &RouterConfig,
         stages: Option<StageRegistry>,
+        caps: Option<SchedulerSettings>,
     ) -> Result<Self, String> {
-        // Held ahead of the address's own read: a root given with no
-        // address is one of the refusals.
-        ConfigValidator::validate_grand_central_address(config)
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
         let Some(address) = &config.grand_central_address else {
-            return Ok(self.with_spec_watch(config, stages));
+            return Ok(self.with_spec_watch(config, stages, caps));
         };
         {
             use smg_grand_central::{
@@ -1496,13 +1616,14 @@ impl AppContextBuilder {
             // cache of this gateway's settings, less its client certificate.
             // Its breaker takes the settings a registered worker's takes: the
             // registration settings' own, the off switch inside them.
+            let followed_cache = Arc::new(WorkerHttpClientCache::new(
+                config.followed_worker_http_client_settings(),
+            ));
             let objects = Objects::new(Arc::clone(registry))
                 .with_connector(Arc::clone(&self.engine_connector))
                 .with_model_aliases(config.model_aliases.clone())
                 .with_circuit_breaker(config.registration_settings().circuit_breaker)
-                .with_http_clients(Arc::new(WorkerHttpClientCache::new(
-                    config.followed_worker_http_client_settings(),
-                )));
+                .with_http_clients(Arc::clone(&followed_cache));
             let objects = Arc::new(objects);
             // A root file the dial could not use refuses the start here,
             // ahead of the first dial.
@@ -1516,12 +1637,12 @@ impl AppContextBuilder {
             // Kept for the explain route's 404, which tells an operator
             // the ID its controller knows this gateway by.
             self.stated_name = Some(name.clone());
-            let settings = WorkerFollowerSettings::of(address.clone(), tls, name);
             let store = Arc::new(MemoryStore::new());
             let engine = policies.engine().ok_or(
                 "Grand Central must be started before the reader of its controller's specs",
             )?;
-            let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
+            let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
+            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), || {});
             // A pushed spec is checked over a table the gateway's maker
             // made, as the start's own spec is.
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
@@ -1537,7 +1658,10 @@ impl AppContextBuilder {
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
                 policies.put_pushed(engine, &workers, document, spec)
             });
-            let follower = ListFollower(parking_lot::Mutex::new(Some(keeper)));
+            let follower = ListFollower {
+                keeper: parking_lot::Mutex::new(Some(keeper)),
+                http_client_cache: Some(followed_cache),
+            };
             self.worker_follower = Some(Arc::new(follower));
         }
         Ok(self)
@@ -1546,9 +1670,10 @@ impl AppContextBuilder {
     /// Starts the watch of the policy spec file a gateway alone was started
     /// with (`policy_spec_path`), behind the engine's start: the Grand
     /// Central crate's watch ([`SpecFileWatch`]), the one a controller
-    /// watches its own file by. It looks at the file once a second and
-    /// reads it whole once the file stood still for one look. No request
-    /// waits on it.
+    /// watches its own file by. The file system's change notices wake its
+    /// look, and a look comes every 30 seconds besides: each second where
+    /// the file's directory cannot be watched. It reads the file whole once
+    /// the file stood still for one look, a second. No request waits on it.
     ///
     /// An edit is held to the start's own check ([`Self::policy_in_force`])
     /// over `stages`, the table the start checked its spec over, with the
@@ -1580,7 +1705,12 @@ impl AppContextBuilder {
     /// routing settings' document), or where no engine stands: with the
     /// option off no watch runs. Under a controller's address this step is
     /// not reached: the controller's pushes are the later specs there.
-    fn with_spec_watch(mut self, config: &RouterConfig, stages: Option<StageRegistry>) -> Self {
+    fn with_spec_watch(
+        mut self,
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+        caps: Option<SchedulerSettings>,
+    ) -> Self {
         let (Some(_), Some(path)) = (&config.policy_spec, &config.policy_spec_path) else {
             return self;
         };
@@ -1596,7 +1726,7 @@ impl AppContextBuilder {
             let asks =
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
             edited.policy_spec = Some(document);
-            let checked = Self::policy_in_force(&edited, stages.as_ref())?;
+            let checked = Self::policy_in_force(&edited, stages.as_ref(), caps.as_ref())?;
             if edited.overload_words_in_force().protection != protection
                 || edited.pd_pairing_in_force() != pairing
                 || asks && !engine.keeps_sample() && !engine.issues_session_ids()
@@ -1638,8 +1768,9 @@ impl AppContextBuilder {
         registry: &Arc<WorkerRegistry>,
         monitor: &WorkerMonitor,
     ) -> Result<(), String> {
-        if let Some((document, spec)) = Self::policy_in_force(config, stages)? {
-            let respec = stages.is_none().then(|| Self::respec(config, None));
+        let caps = config.scheduler_caps();
+        if let Some((document, spec)) = Self::policy_in_force(config, stages, caps.as_ref())? {
+            let respec = stages.is_none().then(|| Self::respec(config, None, caps));
             let later = respec.is_some();
             let data = WorkerData::of(
                 Arc::clone(registry) as Arc<dyn Members>,
@@ -1669,13 +1800,14 @@ impl AppContextBuilder {
         registry: &Arc<WorkerRegistry>,
         loads: Option<LoadReceiver>,
     ) -> Result<(), String> {
-        if let Some((document, spec)) = Self::policy_in_force(config, None)? {
+        let caps = config.scheduler_caps();
+        if let Some((document, spec)) = Self::policy_in_force(config, None, caps.as_ref())? {
             let data = WorkerData::of(
                 Arc::clone(registry) as Arc<dyn Members>,
                 loads,
                 Self::engine_caches(&document, &spec, None, policies, registry, true),
             );
-            let respec = Some(Self::respec(config, None));
+            let respec = Some(Self::respec(config, None, caps));
             Self::start_engine(spec, data, policies, registry, respec)?;
         }
         Ok(())
@@ -1687,9 +1819,9 @@ impl AppContextBuilder {
         self
     }
 
-    /// Create workflow engines OnceLock container
+    /// Create workflow engines slot container
     fn with_workflow_engines(mut self) -> Self {
-        self.workflow_engines = Some(Arc::new(OnceLock::new()));
+        self.workflow_engines = Some(Arc::new(WorkflowEnginesSlot::new()));
         self
     }
 
@@ -2880,7 +3012,7 @@ mod tests {
         let mut entries = document.index.values();
         assert!(entries.any(|entry| entry.kind == IndexKind::Hash));
         ConfigValidator::validate_policy_document(&hashed).expect("the start's check takes it");
-        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None);
+        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None, None);
         let off = RouterConfig {
             grand_central: false,
             ..hashed.clone()
@@ -2910,7 +3042,7 @@ mod tests {
         // A document the check refuses: the start ends by the refusal alone.
         // Its first binding names a profile the document does not write.
         let mut unwritten = document.clone();
-        unwritten.bindings[0].profile = Some("unwritten".to_owned());
+        unwritten.bindings[0].profile = Some("unwritten".into());
         let refused = RouterConfig {
             policy_spec: Some(unwritten),
             ..hashed.clone()
@@ -2990,7 +3122,7 @@ mod tests {
         let document = hashed
             .policy_document_in_force()
             .expect("the settings' document");
-        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None);
+        let step = |config: &RouterConfig| AppContextBuilder::policy_in_force(config, None, None);
         let off = RouterConfig {
             grand_central: false,
             ..hashed.clone()
@@ -3397,7 +3529,7 @@ pub(crate) mod testing {
 
     use smg_worker::connection::http_client::WorkerHttpClientCache;
 
-    use super::{AppContext, BackendConnector};
+    use super::{AppContext, BackendConnector, WorkflowEnginesSlot};
     use crate::{
         admin::worker_service::WorkerService,
         config::RouterConfig,
@@ -3454,7 +3586,7 @@ pub(crate) mod testing {
             configured_tool_parser: None,
             by_alias: Arc::new([]),
             worker_job_queue: Arc::clone(&job_queue),
-            workflow_engines: Arc::new(std::sync::OnceLock::new()),
+            workflow_engines: Arc::new(WorkflowEnginesSlot::new()),
             mcp_orchestrator: Arc::new(std::sync::OnceLock::new()),
             mcp_format_registry: openai_bridge::FormatRegistry::new(),
             tokenizer_registry: Arc::new(llm_tokenizer::registry::TokenizerRegistry::new()),
@@ -3537,7 +3669,7 @@ pub(crate) mod testing {
                 .conversation_storage(Arc::new(MemoryConversationStorage::new()))
                 .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
                 .worker_job_queue(Arc::new(OnceLock::new()))
-                .workflow_engines(Arc::new(OnceLock::new()))
+                .workflow_engines(Arc::new(WorkflowEnginesSlot::new()))
                 .mcp_orchestrator(Arc::new(OnceLock::new()))
                 .build()
                 .unwrap(),
@@ -3582,7 +3714,10 @@ pub(crate) mod testing {
                 after_event: impl Fn() + Send + Sync + 'static,
             ) -> Self {
                 let keeper = LinkKeeper::start(settings, store, objects, after_event);
-                Self(parking_lot::Mutex::new(Some(keeper)))
+                Self {
+                    keeper: parking_lot::Mutex::new(Some(keeper)),
+                    http_client_cache: None,
+                }
             }
         }
     }
@@ -3600,7 +3735,23 @@ pub(crate) mod worker_follower_tests;
 #[path = "../tests/unit/app_context/spec_file_watch_tests.rs"]
 mod spec_file_watch_tests;
 
+// The cases of the priority scheduler's switch beside a pair that waits,
+// at the start, at the check of a policy spec and at an edit's check.
+#[cfg(test)]
+#[path = "../tests/unit/app_context/scheduler_beside_a_waiting_pair.rs"]
+mod scheduler_beside_a_waiting_pair;
+
+// The cases of the priority scheduler's caps, read once at the start.
+#[cfg(test)]
+#[path = "../tests/unit/app_context/scheduler_caps.rs"]
+mod scheduler_caps;
+
 // The cases of per-InferencePool BackendTLSPolicy lookup and mTLS registration.
 #[cfg(test)]
 #[path = "../tests/unit/app_context/pool_backend_tls_tests.rs"]
 mod pool_backend_tls_tests;
+
+// The cases of WorkflowEnginesSlot single-init and auto-trait semantics.
+#[cfg(test)]
+#[path = "../tests/unit/app_context/workflow_engines_slot.rs"]
+mod workflow_engines_slot;

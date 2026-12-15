@@ -1,6 +1,6 @@
 //! Per-request Gateway API `InferencePool` scope and fail-closed backend TLS.
 //!
-//! When built with `--features gateway-api`, [`GatewayApiDispatcher`] attaches
+//! When built with `--features gateway-api`, `GatewayApiDispatcher` attaches
 //! one `Arc<InferencePoolScope>` extension to every request targeting an
 //! `InferencePool`. Middleware copies the `Arc` into [`RouteRequestMeta`], and
 //! every router enforces two invariants:
@@ -8,7 +8,7 @@
 //! - **Pool isolation (I1):** only workers carrying both the matching
 //!   `smg.ai/inference-pool` label and `smg.ai/discovery-provider=inference-pool`
 //!   may be selected or dialed.
-//! - **Backend TLS (I2):** when a scope carries a [`PoolTlsContext`], outbound
+//! - **Backend TLS (I2):** when a scope carries a `PoolTlsContext`, outbound
 //!   HTTP sends must use the policy's TLS client (pinning Pod IP addresses to
 //!   the policy's SNI hostname) and fail closed with `502` on any mismatch or
 //!   unsupported transport.
@@ -17,25 +17,22 @@
 //! uninhabited shim and the lookup helpers return a constant `None`, so call
 //! sites stay free of `#[cfg]` noise at zero runtime cost.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use axum::{http::Extensions, response::Response};
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, inference_pool::InferencePoolKey};
 #[cfg(feature = "gateway-api")]
 use {
     parking_lot::Mutex,
     smg_worker::{
         connection::{
             backend_tls::{build_client_config, BackendTlsPolicyConfig},
-            http_client::WorkerHttpClientCache,
+            http_client::{WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
         },
-        identity::basic::RuntimeType,
-        inference_pool::{
-            worker_in_inference_pool, InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER,
-        },
-        labels::DISCOVERY_PROVIDER_LABEL,
+        identity::basic::{is_tls_policy_current, RuntimeType},
+        inference_pool::{is_inference_pool_spec, worker_in_inference_pool},
     },
-    std::{collections::HashMap, net::SocketAddr, sync::Arc},
+    std::{collections::HashMap, net::SocketAddr},
     tracing::{error, warn},
     url::{Host, Url},
 };
@@ -147,20 +144,13 @@ impl InferencePoolScope {
         self.tls.as_ref()
     }
 
-    /// Whether `worker` belongs to this `InferencePool`, was registered by
-    /// `InferencePool` discovery, and is a self-hosted (non-external) backend.
-    ///
-    /// Allocates nothing. Checking both labels and `runtime_type` prevents
-    /// hand-labelled admin, classic Kubernetes, mesh-imported, or third-party
-    /// external workers from joining a pool scope.
+    /// Only self-hosted workers registered by discovery for this pool qualify.
+    /// Check both labels without allocating so a hand-labelled worker cannot join.
     #[inline]
     pub fn accepts(&self, worker: &dyn Worker) -> bool {
         let spec = &worker.metadata().spec;
         spec.runtime_type != RuntimeType::External
-            && spec
-                .labels
-                .get(DISCOVERY_PROVIDER_LABEL)
-                .is_some_and(|provider| provider == INFERENCE_POOL_DISCOVERY_PROVIDER)
+            && is_inference_pool_spec(spec)
             && worker_in_inference_pool(worker, &self.key)
     }
 
@@ -185,6 +175,10 @@ pub enum InferencePoolScope {}
 
 #[cfg(not(feature = "gateway-api"))]
 impl InferencePoolScope {
+    pub fn key(&self) -> &InferencePoolKey {
+        match *self {}
+    }
+
     #[inline(always)]
     pub fn accepts(&self, _worker: &dyn Worker) -> bool {
         match *self {}
@@ -262,9 +256,9 @@ pub(crate) fn with_pool_filter<R>(
 }
 
 /// Resolved outbound HTTP client and request URL for a single worker send.
-pub(crate) enum Outbound<'w> {
+pub(crate) enum Outbound {
     Worker {
-        client: &'w reqwest::Client,
+        client: Arc<reqwest::Client>,
         url: String,
     },
     #[cfg(feature = "gateway-api")]
@@ -274,10 +268,10 @@ pub(crate) enum Outbound<'w> {
     },
 }
 
-impl<'w> Outbound<'w> {
+impl Outbound {
     /// Direct worker client and endpoint URL without pool TLS rewriting.
     #[inline]
-    pub(crate) fn worker(worker: &'w dyn Worker, route: &str) -> Self {
+    pub(crate) fn worker(worker: &dyn Worker, route: &str) -> Self {
         Self::Worker {
             client: worker.http_client(),
             url: worker.endpoint_url(route),
@@ -287,7 +281,7 @@ impl<'w> Outbound<'w> {
     #[inline]
     pub(crate) fn client(&self) -> &reqwest::Client {
         match self {
-            Self::Worker { client, .. } => client,
+            Self::Worker { client, .. } => client.as_ref(),
             #[cfg(feature = "gateway-api")]
             Self::Tls { client, .. } => client.as_ref(),
         }
@@ -307,13 +301,20 @@ impl<'w> Outbound<'w> {
 /// acting as both the post-selection pool-isolation backstop (I1) and the
 /// fail-closed `BackendTLSPolicy` enforcer (I2).
 #[cfg(feature = "gateway-api")]
-pub(crate) fn outbound<'w>(
-    worker: &'w dyn Worker,
+pub(crate) fn outbound(
+    worker: &dyn Worker,
     route: &str,
     scope: Option<&InferencePoolScope>,
     cache: &WorkerHttpClientCache,
-) -> Result<Outbound<'w>, Response> {
+) -> Result<Outbound, Response> {
     let Some(scope) = scope else {
+        if !is_tls_policy_current(worker) {
+            warn!(
+                worker = %worker.redacted_url(),
+                "failing closed on stale InferencePool BackendTLSPolicy worker client"
+            );
+            return Err(backend_tls_failed(STALE_POOL_TLS_POLICY));
+        }
         return Ok(Outbound::worker(worker, route));
     };
 
@@ -330,6 +331,14 @@ pub(crate) fn outbound<'w>(
     }
 
     let Some(tls_ctx) = scope.tls() else {
+        if !is_tls_policy_current(worker) {
+            warn!(
+                pool = %scope.key(),
+                worker = %worker.redacted_url(),
+                "failing closed on stale InferencePool BackendTLSPolicy worker client"
+            );
+            return Err(backend_tls_failed(STALE_POOL_TLS_POLICY));
+        }
         return Ok(Outbound::worker(worker, route));
     };
 
@@ -494,7 +503,11 @@ pub(crate) fn outbound<'w>(
 
 /// `503 inference_pool_unavailable`
 pub(crate) fn pool_unavailable(message: impl Into<String>) -> Response {
-    error::service_unavailable("inference_pool_unavailable", message)
+    use super::common::retry::mark_non_retryable;
+
+    let mut response = error::service_unavailable("inference_pool_unavailable", message);
+    mark_non_retryable(&mut response);
+    response
 }
 
 /// `503 inference_pool_unsupported_mode`

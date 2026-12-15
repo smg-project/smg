@@ -1,0 +1,43 @@
+shows: An enforced budget of output tokens passes requests until their answers put it in debt, then refuses with 429 policy_rate_limit_exceeded, the amount output_tokens and a Retry-After.
+
+workers:
+  # Each answer states 600 output tokens.
+  - name: a
+    args: [--output-tokens, "600"]
+
+script:
+  # A check that wanted room for the cap of 800 would refuse the second.
+  - send:
+      as: within
+      count: 2
+      body: { model: mock-model, max_tokens: 800, messages: [{ role: user, content: hello }] }
+  - send: { as: over }
+
+expect:
+  # rate-limit-tenants.md: the output budget is charged at a request's
+  # end, and refuses only "while it is below zero". The second request
+  # passes with 400 left, and its answer leaves a debt of 200: 12
+  # seconds of refill, less the time gone.
+  - answers:
+      of: within
+      status: 200
+      worker: { a: 2 }
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 9, max: 12 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: output, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: output, result: refused, amount: output_tokens }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: output, kind: output }
+      is: 1200

@@ -29,7 +29,9 @@ The rest of the page names each step and its rules.
 
 A *binding* is a rule that says which requests use which profile.
 Grand Central reads the bindings in order, and the first one that matches decides.
-A binding can match on the model, the phase, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority.
+A binding can match on the model, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority after the tenant's cap.
+A single request passes over a binding of `pd-pair` or `epd`.
+
 A request that no binding takes is refused.
 A spec with one profile and no bindings sends every request that one worker answers alone to that profile, whatever its model.
 
@@ -44,8 +46,8 @@ A request over an enforced limit is refused at once, with a retry hint.
 
 A hold queues low-priority requests while the workers are too busy.
 The admission's `load_limits` measure how busy they are.
-Each request has a *priority band*, a number for how urgent it is, and the admission's queues list the bands that may wait.
-A request that states no priority is in band 0: it is held only where a queue takes that band.
+Each request has a *priority band*, a number for how urgent it is.
+A queue may hold the request if its range includes the [band after the tenant's cap](policy-spec.md#tenants).
 A held request waits for its turn, then goes on to step 4 like any other.
 
 The hold acts only where a binding names the admission and its scheduler's mode is `enforce`; in `count-only` mode it only counts.
@@ -61,8 +63,8 @@ The binding's *plan* says which kinds of worker one decision chooses:
 | Plan | What one decision picks | The profiles the binding names |
 |---|---|---|
 | `single` (the default) | One worker, with alternates. | `profile` |
-| `pd-pair` | A prefill worker and a decode worker that can pair. | `profiles.prefill` and `profiles.decode` |
-| `epd` | A prefill-decode pair, then an encode worker for each encode item. | `profiles.encode`, `profiles.prefill` and `profiles.decode` |
+| `pd-pair` | A prefill worker and a decode worker that can pair. | `profile.prefill` and `profile.decode` |
+| `epd` | A prefill-decode pair, then an encode worker for each encode item. | `profile.encode`, `profile.prefill` and `profile.decode` |
 
 A *prefill* worker reads the prompt, and a *decode* worker writes the answer from it.
 An *encode* worker turns an image or other media item into input for the prefill.
@@ -106,7 +108,7 @@ The five built-in filters:
 
 A worker is *overloaded* when its queue reaches 8 requests or its KV-cache use reaches 0.8.
 Those are the defaults; a worker's registration can set others.
-A request with a routing key can keep its key's worker while that worker is overloaded, even beside free workers: [the conditions](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
+While a binding steers, [`session_key_keeps_overloaded_owner: true`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) lets a session stay on its overloaded ring owner even beside free workers.
 A *circuit breaker* is a switch that repeated failures open on a worker, and `healthy` keeps that worker out while it is open.
 
 ## The three outcomes
@@ -126,7 +128,8 @@ A kept decision record shows both, as `reason` and `emptied_by` under `decision.
 The gateway's answers:
 
 - A request no worker can take answers 503 `no_available_workers`, with `Retry-After`.
-- Where every usable worker is overloaded and the binding sets `overload.shed_when_all_vetoed: true`, the answer is the overload refusal: 503 `worker_overload_protection_shed`, with `Retry-After`.
+- Where every usable worker is overloaded and `has-capacity` sets `refuse_when_all_overloaded: true`, the answer is the overload refusal: 503 `worker_overload_protection_shed`, with `Retry-After`.
+  The binding's `overload.shed_when_all_vetoed: true` gives the same answer.
   With that setting on every binding, a request whose chosen worker became overloaded before the gateway sent it gets the same answer.
 - A pair over gRPC gets the overload refusal too, whatever the binding sets, when its decode worker frees no room for the request in time.
 - A full hold answers 429 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 429 `policy_hold_timeout`.
@@ -156,20 +159,22 @@ When the profile itself removes every worker, the refusal as a rule names the fi
 
 A `single` plan does not refuse at once when its filters leave no worker.
 It runs the filters again, first ignoring the overload check.
+Over the workers that pass then, the profile's own scorers and picker choose.
 If that still leaves nobody, it runs them once more, and also lets in workers that only look unresponsive.
-In that fallback it prefers the worker with the fewest requests in flight.
+In that second fallback it prefers the worker with the fewest requests in flight.
 
 Some workers stay out even then:
 
 - A worker that is draining, not ready, or behind an open circuit breaker is never used.
-- With `overload.shed_when_all_vetoed: true` on the binding, overloaded workers stay out, and only the second fallback runs.
+- With a refusal set on `has-capacity` or the binding, overloaded workers stay out, and only the second fallback runs.
 - A pair in process uses both fallbacks, on its prefill side and on its decode side.
 - Encode workers use only the overload fallback.
 
 ## In remote mode
 
 Under a standalone service (the controller), the service makes most decisions, by the same steps.
-The gateway asks the service and waits 5 ms for its answer: the wait is fixed, and no flag changes it.
+The gateway waits up to 5 ms by default for the service to answer.
+Set `--grand-central-answer-wait-ms` on the gateway to choose a wait from 1 to 50 ms.
 With no answer in time, the gateway decides by itself, under the spec the service sent it.
 
 A held request waits at its gateway with a *ticket* from the service: its place in the queue.
@@ -196,9 +201,9 @@ The gateway holds it on a ticket of its own: it waits for an answer that is stil
 | hold | An admission's queues, in which low-priority requests wait while workers are busy. |
 | ticket | A held request's place in the queue. |
 | turn | The moment a held request may go on to its profile. |
-| priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. A tenant's `max_priority` can cut it to a lower number. |
+| priority band | The request's [priority after its tenant's cap](policy-spec.md#tenants), used to match a binding and choose a queue. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
-| `load_limits` | An admission's load limits: each compares how busy one model's workers on one side of a plan are with their capacity, which the spec states or each worker reports. |
+| `load_limits` | An admission's load limits: each compares how busy each worker on one side of a plan is with that worker's capacity, which the spec states or the worker reports. |
 | `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |
 | overload check | What keeps an overloaded worker out of a decision: the `not-overloaded` filter. Other pages call it the overload veto. |
 | circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. |

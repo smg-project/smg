@@ -10,7 +10,10 @@ use openai_protocol::{
     worker::{HealthCheckConfig, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{AppliedSpec, DecodePick, KeySourceSpec, OverloadSpec, PolicySpec, RoutingKeySpec},
+    document::{
+        AppliedSpec, DecodePick, KeySourceSpec, OverloadSpec, PolicySpec, ProfileNames,
+        RoutingKeySpec,
+    },
     engine::{
         Candidate, Constraints, Decision, DecisionRefused, Filter, RequestFacts, Scorer, Target,
         TieBand,
@@ -30,6 +33,8 @@ use smg_worker::{
     test_support::no_health_check,
 };
 use tracing_subscriber::Layer;
+
+mod overload_fallback;
 
 use super::*;
 use crate::{
@@ -1960,7 +1965,7 @@ impl Worker for VetoLiftsAfterARead {
     fn resilience(&self) -> &ResolvedResilience {
         self.worker.resilience()
     }
-    fn http_client(&self) -> &reqwest::Client {
+    fn http_client(&self) -> Arc<reqwest::Client> {
         self.worker.http_client()
     }
     fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
@@ -2224,7 +2229,7 @@ fn cache_aware_policy() -> PolicyConfig {
     PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096)
 }
 
-fn http_registry(urls: &[&str]) -> WorkerRegistry {
+pub(crate) fn http_registry(urls: &[&str]) -> WorkerRegistry {
     let typed: Vec<_> = urls
         .iter()
         .map(|url| (*url, ConnectionMode::Http, RuntimeType::Sglang))
@@ -3023,7 +3028,7 @@ fn an_unbound_plans_refusal_is_written_under_its_own_sentence_and_allowance() {
     for expected in [
         "message=No plan of the policy spec in force for model",
         "model_id=\"unbound-1\"",
-        "reason=\"the policy spec in force binds no pair plan for model 'unbound-1'\"",
+        "reason=\"the policy spec in force binds no pair plan for model 'unbound-1'. Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first\"",
         "suppressed=0",
     ] {
         assert!(line.contains(expected), "{expected} missing from {line:?}");
@@ -3848,18 +3853,13 @@ fn a_pool_all_over_the_thresholds_keeps_a_routing_key_on_its_owner() {
     }
     let selected = metrics::with_local_recorder(&recorder, || pick(&registry, &policies, inputs));
     assert_eq!(selected.url(), owner.url(), "the session went by load");
-    assert_one_overload_fallback(&handle.render());
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
 }
 
-fn assert_one_overload_fallback(rendered: &str) {
-    assert!(
-        rendered.lines().any(|line| {
-            line.starts_with("smg_worker_overload_fallback_total{")
-                && line.contains("stage=\"selection\"")
-                && line.ends_with(" 1")
-        }),
-        "the placement is not counted as the overload fallback:\n{rendered}"
-    );
+pub(crate) fn overload_fallbacks(rendered: &str) -> u64 {
+    let series = r#"smg_worker_overload_fallback_total{stage="selection"} "#;
+    let count = rendered.lines().find_map(|line| line.strip_prefix(series));
+    count.map_or(0, |value| value.parse().expect("a counter"))
 }
 
 /// No worker is fully available, but one is only over the thresholds,
@@ -3890,7 +3890,7 @@ fn a_keyed_request_takes_a_worker_only_over_the_thresholds() {
         let selected =
             metrics::with_local_recorder(&recorder, || pick(&registry, &policies, inputs));
         assert_eq!(selected.url(), over.url());
-        assert_one_overload_fallback(&handle.render());
+        assert_eq!(overload_fallbacks(&handle.render()), 1);
     }
 }
 
@@ -4583,7 +4583,7 @@ fn a_decision_the_engine_refuses_is_written_at_warn() {
         Stated::nothing,
     );
     let miss = placed.expect_err("a refused decision places no worker");
-    assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Refused));
+    assert_eq!(miss, SingleMiss::unnamed(Unnamed::Refused));
     let failure = single_failure(&registry, MODEL, RoutingPool::HttpRegular, None, miss);
     let refusal = match failure {
         PlacementFailure::DecisionFailed(refusal) => refusal,
@@ -4641,123 +4641,108 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
             side: None,
         })
     };
-    let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
+    let unbound = SingleMiss::unnamed(Unnamed::Unbound);
     assert_eq!(shed(ShedReason::PolicyDeclined, BINDING), unbound);
-    let profile = SingleMiss::Unnamed(Unnamed::Profile);
+    let profile = SingleMiss::unnamed(Unnamed::Profile);
     assert_eq!(shed(ShedReason::PolicyDeclined, PROFILE_OVERRIDE), profile);
     let named = SingleMiss::Shed("a-picker");
     assert_eq!(shed(ShedReason::PolicyDeclined, "a-picker"), named);
     let target = SingleMiss::Shed(TARGET_WORKER);
     assert_eq!(shed(ShedReason::NoEndpoints, TARGET_WORKER), target);
-    assert_eq!(
-        shed(ShedReason::NoEndpoints, "health"),
-        SingleMiss::Shed("health")
-    );
+    let health = SingleMiss::Shed("health");
+    assert_eq!(shed(ShedReason::NoEndpoints, "health"), health);
     // A shed under `binding` for another reason is no unbound plan.
-    assert_eq!(
-        shed(ShedReason::NoEndpoints, BINDING),
-        SingleMiss::Shed(BINDING)
-    );
+    let other = SingleMiss::Shed(BINDING);
+    assert_eq!(shed(ShedReason::NoEndpoints, BINDING), other);
+    // A shed as saturated is named by the overload filter, whichever stage the engine named.
+    let saturated = SingleMiss::Shed("not-overloaded");
+    assert_eq!(shed(ShedReason::Saturated, "has-capacity"), saturated);
     assert_eq!(SingleMiss::of(&Unplaced::NoWorkers), SingleMiss::UNSAID);
     assert_eq!(SingleMiss::of(&Unplaced::Queued), SingleMiss::UNSAID);
     let refused = Unplaced::Refused(DecisionRefused::PairSide);
     assert_eq!(
         SingleMiss::of(&refused),
-        SingleMiss::Unnamed(Unnamed::Refused)
+        SingleMiss::unnamed(Unnamed::Refused)
     );
 }
 
-/// The one function's order for a single route. A pool nobody is in
-/// keeps its answer under every miss, as the gateway's own selection
-/// answers a model nobody serves (`failure_from`, in
-/// `model_gateway/src/routers/common/placement.rs`). Then
-/// the engine's own verdict, judged from no pool: no plan bound, or a
-/// decision it refused. The gateway's own selection has no like case
-/// for either: it reads no spec, and it has no engine to refuse. Then
-/// the pool's state, where a miss that says nothing answers what
-/// `failure_from` answers, and a shed's name stands on the verdict of a
-/// pool that is neither empty nor shed whole for overload. A pool shed
-/// whole for overload keeps its shed, whatever the engine named. The
-/// engine's own verdict stands ahead of each state: over an open pool,
-/// over one that is down and over one shed whole for overload.
+/// Empty pools win, then the engine's verdict. Only an unnamed miss depends on worker flags.
 #[test]
 fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
-    let registry = http_registry(&["http://h:1", "http://h:2"]);
-    let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
+    use PlacementFailure::{
+        AllOverloaded, DecisionFailed, NoCandidates, NoPlanBound, ShedUnder, Unavailable,
+    };
+
+    let registry = registry_with(&[("grpc://g:1", ConnectionMode::Grpc, RuntimeType::Sglang)]);
+    let pool = candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, None);
     let pool = pool.as_slice();
-    let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
-    let refused = SingleMiss::Unnamed(Unnamed::Refused);
+    let unbound = || SingleMiss::unnamed(Unnamed::Unbound);
+    let refused = || SingleMiss::unnamed(Unnamed::Refused);
     let shed = SingleMiss::Shed("a-filter");
-    for miss in [SingleMiss::UNSAID, unbound, refused, shed] {
-        let verdict = miss_failure(miss, &[], MODEL, false);
-        assert!(
-            matches!(verdict, PlacementFailure::NoCandidates),
-            "{miss:?}: {verdict:?}"
-        );
+    let saturated = SingleMiss::of(&Unplaced::Shed {
+        reason: ShedReason::Saturated,
+        emptied_by: "controller",
+        retry_after_secs: 1,
+        side: None,
+    });
+    for miss in [
+        SingleMiss::UNSAID,
+        unbound(),
+        refused(),
+        shed.clone(),
+        saturated.clone(),
+    ] {
+        let verdict = miss_failure(miss.clone(), &[], MODEL, true);
+        assert!(matches!(verdict, NoCandidates), "{miss:?}: {verdict:?}");
     }
-    let verdict = miss_failure(SingleMiss::UNSAID, pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::Unavailable),
-        "{verdict:?}"
-    );
-    let verdict = miss_failure(shed, pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
-        "{verdict:?}"
-    );
-    let refusal = match miss_failure(unbound, pool, MODEL, false) {
-        PlacementFailure::NoPlanBound(refusal) => refusal,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(
-        refusal_reason(&refusal),
-        Some("the policy spec in force binds no single-request plan for model 'm'")
-    );
-    let verdict = miss_failure(refused, pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::DecisionFailed(_)),
-        "{verdict:?}"
-    );
-    // The engine's own verdict, whatever the pool's state and the shed's
-    // switch.
-    let engines_own = |state: &str, shedding: bool| {
-        let verdict = miss_failure(unbound, pool, MODEL, shedding);
-        assert!(
-            matches!(verdict, PlacementFailure::NoPlanBound(_)),
-            "{state}: {verdict:?}"
+    for (status, flagged, shedding, classic_sheds, policy_sheds) in [
+        (WorkerStatus::Ready, false, true, false, true),
+        (WorkerStatus::Ready, true, true, true, true),
+        (WorkerStatus::Ready, true, false, false, true),
+        (WorkerStatus::Ready, false, false, false, true),
+        (WorkerStatus::NotReady, false, true, false, false),
+        (WorkerStatus::NotReady, true, true, false, false),
+    ] {
+        let worker = &pool[0];
+        worker.set_status(status);
+        registry.set_worker_overloaded(worker, flagged);
+        let judge = |miss| miss_failure(miss, pool, MODEL, shedding);
+        let refusal = match judge(unbound()) {
+            NoPlanBound(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(matches!(judge(refused()), DecisionFailed(_)));
+        assert_eq!(
+            refusal_reason(&refusal),
+            Some("the policy spec in force binds no single-request plan for model 'm'")
         );
-        let verdict = miss_failure(refused, pool, MODEL, shedding);
-        assert!(
-            matches!(verdict, PlacementFailure::DecisionFailed(_)),
-            "{state}: {verdict:?}"
-        );
-    };
-    for worker in registry.get_all() {
-        worker.set_status(WorkerStatus::NotReady);
-    }
-    engines_own("a pool that is down", false);
-    let verdict = miss_failure(SingleMiss::UNSAID, pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::Unavailable),
-        "{verdict:?}"
-    );
-    let verdict = miss_failure(shed, pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
-        "{verdict:?}"
-    );
-    for worker in registry.get_all() {
-        worker.set_status(WorkerStatus::Ready);
-        registry.set_worker_overloaded(&worker, true);
-    }
-    engines_own("a pool overloaded whole", true);
-    for miss in [SingleMiss::UNSAID, shed] {
-        let verdict = miss_failure(miss, pool, MODEL, true);
-        assert!(
-            matches!(verdict, PlacementFailure::AllOverloaded(_)),
-            "{miss:?}: {verdict:?}"
-        );
+        assert!(matches!(judge(shed.clone()), ShedUnder("a-filter")));
+        for (miss, expected) in [
+            (SingleMiss::UNSAID, classic_sheds),
+            (saturated.clone(), policy_sheds),
+        ] {
+            let verdict = judge(miss.clone());
+            assert_eq!(
+                matches!(verdict, AllOverloaded(_)),
+                expected,
+                "{miss:?} on {status:?}, flagged={flagged}, shedding={shedding}: {verdict:?}"
+            );
+            match (miss, verdict) {
+                (_, AllOverloaded(response)) => {
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(
+                        error::extract_error_code_from_response(&response),
+                        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+                    );
+                    assert!(response.headers().contains_key(RETRY_AFTER));
+                    assert!(!is_retryable_response(&response));
+                }
+                (SingleMiss::Unnamed(None), Unavailable)
+                | (SingleMiss::Shed(_), ShedUnder("not-overloaded")) => {}
+                other => panic!("{other:?}"),
+            }
+        }
     }
     assert_eq!(
         shed_under("a-filter", None),
@@ -4804,7 +4789,7 @@ fn a_single_request_the_spec_binds_no_plan_for_is_refused_as_that_on_an_open_poo
         Stated::nothing,
     );
     let miss = placed.expect_err("no single-request plan binds the model");
-    assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Unbound));
+    assert_eq!(miss, SingleMiss::unnamed(Unnamed::Unbound));
     let failure = single_failure(&registry, MODEL, RoutingPool::HttpRegular, None, miss);
     let refusal = match failure {
         PlacementFailure::NoPlanBound(refusal) => refusal,
@@ -4876,7 +4861,7 @@ fn the_engines_routing_value_counts_the_request_on_its_worker() {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a stock preset");
     let mut source = KeySourceSpec::default();
     source.rid = true;
-    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     let spec = AppliedSpec::validate(&document);
     engine_on(&policies, spec.expect("a valid document"));
     let keyed = PlacementInputs {
@@ -5222,6 +5207,95 @@ fn a_pinned_request_that_names_its_worker_counts_the_workers_on_its_wire() {
     assert_eq!(by_engine, by_classic, "the engine counts as classic does");
 }
 
+/// The target header moves the requests of the policy that reads it, and
+/// no other's. A gateway runs `round_robin`, and one model's label names
+/// `consistent_hashing`: two policies in one set of routing settings.
+/// Their document names the hash ring's sources once, under the view, so
+/// both bindings read the target source. A single request of the
+/// labelled model goes to the worker its number counts. A request of any
+/// other model takes its turn as one that carries no header does,
+/// whatever the number: past the list too, where a request that names
+/// its worker would be shed.
+///
+/// The classic policies read the header under `consistent_hashing` alone
+/// (`model_gateway/src/policies/consistent_hashing.rs`).
+#[test]
+fn only_the_consistent_hashing_model_takes_its_worker_from_the_target_header() {
+    use smg_worker::test_support::ready_worker;
+
+    use crate::config::RouterConfig;
+
+    const RING_MODEL: &str = "ring-model";
+    const TARGET: &str = "x-smg-target-worker";
+    let settings = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        ..Default::default()
+    };
+    let labels = BTreeMap::from([(RING_MODEL.to_owned(), "consistent_hashing".to_owned())]);
+    let document = settings
+        .policy_document_with_labels(&labels)
+        .expect("the settings' document");
+    let written = serde_json::to_value(&document).expect("the written document");
+    assert_eq!(
+        written["view"]["routing_key"]["sources"],
+        serde_json::json!([
+            { "header": "x-smg-routing-key" },
+            { "header": "x-forwarded-for", "client": true },
+            { "header": "cookie", "client": true },
+            { "header": TARGET, "target": true }
+        ])
+    );
+    let bindings = written["bindings"].as_array().expect("the bindings");
+    assert_eq!(
+        bindings.len(),
+        2,
+        "the label's binding and the main policy's"
+    );
+
+    let policies = PolicyRegistry::for_engine(settings.policy, settings.routing_key_override);
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    engine_on(&policies, spec);
+    let (registry, workers) = fleet(3);
+    for port in 1..=2 {
+        let worker = ready_worker(&format!("http://[::1]:{port}"), RING_MODEL);
+        registry.register(worker).expect("worker registers");
+    }
+    let pool = RoutingPool::HttpRegular;
+    let ring_workers = registry.get_routing_pool(RING_MODEL, pool);
+    let mut headers = keyed_headers();
+    for at in [1, 1, 0] {
+        headers.insert(TARGET, at.to_string().parse().unwrap());
+        let worker = select_single(
+            &registry,
+            &policies,
+            RING_MODEL,
+            pool,
+            None,
+            with_headers(&headers),
+            Stated::nothing,
+        )
+        .expect("the number names a worker");
+        assert_eq!(worker.url(), ring_workers[at].url(), "target {at}");
+    }
+
+    let mut named = HeaderMap::new();
+    named.insert(TARGET, HeaderValue::from_static("1"));
+    let mut past = HeaderMap::new();
+    past.insert(TARGET, workers.len().to_string().parse().unwrap());
+    let plain = PlacementInputs::default();
+    let first = placed(&registry, &policies, &workers, plain).expect("a first turn");
+    for inputs in [with_headers(&named), plain, with_headers(&past)] {
+        for step in 1..=workers.len() {
+            assert_eq!(
+                placed(&registry, &policies, &workers, inputs),
+                Some((first + step) % workers.len()),
+                "turn {step} with {:?}",
+                inputs.headers
+            );
+        }
+    }
+}
+
 /// A pinned request whose own rule takes only workers off its wire has
 /// no worker, under a classic placement and under the engine alike. A
 /// classic placement narrows the pool to the wire, and the rule
@@ -5424,7 +5498,7 @@ fn a_pair_the_spec_binds_no_plan_for_is_refused_as_that_on_an_open_fleet() {
     assert!(!is_retryable_response(&refusal));
     assert_eq!(
         refusal_reason(&refusal),
-        Some("the policy spec in force binds no pair plan for model 'm'")
+        Some("the policy spec in force binds no pair plan for model 'm'. Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first")
     );
 }
 
@@ -7375,9 +7449,10 @@ fn a_gateway_takes_a_sessions_rule_beside_a_match_and_pins_a_keyed_request() {
     let text = "apiVersion: smg.policy/v1\n\
                     view:\n  headers: [x-talk]\n\
                     profiles:\n  turns:\n    filter: [healthy]\n    pick: round-robin\n\
+                    sessions:\n  sticky: {sticky_header: x-talk}\n\
                     bindings:\n\
-                    - match: {model: \"*\", prompt_tokens: {min: 8}}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n\
-                    - match: {model: \"*\"}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n";
+                    - match: {model: \"*\", prompt_tokens: {min: 8}}\n  profile: turns\n  sessions: sticky\n\
+                    - match: {model: \"*\"}\n  profile: turns\n  sessions: sticky\n";
     let dir = tempfile::tempdir().expect("a temporary directory");
     let path = dir.path().join("routing.yaml");
     let path = path.to_str().expect("a UTF-8 path");
@@ -7499,7 +7574,7 @@ fn a_request_names_its_profile_by_its_header() {
     let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
     for name in ["nobody", "Turns", "turns .", long.as_str()] {
         let miss = placed(&allowed, &naming(name)).expect_err(name);
-        assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Profile), "{name}");
+        assert_eq!(miss, SingleMiss::unnamed(Unnamed::Profile), "{name}");
         let answer = match miss_failure(miss, pool.as_slice(), MODEL, false) {
             PlacementFailure::Refused(answer) => answer,
             other => panic!("{name}: {other:?}"),
@@ -7535,7 +7610,7 @@ fn a_pair_names_its_profile_by_its_header() {
               "first":{"filter":["healthy"],"pick":"passthrough"},
               "turns":{"filter":["healthy"],"pick":"round-robin"}},
             "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
-              "profiles":{"prefill":"first","decode":"first"},
+              "profile":{"prefill":"first","decode":"first"},
               "override":"allowed"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let policies = supplied_with(&document, true);
@@ -7659,7 +7734,10 @@ fn with_sides_renamed(stock: &PolicySpec) -> PolicySpec {
         let profile = renamed.profiles.remove(side).expect("the side's profile");
         renamed.profiles.insert(name.to_owned(), profile);
         for binding in &mut renamed.bindings {
-            if let Some(of_side) = binding.profiles.get_mut(side) {
+            let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+                continue;
+            };
+            if let Some(of_side) = sides.get_mut(side) {
                 name.clone_into(of_side);
             }
         }
@@ -8138,7 +8216,7 @@ pub(crate) fn keyed_pairs_on(policies: &PolicyRegistry) {
     document.generation = 1;
     let mut source = KeySourceSpec::default();
     source.rid = true;
-    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     let spec = AppliedSpec::validate(&document);
     engine_on(policies, spec.expect("a valid document"));
 }
@@ -8495,12 +8573,10 @@ fn the_engines_pair_finds_the_one_decode_its_routes_rule_takes() {
     assert_eq!(refused(), Some((WorkerRole::Decode, false)));
 }
 
-/// The engine steers a pair to the one decode its route's rule takes
-/// where that decode is over the thresholds, as a classic policy does:
-/// an idle decode the rule refuses, here one no prefill pairs with,
-/// keeps the request from no steer. A gateway that sheds an overloaded
-/// pool steers nobody. A rule that takes the idle decode has no pool to
-/// steer: its request waits for no slot of a prefill at its limit.
+/// The engine steers a pair to the one overloaded decode its route's rule takes, counting one
+/// overload fallback. A shedding spec sheds instead. A rule that takes the idle decode, which no
+/// prefill pairs with, has no pool to steer and is refused on the decode side, not held for a
+/// prefill slot. Neither adds to the count.
 #[test]
 fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
     let registry = pd_registry(&[
@@ -8510,24 +8586,13 @@ fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
         ("grpc://d:2", WorkerType::Decode, Some("MooncakeConnector")),
     ]);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let document = PolicySpec::pair_presets("round_robin", "round_robin");
-    let spec = AppliedSpec::validate(&document.expect("the pair presets"));
-    engine_on(&policies, spec.expect("a valid document"));
+    stock_pairs_on(&policies);
     let d1 = registry.get_by_url("grpc://d:1").expect("registered");
     registry.set_worker_overloaded(&d1, true);
-    // A gateway that sheds an overloaded pool says so in its document,
-    // and its engine decides under that word.
     let shedding = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let mut sheds = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let mut overload = OverloadSpec::default();
-    overload.shed_when_all_vetoed = true;
-    sheds.bindings[0].overload = Some(overload);
-    engine_on(
-        &shedding,
-        AppliedSpec::validate(&sheds).expect("a valid document"),
-    );
-    // A pair under `policies` for a request whose rule refuses the one
-    // worker at `refused`.
+    shedding_pair_engine_on(&shedding);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
     let pick =
         |policies: &PolicyRegistry, refused: &str, limit: Option<&PrefillSelectionContext<'_>>| {
             let takes = |worker: &dyn Worker| worker.url() != refused;
@@ -8536,26 +8601,22 @@ fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
                 ..Default::default()
             };
             let pairs = pairs_of(&registry, policies);
+            let stated = Stated::nothing;
+            let _guard = metrics::set_default_local_recorder(&recorder);
             select_pair(
-                &registry,
-                policies,
-                MODEL,
-                &pairs,
-                None,
-                limit,
-                inputs,
-                Stated::nothing,
-                None,
+                &registry, policies, MODEL, &pairs, None, limit, inputs, stated, None,
             )
         };
     let steered = pick(&policies, "grpc://d:2", None).ok();
     let decode = steered.map(|pair| pair.decode.url().to_owned());
     assert_eq!(decode.as_deref(), Some("grpc://d:1"));
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
 
     registry.set_overload_shed(true);
     let shed = pick(&shedding, "grpc://d:2", None).err();
     let shed = shed.map(|failure| failure.verdict);
     assert!(matches!(shed, Some(PlacementFailure::AllOverloaded(_))));
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
     registry.set_overload_shed(false);
 
     let p1 = registry.get_by_url("grpc://p:1").expect("registered");
@@ -8570,6 +8631,7 @@ fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
     assert!(runtime.expect("a runtime").block_on(asked).is_err());
     let refused = failure.map(|failure| (failure.role, failure.is_at_capacity()));
     assert_eq!(refused, Some((WorkerRole::Decode, false)));
+    assert_eq!(overload_fallbacks(&handle.render()), 1);
 }
 
 /// A pinned pair asked again under its route's rule is held to both at
@@ -9094,7 +9156,9 @@ fn a_later_decode_under_a_sessions_rule_beside_a_match_finds_its_requests_bindin
     long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
     // The rule states no cap: a session's pairs are in flight together.
     let rule = r#"{"sticky_header":"x-talk","inflight_cap":65535}"#;
-    document.bindings[0].sessions = Some(serde_json::from_str(rule).expect("a sessions rule"));
+    let rule = serde_json::from_str(rule).expect("a sessions rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     document.bindings.insert(0, long);
     let policies = supplied_with(&document, true);
     let settings = RouterConfig::default();
@@ -9196,7 +9260,9 @@ fn talking(own: Option<&str>, key: Option<&str>) -> HeaderMap {
 fn under_a_rule(mut document: PolicySpec, issues: bool) -> PolicySpec {
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": issues});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     document
 }
 

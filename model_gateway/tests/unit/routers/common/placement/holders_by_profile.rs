@@ -1,12 +1,7 @@
-//! Two profiles that read who holds a prompt by rows of their own, for one
-//! model's requests, in a gateway. Its table of stages says the word of the
-//! placing calls, whose sum says that their host reads holders by the
-//! profile: the gateway's check takes such a spec, and each request is
-//! placed by the rows of the profile that decides it. A request that a
-//! ring's walk places beside such a profile is named no holder, and
-//! nothing takes its prompt. Under such a profile a rate limit charges a
-//! request's prompt by the part that a worker holds of it: the cases of
-//! that charge stand in a file of their own ([`charged_by_estimate`]).
+//! The gateway's stage table uses `asking_by_placing_calls` to declare holder lookup by
+//! profile. Each request uses its deciding profile's rows, even for the same model.
+//! Keep requests in flight to distinguish a return to a known holder from a choice by
+//! lower load. See [`charged_by_estimate`] for rate limits that use the held share.
 
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::json;
@@ -20,17 +15,11 @@ use crate::{config::RouterConfig, routers::grpc::backend_client::BasicWorkerBuil
 
 mod charged_by_estimate;
 
-/// The tokens from which a prompt stands under the first binding of
-/// [`supplied`]: a shorter prompt stands under the second.
 const LONG_FROM: u32 = 200;
 
-/// The `cache_aware` preset's spec under a hash index, as a gateway is
-/// supplied one, with two bindings for every model: prompts of
-/// [`LONG_FROM`] tokens or more under `long` and every other request under
-/// `short`. The
-/// preset's profile stands without its warm-up stage, as a gateway's own
-/// settings write it under a hash index. `indexed` is that profile reading
-/// the workers' cache events alone.
+/// For every model, `long` starts at `LONG_FROM` tokens and `short` covers the rest.
+/// Omitting warm-up matches the gateway's hash index settings. For holder lookup,
+/// `indexed` uses only worker cache events and `cache_aware` can use sent prompts.
 fn supplied(long: &str, short: &str) -> RouterConfig {
     let preset = PolicySpec::preset("cache_aware").expect("a stock preset");
     let mut spec = serde_json::to_value(preset).expect("the preset's text");
@@ -57,18 +46,8 @@ fn supplied(long: &str, short: &str) -> RouterConfig {
     }
 }
 
-/// A gateway takes a spec that gives one model's requests two profiles
-/// which read rows of their own, and places each request by its own
-/// profile's rows. No cache event reaches these workers, so `indexed` is
-/// named nobody. Every request stays in flight: one that is named no
-/// holder goes to a worker with fewer requests than the holder of a
-/// prompt has.
-///
-/// Each profile stands first in one spec and later in the other. Under
-/// both, the prompt the preset's profile decides goes back to its worker,
-/// by the engine's record of the prompts it sent. The prompt `indexed`
-/// decides shares its first 64 tokens with that prompt: it goes
-/// elsewhere, twice, and reads nothing of that record.
+/// The prompts share the 64-token prefix. Without cache events, `indexed` sees no holder
+/// even when the sent record names one, whichever profile handles long prompts.
 #[test]
 fn two_holders_profiles_of_one_model_each_place_by_their_own_rows() {
     let long: Vec<u32> = (0..300).collect();
@@ -100,7 +79,6 @@ fn two_holders_profiles_of_one_model_each_place_by_their_own_rows() {
                 .register(Arc::new(worker))
                 .expect("worker registers");
         }
-        // Sends a prompt and keeps it in flight: its worker's address.
         let mut in_flight = Vec::new();
         let mut sent = |tokens: &[u32]| {
             let inputs = PlacementInputs {
@@ -115,7 +93,6 @@ fn two_holders_profiles_of_one_model_each_place_by_their_own_rows() {
             in_flight.push(placed.into_guard(None));
             url
         };
-        // The prompt the preset's profile decides, and the one `indexed` does.
         let (held, other) = if first == "indexed" {
             (short, &long[..])
         } else {
@@ -129,13 +106,9 @@ fn two_holders_profiles_of_one_model_each_place_by_their_own_rows() {
     }
 }
 
-/// [`supplied`] whose long prompts are placed by a routing key. A prompt of
-/// 200 tokens or more goes by the key that its header states, on the ring
-/// of the stock `consistent_hashing` profile, which reads no holder. Every
-/// other request goes by the preset's own profile, which reads who holds a
-/// prompt. Beside a match on the request the binding reads its key off
-/// headers: the preset's source that names a worker is not in this build
-/// there.
+/// The long binding walks the stock ring by header key. It neither reads holders nor
+/// records the prompt for the short binding's `cache_aware` profile. The view omits
+/// the ring preset's target source.
 fn keyed_beside_a_reader() -> RouterConfig {
     let reader = supplied("cache_aware", "cache_aware").policy_spec;
     let spec = serde_json::to_value(reader.expect("the supplied spec"));
@@ -147,12 +120,12 @@ fn keyed_beside_a_reader() -> RouterConfig {
     profiles.remove("indexed");
     let walked = ring["profiles"]["consistent_hashing"].clone();
     profiles.insert("consistent_hashing".to_owned(), walked);
-    let mut key = ring["bindings"][0]["routing_key"].clone();
+    let mut key = ring["view"]["routing_key"].clone();
     let sources = key["sources"].as_array_mut();
     let sources = sources.expect("the preset's sources");
     sources.retain(|source| source.get("target").is_none());
     spec["bindings"][0]["profile"] = json!("consistent_hashing");
-    spec["bindings"][0]["routing_key"] = key;
+    spec["view"]["routing_key"] = key;
     RouterConfig {
         grand_central: true,
         policy_spec: Some(serde_json::from_value(spec).expect("a well-formed spec")),
@@ -160,9 +133,7 @@ fn keyed_beside_a_reader() -> RouterConfig {
     }
 }
 
-/// A gateway of four gRPC workers whose engine runs the spec that `config`
-/// supplies, checked as the gateway's start checks one. `taken` says what
-/// that check takes.
+/// Validate the supplied spec with the same stage table the gateway uses at startup.
 fn gateway_of(config: &RouterConfig, taken: &str) -> (WorkerRegistry, PolicyRegistry) {
     let in_force = config.policy_document_in_force();
     let in_force = in_force.expect("a document in force");
@@ -190,19 +161,8 @@ fn gateway_of(config: &RouterConfig, taken: &str) -> (WorkerRegistry, PolicyRegi
     (registry, policies)
 }
 
-/// A request that its ring's walk places is named no holder, and nothing
-/// takes its prompt: the model's other profile, which reads who holds a
-/// prompt, is named nobody for it. A prompt of 200 tokens goes by its
-/// routing key on the ring, and stays in flight on the key's worker. One
-/// token short, the prompt is the other binding's. Had the walk's answer
-/// taken the prompt, the engine's record would name the key's worker for
-/// it, and the request would go there. It goes elsewhere, to a worker
-/// with no request in flight.
-///
-/// The reader does follow a holder that it is named. The same short
-/// prompt goes back to the worker it went to, by the engine's record of
-/// the prompts that this profile sent, past two workers with nothing in
-/// flight.
+/// One token below the cutoff, the reader would return to the ring worker if the walk
+/// recorded the prompt. Its own repeat follows its holder despite two idle workers.
 #[test]
 fn a_ring_walked_request_leaves_the_readers_profile_no_holder_of_its_prompt() {
     let config = keyed_beside_a_reader();
@@ -211,7 +171,6 @@ fn a_ring_walked_request_leaves_the_readers_profile_no_holder_of_its_prompt() {
     let mut keyed = HeaderMap::new();
     let key = "conversation-1".parse().expect("a header value");
     keyed.insert("x-smg-routing-key", key);
-    // Sends a prompt and keeps it in flight: its worker's address.
     let mut in_flight = Vec::new();
     let mut sent = |tokens: &[u32], headers: Option<&HeaderMap>| {
         let inputs = PlacementInputs {

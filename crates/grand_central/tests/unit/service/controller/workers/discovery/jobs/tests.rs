@@ -15,16 +15,17 @@ use smg_worker::{
         WorkerJob, WorkerJobAsker, WorkerRegistrationMode,
     },
     worker::{HealthCheckConfig, WorkerSpec, WorkerUpdateRequest},
-    workflow::{startup_attempts, DETECT_CONNECTION_MODE_STEP},
+    workflow::{startup_attempts, DetectConnectionModeStep, DETECT_CONNECTION_MODE_STEP},
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use tonic::Status;
-use wfaas::{BackoffStrategy, StepId};
+use wfaas::{BackoffStrategy, StepExecutor, StepId, WorkflowContext, WorkflowInstanceId};
 
 use super::{
     super::{tests::grpc_engine, Discovery, DiscoverySettings},
-    ClientTls, Jobs, Members, MembershipWriter, Objects, Registration, RegistrationSettings,
-    StartTiming, WorkerKind, WorkflowId, ENDED_RUN_KEPT, WORKER_REGISTRATION_WORKFLOW,
+    probed, ClientTls, Jobs, Members, MembershipWriter, Objects, Registration,
+    RegistrationSettings, StartTiming, WorkerKind, WorkflowId, ENDED_RUN_KEPT,
+    WORKER_REGISTRATION_WORKFLOW,
 };
 use crate::{
     service::{
@@ -155,6 +156,216 @@ fn found(url: &str) -> WorkerJob {
         spec: Box::new(WorkerSpec::new(url)),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
+    }
+}
+
+const WORKER_KEY: &str = "discovery-key";
+
+#[tokio::test]
+async fn the_model_info_fallback_checks_the_original_address_and_key() {
+    use smg_worker::{test_support::CountingConnector, worker::EngineDial};
+
+    for (url, key, dials) in [
+        ("grpc://engine:1", Some(WORKER_KEY), 1),
+        ("engine:1", None, 1),
+        ("engine:1", Some(WORKER_KEY), 0),
+        ("https://engine:1", Some(WORKER_KEY), 0),
+        ("grpc://engine:1", Some("bad\n"), 0),
+    ] {
+        let connector = CountingConnector::default();
+        super::implements_no_model_info(&connector, url, "vllm", &EngineDial::for_key(key)).await;
+        assert_eq!(connector.connects(), dials, "{url}");
+    }
+}
+
+#[tokio::test]
+async fn a_replica_checks_the_original_discovery_address_before_applying_its_key() {
+    use crate::engine::WireModes;
+
+    let grpc = "grpc://engine:50051";
+    let http = "http://engine:50051";
+    let bare = "engine:50051";
+    for (original, engine, wire_modes, keyed) in [
+        (grpc, grpc, WireModes::GRPC, true),
+        (bare, grpc, WireModes::GRPC, false),
+        (http, grpc, WireModes::GRPC, false),
+        ("grpcs://engine:50051", grpc, WireModes::GRPC, false),
+        (bare, http, WireModes::HTTP, true),
+        (http, http, WireModes::HTTP, true),
+    ] {
+        for (dp_size, dp_rank) in [(1, 0_u16), (2, 0), (2, 1)] {
+            let local = FoundDial {
+                credential: Some(WORKER_KEY.to_owned()),
+                ..FoundDial::default()
+            };
+            let (store, objects, _writer) = door_of(true, local);
+            let key = if dp_size == 1 {
+                engine.to_owned()
+            } else {
+                rank_url(engine, usize::from(dp_rank))
+            };
+            let facts = WorkerFacts {
+                key: key.clone(),
+                engine: engine.to_owned(),
+                models: vec!["served".to_owned()],
+                dp_size,
+                dp_rank,
+                wire_modes,
+                engine_kind: "vllm".to_owned(),
+                ..WorkerFacts::default()
+            };
+            let maker = Registrant::provider("discovery", original).expect("discovery");
+            objects
+                .upsert(&store, facts, maker)
+                .expect("a discovery row");
+            let worker = objects.registry().get_by_url(&key).expect("the worker");
+            assert_eq!(
+                worker.api_key().map(String::as_str),
+                keyed.then_some(WORKER_KEY),
+                "{original} as {key}"
+            );
+            assert_eq!(
+                worker.engine_connector().is_some(),
+                keyed,
+                "{original} as {key}"
+            );
+            if !keyed {
+                assert!(
+                    worker.engine_connection().await.is_err(),
+                    "{original} as {key}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replica_with_a_key_refuses_an_existing_grpc_worker_with_an_http_url() {
+    use crate::engine::WireModes;
+
+    let (url, _stop, _engine) = grpc_engine("served").await;
+    let url = url.replacen("grpc://", "http://", 1);
+    let local = FoundDial {
+        credential: Some(WORKER_KEY.to_owned()),
+        ..FoundDial::default()
+    };
+    let (store, objects, _writer) = door_of(true, local);
+    let facts = WorkerFacts {
+        key: url.clone(),
+        engine: url.clone(),
+        models: vec!["served".to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::GRPC,
+        engine_kind: "vllm".to_owned(),
+        ..WorkerFacts::default()
+    };
+    let maker = Registrant::provider("discovery", &url).expect("a discovery row");
+    objects
+        .upsert(&store, facts, maker)
+        .expect("the worker row");
+    let worker = objects.registry().get_by_url(&url).expect("a worker");
+    assert!(worker.api_key().is_none());
+    let error = worker.engine_connection().await.err().expect("refused");
+    assert!(
+        error.to_string().contains("explicit grpc:// URL"),
+        "{error}"
+    );
+    assert!(worker.engine_connector().is_none());
+}
+
+#[tokio::test]
+async fn discovery_requires_a_grpc_url_for_a_key_before_queueing_the_job() {
+    let (_store, jobs) = host(true, ENDED_RUN_KEPT);
+    for (url, mode, reason) in [
+        (
+            "grpcs://engine:50051",
+            ConnectionMode::Http,
+            "authenticated TLS",
+        ),
+        (
+            "http://engine:50051",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = mode;
+        spec.api_key = Some(WORKER_KEY.to_owned());
+        let error = jobs
+            .queue()
+            .add_worker(
+                spec,
+                WorkerRegistrationMode::Upsert,
+                WorkerJobAsker::Discovery,
+            )
+            .await
+            .expect_err("no registration");
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains(WORKER_KEY));
+    }
+}
+
+async fn keyed_probe(jobs: Arc<Jobs>, url: &str) -> Result<ConnectionMode, String> {
+    let mut spec = WorkerSpec::new(url);
+    spec.api_key = Some(WORKER_KEY.to_owned());
+    let mut data = Registration::new(
+        probed(spec),
+        WorkerRegistrationMode::Upsert,
+        jobs,
+        WorkerJobAsker::Discovery,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    DetectConnectionModeStep
+        .execute(&mut context)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(context.data.connection_mode.expect("detected protocol"))
+}
+
+#[tokio::test]
+async fn a_keyed_grpc_probe_requires_an_explicit_grpc_url() {
+    let (url, _stop, _engine) = grpc_engine("served").await;
+    let (_store, jobs) = host(true, ENDED_RUN_KEPT);
+    assert_eq!(
+        keyed_probe(Arc::clone(&jobs), &url).await,
+        Ok(ConnectionMode::Grpc)
+    );
+    let bare = url.trim_start_matches("grpc://");
+    let error = keyed_probe(jobs, bare).await.expect_err("explicit URL");
+    assert!(error.contains("answers gRPC"), "{error}");
+    assert!(error.contains("explicit grpc:// URL"), "{error}");
+    assert!(!error.contains(WORKER_KEY));
+}
+
+#[tokio::test]
+async fn the_first_http_probe_sends_the_key_to_an_http_worker_at_a_bare_address_too() {
+    use std::sync::mpsc;
+
+    use axum::{http::HeaderMap, Router};
+
+    let (_store, jobs) = host(true, ENDED_RUN_KEPT);
+    for scheme in ["", "http://"] {
+        let (sent, received) = mpsc::channel();
+        let app = Router::new().fallback(move |headers: HeaderMap| {
+            let _ = sent.send(headers.contains_key("authorization"));
+            async move { [("content-type", "text/plain")] }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("the address");
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            axum::serve(listener, app).await.expect("the probe server");
+        });
+        let result = keyed_probe(Arc::clone(&jobs), &format!("{scheme}{address}")).await;
+        assert_eq!(result, Ok(ConnectionMode::Http), "{scheme}");
+        let keys: Vec<bool> = received.try_iter().collect();
+        assert_eq!(
+            keys.last(),
+            Some(&true),
+            "{scheme}: the HTTP probe carries the key"
+        );
     }
 }
 
@@ -819,6 +1030,7 @@ async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behi
         spec: Box::new(spec),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     };
     queue
         .submit_and_wait(changed, WAIT)
@@ -913,6 +1125,7 @@ async fn a_first_registration_of_an_engine_with_no_model_info_stands_as_it_was_r
         spec: Box::new(spec),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     };
     queue
         .submit_and_wait(stated, WAIT)
@@ -980,6 +1193,7 @@ async fn a_changed_spec_whose_engine_fails_an_info_call_leaves_the_standing_row(
             spec: Box::new(spec),
             mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
         }
     };
 
@@ -1058,6 +1272,7 @@ async fn a_first_registration_over_http_tells_a_refused_route_from_one_not_offer
             spec: Box::new(spec),
             mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
         }
     }
 
@@ -1152,6 +1367,7 @@ async fn a_first_registration_whose_engine_hangs_on_a_route_ends_in_the_steps_se
         spec: Box::new(spec),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     };
     let (store, jobs, queue) = queue(true);
     let written = store.epoch();
@@ -1208,8 +1424,8 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     // No identity and no CA: the holder's own clients.
     let (store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &ClientTls::default());
-    let own = objects.http_clients().expect("the replica's own clients");
-    assert!(Arc::ptr_eq(&jobs.clients, own));
+    let own = objects.registration_clients(false, || panic!("the replica's own clients"));
+    assert!(Arc::ptr_eq(&jobs.clients, &own));
     let stated = WorkerFacts {
         key: URL.to_string(),
         engine: URL.to_string(),
@@ -1244,8 +1460,8 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     // The same CA, and a holder that was handed none: the jobs' own.
     let (_store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &dial);
-    let own = objects.http_clients().expect("the replica's own clients");
-    assert!(!Arc::ptr_eq(&jobs.clients, own));
+    let own = objects.registration_clients(false, || panic!("the replica's own clients"));
+    assert!(!Arc::ptr_eq(&jobs.clients, &own));
 }
 
 /// A registration dials through the connector the replica's holder builds
@@ -1277,9 +1493,10 @@ async fn a_registration_dials_through_the_connector_its_rows_object_dials_throug
     // A stock holder: the engine clients' connector, its objects' own.
     let (_store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer);
-    let held = objects.connector().expect("the stock holder's connector");
+    // Two asks answer one allocation: the stock holder was handed it.
+    let held = objects.registration_connector();
     assert_eq!(format!("{held:?}"), "GrpcConnector");
-    assert!(Arc::ptr_eq(&jobs.engine_connector(), held));
+    assert!(Arc::ptr_eq(&jobs.engine_connector(), &held));
 
     // A holder that a bind handed a host's connector.
     let handed: Arc<dyn EngineConnector> = Arc::new(Lines);

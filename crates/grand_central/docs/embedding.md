@@ -220,7 +220,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - The stages of a profile whose name and text did not change stand too, with what they hold.
 
-- That holds where the new spec changes no `signals`, and its `view` is the same or differs in its header list alone.
+- That holds where `signals` and every view field except `headers`, `priority` and `routing_key` agree.
 
 - A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 
@@ -249,6 +249,21 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
   The engine's task reads the registry whole once more at its next upkeep.
 
 - A stage that keeps load reports is told the reports at hand at the engine task's next upkeep.
+  A decision ahead of that upkeep reads the load snapshot that the engine's task kept last.
+
+- Under every spec, the task keeps the newest snapshot it has read from the host's channel.
+  So a spec that starts to read load reports judges its first request on the snapshot the task kept last.
+
+- A snapshot that the host has published and the task has not read yet is read by no decision whose request gives none.
+
+- A call that lands while the task tells a newer snapshot reads the one before until the task has kept the newer one.
+  The spec's load limits read the newest at the task's next step: the next publication, or the next upkeep.
+
+- The task tells a new snapshot to a spec's load limits first, and keeps it then.
+  When a list joins, admission compares the request's snapshot, the task's publication and the pool's records.
+  It uses each worker's latest publication, including withdrawals.
+
+- An engine whose task was never spawned keeps no snapshot, and reads no report but one its request gives (`RequestMaker::loads`).
 
 **Reading the spec in force.**
 
@@ -293,7 +308,11 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - A host that started from a spec file can watch that file: `document::operator::SpecFileWatch::start`, under the features `operator` and `in-process`.
 
 - The watch is the one a controller keeps of its own file.
-  It looks at the file each second, and reads a file that moved once the file stood still for one look.
+  It reads a file that moved once the file stood still for one look, a second.
+
+- Under the feature `fs-watch` the file system's change notices wake the look, and the file is looked at every 30 seconds besides.
+  The features `controller` and `follower` turn it on.
+  Without it, and where the file's directory cannot be watched, the file is looked at each second.
 
 - Each such file is numbered the engine's next and handed to the host's own check, the one its start runs.
   A document that the check takes goes to the host's `put`, which calls `InProcess::apply`.
@@ -369,8 +388,9 @@ The last column names the crate's own features that a feature turns on directly.
 | `operator` | The operators' door for a host's own process. It builds no server, and it builds on every target. | |
 | `worker-host` | An optional registry of worker objects, one for each membership row, and the cache feed. A host whose `Watcher` opened on a link keeps none for another gateway's row. | |
 | `protocol` | The service's protocol as code: the generated contract, and what its two sides write over it. | |
-| `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `protocol` |
-| `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `protocol` |
+| `fs-watch` | The file system's change notices wake the watch of a spec file. It brings the discovery crate's watch on a directory, with no provider. | `operator`, `in-process` |
+| `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
+| `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
 | `client` | `follower` and `controller` together: what it built before `follower` stood. | `follower`, `controller` |
 | `discovery` | A worker discovery provider that the controller runs. See [Worker discovery](service.md#worker-discovery). | `controller` |
 | `kubernetes` | The namespaced Lease backend. | |
@@ -624,10 +644,10 @@ At each grant of credit the link ends one such wait for each credit it then hold
 A ticket past that room waits for the next grant.
 A ticket that a controller issued does not wait for room: its wait ends at the turn its controller tells, or one second on.
 
-A request that passes books its part on the admission's load limits until its send is counted.
+The pick of a request that passes puts its part on the picked worker until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
-A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
-Such a request is in no load limit from that decision to its send.
+A retry keeps no booking, and neither does a decision that a placing call makes again behind a pick it gave up.
+Such a request stands on no worker's load from that decision to its send.
 
 The placing calls alone take a ticket back.
 A request that a host decides by its own lists passes the same hold, and that call hands no ticket back.
@@ -643,7 +663,8 @@ See [the Rust view types](../src/engine/view.rs) and [the wire records](../contr
 
 | Signal | Where it comes from |
 |---|---|
-| Model, phase, tenant, namespace seed, priority, streaming, output limit, prompt size, media counts, retry attempt and seed | The caller's `RequestFacts`. |
+| Model, phase, tenant, namespace seed, streaming, output limit, prompt size, media counts, retry attempt and seed | The caller's `RequestFacts`. |
+| Priority | The engine applies the [tenant's cap](policy-spec.md#tenants) under a spec that states or reads priority and otherwise keeps the host's number. |
 | Request hashes and headers | The caller: hashes of token blocks or of text windows, and headers as positions in `view.headers`. |
 | Ready, draining, stall, breaker and reachability | Membership and health probes, plus the asking gateway's vetoes and wire constraints. |
 | Running, queued and waiting uncached work, KV usage and active KV usage, drain rate, resident tokens, admission window, sample age and source | Host load reports. |
@@ -663,7 +684,7 @@ The lists below take the rows in that order.
 
 - An otherwise valid frame with raw prompt text receives `Busy`.
 
-- The built-in binding matcher reads model and phase.
+- The engine checks the model against the binding's `match` and the phase against its plan.
 
 **Hashes and headers.**
 
@@ -973,16 +994,17 @@ These calls belong to a host's own code, not to a spec.
 
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 
-- The header fields say what the host reads.
+- The host reads `view.routing_key` for every binding, or the binding's sessions headers where the view names no key.
   Sending the header in a `DecideRequest` alone creates no key.
 
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.
 
 - Under a spec that matches on a fact of the request, the host asks `AppliedSpec::key_sources_of` with the request's facts.
-  For a model whose first binding states such a fact, `key_sources_for` answers the sources that model's bindings name alike, and none where they differ.
+  If the model's first binding asks such a fact, `key_sources_for` answers only when its bindings read the same sources.
+  Where their sessions rules give them different sources, it answers none.
 
 - A host that keys by the request says it where it validates a spec: its catalog says `StageRegistry::keying_by_binding`.
-  Over any other catalog the validator holds the bindings one request can be taken by to one key.
+  Over any other catalog it refuses sessions rules that give different key sources to bindings that can take the same request.
 
 - The placing calls keep that word by themselves.
   A host that asks the engine by them alone says `StageRegistry::asking_by_placing_calls`, the sum of such words, and no single one.

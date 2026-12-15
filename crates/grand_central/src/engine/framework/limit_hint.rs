@@ -1,96 +1,53 @@
-//! The retry hint of a request that a rate limit refused.
+//! A request refused by a rate limit in `enforce` mode is shed under
+//! [`ADMISSION_LIMIT`](crate::engine::decision::ADMISSION_LIMIT) with a retry hint.
+//! [`Wait::hint`] uses the longest wait among the request and token budgets that refused it.
 //!
-//! A limit keeps two budgets, one of requests and one of tokens: an amount
-//! a minute times its admission's share, filled again evenly through the
-//! minute. A request that a limit in `enforce` refuses is shed under
-//! [`ADMISSION_LIMIT`](crate::engine::decision::ADMISSION_LIMIT) with a
-//! hint: the seconds until every budget that refused it has room for it,
-//! from 1 up to 65535. Zero says that no retry helps: the request asks
-//! more than the whole amount that its limit states.
-//!
-//! A budget's bucket holds its limit's seconds of burst of the amount: the
-//! whole budget where the limit states none. A request needs room in the
-//! bucket for what it asks, or the whole bucket where it asks more than
-//! the bucket holds ([`Lack::room`]). The hint is what the bucket lacks
-//! for that, over what a second fills, rounded up and one second at
-//! least; and no wait at all for a need over the stated amount.
-//!
-//! A host that holds a share of a limit keeps that share of each amount as
-//! its budget. A request may ask more than that budget, up to the amount
-//! as the limit states it ([`Lack::bound`]): it then needs the whole
-//! bucket as any request over the bucket does, takes its whole ask, and
-//! the refill pays what crosses the bucket.
-//!
-//! With a bucket of the whole budget the rule is a token bucket's, as the
-//! SMG gateway's own limiter keeps it.
+//! With the whole share and a bucket holding the full minute's budget, the rule matches
+//! the SMG gateway's token bucket.
 
-/// The seconds of a minute, as a budget's refill counts them, and the most
-/// seconds of burst that a bucket holds.
+/// Time in seconds to refill the whole budget. Also the maximum burst duration.
 pub(crate) const MINUTE_SECS: f64 = 60.0;
 
-/// The most seconds a hint says: the width of a shed's hint.
+/// The retry hint must fit in a shed's 16-bit field.
 const MOST_SECS: f64 = 65_535.0;
 
-/// What a request asks of one budget of a limit, and how the budget stood
-/// when the limit looked at it.
+/// One budget at admission. Unspecified amounts have infinite budget and bound.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Lack {
-    /// What the request asks of the budget: one request, or its tokens.
+    /// One request or the tokens asked of this budget.
     pub(crate) asked: f64,
-    /// What was spent of the budget, behind its refill.
+    /// Outstanding spend after refill, including any debt.
     pub(crate) spent: f64,
-    /// The whole budget: the amount a minute times the share. Infinite
-    /// where the limit states no such amount.
+    /// Per-minute amount times the admission's share, or divided by the host count it follows.
     pub(crate) budget: f64,
-    /// What the budget's bucket holds at the most: the whole budget, or
-    /// the part of it that the limit's seconds of burst fill.
+    /// Capacity at the refill rate for the burst duration. Defaults to a full minute.
     pub(crate) bucket: f64,
-    /// The most a request may ask of the budget: the amount a minute as
-    /// the limit states it, at a share of one. It is the budget itself
-    /// where the host holds the whole share, and infinite where the limit
-    /// states no such amount. Read for a request that does not fit alone.
+    /// Maximum per request, equal to the stated per-minute amount at full share.
     pub(crate) bound: f64,
 }
 
-/// How long one budget keeps a request out. The order is the one a hint
-/// reads: no wait, then a longer wait over a shorter one, then never over
-/// every wait. So the greatest of a request's waits is the one its
-/// refusal says ([`Wait::hint`]).
+/// Keep this order so `Never` outranks any delay when taking the maximum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Wait {
-    /// The budget has room for the request.
     None,
-    /// Room comes back in this many seconds, one at least.
+    /// Whole seconds, at least one.
     Secs(u16),
-    /// No wait brings room: the request asks more than the whole amount
-    /// that its limit states.
+    /// The request exceeds the stated amount even at a full share.
     Never,
 }
 
 impl Lack {
-    /// Whether the request fits the bucket as it stands: the one compare a
-    /// limit made before a bucket could be short, against the bucket where
-    /// the whole budget stood. Such a request has room. Nothing spent is
-    /// under zero and no bucket holds more than its budget, so it asks no
-    /// more than either. That is the common request, and the one test it
-    /// pays. Under a bucket of the whole budget no other request has room.
+    /// Spend is nonnegative and capacity cannot exceed the budget, so a fit is within
+    /// budget. With a full share and a full-minute bucket, every request with room fits.
     #[inline(always)]
     fn fits(self) -> bool {
         self.spent + self.asked <= self.bucket
     }
 
-    /// Whether the budget has room for the request: the bucket holds it
-    /// ([`Self::fits`]), or it asks more than the bucket holds and no more
-    /// than the amount its limit states ([`Self::bound`]), and the bucket
-    /// stands full. Such a request takes its whole ask, and the refill
-    /// pays what crosses the bucket. So a host that holds a share of the
-    /// limit passes a request over its own budget from a full counter,
-    /// where it asks no more than the limit as written. It says so exactly
-    /// where [`Self::wait`] says no wait.
-    ///
-    /// Inline, and a request that does not fit is said to be the rare one:
-    /// one that fits then pays its compare and no call, in each of a
-    /// counter's amounts.
+    /// Must agree with [`Self::wait`] returning [`Wait::None`].
+    /// A request larger than the bucket, even larger than the host's budget, can pass
+    /// only with a full bucket and within [`Self::bound`]. The full amount is charged,
+    /// leaving the refill to pay the excess.
     #[inline(always)]
     pub(crate) fn room(self) -> bool {
         if self.fits() {
@@ -102,18 +59,13 @@ impl Lack {
             && self.spent + self.bucket <= self.bucket
     }
 
-    /// How long this budget keeps the request out.
+    /// Requests above the stated amount get [`Wait::Never`]. For a refillable shortfall,
+    /// round the time until [`Self::room`] up to whole seconds, capped at 65,535.
+    /// Even a short bucket refills evenly at one budget per minute.
     ///
-    /// The budget fills its whole amount in a minute, whatever its bucket
-    /// holds. A request counts in the bucket for what it asks, or for the
-    /// whole bucket where it asks more than the bucket holds. So what the
-    /// bucket lacks for it comes back in that part of a minute, rounded up
-    /// to a whole second and counted as one second at least. The count
-    /// stops at 65535: a budget in debt by more says the most a hint
-    /// holds. A request that asks more than the amount its limit states
-    /// is never taken, whatever the bucket holds.
-    ///
-    /// Inline for the same reason as [`Self::room`].
+    /// If the share follows a host count that nobody has supplied, a stated amount's
+    /// NaN bucket admits nothing and never counts as full. Within the bound, `max`
+    /// maps the NaN shortfall to one second. Only a host count can end that wait.
     #[inline(always)]
     pub(crate) fn wait(self) -> Wait {
         if self.fits() {
@@ -128,18 +80,18 @@ impl Lack {
             return Wait::None;
         }
         let secs = (missing * MINUTE_SECS / self.budget).ceil();
-        // The cast keeps a whole number inside the two ends the clamp names.
-        Wait::Secs(secs.clamp(1.0, MOST_SECS) as u16)
+        #[expect(
+            clippy::manual_clamp,
+            reason = "a `clamp` answers no number for no number, and a wait is one second at least"
+        )]
+        let secs = secs.max(1.0).min(MOST_SECS);
+        Wait::Secs(secs as u16)
     }
 }
 
 impl Wait {
-    /// The hint of a shed under the limits' name, where this is the
-    /// longest wait among the budgets that refused the request: its
-    /// seconds, and zero where one of them is never taken.
-    ///
-    /// A refusal names a budget that lacks. With none the hint is one: zero
-    /// is said only of a request no retry helps.
+    /// Call on the longest wait. Zero is reserved for requests no retry can help,
+    /// so even a refusal with no recorded shortfall gets a one-second hint.
     pub(crate) const fn hint(self) -> u16 {
         match self {
             Self::Never => 0,

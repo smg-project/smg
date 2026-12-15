@@ -1466,6 +1466,12 @@ class TestParseRouterArgs:
                 "/ca/one.pem",
                 "--ca-cert-paths",
                 "/ca/two.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/one.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/two.pem",
+                "--tls-client-auth",
+                "optional",
                 "--mesh-peer-urls",
                 "peer1:39527",
                 "--mesh-peer-urls",
@@ -1501,6 +1507,8 @@ class TestParseRouterArgs:
         assert router_args.request_id_headers == ["x-request-id", "x-trace-id"]
         assert router_args.cors_allowed_origins == ["http://a", "http://b"]
         assert router_args.ca_cert_paths == ["/ca/one.pem", "/ca/two.pem"]
+        assert router_args.tls_client_ca_paths == ["/client-ca/one.pem", "/client-ca/two.pem"]
+        assert router_args.tls_client_auth == "optional"
         assert router_args.mesh_peer_urls == ["peer1:39527", "peer2:39527"]
         assert router_args.prometheus_duration_buckets == [0.1, 0.5]
         assert router_args.control_plane_api_keys == [
@@ -1538,9 +1546,29 @@ class TestParseRouterArgs:
         assert router_args.worker_urls == []
         assert router_args.cors_allowed_origins == []
         assert router_args.ca_cert_paths == []
+        assert router_args.tls_client_ca_paths == []
         assert router_args.mesh_peer_urls == []
         assert router_args.control_plane_api_keys == []
         assert router_args.jwt_role_mapping == {}
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--tls-client-ca-paths"],
+            [
+                "--tls-cert-path",
+                "server.crt",
+                "--tls-key-path",
+                "server.key",
+                "--tls-client-ca-paths",
+            ],
+            ["--tls-client-ca-paths", "--port", "8080"],
+        ],
+    )
+    def test_tls_client_ca_paths_rejects_empty_flag(self, argv):
+        """Bare --tls-client-ca-paths must fail parsing rather than disabling mTLS."""
+        with pytest.raises(SystemExit):
+            parse_router_args(argv)
 
     def test_prefixed_repeated_selector_accumulates(self):
         """Repeated --router-selector occurrences accumulate in prefixed mode."""
@@ -2864,6 +2892,47 @@ class TestGrandCentral:
         keywords = _rust_router_kwargs(grand_central="on", policy_spec="routing.yaml")
         assert keywords["grand_central"] == "on"
         assert keywords["policy_spec"] == "routing.yaml"
+
+    def test_the_two_policy_spec_switches_are_off_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.print_policy_spec is False
+            assert args.check_policy_spec is False
+
+    def test_the_two_policy_spec_switches_parse(self):
+        assert parse_router_args(["--print-policy-spec"]).print_policy_spec is True
+        checked = parse_router_args(["--policy-spec", "routing.yaml", "--check-policy-spec"])
+        assert checked.check_policy_spec is True
+        assert checked.policy_spec == "routing.yaml"
+
+    @pytest.mark.parametrize(
+        ("line", "said"),
+        [
+            (["--check-policy-spec"], "--check-policy-spec needs --policy-spec FILE"),
+            (
+                ["--print-policy-spec", "--policy-spec", "routing.yaml"],
+                "--print-policy-spec cannot be used with --policy-spec",
+            ),
+            (
+                ["--print-policy-spec", "--check-policy-spec"],
+                "--print-policy-spec cannot be used with --check-policy-spec",
+            ),
+        ],
+    )
+    def test_the_parser_refuses_what_the_cli_refuses_of_the_two_switches(self, line, said, capsys):
+        with pytest.raises(SystemExit) as refused:
+            parse_router_args(line)
+        assert refused.value.code == 2
+        assert said in capsys.readouterr().err
+
+    @pytest.mark.parametrize("switch", ["--router-print-policy-spec", "--router-check-policy-spec"])
+    def test_the_serving_command_takes_neither_switch(self, switch):
+        with pytest.raises(SystemExit):
+            _prefixed([switch])
+
+    def test_the_two_policy_spec_switches_reach_the_native_constructor(self):
+        keywords = _rust_router_kwargs(print_policy_spec=True)
+        assert keywords["print_policy_spec"] is True
+        assert keywords["check_policy_spec"] is False
 
     def test_a_controllers_address_is_unset_by_default(self):
         for args in (RouterArgs(), parse_router_args([])):

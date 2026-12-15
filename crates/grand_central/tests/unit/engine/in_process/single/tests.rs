@@ -20,7 +20,7 @@ use super::{super::InProcess, *};
 use crate::{
     document::spec::{
         AppliedSpec, Assignment, Capacity, FilterStage, HasRoomParams, IndexKind, IndexSpec,
-        KvPressureParams, PolicySpec, RulePlaced, ScoreSpec, ScoreStage, ShadowSpec,
+        KvPressureParams, PolicySpec, ProfileNames, RulePlaced, ScoreSpec, ScoreStage, ShadowSpec,
         WarmupSliceParams,
     },
     engine::{
@@ -71,12 +71,12 @@ fn preset(name: &str) -> InProcess {
 pub(crate) fn ruled_ahead(mut document: PolicySpec) -> PolicySpec {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::Delegate;
     let mut ruled = document.bindings[0].clone();
     ruled.matcher.model = "ruled-*".to_owned();
-    ruled.sessions = Some(rule);
     document.bindings.insert(0, ruled);
+    document.set_rule(0, Some(rule));
     document
 }
 
@@ -167,12 +167,15 @@ pub(crate) enum Also {
 pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
-    let live = document.bindings[0].profile.clone();
+    let live = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
     let live = live.expect("a binding of one profile");
     match also {
         Also::Nothing => {}
         Also::Shadow => {
-            let twin = document.profiles[&live].clone();
+            let twin = document.profiles[live].clone();
             document.profiles.insert("twin".into(), twin);
             document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
         }
@@ -181,7 +184,7 @@ pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
             document.signals.insert("held".into(), tokens);
             let cost =
                 r#"{"least-cost":{"terms":{"signal.held":1},"unreported":"missing-as-zero"}}"#;
-            let profile = document.profiles.get_mut(&live);
+            let profile = document.profiles.get_mut(live);
             let profile = profile.expect("the binding's profile");
             profile
                 .score
@@ -470,9 +473,9 @@ fn a_refused_turn_falls_to_the_kept_workers_rotation_at_every_size() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::Delegate;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     for workers in [4, DRAW_FROM, 64] {
         let spec = AppliedSpec::validate(&document).expect("the document validates");
         let engine = InProcess::new(spec);
@@ -657,7 +660,6 @@ fn the_default_policy_sends_a_prompt_back_to_the_worker_it_was_sent_to() {
     for seed in 1..32 {
         assert_eq!(sent(&asked, seed), first, "seed {seed}");
     }
-    // Sixteen other prompts are placed by their seeds, over idle workers.
     let others: Vec<u32> = (1..=16)
         .map(|at| sent(&prompt(at * 100_000), u64::from(at)))
         .collect();
@@ -683,8 +685,8 @@ fn a_pinned_key_under_round_robin_goes_back_to_its_worker() {
         let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
         let manual = PolicySpec::preset("manual").expect("a built-in preset");
         document.view.headers.clone_from(&manual.view.headers);
-        let rule = manual.bindings[0].sessions.clone();
-        document.bindings[0].sessions = Some(rule.expect("its rule"));
+        let rule = manual.rule(0).cloned();
+        document.set_rule(0, Some(rule.expect("its rule")));
         InProcess::new(AppliedSpec::validate(&document).expect("the document validates"))
     };
     let list = pool(4);
@@ -735,9 +737,8 @@ pub(crate) fn under_sessions(kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let default = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.profiles = default.profiles;
-    let binding = &mut document.bindings[0];
-    binding.profile = Some("cache_aware".into());
-    let rule = binding.sessions.as_mut().expect("the stock rule");
+    document.bindings[0].profile = Some("cache_aware".into());
+    let rule = document.rule_mut(0).expect("the stock rule");
     rule.assignment = Assignment::Delegate;
     rule.rule_placed = kept;
     document.generation = 1;
@@ -1014,7 +1015,6 @@ fn the_default_policy_follows_a_sessions_pin_by_one_record() {
 fn a_retrys_followed_pin_is_recorded_by_the_rules_word() {
     for kept in [RulePlaced::Untold, RulePlaced::Told] {
         let engine = InProcess::new(keyed_under_sessions(kept));
-        // Two engines of two ranks, then two workers alone.
         let (list, engine_of) = engines(&[2, 2, 1, 1]);
         let members = PublishedList::new(Arc::clone(&list));
         let prompt = |first: u32| (first..first + 1_024).collect::<Vec<u32>>();
@@ -1173,9 +1173,8 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
             let mut document = PolicySpec::preset("manual").expect("a built-in preset");
             let default = PolicySpec::preset("cache_aware").expect("a built-in preset");
             document.profiles = default.profiles;
-            let binding = &mut document.bindings[0];
-            binding.profile = Some("cache_aware".into());
-            let rule = binding.sessions.as_mut().expect("the stock rule");
+            document.bindings[0].profile = Some("cache_aware".into());
+            let rule = document.rule_mut(0).expect("the stock rule");
             rule.assignment = assignment;
             rule.rule_placed = kept;
             if shadowed {
@@ -1806,7 +1805,7 @@ fn a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are() {
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("roomed".to_owned());
+    document.bindings[1].profile = Some("roomed".into());
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
     assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
@@ -1850,7 +1849,7 @@ fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("roomed".to_owned());
+    document.bindings[1].profile = Some("roomed".into());
     document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
@@ -1860,7 +1859,6 @@ fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
     let members = PublishedList::new(Arc::clone(&list));
     let said: Vec<u32> = (0..256).collect();
     let deep = sent_by_map(&engine, &members, &said, 0, None);
-    // Two hundred requests in flight leave the deep holder no room.
     (0..200).for_each(|_| list[deep as usize].increment_load());
     let other = sharing_the_first_head();
     let shallow = sent_by_map(&engine, &members, &other, 2, None);
@@ -2097,7 +2095,6 @@ fn a_head_stands_by_the_fourth_row_of_its_address() {
     let shared = "http://worker-0:8000";
     for seed in 0..8 {
         for all_tried in [false, true] {
-            // One boundary: a head that is passed leaves no other to stand.
             let mut document = hashed_document(None);
             document.view.boundaries = vec![256];
             let (engine, map) = lending_under(&document);
@@ -2398,13 +2395,14 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
 /// Between two holders of a conversation's deepest head a turn goes to the
 /// one with the least expected wait, whatever overlap decay the settings
 /// name: beside a hash index the settings write no decay, so a decay of
-/// 0.01 and of 1.0 decide as none does. The quick holder waits on 10,000
-/// tokens at 100,000 a second, a tenth of a second. The slow one waits on
-/// 2,000 at 1,000 a second, two seconds: the shorter backlog, which a
-/// decay written into the stage would rank first. The classic policy's
-/// hash decision reads no decay: it picks among the live holders of the
-/// deepest boundary by expected wait (`select_worker_hash` and
-/// `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
+/// 0.01 and of 1.0 decide as none does. Regular workers drain at
+/// `default_throughput` (2,000 tokens a second): the quick holder waits on
+/// 10,000 tokens at 10% KV (about 5.5 s), while the slow one waits on 2,000
+/// at 99% KV, whose KV-pressure barrier (about 15 s) outweighs the shorter
+/// backlog (which a decay written into the stage would rank first). The
+/// classic policy's hash decision reads no decay: it picks among the live
+/// holders of the deepest boundary by expected wait (`select_worker_hash`
+/// and `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
 #[test]
 fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_decay() {
     use crate::document::routing_settings::{PolicySettings, RoutingSettings};
@@ -2430,22 +2428,20 @@ fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_dec
         let (engine, _map) = lending_under(&document);
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
-        // Every send is decided at one instant: a holder's lifetime is
-        // counted from it, whatever the pace of the test's run.
         let now = Instant::now();
         let (said, holders) = holders_of_one_head(&engine, &list, 2, now);
         let (quick, slow) = (holders[0], holders[1]);
         let reports = || {
             let reports = (0..4_u32).map(|at| {
-                let (queued, rate) = if at == quick {
-                    (10_000, 100_000.0)
+                let (queued, kv) = if at == quick {
+                    (10_000, 0.1)
                 } else if at == slow {
-                    (2_000, 1_000.0)
+                    (2_000, 0.99)
                 } else {
-                    (50_000, 1_000.0)
+                    (50_000, 0.5)
                 };
                 let url = format!("http://worker-{at}:8000");
-                (url, one_rank_load(queued, 0.1, rate))
+                (url, one_rank_load(queued, kv, 2_000.0))
             });
             LoadSnapshot::from_loads_for_test(reports.collect())
         };
@@ -2494,8 +2490,6 @@ fn a_long_conversation_of_text_goes_back_to_its_worker_by_the_string_tree() {
         said.push_str(&format!("turn {turn:059}"));
         assert_eq!(sent(&said, turn), first, "turn {turn}");
     }
-    // The tree is the host's to keep. With every worker taken out of it
-    // before a request, the request's seed places it.
     let moved = (0..32).any(|seed| {
         for worker in list.iter() {
             tree.remove_tenant_all(&TenantId::from(worker.url()));
@@ -2618,7 +2612,6 @@ impl Lifecycle for Hears {
                 let named = models.iter().map(bit).fold(0, |named, bit| named | bit);
                 ("left models", id, named)
             }
-            // The ids that stand, one word each.
             Membership::Snapshot(ids) => {
                 let standing = ids.iter().map(|&id| ("standing", id, 0));
                 self.heard.lock().extend(standing);
@@ -2952,8 +2945,6 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_under_the_hash_settings
     };
     *cache_index = IndexKind::Hash;
     *cache_boundaries = vec![800, 1_000];
-    // A window of one second, so that seven workers are older than it
-    // within the case's own time.
     let settings = RoutingSettings {
         policy,
         worker_warmup_secs: 1,
@@ -2979,7 +2970,6 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_under_the_hash_settings
     let older = PublishedList::new(Arc::from(list.clone()));
     let mut said: Vec<u32> = (0..4_096).collect();
     let first = sent(&older, &said, 0);
-    // The eighth worker is admitted now, beside seven older than the window.
     list.push(ready_worker("http://worker-7:8000", MODEL));
     let members = PublishedList::new(Arc::from(list));
     let mut back = 0;

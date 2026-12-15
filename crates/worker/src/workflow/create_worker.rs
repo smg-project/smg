@@ -50,7 +50,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             return Ok(StepResult::Skip);
         }
 
-        let (http_client, http_request_base_url) = context.data.http_target("create_worker")?;
+        let (http_client_slot, http_request_base_url, pool_tls_policy_guard) =
+            context.data.http_slot_target_with_guard("create_worker")?;
         let http2 = context.data.http2.unwrap_or(false);
 
         let config = &context.data.config;
@@ -225,7 +226,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     .engine_connector(host.engine_connector())
                     .runtime_type(runtime_type)
                     .circuit_breaker_config(circuit_breaker.clone())
-                    .http_client(http_client.clone())
+                    .http_client_slot(Arc::clone(&http_client_slot))
                     .http2(http2)
                     .resilience(resolved_resilience.clone())
                     .health_config(health_config.clone())
@@ -267,6 +268,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 }
                 if let Some(ref req_base) = http_request_base_url {
                     builder = builder.http_request_base_url(req_base.clone());
+                }
+                if let Some(ref guard) = pool_tls_policy_guard {
+                    builder = builder.http_client_policy_guard(guard.clone());
                 }
                 if let Some(ref slot) = zmq_rank_connection {
                     builder = builder.shared_engine_connection(Arc::clone(slot));

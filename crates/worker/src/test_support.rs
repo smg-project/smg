@@ -18,6 +18,7 @@
 //! [`sorted_series`].
 
 use std::{
+    any::Any,
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
     sync::{
@@ -37,17 +38,20 @@ use crate::{
     connection::engine::{
         AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadSource, ZmqLink,
     },
+    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::{ConnectionMode, Worker},
+        basic::{ConnectionMode, Worker, WorkerMetadata},
         builder,
+        error::WorkerResult,
     },
     load::monitor::{self, LoadConsumer},
     model_card::ModelCard,
     registry,
     registry::Generation,
+    runtime::WorkerRuntime,
     worker::{
-        HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerStatus,
-        WorkerType,
+        EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse,
+        WorkerStatus, WorkerType,
     },
 };
 
@@ -501,11 +505,12 @@ pub fn connected_zmq_group(url: &str, ranks: usize) -> Arc<dyn Worker> {
     )
 }
 
-/// A connector that hands out [`NoEngine`] connections and counts the
-/// connects it was asked for.
+/// A connector that hands out [`NoEngine`] connections, counts the connects
+/// it was asked for and keeps the API key each keyed gRPC connect brought.
 #[derive(Debug, Default)]
 pub struct CountingConnector {
     connects: AtomicUsize,
+    keys: Mutex<Vec<Option<String>>>,
 }
 
 impl CountingConnector {
@@ -513,10 +518,26 @@ impl CountingConnector {
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
+
+    /// The API key of each gRPC connect made through
+    /// [`EngineConnector::connect_grpc_with`], in order.
+    pub fn keys(&self) -> Vec<Option<String>> {
+        self.keys.lock().clone()
+    }
 }
 
 #[async_trait]
 impl EngineConnector for CountingConnector {
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.keys.lock().push(dial.api_key().map(str::to_owned));
+        self.connect_grpc(base_url, runtime).await
+    }
+
     async fn connect_grpc(
         &self,
         _base_url: &str,
@@ -787,5 +808,127 @@ impl EngineConnector for ScriptedConnector {
     ) -> Option<Arc<dyn LoadSource>> {
         self.keeps_load_source
             .then(|| Arc::new(DownLoadSource) as Arc<dyn LoadSource>)
+    }
+}
+
+/// A custom [`Worker`] wrapper that delegates all operations to `inner` except
+/// [`Worker::runtime_state`], which returns `None` (no `WorkerRuntime` load
+/// observer). Used to exercise fallback paths for non-`BasicWorker`
+/// implementations.
+#[derive(Debug)]
+struct UnobservableWorker {
+    inner: Arc<dyn Worker>,
+}
+
+/// Wraps `worker` in a [`Worker`] implementation whose
+/// [`Worker::runtime_state`] returns `None`.
+pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker { inner: worker })
+}
+
+#[async_trait]
+impl Worker for UnobservableWorker {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        None
+    }
+
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.inner.routing_key_inflight(routing_key)
+    }
+
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.inner.increment_routing_key_load(routing_key);
+    }
+
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.inner.decrement_routing_key_load(routing_key);
+    }
+
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+
+    fn metadata(&self) -> &WorkerMetadata {
+        self.inner.metadata()
+    }
+
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
     }
 }

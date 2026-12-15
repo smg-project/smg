@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
-    context::{ComponentRefs, RequestContext, SharedComponents, WorkerSelection},
+    context::{ComponentRefs, RequestContext, WorkerSelection},
     provider::ProviderRegistry,
     router::resolve_provider,
 };
@@ -40,7 +40,6 @@ use crate::{
 pub(super) struct ChatRouterContext<'a> {
     pub workers: &'a Arc<dyn WorkerSource>,
     pub provider_registry: &'a ProviderRegistry,
-    pub shared_components: &'a Arc<SharedComponents>,
     pub retry_config: &'a RetryConfig,
 }
 
@@ -226,7 +225,7 @@ pub(super) async fn route_chat(
         Arc::new(body),
         headers.cloned(),
         Some(model_id.to_string()),
-        ComponentRefs::Shared(Arc::clone(deps.shared_components)),
+        ComponentRefs::None,
     );
     ctx.tenant_request_meta = Some(tenant_meta.clone());
 
@@ -241,7 +240,6 @@ pub(super) async fn route_chat(
     // moves in: nothing on this route reads it back from the context, so it
     // is not stored there to be copied out again.
     let payload_json = Arc::new(payload);
-    let client = ctx.components.client().clone();
     let headers_cloned = Arc::new(ctx.headers().cloned());
     let worker_api_key = Arc::new(worker.api_key().cloned());
     let is_streaming = ctx.is_streaming();
@@ -250,7 +248,9 @@ pub(super) async fn route_chat(
     let response = RetryExecutor::execute_response_with_retry(
         deps.retry_config,
         |_attempt| {
-            let client = client.clone();
+            // Re-fetch on each retry attempt so TLS rotations that land during
+            // retry backoff take effect on subsequent attempts.
+            let client = worker.http_client();
             let url = url.clone();
             let payload = Arc::clone(&payload_json);
             let headers = Arc::clone(&headers_cloned);

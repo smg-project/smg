@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
 use crate::{
-    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec},
+    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec, ProfileNames},
     engine::{
         decision::{Decision, Target, Targets},
         decision_engine::{Decides, DecisionEngine, DecisionRefused, Request, RequestMaker},
@@ -48,6 +48,7 @@ use crate::{
     },
 };
 
+mod said_two_specs_on;
 mod start_warning;
 
 impl InProcess {
@@ -72,14 +73,16 @@ impl InProcess {
     /// engine's own document instead. The caller holds the engine alone,
     /// and so the engine holds its document alone.
     pub(crate) fn with_no_number(self) -> Self {
-        let mut document = self.document.into_inner();
+        let mut document = Arc::into_inner(self.document)
+            .expect("an engine no thread shares holds its document alone")
+            .into_inner();
         let held = Arc::get_mut(&mut document);
         let held = held.expect("an engine no thread shares holds its document alone");
         for named in &mut held.named {
             named.number = None;
         }
         Self {
-            document: ArcSwap::new(document),
+            document: Arc::new(ArcSwap::new(document)),
             ..self
         }
     }
@@ -707,10 +710,8 @@ fn a_requests_profile_is_read_by_the_header_its_host_names() {
 /// Whether some decision of one of a request's phases places by a ring
 /// under the document in force ([`InProcess::needs_ring`]). The whole
 /// document's word is read first: under a document with no ring picker no
-/// phase needs one. Where a ring picker stands under the single phase
-/// alone, a single request needs the ring and a pair's two phases need
-/// none: a ring that another phase's profile alone needs is not read for
-/// them. A request of several phases needs it where one of them does. The
+/// phase needs one. Here the pair uses round robin and the single binding
+/// uses a ring. A request needs a ring if any of its phases does. The
 /// word is the document's in force. An engine says it as the document it
 /// was made with says it, and it turns each way where one is applied. A
 /// refused apply leaves the word.
@@ -728,13 +729,12 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     assert!(!engine.needs_ring(&single), "no ring picker");
     assert!(!engine.needs_ring(&pair), "no ring picker");
 
-    // A ring picker under the single phase alone, ahead of a plain
-    // binding of every phase.
+    // Pair requests take the plain binding ahead of the ring picker.
     let ringed = || {
-        let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
-        let mut rest = plain();
+        let pair = PolicySpec::pair_presets("round_robin", "round_robin");
+        let mut document = pair.expect("the pair presets");
+        let mut rest = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
         document.profiles.append(&mut rest.profiles);
-        document.bindings[0].matcher.phase = vec![Phase::Single];
         document.bindings.append(&mut rest.bindings);
         document
     };
@@ -1184,7 +1184,7 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
                         model: name.clone(),
                         ..Match::default()
                     },
-                    profile: Some(name),
+                    profile: Some(ProfileNames::One(name)),
                     ..BindingSpec::default()
                 };
                 document.bindings.insert(0, elsewhere);
@@ -1486,7 +1486,6 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
             })
         });
         added.expect("a free name");
-        // The registration built one scorer, to ask its name.
         scored.lock().clear();
         let scoring = |document: &mut PolicySpec| {
             let profile = document.profiles.get_mut("random");
@@ -1834,6 +1833,27 @@ fn an_entry_between_an_applys_two_stores_reads_a_document_the_engine_held() {
     assert_eq!(engine.in_force().spec.generation(), 2, "the number stands");
 }
 
+/// The call that puts a document in force holds the digest a hello reads
+/// from ahead of its store to behind it, so a hello made between states the
+/// new document's digest and never the standing one's.
+#[cfg(feature = "follower")]
+#[test]
+fn a_hello_between_an_applys_store_and_its_digest_waits_for_the_digest() {
+    let engine = InProcess::new(stock("random", 1));
+    let digest = engine.digest_in_force();
+    let held = Arc::new(Mutex::new(None));
+    let (seen, read) = (Arc::clone(&held), Arc::clone(&digest));
+    behind_the_store(move || *seen.lock() = Some(read.0.try_lock().is_none()));
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    assert_eq!(
+        *held.lock(),
+        Some(true),
+        "the digest is held behind the store"
+    );
+    assert_eq!(digest.get(), engine.in_force().spec.digest());
+}
+
 /// An entry made while a thread's own storage is torn down answers, and
 /// does not panic: where the thread's kept document is gone already, the
 /// entry reads the engine's cell. A value the thread holds from ahead of
@@ -1884,9 +1904,7 @@ pub(super) fn run_behind_the_store() {
 }
 
 /// Runs `step` behind the store of the next document that this thread
-/// puts in force, once. The cases of the asking call set one, so it stands
-/// under their feature.
-#[cfg(feature = "follower")]
+/// puts in force, once.
 pub(in crate::engine::in_process) fn behind_the_store(step: impl FnOnce() + 'static) {
     BEHIND_THE_STORE.with(|behind| *behind.borrow_mut() = Some(Box::new(step)));
 }
