@@ -11,17 +11,21 @@ workers:
   - name: c
 
 script:
-  # Until the load limit counts the workers: see the README (#11676).
-  - send: { as: prime, headers: { x-setup: "on" } }
+  # Until the load limit counts the workers: see the README (#11676). The
+  # setup binding rotates, so each worker answers one prime.
+  - send: { as: prime, count: 3, headers: { x-setup: "on" } }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0 }
   # a runs the least but its cache is over the threshold; c runs far more
-  # than b.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.6 } }
+  # than b. The engine reads b and c before a, so whichever of a's reports
+  # a chat sees, b and c are told apart.
   - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0, token_usage: 0.1 } }
   - state_load: { worker: c, load: { num_running_reqs: 30, num_waiting_reqs: 0, token_usage: 0.1 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.1666666667 }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.6 } }
   # The gateway shows a report before the engine reads it. Only all three
   # reports sum to 33 of 3 * 64, and the veto is the gateway's own.
   - until:
@@ -42,6 +46,7 @@ expect:
       of: chats
       status: 200
       worker: { b: 6 }
+  - received: { a: 1, b: 7, c: 1 }
   - metric:
       name: smg_workers_overloaded
       labels: { model: mock-model }

@@ -1,6 +1,7 @@
 # The worker of the shortest estimated wait, among those under the host's
 # overload thresholds. The setup binding's admission refuses nothing: its
-# load limit shows the loads the engine has read.
+# load limit shows the loads the engine has read, and it rotates over the
+# workers so each takes one setup request.
 apiVersion: smg.policy/v1
 view:
   headers: [x-setup]
@@ -10,6 +11,8 @@ profiles:
     filter: [healthy, not-overloaded]
     score: [least-load]
     pick: best
+  setup:
+    pick: round-robin
 admissions:
   setup:
     load_limits:
@@ -18,7 +21,7 @@ admissions:
           metrics: [{ name: load.running }]
 bindings:
   - match: { model: "*", header: { name: x-setup, values: ["on"] } }
-    profile: default
+    profile: setup
     admission: setup
   - match: { model: "*" }
     profile: default
