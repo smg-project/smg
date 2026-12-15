@@ -1,0 +1,41 @@
+shows: Every request shed on the chat and the completions route is refused with 503 worker_overload_protection_shed and a Retry-After of one second.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+  - send: { as: chat, count: 3 }
+  - send:
+      as: completions
+      count: 2
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
+
+expect:
+  # Retry-After is the load poll interval raised to whole seconds: the
+  # harness polls every 100 ms, so one second.
+  - answers:
+      of: chat
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: "1" }
+  - answers:
+      of: completions
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: "1" }
+  - received: { a: 0, b: 0 }
+  # One shed a request, at selection.
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 5
+  - metric:
+      name: smg_policy_sheds_total
+      labels: { reason: saturated, name: not-overloaded }
+      is: 5

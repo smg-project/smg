@@ -50,6 +50,7 @@ mod enforced;
 mod kinds;
 mod narrowed;
 mod refusal_block;
+mod tenants;
 mod trued;
 mod would_refuse;
 
