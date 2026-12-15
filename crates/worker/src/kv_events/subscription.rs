@@ -323,6 +323,7 @@ async fn subscribe_with_deadline(
     backend_client: &dyn EngineConnection,
     start_seq: u64,
     kind: SubscriptionKind,
+    dp_rank: Option<usize>,
     wake: Option<&Arc<tokio::sync::Notify>>,
     shutdown_rx: &mut oneshot::Receiver<()>,
     deadline: Duration,
@@ -333,7 +334,7 @@ async fn subscribe_with_deadline(
                 .subscribe_kv_events(start_seq)
                 .await
                 .map(|stream| Box::pin(stream) as LoadRecordStream),
-            SubscriptionKind::Loads => backend_client.subscribe_load_records().await,
+            SubscriptionKind::Loads => backend_client.subscribe_load_records_for(dp_rank).await,
         }
     };
     tokio::select! {
@@ -530,6 +531,7 @@ impl Rounds {
             backend_client.as_ref(),
             start_seq,
             sub.role.kind(),
+            sub.worker.dp_rank(),
             sub.wake,
             shutdown_rx,
             SUBSCRIBE_DEADLINE,
@@ -1179,6 +1181,7 @@ mod tests {
             client.as_ref(),
             0,
             SubscriptionKind::Events,
+            None,
             wake.as_ref(),
             &mut shutdown_rx,
             Duration::from_millis(100),
@@ -1209,6 +1212,7 @@ mod tests {
                 client.as_ref(),
                 0,
                 SubscriptionKind::Events,
+                None,
                 wake.as_ref(),
                 &mut shutdown_rx,
                 Duration::from_secs(5)
@@ -1225,6 +1229,7 @@ mod tests {
                 client.as_ref(),
                 0,
                 SubscriptionKind::Events,
+                None,
                 wake.as_ref(),
                 &mut shutdown_rx,
                 Duration::from_secs(5)
@@ -1240,6 +1245,7 @@ mod tests {
             client.as_ref(),
             0,
             SubscriptionKind::Events,
+            None,
             None,
             &mut shutdown_rx,
             Duration::from_secs(5),
@@ -1287,6 +1293,7 @@ mod tests {
                 client.as_ref(),
                 0,
                 SubscriptionKind::Events,
+                None,
                 None,
                 &mut shutdown_rx,
                 Duration::from_secs(5),
@@ -1403,6 +1410,7 @@ mod tests {
             client.as_ref(),
             0,
             SubscriptionKind::Loads,
+            worker.dp_rank(),
             None,
             &mut shutdown_rx,
             Duration::from_secs(5),
@@ -1494,6 +1502,7 @@ mod tests {
                 client.as_ref(),
                 0,
                 SubscriptionKind::Events,
+                None,
                 None,
                 &mut shutdown_rx,
                 Duration::from_secs(5),
@@ -2149,6 +2158,7 @@ mod tests {
             0,
             SubscriptionKind::Events,
             None,
+            None,
             &mut leaving,
             Duration::from_secs(5),
         )
@@ -2401,6 +2411,7 @@ mod tests {
                     client.as_ref(),
                     0,
                     kind,
+                    None,
                     None,
                     &mut leaving,
                     Duration::from_secs(5),

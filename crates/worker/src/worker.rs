@@ -1941,18 +1941,9 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub kept_total_tokens_age_ms: Option<u32>,
-    /// When this rank's state was sampled, on this process's clock, where
-    /// the entry's writer knows it apart from its report's
-    /// ([`WorkerLoadResponse::sampled_at`]). The load monitor states it
-    /// for each row of a worker that pushes its load: a record's receipt
-    /// less its age and the one-way margin, or the instant the poll that
-    /// laid the row is dated at. A report of several ranks is dated by its
-    /// last record of any rank, so a reader that dates one rank's values
-    /// takes this instant. `None`: the entry is as old as its report, as
-    /// the entries of a polled answer are, unless the poll carries a push's
-    /// instant: then each entry the poll laid states the poll's read. Not
-    /// serialized: it is meaningful
-    /// only in the process that set it.
+    /// This rank's sample time on the gateway clock. A push or a cached
+    /// ZMQ observation can predate the other rows in its report. An unstamped
+    /// row uses the report's sample time.
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
@@ -2222,9 +2213,9 @@ pub struct WorkerLoadResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate: Option<EngineAggregateMetricsSnapshot>,
     /// When the engine's state behind this report was sampled, on the
-    /// gateway's clock: the poll's receipt, or a pushed record's receipt
-    /// less its age and the one-way latency. A policy that books in-flight
-    /// work locally releases only what it dispatched before this instant.
+    /// gateway's clock: the poll's sample time, or a pushed record's receipt
+    /// less its age and any servicer margin. A policy releases only the
+    /// dispatches it made before this instant.
     /// Not serialized: it is meaningful only in the process that set it.
     #[serde(skip)]
     #[schemars(skip)]
@@ -2251,6 +2242,7 @@ impl WorkerLoadResponse {
         if let Some(rank) = rank {
             let rank = i32::try_from(rank).ok()?;
             self.loads.retain(|load| load.dp_rank == rank);
+            self.sampled_at = self.loads.first()?.sampled_at.or(self.sampled_at);
             self.aggregate = None;
             self.dp_rank_count = 1;
             self.dp_rank_count_unverified |= self.loads.len() != 1;

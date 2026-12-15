@@ -80,8 +80,8 @@ impl ZmqLoads {
     }
 }
 
-pub(super) fn records(client: ZmqEngineClient) -> LoadRecordStream {
-    let ranks = client.load_rank_indices();
+pub(super) fn records(client: ZmqEngineClient, dp_rank: Option<usize>) -> LoadRecordStream {
+    let ranks = client.load_rank_indices(dp_rank);
     let updates = client.load_updates();
     let seen = vec![None; ranks.len()];
     let state = ZmqLoads {

@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use openai_protocol::worker::WorkerLoadResponse;
@@ -523,7 +523,7 @@ impl LeastLoadPolicy {
             // instant: the dispatches made at or before it are the engine's
             // by then, whatever the report says of its pressure.
             report: report.and_then(|(load, sampled_at)| {
-                self.report_facts(worker, load, pressure_scored, sampled_at.elapsed())
+                self.report_facts(worker, load, pressure_scored, sampled_at)
             }),
             since_poll_tokens,
             since_poll_requests,
@@ -562,12 +562,12 @@ impl LeastLoadPolicy {
         worker: &Arc<dyn Worker>,
         load: &WorkerLoadResponse,
         pressure_scored: bool,
-        sample_age: Duration,
+        sampled_at: Instant,
     ) -> Option<ReportFacts> {
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
             running_estimated_tokens: if worker.worker_type() == &WorkerType::Prefill {
-                self.running_estimated_tokens(load, sample_age)?
+                self.running_estimated_tokens(load, sampled_at, Instant::now())?
             } else {
                 load.loads
                     .iter()
@@ -891,7 +891,8 @@ impl LeastLoadPolicy {
     fn running_estimated_tokens(
         &self,
         load: &WorkerLoadResponse,
-        sample_age: Duration,
+        sampled_at: Instant,
+        now: Instant,
     ) -> Option<f64> {
         load.loads.iter().try_fold(0., |sum, rank| {
             let work = match (
@@ -908,7 +909,8 @@ impl LeastLoadPolicy {
                         && rate >= 0.
                         && (work == 0. || rate > 0.) =>
                 {
-                    (work - rate * sample_age.as_secs_f64()).max(0.)
+                    let age = now.saturating_duration_since(rank.sampled_at.unwrap_or(sampled_at));
+                    (work - rate * age.as_secs_f64()).max(0.)
                 }
                 _ => return None,
             };
@@ -1301,7 +1303,7 @@ impl Default for LeastLoadPolicy {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, time::Duration};
 
     use openai_protocol::worker::SchedulerLoadSnapshot;
     use smg_worker::{
@@ -1373,26 +1375,58 @@ mod tests {
             }],
             ..Default::default()
         };
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
         assert_eq!(
-            policy.running_estimated_tokens(&report, Duration::from_secs(1)),
+            policy.running_estimated_tokens(&report, start, later),
             Some(24000.)
         );
         assert_eq!(
-            policy.running_estimated_tokens(&report, Duration::from_secs(5)),
+            policy.running_estimated_tokens(&report, start, start + Duration::from_secs(5)),
             Some(0.)
         );
         assert_eq!(policy.queued_tokens(&report), 45000.);
         report.loads[0].estimated_running_prefill_tokens = None;
         report.loads[0].estimated_prefill_token_rate = None;
         assert_eq!(
-            policy.running_estimated_tokens(&report, Duration::ZERO),
+            policy.running_estimated_tokens(&report, start, start),
             Some(9216.)
         );
         report.loads[0].estimated_prefill_token_rate = Some(8000.);
-        assert_eq!(
-            policy.running_estimated_tokens(&report, Duration::ZERO),
-            None
-        );
+        assert_eq!(policy.running_estimated_tokens(&report, start, start), None);
+    }
+
+    #[test]
+    fn each_rank_ages_from_its_own_sample() {
+        let first = Instant::now();
+        let last = first + Duration::from_millis(100);
+        let report = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    sampled_at: Some(first),
+                    estimated_running_prefill_tokens: Some(32_000.),
+                    estimated_prefill_token_rate: Some(80_000.),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    sampled_at: Some(last),
+                    estimated_running_prefill_tokens: Some(10_000.),
+                    estimated_prefill_token_rate: Some(40_000.),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let policy = LeastLoadPolicy::new();
+        // The report can be dated by the oldest poll row or the latest push.
+        for sampled_at in [first, last] {
+            assert_eq!(
+                policy.running_estimated_tokens(&report, sampled_at, last),
+                Some(34_000.)
+            );
+        }
     }
 
     /// The selection's debug line names the worker it selected masked.
@@ -1974,7 +2008,7 @@ mod tests {
         load.loads[0].num_running_reqs = 5;
         load.loads[0].num_waiting_reqs = 2;
         let reported = LeastLoadPolicy::new()
-            .report_facts(&w, &load, true, Duration::ZERO)
+            .report_facts(&w, &load, true, Instant::now())
             .expect("a usage that is a number is a reading")
             .reported_requests;
         assert_eq!(reported, 7, "running plus waiting");
@@ -2151,7 +2185,7 @@ mod tests {
     fn the_tally_keeps_a_bounded_history_for_a_worker_that_never_reports() {
         let mut dispatch = SincePollDispatch::default();
         let at = Instant::now();
-        let later = at + std::time::Duration::from_millis(1);
+        let later = at + Duration::from_millis(1);
         let kept = SINCE_POLL_DISPATCHES_KEPT as u64;
         for _ in 0..kept {
             dispatch.record(at, 7);
@@ -2181,7 +2215,7 @@ mod tests {
         for charged in [10_000, 18_191, 18_190, 18_190] {
             let mut sampled_at = now;
             for dispatched in 1..=10_000 {
-                now += std::time::Duration::from_nanos(1);
+                now += Duration::from_nanos(1);
                 steady.record(now, 1);
                 if dispatched == 1_000 {
                     sampled_at = now;
@@ -2590,7 +2624,7 @@ mod tests {
         let policy = LeastLoadPolicy::new();
         let worker = make_worker("http://a:8000");
         let facts =
-            |load: &WorkerLoadResponse| policy.report_facts(&worker, load, true, Duration::ZERO);
+            |load: &WorkerLoadResponse| policy.report_facts(&worker, load, true, Instant::now());
         // A rank that states no active usage: its usage is its pressure.
         let usage = one_rank_load(0, f64::NAN, 100.0);
         assert!(facts(&usage).is_none(), "the usage");
@@ -2621,7 +2655,7 @@ mod tests {
         // The resident-work score does not read the pressure.
         assert!(
             policy
-                .report_facts(&worker, &usage, false, Duration::ZERO)
+                .report_facts(&worker, &usage, false, Instant::now())
                 .is_some(),
             "a NaN pressure under the resident-work score keeps its report"
         );

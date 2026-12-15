@@ -2200,11 +2200,12 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Routing rank and engine index of every connected load source.
-    pub fn load_rank_indices(&self) -> Vec<(i32, u32)> {
+    /// Routing rank and engine index for a pinned worker or the whole connection.
+    pub fn load_rank_indices(&self, dp_rank: Option<usize>) -> Vec<(i32, u32)> {
         if let ZmqBackend::TokenSpeed(_) = &self.backend {
             let ranks = &self.meta.tokenspeed.ranks;
             return (0..ranks.len())
+                .filter(|&rank| dp_rank.is_none_or(|pin| pin == rank))
                 .filter_map(|rank| {
                     Some((
                         i32::try_from(rank).ok()?,
@@ -2219,17 +2220,8 @@ impl ZmqEngineClient {
                 let index = engine.engine_id.engine_index()?;
                 Some((i32::try_from(index).ok()?, index))
             })
+            .filter(|&(rank, _)| dp_rank.is_none_or(|pin| usize::try_from(rank) == Ok(pin)))
             .collect()
-    }
-
-    fn load_sampled_at(&self) -> std::time::Instant {
-        let before_read = std::time::Instant::now();
-        self.engines()
-            .iter()
-            .filter_map(|engine| self.engine_load_observation(engine.engine_id.engine_index()?))
-            .map(|(_, received_at)| received_at)
-            .min()
-            .unwrap_or(before_read)
     }
 
     /// The engine's silence on the requests in flight on it (the ZMQ client's
@@ -2345,22 +2337,14 @@ impl ZmqEngineClient {
     /// has not reported yet has no entry. An entry is numbered by its
     /// engine's index.
     pub fn get_loads(&self) -> WorkerLoadResponse {
-        let sampled_at = self.load_sampled_at();
         let engines = self.engines();
         let expected = self.engine_count();
         let loads: Vec<SchedulerLoadSnapshot> = engines
             .iter()
-            .filter_map(|engine| self.load_at(engine.engine_id.engine_index()?, sampled_at))
+            .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
             .collect();
         let all_covered = expected > 0 && loads.len() == expected;
-        WorkerLoadResponse {
-            timestamp: String::new(),
-            sampled_at: Some(sampled_at),
-            dp_rank_count: i32::try_from(expected.max(loads.len())).unwrap_or(i32::MAX),
-            dp_rank_count_unverified: !all_covered,
-            loads,
-            ..Default::default()
-        }
+        Self::load_report(expected, all_covered, loads)
     }
 
     /// [`get_loads`](Self::get_loads) with each entry numbered by the rank a
@@ -2372,13 +2356,12 @@ impl ZmqEngineClient {
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return self.get_loads();
         };
-        let sampled_at = self.load_sampled_at();
         // The rank table was read off the engines of this connection: every
         // index it holds is a connected engine's.
         let expected = self.engine_count();
         let expected_ranks = self.meta.tokenspeed.ranks.len().max(expected);
         let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
-            self.load_at(index, sampled_at)
+            self.reported_load(index)
         });
         let all_covered = expected > 0
             && self.meta.tokenspeed.ranks.len() == expected
@@ -2387,9 +2370,17 @@ impl ZmqEngineClient {
                 .iter()
                 .enumerate()
                 .all(|(rank, row)| i32::try_from(rank) == Ok(row.dp_rank));
+        Self::load_report(expected_ranks, all_covered, loads)
+    }
+
+    fn load_report(
+        expected_ranks: usize,
+        all_covered: bool,
+        loads: Vec<SchedulerLoadSnapshot>,
+    ) -> WorkerLoadResponse {
         WorkerLoadResponse {
-            timestamp: String::new(),
-            sampled_at: Some(sampled_at),
+            // A shared poll can only acknowledge dispatches through its oldest row.
+            sampled_at: loads.iter().filter_map(|row| row.sampled_at).min(),
             dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
             dp_rank_count_unverified: !all_covered,
             loads,
@@ -2409,8 +2400,15 @@ impl ZmqEngineClient {
                 self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
                 engine.engine_id.engine_index() == Some(dp_rank)
             })
-            .then(|| self.reported_load(dp_rank))
+            .then(|| self.relay_load(dp_rank))
             .flatten()
+    }
+
+    /// The gRPC relay sends a current estimate without a local timestamp.
+    fn relay_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
+        let (mut load, received_at) = self.observed_load(engine_index)?;
+        load.rebase_prefill_work(received_at, std::time::Instant::now());
+        Some(load)
     }
 
     /// Resolve a handshake DP rank to its connected engine index (through
@@ -2430,7 +2428,7 @@ impl ZmqEngineClient {
             return self.rank_load(dp_rank);
         };
         let index = self.engine_index_of_rank(dp_rank)?;
-        let mut load = self.reported_load(index)?;
+        let mut load = self.relay_load(index)?;
         load.dp_rank = i32::try_from(dp_rank).ok()?;
         Some(load)
     }
@@ -2459,17 +2457,9 @@ impl ZmqEngineClient {
     /// which [`rank_load`](Self::rank_load) finds out by a search of the
     /// engines.
     fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        self.load_at(engine_index, std::time::Instant::now())
-    }
-
-    fn load_at(
-        &self,
-        engine_index: u32,
-        sampled_at: std::time::Instant,
-    ) -> Option<SchedulerLoadSnapshot> {
         self.observed_load(engine_index)
             .map(|(mut load, received_at)| {
-                load.rebase_prefill_work(received_at, sampled_at);
+                load.sampled_at = Some(received_at);
                 load
             })
     }
@@ -4106,6 +4096,15 @@ mod tests {
                     .collect::<Vec<_>>(),
                 "{count} engines by rank"
             );
+            let by_rank = client.get_loads_by_rank();
+            let indices = client.load_rank_indices(None);
+            assert_eq!(indices.len(), count as usize);
+            for (rank, index) in indices {
+                let pin = usize::try_from(rank).unwrap();
+                assert_eq!(client.load_rank_indices(Some(pin)), [(rank, index)]);
+                let (_, received_at) = client.engine_load_observation(index).unwrap();
+                assert_eq!(by_rank.loads[pin].sampled_at, Some(received_at));
+            }
             compared_by_both_reads.push((count, compared()));
 
             // One rank alone: the last engine of the list is found behind

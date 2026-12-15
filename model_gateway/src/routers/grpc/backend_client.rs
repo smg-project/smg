@@ -529,12 +529,19 @@ impl EngineConnection for BackendClient {
 
     /// Load records over gRPC or from the native output cache.
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        self.subscribe_load_records_for(None).await
+    }
+
+    async fn subscribe_load_records_for(
+        &self,
+        dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
         match self {
             Self::Grpc(client) => client
                 .subscribe_load_records()
                 .await
                 .map(|stream| Box::pin(stream) as LoadRecordStream),
-            Self::Zmq(client) => Ok(super::zmq_loads::records(client.clone())),
+            Self::Zmq(client) => Ok(super::zmq_loads::records(client.clone(), dp_rank)),
         }
     }
 }
@@ -829,8 +836,7 @@ async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked 
     }
 }
 
-// Every call of the worker runtime goes to the front, the two provided
-// ones too: a front's own answer always stands.
+// Forward the worker runtime's calls to the host, including provided methods.
 #[async_trait]
 impl EngineConnection for Fronted {
     fn carries_admin_calls(&self) -> bool {
@@ -886,6 +892,13 @@ impl EngineConnection for Fronted {
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.front.subscribe_load_records().await
+    }
+
+    async fn subscribe_load_records_for(
+        &self,
+        dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.front.subscribe_load_records_for(dp_rank).await
     }
 }
 
@@ -2027,10 +2040,18 @@ mod tests {
             self.tell("subscribe_load_records");
             NoEngine.subscribe_load_records().await
         }
+
+        async fn subscribe_load_records_for(
+            &self,
+            dp_rank: Option<usize>,
+        ) -> Result<LoadRecordStream, tonic::Status> {
+            assert_eq!(dp_rank, Some(1));
+            self.tell("subscribe_load_records_for");
+            NoEngine.subscribe_load_records().await
+        }
     }
 
-    /// Each of the worker runtime's thirteen calls on a front reaches the
-    /// host's connection, the two provided ones as themselves. A call the
+    /// Each call on a front reaches the host's connection. A call the
     /// trait gains later with a default body is not forwarded until the
     /// front forwards it: this case is its guard.
     #[tokio::test]
@@ -2054,6 +2075,7 @@ mod tests {
         fronted.kv_engine_id().await.ok();
         fronted.subscribe_kv_events(0).await.ok();
         fronted.subscribe_load_records().await.ok();
+        fronted.subscribe_load_records_for(Some(1)).await.ok();
         assert_eq!(
             *told.0.lock().expect("the record"),
             [
@@ -2070,6 +2092,7 @@ mod tests {
                 "kv_engine_id",
                 "subscribe_kv_events",
                 "subscribe_load_records",
+                "subscribe_load_records_for",
             ]
         );
     }

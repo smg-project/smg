@@ -211,6 +211,15 @@ pub trait EngineConnection: Any + Send + Sync {
 
     /// Subscribe to the engine's load records alone, no events.
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status>;
+
+    /// A rank-aware source can limit work to the subscribing worker's rank.
+    /// The collector also filters records from sources that stream all ranks.
+    async fn subscribe_load_records_for(
+        &self,
+        _dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.subscribe_load_records().await
+    }
 }
 
 impl dyn EngineConnection {
