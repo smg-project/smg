@@ -82,7 +82,7 @@ impl ToolLoopState {
             .map(Into::into);
     }
 
-    /// Use the request's tools for the namespace and format `output_item` per `response_format`.
+    /// Request tools determine the namespace. `output_item` must already match `response_format`.
     pub fn record_call(
         &mut self,
         tools: Option<&[responses::ResponseTool]>,
