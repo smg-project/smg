@@ -80,6 +80,7 @@ mod floors;
 mod generations;
 mod named;
 mod pages;
+mod stopped_gateways;
 mod turns;
 mod vetoes;
 
