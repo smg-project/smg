@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, fmt};
 
 use super::*;
 use crate::{
-    document::spec::{Bounds, CanarySpec, ConsistentHashParams, ScoreStage, ShadowSpec},
+    document::spec::{Bounds, CanarySpec, ConsistentHashParams, Match, ScoreStage, ShadowSpec},
     engine::{
         framework::admission::edges::tests::logged,
         in_process::policy_labels::{PolicyLabelHost, PolicyLabels},
@@ -303,32 +303,37 @@ fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
     assert_eq!(warned(&started(&pair())), 0, "a pair's binding alone");
 }
 
+const PAIR: bool = true;
+const SINGLE: bool = false;
+
+/// A `pd-pair` binding where `order` says `PAIR`, else a `single` one, each of its model.
+fn ordered(order: &[(bool, &str)]) -> PolicySpec {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("two presets");
+    let one = PolicySpec::preset("random").expect("a built-in preset");
+    document.profiles.extend(one.profiles);
+    let pair = document.bindings.remove(0);
+    let single = one.bindings.into_iter().next().expect("its binding");
+    for &(sided, model) in order {
+        let mut binding = if sided { pair.clone() } else { single.clone() };
+        model.clone_into(&mut binding.matcher.model);
+        document.bindings.push(binding);
+    }
+    document
+}
+
+/// The one row the engine says at its start of the warning whose line holds `words`.
+fn row_of(document: &PolicySpec, words: &str) -> String {
+    let checked = AppliedSpec::validate(document).expect("the document validates");
+    let said = logged(|| _ = InProcess::new(checked));
+    let rows: Vec<&str> = said.lines().filter(|line| line.contains(words)).collect();
+    assert!(rows.len() <= 1, "one row at the most: {said}");
+    rows.concat()
+}
+
 #[test]
 fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
-    const PAIR: bool = true;
-    const SINGLE: bool = false;
-    let row = |document: &PolicySpec| {
-        let checked = AppliedSpec::validate(document).expect("the document validates");
-        let said = logged(|| _ = InProcess::new(checked));
-        let of_order = |line: &&str| line.contains("stands behind a binding of the single plan");
-        let rows: Vec<&str> = said.lines().filter(of_order).collect();
-        assert!(rows.len() <= 1, "one row at the most: {said}");
-        rows.concat()
-    };
-    let ordered = |order: &[(bool, &str)]| {
-        let mut document =
-            PolicySpec::pair_presets("round_robin", "round_robin").expect("two presets");
-        let one = PolicySpec::preset("random").expect("a built-in preset");
-        document.profiles.extend(one.profiles);
-        let pair = document.bindings.remove(0);
-        let single = one.bindings.into_iter().next().expect("its binding");
-        for &(sided, model) in order {
-            let mut binding = if sided { pair.clone() } else { single.clone() };
-            model.clone_into(&mut binding.matcher.model);
-            document.bindings.push(binding);
-        }
-        document
-    };
+    let row =
+        |document: &PolicySpec| row_of(document, "stands behind a binding of the single plan");
 
     let said = row(&ordered(&[(PAIR, "m"), (SINGLE, "m"), (PAIR, "*")]));
     assert_eq!(said, "", "every pair of the shared model is taken ahead");
@@ -379,6 +384,66 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
     assert!(
         refused.to_string().contains("bindings[1].plan"),
         "{refused}"
+    );
+}
+
+/// The warning names the first binding of the plan ahead that asks nothing of a request and names
+/// every model of the binding behind.
+#[test]
+fn a_binding_an_earlier_one_hides_is_warned_of_at_its_start() {
+    let row = |document: &PolicySpec| row_of(document, "stands behind one of its plan");
+
+    let said = row(&ordered(&[(SINGLE, "*"), (SINGLE, "m")]));
+    let cure = "write it first or remove it";
+    for stated in ["WARN", "generation=1", "bindings=1 behind 0", cure] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
+    let said = row(&ordered(&[
+        (SINGLE, "*-b"),
+        (SINGLE, "a*"),
+        (SINGLE, "*"),
+        (SINGLE, "abc"),
+        (SINGLE, "x-b"),
+    ]));
+    assert!(said.contains("bindings=3 behind 1, 4 behind 0"), "{said}");
+    let said = row(&ordered(&[
+        (SINGLE, "m"),
+        (PAIR, "pd/*"),
+        (PAIR, "pd/small"),
+    ]));
+    assert!(
+        said.contains("bindings=2 behind 1"),
+        "a pair's binding: {said}"
+    );
+    let mut every = ordered(&[(SINGLE, "m"), (SINGLE, "a*")]);
+    let mut empty = every.bindings[0].clone();
+    empty.matcher = Match::default();
+    every.bindings.insert(0, empty);
+    let said = row(&every);
+    assert!(
+        said.contains("bindings=1 behind 0, 2 behind 0"),
+        "behind `match: {{}}`: {said}"
+    );
+
+    let said = row(&ordered(&[
+        (SINGLE, "m"),
+        (SINGLE, "ab*"),
+        (SINGLE, "a*"),
+        (SINGLE, "*-b"),
+        (SINGLE, "*"),
+    ]));
+    assert_eq!(said, "", "each takes a model no binding ahead names");
+    let said = row(&ordered(&[(PAIR, "*"), (SINGLE, "*")]));
+    assert_eq!(said, "", "a single request passes over a pair's binding");
+    let mut asking = ordered(&[(SINGLE, "*"), (SINGLE, "m")]);
+    asking.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(4_096),
+        max: None,
+    });
+    assert_eq!(
+        row(&asking),
+        "",
+        "the smaller prompts of `m` reach the binding behind"
     );
 }
 
