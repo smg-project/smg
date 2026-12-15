@@ -1,4 +1,4 @@
-//! Rollback and restart recover the stored audit mark. Enforcing a different live spec clears it.
+//! Rollback and restart recover the stored audit mark. A successful `enforce` clears it.
 
 use super::*;
 use crate::document::{operator::spec_store::tests::names, spec::ShadowSpec};

@@ -972,7 +972,7 @@ fn a_rollback_to_a_generation_not_on_file_is_not_held() {
     assert_eq!(generations.apply_counts(), applied(last, 0));
 }
 
-/// Rollback ignores the stored generation line. A matching digest skips the write after validation.
+/// Rollback ignores the stored generation line. An invalid stored spec counts as a rejection.
 #[test]
 fn a_rollback_mints_its_number_and_refuses_a_document_that_does_not_run() {
     let (dir, store, generations) = stored();

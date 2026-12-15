@@ -187,7 +187,7 @@ fn a_file_whose_document_faults_is_a_rejected_state() {
     assert_eq!(bed.rejected(), 1);
 }
 
-/// The leader reports once on the fifth consecutive unsettled poll. Settling resets the count.
+/// The leader reports only the fifth consecutive unsettled poll. A settled poll resets the count.
 #[test]
 fn a_file_that_never_rests_is_told_once() {
     let bed = bed(LEAST_LOAD.as_bytes());
