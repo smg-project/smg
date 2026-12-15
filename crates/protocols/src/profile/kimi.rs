@@ -322,8 +322,10 @@ fn judge(schema: &Value, left: &mut usize) -> Verdict {
         Ok(false) => return Verdict::Finite,
         Err(WorkLimit) => return Verdict::Unchecked,
     }
-    *left -= graph.read(*left);
-    match (graph.has_endless_schema(), graph.stopped) {
+    graph.read(*left);
+    let endless = graph.has_endless_schema();
+    *left = graph.left;
+    match (endless, graph.stopped) {
         (true, _) => Verdict::Endless,
         (false, true) => Verdict::Unchecked,
         (false, false) => Verdict::Finite,
@@ -483,6 +485,27 @@ fn annotation(key: &str) -> bool {
         || matches!(key, "title" | "description" | "default")
         || matches!(key, "example" | "examples")
         || matches!(key, "deprecated" | "readOnly" | "writeOnly")
+}
+
+/// A keyword every value meets: a member schema of `true` or `{}`, or an
+/// empty map of member schemas or list of names.
+fn holds_for_every_value(key: &str, value: &Value) -> bool {
+    let member_schema = matches!(key, "additionalProperties" | "propertyNames" | "items")
+        || matches!(
+            key,
+            "additionalItems" | "unevaluatedProperties" | "unevaluatedItems"
+        );
+    let named_members = matches!(key, "properties" | "patternProperties" | "required")
+        || matches!(
+            key,
+            "dependentRequired" | "dependentSchemas" | "dependencies"
+        );
+    match value {
+        Value::Bool(true) => member_schema,
+        Value::Object(map) => map.is_empty() && (member_schema || named_members),
+        Value::Array(list) => list.is_empty() && named_members,
+        _ => false,
+    }
 }
 
 /// Keywords whose lists name a set: their order and repeats mean nothing.
@@ -1003,9 +1026,9 @@ impl<'a> SchemaGraph<'a> {
                 return Ok(None);
             };
             self.spend(keywords.len())?;
-            let mut asked = keywords
-                .iter()
-                .filter(|&(word, _)| word != "type" && !annotation(word));
+            let mut asked = keywords.iter().filter(|&(word, value)| {
+                word != "type" && !annotation(word) && !holds_for_every_value(word, value)
+            });
             let (Some((word, value)), None) = (asked.next(), asked.next()) else {
                 return Ok(None);
             };
@@ -1891,6 +1914,7 @@ impl<'a> SchemaGraph<'a> {
         let mut closures = IndexMap::new();
         let mut choices = Vec::new();
         let (mut optional, mut bringing) = (Vec::new(), Vec::new());
+        let mut unread = HashSet::new();
         // The limits here count names past the required ones. Optional names fit
         // when every other name this object knows fits under the cap, or when
         // they alone meet both limits. Past that no search runs, so they are not declared.
@@ -1910,7 +1934,8 @@ impl<'a> SchemaGraph<'a> {
         let fits = |extra: u64| highest >= others || (lowest..=highest).contains(&extra);
         for (name, mut schemas) in object.fields {
             let (declared, before) = (!schemas.is_empty(), schemas.len());
-            self.apply_rules(&name, &mut schemas, &object.rules)?;
+            // A pattern the walk cannot read may forbid the name.
+            let read = self.apply_rules(&name, &mut schemas, &object.rules)?;
             let counted =
                 (object.counted_nodes.get(&name).copied()).filter(|_| schemas.len() == before);
             if let Property::Named(id) = name {
@@ -1919,7 +1944,9 @@ impl<'a> SchemaGraph<'a> {
                     None => self.id(&schemas, ANY, &[])?,
                 };
                 let (required, rules) = (&object.required, &object.dependencies);
-                if declared && rules.contains_key(&id) {
+                if !read {
+                    unread.insert(id);
+                } else if declared && rules.contains_key(&id) {
                     bringing.push(id);
                 } else if declared && fits(1) {
                     optional.push(child);
@@ -1948,11 +1975,14 @@ impl<'a> SchemaGraph<'a> {
             for &name in together.iter().skip(1) {
                 if !named.contains_key(&name) {
                     let mut schemas = Vec::new();
-                    self.apply_rules(&Property::Named(name), &mut schemas, &object.rules)?;
+                    if !self.apply_rules(&Property::Named(name), &mut schemas, &object.rules)? {
+                        unread.insert(name);
+                    }
                     named.insert(name, self.id(&schemas, ANY, &[])?);
                 }
             }
             let reachable = fits(together.len() as u64)
+                && together.iter().all(|name| !unread.contains(name))
                 && together
                     .iter()
                     .skip(1)
@@ -2178,22 +2208,29 @@ impl<'a> SchemaGraph<'a> {
     }
 
     /// The `oneOf` siblings a branch's value must also miss: one every value
-    /// of these kinds matches, or one whose miss settles what the value holds.
-    /// Two unsettled siblings stand for the rest, so every branch misses one
-    /// and declares nothing optional. Read once per list and kinds.
+    /// of these kinds matches, one whose miss settles what the value holds, or
+    /// one the list repeats, which every value must miss. Two unsettled
+    /// siblings stand for the rest, so every branch misses one and declares
+    /// nothing optional. Read once per list and kinds.
     fn rival_siblings(&mut self, list: &Branches<'a>, named: Kinds) -> WalkResult<Rc<[&'a Value]>> {
         let key = (from_ref(list), named);
         if let Some(siblings) = self.siblings.get(&key) {
             return Ok(Rc::clone(siblings));
         }
-        let (mut siblings, mut unsettled) = (Vec::new(), 0);
+        let (mut siblings, mut unsettled, mut repeated) = (Vec::new(), 0, HashSet::new());
         for other in list.one_of.into_iter().flatten() {
             self.spend(1)?;
             let kinds = self.named_bounds(other)?.kinds;
             if named & kinds.possible == 0 {
                 continue;
             }
-            if named & !kinds.guaranteed == 0 || self.settled_miss(other, named)?.is_some() {
+            // Repeated targets are left out of the members.
+            let target = from_ref(self.resolved(other)?);
+            if !list.members.contains_key(&target) {
+                if repeated.insert(target) {
+                    siblings.push(other);
+                }
+            } else if named & !kinds.guaranteed == 0 || self.settled_miss(other, named)?.is_some() {
                 siblings.push(other);
             } else if unsettled < 2 {
                 unsettled += 1;
@@ -2680,7 +2717,7 @@ impl<'a> SchemaGraph<'a> {
 
     /// Only cycles are errors. An impossible child rules out its branch.
     /// An unread node has no dependencies, so it cannot prove a cycle.
-    fn has_endless_schema(&self) -> bool {
+    fn has_endless_schema(&mut self) -> bool {
         let mut gates = vec![Gate::default(); self.nodes.len()];
         let mut owners = vec![Vec::new(); gates.len()];
         for (index, node) in self.nodes.iter().enumerate() {
@@ -2744,24 +2781,13 @@ impl<'a> SchemaGraph<'a> {
                 Some(false) => continue,
                 Some(true) => {}
             }
+            let Ok(held) = self.children_every_branch_holds(index, &gates) else {
+                self.stopped = true;
+                return false;
+            };
             let node = &self.nodes[index];
             let declares = declares && !node.unsettled_miss;
-            // A branch may narrow a child; one every finite branch holds unchanged
-            // it does not. A branch's unsettled miss may rule out any child.
-            let choices = node.branches.iter().flat_map(|(_, choices)| choices);
-            let held: Vec<HashSet<usize>> = choices
-                .filter(|&&(id, _)| gates[id].outcome() == Some(true))
-                .map(|&(id, _)| match &self.nodes[id] {
-                    branch if branch.unsettled_miss => HashSet::new(),
-                    branch => branch
-                        .needs
-                        .iter()
-                        .chain(&branch.optional)
-                        .copied()
-                        .collect(),
-                })
-                .collect();
-            let kept = |id: &usize| declares && held.iter().all(|children| children.contains(id));
+            let kept = |id: &usize| declares && held.as_ref().is_none_or(|held| held.contains(id));
             declared.extend(node.needs.iter().map(|id| (*id, kept(id))));
             declared.extend(
                 node.optional
@@ -2789,6 +2815,43 @@ impl<'a> SchemaGraph<'a> {
             }
         }
         false
+    }
+
+    /// A branch may narrow a child; one every finite branch holds unchanged it
+    /// does not. A branch's unsettled miss may rule out any child. `None` when
+    /// no branch is finite. Each distinct branch is read once, on the budget.
+    fn children_every_branch_holds(
+        &mut self,
+        index: usize,
+        gates: &[Gate],
+    ) -> WalkResult<Option<HashSet<usize>>> {
+        let choices = self.nodes[index]
+            .branches
+            .iter()
+            .flat_map(|(_, choices)| choices);
+        let mut branches: Vec<usize> = choices
+            .map(|&(id, _)| id)
+            .filter(|&id| gates[id].outcome() == Some(true))
+            .collect();
+        self.spend(branches.len())?;
+        branches.sort_unstable();
+        branches.dedup();
+        let mut held: Option<HashSet<usize>> = None;
+        for id in branches {
+            let branch = &self.nodes[id];
+            if branch.unsettled_miss {
+                return Ok(Some(HashSet::new()));
+            }
+            let size = branch.needs.len() + branch.optional.len();
+            self.spend(size)?;
+            let branch = &self.nodes[id];
+            let children = branch.needs.iter().chain(&branch.optional).copied();
+            held = Some(match held {
+                None => children.collect(),
+                Some(held) => children.filter(|id| held.contains(id)).collect(),
+            });
+        }
+        Ok(held)
     }
 }
 
