@@ -1,19 +1,10 @@
-//! The lease file (design 10.1): one JSON line at a path on a local
-//! filesystem, rewritten whole at every renewal. The compare-and-swap is a
-//! read under an exclusive advisory lock on the lock file beside it
-//! (`<path>.lock`, held for one write), a write of `<path>.tmp` synced to
-//! the disk, a rename over the path and a sync of the directory: a reader
-//! without the lock (an operator, a candidate's `read`) sees the old record
-//! or the new one, never a torn or empty file, and a host crash leaves one
-//! of the two as well, so the term survives the host. A deleted or emptied
-//! file is waited out by a replica that saw its record held, for that
-//! record's duration, and taken above the highest term that replica saw. A
-//! take of a file that holds no record leads one renew deadline later: a
-//! holder still alive has fenced itself by then. Controllers save the term
-//! and last renewal in `<path>.term` so a restore cannot repeat an id or
-//! hide a renewal from a standby that saw the restored record earlier.
-//! Local filesystems only: the lock is the standard library's advisory lock,
-//! which a network filesystem need not honour between hosts.
+//! One JSON line on a local filesystem. Network filesystems may ignore advisory locks
+//! between hosts. Hold the exclusive `<path>.lock` from comparison through directory sync.
+//! Dropping the lock file handle releases it on every exit. Renaming a synced `<path>.tmp`
+//! lets unlocked readers see the old or new record whole, even after a host crash.
+//! Controllers save the term and last renewal in `<path>.term` so a restore cannot reuse
+//! an ID or hide a renewal from a standby that saw the restored record earlier.
+//! Deleting or emptying a file seen held counts as record loss (see `TickOutcome`).
 
 use std::{
     ffi::OsStr,
@@ -24,7 +15,6 @@ use std::{
 
 use super::{ConditionalWriteOutcome, ElectError, LeaseBackend, LeaseRecord};
 
-/// The lease at a path; see the module documentation.
 #[derive(Debug)]
 pub struct FileLease {
     path: PathBuf,
@@ -34,8 +24,7 @@ pub struct FileLease {
 }
 
 impl FileLease {
-    /// The lease at `path`, with `<path>.lock` and `<path>.tmp` beside it.
-    /// Nothing is opened until the first call; the directory must exist.
+    /// The directory must exist. Construction opens no files.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let lock = with_suffix(&path, ".lock");
@@ -131,16 +120,13 @@ impl FileLease {
         record: &LeaseRecord,
         kind: WriteKind<'_>,
     ) -> Result<ConditionalWriteOutcome, ElectError> {
-        // Opened, never truncated: a truncate rewrites the lock file's inode
-        // at every write of the lease, and on a disk under load that waits
-        // for the filesystem where an open of a file that exists does not.
+        // Truncating the lock file rewrites its inode and can stall renewals on a busy disk.
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(&self.lock)
             .map_err(|err| self.io(err))?;
-        // Released when `lock` drops, on every path out of here.
         lock.lock().map_err(|err| self.io(err))?;
         if self.read_record(!matches!(kind, WriteKind::Term))?.as_ref() != expected {
             return Ok(ConditionalWriteOutcome::Moved);
@@ -251,8 +237,6 @@ impl LeaseBackend for FileLease {
     }
 }
 
-/// The directory a lease path lives in: the working directory for a bare
-/// file name.
 fn directory_of(path: &Path) -> &Path {
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
