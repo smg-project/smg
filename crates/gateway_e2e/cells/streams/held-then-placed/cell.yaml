@@ -43,7 +43,7 @@ script:
   - until:
       metric:
         name: smg_http_responses_total
-        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        labels: { path: /v1/chat/completions }
         is: 3
       within_ms: 250
 
@@ -62,6 +62,10 @@ expect:
       took_ms: { min: 5500, max: 10000 }
       headers:
         content-type: "text/event-stream"
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+      is: 3
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: passed }
