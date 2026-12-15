@@ -561,7 +561,7 @@ impl LlavaProcessor {
         let first = self.prepared_image(images[0])?;
         let (w, h) = first.dimensions();
         if item_sizes.len() > 1 {
-            self.check_batch_sizes(&item_sizes[1..], (w, h))?;
+            self.check_batch_sizes(&images[1..], &item_sizes[1..], (w, h))?;
         }
         let shape = [images.len(), 3, h as usize, w as usize];
         let element_size = dtype.element_size();
@@ -597,18 +597,24 @@ impl LlavaProcessor {
     }
 
     /// Verifies that every trailing image's [`Self::emitted_size`] matches the
-    /// first image's `(w, h)` before the batch wire is reserved, refusing a
-    /// mismatched batch with [`TransformError::InvalidShape`] without taking
-    /// pool storage.
+    /// first image's `(w, h)` before the batch wire is reserved. When any
+    /// trailing image differs in size, prepares the trailing images first so a
+    /// trailing image's own refusal comes ahead of
+    /// [`TransformError::InvalidShape`], matching `preprocess`, without taking
+    /// pool storage for the wire.
     #[inline(never)]
     fn check_batch_sizes(
         &self,
-        trailing: &[(u32, u32)],
+        trailing: &[&DynamicImage],
+        trailing_sizes: &[(u32, u32)],
         (w, h): (u32, u32),
     ) -> Result<(), TransformError> {
-        for &(iw, ih) in trailing {
+        for &(iw, ih) in trailing_sizes {
             let (ew, eh) = self.emitted_size(iw, ih);
             if (ew, eh) != (w, h) {
+                for image in trailing {
+                    self.prepared_image(image)?;
+                }
                 return Err(TransformError::InvalidShape {
                     expected: format!("[3, {h}, {w}]"),
                     actual: vec![3, eh as usize, ew as usize],
