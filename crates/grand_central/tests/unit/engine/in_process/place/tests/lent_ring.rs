@@ -342,7 +342,7 @@ impl Scorer for ReadsHashes {
 
 type Change<'a> = &'a dyn Fn(&mut PolicySpec);
 
-/// The shadow has its own ring positions. `warmup-slice` reads overlap without declaring hashes.
+/// Keep block hashes whenever a shadow is named, since it may need its own ring.
 #[test]
 fn a_document_with_another_reader_hashes_a_request_a_lent_ring_places() {
     use crate::document::spec::{PrefixAffinityParams, ScoreSpec, WarmupSliceParams};
@@ -364,6 +364,7 @@ fn a_document_with_another_reader_hashes_a_request_a_lent_ring_places() {
         document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
     };
     let named = beside(ScoreStage::PrefixAffinity(PrefixAffinityParams::default()).into());
+    // `warmup-slice` reads overlap without declaring hashes.
     let sliced = beside(ScoreStage::WarmupSlice(WarmupSliceParams::default()).into());
     let declared = beside("reads-hashes".into());
     let rows: [(&str, Change<'_>, bool); 5] = [

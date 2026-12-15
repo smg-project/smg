@@ -382,7 +382,7 @@ fn a_request_that_names_its_profile_is_issued_an_id_too() {
     }
 }
 
-/// `manual` uses `random` assignment. One pick suffices for these plain keyless requests.
+/// `manual`'s one-pick shortcut for `random` requires no key. The maker counts issued IDs as keys.
 fn manual_issuing() -> &'static InProcess {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;

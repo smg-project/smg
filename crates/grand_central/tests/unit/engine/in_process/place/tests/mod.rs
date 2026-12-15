@@ -806,7 +806,7 @@ fn a_decline_is_read_by_its_name_in_one_method() {
     assert_eq!(Unplaced::Refused(DecisionRefused::Faulted).declined(), None);
 }
 
-/// Only clear keys appear on the placement. Stages never see this unlisted header's fingerprint.
+/// Only plain keys appear on the placement. Stages see only this unlisted header's fingerprint.
 #[test]
 fn a_placement_names_the_routing_value_its_document_derived() {
     let engine = hosted(keyed());

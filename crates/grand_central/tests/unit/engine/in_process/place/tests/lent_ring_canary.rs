@@ -384,7 +384,7 @@ fn a_canary_by_tenants_states_its_tenants_requests_the_canary_profiles_places() 
     assert_eq!(engine.faults(), 0, "no fault");
 }
 
-/// Canary requests skip the shadow. Only the shadow uses the ring on the live path here.
+/// Canary requests neither run nor count a shadow. Only the shadow uses the ring on this live path.
 #[test]
 fn a_canary_and_a_shadow_each_walk_the_lent_ring_by_a_place_of_their_own() {
     // The canary uses key text. The shadow treats the same text as a head.
