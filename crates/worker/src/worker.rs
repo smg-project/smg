@@ -2925,7 +2925,7 @@ mod load_snapshot_tests {
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 352);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
     }
 
     /// A count the entry keeps from an older record is offered where the

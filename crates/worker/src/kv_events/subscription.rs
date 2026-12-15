@@ -2142,7 +2142,7 @@ mod tests {
     }
 
     /// The event stream `client` answers a subscription with.
-    async fn event_stream(client: &ScriptedEngine) -> tonic::Streaming<KvEventBatch> {
+    async fn event_stream(client: &ScriptedEngine) -> LoadRecordStream {
         let (_leave, mut leaving) = oneshot::channel::<()>();
         let Subscribed::Stream(stream) = subscribe_with_deadline(
             client,
