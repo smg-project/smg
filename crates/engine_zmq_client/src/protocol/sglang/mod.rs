@@ -968,8 +968,9 @@ mod tests {
         }
     }
 
-    /// A declared order that a release newer than it fits wins over the
-    /// version: 0.5.24 reporting 0.5.19's order is sent 0.5.19's layout.
+    /// The declared order wins over a version that places the other layout:
+    /// a scheduler reporting 0.5.24 and declaring 0.5.19's order is sent
+    /// 0.5.19's layout.
     #[test]
     fn a_declared_order_wins_over_a_recognized_release() {
         use crate::protocol::sglang::request::recorded;

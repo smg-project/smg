@@ -1370,8 +1370,8 @@ mod tests {
         assert_eq!(newer, pinned);
     }
 
-    /// The wire field lists name the slots the encoders fill, and head the
-    /// field order of both recorded releases.
+    /// The wire field lists name the slots the encoders fill, and each
+    /// recorded release's field order opens with its layout's list.
     #[test]
     fn the_wire_field_lists_name_the_slots_the_encoders_fill() {
         assert_eq!(GENERATE_WIRE_FIELDS[7], "sampling_params");
