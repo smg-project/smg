@@ -1,77 +1,44 @@
-//! An index's word of its blocks and who decides beside it: a model's first
-//! block and its last, an index that holds none, a table met while it is
-//! read, a profile that reads a tree or sent prefixes alone, a stage that
-//! reads the index's holders, a host that lends no tree, and a profile
-//! that reads no affinity.
+//! When the host lends the index even while empty, the table can see the first block arrive
+//! or the last leave. The next lookup refreshes it within the same second unless another
+//! refresh is in progress. In tree mode, classic `select_worker_scanned` takes at most one
+//! cache-aware path. For token IDs past the KV pressure check it uses the event index alone
+//! if nonempty and its token tree otherwise. Only the event path runs classic warm-up.
 
 use super::*;
 
-/// A model's first block decides the next request by the index. The host
-/// lends its index while it holds no block, and the list's table reads it
-/// as none: a request is decided inside the lent token tree. Once a
-/// worker's events store a block, the next decision finds the index's word
-/// moved and reads the table again inside its second. The index then names
-/// the request's holder alone, and no tree's match is made. The classic
-/// policy asks its index ahead of its trees, for a request of token ids
-/// under a tree index that it does not shed for KV pressure first
-/// (`event_index_for`, `model_gateway/src/policies/cache_aware.rs`), and
-/// decides by the index alone once it holds a block
-/// (`select_worker_scanned`).
 #[test]
 fn a_models_first_block_decides_the_next_request_by_the_index() {
     let (affinity, index, _tree) = lending_whenever();
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     let asked = tokens(1_000, 4);
-    // Under the index that holds no block the tree decides, and stores the
-    // pick's prompt for its worker.
     assert!(bed.keyed(&asked, 0, Some(1)).is_empty());
     let in_tree = bed.keyed_whole(&asked, 0, None);
     assert_eq!(in_tree.holders, [(1, 0, 4)]);
     assert!(in_tree.tree.is_some(), "a tree's match");
-    // Worker 2's events store the prompt. The next decision, at the same
-    // instant, is the index's: its one holder by its blocks.
     store(&index, 2, &hashes_of(&hashed(&asked)));
     let by_index = bed.keyed_whole(&asked, 0, None);
     assert_eq!(by_index.holders, [(2, 4, 0)]);
     assert_eq!(by_index.tree, None, "no tree's match under the index");
 }
 
-/// The last block's leaving returns the next request to the tree. While
-/// the index holds a block it decides alone, and a pick is written to no
-/// tree. Once its last block left, the next decision finds the word moved,
-/// reads the table again inside its second, and is decided inside the lent
-/// token tree: it is named the worker the tree was written for, and not the
-/// worker picked under the index. The classic policy reads an index that
-/// holds no block as no index
-/// (`event_index_for`, `model_gateway/src/policies/cache_aware.rs`) and
-/// decides in its token tree (`select_worker_scanned`).
+/// An index-only pick must leave the tree's previous placement intact.
 #[test]
 fn the_last_blocks_leaving_returns_the_next_request_to_the_tree() {
     let (affinity, index, _tree) = lending_whenever();
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     let asked = tokens(1_000, 4);
-    // The tree is written for worker 1 while the index holds no block.
     assert!(bed.keyed(&asked, 0, Some(1)).is_empty());
-    // Worker 2 holds the prompt by its events: the index decides, and the
-    // pick of worker 3 is written to no tree.
     let (number, mut map) = stored(&index, 2, &hashes_of(&hashed(&asked)));
     assert_eq!(bed.keyed(&asked, 0, Some(3)), [(2, 4, 0)]);
-    // Its blocks leave, and the index holds none. The next decision, at the
-    // same instant, is the tree's.
     index.apply_cleared(number, &mut map);
     let in_tree = bed.keyed_whole(&asked, 0, None);
     assert_eq!(in_tree.holders, [(1, 0, 4)]);
     assert!(in_tree.tree.is_some(), "a tree's match");
 }
 
-/// A table handed an index that holds no block reads as a table handed
-/// none. No worker is asked for its number and the index's lookup is not
-/// made. Under a hash index the record of sent prefixes speaks for every
-/// worker of the list: a pick is written there, and the next request is
-/// named its worker.
+/// With a hash index and no event blocks, sent prefixes can name any worker on the list.
 #[test]
 fn an_index_that_holds_no_block_is_read_as_no_index() {
-    /// An index that holds no block, and counts what it is asked.
     #[derive(Default)]
     struct Empty {
         numbers: AtomicUsize,
@@ -106,7 +73,6 @@ fn an_index_that_holds_no_block_is_read_as_no_index() {
         }
     }
 
-    /// Hands the index whenever it is asked, and lends no tree.
     struct Lends(Arc<Empty>);
 
     impl CacheIndexes for Lends {
@@ -131,16 +97,11 @@ fn an_index_that_holds_no_block_is_read_as_no_index() {
     assert_eq!(empty.lookups.load(Ordering::Relaxed), 0, "no lookup made");
 }
 
-/// A decision that meets a table another decision is reading decides by
-/// the table that stands. The model's first block moves the index's word,
-/// and one decision reads the list's table again. A decision made inside
-/// that read is decided by the old table, inside the tree: the old word
-/// decides for the length of one read, and no decision waits.
+/// During the refresh, another decision uses the previous table for the duration of one read
+/// without waiting.
 #[test]
 fn a_decision_that_meets_a_table_being_read_decides_by_the_one_that_stands() {
-    /// A host that lends its index whenever it is asked, and its token
-    /// tree, and runs `met` once inside its next lending of the index:
-    /// where the decision that reads the table again asks it.
+    /// Run `met` once when the refresh asks the host for its index.
     struct Meets {
         index: Arc<ChainIndex>,
         tree: Arc<TokenTree>,
@@ -175,12 +136,8 @@ fn a_decision_that_meets_a_table_being_read_decides_by_the_one_that_stands() {
     bed.affinity
         .set_indexes(Arc::clone(&host) as Arc<dyn CacheIndexes>);
     let asked = tokens(1_000, 4);
-    // Under the index that holds no block the tree is written for worker 1.
     assert!(bed.keyed(&asked, 0, Some(1)).is_empty());
-    // The model's first block: worker 2 holds the prompt by its events.
     store(&index, 2, &hashes_of(&hashed(&asked)));
-    // The next decision reads the table again. Inside its read, where it
-    // asks the host for the index, a second decision meets the list.
     let inside = Arc::new(Mutex::new(None));
     let (list, seen, key) = (Arc::clone(&bed), Arc::clone(&inside), asked.clone());
     *host.met.lock() = Some(Box::new(move || {
@@ -194,37 +151,24 @@ fn a_decision_that_meets_a_table_being_read_decides_by_the_one_that_stands() {
     assert!(met.tree.is_some(), "inside the tree");
 }
 
-/// Under a tree index a profile that reads sent prefixes, and no stage of
-/// which reads the index's holders, is decided inside the lent token tree
-/// under a model whose index holds a block too. Its table asks for the
-/// tree beside the index: its request is named the worker the tree was
-/// written for, and not the index's holder of the same prompt. Where its
-/// host names no entry, or lends no tree, it is named nobody: the index
-/// names it nothing. A profile that reads cache events is named the
-/// index's holder alone, over each of the two hosts. The classic policy
-/// takes at most one of its three cache-aware roads for a request
-/// (`select_worker_scanned` in `model_gateway/src/policies/cache_aware.rs`).
+/// In tree mode, a sent-prefix reader with no stage reading event holders gets no fallback
+/// to the index if the host supplies no key or lends no tree.
 #[test]
 fn a_reader_of_sent_prefixes_alone_is_decided_in_the_token_tree_beside_an_index() {
     let (affinity, index, _tree) = lending_whenever();
     let asked = tokens(1_000, 4);
-    // Worker 2 holds the prompt by its events.
     store(&index, 2, &hashes_of(&hashed(&asked)));
     let alone = Bed::new(affinity, alone_sampled(4), 4);
-    // The tree is written for worker 1, beside the index.
     assert!(alone.keyed(&asked, 0, Some(1)).is_empty());
     let in_tree = alone.keyed_whole(&asked, 0, None);
     assert_eq!(in_tree.holders, [(1, 0, 4)]);
     assert!(in_tree.tree.is_some(), "a tree's match");
     assert!(alone.holders(&hashed(&asked), NOW).is_empty(), "no entry");
-    // A host that lends no tree: the index names such a profile nothing
-    // there either, though it holds the prompt for worker 2.
     let (unlent, _, held) = hosted(true);
     let held = held.expect("the host's index");
     store(&held, 2, &hashes_of(&hashed(&asked)));
     let bare = Bed::new(unlent, alone_sampled(4), 4);
     assert!(bare.holders(&hashed(&asked), NOW).is_empty(), "no tree");
-    // That host's index names worker 2 to a profile that reads cache events.
     let merged = Bed {
         pool: PoolAffinity::default(),
         spec: preset("cache_aware"),
@@ -242,28 +186,13 @@ fn a_reader_of_sent_prefixes_alone_is_decided_in_the_token_tree_beside_an_index(
     assert_eq!(by_index.tree, None, "no tree's match under the index");
 }
 
-/// A reader of its holders in a tree alone is named no warming row, beside
-/// an index that holds a block too. The index names its request nothing,
-/// and a tree's holders carry no block of the index's, which the warm-up
-/// stage tells a miss by: named a warming row, the request would be a miss
-/// to that stage whatever its tree matched. Two workers: the first was sent
-/// the prompt and holds it by its events, the second holds nothing and is
-/// thin. The warm-up stage's numbers take every miss for a warming worker
-/// and divert no hit. Named no warming row, the stages pick the first
-/// worker. A request that names no entry, or whose host lends no tree, is
-/// named nobody and no warming row either. A profile that reads cache
-/// events is named the thin worker as warming over the same list, and
-/// picks the first too: the index's holder is a hit. The classic policy
-/// calls its warm-up slice on its road of cache events alone
-/// (`select_worker_event_driven` in
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// A tree-only reader gets no warming row even without a key or lent tree. A warming row
+/// would turn every tree hit into a warm-up miss because tree holders carry no index blocks.
 #[test]
 fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
     use crate::document::spec::{AffinitySource, ScoreSpec};
 
-    // The cache-aware preset under a warm-up stage that takes every miss
-    // and diverts no hit, its prefix stage reading sent prefixes alone
-    // where `alone`.
+    // Take every miss for a warming worker and divert no hit.
     let spec = |alone: bool| {
         let stage = WarmupSliceParams {
             weight: 8.0,
@@ -284,7 +213,6 @@ fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
     let (affinity, index, _tree) = lending_whenever();
     let asked = tokens(1_000, 8);
     let hashes = hashed(&asked);
-    // Worker 0 holds the prompt by its events, and worker 1 nothing.
     store(&index, 0, &hashes_of(&hashes));
     let rows = records(&[WorkerId(1), WorkerId(2)]);
     let pool = PoolFacts {
@@ -292,8 +220,6 @@ fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
         generation: 1,
         ..PoolFacts::default()
     };
-    // The row the profile's own stages pick for the request, its entry
-    // named in the lent tree.
     let placed = |bed: &Bed| {
         let key = TokenKey::of(Cow::Borrowed(&asked[..]), 0);
         let mut scratch = Scratch::new();
@@ -317,17 +243,14 @@ fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
         pick.targets.first().expect("a target").position
     };
     let alone = Bed::new(affinity, spec(true), 2);
-    // The tree is written for worker 0, beside the index.
     assert!(alone.keyed(&asked, 0, Some(0)).is_empty());
     let in_tree = alone.keyed_whole(&asked, 0, None);
     assert_eq!(in_tree.holders, [(0, 0, 8)]);
     assert!(in_tree.warming.is_empty(), "no warming row beside a tree");
     assert_eq!(placed(&alone), 0, "the worker the tree names");
-    // No entry named: nobody holds the prompt, and nobody warms.
     let unnamed = alone.decide(&request(&hashes, 7, NOW), None);
     assert_eq!(unnamed, Some(Named::default()));
-    // Nor under a host that lends no tree, whose index holds the prompt
-    // for worker 0 the same.
+    // The index still holds worker 0's prompt even though this host lends no tree.
     let (unlent, _, held) = hosted(true);
     store(&held.expect("the host's index"), 0, &hashes_of(&hashes));
     let bare = Bed::new(unlent, spec(true), 2);
@@ -345,15 +268,8 @@ fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
     assert_eq!(placed(&events), 0, "the index's holder is a hit");
 }
 
-/// A filter or a picker that declares that it reads a request's holders
-/// from the cache events keeps the index's lookup beside a prefix stage
-/// that reads sent prefixes alone. Under a tree index a profile reads its
-/// holders in a tree alone where no stage of it reads those holders: a
-/// scorer, a filter or its picker can each turn the word. It is a word of
-/// its own: the record of sent prefixes speaks by the scorers' word,
-/// which no filter and no picker turns. So a filter its host registers
-/// is named the index's holder of a prompt. Named nobody, a filter that
-/// keeps a holder alone would refuse every worker.
+/// In tree mode a scorer, filter or picker can require event holders even beside a predictor-only
+/// prefix stage. Only scorers determine `reads_sent_alone_for`.
 #[test]
 fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sent_prefixes() {
     use crate::{
@@ -366,8 +282,7 @@ fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sen
         stages::{lifecycle::Lifecycle, registry::StageRegistry},
     };
 
-    /// A stage that declares that it reads a request's holders from the
-    /// cache events: a filter that keeps every row, and a picker.
+    /// Without the lookup, a filter that kept only holders would reject every worker.
     #[derive(Debug)]
     struct ReadsHolders;
     fn declared() -> Needs {
@@ -417,8 +332,6 @@ fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sen
     let added =
         added.and_then(|catalog| catalog.picker("picks-by-holders", || Box::new(ReadsHolders)));
     added.expect("two free names");
-    // The cache-aware preset, its prefix stage reading sent prefixes
-    // alone, turned by `change`.
     let under = |change: &dyn Fn(&mut ProfileSpec)| {
         let mut document = reading_alone(PolicySpec::preset("cache_aware").expect("the preset"));
         document.generation = 1;
@@ -426,7 +339,6 @@ fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sen
         change(profile.expect("the preset's profile"));
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
     };
-    // The scorers' word of the record, then the word of every stage.
     let words = |spec: &AppliedSpec| {
         let engine = spec.engine();
         let sent = engine.reads_sent_alone_for(MODEL, Phase::Single);
@@ -440,7 +352,6 @@ fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sen
 
     let (affinity, index, _tree) = lending_whenever();
     let asked = tokens(1_000, 4);
-    // Worker 2 holds the prompt by its events.
     store(&index, 2, &hashes_of(&hashed(&asked)));
     let bed = Bed::new(affinity, filtered, 4);
     let by_index = bed.keyed_whole(&asked, 0, None);
@@ -448,15 +359,8 @@ fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sen
     assert_eq!(by_index.tree, None, "no tree's match under the index");
 }
 
-/// Under a tree index a host that lends no tree is named no holder for a
-/// single request that is named its rows, of text or of token ids under a
-/// model whose index holds no block: such a decision reads no record.
-/// A pick of such a request writes no prefix, so the next one is named
-/// nobody too, and the model's record of sent prefixes stays empty. Among
-/// its cache-aware roads the classic policy sends such a request to a tree
-/// of its own under its tree index (`select_worker_scanned` in
-/// `model_gateway/src/policies/cache_aware.rs`): a host that wants those
-/// holders named lends its trees.
+/// In tree mode with no event blocks, these single requests with named rows bypass the record.
+/// A host must lend trees for the holders that classic tree routing finds in its own trees.
 #[test]
 fn a_host_that_lends_no_tree_is_named_no_holder_for_a_single_request() {
     let (affinity, _, _) = hosted(true);
@@ -472,10 +376,8 @@ fn a_host_that_lends_no_tree_is_named_no_holder_for_a_single_request() {
     assert_eq!(record.predictor.read().len(), 0, "nothing is written");
 }
 
-/// A profile whose stages read no affinity is named no row: its decision
-/// is handed the request as it stands, and the host is asked nothing. Under
-/// a document none of whose bindings reads affinity, its list keeps no
-/// table.
+/// The decision gets the unchanged request without querying the host. When no binding reads
+/// affinity, the list keeps no table.
 #[test]
 fn a_profile_that_reads_no_affinity_is_named_no_row() {
     let (affinity, host, _) = hosted(true);
