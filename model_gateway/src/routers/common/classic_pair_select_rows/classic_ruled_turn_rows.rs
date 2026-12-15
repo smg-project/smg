@@ -3,7 +3,7 @@
 //! drops its name, so each distinct narrowed set rotates independently. A filter that
 //! refuses nobody shares the whole list's counter with unfiltered requests.
 //!
-//! New sets start at a shared counter, so the first worker depends on the recording.
+//! New sets start at a shared counter, so replay may start a rotation on a different worker.
 //! Choose enough rounds for every share to be whole regardless of the starting worker.
 //! All 20 recordings from fresh pools and policies must agree.
 //!

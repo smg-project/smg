@@ -5,8 +5,8 @@
 //! Run requests in order. Sequences must agree across 20 runs with fresh pools and policies.
 //! Each draw also starts fresh. The bound, named and runtime sheets use sequences only.
 //! Use `power_of_two:least_requests` for a deterministic pick when one candidate has
-//! the fewest requests in flight. A uniform `random` policy exposes a bypass in these
-//! fallback rows because one pair then takes every draw.
+//! the fewest requests in flight. Use uniform `random` on the side whose policy the row
+//! tests. When a fallback bypasses it in these rows, one pair takes every draw.
 //!
 //! The pair-select sheet omits `round_robin` because new candidate sets share a starting
 //! counter. The two turn recorders test rotations separately.
