@@ -33,13 +33,13 @@ script:
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
       within_ms: 2000
-  # `b` runs a request, so the filter passes over it: the key's first
-  # request pins it to `a`, and its 8 passes fill `a` for 2 seconds.
+  # `b` runs a request, so the filter passes over it: the key's first request
+  # pins it to `a`, which its prefill and 14 passes fill for 3.5 seconds.
   - send:
       as: a-busy
       open: true
       headers: { x-session-id: talk-1 }
-      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 15, messages: [{ role: user, content: hello }] }
   # `a` runs it too. A report read before it ran would clear the send and
   # show `a` free, and let the next request through.
   - until:
@@ -61,13 +61,14 @@ script:
 
 expect:
   - answers: { of: prime, status: 200 }
-  # Held behind the 2 seconds of `a-busy`, it is placed within the engine's
-  # look for room, a second. Placed on `b`, it would wait out its 8 seconds.
+  # Held, it waits out what is left of the 3.5 seconds of `a-busy`: 1.5 at
+  # the least, since it was sent within 2. It is then placed within a second,
+  # the engine's look for room. Placed on `b`, it would wait out its 8 seconds.
   - answers:
       of: held
       status: 200
       worker: { a: 1 }
-      took_ms: { min: 1000, max: 5000 }
+      took_ms: { min: 1000, max: 6000 }
   # Round-robin alone would split these between the two idle workers.
   - answers: { of: after, status: 200, worker: { a: 2 } }
   - metric:
