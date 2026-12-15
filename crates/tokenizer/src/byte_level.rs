@@ -861,6 +861,11 @@ pub(crate) struct ByteLevelIncremental {
     fed: usize,
     /// Whether this stream's invalid bytes were reported already.
     reported: bool,
+    /// `fed` count recorded when `seed` left bytes withheld (`0` when none).
+    /// Because every `step` / `step_into` advances `fed`, `finish_into` sees
+    /// `self.fed == self.seed_fed` iff no token was stepped after `seed`,
+    /// without touching any step fast or withheld path.
+    seed_fed: usize,
 }
 
 impl ByteLevelIncremental {
@@ -877,6 +882,7 @@ impl ByteLevelIncremental {
             unknown,
             fed: 0,
             reported: false,
+            seed_fed: 0,
         }
     }
 
@@ -1106,6 +1112,10 @@ impl IncrementalDecoder for ByteLevelIncremental {
         if self.pending.bytes.is_empty() {
             return Ok(false);
         }
+        if self.fed == self.seed_fed {
+            self.reset();
+            return Ok(false);
+        }
         // Keep complete text and invalid bytes, but not the start of a
         // character for which the stream supplied no remaining bytes.
         let end = cut_start(&self.pending.bytes);
@@ -1120,6 +1130,26 @@ impl IncrementalDecoder for ByteLevelIncremental {
         self.fast_limit = active_limit(self.skip_special_tokens);
         self.fed = 0;
         self.reported = false;
+        self.seed_fed = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut discard = String::new();
+        for &id in ids {
+            discard.clear();
+            self.step_into(id, &mut discard)?;
+        }
+        self.seed_fed = if self.pending.bytes.is_empty() {
+            0
+        } else {
+            self.fed
+        };
+        Ok(())
     }
 }
 

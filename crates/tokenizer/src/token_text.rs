@@ -459,6 +459,9 @@ pub(crate) struct MetaspaceStream {
     fast_limit: u8,
     seen_kept: bool,
     skip_special_tokens: bool,
+    /// Whether `pending` holds text left solely by `seed` with no token
+    /// stepped since, so an immediate `finish_into` releases nothing.
+    seed_held: bool,
 }
 
 impl MetaspaceStream {
@@ -469,6 +472,7 @@ impl MetaspaceStream {
             fast_limit: 0,
             seen_kept: false,
             skip_special_tokens,
+            seed_held: false,
         }
     }
 
@@ -476,9 +480,11 @@ impl MetaspaceStream {
     #[inline(never)]
     fn step_slow(&mut self, id: TokenIdType, out: &mut String) -> bool {
         let Some(index) = self.table.kept(id, self.skip_special_tokens) else {
+            self.seed_held = false;
             return false;
         };
         let piece = if self.seen_kept {
+            self.seed_held = false;
             self.table.later_text(self.table.later[index])
         } else {
             self.seen_kept = true;
@@ -526,7 +532,7 @@ impl IncrementalDecoder for MetaspaceStream {
     }
 
     fn finish_into(&mut self, out: &mut String) -> Result<bool> {
-        let had = !self.pending.is_empty();
+        let had = !self.pending.is_empty() && !self.seed_held;
         if had {
             out.push_str(&self.pending);
         }
@@ -538,6 +544,7 @@ impl IncrementalDecoder for MetaspaceStream {
         self.pending.clear();
         self.seen_kept = false;
         self.fast_limit = 0;
+        self.seed_held = false;
     }
 
     /// Initializes the stream after `ids` of prompt context, matching the
@@ -575,6 +582,7 @@ impl IncrementalDecoder for MetaspaceStream {
         } else {
             active_limit(self.skip_special_tokens)
         };
+        self.seed_held = !self.pending.is_empty();
         Ok(())
     }
 }
