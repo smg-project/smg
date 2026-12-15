@@ -496,7 +496,9 @@ fn whole_char(bytes: &[u8]) -> Option<(u32, usize)> {
     (cp >= least && !(0xD800..0xE000).contains(&cp) && cp <= 0x10_FFFF).then_some((cp, len))
 }
 
-/// The code point of the character of `len` bytes at `bytes` (valid UTF-8).
+/// The code point the `len` bytes at `bytes` spell: a lead byte of that
+/// length and its continuation bytes, its range unchecked ([`whole_char`]
+/// refuses an overlong form, a surrogate or a value past U+10FFFF after).
 #[inline(always)]
 pub(super) fn code_point(bytes: &[u8], len: usize) -> u32 {
     let b0 = u32::from(bytes[0]);
