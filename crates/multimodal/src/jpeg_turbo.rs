@@ -980,10 +980,9 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
     //   after a warning in the same call keeps it, and leaves by a long jump
     //   before the write reaches the end of the frame, so the sentinel
     //   written into the last row before the call stays there.
-    // - A grayscale frame that `levels_pay` admits is first decompressed to
-    //   `TJPF_GRAY` (one byte a pixel; a frame it turns away takes only the
-    //   `TJPF_RGB` call above) into the same buffer, sized for RGB as above
-    //   (`channels` is
+    // - A grayscale frame that `levels_pay` admits (any other takes only the
+    //   `TJPF_RGB` call above) is first decompressed to `TJPF_GRAY` (one byte a
+    //   pixel) into the same buffer, sized for RGB as above (`channels` is
     //   3), at `buf.as_mut_ptr() + 2*w*h` with `pitch = w`: row `r` of the
     //   `h` rows is written at `2*w*h + r*w`, `w` bytes, so the decoder
     //   writes at most `w*h` bytes, ending at `3*w*h`, the buffer's length.
@@ -1086,10 +1085,9 @@ fn decode_with(tj: &TurboJpeg, bytes: &[u8], held: usize) -> Option<DynamicImage
         // The levels of a gray frame that `levels_pay` admits go to the
         // buffer's last third, from which `spread_levels` writes the pixels
         // (any other gray frame takes the RGB call below). Their last row
-        // carries the
-        // sentinel into the call, and a warned frame of levels is kept by the
-        // RGB call's rule below; one whose last row still reads as the
-        // sentinel takes that call.
+        // carries the sentinel into the call, and a warned frame of levels is
+        // kept by the RGB call's rule below; one whose last row still reads as
+        // the sentinel takes that call.
         if gray && levels_pay(w, h) {
             let last_levels = nbytes - wu;
             write_levels_sentinel(&mut buf[last_levels..]);
@@ -2716,7 +2714,9 @@ mod gray_tests {
     /// with no second call; a gray decode that fails with no warning is
     /// refused after that one call, as the RGB call refuses it; every other
     /// frame asks for RGB (or CMYK) alone. A gray header the library warned
-    /// about is `a_warned_gray_header_goes_to_the_rgb_call_at_once`'s.
+    /// about is `a_warned_gray_header_goes_to_the_rgb_call_at_once`'s, and a
+    /// gray frame `levels_pay` turns away is
+    /// `either_side_of_the_border_takes_its_road_with_the_rgb_roads_pixels`'s.
     #[test]
     fn a_gray_jpeg_asks_for_its_levels_and_every_other_frame_for_rgb() {
         if !turbojpeg_or_skip("the gray road's calls test") {
