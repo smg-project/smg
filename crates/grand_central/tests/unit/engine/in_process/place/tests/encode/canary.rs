@@ -194,7 +194,7 @@ fn a_canary_by_tenants_takes_the_encode_requests_of_its_tenants() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Image decoding books decode with prefill even if the caller asks to decide decode again.
+/// A decode that must take images is booked with prefill even when `decode_again` is set.
 #[test]
 fn an_encode_request_of_one_decision_is_its_canarys_on_both_sides() {
     let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());
