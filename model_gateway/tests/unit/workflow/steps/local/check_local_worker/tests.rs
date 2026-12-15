@@ -376,6 +376,52 @@ fn the_table_the_cards_mark_is_the_models_at_registration() {
     );
 }
 
+/// Workers of one model whose cards mark different tables are warned about, in either
+/// registration order, and the registration says the table requests read: the first mark among
+/// the registered workers. A worker replaced at its address leaves the walk.
+#[test]
+fn cards_of_one_model_that_mark_different_tables_are_warned_and_the_first_mark_is_said() {
+    use crate::observability::logging::test_support::every_line;
+    let flags = Names {
+        table: None,
+        tool: None,
+        reasoning: None,
+    };
+    let mut gpt_oss = ModelCard::new("served").with_hf_model_type("gpt_oss");
+    gpt_oss.tool_parser = Some("json".to_string());
+    let mut v41 = ModelCard::new("served").with_hf_model_type("deepseek_v41");
+    v41.tool_parser = Some("json".to_string());
+    for (first, then, read, own) in [
+        (&gpt_oss, &v41, "gpt_oss", "deepseek_v4.1"),
+        (&v41, &gpt_oss, "deepseek_v4.1", "gpt_oss"),
+    ] {
+        let logs = every_line();
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::new("grpc://a:1")
+                    .model(first.clone())
+                    .build(),
+            ))
+            .expect("register");
+        warn_on_conflicting_parser_overrides(then, "grpc://b:1", &registry);
+        assert!(logs.contain("mark different tables"), "{read}");
+        let said =
+            mark_reads_over_the_names(then, "grpc://b:1", ConnectionMode::Grpc, &flags, &registry)
+                .expect("the later worker's label is said");
+        assert!(said.contains(&format!("the table '{read}'")), "{said}");
+
+        // The same card replacing the registered worker at its address reads with its own mark.
+        let replaced =
+            mark_reads_over_the_names(then, "grpc://a:1", ConnectionMode::Grpc, &flags, &registry)
+                .expect("the replacement's label is said");
+        assert!(
+            replaced.contains(&format!("the table '{own}'")),
+            "{replaced}"
+        );
+    }
+}
+
 /// The table a worker's registration resolves is published by the registration step, once the
 /// worker is in the registry: a gRPC worker of a model the registry
 /// knows resolves the registry's table in the check step, a registration the registration

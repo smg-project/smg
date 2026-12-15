@@ -94,7 +94,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         }
         if let Some(message) = mark_reads_over_the_names(
             &model_card,
-            &config.url,
+            first.metadata().base_url(),
             *connection_mode,
             &flags,
             &app_context.worker_registry,
@@ -188,12 +188,16 @@ fn warn_about_media_processing(workers: &[Arc<dyn Worker>], registry: &WorkerReg
 /// Warn when a new worker's parser overrides disagree with an already
 /// registered worker serving the same model. Resolution stays deterministic
 /// (lexicographically smallest name wins), but only one format parses
-/// correctly — operators should see the conflict at deploy time.
+/// correctly — operators should see the conflict at deploy time. The same
+/// holds where the two cards mark different tables (`table_for_card`): every
+/// gRPC or ZMQ request of the model reads with the first mark among its
+/// workers in the registry's order.
 pub(super) fn warn_on_conflicting_parser_overrides(
     card: &ModelCard,
     worker_url: &str,
     registry: &WorkerRegistry,
 ) {
+    let mark = card_mark(card);
     for existing in registry.get_by_model(&card.id).iter() {
         // The worker itself (every rank of it), replaced at its address: its
         // old card is still registered while the new one is checked. The
@@ -204,6 +208,21 @@ pub(super) fn warn_on_conflicting_parser_overrides(
         let Some(existing_card) = existing.metadata().spec.models.find(&card.id) else {
             continue;
         };
+        if let (Some(new), Some(existing_mark)) = (mark, card_mark(existing_card)) {
+            if new != existing_mark {
+                warn!(
+                    model = %card.id,
+                    new_worker = %Endpoint::redacted_str(worker_url),
+                    existing_worker = existing.redacted_url(),
+                    new = new.name(),
+                    existing = existing_mark.name(),
+                    "Workers for one model have cards that mark different tables; every gRPC \
+                     or ZMQ request of the model reads with the first mark among its workers \
+                     in the registry's order, where a re-registered or updated worker moves \
+                     last"
+                );
+            }
+        }
         for (kind, new_name, existing_name) in [
             ("tool_parser", &card.tool_parser, &existing_card.tool_parser),
             (
@@ -253,14 +272,15 @@ pub(super) fn validate_parser_overrides(card: &ModelCard, worker_url: &str) -> R
     })
 }
 
+/// The table the facts of `card` mark (`symphony::formats::table_for_card`).
+fn card_mark(card: &ModelCard) -> Option<symphony::formats::Table> {
+    symphony::formats::table_for_card(&card.architectures, card.hf_model_type.as_deref(), &card.id)
+}
+
 /// The overrides creation resolved from the worker's card and labels.
 fn card_names(card: &ModelCard) -> Names {
     Names {
-        table: symphony::formats::table_for_card(
-            &card.architectures,
-            card.hf_model_type.as_deref(),
-            &card.id,
-        ),
+        table: card_mark(card),
         tool: card.tool_parser.clone(),
         reasoning: card.reasoning_parser.clone(),
     }
@@ -325,12 +345,15 @@ fn registry_reads_over_the_flags(
 /// registration says so: `Some(message)` naming the model, the table and each name not asked, the
 /// worker's own at every worker that carries them and, at the registration that brings the
 /// model's first mark, the names its registered workers carry and the gateway's flags, which
-/// every model shares. The model's mark is the walk's: the card in hand or the card of a
-/// registered worker of the model (`ParserResolver::card_names_among`). `None` for a model no
-/// card marks, names that select the marked table, no name at all, an HTTP worker.
+/// every model shares. The model's mark is the walk's (`ParserResolver::card_names_among`): the
+/// first a registered worker's card marks, in the registry's order, else the card in hand's,
+/// which the registry appends after them (the worker it replaces at `base`, its normalized
+/// address, is left out). `None`
+/// for a model no card marks, names that select the marked table, no name at all, an HTTP
+/// worker.
 fn mark_reads_over_the_names(
     card: &ModelCard,
-    worker_url: &str,
+    base: &str,
     connection_mode: ConnectionMode,
     flags: &Names,
     registry: &WorkerRegistry,
@@ -339,11 +362,16 @@ fn mark_reads_over_the_names(
         return None;
     }
     let labels = card_names(card);
-    // The model's mark is the walk's: the card in hand, or the card of a registered worker of
-    // the model, whose names the walk offers too.
-    let registered = registry.get_by_model(&card.id);
+    // The model's mark is the walk's: a registered worker's card first, whose names the walk
+    // offers too, then the card in hand. The worker replaced at its address leaves the walk.
+    let registered: Vec<_> = registry
+        .get_by_model(&card.id)
+        .iter()
+        .filter(|worker| worker.base_url() != base)
+        .cloned()
+        .collect();
     let kept = ParserResolver::card_names_among(&registered, &card.id);
-    let table = labels.table.or(kept.table)?;
+    let table = kept.table.or(labels.table)?;
     let set = |names: &Names, tool: &str, reasoning: &str| {
         [
             (tool, names.tool.as_deref()),
@@ -385,7 +413,7 @@ fn mark_reads_over_the_names(
          of every parser name; not asked for it: {}",
         table.name(),
         card.id,
-        Endpoint::redacted_str(worker_url),
+        Endpoint::redacted_str(base),
         not_asked.join(", "),
     ))
 }

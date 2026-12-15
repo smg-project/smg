@@ -211,14 +211,14 @@ impl Marks {
         id_part: None,
     };
 
-    /// Whether one of `architectures`, the `model_type` or a part of `id` is a mark of the row.
-    fn mark<A: AsRef<str>>(&self, architectures: &[A], model_type: Option<&str>, id: &str) -> bool {
+    /// Whether one of `architectures` or the `model_type`, facts of the checkpoint's
+    /// configuration, is a mark of the row.
+    fn said_by<A: AsRef<str>>(&self, architectures: &[A], model_type: Option<&str>) -> bool {
         architectures.iter().any(|said| {
             self.architectures
                 .iter()
                 .any(|known| *known == said.as_ref())
         }) || model_type.is_some_and(|said| self.model_types.contains(&said))
-            || self.id_part.is_some_and(|part| holds(id, part))
     }
 }
 
@@ -463,18 +463,24 @@ pub fn table_for(model: &str) -> Option<Table> {
 }
 
 /// The table a model card marks: the first, in the tables' order, whose row names one of the
-/// card's `architectures` or its `model_type` as written, or a part that `id` holds in any ASCII
-/// case; `None` where no row is marked by any of the three. It reads what a server reports of a
-/// checkpoint's configuration where [`table_for`] reads a repository name, so a checkpoint served
-/// under a name no group lists is still found by what its card says. An id alone is asked with
-/// no architecture and no model type.
+/// card's `architectures` or its `model_type` as written, and failing that the first whose row
+/// names a part that `id` holds in any ASCII case; `None` where no row is marked by any of the
+/// three. A fact of the configuration thus outranks another row's part of the id, whatever the
+/// rows' order. It reads what a server reports of a checkpoint's configuration where
+/// [`table_for`] reads a repository name, so a checkpoint served under a name no group lists is
+/// still found by what its card says. An id alone is asked with no architecture and no model
+/// type.
 pub fn table_for_card<A: AsRef<str>>(
     architectures: &[A],
     model_type: Option<&str>,
     id: &str,
 ) -> Option<Table> {
     ROWS.iter()
-        .find(|row| row.marks.mark(architectures, model_type, id))
+        .find(|row| row.marks.said_by(architectures, model_type))
+        .or_else(|| {
+            ROWS.iter()
+                .find(|row| row.marks.id_part.is_some_and(|part| holds(id, part)))
+        })
         .map(|row| row.table)
 }
 
@@ -1248,6 +1254,15 @@ mod tests {
         );
         assert_eq!(
             table_for_card(&none, Some("deepseek_v41"), "served-name"),
+            Some(Table::DeepSeekV4_1)
+        );
+        // A fact of the configuration outranks another row's part of the id.
+        assert_eq!(
+            table_for_card(
+                &["DeepseekV41ForCausalLM"],
+                None,
+                "my-org/dsv41-gpt-oss-distill"
+            ),
             Some(Table::DeepSeekV4_1)
         );
     }

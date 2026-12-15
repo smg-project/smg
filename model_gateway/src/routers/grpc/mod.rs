@@ -47,7 +47,8 @@ pub use proto_wrapper::{MultimodalData, TensorBytes};
 
 /// Python and serving use Symphony's Harmony rule for checkpoint `config.json` and worker cards.
 /// It matches architecture `GptOssForCausalLM`, Hugging Face model type `gpt_oss`, or
-/// `gpt-oss` anywhere in the ID (ASCII case insensitive).
+/// `gpt-oss` anywhere in the ID (ASCII case insensitive), unless an architecture or the model
+/// type marks another table (`symphony::formats::table_for_card`).
 pub fn is_harmony_card(architectures: &[String], hf_model_type: Option<&str>, id: &str) -> bool {
     symphony::formats::table_for_card(architectures, hf_model_type, id)
         == Some(symphony::formats::Table::GptOss)
