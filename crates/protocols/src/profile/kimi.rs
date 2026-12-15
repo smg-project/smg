@@ -345,7 +345,7 @@ fn holds_a_reference(root: &Value) -> bool {
         if schema.keys().any(|key| reference(key)) {
             return true;
         }
-        dialect.push_subschemas(schema, &mut pending);
+        dialect.push_subschemas(schema, true, &mut pending);
     }
     false
 }
@@ -398,14 +398,21 @@ impl Dialect {
     }
 
     /// Pushes the schemas a schema object holds, also in ignored siblings: a
-    /// pointer can still reach a resource there.
-    fn push_subschemas<'a>(self, schema: &'a Keywords, pending: &mut Vec<&'a Value>) {
+    /// pointer can still reach a resource there. A definition applies to a
+    /// value only through a reference, so `definitions` may leave it out.
+    fn push_subschemas<'a>(
+        self,
+        schema: &'a Keywords,
+        definitions: bool,
+        pending: &mut Vec<&'a Value>,
+    ) {
         let modern = !self.ignores_ref_siblings();
         let (prefix, items) = self.array_schemas(schema);
         pending.extend(prefix.iter().chain(items));
         for (keyword, child) in schema {
             match keyword.as_str() {
                 "$defs" | "dependentSchemas" if !modern => {}
+                "$defs" | "definitions" if !definitions => {}
                 "dependencies" if self == Self::Draft2020 => {}
                 "properties" | "patternProperties" | "definitions" | "$defs"
                 | "dependentSchemas" | "dependencies" => {
@@ -551,7 +558,7 @@ impl<'a> Resources<'a> {
                     entry.and_modify(|slot| *slot = None).or_insert(Some(value));
                 }
             }
-            dialect.push_subschemas(schema, &mut pending);
+            dialect.push_subschemas(schema, true, &mut pending);
         }
         resources
     }
@@ -603,12 +610,19 @@ struct SchemaNode {
     /// these prove cycles but declare nothing.
     counts: Vec<Requirement>,
     optional: Vec<usize>,
-    /// A miss its kinds or a size cap do not settle may rule out every optional child.
+    /// A miss its kinds or `settled_miss` do not settle may rule out every optional child.
     unsettled_miss: bool,
 }
 
 /// A weight counts interchangeable positions without expanding a large minimum.
 type Requirement = (u64, Vec<(usize, u64)>);
+
+enum Miss<'a> {
+    /// The container holds more entries than this.
+    Above(u64),
+    /// The object holds this property, and its value misses the schema.
+    Property(&'a str, &'a Value),
+}
 
 enum LiteralCheck<'a> {
     Apply(&'a Value, Literal),
@@ -876,18 +890,20 @@ impl<'a> SchemaGraph<'a> {
             return Ok(());
         };
         let mut minimum = u64::from(next.nonempty & named != 0);
+        let mut missed_properties = Vec::new();
         for &schema in &next.excluded {
             let kinds = self.named_bounds(schema)?.kinds;
             if kinds.possible & named & !kinds.guaranteed == 0 {
                 continue;
             }
-            match self.size_cap(schema, named)? {
-                Some(cap) => minimum = minimum.max(cap.saturating_add(1)),
+            match self.settled_miss(schema, named)? {
+                Some(Miss::Above(cap)) => minimum = minimum.max(cap.saturating_add(1)),
+                Some(Miss::Property(name, missed)) => missed_properties.push((name, missed)),
                 None => self.nodes[index].unsettled_miss = true,
             }
         }
         match named {
-            OBJECT => self.properties(index, &parts, minimum)?,
+            OBJECT => self.properties(index, &parts, minimum, &missed_properties)?,
             ARRAY => self.array(index, &parts, minimum)?,
             _ => {}
         }
@@ -897,22 +913,31 @@ impl<'a> SchemaGraph<'a> {
         Ok(())
     }
 
-    /// The size limit a schema asks of a container of this kind, when the limit is all it asks.
-    fn size_cap(&mut self, schema: &'a Value, kind: Kinds) -> WalkResult<Option<u64>> {
-        let key = match kind {
-            OBJECT => "maxProperties",
-            ARRAY => "maxItems",
-            _ => return Ok(None),
-        };
-        let Value::Object(keywords) = self.resolved(schema)? else {
+    /// What missing a schema asks of a container of this kind, when the
+    /// schema asks only for a size cap or of one named property.
+    fn settled_miss(&mut self, schema: &'a Value, kind: Kinds) -> WalkResult<Option<Miss<'a>>> {
+        let target = self.resolved(schema)?;
+        let (_, Some(keywords)) = self.reference_and_keywords(target)? else {
             return Ok(None);
         };
         self.spend(keywords.len())?;
-        let only_cap = keywords
-            .keys()
-            .all(|word| word == key || word == "type" || annotation(word));
-        let cap = limit(keywords, key, u64::MAX);
-        Ok((only_cap && cap < u64::MAX).then_some(cap))
+        let mut asked = keywords
+            .iter()
+            .filter(|&(word, _)| word != "type" && !annotation(word));
+        let (Some((word, value)), None) = (asked.next(), asked.next()) else {
+            return Ok(None);
+        };
+        Ok(match (kind, word.as_str(), value) {
+            (OBJECT, "maxProperties", _) | (ARRAY, "maxItems", _) => {
+                let cap = limit(keywords, word, u64::MAX);
+                (cap < u64::MAX).then_some(Miss::Above(cap))
+            }
+            (OBJECT, "properties", Value::Object(properties)) if properties.len() == 1 => {
+                let first = properties.iter().next();
+                first.map(|(name, missed)| Miss::Property(name.as_str(), missed))
+            }
+            _ => None,
+        })
     }
 
     /// A list the value already meets asks nothing more, and one with no branch
@@ -1411,8 +1436,21 @@ impl<'a> SchemaGraph<'a> {
         Ok(())
     }
 
-    fn properties(&mut self, owner: usize, parts: &[&'a Keywords], minimum: u64) -> WalkResult {
-        let mut object = self.object_fields(parts, IndexSet::new())?;
+    fn properties(
+        &mut self,
+        owner: usize,
+        parts: &[&'a Keywords],
+        minimum: u64,
+        missed: &[(&'a str, &'a Value)],
+    ) -> WalkResult {
+        let mut misses: IndexMap<usize, Vec<&'a Value>> = IndexMap::new();
+        for &(name, schema) in missed {
+            misses
+                .entry(self.property_id(name))
+                .or_default()
+                .push(schema);
+        }
+        let mut object = self.object_fields(parts, misses.keys().copied().collect())?;
         object.minimum = object.minimum.max(minimum);
         let (fields, rules) = (&mut object.fields, &object.rules);
         if object.maximum < object.minimum.max(object.required.len() as u64) {
@@ -1432,12 +1470,17 @@ impl<'a> SchemaGraph<'a> {
         for &id in required {
             let name = Property::Named(id);
             let mut schemas = fields.swap_remove(&name).unwrap_or_default();
-            if schemas.is_empty() && !has_patterns && std::mem::replace(&mut read_default, true) {
+            let excluded = misses.swap_remove(&id).unwrap_or_default();
+            if schemas.is_empty()
+                && excluded.is_empty()
+                && !has_patterns
+                && std::mem::replace(&mut read_default, true)
+            {
                 continue;
             }
             self.apply_rules(&name, &mut schemas, rules)?;
-            if !schemas.is_empty() {
-                let child = self.id(&schemas, ANY, &[])?;
+            if !schemas.is_empty() || !excluded.is_empty() {
+                let child = self.id(&schemas, ANY, &excluded)?;
                 self.nodes[owner].needs.push(child);
             }
         }
@@ -1560,7 +1603,8 @@ impl<'a> SchemaGraph<'a> {
                     Some(child) => child,
                     None => self.id(&schemas, ANY, &[])?,
                 };
-                if declared {
+                // The required names may already fill the property limit.
+                if declared && object.maximum > 0 {
                     self.nodes[owner].optional.push(child);
                 }
                 if minimum > 0 {
@@ -1602,11 +1646,31 @@ impl<'a> SchemaGraph<'a> {
                 .iter()
                 .filter(|&&name| closures[&name].contains(&id));
             if group.clone().all(|&name| name >= id) {
-                groups.push(group.count());
+                groups.push((group.count(), child));
             }
         }
-        if !self.groups_fit(&groups, minimum, object.maximum)? {
+        let sizes: Vec<_> = groups.iter().map(|&(size, _)| size).collect();
+        if !self.groups_fit(&sizes, minimum, object.maximum)? {
             choices.truncate(other_names);
+        } else if minimum > 0 && other_names == 0 {
+            // Without other names, a group no count fits without is needed.
+            let mut needed_by_size = HashMap::new();
+            for (position, &(size, child)) in groups.iter().enumerate() {
+                let needed = match needed_by_size.get(&size) {
+                    Some(&needed) => needed,
+                    None => {
+                        self.spend(sizes.len())?;
+                        let mut rest = sizes.clone();
+                        rest.remove(position);
+                        let needed = !self.groups_fit(&rest, minimum, object.maximum)?;
+                        needed_by_size.insert(size, needed);
+                        needed
+                    }
+                };
+                if needed {
+                    self.nodes[owner].needs.push(child);
+                }
+            }
         }
         if minimum > 0 {
             self.nodes[owner].alternatives.push((minimum, choices));
@@ -1694,9 +1758,11 @@ impl<'a> SchemaGraph<'a> {
 
     /// Whether schema keywords and references lead from the root back to a
     /// schema on the way. Without such a cycle every path through the schema
-    /// ends, so no value has to nest without end.
+    /// ends, so no value has to nest without end. It reads every schema that
+    /// applies before it answers, so its cost does not depend on their order.
     fn closes_a_reference_cycle(&mut self) -> WalkResult<bool> {
         let root = self.root;
+        let mut cycle = false;
         // Whether every path from a schema has ended.
         let mut ended = HashMap::from([(from_ref(root), false)]);
         let mut path = vec![(root, self.subschemas_and_targets(root)?)];
@@ -1707,7 +1773,7 @@ impl<'a> SchemaGraph<'a> {
                 continue;
             };
             match ended.entry(from_ref(child)) {
-                Entry::Occupied(entry) if !*entry.get() => return Ok(true),
+                Entry::Occupied(entry) if !*entry.get() => cycle = true,
                 Entry::Occupied(_) => {}
                 Entry::Vacant(entry) => {
                     entry.insert(false);
@@ -1716,16 +1782,16 @@ impl<'a> SchemaGraph<'a> {
                 }
             }
         }
-        Ok(false)
+        Ok(cycle)
     }
 
-    /// Every schema a value holds, also in ignored siblings, so no edge the
-    /// walk could follow is missed.
+    /// The schemas and targets below a value, also in ignored siblings, so no
+    /// edge the walk could follow is missed. A definition counts only as a target.
     fn subschemas_and_targets(&mut self, value: &'a Value) -> WalkResult<Vec<&'a Value>> {
         let (targets, _) = self.reference_and_keywords(value)?;
         let mut next: Vec<_> = targets.into_iter().flatten().collect();
         if let Value::Object(schema) = value {
-            self.dialect.push_subschemas(schema, &mut next);
+            self.dialect.push_subschemas(schema, false, &mut next);
         }
         Ok(next)
     }

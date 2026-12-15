@@ -1024,6 +1024,16 @@ fn strict_tool_names_that_require_each_other_fit_the_size_limits_together() {
             "additionalProperties": recursive, "allOf": [part]});
         assert_strict_tool_verdict(&schema, true);
     }
+    // A count only a recursive name reaches needs that name.
+    let more_pairs = json!({"a": ["b"], "b": ["a"], "c": ["d"], "d": ["c"], "e": ["f"],
+                            "f": ["e"]});
+    for (maximum, refusal) in [(3, true), (4, false)] {
+        let schema = json!({"type": "object", "minProperties": 3, "maxProperties": maximum,
+            "properties": {"a": {}, "b": {}, "c": {}, "d": {}, "e": false, "f": false,
+                           "next": recursive},
+            "dependentRequired": more_pairs, "additionalProperties": false});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
 }
 
 #[test]

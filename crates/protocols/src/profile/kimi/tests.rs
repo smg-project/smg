@@ -771,14 +771,38 @@ fn a_ruled_out_empty_container_needs_one_entry() {
     }
 }
 
+/// A missed size cap needs a larger container, and a missed property schema
+/// needs that property, with a value that misses its schema.
 #[test]
-fn a_missed_size_cap_needs_a_larger_container() {
+fn a_settled_miss_asks_more_of_a_container() {
     let lists = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
     let maps = json!({"type": "object", "required": ["x"],
                       "properties": {"x": {"$ref": "#/$defs/Loop"}}});
     let list_item = json!({"type": "array", "items": {"$ref": "#/$defs/Loop"}});
     let map_item = json!({"type": "object", "additionalProperties": {"$ref": "#/$defs/Loop"}});
+    let full_map_item = json!({"type": "object", "maxProperties": 1, "required": ["x"],
+                               "properties": {"x": {}, "y": {"$ref": "#/$defs/Loop"}},
+                               "additionalProperties": {"$ref": "#/$defs/Loop"}});
+    let boxed_item = json!({"type": "object", "properties": {"v": list_item}});
     for (item, endless_loop, missed, endless) in [
+        (
+            &boxed_item,
+            &lists,
+            json!({"type": "object", "properties": {"v": {"maxItems": 1}}}),
+            true,
+        ),
+        (
+            &boxed_item,
+            &lists,
+            json!({"type": "object", "properties": {"v": {"minItems": 1}}}),
+            false,
+        ),
+        (
+            &boxed_item,
+            &lists,
+            json!({"properties": {"v": {"maxItems": 1}, "w": {"maxItems": 1}}}),
+            false,
+        ),
         (
             &list_item,
             &lists,
@@ -786,6 +810,18 @@ fn a_missed_size_cap_needs_a_larger_container() {
             true,
         ),
         (&list_item, &lists, json!({"maxItems": 1}), true),
+        (
+            &list_item,
+            &lists,
+            json!({"$id": "urn:example:cap", "type": "object", "maxItems": 0}),
+            false,
+        ),
+        (
+            &full_map_item,
+            &maps,
+            json!({"type": "object", "maxProperties": 0}),
+            false,
+        ),
         (
             &list_item,
             &lists,
@@ -809,6 +845,30 @@ fn a_missed_size_cap_needs_a_larger_container() {
                             "contains": missed, "minContains": 0, "maxContains": 0,
                             "$defs": {"Loop": endless_loop}});
         assert_eq!(read(&schema).has_endless_schema(), endless, "{schema}");
+    }
+}
+
+/// The cycle check reads every schema that applies, in any order, and no
+/// definition a reference does not reach.
+#[test]
+fn a_reference_cycle_is_judged_alike_in_any_order_of_definitions() {
+    let root = format!("https://example.org/{}/node.json", "a".repeat(8_192));
+    let relative: Vec<_> = (0..2_049)
+        .map(|i| json!({"$ref": format!("r{i}")}))
+        .collect();
+    for (applied, verdict) in [(false, Verdict::Finite), (true, Verdict::Unchecked)] {
+        let verdicts = [true, false].map(|cycle_first| {
+            let mut all_of = relative.clone();
+            let at = if cycle_first { 0 } else { all_of.len() };
+            all_of.insert(at, json!({"$ref": "#"}));
+            let mut schema =
+                json!({"$id": root, "type": "object", "$defs": {"U": {"allOf": all_of}}});
+            if applied {
+                schema["allOf"] = json!([{"$ref": "#/$defs/U"}]);
+            }
+            judge(&schema, &mut WORK_PER_REQUEST.clone())
+        });
+        assert_eq!(verdicts, [verdict; 2], "applied: {applied}");
     }
 }
 
@@ -1065,8 +1125,8 @@ fn finite_schemas_are_served_on_the_work_they_need() {
     assert!(refused.is_empty(), "refused: {refused:?}");
 }
 
-/// A miss its kinds do not settle declares nothing optional below it, also
-/// under a property the miss keeps empty.
+/// A miss its kinds do not settle declares nothing optional below it, and a
+/// miss that keeps a needed property full needs its items.
 #[test]
 fn a_miss_its_kinds_do_not_settle_declares_nothing_below_it() {
     let boxes = |rules: &[Value]| {
@@ -1093,6 +1153,10 @@ fn a_miss_its_kinds_do_not_settle_declares_nothing_below_it() {
     );
     let kept_empty = judge(&boxes(&rules), &mut WORK_PER_REQUEST.clone());
     assert_eq!(kept_empty, Verdict::Finite);
+    rules[1] = json!({"contains": {"type": "object", "properties": {"v": {"maxItems": 1}}},
+                      "minContains": 0, "maxContains": 0});
+    let kept_full = judge(&boxes(&rules), &mut WORK_PER_REQUEST.clone());
+    assert_eq!(kept_full, Verdict::Endless);
 }
 
 /// Each finite alone, two such tools outgrow the request's work together.
