@@ -43,12 +43,18 @@ script:
       headers: { x-smg-priority: interactive }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   # The room `high` left is the top queue's: `waits` stays held until `low` ends.
+  # A grant leaves `held` before its turn is counted, so both are read, 3 s
+  # into `low`'s 6.
+  - wait: { ms: 3000 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+      within_ms: 500
   - until:
       metric:
         name: smg_policy_admission_tickets_total
         labels: { admission: gate, band: "0", end: turn }
         is: 0
-      within_ms: 1000
+      within_ms: 500
   - until:
       metric:
         name: smg_policy_admission_tickets_total
