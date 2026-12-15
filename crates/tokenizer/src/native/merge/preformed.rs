@@ -430,7 +430,13 @@ impl Preformed {
 }
 
 /// Whether `a` and `b` hold the same bytes, compared byte by byte from the
-/// end without a library call.
+/// end.
+///
+/// Not slice `==`: that is a `bcmp` call, and a call makes
+/// `merge_preformed_in` save and reload its live registers (7 to 9 of them)
+/// around every fragment it tests. On a short word that tests many fragments
+/// (one accented letter repeated nine times) the first encode takes about
+/// 40 % more instructions with the call, at identical work.
 #[inline(always)]
 fn fragment_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
