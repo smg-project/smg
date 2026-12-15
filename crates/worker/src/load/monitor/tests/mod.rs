@@ -5501,10 +5501,37 @@ async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
         poll_response(&[], 0, false),
     );
     monitor.flush_pushed();
+    // Follow the empty 0/0 retraction with another width-1 push sampled AFTER
+    // the racing sample (`t_ret0`) but BEFORE `t_ret_poll`: this assertion
+    // directly exercises the retraction barrier (fails without it).
+    let pre_retract_followup = PushedRecord {
+        age: Duration::from_millis(500),
+        dp_rank_count: Some(1),
+        ..pushed(3)
+    };
+    monitor.apply_pushed_load(
+        &w_retract,
+        0,
+        &pre_retract_followup,
+        t_ret_poll + Duration::from_millis(20),
+    );
+    monitor.flush_pushed();
     assert_eq!(
         published_report(&monitor, w_retract.url()).verified_dp_rank_count(),
         None,
-        "spliced pre-poll push must not suppress an empty 0/0 retraction barrier"
+        "pre-retraction push after empty 0/0 poll must be rejected by the retraction barrier"
+    );
+    monitor.apply_pushed_load(
+        &w_retract,
+        0,
+        &pushed(4).dp_rank_count(1),
+        t_ret_poll + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_retract.url()).verified_dp_rank_count(),
+        Some(1),
+        "fresh post-retraction push recovers verification"
     );
 
     // 3. Verified 2/2 poll at t1 followed by partial attested 1/4 poll at t2:
@@ -5663,4 +5690,157 @@ async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
         );
         assert_eq!(file.report.verified_dp_rank_count(), None);
     }
+
+    // 8. Poll-laid rows preserve per-rank `last_pushed_at` so a delayed older
+    // push after a floor-keeping zero-capacity 1/1 poll cannot drop floor 2.
+    let w_ooo = grpc_worker("grpc://poll-keeps-last-pushed:9000", None);
+    registry.register(Arc::clone(&w_ooo)).unwrap();
+    let t_ooo = Instant::now();
+    monitor.apply_pushed_load(&w_ooo, 0, &pushed(1).dp_rank_count(2), t_ooo);
+    monitor.flush_pushed();
+    monitor.apply_polled_load(
+        w_ooo.url(),
+        &poll_response(&[(0, 0)], 1, false),
+        t_ooo + Duration::from_secs(1),
+    );
+    let delayed_narrow = PushedRecord {
+        age: Duration::from_secs(2),
+        dp_rank_count: Some(1),
+        ..pushed(2)
+    };
+    monitor.apply_pushed_load(&w_ooo, 0, &delayed_narrow, t_ooo + Duration::from_secs(1));
+    monitor.flush_pushed();
+    let ooo_rep = published_report(&monitor, w_ooo.url());
+    assert_eq!(ooo_rep.dp_rank_count, 2);
+    assert_eq!(
+        ooo_rep.verified_dp_rank_count(),
+        None,
+        "delayed older push after floor-keeping poll must not certify narrower width"
+    );
+
+    // 9. Newer partial attestation `[0]/2` after `[0]/4` advances `floor_at`
+    // so a width-1 push sampled between them cannot supersede `[0]/2`.
+    let w_p2 = grpc_worker("grpc://partial-4-then-2:9000", None);
+    registry.register(Arc::clone(&w_p2)).unwrap();
+    let tp1 = Instant::now();
+    monitor.apply_polled_load(w_p2.url(), &poll_response(&[(0, 1000)], 4, false), tp1);
+    let tp2 = tp1 + PUSHED_ONE_WAY_MARGIN * 6;
+    monitor.apply_polled_load(w_p2.url(), &poll_response(&[(0, 1000)], 2, false), tp2);
+    let mid_p2 = PushedRecord {
+        age: PUSHED_ONE_WAY_MARGIN * 2,
+        dp_rank_count: Some(1),
+        ..pushed(1)
+    };
+    monitor.apply_pushed_load(&w_p2, 0, &mid_p2, tp2);
+    monitor.flush_pushed();
+    let p2_rep = published_report(&monitor, w_p2.url());
+    assert_eq!(p2_rep.dp_rank_count, 4);
+    assert_eq!(
+        p2_rep.verified_dp_rank_count(),
+        None,
+        "delayed push between [0]/4 and [0]/2 must not supersede newer [0]/2 attestation"
+    );
+
+    // 10. Contradictory profiled `[0, 1]/1` poll after verified 4/4 must keep
+    // width floor 4 so a subsequent zero-capacity 2/2 poll stays unverified.
+    let w_contra = grpc_worker("grpc://contradictory-2of1:9000", None);
+    registry.register(Arc::clone(&w_contra)).unwrap();
+    let tc0 = Instant::now();
+    monitor.apply_pushed_load(&w_contra, 0, &pushed(1).dp_rank_count(4), tc0);
+    monitor.flush_pushed();
+    monitor.apply_polled_load(
+        w_contra.url(),
+        &poll_response(&[(0, 1000), (1, 1000), (2, 1000), (3, 1000)], 4, false),
+        tc0 + Duration::from_secs(1),
+    );
+    monitor.apply_polled_load(
+        w_contra.url(),
+        &poll_response(&[(0, 1000), (1, 1000)], 1, false),
+        tc0 + Duration::from_secs(2),
+    );
+    polled_at(
+        &monitor,
+        &w_contra,
+        tc0 + Duration::from_secs(3),
+        poll_response(&[(0, 0), (1, 0)], 2, false),
+    );
+    let contra_rep = published_report(&monitor, w_contra.url());
+    assert_eq!(contra_rep.dp_rank_count, 4);
+    assert_eq!(
+        contra_rep.verified_dp_rank_count(),
+        None,
+        "contradictory [0, 1]/1 poll must not erase verified width-4 floor"
+    );
+
+    // 11. Stale `Some(0)` placeholder within 20 ms after a 0/0 retraction
+    // remains `RowWidth::Placeholder` (`1/2`, `!lists_every_rank()`).
+    let w_stale_ph = grpc_worker("grpc://stale-placeholder-retract:9000", None);
+    registry.register(Arc::clone(&w_stale_ph)).unwrap();
+    let ts0 = Instant::now();
+    monitor.apply_pushed_load(&w_stale_ph, 0, &pushed(1).dp_rank_count(1), ts0);
+    monitor.flush_pushed();
+    let ts_ret = ts0 + Duration::from_secs(1);
+    monitor.apply_polled_load(w_stale_ph.url(), &poll_response(&[], 0, false), ts_ret);
+    // Received 10 ms after retraction -> sampled 10 ms before `ts_ret` (stale).
+    monitor.apply_pushed_load(
+        &w_stale_ph,
+        0,
+        &pushed(2).dp_rank_count(0),
+        ts_ret + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    let stale_ph_rep = published_report(&monitor, w_stale_ph.url());
+    assert_eq!(stale_ph_rep.loads.len(), 1);
+    assert_eq!(stale_ph_rep.dp_rank_count, 2);
+    assert!(
+        !stale_ph_rep.lists_every_rank(),
+        "stale Some(0) placeholder must stay partial (1/2) rather than 1/1"
+    );
+    assert_eq!(stale_ph_rep.verified_dp_rank_count(), None);
+
+    // 12. Legacy push racing a profiled 1/1 shrink after verified 2/2 must
+    // retire its pre-poll inherited floor so scale-down verifies cleanly,
+    // while a post-poll explicit Some(2) + legacy push still blocks shrink.
+    let w_shrink = grpc_worker("grpc://legacy-racing-shrink:9000", None);
+    registry.register(Arc::clone(&w_shrink)).unwrap();
+    let tsh0 = Instant::now();
+    monitor.apply_pushed_load(&w_shrink, 0, &pushed(1), tsh0);
+    monitor.flush_pushed();
+    monitor.apply_polled_load(
+        w_shrink.url(),
+        &poll_response(&[(0, 1000), (1, 1000)], 2, false),
+        tsh0 + Duration::from_secs(1),
+    );
+    // Legacy rank-0 push racing the profiled 1/1 poll inherits Unknown(2).
+    let t_shrink_poll = tsh0 + Duration::from_secs(2);
+    monitor.apply_pushed_load(
+        &w_shrink,
+        0,
+        &pushed(2),
+        t_shrink_poll + Duration::from_millis(10),
+    );
+    polled_at(
+        &monitor,
+        &w_shrink,
+        t_shrink_poll,
+        poll_response(&[(0, 1000)], 1, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w_shrink.url()).verified_dp_rank_count(),
+        Some(1),
+        "profiled 1/1 poll must retire pre-poll inherited floor on racing legacy push"
+    );
+    // Subsequent legacy pushes stay verified 1/1.
+    monitor.apply_pushed_load(
+        &w_shrink,
+        0,
+        &pushed(3),
+        t_shrink_poll + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w_shrink.url()).verified_dp_rank_count(),
+        Some(1),
+        "subsequent legacy pushes must remain verified 1/1 after authoritative shrink"
+    );
 }
