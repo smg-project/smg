@@ -7,12 +7,12 @@
 //! name, so `GET /admin/ops/{worker}` reports what the fan-out reached.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs, io,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 
 use crate::{
     config::Role,
-    engine::{Engine, RECORD_CAPACITY},
+    engine::{Engine, EngineParams, RECORD_CAPACITY},
+    overrides::{for_port, fresh_for_port, WorkerOverrides},
 };
 
 /// The options of a profiling run, as the gateway sends them: the JSON body
@@ -54,6 +55,54 @@ pub(crate) enum Media {
     Image,
     Video,
     Audio,
+}
+
+/// A call for the worker's data that a worker counts (`calls` in its admin
+/// answer), whether it answers the call or refuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Call {
+    GetLoads,
+    GetTokenizer,
+    GetModelInfo,
+    GetServerInfo,
+    /// The wire's `HealthCheck`, or a `grpc.health.v1` check or watch.
+    Health,
+    /// A KV-event subscription, opened or refused.
+    SubscribeKvEvents,
+    HttpHealth,
+    HttpLoad,
+    HttpServerInfo,
+    HttpModelInfo,
+}
+
+impl Call {
+    const ALL: [Self; 10] = [
+        Self::GetLoads,
+        Self::GetTokenizer,
+        Self::GetModelInfo,
+        Self::GetServerInfo,
+        Self::Health,
+        Self::SubscribeKvEvents,
+        Self::HttpHealth,
+        Self::HttpLoad,
+        Self::HttpServerInfo,
+        Self::HttpModelInfo,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::GetLoads => "get_loads",
+            Self::GetTokenizer => "get_tokenizer",
+            Self::GetModelInfo => "get_model_info",
+            Self::GetServerInfo => "get_server_info",
+            Self::Health => "health",
+            Self::SubscribeKvEvents => "subscribe_kv_events",
+            Self::HttpHealth => "http_health",
+            Self::HttpLoad => "http_load",
+            Self::HttpServerInfo => "http_server_info",
+            Self::HttpModelInfo => "http_model_info",
+        }
+    }
 }
 
 /// A generation request as it reached a worker, before admission: one row
@@ -91,6 +140,57 @@ struct Aborts {
     request_ids: VecDeque<String>,
 }
 
+#[derive(Default)]
+struct HttpListeners {
+    current: Option<Arc<HttpConcurrency>>,
+    // The fleet still exposes the earlier engines' caches after a port is reused.
+    engines: Vec<Engine>,
+}
+
+#[derive(Default)]
+pub(crate) struct HttpConcurrency {
+    // Reset and admission must agree on both counts. The low half counts live requests.
+    counts: AtomicU64,
+}
+
+impl HttpConcurrency {
+    fn unpack(word: u64) -> (u32, u32) {
+        (word as u32, (word >> u32::BITS) as u32)
+    }
+
+    fn read(&self) -> (u32, u32) {
+        Self::unpack(self.counts.load(Ordering::Acquire))
+    }
+
+    fn update(&self, change: impl Fn(u32, u32) -> (u32, u32)) {
+        self.counts
+            .update(Ordering::Release, Ordering::Relaxed, |word| {
+                let (current, peak) = Self::unpack(word);
+                let (current, peak) = change(current, peak);
+                u64::from(current) | (u64::from(peak) << u32::BITS)
+            });
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.read().0 as usize
+    }
+
+    pub(crate) fn admit(&self) {
+        self.update(|current, peak| {
+            let next = current + 1;
+            (next, peak.max(next))
+        });
+    }
+
+    pub(crate) fn finish(&self) {
+        self.counts.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn reset_peak(&self) {
+        self.update(|current, _| (current, current));
+    }
+}
+
 /// Appends `entry`; a list that is full drops its oldest entry first.
 fn keep_latest<T>(entries: &mut VecDeque<T>, entry: T, capacity: usize) {
     if entries.len() == capacity {
@@ -107,6 +207,7 @@ fn keep_latest<T>(entries: &mut VecDeque<T>, entry: T, capacity: usize) {
 pub struct AdminOps {
     name: String,
     requests: AtomicU64,
+    http: Mutex<HttpListeners>,
     aborts: Mutex<Aborts>,
     flushes: AtomicU64,
     profiles_started: AtomicU64,
@@ -114,14 +215,52 @@ pub struct AdminOps {
     encodes: AtomicU64,
     /// The media references the encodes took, by [`Media`] in its order.
     encoded: [AtomicU64; 3],
+    /// The calls the worker received, by [`Call`] in its order.
+    calls: [AtomicU64; Call::ALL.len()],
     running: Mutex<Option<ProfileRun>>,
     last_trace: Mutex<Option<PathBuf>>,
 }
 
-static OPS: OnceLock<Mutex<Vec<Arc<AdminOps>>>> = OnceLock::new();
+#[derive(Default)]
+struct Registry {
+    workers: Vec<Arc<AdminOps>>,
+    by_name: HashMap<String, usize>,
+}
 
-fn registry() -> &'static Mutex<Vec<Arc<AdminOps>>> {
-    OPS.get_or_init(|| Mutex::new(Vec::new()))
+impl Registry {
+    fn find(&self, name: &str) -> Option<Arc<AdminOps>> {
+        self.by_name
+            .get(name)
+            .map(|&i| Arc::clone(&self.workers[i]))
+    }
+
+    fn register(&mut self, name: &str) -> Arc<AdminOps> {
+        if let Some(ops) = self.find(name) {
+            return ops;
+        }
+        let ops = Arc::new(AdminOps {
+            name: name.to_string(),
+            requests: AtomicU64::new(0),
+            http: Mutex::default(),
+            aborts: Mutex::default(),
+            flushes: AtomicU64::new(0),
+            profiles_started: AtomicU64::new(0),
+            profiles_stopped: AtomicU64::new(0),
+            encodes: AtomicU64::new(0),
+            encoded: Default::default(),
+            calls: Default::default(),
+            running: Mutex::new(None),
+            last_trace: Mutex::new(None),
+        });
+        self.by_name.insert(name.to_string(), self.workers.len());
+        self.workers.push(Arc::clone(&ops));
+        ops
+    }
+}
+
+fn registry() -> MutexGuard<'static, Registry> {
+    static OPS: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
+    OPS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn since_epoch() -> Duration {
@@ -132,48 +271,70 @@ fn since_epoch() -> Duration {
 
 impl AdminOps {
     /// The operations of the worker called `name`, registered in the process
-    /// (a worker restarted under the same name keeps its counts).
+    /// (a worker restarted under the same name keeps its cumulative counts).
     pub fn register(name: &str) -> Arc<Self> {
-        let mut all = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(ops) = all.iter().find(|ops| ops.name == name) {
-            return Arc::clone(ops);
-        }
-        let ops = Arc::new(Self {
-            name: name.to_string(),
-            requests: AtomicU64::new(0),
-            aborts: Mutex::default(),
-            flushes: AtomicU64::new(0),
-            profiles_started: AtomicU64::new(0),
-            profiles_stopped: AtomicU64::new(0),
-            encodes: AtomicU64::new(0),
-            encoded: Default::default(),
-            running: Mutex::new(None),
-            last_trace: Mutex::new(None),
-        });
-        all.push(Arc::clone(&ops));
-        ops
+        registry().register(name)
+    }
+
+    // Only the first listener inherits a pending health override. Publish fresh counts
+    // with the name on every bind so a draining listener finishes on its own counter.
+    pub(crate) fn register_http(
+        port: u16,
+    ) -> (Arc<Self>, Arc<HttpConcurrency>, Arc<WorkerOverrides>) {
+        let name = format!("http:{port}");
+        let mut all = registry();
+        let overrides = if all.by_name.contains_key(&name)
+            || all.by_name.contains_key(&format!("grpc:{port}"))
+        {
+            fresh_for_port(port)
+        } else {
+            for_port(port)
+        };
+        let ops = all.register(&name);
+        let concurrency = ops.start_http_listener();
+        (ops, concurrency, overrides)
+    }
+
+    pub(crate) fn start_http_listener(&self) -> Arc<HttpConcurrency> {
+        let concurrency = Arc::new(HttpConcurrency::default());
+        self.listeners().current = Some(Arc::clone(&concurrency));
+        concurrency
     }
 
     /// The worker called `name`, if the process has one.
     pub fn find(name: &str) -> Option<Arc<Self>> {
-        registry()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|ops| ops.name == name)
-            .cloned()
+        registry().find(name)
     }
 
     /// Every worker of the process.
     pub fn all() -> Vec<Arc<Self>> {
-        registry()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        registry().workers.clone()
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    fn listeners(&self) -> MutexGuard<'_, HttpListeners> {
+        self.http.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn start_http_engine(&self, params: EngineParams) -> Engine {
+        let mut listeners = self.listeners();
+        let engine = Engine::spawn_named(params, self.name.clone(), true);
+        listeners.engines.push(engine.clone());
+        engine
+    }
+
+    // A replacement must not split a reset between one listener's engines and another's peak.
+    pub(crate) fn reset_http(&self) -> Option<&str> {
+        let listeners = self.listeners();
+        let concurrency = listeners.current.as_ref()?;
+        for engine in &listeners.engines {
+            engine.reset();
+        }
+        concurrency.reset_peak();
+        Some(self.name())
     }
 
     /// One generation request the worker received (`requests` in the status
@@ -275,6 +436,12 @@ impl AdminOps {
         self.encoded[media as usize].fetch_add(references, Ordering::Relaxed);
     }
 
+    /// One `call` the worker received, counted as it arrives: a call the
+    /// worker then refuses counts all the same.
+    pub(crate) fn record_call(&self, call: Call) {
+        self.calls[call as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The flush: every engine of the worker clears its cache and publishes
     /// `AllBlocksCleared` (none on a canned worker, which has no cache), at
     /// once, whatever is in flight; the message names the count.
@@ -364,9 +531,15 @@ impl AdminOps {
             .last_trace
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        json!({
+        let calls: serde_json::Map<String, Value> = Call::ALL
+            .into_iter()
+            .map(|call| {
+                let count = self.calls[call as usize].load(Ordering::Relaxed);
+                (call.name().to_string(), json!(count))
+            })
+            .collect();
+        let mut status = json!({
             "worker": self.name,
-            "requests": self.requests(),
             "aborts": *self.aborts.lock().unwrap_or_else(PoisonError::into_inner),
             "flushes": self.flushes.load(Ordering::Relaxed),
             "profiles_started": self.profiles_started.load(Ordering::Relaxed),
@@ -377,15 +550,41 @@ impl AdminOps {
                 "video": self.encoded[Media::Video as usize].load(Ordering::Relaxed),
                 "audio": self.encoded[Media::Audio as usize].load(Ordering::Relaxed),
             },
+            "calls": calls,
             "profiling": running.is_some(),
             "last_trace": last_trace.as_ref().map(|p| p.display().to_string()),
-        })
+        });
+        // Admission publishes its arrival. Read the peak first so it cannot exceed the total.
+        let counts = self
+            .listeners()
+            .current
+            .as_deref()
+            .map(HttpConcurrency::read);
+        status["requests"] = json!(self.requests());
+        if let Some((current, peak)) = counts {
+            status["in_flight"] = json!(current);
+            status["peak_in_flight"] = json!(peak);
+        }
+        status
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unused_port_keeps_its_pending_health_setting() {
+        let _grpc = AdminOps::register("grpc:18103");
+        for (port, serving) in [(18_102, false), (18_102, true), (18_103, true)] {
+            let previous = for_port(port);
+            previous.set_serving(false);
+            let (_, _, current) = AdminOps::register_http(port);
+            assert_eq!(current.serving(), serving, "port {port}");
+            assert!(Arc::ptr_eq(&current, &for_port(port)));
+            assert!(!previous.serving(), "a draining listener keeps its answer");
+        }
+    }
 
     #[test]
     fn aborts_count_every_stop_and_keep_the_newest_ids_in_order() {

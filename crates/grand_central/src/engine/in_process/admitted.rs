@@ -9,8 +9,8 @@
 //!   [`super::hold`]; one under `count-only` at the whole `share` is judged and counted here.
 //! - Under a document that states a limit of tokens, [`charge_keeping`] answers the word of the
 //!   charge, which the end of the request's lease settles ([`Admitted::settled`]). Where a limit
-//!   states the budget of an input kind, a made single request of a host's own process may owe its
-//!   charge inside its decision, by an estimate of the cached part of its body
+//!   states the budget of a part of the input, a made single request of a host's own process may
+//!   owe its charge inside its decision, by an estimate of the cached part of its body
 //!   ([`charge_looking`], [`charge_owed`]).
 //! - A list finds its model's load limits at its first ask ([`PoolMembers::load_limits`]), which
 //!   enters its workers in the pool ([`Admitted::staffed`]). A request of another model over the
@@ -40,18 +40,24 @@ use super::{
     made::{first_ask, Made},
     pair::PairLists,
     request::PlaceRequest,
-    tickets::Rooms,
+    tickets::{Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
-use crate::engine::{
-    decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
-    framework::{
-        admission::{
-            AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, DECODES, ENCODERS, FIRST,
+use crate::{
+    engine::{
+        decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
+        framework::{
+            admission::{
+                AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts, DECODES,
+                ENCODERS, FIRST,
+            },
+            limits::{self, Charged, Held, Limit, NoRoom},
+            ADMISSIONS,
         },
-        limits::{self, Charged, Held, Limit, Look, NoRoom},
+        view::{Phase, RequestFacts, WireModes},
+        HeldDecision,
     },
-    view::{Phase, RequestFacts, WireModes},
+    tracking::lease::{Said, Side},
 };
 
 /// A list's word of its model's admission ([`PoolMembers::load_limits`]): the
@@ -84,7 +90,7 @@ pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: 
 /// reads: a request with an item that its encode lists leave to its pair
 /// ([`super::encode`]). Each worker of the list is read its report of
 /// `loads`, under the model and the phase of `place`, as the lists of a
-/// request's judge are ([`held_by`]).
+/// request's judge are ([`Loaded::holding_limits`]).
 #[cold]
 #[inline(never)]
 pub(super) fn encoders_asked_over(
@@ -164,8 +170,10 @@ impl PoolMembers {
         loads: Option<&LoadSnapshot>,
         now: Instant,
     ) -> Option<(&Arc<LoadLimits>, bool)> {
-        let find = || {
-            let found = self.load_limits_found(own, (model, phase), pool, loads, now);
+        let mut reopened = false;
+        let mut find = || {
+            let (found, woke) = self.load_limits_found(own, (model, phase), pool, loads, now);
+            reopened = woke;
             // What an encode request reads off its prefills' list.
             self.keep_encoders_load_limit(&found);
             found
@@ -174,15 +182,19 @@ impl PoolMembers {
             .load_limits
             .get(pool)?
             .get_or_init(|| (model.into(), find()));
+        if reopened {
+            own.object.tickets.reported(own.document, now);
+        }
         let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
         Some((load_limits, *every))
     }
 
     /// A list's first ask of its load limits in the pool `pool` ([`Self::load_limits`]): enters the
-    /// list's workers in that pool, each read its report of `loads`, so the request that asks first
-    /// is judged over the pool it reads. Where the bindings hold their workers to labels, the
-    /// workers entered are the list's own cut for the labels. Kept out of the first ask's closure,
-    /// which cost a judge 2 or 3 instructions more (Callgrind).
+    /// list's workers in that pool, each read the newer of its report of `loads` and of the latest
+    /// publication, so the request that asks first is judged over the pool it reads. Where the
+    /// bindings hold their workers to labels, the workers entered are the list's own cut for the
+    /// labels. Kept out of the first ask's closure, which cost a judge 2 or 3 instructions more
+    /// (Callgrind).
     fn load_limits_found(
         &self,
         own: Loaded<'_, '_>,
@@ -190,17 +202,23 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
-    ) -> LoadLimitsWord {
+    ) -> (LoadLimitsWord, bool) {
         let spec = &own.document.spec;
         let engine = spec.engine();
-        let admitted = engine.admitted()?;
-        let (admission, every, labels) = engine.admission_for(model, phase)?;
-        let load_limits = admitted.load_limits(admission, model)?;
+        let Some(admitted) = engine.admitted() else {
+            return (None, false);
+        };
+        let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
+            return (None, false);
+        };
+        let Some(load_limits) = admitted.load_limits(admission, model) else {
+            return (None, false);
+        };
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
-        Some((load_limits, every))
+        let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
+        (Some((load_limits, every)), reopened)
     }
 
     /// Whether an encode request over this list, its prefills', may read
@@ -274,11 +292,9 @@ const NOT_LOAD_LIMITED: u8 = 2;
 /// An admission that keeps no booking (`count-only` at the whole `share`) has its request judged
 /// and counted here by the booking's own rule ([`hold::step`]), with nothing booked: requests that
 /// arrive together are each judged against the same room. The answer is then `None`, as for a
-/// request no admission holds ([`held_by`]). One that keeps a booking is not judged here: the
-/// answer is its load limits, for the road that books it, and so it is for a single request under
-/// load limits that read the tokens left to prefill. `late` is the request as the engine's own call
-/// made it: a request that the call asking a controller handed on with no answer is counted under
-/// no load limit that reads a report.
+/// request no admission holds ([`Loaded::holding_limits`]). A request that keeps a booking or a
+/// single request sized by tokens left to prefill returns its limits for the booking step.
+/// `late` carries the local request, including whether its controller left it unjudged.
 #[cold]
 #[inline(never)]
 pub(super) fn judge<'m, const N: usize>(
@@ -289,7 +305,7 @@ pub(super) fn judge<'m, const N: usize>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<&'m Arc<LoadLimits>> {
-    let load_limits = held_by(own, facts, pools, loads, now)?;
+    let load_limits = own.holding_limits(facts, pools, loads, now)?;
     // A single request sized by the tokens left to prefill is judged on the hold's road by its
     // estimate; a pair or an encode request so sized does not ask here. One that does (a binding
     // of another plan, an entry a deciding thread asks) is counted at its whole prompt.
@@ -325,41 +341,76 @@ const fn road<const N: usize>() -> u8 {
     }
 }
 
-/// The load limits of the admission that holds the request `facts` state, over
-/// `pools`, the lists of its plan's pools. `None` for a request no
-/// admission holds: its model's bindings name none that is on, its band
-/// is outside the admission's, or its own binding names none.
-///
-/// In line at its two callers, the judge and a pair's step under an
-/// admission that keeps a booking ([`super::hold::pair`]): the judge runs
-/// as it did with these load limits its own.
-#[inline(always)]
-pub(super) fn held_by<'m>(
-    own: Loaded<'_, '_>,
-    facts: &RequestFacts<'_>,
-    pools: &[&'m PoolMembers],
-    loads: Option<&Arc<LoadSnapshot>>,
-    now: Instant,
-) -> Option<&'m Arc<LoadLimits>> {
-    let loads = loads.map(|loads| &**loads);
-    let place = (facts.model, facts.phase);
-    // Every list is asked: a list's first ask enters its workers.
-    let mut found = None;
-    for (pool, members) in pools.iter().enumerate() {
-        let word = members.load_limits(own, place, pool, loads, now);
-        found = found.or(word);
+impl<'d> Loaded<'_, 'd> {
+    #[inline]
+    pub(super) fn holding_limits<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        pools: &[&'m PoolMembers],
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Option<&'m Arc<LoadLimits>> {
+        let (_, limits) = self.worker_limits(facts, pools, loads, now)?;
+        limits.holds(facts.priority).then_some(limits)
     }
-    let (load_limits, every) = found?;
-    if !load_limits.holds(facts.priority) {
-        return None;
+
+    #[inline]
+    pub(super) fn worker_verdicts<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        pools: &[&'m PoolMembers],
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Option<Verdicts<'m>> {
+        let spec = &self.document.spec;
+        if spec.engine().seat_flags() & ADMISSIONS == 0
+            || !pools.first()?.admits_ahead(spec, facts.model, facts.phase)
+        {
+            return None;
+        }
+        let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
+        let reserved = facts.attempt == 0 && self.reserved(limits.number());
+        let band = (!reserved).then_some(facts.priority);
+        Some(admitted.verdicts(limits, band))
     }
-    if !every {
-        // The request's own binding says whether the admission holds it.
-        let engine = own.document.spec.engine();
-        let at = engine.binding_position_of(facts, facts.phase)?;
-        engine.admitted()?.of_binding(at)?;
+
+    /// All pools join the decision's admission before the queue checks the band.
+    fn worker_limits<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        pools: &[&'m PoolMembers],
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+    ) -> Option<(&'d Arc<Admitted>, &'m Arc<LoadLimits>)> {
+        let engine = self.document.spec.engine();
+        let admitted = engine.admitted()?;
+        let loads = loads.map(|loads| &**loads);
+        let place = (facts.model, facts.phase);
+        // Every list is asked: a list's first ask enters its workers.
+        let mut found = None;
+        for (pool, members) in pools.iter().enumerate() {
+            if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
+                break;
+            }
+            let word = members.load_limits(self, place, pool, loads, now);
+            found = found.or(word);
+        }
+        let (limits, every) = found?;
+        if !every {
+            // The request's own binding says whether the admission holds it.
+            let at = engine.binding_position_of(facts, facts.phase)?;
+            admitted.of_binding(at)?;
+        }
+        if admitted.refresh(&self.clock, now) {
+            self.object.tickets.reported(self.document, now);
+        }
+        if limits.needs_unobservable_recheck()
+            && (admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed())
+        {
+            self.object.tickets.reported(self.document, now);
+        }
+        Some((admitted, limits))
     }
-    Some(load_limits)
 }
 
 /// A pair's charge and judge ahead of its first decision ([`super::pair::decided`]), under a
@@ -722,7 +773,7 @@ fn charge_at(
         }
     };
     if let Some(under) = issued {
-        return Ok(again(under == Rooms::number(own.document)));
+        return Ok(turned(under, Rooms::number(own.document), again));
     }
     let now_micros = own.clock.micros(now);
     // A limit under `count-only` that lacks says so: to the request's host,
@@ -742,6 +793,26 @@ fn charge_at(
         },
     };
     Err(limited_at(own, facts, no_room, late, at))
+}
+
+/// The word of a ticket's turn. The ticket states `under`, the number of
+/// the document whose limits charged its request, and `again` makes the
+/// word again: it gives back where that document is `in_force`, and takes
+/// alone under any other. The ticket of a put-back whose charge
+/// a good end trued up first states no document ([`TRUED_UP`]). Its turn
+/// takes the word of none: the end of the second run settles nothing, so
+/// the request is charged what the run that was trued up used, whichever
+/// of its host's two words came first.
+///
+/// The turn's first decision takes the ticket up. A later decision of
+/// that call, behind a pick it gave up, is handed no word of the ticket:
+/// it takes the word of any later decision ([`charge_at`]), and its end
+/// takes what the run used beyond the request's size.
+fn turned(under: u64, in_force: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
+    if under == TRUED_UP {
+        return Charged::NONE;
+    }
+    again(under == in_force)
 }
 
 /// What the limits' step answers a request under a document that takes
@@ -780,10 +851,10 @@ impl Owed<'_> {
 }
 
 /// [`charge_keeping`] for a made single request of a host's own process, under a document one of
-/// whose limits states the budget of an input kind
+/// whose limits states the budget of a part of the input
 /// ([`InForce::limits_estimate`](super::document::InForce::limits_estimate)). A new arrival that
 /// passes the look owes its charge inside its decision ([`Looked::Owed`]), where the cached part of
-/// its body is estimated, if its admission's limits state an input kind
+/// its body is estimated, if its admission's limits state a part of the input
 /// ([`Admitted::estimates_at`]), its body states its size and its own profile reads the workers
 /// that hold a prompt ([`Engine::profile_reads_affinity`]). Every other request is charged here as
 /// [`charge_keeping`] charges it. A request charged before owes nothing and takes the word made
@@ -791,12 +862,12 @@ impl Owed<'_> {
 ///
 /// # Invariants
 ///
-/// - The look reads the limits that enforce first ([`limits::look_ahead`]): where an amount that
-///   needs no estimate keeps the request out, it is judged here with its whole body as uncached.
-/// - A limit that awaits its first count of hosts ([`Look::Awaits`]) keeps every request out, but
-///   the request still takes its estimate: its refusal reads what it truly asks of each input kind.
+/// - [`limits::look_ahead`] can settle a refusal but cannot charge the request. A refund before
+///   [`charge_owed`] still leaves both parts subject to their limits.
 /// - A ticket's turn takes the cached part its ticket kept of the first charge
-///   ([`Tickets::turned_charged`]), and its end corrects each input budget by it.
+///   ([`Tickets::turned_charged`]) to correct the cached and uncached charges at the end. It
+///   takes that part whatever its profile reads: a spec pushed since the charge may have turned
+///   the profile to one that names no holder, and the part still stands in the cached budget.
 /// - A retry and a later ask take [`charge_keeping`]'s word, with no estimate: the first word ended
 ///   untrued ahead of it, moving its estimated part to the uncached budget ([`Admitted::untrued`]).
 ///
@@ -836,40 +907,35 @@ pub(super) fn charge_looking<'d>(
     let estimated = place.filter(|&place| admitted.estimates_at(place));
     let reads = || engine.profile_reads_affinity(facts.model, facts.phase);
     // A retry and a call's later ask owe no charge: each takes the word that [`charge_at`] makes
-    // it. A request that states no size, or whose profile names no holder, is tested for its
-    // first ask once, by [`charge_at`].
+    // it. A request with no ticket that states no size, or whose profile names no holder, is
+    // tested for its first ask once, by [`charge_at`].
     let first = || facts.attempt == 0 && first_ask(late);
-    let Some(place) = estimated.filter(|_| body_tokens != 0 && reads() && first()) else {
+    let sized = estimated.filter(|_| body_tokens != 0);
+    let tenant = facts.tenant.hash;
+    // The ticket's own turn: its request was charged when it took the
+    // ticket, which kept the part that was charged as cached. The part is
+    // read ahead of the profile's word: a spec pushed since may have turned
+    // the profile, and the part still stands in the cached budget.
+    let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
+    let turn = turn.and_then(|(place, ticket)| {
+        let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+        let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
+        Some(turned(under, Rooms::number(own.document), again).holding(cached))
+    });
+    if let Some(word) = turn {
+        return Ok(Looked::Kept(word));
+    }
+    let Some(place) = sized.filter(|_| reads() && first()) else {
         // No estimate is owed or to be had: the request is charged here,
         // as a host's own request is under any document.
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
         return word.map(Looked::Kept);
     };
-    let tenant = facts.tenant.hash;
-    let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
-    if let Some(ticket) = late.and_then(Made::ticket) {
-        // The ticket's own turn: its request was charged when it took the
-        // ticket, which kept the part that was charged as cached.
-        let issued = own.tickets.turned_charged(ticket.id, facts.model, pools);
-        if let Some((under, cached)) = issued {
-            let word = again(under == Rooms::number(own.document));
-            return Ok(Looked::Kept(word.holding(cached)));
-        }
-    }
     let now_micros = own.clock.micros(now);
-    let look = || limits::look_ahead(list, tenant, body_tokens, now_micros);
-    if enforces && look() == Look::KeptOut {
-        // An amount that needs no estimate keeps the request out: it is
-        // judged as with no estimate, and that judge counts it.
-        // A host's own request: no asker's word stands for it.
-        let told = |amount| would_refuse(requested(late), None, amount);
-        return match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
-            Ok(charged) => {
-                let word = Charged::first(list, place, charged, tenant, body_tokens);
-                Ok(Looked::Kept(word))
-            }
-            Err(no_room) => Err(limited_at(own, facts, no_room, late, at)),
-        };
+    if enforces {
+        if let Some(no_room) = limits::look_ahead(list, tenant, body_tokens, now_micros) {
+            return Err(limited_at(own, facts, no_room, late, at));
+        }
     }
     Ok(Looked::Owed(Owed {
         at,
@@ -888,8 +954,7 @@ pub(super) fn charge_looking<'d>(
 /// cached budget and the rest of the body in its uncached one ([`limits::judge_estimated`]), and
 /// every other amount as ever. It is the request's one charge, and its real test: a request that
 /// passed the look may still be refused here, where another request took the room since. The word
-/// keeps the part that was charged as cached ([`Charged::holding`]), and the request's end corrects
-/// each input budget by it.
+/// keeps the estimate ([`Charged::holding`]) to correct the cached and uncached charges at the end.
 ///
 /// # Errors
 ///
@@ -1266,7 +1331,7 @@ impl InProcess {
     ///
     /// A report may open room: each order of tickets is woken behind it,
     /// on the load limits as the report left them.
-    pub(crate) fn admitted_loads(&self, loads: &LoadSnapshot, now: Instant) {
+    pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
             admitted.reported(loads, &self.clock, now);
@@ -1275,8 +1340,8 @@ impl InProcess {
     }
 
     /// The load limits' part of the upkeep at `now`: every worker's part is
-    /// restated, so a report that grew stale and a worker that turned not
-    /// ready leave the sums, and so does a worker no standing list names.
+    /// restated, so a worker whose report grew stale, one that turned not
+    /// ready and one that no standing list names are counted no more.
     /// The limits' part follows it: each limit drops the counters that
     /// have filled again, and says once why it passed a request uncounted.
     ///
@@ -1323,8 +1388,8 @@ impl InProcess {
     /// of the document in force that a binding names has a `share` of `auto`, written or left out,
     /// in a host that says it states the count of hosts
     /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)), and the
-    /// amounts of that document stand at no count of hosts yet. Such an admission hands out
-    /// nothing of its part meanwhile.
+    /// amounts of that document stand at no count of hosts yet. The gateway can pass one
+    /// request under its auto load limits while it waits.
     ///
     /// A count that the host states ([`Self::set_hosts`]) is put in force at the engine's next
     /// upkeep, so the answer turns `false` at that pass, a second behind the first count at the
@@ -1344,6 +1409,7 @@ impl InProcess {
     /// admissions follows it pays one test.
     pub(super) fn follow_hosts(&self, document: &InForce, now: Instant) {
         if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.share_first(&self.first);
             admitted.turn(|| self.hosts.load(Acquire), &self.clock, now);
         }
     }
@@ -1352,6 +1418,51 @@ impl InProcess {
     /// while it stated none: the one row of `smg_policy_hosts`.
     pub(super) fn hosts_stated(&self) -> u32 {
         self.hosts.load(Relaxed)
+    }
+
+    /// Wakes the orders of tickets where a call of `document` owes it: a
+    /// turn ended at a pick or was given up, or a part came off a worker
+    /// that has room again, while a ticket waited. One test of the
+    /// admissions' word, in line behind each such call
+    /// ([`Admitted::takes_owed`]): under a document whose orders are owed
+    /// nothing it is all a request pays.
+    ///
+    /// [`Admitted::takes_owed`]: crate::engine::framework::admission::Admitted::takes_owed
+    #[inline(always)]
+    pub(super) fn wake_owed(&self, document: &InForce) {
+        let admitted = document.spec.engine().admitted();
+        if admitted.is_some_and(|admitted| admitted.takes_owed()) {
+            self.woken(document);
+        }
+    }
+
+    /// A release, a prefill ending before decode, or a dispatch that revises a
+    /// booking can give a worker room. Wake the next ticket in that same call.
+    #[inline(always)]
+    pub(super) fn told_in_line(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        let sends = document.spec.engine();
+        self.told_of(sends, sends, held, said);
+        let frees = match said {
+            Said::Released(..) => true,
+            Said::Completed(ended) => ended.side == Side::Prefill,
+            Said::Dispatched(..) => sends.admitted().is_some_and(|admitted| admitted.holds()),
+        };
+        if frees {
+            self.wake_owed(document);
+        }
+    }
+
+    /// The wake that [`Self::wake_owed`] owes, out of line: each order of
+    /// tickets is woken on the load limits as they stand, at the instant
+    /// of the clock that the upkeep's pass and a report's telling read.
+    /// So a ticket's wait is one length for the three: under a host whose
+    /// clock stands still, a wake behind a release reads the age that the
+    /// next pass reads.
+    #[cold]
+    #[inline(never)]
+    fn woken(&self, document: &InForce) {
+        let now = tokio::time::Instant::now().into_std();
+        self.tickets.reported(document, now);
     }
 }
 

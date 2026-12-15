@@ -412,6 +412,11 @@ impl RequestPipeline {
         self.grouped_dp_sticky
     }
 
+    fn stage_refusal(response: &Response) -> bool {
+        response.extensions().get::<ReportedRefusal>().is_some()
+            || error::is_admission_refusal(error::extract_error_code_from_response(response))
+    }
+
     /// Ingress phase: run the request-owning stages through request building.
     async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
         macro_rules! step {
@@ -427,13 +432,7 @@ impl RequestPipeline {
                         &ctx.input.model_id,
                         response,
                     );
-                    if response.extensions().get::<ReportedRefusal>().is_some()
-                        || response.status().is_client_error()
-                    {
-                        // A refusal is the gateway's answer, not a failure of
-                        // its own: a reported one has its line from the stage
-                        // that refused, any other 4xx the access log's WARN
-                        // line.
+                    if Self::stage_refusal(&response) || response.status().is_client_error() {
                         debug!(
                             "Stage {} refused the request with status {}",
                             $stage,
@@ -711,9 +710,7 @@ impl RequestPipeline {
                     Err(response) => response,
                 };
 
-                if failure.extensions().get::<ReportedRefusal>().is_some() {
-                    // The re-selection wrote this refusal's line (rate-limited,
-                    // with the pool's state), as for the first selection.
+                if Self::stage_refusal(&failure) {
                     debug!(
                         attempt,
                         status = %failure.status(),
@@ -1519,6 +1516,7 @@ impl RequestPipeline {
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
             self.run(ctx, None, None)
         };
+        let run = processor::SCORE_LAYOUT.scope(Default::default(), run);
         let result = match run.await {
             Ok(RunOutcome::Early(_)) => {
                 // Streaming not supported for responses sync mode

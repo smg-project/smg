@@ -38,7 +38,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 Then use the service:
 
-- Register workers with `RegisterWorker` on the control listener, through a gRPC client of your own: no command-line client ships.
+- Register workers with `RegisterWorker` on the control listener through a gRPC client of your own.
   The call takes a `RegisterWorkerRequest` of [the contract](../contracts/grand_central.proto): under `spec` the worker's `url`, its `wire` and `role` (a first registration states both), its `models` and its `health_policy`.
 
 - A registration's `spec.health_policy` sets its probes, and one left unset takes the controller's defaults: see [Probes](worker-rows.md#probes).
@@ -97,18 +97,12 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | Flag | Default | Effect |
 |---|---|---|
 | `--tls-cert`, `--tls-key` | none | The PEM server chain and its key, for the gRPC listeners. Give the two together. |
-| `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. |
+| `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. A standby also uses the replication CA to verify the leader. |
 
-- A client CA requires server TLS.
-  It conflicts with `--identity-as-told` on that listener.
-
-- A client CA requires a verified certificate at transport level.
-  This build has no certificate-to-principal mapping.
-
-- Calls requiring a principal use a listener configured with `--identity-as-told`.
-
+- A listener with a client CA requires mutual TLS and refuses `--identity-as-told`.
+- Only `Replicate` uses the certificate to identify the caller.
+- Other calls requiring a principal use a listener configured with `--identity-as-told`.
 - A stated subject is a visible ASCII token of at most 253 bytes without commas.
-
 - The service checks the scope before the principal.
 
 ### Leader election
@@ -119,7 +113,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | `--lease-name` | none | A named `Lease`. It needs the `kubernetes` feature. |
 | `--lease-namespace` | the client's namespace | The namespace of the named `Lease`. It needs `--lease-name`. |
 | `--advertise-address` | the gateway listener's address, unless that is a wildcard | A dialable host or host:port. A bare host uses the gateway port. |
-| `--lease-duration-ms` | 3000 | Milliseconds a follower sees a lease stand unrenewed before it takes it. |
+| `--lease-duration-ms` | 3000 | Milliseconds a follower sees a lease stand unrenewed before it takes it. One out of sync with its leader waits two renew periods more. |
 | `--lease-renew-deadline-ms` | 2000 | Milliseconds a leader serves on, counted from the start of its last renewal. Past them it fences itself. |
 | `--lease-renew-period-ms` | 1000 | Milliseconds between two renewals of the leader, and between two looks of a follower. |
 
@@ -138,7 +132,8 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 - The new run restores that gateway's leases and pins on the workers it has registered again, by the keys that the pages behind its `Hello` list (`HelloPage`).
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
 
-- A synced standby under a shared lease keeps the rows and their statuses through its leader's restart; `smg_grand_central_replication_synced` reads 1 on it.
+- A standby under a shared lease keeps the worker rows and statuses it has replicated when its leader restarts.
+  Its `smg_grand_central_replication_synced` drops to 0 once its last frame is older than the sync bound, or at once when the lease names another take.
 
 - The two shared lease types, the file and the named `Lease`, are exclusive.
 
@@ -337,22 +332,23 @@ The stock image holds neither command, so the provider cannot start there: run i
 - The key is read only when a provider is selected.
   A key flag with no provider is refused.
 
-- The controller calls every worker its discovery finds with the key: the registration's reads, the health probes and the load polls of an HTTP worker.
-  A gRPC call carries no key.
-  A worker that a `RegisterWorker` call registered is called with none.
+- The controller sends the key on registration reads, health probes and load polls for discovered HTTP workers.
+  Use an explicit `https://` URL to protect the key in transit.
 
-- A registration's first call carries the key too: its reach check of `/health`, as a gateway's registration sends it.
-  An engine whose `/health` asks for the key is registered.
+- For gRPC, only explicit `grpc://` URLs carry keys, in clear text.
+  Registration rejects keys invalid in gRPC headers.
+  Following gateways lack the discovery key, so the controller refuses keyed gRPC registrations.
+  Register these workers on a standalone gateway.
+  Workers added by `RegisterWorker` receive no key.
 
 - The key stays in the process.
   No row, log, watch, snapshot or replication frame holds it.
 
-- Start every replica with the same key.
-  A standby builds the object of each found worker's row with the key its own start gave.
-  So the replica that takes the lead calls those workers with it at once, and registers none again.
+- Start every replica with the same key for discovered workers.
+  A new leader uses its own key for existing discovered HTTP workers and gRPC workers originally discovered at explicit `grpc://` URLs.
 
 - A replica started with no key, or with another, calls found workers with what it holds, and an engine that asks for the key refuses those calls.
-  While such a replica leads, the load polls of those workers fail and no new one is registered.
+  Such a replica cannot register new workers that require the key.
 
 ### The client identity
 
@@ -421,8 +417,8 @@ The stock image holds neither command, so the provider cannot start there: run i
   It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered.
   No flag turns that probe off.
 
-- An address with no scheme is probed over HTTP/1.1 alone, beside gRPC: a gRPC server answers the HTTP/2 probe with a status of success.
-  Such a worker's row states HTTP/1.1 where it speaks HTTP.
+- At a bare address the controller probes HTTP/1.1 and gRPC.
+  It skips HTTP/2 because a gRPC server can answer that probe with a success status.
 
 - A registration's own reads of a worker follow the version its probe found.
   The object that stands for the worker's row is dialed over HTTP/1.1.
@@ -539,10 +535,12 @@ The controller asks the connector for each read of a worker whose row states the
 
 | Read | What the controller calls |
 |---|---|
-| A registration by the discovery | `dial_grpc` once, then `connect_grpc` for a runtime. On the connection: `health_answer`, `model_labels` and `server_labels`. |
-| A health probe | `health_answer`, on the connection that `connect_grpc` gave the worker's object. |
+| A registration by the discovery | `dial_grpc` once, then `connect_grpc_with` for a runtime, with the worker key. On the connection: `health_answer`, `model_labels` and `server_labels`. |
+| A health probe | `health_answer`, on the connection that `connect_grpc_with` gave the worker's object. |
 | A load read | `get_loads` on that connection at each poll, or `subscribe_load_records` where the connection serves the stream. |
 | The cache feed | `subscribe_kv_events` on that connection, for a worker whose cache events an index reads. |
+
+A host's own connector that answers `connect_grpc` alone, as the `own_client` example does, sends no worker key: `connect_grpc_with` defaults to it.
 
 - A registration that is told no runtime asks for each runtime the worker crate knows.
   The row states the first one the connector answers for as its engine kind.
@@ -583,11 +581,11 @@ The `client` feature turns on `follower` and `controller` together.
 
 - `--grand-central` takes `on` or `off`, and its default is `off`.
 
-- `--grand-central-address` takes `HOST:PORT`, and has no default.
+- `--grand-central-address` takes one `HOST:PORT` or a comma-separated list for [several replicas](run-as-a-service.md#6-run-more-than-one-controller) and has no default.
 
 - `--grand-central-ca-cert-path` takes a `PATH`, needs `--grand-central-address`, and has no default.
 
-- `--grand-central-address HOST:PORT` puts the SMG gateway under the service.
+- `--grand-central-address` puts the SMG gateway under the service.
   It needs `--grand-central on`.
   The start refuses the address together with `--worker-urls`, `--encode`, `--prefill`, `--decode`, `--service-discovery` or `--discovery-provider`.
 
@@ -620,6 +618,7 @@ The `client` feature turns on `follower` and `controller` together.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
+  It answers 503 too while a pushed spec follows the count of gateways and no count has come: 12 seconds behind a new leader's take while its session holds.
 
 - Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone.
   A request the service placed has no record there, and the 404 says so.
@@ -627,18 +626,20 @@ The `client` feature turns on `follower` and `controller` together.
 - The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states.
   The gateway's 404 ends with that name.
 
-- Its regular HTTP router asks the service for a single request's worker: typed, streamed through, a multipart transcription or a realtime session's set-up.
-  Its gRPC routes ask for a first attempt.
-  Each waits 5 ms for the answer.
-  The request's dispatch and its end are reported on the session.
+- Regular HTTP asks for a worker for typed requests, streamed requests, multipart transcriptions and realtime session setup.
+  gRPC asks on the first attempt.
+  The gateway reports dispatch and completion on the session.
 
-- An ask that states a ticket of the service waits for its answer as long as that ticket has left.
+- `--grand-central-answer-wait-ms` sets the wait for each reply in whole milliseconds from 1 to 50.
+  The default is 5 ms.
+  A service ticket extends the wait if it has more time left.
 
-- The ask states the caller's tenant under a spec that reads one, and the band under one that reads a band.
-  The tenant crosses as the fingerprint of its tenant id, never as the id's text, and a controller compares `match.tenant` by it ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
+- The gateway sends the [priority](policy-spec.md#tenants) its request asks for, before the cap.
+  The controller cuts that number by its own spec and counts the cut at the request's first decision.
+  Where the spec reads a tenant, only its fingerprint crosses for [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band).
 
-- A spec reads a tenant by `match.tenant`, a canary's `tenants`, its `tenants` table, or a rate limit `by: tenant`, the default, of an admission that is on.
-  It reads a band by `match.priority`, that table, or a load limit of an admission that is on.
+- A spec reads a tenant by `match.tenant`, a canary's `tenants`, a named `tenants` entry's `priority` or `max_priority`, or an active admission's rate limit `by: tenant`, the default.
+  The binding's priority match and the admission's queues read the same cut band.
 
 - A spec reads a tenant under a queue that says `order: tenant-fair` too, where its admission is on.
 
@@ -940,7 +941,6 @@ The `client` feature turns on `follower` and `controller` together.
 **What stays with the host.**
 The host handles dispatch, fallbacks, retries and lease ownership.
 It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-link).
-There is no bundled operator CLI.
 
 [Reference client](../src/service/client.rs) · [Worker watcher](../src/service/watcher.rs)
 
@@ -956,7 +956,7 @@ There is no bundled operator CLI.
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
-| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
+| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | [Read, preview, apply or roll back a spec](run-as-a-service.md#5-change-the-spec) with `smg spec` under the [update rules](guarantees.md#updating-a-spec). |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
 | Control | `WatchRegime` | The leader's overload word and counts for each model and zone, at an interval. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
@@ -1072,14 +1072,17 @@ The call takes no principal.
   Its gateways decide over the lists they kept.
   The `WatchWorkers` list below says when.
 
-- A request's tenant and priority band are the ones its frame states (`RequestFacts.tenant`, `.priority`), and a binding can [match by them](policy-spec.md#the-tenant-and-the-priority-band).
+- A binding can [match by tenant and priority](policy-spec.md#the-tenant-and-the-priority-band).
+  It reads the frame's `RequestFacts.tenant` and the number from `RequestFacts.priority` after the cap.
   The service checks no caller: a frame's tenant is what its client's own check resolved.
 
-- A client that states no tenant is of no tenant, and one that states no band is in band 0.
-  A binding by a tenant takes none of its requests, and each goes to the next binding that takes it.
+- A frame with no tenant matches no binding by tenant.
+  It goes to the next binding that takes it.
+  The controller applies its cap even when the number in the frame is 0.
 
 - The controller pushes such a spec too.
-  A host whose catalog does not say `stating_tenants` or `stating_priorities` refuses the push by the field's path (`apply_pushes`), and its own engine keeps the spec it ran before.
+  A host without `stating_tenants` refuses a push with `match.tenant` by the field's path and keeps its current spec.
+  Every catalog takes `match.priority`.
 
 - No frame states a request's estimated uncached tokens.
   The controller takes the estimate itself, where it decides a single request's frame.
@@ -1272,12 +1275,10 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head.
   A standby that takes the lead over no row holds the watch on, as the leader of an unproven list.
 
-- A watch on a standby stays open while that standby is synced with its leader.
-  A restore that lands while it still reads synced ends the watch with `SnapshotRequired`.
-  A standby that asks to be restored is no longer synced: its watch ends `UNAVAILABLE` ahead of the restore.
+- A watch that finds its standby out of sync ends with `UNAVAILABLE` and the known leader.
+  The watcher can resume from its position at any synced replica.
 
-- A standby that is no longer synced ends its open watches as it answers a new one: `UNAVAILABLE`, with the leader it knows.
-  The watcher opens the watch again from its position, at any synced replica, and misses no event.
+- If the standby has already restored and caught up, a watch whose position the log lost gets `SnapshotRequired`.
 
 - A change of leader ends a watch on a standby, and that standby's own take can end it too.
   A watch that finds its replica leading first stands under the new term, and ends with `ABORTED` as a leader's does.
@@ -1484,11 +1485,14 @@ The spec slice includes retained generations with a store.
 
 - A standby skips the wait only for the release of the leader it followed, seen within one renew deadline of its last look at that leader's lease.
 
-- Where the named standby is gone, a standby that read its name takes one renew period later, as before.
+- If the successor is gone, another standby that read the name checks again one renew period later.
+  An unsynced one waits two renew periods from its first sight of the release.
   `Leader` says who took.
 
 - Where no standby reads the name, the take comes one look later.
   On a named `Lease` at the default settings it comes two looks later: nobody leads for up to about 3 s, where it was up to about 1 s.
+
+- A standby out of sync with its leader takes two renew periods later still.
 
 - No standby reads the name only where the named one is gone behind the call's wait and no other standby's stream stood at the leave.
   The name rides a stream's end, whatever the lease's store.
@@ -1537,15 +1541,27 @@ The spec slice includes retained generations with a store.
   Reports return with the monitor's first poll: polls are its interval apart, 10 seconds by default.
 
 **`Replicate`.**
-Automatic following uses the advertised leader host and the same fixed replication port on each replica.
-A replica that follows refuses port 0 on its replication listener.
-It runs in cleartext with `--identity-as-told replication`.
+A standby dials the leader's advertised host at the same fixed, nonzero replication port on every replica.
+For cleartext, use `--identity-as-told replication` on a trusted network.
 
-A replica under a shared lease that cannot follow logs a warning and reads `smg_grand_central_replication_off` as 1.
-It starts a takeover with no worker list and no spec generations from its old leader.
+TLS replication requires `--tls-cert`, `--tls-key` and `--replication-client-ca` on every replica.
+Both replicas present their server certificates and verify each other's chains against the replication CA.
+The standby checks the leader's advertised host, and the leader ignores `x-smg-principal`.
+The standby's leaf certificate must list `ReplicaHello.replica_id` exactly, including case, as a DNS or IPv4 subject alternative name.
+Without its own ID, a replica can [accept standbys during an upgrade](run-as-a-service.md#6-run-more-than-one-controller) but makes no outbound replication calls.
 
-A standby leaves its stream at once when its lease names another leader or another term.
-While the lease names nobody under that term, the stream stands until the leader ends it, or sends nothing for 3 s.
+Under a shared lease, a replica without a replication credential warns and reports `smg_grand_central_replication_off` as 1.
+It takes over without the leader's workers or spec generations.
+If a dial fails, the gauge stays at 0 and the standby logs the cause.
+
+A standby leaves its stream at once when its lease names another leader or another term, unless the lease records the take the stream's first frame stated.
+A release under the same term leaves the stream open so the leader can name its successor.
+The standby leaves after 3 s without a frame.
+
+A request to restore, a rejected event, an unread value or a lease that names another take ends sync immediately.
+A stream that only breaks keeps the last frame until the sync bound lapses, and the next stream resumes from the standby's place.
+After a request to restore, the standby regains sync once it has restored the whole snapshot and applied the log through the leader's head.
+[Replication](guarantees.md#replication) gives the failover bounds.
 
 ### A pushed policy spec
 
@@ -1565,6 +1581,9 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
   The keeper's `read_pushes()` starts that reader, and its `stop()` ends it.
 
 - Each push takes the pass every other source's spec takes: the size bound, the format, then the validator over the host's stages and denied header names.
+
+- Each hello of the link states the digest of the engine's spec in force.
+  A hello states a settings digest only once the host names its breaker settings (`Link::state_breaker_settings`); a keeper names them from its `Objects`.
 
 - A pushed spec runs under the next generation number of the host's own engine, whatever number its bytes write.
   The number the controller pushed it under goes back in the answer and into the link's later hellos, and nowhere else.
@@ -1647,22 +1666,22 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 **Demands.**
 
-- A request states its hard demands in `Constraints::demands`, and a worker's registration states what it offers (`WorkerFacts::demand_facts`).
-
-- The door keeps the workers that meet them before any stage runs.
-
-- A registration that changes what a worker states is made in place.
-  The worker keeps its id, and the first decision behind the registration's answer reads the new statement.
-
-- The stock controller's `Decide` request states a request's demands on every frame (`DecideRequest.demands`).
-
-- A registration states whether its worker takes images (`WorkerSpec.vision`), so a demand for vision crosses too.
-  The stock controller holds a decode to that word on one runtime alone, the one whose encoders push their output.
-
-- A demand for a realtime session crosses as one boolean (`Demands.realtime`), and no field of a registration's block answers it.
-  The stock controller asks the worker's object, which reads the registration's label `realtime` at the value `true`.
-
-- A controller built before the demand reads none of it, so a host that asks one checks the worker it is answered.
+- Each frame carries `Constraints::demands` in `DecideRequest.demands`.
+  Before any stage runs, the controller checks them against each registration, including `WorkerFacts::demand_facts` and labels.
+- A worker keeps its id when its registration changes.
+  The next decision after the registration succeeds sees the change.
+- `WorkerSpec.vision` says whether a worker takes images.
+  Only the runtime whose encoders push their output checks this on decode.
+  A gRPC request can require vision on the prefill alone or let a compatible decode use the prefill's media identity.
+- Workers processing references must support the requested pipeline, hints and image detail.
+- The input and completion budget must each fit the worker's stated window.
+  A worker that states no window remains eligible.
+  A prefill checks only the input.
+- `Demands.cache_salt` and `Demands.extra_key` say which fields the worker and its wire must support.
+  The values stay at the gateway.
+- `Demands.realtime` requires the worker's registration to carry the label `realtime=true`.
+- Older controllers ignore fields they do not know.
+  The host checks the workers they return.
 
 **The body's size.**
 
@@ -1718,7 +1737,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - Candidate positions stay with the controller.
 
-- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window`, `decoding` or `realtime`.
+- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `cache-partition`, `context-window`, `decoding` or `realtime`.
   Any other stage reads `controller`, but for six names of the engine's own.
 
 - A shed keeps those six names too.
@@ -1913,8 +1932,8 @@ let placement = asked.place(&request)?;
 - A host that keeps the answers a load guard is made from asks by the decode's answer: `Placed::decode_asked`, then `Placed::decode_placed`.
   Each lends the answer's side to the host's call and holds its lock for that call alone, so no lock crosses the wait.
 
-- One call asks the controller once.
-  The route's own rule crosses in no frame.
+- Each call sends the controller one request with its hard demands.
+  The gateway checks the answer against its local rules.
 
 - The call asks for a single request, for a pair and for an encode request.
   The host's engine decides an encode request that names its worker.
@@ -2143,9 +2162,9 @@ Its lease stays on file.
 - Behind each event of the watch it tells the link the key of a worker that entered the list or left it.
   The link's next `Hello` states that key beside the worker of a lease and of a pin, for [a controller that lists the worker under another id](guarantees.md#when-a-gateway-meets-a-new-leader).
 
-- After a session's end, or a dial that fails, it waits and dials the link again in place.
-  The wait is 250 ms at first and doubles each time, up to five seconds.
-  For 30 seconds it is cut at one second, and then it doubles on from there.
+- After a session ends or a dial fails, the keeper retries the same link at the next address.
+  The wait starts at 250 ms and doubles up to five seconds.
+  For 30 seconds the wait is capped at one second, then doubles from there.
 
 - Those 30 seconds start with the keeper, and again at the end of a session that stood five seconds.
   A session that ended sooner behind its welcome starts none.
@@ -2154,8 +2173,8 @@ Its lease stays on file.
   One controller's gateways lose their sessions at one instant, and dial at instants of their own from that wait on.
   No wait is longer than the doubling makes it.
 
-- A replica that does not lead names the leader, and the keeper dials that leader at once.
-  It follows two such words in a row, then waits.
+- When a replica names the leader, the keeper tries that leader at once without advancing through the list.
+  After two redirects in a row, it waits before trying the next listed address.
 
 - The wait starts again at 250 ms once the watch tells an event at a place.
   A quiet fleet tells none, so a session opened again with no change keeps the last wait.

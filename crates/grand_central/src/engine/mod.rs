@@ -98,6 +98,8 @@ pub use in_process::request_hold::RequestHold;
 pub use in_process::start::WorkerData;
 #[cfg(feature = "in-process")]
 pub use in_process::unplaced::{Declined, GivenUp, Refusal, Turn, Unplaced};
+#[cfg(feature = "follower")]
+pub use in_process::{ByHost, WithoutController};
 #[cfg(feature = "in-process")]
 pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
@@ -118,3 +120,31 @@ pub use view::{
     TEXT_BYTES_PER_TOKEN,
 };
 pub use warm_up::{WarmUpRule, WarmUpState};
+
+/// A read-only view of refusal data in one ordered worker list.
+/// The count and rank lookup take bounded time regardless of list size.
+pub trait RefusedPlaces: std::fmt::Debug {
+    /// The size of the list behind this view.
+    fn list_size(&self) -> usize;
+
+    /// How many places the view marks refused. A concurrent update can make this a hint.
+    fn refused_count(&self) -> usize;
+
+    /// Look up an open rank in list order, skipping `except`.
+    /// If that rank is gone, return the number of open ranks observed, at most `rank`.
+    fn open_at(&self, except: Option<usize>, rank: usize) -> Result<usize, usize>;
+}
+
+#[cfg(feature = "in-process")]
+impl dyn RefusedPlaces + '_ {
+    pub(crate) fn with_open_count(&self, places: usize) -> Option<(&Self, usize)> {
+        if places != self.list_size() {
+            return None;
+        }
+        Some((self, places.saturating_sub(self.refused_count())))
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/engine/refused_places.rs"]
+pub(crate) mod refused_places;

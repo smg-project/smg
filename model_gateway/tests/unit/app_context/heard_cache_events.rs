@@ -1,9 +1,6 @@
-//! What a controller makes of a prompt that one of its workers holds, for
-//! the generations of a gateway's regular gRPC router. The controller hears
-//! the worker's cache events over a stream of its own, and its index learns
-//! the blocks that the worker stored. A binding that matches by a request's
-//! estimated uncached tokens then takes a generation by the part of its
-//! prompt that the worker does not hold.
+//! The controller opens its own stream of worker cache events and indexes stored blocks.
+//! In the binding test it uses that index to estimate uncached tokens for gRPC generations.
+//! A holder table can stay current for up to a second, so a lookup may miss a new entry.
 
 use smg_grand_central::{engine::WorkerId, store::Signals, worker_host::KvTables};
 use smg_worker::identity::basic::RuntimeType;
@@ -13,20 +10,15 @@ use crate::routers::grpc::{mode::Mode, router::GrpcRouter};
 
 mod left_to_prefill;
 
-/// The tokens of a cache block: the mock engine's, and the size that a
-/// gateway's frame states under a spec that names none.
+/// Tokens per block. The mock must match the gateway's frame when the spec omits the size.
 const BLOCK: usize = 16;
-/// The tokens of the prompt that the case's worker comes to hold: four
-/// blocks.
+/// Tokens in the cached prefix.
 const HELD: usize = 4 * BLOCK;
-/// The uncached tokens from which the case's first binding takes a
-/// request: two blocks.
+/// Minimum uncached tokens for the first binding.
 const BOUND: usize = 2 * BLOCK;
 
-/// A mock engine that keeps a prefix cache and serves its cache events over
-/// gRPC: `test_engine::mock_engine` in its realistic form. It stores the
-/// blocks of each prompt it computes, sixteen tokens a block, and writes one
-/// token of output. Its address is the one a gateway dials a gRPC worker at.
+/// The realistic mock stores computed prompt blocks and streams cache events over gRPC.
+/// It produces one output token by default.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -50,8 +42,6 @@ async fn caching_engine() -> String {
         realistic: true,
         ..mock_worker::config::Config::default()
     };
-    // A port an earlier case's engine served on keeps that engine's
-    // overrides; this engine starts from fresh ones.
     mock_worker::overrides::fresh_for_port(port);
     tokio::spawn(mock_worker::grpc::serve_with_listener(
         Arc::new(config),
@@ -60,11 +50,7 @@ async fn caching_engine() -> String {
     format!("grpc://127.0.0.1:{port}")
 }
 
-/// Tells the controller the engine at `url` as a single worker of [`MODEL`]
-/// over the gRPC wire whose row asks for its cache events, and makes the
-/// row ready there as a registration makes one. Nobody probes it. The
-/// controller's own feed opens the engine's stream of events for such a
-/// row. Answers the row's id.
+/// Mark the row ready as registration would. This test disables probes.
 fn tell_heard(store: &MemoryStore, holder: &Objects<worker_host::Members>, url: &str) -> WorkerId {
     let stated = WorkerFacts {
         key: url.to_owned(),
@@ -93,30 +79,22 @@ fn tell_heard(store: &MemoryStore, holder: &Objects<worker_host::Members>, url: 
     id
 }
 
-/// A controller that hears the cache events of its one worker, as a case
-/// reads it, and the regular gRPC router of the gateway under it.
+/// The controller's view of one worker and the gateway's regular gRPC router.
 struct Heard {
-    /// The controller's admin listener, whose page tells the series its
-    /// engine keeps.
+    /// Controller metrics.
     admin: SocketAddr,
-    /// The controller's control listener, where its operator reads the
-    /// leases it holds.
+    /// The test reads leases by name as the operator on this listener.
     control: SocketAddr,
-    /// The controller's tables of cache events, which a case reads alone.
     tables: Arc<KvTables>,
-    /// The controller's row of the worker.
     row: WorkerId,
     router: GrpcRouter,
 }
 
-/// The labels of a series row that a case counts, and those of the row it
-/// must not move.
+/// In `decided_so`, the first counter must rise and the second must stay unchanged.
 type Counted<'a> = (&'a [&'a str], &'a [&'a str]);
 
 impl Heard {
-    /// The blocks that the controller's index holds for the worker, once
-    /// two reads a tenth of a second apart agree: the events of the prompts
-    /// generated so far are in.
+    /// Two equal block counts 100 ms apart are the test's signal that earlier events have arrived.
     async fn indexed(&self) -> usize {
         loop {
             let blocks = self.tables.indexed_blocks(self.row, 0);
@@ -127,16 +105,11 @@ impl Heard {
         }
     }
 
-    /// One generation of `prompt`, a prompt of token ids, through the
-    /// gateway's router, read to its end: every generation is answered 200,
-    /// whoever decided it. The engine writes one token of output.
     async fn generated(&self, prompt: &[u32]) {
         self.generated_writing(prompt, None).await;
     }
 
-    /// [`Self::generated`], whose request asks for `tokens` tokens of
-    /// output where it states them. The engine writes them one a pass, so a
-    /// long answer keeps its request in flight while a case asks others.
+    /// The engine writes one token per pass, so a long answer keeps the request in flight.
     async fn generated_writing(&self, prompt: &[u32], tokens: Option<u32>) {
         let mut written = serde_json::json!({ "model": MODEL, "input_ids": prompt });
         if let Some(tokens) = tokens {
@@ -155,15 +128,17 @@ impl Heard {
         assert_eq!(status, StatusCode::OK, "a prompt of {} ids", prompt.len());
     }
 
-    /// One read of the controller's admin page: the sum of the rows of the
-    /// series family `family` that hold every label of `labels`.
-    async fn counted(&self, family: &str, labels: &[&str]) -> u64 {
+    async fn metrics(&self) -> String {
         let client = crate::server::http_client_builder().no_proxy().build();
         let page = client
             .expect("a client")
             .get(format!("http://{}/metrics", self.admin));
         let page = page.send().await.expect("the admin listener answers");
-        let page = page.text().await.expect("the page's text");
+        page.text().await.expect("the page's text")
+    }
+
+    async fn counted(&self, family: &str, labels: &[&str]) -> u64 {
+        let page = self.metrics().await;
         let held = |row: &&str| labels.iter().all(|label| row.contains(*label));
         let rows = page
             .lines()
@@ -176,9 +151,7 @@ impl Heard {
         rows.map(count).sum()
     }
 
-    /// Generates `prompt` and waits until the controller's index holds its
-    /// whole blocks beside the ones it held: the engine stored them, and
-    /// the controller heard the events.
+    /// The prompt must add its whole blocks to the controller's existing index.
     async fn stored(&self, prompt: &[u32]) {
         let held = self.indexed().await;
         let blocks = prompt.len() / BLOCK;
@@ -196,14 +169,8 @@ impl Heard {
         );
     }
 
-    /// Generates the prompts that `fresh` makes, one a try, until the
-    /// controller's page counts one more request under the first labels of
-    /// `counted`, in the family `family`: the controller decided that try
-    /// so. A try that it counts under the other labels fails the case. A
-    /// request whose answer came behind the route's wait is decided by the
-    /// gateway's own engine, and the controller counts nothing of it: the
-    /// next try is another prompt of `fresh`. Eight tries that the
-    /// controller decided none of fail the case.
+    /// The gateway decides locally if the controller answers late. Treat unchanged
+    /// controller counters as a local decision and retry with another prompt.
     async fn decided_so(
         &self,
         family: &str,
@@ -226,11 +193,7 @@ impl Heard {
         panic!("every try came late: the gateway's own engine decided each behind the route's wait")
     }
 
-    /// Generates `prompt` again and again until the controller's page
-    /// counts one more request under `so`, in the family `family`,
-    /// [`WITHIN`] at the most. The controller's engine reads a list's
-    /// holders off a table that stands for a second, so a prompt that the
-    /// index just learned may be read as held nowhere once more.
+    /// Retry the same prompt here because the holder table may still show no match.
     async fn decided_at_last(&self, family: &str, so: &[&str], prompt: &[u32]) {
         let before = self.counted(family, so).await;
         let read = async {
@@ -247,17 +210,12 @@ impl Heard {
     }
 }
 
-/// Serves a controller under `spec`, tells it a mock engine whose cache
-/// events it hears ([`caching_engine`], [`tell_heard`]), runs `case` beside
-/// it over the gRPC router of a gateway under it, and stops it: what `case`
-/// answered. The gateway decodes an answer by the mock tokenizer.
 async fn beside_a_controller_that_hears<Case, Read>(spec: PolicySpec, case: Case) -> Read::Output
 where
     Case: FnOnce(Heard) -> Read,
     Read: std::future::Future,
 {
     let (mut controller, [address, admin], _file) = controller_limiting(&spec).await;
-    // A case reads the controller's leases as its operator does, by name.
     controller
         .identity_as_told("control")
         .expect("a listener of the configuration");
@@ -299,27 +257,15 @@ where
     read
 }
 
-/// The prompt that the case's worker comes to hold: [`HELD`] tokens of the
-/// id 1, with `more` tokens of the id `tail` behind them. Each id is a
-/// token of the case's tokenizer.
+/// Each id must be a token in the mock tokenizer.
 fn held_with(tail: u32, more: usize) -> Vec<u32> {
     let mut prompt = vec![1; HELD];
     prompt.resize(HELD + more, tail);
     prompt
 }
 
-/// The steps of the case. `over` and `under` are the labels that the
-/// controller's page counts a request under, in the family `family`, where
-/// its uncached tokens stand at [`BOUND`] or more and where they stand
-/// under it.
-///
-/// A prompt of four blocks that the worker holds nothing of counts whole,
-/// `over`. The worker then computes the prompt of [`held_with`] and stores
-/// its four blocks, and the controller's index learns them. That prompt now
-/// counts nothing, `under`. So does that prompt with one block more, which
-/// leaves one block uncached. With two blocks more it leaves two, and
-/// counts `over` again. The prompts of two steps share no block past the
-/// held four.
+/// Pass labels for estimates at or above `BOUND` first, then for those below it.
+/// The one-block and two-block tails must share no block beyond the cached prefix.
 async fn by_the_part_its_worker_does_not_hold(heard: Heard, family: &str, counted: Counted<'_>) {
     let (over, under) = counted;
     let unheld = |try_: u32| vec![2 + try_; HELD];
@@ -330,10 +276,8 @@ async fn by_the_part_its_worker_does_not_hold(heard: Heard, family: &str, counte
     heard.decided_at_last(family, under, &held).await;
     let one_more = |try_: u32| held_with(2 + try_ % 4, BLOCK);
     heard.decided_so(family, (under, over), one_more).await;
-    // Four ids are left for this tail, so a try past the fourth turns the
-    // tail's second token too. No try repeats a prompt that the worker
-    // computed for an earlier one: it would hold that prompt whole, and
-    // the controller would count it `under`.
+    // With four ids left, vary the second token too after four tries. Reusing a computed
+    // prompt would make the whole prompt a cache hit and move the `under` counter.
     let two_more = |try_: u32| {
         let mut prompt = held_with(6 + try_ % 4, BOUND);
         prompt[HELD + 1] = 6 + try_ / 4;
@@ -342,12 +286,7 @@ async fn by_the_part_its_worker_does_not_hold(heard: Heard, family: &str, counte
     heard.decided_so(family, (over, under), two_more).await;
 }
 
-/// A spec of two bindings that the estimate of a prompt's uncached tokens
-/// tells apart. A request estimated at [`BOUND`] tokens or more takes the
-/// first, under the admission `cold`, and every other request the second,
-/// under the admission `warm`. Each admission counts its requests under one
-/// limit in `count-only` that refuses none, so the controller's page tells
-/// which binding took a request.
+/// The count-only limits reveal which binding matched without refusing requests.
 fn told_apart_by_the_estimate() -> PolicySpec {
     let counting = r#"{"rate_limits":
         [{"by":"admission","requests_per_minute":100000,"mode":"count-only"}]}"#;
@@ -363,12 +302,6 @@ fn told_apart_by_the_estimate() -> PolicySpec {
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// A controller takes a gRPC generation by the binding that its own
-/// estimate finds. Its spec tells two bindings apart by a prompt's uncached
-/// tokens, at two blocks ([`told_apart_by_the_estimate`]), and the gateway
-/// takes that spec. The controller hears its worker's cache events, and the
-/// binding that takes a generation follows the part of its prompt that the
-/// worker does not hold ([`by_the_part_its_worker_does_not_hold`]).
 #[tokio::test]
 async fn a_controller_takes_a_grpc_generation_by_the_binding_its_estimate_finds() {
     let family = "smg_policy_admission_rate_limit_requests_total{";

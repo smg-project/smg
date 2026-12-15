@@ -10,15 +10,18 @@
 //! worker's ceiling in tokens. This router states each chat's text, and its
 //! engine sizes a chat at that text's bytes, four a token: no worker holds
 //! a prompt here, so a chat counts whole. A small chat passes beside a
-//! large one, a second large chat is held while the tokens stand over the
-//! limit, and it passes where the first one ends.
+//! large one, a second large chat is held while the worker's tokens stand
+//! at the limit, and it passes where the first one ends.
 //!
 //! Two more run those steps under the stock `cache_aware` preset's
 //! profile, which names the workers that hold a prompt by the trees of the
 //! prompts this router sent. The second chat begins with three quarters of
-//! the first one's text, which its worker holds. So it counts a quarter of
-//! its prompt, and it passes where its whole prompt would stand over the
-//! limit.
+//! the first one's text, which its worker holds. So its send counts a
+//! quarter of its prompt, and the load limit reads as much.
+//!
+//! No load limit sizes a request in those four cases: a worker under its
+//! limit takes the next chat whatever its size. A limit that names a
+//! request's own measure holds a chat by the chat's own tokens.
 //!
 //! The cases' worker holds each answer until its case lets one go. Every
 //! wait is for a step of another task ([`until`]), on the runtime's own
@@ -42,7 +45,7 @@ use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
 use smg_grand_central::{
     document::PolicySpec,
-    engine::{AdmissionResult, TEXT_BYTES_PER_TOKEN},
+    engine::{AdmissionResult, Refusal, TEXT_BYTES_PER_TOKEN},
 };
 use smg_worker::test_support::no_health_check;
 use tokio::sync::Notify;
@@ -55,7 +58,9 @@ use super::{
 use crate::{
     config::types::PolicyConfig,
     routers::{
-        common::placement::hold::{engine_under, lending_engine_under, limited_spec, until},
+        common::placement::hold::{
+            engine_under, holding_spec, lending_engine_under, limited_spec, until,
+        },
         grpc::backend_client::BasicWorkerBuilder,
     },
     tenant::TenantKey,
@@ -139,7 +144,7 @@ pub(super) async fn chat(router: &Router, streamed: bool) -> Response {
 /// What the spec's one load limit reads under `router`'s engine: what it
 /// counts, and what it takes. A load limit of sends reads sends, and a load
 /// limit of the tokens left to prefill reads tokens.
-fn line(router: &Router) -> Vec<(f64, f64)> {
+pub(super) fn line(router: &Router) -> Vec<(f64, f64)> {
     let engine = router.policy_registry.engine().expect("an engine");
     let mut lines = Vec::new();
     engine.admission_load_limits(|line| lines.push((line.used, line.ceiling)));
@@ -255,7 +260,7 @@ pub(super) fn streamed_chat() -> Request {
 }
 
 /// `chat` as a request whose body streams unread.
-fn streamed(chat: &ChatCompletionRequest) -> Request {
+pub(super) fn streamed(chat: &ChatCompletionRequest) -> Request {
     let body = serde_json::to_vec(chat).expect("a chat's bytes");
     let request = Request::builder()
         .method(Method::POST)
@@ -266,7 +271,7 @@ fn streamed(chat: &ChatCompletionRequest) -> Request {
 }
 
 /// The sum of the rows of `router`'s engine page that begin with `row`.
-fn engine_rows(router: &Router, row: &str) -> u64 {
+pub(super) fn engine_rows(router: &Router, row: &str) -> u64 {
     let engine = router.policy_registry.engine().expect("an engine");
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -478,6 +483,21 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
 /// How long a ticket waits at the longest in the cases of a second model.
 const WAIT_MS: u32 = 2_000;
 
+pub(super) fn place_ahead(router: &Router) -> placement::Placed {
+    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+    placement::OwnPlacer(policies.engine())
+        .select_single(
+            workers,
+            policies,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            placement::Stated::nothing,
+        )
+        .expect("the load limit has room")
+}
+
 /// A streamed chat whose body names `model`, refused under the model `m` on
 /// `router` where its ticket's wait runs out after a worker of the model
 /// `other`, at `other_url`, has registered. `router` serves `m` alone, and
@@ -491,17 +511,7 @@ async fn handed_back_by_a_second_model(
     model: &str,
 ) -> (TenantRequestMeta, ChatCompletionRequest, placement::Placed) {
     holding_on(router, WAIT_MS).await;
-    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
-    let ahead = placement::OwnPlacer(policies.engine()).select_single(
-        workers,
-        policies,
-        "m",
-        RoutingPool::HttpRegular,
-        None,
-        PlacementInputs::default(),
-        placement::Stated::nothing,
-    );
-    let ahead = ahead.expect("the load limit has room");
+    let ahead = place_ahead(router);
     let mut chat = asking("hello", false);
     chat.model = model.to_owned();
     let mut chat = streamed(&chat);
@@ -594,6 +604,91 @@ async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
     );
 }
 
+/// Rows: a miss decided under `m` and handed back, the model the chat names,
+/// whether `m`'s worker leaves before the body is read, the answer and the
+/// overload sheds counted. The answer is judged where the chat was decided;
+/// an overload's shed counts where it is answered, and nowhere for another model.
+#[tokio::test(start_paused = true)]
+async fn a_handed_back_refusal_keeps_its_verdict_and_counts_its_shed_where_answered() {
+    let (url, taken, let_go) = holding_worker().await;
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    router.retry_config.max_retries = 1;
+    for (model, at) in [("m", "http://127.0.0.1:9"), ("other", url.as_str())] {
+        let worker = worker_of(at, model);
+        router.worker_registry.register_or_replace(Arc::new(worker));
+    }
+    let engine = engine_under(&router.worker_registry, &holding_spec(60_000, false));
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+    let_go.notify_one();
+    let limited = Refusal::Limit { retry_after: None };
+    let saturated = placement::SingleMiss::Shed("not-overloaded");
+    let typed =
+        placement::SingleMiss::Unnamed(Some(Box::new(placement::Unnamed::Typed(limited, None))));
+    for (miss, names, leaves, status, sheds) in [
+        (saturated.clone(), "other", false, StatusCode::OK, 0),
+        (saturated, "m", false, StatusCode::SERVICE_UNAVAILABLE, 1),
+        (typed, "m", true, StatusCode::TOO_MANY_REQUESTS, 0),
+    ] {
+        let mut chat = asking("hello", false);
+        chat.model = names.to_owned();
+        let mut request = streamed(&chat);
+        let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        request.extensions_mut().insert(caller);
+        let answered = async {
+            let refusal = router.selection_refusal("m", "m", None, miss);
+            HandedBackRefusal::carry(&mut request, "m", refusal);
+            if leaves {
+                let left = router.worker_registry.remove_by_url("http://127.0.0.1:9");
+                assert!(left.is_some(), "m's worker leaves");
+            }
+            let caller = request.extensions().get::<TenantRequestMeta>().cloned();
+            let caller = caller.expect("the chat's caller");
+            router
+                .route_chat(None, &caller, Arc::new(chat), names)
+                .await
+        };
+        let (answer, rows) = with_rows("smg_worker_overload_shed", answered).await;
+        assert_eq!(answer.status(), status, "{names}");
+        assert_eq!(rows.len(), sheds, "{names}: {rows:?}");
+        assert!(rows.iter().all(|row| row.ends_with(" 1")), "{rows:?}");
+    }
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the other model's worker");
+}
+
+/// A retryable refusal carried under `m` is the answer to a chat of `m`, once.
+#[tokio::test(start_paused = true)]
+async fn a_retryable_refusal_handed_back_is_answered_without_a_retry() {
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    router.retry_config.max_retries = 2;
+    let (url, taken, let_go) = holding_worker().await;
+    let_go.notify_one();
+    let worker = worker_of(&url, "m");
+    router.worker_registry.register_or_replace(Arc::new(worker));
+    let engine = engine_under(&router.worker_registry, &holding_spec(60_000, false));
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+    let mut request = streamed(&asking("hello", false));
+    request
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
+    let refusal = SelectionRefusal::Ready(pool_unavailable("No eligible workers in InferencePool"));
+    HandedBackRefusal::carry(&mut request, "m", refusal);
+    let caller = request.extensions().get::<TenantRequestMeta>().cloned();
+    let caller = caller.expect("the chat's caller");
+    let mut chat = asking("hello", false);
+    chat.model = "m".to_owned();
+    let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+    let code = extract_error_code_from_response(&answer).to_owned();
+    let answered = (answer.status(), code.as_str());
+    let carried = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "inference_pool_unavailable",
+    );
+    assert_eq!(answered, carried);
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "no second placement");
+}
+
 /// A worker of `model` at `url`.
 pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
     let worker = BasicWorkerBuilder::new(url).worker_type(WorkerType::Regular);
@@ -635,10 +730,12 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
         (written, "p")
     };
     written["admissions"] = json!({ "batch": {
-        "load_limits": [{
-            "used": { "sent.uncached_tokens": 1 },
-            "capacity_per_worker": capacity,
-        }],
+        "load_limits": {
+            "single": [{
+                "limit": capacity,
+                "metrics": [{ "name": "sent.uncached_tokens" }],
+            }],
+        },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
@@ -684,14 +781,14 @@ struct Chats {
 
 impl Chats {
     /// Three chats nobody holds a part of: a large one, a small one and a
-    /// second large one, under a limit of one large chat and a half.
+    /// second large one, under a limit that the first two fill.
     fn unheld() -> Self {
         let texts = [("a", 8_000), ("b", 400), ("c", 8_000)];
         Self {
             texts: texts.map(|(letter, bytes)| letter.repeat(bytes)),
             whole: [2_000, 100, 2_000],
             counted: [2_000, 100, 2_000],
-            capacity: 3_000,
+            capacity: 2_100,
             holders: false,
         }
     }
@@ -699,8 +796,8 @@ impl Chats {
     /// Three chats under a profile that names holders. The second begins
     /// with the first three quarters of the first one's text, which its
     /// worker holds by then: its send counts the quarter left. Nobody
-    /// holds a part of the first or of the third. The limit stands under
-    /// the first two chats' whole prompts.
+    /// holds a part of the first or of the third. The first two sends
+    /// fill the limit, which stands under the two chats' whole prompts.
     fn held() -> Self {
         let head = "a".repeat(24_000);
         let ends = ["a".repeat(8_000), "b".repeat(8_000)];
@@ -709,38 +806,22 @@ impl Chats {
             texts: [first, second, "c".repeat(20_000)],
             whole: [8_000, 8_000, 5_000],
             counted: [8_000, 2_000, 5_000],
-            capacity: 12_000,
+            capacity: 10_000,
             holders: true,
         }
     }
 }
 
-/// A load limit that reads the tokens left to prefill holds a chat while they
-/// stand over its ceiling, and lets it go where they fall. The first chat
-/// is sent, and the load limit reads its tokens: the bytes of the text this
-/// router states for it, four a token. The second chat passes beside it
-/// at once: the load limit counts tokens, and no sends. The third chat takes a
-/// ticket and reaches no worker, for the three stand over the limit. The
-/// worker then ends the first chat, and this router tells the engine that
-/// end. The held chat's turn comes at the engine's next upkeep behind it,
-/// and it reaches the worker: the load limit reads the second chat and the
-/// third. With every answer read to its end the load limit reads no token.
-///
-/// The wait for the held chat at its worker is the case's proof. An
-/// engine whose load limits take no such term refuses the case's spec, and the
-/// case ends at its start there.
-///
-/// Under a profile that names holders ([`Chats::held`]) the second chat's
-/// pass is a proof too. Its whole prompt beside the first one's stands
-/// over the limit, so it has room by the part its worker holds alone.
+/// Two sends fill the worker after crediting any prefix it holds.
 async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool, chats: Chats) {
     let [first, second, third] = chats.counted;
     let (whole, capacity) = (chats.whole, chats.capacity);
     let [opening, passing, waiting] = chats.texts.map(|text| asking(&text, streamed));
     let sized = [size(&opening), size(&passing), size(&waiting)];
     assert_eq!(sized, whole, "four bytes a token");
-    let fits_whole = whole[0] + whole[1] <= capacity;
-    assert_ne!(fits_whole, chats.holders, "a held part alone makes room");
+    assert_eq!(first + second, capacity, "the two sends fill the limit");
+    let counts_whole = whole[0] + whole[1] == capacity;
+    assert_ne!(counts_whole, chats.holders, "a held part counts less");
     let (url, taken, let_go) = holding_worker().await;
     let workers = vec![plain_worker(&url)];
     let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
@@ -764,7 +845,7 @@ async fn a_line_of_the_tokens_left_holds_a_chat_until_they_fall(streamed: bool, 
         assert_eq!(line(&router), reads(first), "the first chat's tokens");
         stage.set(1);
         until("the second chat at the worker", || at_worker() == 2).await;
-        assert_eq!(line(&router), reads(first + second), "it has room there");
+        assert_eq!(line(&router), reads(first + second), "the two fill it");
         assert_eq!(counted(&router), (2, 0), "the second chat passes at once");
         stage.set(2);
         until("the third chat's ticket", || counted(&router) == (2, 1)).await;

@@ -8,21 +8,22 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::{Build, BuildFor, NamedBuilds};
 // The key source's block is named only by a doc link of this module.
 #[cfg(doc)]
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, PlanName, ProfileNames,
-    ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
+    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, ProfileNames, ProfileSpec,
+    ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
-        AdmissionRateLimit, DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch,
-        Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
+        AdmissionRateLimit, DecodePick, Digest, HashDepth, Needs, OverloadSwitch, Pairing,
+        PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
         framework::Engine,
@@ -136,6 +137,10 @@ pub struct AppliedSpec {
     /// key alone, by their places ([`AppliedSpec::keyless_rings`]).
     #[cfg(feature = "in-process")]
     keyless_rings: Box<[u32]>,
+    /// The paths of the queues whose `preemptible` has no effect
+    /// ([`AppliedSpec::unreached_preemptible`]).
+    #[cfg(feature = "in-process")]
+    unreached_preemptible: Box<[Box<str>]>,
     /// The number an engine in a host's own process holds the generation
     /// in force under ([`AppliedSpec::held_under`]): zero while none does.
     #[cfg(feature = "in-process")]
@@ -195,9 +200,7 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
-        let built = document.built(catalog, denied_headers)?;
-        let spec = Self::of(document, document.digest()?, built);
-        Ok(spec.naming(document, catalog, denied_headers))
+        Self::build(document, catalog, denied_headers, || document.digest())
     }
 
     /// [`AppliedSpec::validate`] over the stages `catalog` holds, under a
@@ -211,9 +214,26 @@ impl AppliedSpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
-        let built = document.built(catalog, denied_headers)?;
-        let spec = Self::of(document, digest, built);
-        Ok(spec.naming(document, catalog, denied_headers))
+        Self::build(document, catalog, denied_headers, || Ok(digest))
+    }
+
+    fn build(
+        document: &PolicySpec,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+        digest: impl FnOnce() -> Result<Digest, SpecError>,
+    ) -> Result<Self, SpecError> {
+        let mut checked = NamedBuilds::new();
+        let purpose = if cfg!(feature = "in-process") {
+            BuildFor::Application(&mut checked)
+        } else {
+            BuildFor::Validation
+        };
+        let built = document.build_for(catalog, denied_headers, purpose)?;
+        let spec = Self::of(document, digest()?, built);
+        #[cfg(feature = "in-process")]
+        let spec = spec.naming(document, catalog, denied_headers, checked);
+        Ok(spec)
     }
 
     /// The generation of `document` under its `digest`: the engine it
@@ -221,7 +241,7 @@ impl AppliedSpec {
     fn of(
         document: &PolicySpec,
         digest: Digest,
-        (engine, depth, signal_columns): (Engine, HashDepths, Arc<[SignalColumn]>),
+        (engine, depth, signal_columns): Build<Engine>,
     ) -> Self {
         let key_sources = KeySources::of_bindings(document);
         // A prefix's depth is a ring's alone: every other stage that reads
@@ -284,6 +304,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             keyless_rings: keyless_rings(document, &key_sources),
             #[cfg(feature = "in-process")]
+            unreached_preemptible: document.unreached_preemptible(),
+            #[cfg(feature = "in-process")]
             held_under: 0,
             key_sources,
             #[cfg(feature = "in-process")]
@@ -300,10 +322,10 @@ impl AppliedSpec {
     /// out: a request that names another profile is not the canary's to
     /// draw. Under a pair plan the name is written on the prefill side and
     /// on the decode side, and the encode side of `epd` stays as it is.
-    /// So that document is validated here, over the same `catalog`
-    /// and denied headers, once for each such binding and each profile but
-    /// the binding's own: the one profile of a single plan, and the one
-    /// that both sides of a pair hold.
+    /// So that document is validated here ([`PolicySpec::named_build`]),
+    /// over the same `catalog` and denied headers, once for each such
+    /// binding and each profile but the binding's own: the one profile of
+    /// a single plan, and the one that both sides of a pair hold.
     ///
     /// A profile the binding could not name is left out: the validator
     /// refuses the rewritten document. A profile that a binding names as
@@ -321,6 +343,7 @@ impl AppliedSpec {
         document: &PolicySpec,
         catalog: &StageRegistry,
         denied_headers: &[&str],
+        mut checked: NamedBuilds<Engine>,
     ) -> Self {
         let Some(digest) = self.digest else {
             return self;
@@ -331,34 +354,16 @@ impl AppliedSpec {
             if binding.profile_override != Override::Allowed {
                 continue;
             }
-            // A pair's one name speaks for its two sides: it is the
-            // binding's own where both sides hold it.
-            let single = binding.plan.unwrap_or_default() == PlanName::Single;
-            let side = |side: &str| binding.profile.as_ref()?.of(side);
-            let own = if single {
-                side("single")
-            } else {
-                side("prefill").filter(|prefill| side("decode") == Some(prefill))
-            };
             for name in document.profiles.keys() {
-                let spec = if Some(name.as_str()) == own {
+                let spec = if document.is_own_profile(at, name) {
                     None
                 } else {
-                    let mut rewritten = document.clone();
-                    let turned = &mut rewritten.bindings[at];
-                    match &mut turned.profile {
-                        // The encode side of `epd` stays the binding's.
-                        Some(ProfileNames::Sides(sides)) if !single => {
-                            for side in ["prefill", "decode"] {
-                                sides.insert(side.into(), name.clone());
-                            }
-                        }
-                        own => *own = Some(ProfileNames::One(name.clone())),
-                    }
-                    turned.canary = None;
-                    let Ok(built) = rewritten.built(catalog, denied_headers) else {
+                    let Some((rewritten, mut built)) =
+                        document.named_build(at, name, catalog, denied_headers, &mut checked)
+                    else {
                         continue;
                     };
+                    built.0.inherit_overload_rules(&self.engine);
                     let mut variant = Self::of(&rewritten, digest, built);
                     variant.refusals = Arc::clone(&self.refusals);
                     Some(variant)
@@ -371,13 +376,6 @@ impl AppliedSpec {
             }
         }
         self.named = named.into_boxed_slice();
-        self
-    }
-
-    /// A build with no engine over worker lists names no profile: the one
-    /// call that takes a name is that engine's.
-    #[cfg(not(feature = "in-process"))]
-    fn naming(self, _: &PolicySpec, _: &StageRegistry, _: &[&str]) -> Self {
         self
     }
 
@@ -410,6 +408,8 @@ impl AppliedSpec {
             names_key_source: false,
             #[cfg(feature = "in-process")]
             keyless_rings: Box::default(),
+            #[cfg(feature = "in-process")]
+            unreached_preemptible: Box::default(),
             #[cfg(feature = "in-process")]
             held_under: 0,
             names_target: false,
@@ -538,14 +538,16 @@ impl AppliedSpec {
     /// the standing stage of its name: its plugin hears a lease issued
     /// before to its end.
     ///
-    /// The exception is a view that differs in its header list or its
-    /// routing key alone ([`ViewSpec::same_for_stages`]). No stage is built
-    /// from either: a factory is handed none, and the validator's own
-    /// stages read four other values of the view. A stage that reads a
-    /// request's header reads it by a place its host wrote, under the list
-    /// of the spec its decision runs under, and a stage that reads the
-    /// request's key reads the one key its host derived. So a kept stage
-    /// reads what one built anew would.
+    /// The exception is a view that differs in its header list, its
+    /// priority table or its routing key alone
+    /// ([`ViewSpec::same_for_stages`]). No stage is built from any of them:
+    /// a factory is handed none, and the validator's own stages read four
+    /// other values of the view. A stage that reads a request's header
+    /// reads it by a place its host wrote, under the list of the spec its
+    /// decision runs under; a request's priority is a number the engine
+    /// made under that spec's table; and a stage that reads the request's
+    /// key reads the one key its host derived. So a kept stage reads what
+    /// one built anew would.
     ///
     /// The engine keeps no stage across two stage tables that may build
     /// another stage under one name. A count of sends goes on wherever
@@ -864,6 +866,17 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     pub(crate) fn keyless_rings(&self) -> &[u32] {
         &self.keyless_rings
+    }
+
+    /// The paths of the queues whose `preemptible` has no effect, decided
+    /// when the document was applied: each lets its requests be evicted
+    /// where no queue over it writes `can_preempt: true`, in an admission
+    /// that a binding names. Such a document loads, and the queue is built
+    /// as one that writes no such word. The engine says so where it takes
+    /// the document, a store's engine too.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn unreached_preemptible(&self) -> &[Box<str>] {
+        &self.unreached_preemptible
     }
 
     /// The number an engine in a host's own process holds this generation

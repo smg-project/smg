@@ -1,22 +1,14 @@
-//! The cases of a limit's three families as text: the rows a scrape's page
-//! holds of what each limit counted, of the counters it holds, and of the
-//! tokens that a limit by kind was told. The page is held to the rate
-//! limit design's table of series, name for name and label for label. The
-//! cases of the counts themselves stand with the engine's own
-//! (tests/unit/engine/in_process/admitted).
+//! Check scrape names and labels against the rate limit design. `rate_limit` is the zero-based
+//! index within the admission. Only `refused` and `would-refuse` carry `amount`, in refusal
+//! order. Include zeroes for stated amounts and omit amounts neither stated nor counted.
 
 use super::Text;
 use crate::engine::framework::limits::Counts;
 
-/// One limit as the engine tells it: the limit at `.0.1` of the admission
-/// `.0.0`, and what it counted.
 type Limit<'a> = ((&'a str, usize), Counts);
 
-/// What a limit counted that states the amounts of `states`, requests and
-/// tokens, and no kind: `passed` requests that it charged, those it
-/// refused and those it would refuse by the first amount with no room,
-/// `uncounted` that passed it for want of a tenant and past its bound,
-/// and the `counters` it holds.
+/// `passed` counts charged requests. Refusals count against the first amount with no room.
+/// `uncounted` requests passed without a tenant or beyond the bound.
 fn counted(
     states: [bool; 2],
     passed: u64,
@@ -25,7 +17,7 @@ fn counted(
     counters: usize,
 ) -> Counts {
     let sum = |by_amount: [u64; 2]| by_amount.iter().sum();
-    let wide = |[requests, tokens]: [u64; 2]| [requests, tokens, 0, 0, 0];
+    let wide = |[requests, tokens]: [u64; 2]| [requests, tokens, 0, 0, 0, 0];
     let [no_tenant, past_bound] = uncounted;
     let [of_requests, of_tokens] = states;
     Counts {
@@ -38,13 +30,12 @@ fn counted(
         ],
         refused: wide(refused),
         would_refuse: wide(would_refuse),
-        states: [of_requests, of_tokens, false, false, false],
+        states: [of_requests, of_tokens, false, false, false, false],
         counters,
         told: None,
     }
 }
 
-/// The page of `limits`, told in that order: what the writer appends.
 fn page(limits: &[Limit<'_>]) -> String {
     let mut text = Text::default();
     for (names, counts) in limits {
@@ -55,17 +46,6 @@ fn page(limits: &[Limit<'_>]) -> String {
     out
 }
 
-/// One admission of two limits: the whole text. Each of the two families
-/// stands once, under its help and its type. A limit has a row for each
-/// result a limit counts, a count of zero too, and one row of the
-/// counters it holds. `rate_limit` is its place in the admission's list, from
-/// zero.
-///
-/// A refusal's two results are told by the first amount that had no room,
-/// under the label `amount`: a row for each amount the limit states, and
-/// none for one it neither states nor counted. The first limit states
-/// both amounts and the second its requests alone. Every other result's
-/// row bears no such label.
 #[test]
 fn a_page_holds_a_limits_two_families_with_a_row_for_each_result() {
     let told = page(&[
@@ -100,18 +80,14 @@ smg_policy_admission_rate_limit_counters{admission="batch",rate_limit="1"} 65536
     assert_eq!(told, expected);
 }
 
-/// A limit that states a kind of token: its refusal's two results have a
-/// row for each amount it states, the kinds' among them and in the
-/// refusal's order, and the third family holds the tokens its ends told,
-/// a row a kind. The limit beside it states no kind: it has no row of the
-/// third family.
+/// Only limits by kind report token totals from charged requests at their ends.
 #[test]
 fn a_limit_by_kind_has_a_row_for_each_amount_and_a_row_of_tokens_for_each_kind() {
     let by_kind = Counts {
-        results: [7, 6, 0, 0, 0],
-        refused: [1, 0, 2, 3, 0],
-        would_refuse: [0; 5],
-        states: [true, false, true, true, false],
+        results: [7, 10, 0, 0, 0],
+        refused: [1, 0, 2, 3, 0, 4],
+        would_refuse: [0; 6],
+        states: [true, false, true, true, false, true],
         counters: 1,
         told: Some([300, 5_000, 20]),
     };
@@ -123,9 +99,11 @@ smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",r
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="refused",amount="requests"} 1
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="refused",amount="output_tokens"} 2
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="refused",amount="uncached_tokens"} 3
+smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="refused",amount="input_tokens"} 4
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="would-refuse",amount="requests"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="would-refuse",amount="output_tokens"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="would-refuse",amount="uncached_tokens"} 0
+smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="would-refuse",amount="input_tokens"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="no-tenant"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="past-bound"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="1",result="passed"} 4
@@ -146,7 +124,6 @@ smg_policy_admission_rate_limit_tokens_total{admission="chat",rate_limit="0",kin
     assert_eq!(told, expected);
 }
 
-/// An engine that tells no limit writes none of the families.
 #[test]
 fn no_limit_told_writes_neither_family() {
     assert_eq!(page(&[]), "");

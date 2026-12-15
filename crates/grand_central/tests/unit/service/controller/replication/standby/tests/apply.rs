@@ -36,6 +36,7 @@ fn told(log: &Log) -> Vec<(Position, String)> {
                     from,
                     to,
                     models,
+                    ..
                 } => format!("{epoch} {id:?} {from:?} to {to:?} serving {models:?}"),
                 Event::Term => "term".to_owned(),
                 Event::Generation { generation } => format!("generation {generation}"),
@@ -192,8 +193,8 @@ fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
 #[test]
 fn a_standby_started_with_the_worker_key_builds_its_leaders_found_row_with_it() {
     const KEY: &str = "found-key";
-    const FOUND: &str = "http://found:8000";
-    const CALLED: &str = "http://called:8000";
+    const FOUND: &str = "grpc://found:8000";
+    const CALLED: &str = "grpc://called:8000";
     let (leader, led) = replica();
     leader.set_term(1);
     let leading = WorkerObjects::new(Arc::clone(&leader)).holder();
@@ -289,6 +290,9 @@ fn a_load_row_an_older_leader_tells_takes_its_place_and_writes_nothing() {
         resync_required: false,
         snapshot: None,
         head_seq: term.at.seq + 3,
+        acquired_at_micros: 0,
+        acquired_by: String::new(),
+        acquired_term: 0,
     };
     assert_eq!(follower.apply(&older, at), Ok(()));
     // The standby went on with the next watched event: it holds both
@@ -587,6 +591,9 @@ fn the_standbys_numbers() {
                 resync_required: false,
                 snapshot: None,
                 head_seq: 0,
+                acquired_at_micros: 0,
+                acquired_by: String::new(),
+                acquired_term: 0,
             })
             .collect();
         let began = Instant::now();

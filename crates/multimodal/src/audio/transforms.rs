@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use crate::error::TransformError;
+use crate::{audio::reserve_refused, error::TransformError};
 
 pub(super) fn hann_window(window_size: usize) -> Vec<f32> {
     (0..window_size)
@@ -226,13 +226,12 @@ fn build_polyphase_kernel<T: Copy + PartialEq>(
     let (orig_freq, new_freq) = key;
     let tap_budget = new_freq.saturating_mul(2 * width).saturating_add(5);
     let mut taps = Vec::new();
-    taps.try_reserve_exact(tap_budget).map_err(|error| {
-        TransformError::ShapeError(format!("failed to allocate audio resample kernel: {error}"))
-    })?;
+    taps.try_reserve_exact(tap_budget)
+        .map_err(|error| reserve_refused("failed to allocate audio resample kernel", error))?;
     let mut phases = Vec::new();
-    phases.try_reserve_exact(new_freq).map_err(|error| {
-        TransformError::ShapeError(format!("failed to allocate audio resample phases: {error}"))
-    })?;
+    phases
+        .try_reserve_exact(new_freq)
+        .map_err(|error| reserve_refused("failed to allocate audio resample phases", error))?;
 
     for phase in 0..new_freq {
         let start = taps.len();
@@ -393,9 +392,9 @@ pub(super) fn bandlimited_resample(
     })?;
 
     let mut output = Vec::new();
-    output.try_reserve_exact(target_len).map_err(|error| {
-        TransformError::ShapeError(format!("failed to allocate resampled audio: {error}"))
-    })?;
+    output
+        .try_reserve_exact(target_len)
+        .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
 
     #[cfg(target_arch = "x86_64")]
     if convolve_rows(&mut output, samples, &kernel, orig_freq, width, target_len)? {
@@ -432,9 +431,9 @@ fn convolve_blocks(
         TransformError::ShapeError("padded resample input size overflow".to_string())
     })?;
     let mut padded: Vec<f32> = Vec::new();
-    padded.try_reserve_exact(padded_len).map_err(|error| {
-        TransformError::ShapeError(format!("failed to allocate padded resample input: {error}"))
-    })?;
+    padded
+        .try_reserve_exact(padded_len)
+        .map_err(|error| reserve_refused("failed to allocate padded resample input", error))?;
     padded.resize(width, 0.0);
     padded.extend_from_slice(samples);
     padded.resize(padded_len, 0.0);
@@ -512,9 +511,7 @@ fn convolve_rows(
     let mut strands: Vec<f32> = Vec::new();
     strands
         .try_reserve_exact(orig_freq * strand_len)
-        .map_err(|error| {
-            TransformError::ShapeError(format!("failed to allocate resample input rows: {error}"))
-        })?;
+        .map_err(|error| reserve_refused("failed to allocate resample input rows", error))?;
     strands.resize(orig_freq * strand_len, 0.0);
     output.resize(target_len, 0.0);
     let mut values = RowValues([0.0; RESAMPLE_ROW_BLOCKS]);
@@ -648,9 +645,7 @@ pub(super) fn bandlimited_resample_exact(
     let mut quantized: Vec<i64> = Vec::new();
     quantized
         .try_reserve_exact(width + samples.len() + kernel_len)
-        .map_err(|error| {
-            TransformError::ShapeError(format!("failed to allocate resample input: {error}"))
-        })?;
+        .map_err(|error| reserve_refused("failed to allocate resample input", error))?;
     quantized.resize(width, 0);
     quantized.extend(
         samples
@@ -660,9 +655,9 @@ pub(super) fn bandlimited_resample_exact(
     quantized.resize(width + samples.len() + kernel_len, 0);
 
     let mut output = Vec::new();
-    output.try_reserve_exact(target_len).map_err(|error| {
-        TransformError::ShapeError(format!("failed to allocate resampled audio: {error}"))
-    })?;
+    output
+        .try_reserve_exact(target_len)
+        .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
     let output_scale =
         2f64.powi(peak_exponent - EXACT_RESAMPLE_SAMPLE_BITS - EXACT_RESAMPLE_COEFFICIENT_BITS);
     'blocks: for block in 0..samples.len().div_ceil(orig_freq) {
@@ -710,8 +705,21 @@ fn greatest_common_divisor(mut lhs: usize, mut rhs: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{bandlimited_resample, bandlimited_resample_exact, frexp_exponent};
+    use super::{
+        bandlimited_resample, bandlimited_resample_exact, build_polyphase_kernel, frexp_exponent,
+    };
     use crate::error::TransformError;
+
+    /// A tap budget past `isize::MAX` bytes is refused without asking the allocator.
+    #[test]
+    fn a_refused_kernel_reservation_is_no_fault_of_the_clip() {
+        let kernel = build_polyphase_kernel((1, usize::MAX), 1, 3, 0_i64, |_, _| 0);
+        assert!(matches!(
+            kernel,
+            Err(TransformError::ReserveRefused(message))
+                if message.starts_with("failed to allocate audio resample kernel: ")
+        ));
+    }
 
     /// A clip whose resampled length holds more bytes than the decoded cap
     /// (`SMG_AUDIO_MAX_DECODED_BYTES`, 256 MiB by default) is refused before

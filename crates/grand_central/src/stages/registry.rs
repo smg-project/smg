@@ -1,6 +1,6 @@
 //! The stages a build knows by name: the stock filters, scorers and
 //! pickers, the ones a host adds in code, and the plugins it loaded
-//! ([`StageRegistry::plugin`]), in one namespace. A spec names a stage; the
+//! (`StageRegistry::plugin`), in one namespace. A spec names a stage; the
 //! validator resolves every name here, once, when the spec becomes an
 //! engine. No decision reads the registry.
 //!
@@ -403,7 +403,7 @@ pub struct StageRegistry {
     scorers: Vec<(&'static str, ScorerBuild)>,
     pickers: Vec<(&'static str, PickerBuild)>,
     /// The plugins the host loaded and handed over, by the name each was
-    /// loaded under ([`Self::plugin`]).
+    /// loaded under (`Self::plugin`).
     plugins: Vec<(&'static str, PluginHolder)>,
     /// The same plugins behind [`Any`](std::any::Any), in the order handed
     /// over, for what each shows an operator ([`Self::plugins_shown`]).
@@ -412,9 +412,6 @@ pub struct StageRegistry {
     /// Whether the host states each request's tenant
     /// ([`Self::stating_tenants`]).
     states_tenants: bool,
-    /// Whether the host states each request's priority band
-    /// ([`Self::stating_priorities`]).
-    states_priorities: bool,
     /// Whether the host states the count of hosts that decide alone under
     /// one spec ([`Self::stating_hosts`]).
     states_hosts: bool,
@@ -437,8 +434,12 @@ pub struct StageRegistry {
     /// (`Self::holding_requests`, under `in-process`).
     holds_requests: bool,
     /// Whether the host answers a refused request by the `refusal` block
-    /// of the place that refused it ([`Self::answering_refusal_blocks`]).
+    /// of the place that refused it (`Self::answering_refusal_blocks`).
     answers_refusal_blocks: bool,
+    /// Whether the host tracks every in-flight request on the worker object
+    /// (`Worker::load`), via `WorkerLoadGuard` (`Self::counting_worker_load`,
+    /// under `in-process`).
+    counts_worker_load: bool,
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`Self::following_first_decisions`]).
     follows_first_decisions: bool,
@@ -464,7 +465,7 @@ pub struct StageRegistry {
     /// so ([`Self::resolving_callers`]).
     callers: Option<Box<dyn Callers>>,
     /// 0 for the stock stages alone, else a number unique in the process,
-    /// renewed at each added stage ([`Engine::keep_from`](crate::engine::Engine::keep_from)).
+    /// renewed at each added stage (`Engine::keep_from`).
     pub(crate) own: u64,
 }
 
@@ -472,26 +473,19 @@ pub struct StageRegistry {
 type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
 
 /// What a host says of its requests' callers
-/// ([`StageRegistry::resolving_callers`]). Each question answers the reason
-/// no request of the host has what is asked, printed after "is not" in the
-/// refusal, or `None` where one can. Both are asked of a binding of any
-/// plan, a pair's too: a host states a caller's facts of every request it
-/// places. A question the host does not write answers `None`, so one added
-/// later asks nothing of a host written before it.
+/// ([`StageRegistry::resolving_callers`]): which tenant a request can be
+/// of. The question answers the reason no request of the host has what is
+/// asked, printed after "is not" in the refusal, or `None` where one can.
+/// It is asked of a binding of any plan, a pair's too: a host states a
+/// caller's facts of every request it places. A question the host does not
+/// write answers `None`, so one added later asks nothing of a host written
+/// before it.
 pub trait Callers: Send + Sync {
     /// Why no request of this host is of the tenant `id`. The validator
     /// asks it of a binding's `match.tenant`, of each entry of a canary's
     /// `tenants`, and of each id of the document's own `tenants`. The key
     /// `"*"` of that section names no tenant, and is not asked.
     fn tenant(&self, _id: &str) -> Option<&'static str> {
-        None
-    }
-
-    /// Why no request of this host is in a priority band from `min` to
-    /// `max`, both counted. Asked of a binding's `match.priority`, a bound
-    /// left out read as `i32`'s end. A range with `min` above `max` is asked
-    /// too; `None` leaves it to the spec's own check, which refuses it.
-    fn band(&self, _min: i32, _max: i32) -> Option<&'static str> {
         None
     }
 }
@@ -538,7 +532,6 @@ impl StageRegistry {
             #[cfg(feature = "controller")]
             loaded: Vec::new(),
             states_tenants: false,
-            states_priorities: false,
             states_hosts: false,
             lends_rings: false,
             keys_by_binding: false,
@@ -547,6 +540,7 @@ impl StageRegistry {
             holds_labels: false,
             holds_requests: false,
             answers_refusal_blocks: false,
+            counts_worker_load: false,
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             states_deciding_places: false,
@@ -568,8 +562,9 @@ impl StageRegistry {
     /// Elsewhere no request has a tenant, so the validator refuses as not in
     /// this build a binding's `match.tenant`, a canary's `tenants`, and, in
     /// an admission that is on, a tenant limit (`by`) and a `tenant-fair`
-    /// queue `order`; the spec's `tenants` needs this and
-    /// [`Self::stating_priorities`]. The standalone controller says this of
+    /// queue `order`; so too a `tenants` entry that states a priority or a
+    /// cap under a tenant's id. The entry `"*"`, and one that states
+    /// neither, are taken everywhere. The standalone controller says this of
     /// itself over any registry: a decision takes its frame's tenant, or none.
     #[must_use]
     pub fn stating_tenants(mut self) -> Self {
@@ -580,28 +575,6 @@ impl StageRegistry {
     /// Whether the host states each request's tenant.
     pub(crate) fn states_tenants(&self) -> bool {
         self.states_tenants
-    }
-
-    /// The registry of a host that states each request's priority band, for
-    /// every plan: the band is in the request it hands the engine
-    /// (`PlaceRequest::priority`), or in
-    /// [`RequestFacts::priority`](crate::engine::RequestFacts::priority)
-    /// where it makes the facts itself. A request of no class is in band 0.
-    ///
-    /// Elsewhere every request is in band 0, so the validator refuses a
-    /// binding's `match.priority` as not in this build; the spec's `tenants`
-    /// needs this and [`Self::stating_tenants`]. The standalone controller
-    /// says this of itself over any registry: a decision takes its frame's
-    /// band, or band 0.
-    #[must_use]
-    pub fn stating_priorities(mut self) -> Self {
-        self.states_priorities = true;
-        self
-    }
-
-    /// Whether the host states each request's priority band.
-    pub(crate) fn states_priorities(&self) -> bool {
-        self.states_priorities
     }
 
     /// The registry of a host that states how many hosts decide alone under
@@ -719,10 +692,9 @@ impl StageRegistry {
     /// spec by the field's path, its value and that reason
     /// ([`SpecError::BadField`]).
     ///
-    /// This opens no field: [`Self::stating_tenants`] and
-    /// [`Self::stating_priorities`] do. Under those, a binding that names a
-    /// caller no request of the host has would take no request, and this
-    /// refuses it. A later call replaces the answers.
+    /// This opens no field: [`Self::stating_tenants`] does. Under it, a
+    /// binding that names a caller no request of the host has would take no
+    /// request, and this refuses it. A later call replaces the answers.
     #[must_use]
     pub fn resolving_callers(mut self, callers: impl Callers + 'static) -> Self {
         self.callers = Some(Box::new(callers));
@@ -889,6 +861,39 @@ impl StageRegistry {
         self.answers_refusal_blocks
     }
 
+    /// The registry of a host that tracks each in-flight request on its
+    /// worker object (`Worker::load`, via `WorkerLoadGuard`), from dispatch
+    /// until completion, for every route sharing the worker pool.
+    ///
+    /// Over it the validator takes `sent.in_flight` in an admission load
+    /// limit of the `single` role. Elsewhere the worker object's load would
+    /// stay zero across requests that hold no load guard, so the validator
+    /// refuses `sent.in_flight` on an admission that a binding names. This
+    /// covers requests the host's own engine decides: the standalone
+    /// controller has no in-process worker load guards and refuses
+    /// `sent.in_flight` whatever registry it is handed.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn counting_worker_load(mut self) -> Self {
+        self.counts_worker_load = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's and a controller-backed gateway's
+    /// ([`Self::counting_worker_load`]).
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn counting_no_worker_load(mut self) -> Self {
+        self.counts_worker_load = false;
+        self
+    }
+
+    /// Whether the host counts every in-flight request on its worker object.
+    pub(crate) fn counts_worker_load(&self) -> bool {
+        self.counts_worker_load
+    }
+
     /// The registry of a host that asks the engine only by the placing calls (`InProcess::place`,
     /// `place_by`, `place_overriding`, `place_asked`, `place_asked_overriding`, and what their
     /// answers hand on, such as `Placement::decode_again`) and makes no request by a maker of its
@@ -897,10 +902,9 @@ impl StageRegistry {
     /// `Self::reading_holders_by_profile`, `Self::stating_deciding_places` and
     /// `Self::estimating_uncached_tokens`. A flag joins only once the calls keep it by
     /// themselves, shown by a case through `InProcess::place`. The host's own flags
-    /// ([`Self::stating_tenants`], [`Self::stating_priorities`], [`Self::lending_rings`],
-    /// [`Self::naming_profiles`], [`Self::holding_labels`]) are its to say, as is every flag
-    /// of a host with a maker or rows of its own. It says nothing of a request placed by no
-    /// engine.
+    /// ([`Self::stating_tenants`], [`Self::lending_rings`], [`Self::naming_profiles`],
+    /// [`Self::holding_labels`]) are its to say, as is every flag of a host with a maker or rows
+    /// of its own. It says nothing of a request placed by no engine.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn asking_by_placing_calls(self) -> Self {
@@ -935,18 +939,8 @@ impl StageRegistry {
         self.estimates_uncached_tokens
     }
 
-    /// The catalog of a host that reads who holds a prompt by the rows of
-    /// the profile that decides the request. The engine over worker lists
-    /// keeps a table of holders for each set of such rows beside a list,
-    /// and the placing calls read a request's own. So their sum says the
-    /// word ([`Self::asking_by_placing_calls`]), and no host says it by
-    /// itself: a host with rows of its own names a model's rows by one
-    /// profile's words (`Engine::affinity_rows_cap`).
-    ///
-    /// The validator takes over this catalog two profiles that read who
-    /// holds a prompt by rows of their own for one model's requests, in a
-    /// document that matches by a fact of the request. Over any other it
-    /// refuses the later one as not in this build, by its path.
+    /// The placing calls can keep separate holder tables for `single` profiles.
+    /// A pair still shares one table per model and side.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn reading_holders_by_profile(mut self) -> Self {
         self.reads_holders_by_profile = true;
@@ -961,8 +955,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host reads who holds a prompt by each profile's own
-    /// rows.
     pub(crate) fn reads_holders_by_profile(&self) -> bool {
         self.reads_holders_by_profile
     }
@@ -1008,6 +1000,7 @@ impl StageRegistry {
         self.states_places_by_frames = true;
         self.states_deciding_places = false;
         self.estimates_uncached_tokens = true;
+        self.counts_worker_load = false;
         self
     }
 
@@ -1359,7 +1352,6 @@ impl fmt::Debug for StageRegistry {
             .field("pickers", &self.pickers().collect::<Vec<_>>())
             .field("plugins", &self.plugins().collect::<Vec<_>>())
             .field("states_tenants", &self.states_tenants)
-            .field("states_priorities", &self.states_priorities)
             .field("states_hosts", &self.states_hosts)
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)
@@ -1368,6 +1360,7 @@ impl fmt::Debug for StageRegistry {
             .field("holds_labels", &self.holds_labels)
             .field("holds_requests", &self.holds_requests)
             .field("answers_refusal_blocks", &self.answers_refusal_blocks)
+            .field("counts_worker_load", &self.counts_worker_load)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_deciding_places", &self.states_deciding_places)

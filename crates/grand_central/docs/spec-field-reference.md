@@ -1,7 +1,7 @@
 # Spec field reference
 
 This page lists every field of a policy spec, in the order of the file.
-Each row gives a field's type, its bounds and its default, as the crate's [JSON schema](../policyspec.schema.json) states them.
+Each row gives the type from the crate's [JSON schema](../policyspec.schema.json) and the bounds and defaults the crate uses.
 Where the schema states no default, the row gives what the crate reads when the field is absent.
 It is a page to look a field up on: [Write a policy spec](write-a-spec.md) explains the file, and [the policy spec](policy-spec.md) has each field's rules.
 
@@ -24,7 +24,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `profiles` | map of name to profile | 1 to 65535; a name of one character or more | Required | The profiles. |
 | `sessions` | map of name to rule | A name is written as a signal's: `by_talk` is taken, and `by-talk` is refused | Empty | The sticky rules that bindings can name. |
 | `admissions` | map of name to admission | At most 16; a name is written as a signal's | Empty | The holds and rate limits that bindings refer to. |
-| `tenants` | map of tenant id to tenant | At most 1,024 ids, each of one character or more; the key `"*"` stands beside them | Empty | What the spec states of each tenant. |
+| `tenants` | map of tenant id to tenant | Up to 65,536 nonempty ids plus the key `"*"` | Empty | What the spec states of each tenant. |
 | `plans` | map | See below | See below | The plans' rules. |
 | `bindings` | list of bindings | Not empty where the spec has several profiles | `[]` | The bindings in order; the first match wins. With none, the spec's one profile serves every request that takes one worker. |
 | `explain` | map | See below | See below | Which decisions are kept for explain. |
@@ -34,6 +34,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `headers` | list of strings | At most 256, unique, lower case; credential headers refused | `[]` | The request headers that a stage may read. |
+| `priority` | map | See below | See below | How a request states its priority: a header, and the table of the header's values. |
 | `block_size` | integer | 1 or above | Unset: the host's own | The token block size used to hash prefixes until a worker publishes its own. |
 | `boundaries` | list of integers | Each 1 or above, ascending | `[]` | The token positions the hash index and the prefix-hash ring key on. |
 | `max_block_hashes` | integer | 1 to 8190 | `256` | How many prefix block hashes a request carries into the view. |
@@ -58,6 +59,17 @@ The validator checks the block once and reports an entry's errors under `view.ro
 | `sources[].client` | boolean | | `false` | The header tells one client from another, not one session. |
 | `sources[].target` | boolean | | `false` | The header picks one worker by number, among those that can serve the request, and gives no key. Only a profile that scores by `consistent-hash` with no `prefix_tokens` reads it. |
 | `strip_lineage` | boolean | | `false` | Whether to cut the turn and retry suffixes off a key, so that `conv_t2_r1` is keyed as `conv`. |
+
+### `view.priority`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `header` | string | A header name by the rules of `view.headers`; credential headers refused | `x-smg-priority` | The request header that states a priority. |
+| `values` | map of string to integer | At most 64, none empty, each once; a value is read trimmed and with no regard to ASCII case | `system: 200`, `interactive: 100`, `default: 0`, `bulk: -100` | The header's values, each with the priority it states. A value that the table lacks states nothing. |
+| `default` | integer | A signed 32-bit integer | `0` | The priority when the header, host and tenant supply none, and the cap when no `max_priority` applies. |
+
+Under a spec that states or reads priority, the engine takes the first priority supplied by the header table, a nonzero `PlaceRequest::priority`, the tenant's `priority` or `view.priority.default`.
+It then applies the [tenant's cap](policy-spec.md#tenants).
 
 ## `index.<pattern>`
 
@@ -86,11 +98,17 @@ The validator checks the block once and reports an entry's errors under `view.ro
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `filter` | list | Each a name, or `has-room` with its rule | `[]` | The filters, in order. |
+| `filter` | list | Each a name, `has-room` with its rule, or `has-capacity` with its setting | `[]` | The filters, in order. |
 | `score` | list | Each a name, or a name with its weight and settings | `[]` | The scorers. |
 | `pick` | string or map | One picker | Required | The picker: a name, or `best` or `best-with-temperature` with settings. |
 | `sent_ttl_ms` | integer | 1 or above | Unset: sends do not expire by age | How long a send counts, in milliseconds. |
 | `sent_report_delay_ms` | integer | 1 or above | Unset | How long after a send a report must be sampled to end it, in milliseconds. |
+
+### `has-capacity` with a setting
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
 
 ### `has-room` with a rule
 
@@ -101,7 +119,7 @@ The validator checks the block once and reports an entry's errors under `view.ro
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
 
 A rule that writes the old word `capacity` is refused at that word, and the refusal names `capacity_per_worker`.
-The old word stays known for one release, as [an admission's old words](#the-seven-words-of-the-old-layout) do.
+The old word stays known for one release, as [an admission's old words](#the-six-words-of-the-old-layout) do.
 
 The value names of `used` are these, or `signal.<name>`:
 
@@ -138,6 +156,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `prefix-affinity` | `spill.rel` | number | 1 or above | `1.5` | The first spill bound: this multiple of the workers' mean of requests in flight. |
 | `prefix-affinity` | `spill.prefix_margin_tokens` | integer | 0 or above | `0` | Raises a holder's margin to one request for every N tokens of its match, N being this setting; 0 does not count the match. |
 | `prefix-affinity` | `spill.uncached_credit` | boolean | | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
+| `prefix-affinity` | `proportional` | boolean | | `false` | Scores non-leading holders by `0.5 + 0.5 * matched / best`, or `0.5 + 0.5 * stands / lead` under `decay`. Refused when `temperature > 0`. |
 | `kv-pressure` | `spread` | number | Above 0; 1 or above is off | `1` | The KV-use spread above which load wins over affinity. |
 | `kv-pressure` | `ceiling` | number | Above 0; 1 or above is off | `1` | The KV use of the hottest worker at which load wins over affinity. |
 | `warmup-slice` | `secs` | integer | 0 or above; 0 is off | `60` | How long after it joins a worker counts as young, in seconds, unless its index grows by `blocks` blocks first. |
@@ -152,6 +171,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `consistent-hash` | `prefix_tokens` | integer | 1 or above | Unset | The depth at which a request with no routing key is keyed by its prefix, in tokens. |
 | `consistent-hash` | `bounded_load.factor` | number | 1 or above | `1.25` | The relative part of the bounded-load rule. |
 | `consistent-hash` | `bounded_load.abs_margin` | integer | 0 or above | `10` | The absolute part of the bounded-load rule, in requests. |
+| `consistent-hash` | `session_key_keeps_overloaded_owner` | boolean | `true` requires a lone ring without `prefix_tokens` or `bounded_load` and a bare `best` | `true` where allowed, otherwise `false` | While the binding steers, a session key can [keep its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). |
 | `resident-work` | `request_tokens` | integer | 0 or above | Required | What one request adds to a worker's resident tokens. |
 | `least-cost` | `terms` | map of value name to coefficient | At least one; no coefficient of 0; each from -1e15 to 1e15 | Required | The fields whose weighted sum is a worker's cost. |
 | `least-cost` | `margin` | number, or a map of `absolute` and `relative` | `absolute` 0 to 1e15; `relative` 0 to 1e6 | `0` | How far above the least cost a worker still ties for the top score. |
@@ -189,28 +209,42 @@ Without the block, write `sticky_header`: the validator says it must be `named w
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `load_limits` | list of load limits | At most 4; only with a `scheduler` | `[]` | What the workers can hold: the limits that the scheduler holds requests for. |
-| `scheduler` | map | See below; only with a load limit | Unset; required with a load limit | The queues that hold requests while a load limit is full. |
-| `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of a load limit's room and a rate limit's budget one host may use. |
+| `load_limits` | map from role to list of load limits | At least one per listed role, at most six in all | Unset | Each role (`single`, `prefill`, `decode` or `encode`) must belong to every plan that uses the admission. |
+| `scheduler` | map | Required exactly when a load limit counts sends | Unset | Queues for limits with a `sent.` metric. |
+| `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of each worker's ceiling and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
 An admission that a binding names is on.
 One that no binding names is checked for its shape and does nothing.
-A load limit and a scheduler come together: a spec that writes one without the other is refused.
+Limits that read only reports or signals steer placement without holding requests.
 
-### `admissions.<name>.load_limits[]`
+### `admissions.<name>.load_limits.<role>[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `pool` | string | A side of the plan of each binding that names the admission | The one side of `single` | The side whose pool the load limit reads. |
-| `used` | map of value name to coefficient | At least one; no coefficient of 0 | Required | The pool's used amount, summed as `has-room` sums it. A `sent.` term leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
-| `capacity_per_worker` | number, or `signal.<name>` | A number above 0 | Required | One worker's capacity, in the units of `used`. |
-| `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
-| `reopen` | number | Above 0, at most 1 | `0.9` | The share of the ceiling at which a crossed load limit clears. |
+| `limit` | number, `signal.<name>` or `load.max_running` | A number from 1e-12 to 1e12 | Required | The most for one worker, in the units of `metrics`. A signal's value above 0 reads from 1e-12 to 1e12. `load.max_running` reads each worker's own running window. |
+| `metrics` | list of metrics | At least one | Required | A worker's load, measured against the limit. A `sent.` metric leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
+| `metrics[].name` | string | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name. No name twice in one load limit | Required | The worker value this metric reads. |
+| `metrics[].multiplier` | number | Above 0, at most 1e15 | `1` | What one unit of the value counts. |
+| `headroom_percent` | number | A whole number, 0 to 99 | `0` | The percent of the limit kept free: what is left is the worker's ceiling. |
+| `reopen_at_percent` | number | A whole number, 1 to 100 | `90` | The percent of its ceiling at which an overloaded worker has capacity again. |
 
-One value name of `used` is a load limit's own: `sent.uncached_tokens`, on the `single` side, in a host's own process and in the standalone service.
-A load limit of the `prefill` or `decode` side takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
+`load.max_running` counts requests, so its metrics should count requests too: `load.running`, `load.queued` or `sent.requests`, or `sent.in_flight` on its own.
+Summing `sent.in_flight` with `load.running` or `load.queued` counts a running or queued request twice.
+A worker that states no running window always has capacity under such a limit.
+One worker's metrics sum to at most 1e27: more is over every ceiling a role can state, so no judgment changes.
+The reader knows no unit of a metric, and takes a token metric under it unchecked.
+
+Two names in `metrics` are a load limit's own.
+`sent.uncached_tokens` works for the `single` role in a host's own process and in the standalone service.
+A load limit of the `prefill` or `decode` role takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
 Every other load limit refuses it.
+
+`sent.in_flight` works for the `single` role under a host that says `counting_worker_load`.
+Every other load limit refuses it.
+It counts every load guard this host holds on the worker, across routes, models, bindings and classic placements, rather than only this admission's requests.
+A load report does not clear it, and normal completions free room at the next restate.
+A batch of N sub-requests is admitted as one request and can push the count up to N-1 past the limit.
 
 ### `admissions.<name>.scheduler`
 
@@ -229,12 +263,17 @@ Every other load limit refuses it.
 | `priority` | integer | A signed 32-bit integer that no other queue of the scheduler states | Unset: the top queue, holding every priority above the others (one queue at most) | The queue holds its priority and every lower number above the next queue's priority. The lowest queue holds every number below its own. |
 | `size` | integer | 1 to 65535; at most the scheduler's `size` where one is written | Required | The most tickets of the queue's bands at one time, beside the scheduler's cap over every queue. |
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
-| `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of every load limit's ceiling that the bands under the queue leave free, but for a starved ticket. |
-| `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
-| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, the tightest fit, the smallest that fits, or the next tenant's earliest that fits. |
-| `can_preempt` | boolean | `true` only where another queue's band lies under the queue | `false` | Whether a request of the queue's bands that would wait puts one placed request of a lower band out, before that request's first data frame. |
+| `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of each worker's ceiling that the bands under the queue leave free, but for a starved ticket. |
+| `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, by each worker's whole ceiling. |
+| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Selects the first request, the earliest fit on one worker, the tightest fit on one worker, the smallest request, or the next tenant's earliest request. |
+| `can_preempt` | boolean | `true` only where a queue under the queue writes `preemptible: before_first_byte` or `always` | `false` | Whether a request of the queue's bands that would wait evicts one placed request of a lower queue, as far as that queue's `preemptible` reaches. |
+| `preemptible` | string | `never`, `before_first_byte` or `always`; without effect where no queue over the queue writes `can_preempt: true` | `never` | How far an eviction reaches into the queue's requests. One whose client received nothing waits again, first among those of its queue. Under `always` any other ends with an error. |
 
 A request whose band no queue takes is never held.
+
+Under a controller a queue's `never` holds, and its other two values act alike: a request is evicted before its first byte alone, and ends.
+An SMG gateway does not put a request back yet: it answers 503, and it reads `always` as `before_first_byte`.
+
 A queue that states no `priority` is the top queue: it takes every band above the other queues.
 One queue at most leaves it out.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
@@ -243,12 +282,14 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
+| `shared` | boolean | `false` or `true` | `false` | Each tenant has its own budget. Set `true` for one budget across the admission. |
+| `by` | string | `tenant` or `admission` | Unset | Deprecated for one release. Use `shared: false` for `tenant` and `shared: true` for `admission`. A limit cannot set both keys. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
 | `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
 | `uncached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
 | `cached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
 | `output_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
+| `input_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in input tokens a minute: the whole prompt, cached or not. |
 | `burst_s` | integer | 1 to 60 | `60` | The seconds of each amount that a limit's counter holds: what bounds a burst. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
 | `refusal` | map | See [below](#refusal); the limits in `enforce` of one admission that state one amount answer alike | Status 429 and no header | How a request over the limit's budget is answered. |
@@ -276,11 +317,11 @@ Under any other host a block in an admission that a binding names is refused.
 The refusal names the block's path: `admissions.<name>.rate_limits[N].refusal`, or `admissions.<name>.scheduler.refusal`.
 The engine hands such a host the block of the place that refused, beside the refusal: [Admissions](policy-spec.md#admissions) has the rules.
 
-### The seven words of the old layout
+### The six words of the old layout
 
 A spec that writes one of these words is refused at the word's path, and the refusal names its new place.
-The words stay known for one release.
-An eighth old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
+The words stay known for one release, as do [a load limit's old words](#a-load-limit-of-the-list-form).
+A seventh old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
 
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: -1`.
 The refusal of `queue_size` says so, and `queue_timeout_ms` moves into that same queue.
@@ -295,16 +336,40 @@ The reader refuses `enabled` on an admission as an unknown field.
 | `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`, in the queue that takes the `size`. |
 | `admissions.<name>.retry_after_s` | null | A value is refused | `scheduler.retry_after_s` |
 | `admissions.<name>.bands` | null | A value is refused | `scheduler.queues`: an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`. |
-| `admissions.<name>.load_limits[].capacity` | null | A value is refused | `capacity_per_worker` |
+
+### A load limit of the list form
+
+A list under `load_limits` is refused with words that name the map by role.
+Each old word of a load limit is refused at its path, and the refusal names the word written now.
+
+| Old form | Written now |
+|---|---|
+| `load_limits: [ ... ]` | A map by role: each load limit under `single`, `prefill`, `decode` or `encode` |
+| `pool: decode` | The role's key, `load_limits.decode` |
+| `used: { load.queued: 1 }` | `metrics: [{ name: load.queued, multiplier: 1 }]` |
+| `capacity_per_worker: C`, or `capacity: C` | `limit: C` |
+| `headroom: h` | `headroom_percent: 100h` |
+| `reopen: r` | `reopen_at_percent: 100r` |
+
+The new form cannot say two things that the list form took.
+A multiplier at or under 0 is refused.
+A headroom or a reopen mark that is not a whole percent is refused: write the nearest whole one in its field's bounds.
+So `headroom: 0.999` is written `headroom_percent: 99`, and `reopen: 0.001` is written `reopen_at_percent: 1`.
 
 ## `tenants.<id>`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `max_priority` | integer | A signed 32-bit integer | Unset: no bound | The tenant's highest priority band: the engine cuts the band a request of the tenant states to it. |
+| `max_priority` | integer | A signed 32-bit integer | Unset: that of the `"*"` entry, and with none there `view.priority.default` | The tenant's cap: the engine cuts a request's priority to it. A request may state less. |
+| `priority` | integer | At most the tenant's cap | The `priority` of `"*"`, else `view.priority.default` | The priority a request asks for when its header and host supply none. |
 
 The key `"*"` is every request that no id names, and a request of no tenant too.
 A binding's `match.tenant` and each of its `canary.tenants` must be listed by their own ids.
+An entry that writes neither field only lists its tenant.
+
+A tenant's cap is the first written of its own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.
+With no written cap, `view.priority.default` bounds every request under the priority table.
+A request may always ask for less.
 
 ## `plans.pd-pair`
 
@@ -348,6 +413,8 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 | `waiting_requests` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `token_usage` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
+
+A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
 
 ### `bindings[].canary`
 

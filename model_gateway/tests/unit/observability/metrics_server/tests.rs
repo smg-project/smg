@@ -1,4 +1,7 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroU32,
+};
 
 use http::HeaderMap;
 use serde_json::json;
@@ -23,9 +26,8 @@ use crate::{
     server::http_client,
 };
 
-/// The scrapes of one endpoint started with `engine`, under a recorder
-/// of its own: one ahead of each of `steps`, in turn, and one after the
-/// last. Each scrape is answered with success, or the case fails.
+/// Scrape one endpoint with its own recorder before each step and once after the last step.
+/// Every scrape must succeed.
 async fn scraped_around(
     engine: Option<&'static InProcess>,
     steps: &mut [&mut dyn FnMut()],
@@ -51,17 +53,12 @@ async fn scraped_around(
     }
 }
 
-/// One scrape of an endpoint started with `engine`, under a recorder of
-/// its own.
 async fn scraped(engine: Option<&'static InProcess>) -> String {
     scraped_around(engine, &mut []).await.remove(0)
 }
 
-/// A scrape of a gateway that started Grand Central publishes that
-/// engine's shadow counts: a zero series of each kind for the binding
-/// that names a shadow, before any request. A gateway that started no
-/// engine publishes no such family, and neither does an engine whose
-/// policy document names no shadow.
+/// Each shadow kind starts at zero for a binding with a shadow. The family is absent
+/// if the gateway has no engine or the spec names no shadow.
 #[tokio::test]
 async fn a_scrape_publishes_the_shadow_counts_of_the_engine_it_was_started_with() {
     let engine = |spec| -> &'static InProcess { Box::leak(Box::new(InProcess::new(spec))) };
@@ -79,10 +76,7 @@ async fn a_scrape_publishes_the_shadow_counts_of_the_engine_it_was_started_with(
     }
 }
 
-/// A scrape of a gateway that started Grand Central publishes the
-/// panics that engine held and counted: a series of each kind, at zero
-/// before any panic. A gateway that started no engine publishes no such
-/// family.
+/// Faults count panics caught by the engine. Each kind starts at zero.
 #[tokio::test]
 async fn a_scrape_publishes_the_fault_counts_of_the_engine_it_was_started_with() {
     let preset = PolicySpec::preset("round_robin").expect("a stock preset");
@@ -95,15 +89,8 @@ async fn a_scrape_publishes_the_fault_counts_of_the_engine_it_was_started_with()
     assert!(!classic.contains("smg_policy_faults_total"), "{classic}");
 }
 
-/// A scrape of a gateway that started Grand Central shows the spec that
-/// engine runs, from the first scrape: the number the engine runs it
-/// under, and the specs the engine was handed by result, its start's as
-/// the first it put in force. A spec the engine puts in force between two
-/// scrapes moves the gauge to its number and counts one more applied, and
-/// one the engine refuses counts one refusal and moves nothing else. Each
-/// family stands once on the page. A spec that states no generation runs
-/// under 0, and the gauge reads 0 for it. A gateway that started no engine
-/// publishes neither family.
+/// The startup spec counts as applied. An omitted generation reads as zero.
+/// Rejecting a spec increments only the rejection count.
 #[tokio::test]
 async fn a_scrape_shows_the_spec_of_the_engine_it_was_started_with() {
     let numbered = |number: u64| {
@@ -152,22 +139,33 @@ async fn a_scrape_shows_the_spec_of_the_engine_it_was_started_with() {
     assert!(!classic.contains("smg_policy_spec_"), "{classic}");
 }
 
-/// A scrape of a gateway that started Grand Central shows the size of
-/// that engine's session table, under the gauge of the classic manual
-/// cache. After requests of three keys under a sessions rule it shows
-/// three, the table's own count. A fourth key enters between two scrapes
-/// of the one endpoint, and the second shows four: each scrape sets the
-/// gauge to what it read. The registry made for that engine made no
-/// classic policy, so the scrape is the gauge's one writer there.
-///
-/// An engine whose table has recorded no key shows zero: here one under
-/// a policy document with no sessions rule. A scrape of a gateway that
-/// started no engine writes nothing of the gauge. No manual policy wrote
-/// it here either, so that scrape holds no sample of it.
+/// `smg_policy_hosts` reads 0 until a count, then the last; none with no engine.
+#[tokio::test]
+async fn a_scrape_shows_the_count_of_gateways_stated_to_the_engine() {
+    let preset = PolicySpec::preset("round_robin").expect("a stock preset");
+    let plain = AppliedSpec::validate(&preset).expect("a valid policy document");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(plain)));
+    let mut state = || engine.set_hosts(NonZeroU32::new(3).expect("a count"));
+    let scrapes = scraped_around(Some(engine), &mut [&mut state]).await;
+    assert!(
+        scrapes[0].contains("smg_policy_hosts 0\n"),
+        "{}",
+        scrapes[0]
+    );
+    assert!(
+        scrapes[1].contains("smg_policy_hosts 3\n"),
+        "{}",
+        scrapes[1]
+    );
+
+    let classic = scraped(None).await;
+    assert!(!classic.contains("smg_policy_hosts"), "{classic}");
+}
+
+/// Each scrape with an engine sets the classic manual cache gauge to the session count.
+/// Without an engine the scrape leaves it alone. Here no classic manual policy writes it either.
 #[tokio::test]
 async fn a_scrape_shows_the_size_of_the_session_table_of_the_engine_it_was_started_with() {
-    // The registry of a gateway under the manual policy's settings whose
-    // requests the engine places, and the engine of that policy's preset.
     let settings = PolicyConfig::Manual {
         eviction_interval_secs: 60,
         max_idle_secs: 14_400,
@@ -183,8 +181,7 @@ async fn a_scrape_shows_the_size_of_the_session_table_of_the_engine_it_was_start
     let registry = WorkerRegistry::new();
     let worker = ready_worker("http://h:1", MODEL);
     registry.register(worker).expect("the worker registers");
-    // A request of `key`, placed by the engine. The case keeps each
-    // placement to its own end: none is let go ahead of a scrape.
+    // Keep each placement alive until after the final scrape.
     let place = |key: &str| {
         let mut headers = HeaderMap::new();
         headers.insert("x-smg-routing-key", key.parse().unwrap());
@@ -214,7 +211,6 @@ async fn a_scrape_shows_the_size_of_the_session_table_of_the_engine_it_was_start
     assert_eq!(session_keys(&classic), None, "{classic}");
 }
 
-/// The six admission families the engine writes, each with its kind.
 const ADMISSION_FAMILIES: [(&str, &str); 6] = [
     ("smg_policy_admission_requests_total", "counter"),
     ("smg_policy_admission_tickets_total", "counter"),
@@ -224,25 +220,14 @@ const ADMISSION_FAMILIES: [(&str, &str); 6] = [
     ("smg_policy_admission_load_limit_workers", "gauge"),
 ];
 
-/// A scrape of a gateway that started Grand Central under a spec with an
-/// admission on shows that engine's admission series. The engine writes
-/// them behind the page's other text and no recorder of the gateway holds
-/// one, so each family stands under one `# TYPE` line on the whole page.
-///
-/// The first scrape reads the held band's count at zero, ahead of any
-/// request, and shows no load limit: no model was asked. A request of that band
-/// is placed between two scrapes of the one endpoint. The second scrape
-/// counts it and shows the load limit of its model with the one worker it
-/// counts.
-///
-/// An engine whose spec turns no admission on shows none of the six
-/// names, and neither does a gateway that started no engine.
+/// With admission enabled, the engine appends its series after the recorder output.
+/// The gateway recorder must omit them to avoid duplicate `# TYPE` lines.
 #[tokio::test]
 async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with() {
     let config = RouterConfig::default();
     let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
     let admission = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+        "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
@@ -261,8 +246,7 @@ async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with()
     let registry = WorkerRegistry::new();
     let worker = ready_worker("http://h:1", MODEL);
     registry.register(worker).expect("the worker registers");
-    // One request of the `bulk` band, which the admission holds. The case
-    // keeps its placement to its own end.
+    // No load limit appears until a model is requested. Hold the bulk placement through the scrape.
     let mut placed = Vec::new();
     let mut bulk = || {
         let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
@@ -286,7 +270,7 @@ async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with()
     );
     assert!(second.contains(&passed(1)), "{second}");
     let workers = format!(
-        "smg_policy_admission_load_limit_workers{{admission=\"batch\",model=\"{MODEL}\",load_limit=\"0\"}} 1\n"
+        "smg_policy_admission_load_limit_workers{{admission=\"batch\",model=\"{MODEL}\",role=\"single\",load_limit=\"0\"}} 1\n"
     );
     assert!(second.contains(&workers), "{second}");
     for (family, kind) in ADMISSION_FAMILIES {
@@ -308,7 +292,6 @@ async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with()
 
 #[tokio::test]
 async fn ipv6_host_binds_ipv6_with_or_without_brackets() {
-    // Nothing to assert on a host without an IPv6 loopback.
     if std::net::TcpListener::bind("[::1]:0").is_err() {
         return;
     }
@@ -412,8 +395,7 @@ async fn busy_port_returns_error_instead_of_panicking() {
     assert!(err.contains("failed to bind metrics server"), "got: {err}");
 }
 
-/// The metrics and the probe listener end a connection that sends no
-/// request at the header read bound, as the data listener does.
+/// Silent connections get the same header read timeout on metrics, probe and data listeners.
 #[tokio::test]
 async fn side_listeners_end_a_connection_that_sends_no_request() {
     use tokio::io::AsyncReadExt;

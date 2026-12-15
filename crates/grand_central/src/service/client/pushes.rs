@@ -121,6 +121,11 @@ use crate::{
 /// the call stated: `engine` takes the whole of each limit. A host under a
 /// link's keeper says nothing: the keeper's reader says the word on the
 /// catalog it is handed.
+///
+/// Each hello of `link` states the digest of `engine`'s spec in force. A
+/// hello states the settings digest once the host names its breaker
+/// settings ([`Link::state_breaker_settings`]); a keeper names them from
+/// its `Objects`.
 pub async fn apply_pushes(
     link: &Link,
     engine: &InProcess,
@@ -133,6 +138,7 @@ pub async fn apply_pushes(
     let mut counts = link.gateways();
     // The count that a frame stated ahead of this reader's start.
     state_hosts(engine, *counts.borrow_and_update());
+    link.read_spec_from(engine.digest_in_force());
     loop {
         let push = tokio::select! {
             // The push's arm first: the count that stands beside a push is

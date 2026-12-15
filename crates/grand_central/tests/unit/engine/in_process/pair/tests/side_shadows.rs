@@ -742,10 +742,10 @@ fn a_sides_shadow_of_another_column_is_skipped_and_counted() {
 }
 
 /// Beside a pair whose decode side the binding's all-vetoed rule steered,
-/// the decode's shadow is put to that rule as its live side is: it takes
-/// the decode the rule took for the live side and is counted as agreed.
-/// The rule's pick is no stage's, so the shadow's picker is not asked. The
-/// prefill's shadow is asked and compared.
+/// the decode's shadow is put to that rule as its live side is: its own
+/// picker places among the decodes over their thresholds, and it is
+/// compared with the live side's. The prefill's shadow is asked and
+/// compared too.
 #[test]
 fn a_decode_shadow_beside_a_decode_the_rule_steered_is_put_to_the_rule() {
     let next = [Some(Rule::Place(1)); 2];
@@ -767,13 +767,13 @@ fn a_decode_shadow_beside_a_decode_the_rule_steered_is_put_to_the_rule() {
     let decided = paired(&host);
     let live = decided.decision.pick().expect("a pair");
     assert_eq!(live.trace.lifted, LiftedVeto::Overload);
-    assert_eq!(side_kinds(&host), [[0, 1, 0, 0], [1, 0, 0, 0]]);
-    assert_eq!(seen.asks(), [1, 0]);
+    assert_eq!(side_kinds(&host), [[0, 1, 0, 0], [0, 1, 0, 0]]);
+    assert_eq!(seen.asks(), [1, 1]);
 }
 
 /// Beside a pair the pair's default made, each side's shadow follows the
 /// default as its live side does and is compared: it is not counted as
-/// skipped. The default's picks are no stage's, so neither shadow's picker
+/// skipped. The default's picks are its profiles', so each shadow's picker
 /// is asked.
 #[test]
 fn a_sides_shadow_beside_the_pairs_default_is_compared() {
@@ -799,7 +799,7 @@ fn a_sides_shadow_beside_the_pairs_default_is_compared() {
         let (said, skipped) = (side.iter().sum::<u64>(), side[3]);
         assert_eq!((said, skipped), (1, 0), "{kinds:?}");
     }
-    assert_eq!(seen.asks(), [0, 0]);
+    assert_eq!(seen.asks(), [1, 1]);
 }
 
 /// A sessions rule on the pair's binding, with no cap, that leaves a new
@@ -1650,8 +1650,6 @@ fn a_veto_beside_a_side_whose_shadow_shows_its_rows_is_written_into_them() {
             assert_eq!(pair, alone, "{preset}, seed {seed}");
         }
         let handed = std::mem::take(&mut *opens.lock());
-        // Each side that was asked opened its scope once, over rows that
-        // carry its side's veto.
         let said = side_kinds(&host);
         let asked = said.map(|side| side.iter().sum::<u64>() - side[3]);
         assert_eq!(

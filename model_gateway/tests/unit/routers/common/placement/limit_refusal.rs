@@ -3,31 +3,38 @@
 //! `admission-limit`, with a retry hint. Each case of an answer hands a
 //! judge the engine's answer as given and reads what the judge makes of
 //! it. The cases behind them run an engine under a limit of a spec. They
-//! read what a pair that waits for a prefill's slot is charged, what a
-//! request over a limit in `enforce` is answered (the limit's 429, whose
-//! message says the amount that had no room), and where a limit leaves a
-//! plain request to one pick.
+//! check the charge for a pair that waits for a prefill slot, the status
+//! and headers of a refusal, the amount its message names and when a
+//! plain request needs only one pick.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
 use smg_grand_central::{
-    document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec},
+    document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, SpecError},
     engine::ADMISSION_LIMIT,
 };
+use smg_worker::test_support::worker_with_model_aliases;
 
 use super::{
     hold::limited_spec,
-    tests::{engine_on, one_pair, pairs_of, pd_registry, MODEL},
+    tests::{engine_on, http_registry, one_pair, pairs_of, pd_registry, MODEL},
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
-    middleware::test_support::json_of,
-    routers::common::{
-        prefill_admission::{acquire_prefill, PrefillAdmission},
-        retry::is_retryable_response,
+    app_context::testing::create_test_app_context,
+    config::types::{PolicyConfig, RouterConfig},
+    middleware::{test_support::json_of, TenantRequestMeta},
+    routers::{
+        common::{
+            prefill_admission::{acquire_prefill, PrefillAdmission},
+            retry::is_retryable_response,
+        },
+        pd_router::PDRouter,
+        router::Router,
+        RouterTrait,
     },
+    tenant::TenantKey,
 };
 
 /// The engine's shed for `reason` under `name`, with the hint `secs`.
@@ -177,7 +184,10 @@ pub(super) fn counted(policies: &PolicyRegistry) -> [u64; 2] {
 /// `document` under `limits` ([`limited_spec`]), checked as the engine
 /// takes one.
 fn limited_by(document: PolicySpec, limits: serde_json::Value) -> AppliedSpec {
-    AppliedSpec::validate(&limited_spec(document, limits)).expect("a valid document")
+    let config = RouterConfig::default();
+    config
+        .hosted_policy(&limited_spec(document, limits), &config.stage_table(None))
+        .expect("the gateway accepts the limits")
 }
 
 /// A gateway of one pair whose engine runs the stock pair document under
@@ -200,7 +210,7 @@ fn selection<'a>(
 ) -> impl for<'c> FnMut(Option<&PrefillSelectionContext<'c>>) -> Result<PlacedPair, Box<PairFailure>>
        + Send
        + 'a {
-    let mut ran = false;
+    let mut ran = Runs::default();
     move |capacity| {
         let inputs = PlacementInputs::default().at_run(&mut ran);
         let stated = Stated::nothing;
@@ -224,8 +234,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let first = acquire_prefill(
         Some(&admission),
@@ -372,6 +382,84 @@ fn a_request_larger_than_a_whole_budget_is_answered_429_with_no_hint() {
     assert_eq!(hint(&refusal(*verdict)), None);
     let fits = single_asked(&gateway, || Stated::nothing().sized(4));
     assert!(fits.is_ok(), "a body of the whole budget passes");
+}
+
+#[test]
+fn a_refusal_block_cannot_set_headers_owned_by_the_gateway() {
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    for header in [
+        "x-smg-error-code",
+        "x-request-id",
+        "request-id",
+        "x-smg-preempted",
+        "x-smg-parser",
+        "x-smg-routed-worker-id",
+        "x-smg-cache-trace",
+        "x-smg-priority",
+        "traceparent",
+        "tracestate",
+        "access-control-allow-origin",
+        "access-control-expose-headers",
+    ] {
+        for field in ["rate_limits[1]", "scheduler"] {
+            let mut spec = serde_json::to_value(hold::holding_spec(1000, false)).expect("a spec");
+            let admission = &mut spec["admissions"]["batch"];
+            admission["rate_limits"] = serde_json::json!([
+                { "requests_per_minute": 60, "mode": "enforce" },
+                { "tokens_per_minute": 600, "mode": "enforce" }
+            ]);
+            let place = if field == "scheduler" {
+                &mut admission["scheduler"]
+            } else {
+                &mut admission["rate_limits"][1]
+            };
+            place["refusal"]["headers"][header] = "other".into();
+            let mut document: PolicySpec = serde_json::from_value(spec).expect("a policy spec");
+            let error = config.hosted_policy(&document, &stages).err();
+            let Some(SpecError::BadField { path, value, .. }) = error else {
+                panic!("expected a reserved header, got {error:?}");
+            };
+            assert_eq!(path, format!("admissions.batch.{field}.refusal.headers"));
+            assert_eq!(value, header);
+            document.bindings[0].admission = None;
+            assert!(config.hosted_policy(&document, &stages).is_ok());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limit_uses_its_refusal_block_and_names_the_amount() {
+    let headers = serde_json::json!({ "x-busy": "tokens", "x-site": "east" });
+    let forbidden = serde_json::json!({ "status": 403, "headers": headers });
+    let headers_only = serde_json::json!({ "headers": headers });
+    for (refusal, status, kind) in [
+        (forbidden, StatusCode::FORBIDDEN, "permission_error"),
+        (
+            headers_only,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+        ),
+    ] {
+        let mut limits = enforced("tokens_per_minute", 4);
+        limits[0]["refusal"] = refusal;
+        let gateway = single_under(limits);
+        let Err(verdict) = single_asked(&gateway, || Stated::nothing().sized(5)) else {
+            panic!("five tokens exceed the whole budget");
+        };
+        let reply = answer(*verdict);
+        let code = "policy_rate_limit_exceeded";
+        assert_eq!(hold::read(&reply), (status, code, None));
+        assert_eq!(reply.headers()["x-busy"], "tokens");
+        assert_eq!(reply.headers()["x-site"], "east");
+        let body = json_of(reply).await;
+        assert_eq!(body["error"]["type"], kind);
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(
+            body["error"]["message"],
+            "A rate limit of the policy spec in force refused this request: no room in its tokens"
+        );
+    }
 }
 
 /// A limit's 429 says the amount that the request's refusal names: the
@@ -700,8 +788,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let admitted = || {
         acquire_prefill(
@@ -754,4 +842,178 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
         "the seconds until the limit has room"
     );
     assert_eq!(counted_as(&policies, "refused"), [2, 1]);
+}
+
+/// The engine's shed as saturated is the overload refusal over a pool in
+/// which no worker flags itself overloaded, with the shed flag off.
+#[test]
+fn an_overload_refusal_does_not_need_a_worker_flag() {
+    let registry = http_registry(&["http://h:1", "http://h:2"]);
+    let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
+    let saturated = SingleMiss::of(&shed(ShedReason::Saturated, "has-capacity", 1));
+    let refusal = match miss_failure(saturated, pool.as_slice(), MODEL, false) {
+        PlacementFailure::AllOverloaded(refusal) => refusal,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refusal.headers().contains_key("retry-after"));
+}
+
+fn refusing_profile() -> PolicySpec {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {"p": {
+            "filter": ["healthy", {"has-capacity": {"refuse_when_all_overloaded": true}}],
+            "pick": "round-robin"
+        }},
+        "bindings": [{"profile": "p"}]
+    }))
+    .expect("a policy spec")
+}
+
+#[tokio::test]
+async fn a_streamed_overload_refusal_spends_one_request_and_never_returns_the_body() {
+    use axum::{body::Body, http::Request};
+
+    use crate::app_context::testing::app_context_for_tests;
+
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        max_buffered_request_bytes: 0,
+        ..RouterConfig::default()
+    };
+    let url = "http://127.0.0.1:9711";
+    let registry = Arc::new(http_registry(&[url]));
+    let worker = registry.get_by_url(url).expect("one worker");
+    assert!(registry.set_worker_overloaded(&worker, true));
+    let app = app_context_for_tests(config, registry);
+    let spec = limited_by(refusing_profile(), enforced("requests_per_minute", 1));
+    engine_on(&app.policy_registry, spec);
+    let router = Router::new(&app).await.expect("the router");
+    for (status, code, charges) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+            [1, 0],
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            POLICY_RATE_LIMIT_CODE,
+            [1, 1],
+        ),
+    ] {
+        let request = Request::post("/generate")
+            .header("content-length", "2")
+            .body(Body::from("{}"))
+            .expect("a streamable body");
+        let response = router
+            .route_streaming_request(request, "/generate", false)
+            .await
+            .expect("the first placement answered the request");
+        assert_eq!(response.status(), status);
+        assert_eq!(error::extract_error_code_from_response(&response), code);
+        assert!(hint(&response).is_some());
+        assert_eq!(counted_as(&app.policy_registry, "refused"), charges);
+    }
+}
+
+#[tokio::test]
+async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
+    let app = create_test_app_context();
+    let registry = &app.worker_registry;
+    for (url, role) in [
+        ("http://127.0.0.1:9710", WorkerType::Prefill),
+        ("http://127.0.0.1:9711", WorkerType::Regular),
+    ] {
+        let worker = worker_with_model_aliases(url, MODEL, &[], role);
+        registry.register(Arc::clone(&worker)).expect("registered");
+        assert!(registry.set_worker_overloaded(&worker, true));
+    }
+    engine_on(
+        &app.policy_registry,
+        AppliedSpec::validate(&refusing_profile()).expect("a refusing profile"),
+    );
+    let pair = PDRouter::new(&app).await.expect("the pair router");
+    let single = Router::new(&app).await.expect("the single router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let overloaded = overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE;
+    let routes: [(&dyn RouterTrait, &str, bool); 2] = [
+        (&pair, "no_prefill_servers", false),
+        (&single, overloaded, true),
+    ];
+    for (router, code, shed) in routes {
+        let body = serde_json::from_value(serde_json::json!({
+            "model": MODEL, "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .expect("a token count");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let response = router
+            .route_messages_count_tokens(None, &tenant, body, MODEL)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error::extract_error_code_from_response(&response), code);
+        assert_eq!(hint(&response).is_some(), shed);
+        let series = r#"smg_worker_overload_shed_total{stage="selection"} "#;
+        let page = recorder.handle().render();
+        let count = page.lines().find_map(|line| line.strip_prefix(series));
+        assert_eq!(count.unwrap_or("0"), if shed { "1" } else { "0" }, "{code}");
+    }
+}
+
+/// Rows: the engine's side, whether the request may use the prefill and the decode, the role.
+#[test]
+fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_request() {
+    let registry = one_pair();
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let pairs = pairs_of(&registry, &policies);
+    assert!(!refuses_overloaded(&shed(
+        ShedReason::NoEndpoints,
+        "healthy",
+        1
+    )));
+    for (side, takes, expected) in [
+        (Some(PairSide::Prefill), [true, false], WorkerRole::Decode),
+        (Some(PairSide::Decode), [false, true], WorkerRole::Prefill),
+        (Some(PairSide::Prefill), [true, true], WorkerRole::Prefill),
+        (Some(PairSide::Decode), [true, true], WorkerRole::Decode),
+        (None, [true, true], WorkerRole::Decode),
+    ] {
+        let reads = AtomicUsize::new(0);
+        let filter = |worker: &dyn Worker| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            takes[usize::from(worker.worker_type() == &WorkerType::Decode)]
+        };
+        let inputs = PlacementInputs {
+            candidate_filter: Some(&filter),
+            ..PlacementInputs::default()
+        };
+        let saturated = Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            emptied_by: "not-overloaded",
+            retry_after_secs: 1,
+            side,
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let PairFailure { role, verdict } = *pair_unplaced(
+            &registry, &policies, MODEL, &pairs, None, &inputs, &saturated, None, None, None,
+        );
+        assert_eq!(role, expected, "{takes:?}");
+        let page = recorder.handle().render();
+        let counted = page
+            .lines()
+            .any(|line| line.starts_with("smg_worker_overload_shed_total"));
+        match verdict {
+            PlacementFailure::AllOverloaded(refusal) if takes == [true, true] => {
+                assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(hint(&refusal).is_some());
+                assert!(counted);
+                assert_eq!(reads.load(Ordering::Relaxed), 2, "one worker of each side");
+            }
+            PlacementFailure::ShedUnder(_) if takes != [true, true] => assert!(!counted),
+            other => panic!("{takes:?}: {other:?}"),
+        }
+    }
 }
