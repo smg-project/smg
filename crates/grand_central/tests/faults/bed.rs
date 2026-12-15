@@ -1182,6 +1182,12 @@ impl Controllers {
         self.processes.replicas[1].gateway
     }
 
+    /// The `--controller-id` of the leader and of the standby.
+    pub fn ids(&self) -> (&str, &str) {
+        let replicas = &self.processes.replicas;
+        (&replicas[self.leads].id, &replicas[1 - self.leads].id)
+    }
+
     async fn control(&self) -> Result<GrandCentralClient<Channel>, String> {
         let control = self.processes.replicas[self.leads].control;
         let channel = Channel::from_shared(format!("http://{control}"))
