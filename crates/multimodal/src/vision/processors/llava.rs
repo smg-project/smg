@@ -4360,7 +4360,7 @@ mod tests {
         }
 
         // Mismatched batch shapes are refused before taking any pool storage,
-        // with the float path's exact `InvalidShape` error text.
+        // with the float path's exact error text.
         static MISMATCH_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         let big = lcg_rgb_image(512, 512, 85);
         let smaller = lcg_rgb_image(448, 448, 86);
@@ -4369,73 +4369,80 @@ mod tests {
         let same_width = lcg_rgb_image(512, 448, 88);
         let same_height = lcg_rgb_image(448, 512, 89);
         buffer_pool::with_pool(&MISMATCH_POOL, || {
-            // Prime the pool with the exact 4 MiB class a 2-image 512x512 bf16
-            // batch (3 MiB) would take, and verify a mismatched batch leaves
-            // it untouched.
-            let primed = buffer_pool::take(2 * 3 * 512 * 512 * 2);
-            let primed_cap = primed.capacity();
-            buffer_pool::recycle(primed);
+            // Prime both the 2 MiB class (2- and 3-image 336x336 bf16/f16
+            // wires) and the 4 MiB class (2-image 512x512 bf16/f16 and
+            // 2-/3-image 336x336 f32 wires) so any premature wire reservation
+            // in any float dtype drains `MISMATCH_POOL.held()`.
+            let primed_2m = buffer_pool::take(2 * 3 * 336 * 336 * 2);
+            let primed_4m = buffer_pool::take(2 * 3 * 512 * 512 * 2);
+            let primed_cap = primed_2m.capacity() + primed_4m.capacity();
+            buffer_pool::recycle(primed_2m);
+            buffer_pool::recycle(primed_4m);
             assert_eq!(MISMATCH_POOL.held(), primed_cap);
-            assert_llava_wire_matches_float_tensor(
+            let check_refused_untouched =
+                |proc: &LlavaProcessor, batch: &[&DynamicImage], case: &str| {
+                    let expected = proc
+                        .preprocess(batch)
+                        .expect_err("float path refuses mismatched or over-limit batch");
+                    for dtype in [
+                        EncoderDtype::BFloat16,
+                        EncoderDtype::Float16,
+                        EncoderDtype::Float32,
+                    ] {
+                        let actual = proc
+                            .preprocess_wire(batch, dtype)
+                            .expect("float wire dtype is handled")
+                            .expect_err("wire path refuses batch");
+                        assert_eq!(actual.to_string(), expected.to_string(), "{case} ({dtype})");
+                        assert_eq!(
+                            MISMATCH_POOL.held(),
+                            primed_cap,
+                            "{case} ({dtype}) took nothing from the pool"
+                        );
+                    }
+                };
+            check_refused_untouched(
                 &passthrough,
                 &[&big, &smaller],
                 "mismatched 512x512 + 448x448",
             );
-            assert_eq!(
-                MISMATCH_POOL.held(),
-                primed_cap,
-                "mismatched batch took nothing from the pool"
-            );
-            assert_llava_wire_matches_float_tensor(
+            check_refused_untouched(
                 &passthrough,
                 &[&huge_a, &small_b],
                 "mismatched 2048x2048 + 336x336",
-            );
-            assert_eq!(
-                MISMATCH_POOL.held(),
-                primed_cap,
-                "large mismatched batch took nothing from the pool"
             );
             // A later image that differs from the first in one dimension only.
             for (second, case) in [
                 (&same_width, "mismatched 512x512 + 512x448"),
                 (&same_height, "mismatched 512x512 + 448x512"),
             ] {
-                assert_llava_wire_matches_float_tensor(&passthrough, &[&big, second], case);
-                assert_eq!(
-                    MISMATCH_POOL.held(),
-                    primed_cap,
-                    "{case} took nothing from the pool"
-                );
+                check_refused_untouched(&passthrough, &[&big, second], case);
             }
-            // Refusal order on mismatched batches where an image also fails
-            // the decoder limit matches `preprocess` for every position: the
-            // mismatched image itself (`[336x336, 6700x6700]` on passthrough),
-            // first image refused, later image refused before or after a
-            // mismatch, and two later images both refused (the earlier wins).
+            // Mismatched batches where an image also fails the decoder limit:
+            // the mismatched image itself (`[336x336, 6700x6700]` on
+            // passthrough and `[336x336, 1x6700]` on pad), the first image, a
+            // later image after an earlier mismatch, and two later images both
+            // over the limit (the earlier wins), all matching `preprocess`
+            // without taking pool storage.
             let over_passthrough = DynamicImage::ImageLuma8(GrayImage::new(6700, 6700));
-            assert_llava_wire_matches_float_tensor(
+            check_refused_untouched(
                 &passthrough,
                 &[&small_b, &over_passthrough],
                 "passthrough [336x336, 6700x6700] limit before mismatch",
             );
-            assert_eq!(
-                MISMATCH_POOL.held(),
-                primed_cap,
-                "passthrough limit refusal took nothing from the pool"
-            );
 
             let pad_no_resize = LlavaProcessor::new_with_pad().with_preprocessor_config(&cfg);
+            let under_limit_strip = DynamicImage::ImageRgb8(RgbImage::new(1, 6688));
             let over_a = DynamicImage::ImageRgb8(RgbImage::new(1, 6700));
             let over_b = DynamicImage::ImageRgb8(RgbImage::new(1, 6800));
             for (batch, case) in [
                 (
-                    vec![&over_a, &smaller],
-                    "first image refused before mismatch",
+                    vec![&small_b, &under_limit_strip],
+                    "pad mismatched strip under limit returns InvalidShape",
                 ),
                 (
-                    vec![&small_b, &over_a, &smaller],
-                    "later image refused before mismatch",
+                    vec![&over_a, &smaller],
+                    "first image refused before mismatch",
                 ),
                 (vec![&small_b, &over_a], "mismatched image itself refused"),
                 (
@@ -4447,11 +4454,60 @@ mod tests {
                     "two later images refused: first wins",
                 ),
             ] {
-                assert_llava_wire_matches_float_tensor(&pad_no_resize, &batch, case);
+                check_refused_untouched(&pad_no_resize, &batch, case);
+            }
+        });
+
+        // A later image whose emitted size matches the first's but whose own
+        // preparation fails the decoder limit: sizes agree, so the wire is
+        // reserved and then freed when the write loop's `prepared_image` arm
+        // refuses it (formula road for square bf16; table road for f16, f32,
+        // and non-square bf16).
+        let thin = DynamicImage::new_rgb8(1, 1_586);
+        assert_llava_wire_matches_float_tensor(
+            &processor,
+            &[&small_b, &thin],
+            "later image refused after wire reserved (default square: formula bf16 + table f16/f32)",
+        );
+        let rect_crop_cfg = PreProcessorConfig {
+            crop_size: Some(std::collections::HashMap::from([
+                ("height".to_string(), 320),
+                ("width".to_string(), 336),
+            ])),
+            ..Default::default()
+        };
+        let rect_crop = LlavaProcessor::new().with_preprocessor_config(&rect_crop_cfg);
+        assert_llava_wire_matches_float_tensor(
+            &rect_crop,
+            &[&small_b, &thin],
+            "later image refused after wire reserved (rectangular crop: table bf16/f16/f32)",
+        );
+        static MATCH_REFUSAL_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&MATCH_REFUSAL_POOL, || {
+            let b_bf16 = buffer_pool::take(2 * 3 * 336 * 336 * 2);
+            let b_f16 = buffer_pool::take(2 * 3 * 336 * 336 * 2);
+            let b_f32 = buffer_pool::take(2 * 3 * 336 * 336 * 4);
+            let (cap_bf16, cap_f16, cap_f32) =
+                (b_bf16.capacity(), b_f16.capacity(), b_f32.capacity());
+            buffer_pool::recycle(b_bf16);
+            buffer_pool::recycle(b_f16);
+            buffer_pool::recycle(b_f32);
+            let mut remaining = cap_bf16 + cap_f16 + cap_f32;
+            assert_eq!(MATCH_REFUSAL_POOL.held(), remaining);
+            for (dtype, cap) in [
+                (EncoderDtype::BFloat16, cap_bf16),
+                (EncoderDtype::Float16, cap_f16),
+                (EncoderDtype::Float32, cap_f32),
+            ] {
+                assert!(processor
+                    .preprocess_wire(&[&small_b, &thin], dtype)
+                    .unwrap()
+                    .is_err());
+                remaining -= cap;
                 assert_eq!(
-                    MISMATCH_POOL.held(),
-                    primed_cap,
-                    "{case} took nothing from the pool"
+                    MATCH_REFUSAL_POOL.held(),
+                    remaining,
+                    "{dtype}: wire reserved on matching sizes is freed on trailing refusal"
                 );
             }
         });

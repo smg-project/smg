@@ -2811,11 +2811,14 @@ fn a_llava_wire_is_reserved_after_its_first_image_on_each_road() {
     );
 }
 
-/// A mismatched LLaVA 1.5 batch (`2048 x 2048` and `336 x 336` with resize and crop off)
-/// returns `InvalidShape` without reserving the 64 MiB (`bfloat16`/`float16`) or 128 MiB
-/// (`float32`) wire buffer on a cold pool: zero large allocations on each wire dtype. By
-/// contrast, the float path `preprocess` allocates both images' float tensors (48 MiB and
-/// 1.3 MiB) before `stack_batch` returns the same `InvalidShape`.
+/// Mismatched LLaVA 1.5 batches refused before wire reservation take neither the wire
+/// buffer nor any padded trailing image buffer on a cold pool. Passthrough
+/// `[2048 x 2048, 336 x 336]` returns `InvalidShape` with zero large allocations in every
+/// float dtype (no 64 MiB or 128 MiB wire, whereas `preprocess` allocates 48 MiB and
+/// 1.3 MiB tensors). Pad with resize off `[336 x 336, 1 x 6688]` returns `InvalidShape`
+/// and `[336 x 336, 1 x 6700]` returns the decoder-limit `ShapeError`, each with zero
+/// large allocations and total allocated bytes below the strip's own bytes (no 128 MiB
+/// padded square and no 2 MiB or 4 MiB wire).
 #[test]
 fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
     use common::counting_alloc::{record, recorded};
@@ -2862,42 +2865,89 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
         "float path allocates both tensors before stacking: {float_sizes:?}"
     );
 
-    for dtype in [
-        EncoderDtype::BFloat16,
-        EncoderDtype::Float16,
-        EncoderDtype::Float32,
-    ] {
-        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        let (wire_err, count, sizes) = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let recording = record();
-                    let (result, count) = counted(|| {
-                        processor
-                            .preprocess_wire(&[&huge, &small], dtype)
-                            .expect("a float dtype is written in one pass")
-                            .expect_err("mismatched batch is refused")
-                    });
-                    drop(recording);
-                    let (sizes, seen) = recorded();
-                    assert!(seen <= sizes.len(), "{dtype}: {seen} large requests");
-                    (result, count, sizes)
-                })
-                .join()
-                .expect("the wire call's thread")
-        });
-        assert!(
-            matches!(wire_err, TransformError::InvalidShape { .. }),
-            "{dtype}: {wire_err:?}"
-        );
-        assert_eq!(wire_err.to_string(), float_err.to_string(), "{dtype}");
-        assert_eq!(
-            count.large, 0,
-            "{dtype}: mismatched batch must reserve no wire buffer: {count:?}, large {sizes:?}"
-        );
-        assert!(
-            sizes.is_empty(),
-            "{dtype}: unexpected large requests: {sizes:?}"
-        );
+    let pad_no_resize = LlavaProcessor::new_with_pad().with_preprocessor_config(&config);
+    let strip_under = DynamicImage::ImageRgb8(RgbImage::new(1, 6688));
+    let strip_over = DynamicImage::ImageRgb8(RgbImage::new(1, 6700));
+    let pad_under_err = pad_no_resize
+        .preprocess(&[&small, &strip_under])
+        .expect_err("pad mismatched strip returns InvalidShape");
+    let pad_over_err = pad_no_resize
+        .preprocess(&[&small, &strip_over])
+        .expect_err("pad over-limit strip returns ShapeError");
+    assert!(matches!(pad_under_err, TransformError::InvalidShape { .. }));
+    assert!(matches!(pad_over_err, TransformError::ShapeError(_)));
+
+    let cases = [
+        (
+            "passthrough [2048x2048, 336x336]",
+            &processor,
+            [&huge, &small],
+            &float_err,
+            None,
+        ),
+        (
+            "pad no-resize [336x336, 1x6688]",
+            &pad_no_resize,
+            [&small, &strip_under],
+            &pad_under_err,
+            Some(strip_under.as_bytes().len()),
+        ),
+        (
+            "pad no-resize [336x336, 1x6700]",
+            &pad_no_resize,
+            [&small, &strip_over],
+            &pad_over_err,
+            Some(strip_over.as_bytes().len()),
+        ),
+    ];
+
+    for (label, proc, batch, expected, max_total_bytes) in cases {
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let (wire_err, count, sizes) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let recording = record();
+                        let (result, count) = counted(|| {
+                            proc.preprocess_wire(&batch, dtype)
+                                .expect("a float dtype is written in one pass")
+                                .expect_err("mismatched or over-limit batch is refused")
+                        });
+                        drop(recording);
+                        let (sizes, seen) = recorded();
+                        assert!(
+                            seen <= sizes.len(),
+                            "{label} ({dtype}): {seen} large requests"
+                        );
+                        (result, count, sizes)
+                    })
+                    .join()
+                    .expect("the wire call's thread")
+            });
+            assert_eq!(
+                wire_err.to_string(),
+                expected.to_string(),
+                "{label} ({dtype})"
+            );
+            assert_eq!(
+                count.large, 0,
+                "{label} ({dtype}): refused batch must take no large buffer: {count:?}, large {sizes:?}"
+            );
+            assert!(
+                sizes.is_empty(),
+                "{label} ({dtype}): unexpected large requests: {sizes:?}"
+            );
+            if let Some(limit) = max_total_bytes {
+                assert!(
+                    count.bytes < limit,
+                    "{label} ({dtype}): total allocated bytes {} must stay below strip bytes {limit}",
+                    count.bytes
+                );
+            }
+        }
     }
 }
