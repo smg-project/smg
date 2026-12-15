@@ -1,0 +1,23 @@
+shows: With no index of cache events, a binding's greatest uncached size takes the prompts up to it; one token over falls to the next binding.
+
+workers:
+  - name: a
+
+script:
+  # 1000 tokens is the most the first binding takes.
+  - send: { as: warm, count: 2, prompt_tokens: 1000 }
+  # One token over it. A repeated prompt stays whole: no index lowers it.
+  - send: { as: cold, count: 3, prompt_tokens: 1001 }
+
+expect:
+  - answers: { of: warm, status: 200 }
+  - answers: { of: cold, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: warm }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: cold }
+      is: 3
+  - received: { a: 5 }

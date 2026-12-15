@@ -21,25 +21,13 @@ admissions.{}.share = auto
 bindings[].canary.profile.{decode}
 bindings[].canary.profile.{encode}
 bindings[].canary.profile.{prefill}
-bindings[].canary.tenants
-bindings[].match.prompt_tokens.max
-bindings[].match.uncached_tokens
-bindings[].match.uncached_tokens.max
-bindings[].match.uncached_tokens.min
-bindings[].overload.enabled
-bindings[].override
-bindings[].override = allowed
-bindings[].override = locked
-bindings[].plan
 bindings[].plan = epd
 bindings[].plan = pd-pair
-bindings[].plan = single
 bindings[].profile.{decode}
 bindings[].profile.{encode}
 bindings[].profile.{prefill}
 explain
 explain.sample
-generation
 index
 index.{}.kind
 index.{}.kind = hash

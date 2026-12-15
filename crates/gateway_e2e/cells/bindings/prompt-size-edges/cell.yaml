@@ -1,0 +1,29 @@
+shows: A closed prompt size range takes the prompts at both of its edges and refuses those one token past either edge.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2, 4 and 8: each prompt size placed under the wrong
+  # binding moves the totals by an amount no other mistake makes.
+  - send: { as: lower-edge, count: 1, prompt_tokens: 100 }
+  - send: { as: upper-edge, count: 2, prompt_tokens: 200 }
+  - send: { as: below, count: 4, prompt_tokens: 99 }
+  - send: { as: above, count: 8, prompt_tokens: 201 }
+
+expect:
+  - answers: { of: lower-edge, status: 200 }
+  - answers: { of: upper-edge, status: 200 }
+  - answers: { of: below, status: 200 }
+  - answers: { of: above, status: 200 }
+  # 1 + 2 at the edges.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: inside }
+      is: 3
+  # 4 + 8 one token past them.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: outside }
+      is: 12
+  - received: { a: 15 }
