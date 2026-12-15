@@ -1,0 +1,74 @@
+shows: Under prefix-affinity with spill.abs of 1 a holder keeps its prompt from a lighter worker, spills it while it runs four requests, and takes it back once they end.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+
+# Mock workers send no cache events: prefix affinity reads the gateway's
+# record of the prompts it sent. A holder under the spill gate leads any
+# worker that holds less, whatever their loads.
+script:
+  # The first ask goes to `a`, the one worker not busy.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - send:
+      as: walk-first
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay." }]
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  # From here on `a` states the queue `b` stated: least-load alone would
+  # send every walk to `b`. Its running count stays its own.
+  - state_load: { worker: a, load: { num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 4 }
+  # The walk's first three sentences, a prefix `a` holds: this prompt and
+  # the spilled one are the same, so the spill is no miss of the lookup.
+  - send:
+      as: walk-kept
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour." }]
+  # 30 passes each: 4 requests stay in flight on `a` for 3 seconds.
+  - send:
+      as: hold
+      count: 4
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 30, messages: [{ role: user, content: hello }] }
+  # The same three sentences: `b` comes to hold less of the walk than `a`.
+  - send:
+      as: walk-spilled
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour." }]
+  - until:
+      report_read: { worker: a, running: 4, waiting: 4 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 4 }
+      within_ms: 15000
+  - send:
+      as: walk-back
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay." }]
+
+expect:
+  - answers: { of: walk-first, status: 200, worker: { a: 1 } }
+  - answers: { of: walk-kept, status: 200, worker: { a: 1 } }
+  # `a` holds 4 in flight over a mean of 2: past the gate of 1.
+  - answers: { of: walk-spilled, status: 200, worker: { b: 1 } }
+  - answers: { of: walk-back, status: 200, worker: { a: 3 } }
+  - received: { a: 9, b: 1 }

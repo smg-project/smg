@@ -1,0 +1,40 @@
+shows: Under count-first over least-load, with no request in flight, every request follows a queue that moves from one worker to the other.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # A queue of a million tokens on `a`. A send no report shows yet counts
+  # 1,024 tokens, so `b` keeps the better score for the whole phase.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - until:
+      report_read: { worker: a, waiting: 1 }
+  - until:
+      report_read: { worker: b, waiting: 0 }
+  - send: { as: a-queued, count: 20 }
+  # The queue moves to `b`.
+  - state_load: { worker: a, load: { num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      report_read: { worker: b, waiting: 1 }
+  - send: { as: b-queued, count: 20 }
+
+expect:
+  # Each request is answered before the next leaves: no worker holds one,
+  # so the score decides each pick.
+  - answers:
+      of: a-queued
+      status: 200
+      worker: { b: 20 }
+  - answers:
+      of: b-queued
+      status: 200
+      worker: { a: 20 }
+  - received: { a: 20, b: 20 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: follow }
+      is: 40

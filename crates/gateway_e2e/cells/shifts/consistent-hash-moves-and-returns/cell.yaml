@@ -1,0 +1,46 @@
+shows: Under consistent-hash behind not-overloaded every key an overloaded worker owns moves to the other worker, and the worker owns keys again once its load drops.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Thirty-two keys, one request each: about half of them hash to `a`.
+  - send:
+      as: home
+      count: 32
+      headers: { x-session-id: "key-${n}" }
+  # Eight waiting requests reach the gateway's default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  - send:
+      as: moved
+      count: 32
+      headers: { x-session-id: "key-${n}" }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - send:
+      as: back
+      count: 32
+      headers: { x-session-id: "key-${n}" }
+
+expect:
+  # Ring shares vary with the workers' ports: a worker owns none of 32
+  # keys with a chance under one in 400 million.
+  - answers:
+      of: home
+      status: 200
+      worker: { a: { min: 1 }, b: { min: 1 } }
+  - answers:
+      of: moved
+      status: 200
+      worker: { b: 32 }
+  # No pin places a key: a ring that kept a moved key where it went
+  # would send `a` none. No entry compares two sends, so each key's
+  # return to its own owner is not read here.
+  - answers:
+      of: back
+      status: 200
+      worker: { a: { min: 1 }, b: { min: 1 } }

@@ -1,0 +1,7 @@
+# Passthrough behind the overload filter: the first worker of the
+# gateway's list that the filter keeps.
+apiVersion: smg.policy/v1
+profiles:
+  first:
+    filter: [healthy, not-overloaded]
+    pick: passthrough

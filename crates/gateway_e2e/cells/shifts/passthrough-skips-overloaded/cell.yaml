@@ -1,0 +1,38 @@
+shows: Under passthrough behind not-overloaded the requests leave an overloaded worker for the next one on the list, and come back once its load clears.
+
+workers:
+  - name: a
+  - name: b
+
+# The gateway's list orders the workers by its own rule, so each worker is
+# made overloaded in its turn: one of the two turns moves the first worker.
+script:
+  - send: { as: before, count: 10 }
+  # Eight waiting requests reach the gateway's default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  - send: { as: a-over, count: 10 }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 8 }
+  - send: { as: b-over, count: 10 }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send: { as: after, count: 10 }
+
+expect:
+  - answers: { of: before, status: 200, one_worker: true }
+  - answers: { of: a-over, status: 200, worker: { b: 10 } }
+  # `a` serves again once its load clears, whatever the list's order.
+  - answers: { of: b-over, status: 200, worker: { a: 10 } }
+  # Read alone, as `before` is: the list's first worker is not named.
+  - answers: { of: after, status: 200, one_worker: true }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: first }
+      is: 40
