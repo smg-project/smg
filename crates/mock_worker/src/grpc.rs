@@ -231,7 +231,7 @@ fn asks_for_key(
 }
 
 /// The method a call to `path` counts under, on a worker whose scheduler
-/// service is `scheduler`: none for another service's call or a generation.
+/// service is `scheduler`: none for a call not for the worker's data.
 fn counted_call(scheduler: &str, path: &str) -> Option<Call> {
     let (service, method) = path.strip_prefix('/')?.split_once('/')?;
     if service == <HealthServer<MockHealth> as NamedService>::NAME {
