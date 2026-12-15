@@ -1109,6 +1109,86 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         let late = answer("a", ELSEWHERE, NodeStatus::Leaving);
         GossipController::record_in_table(&state, "m", &pending, &late).is_none()
     };
+    let vacated_socket_counts: Row = || {
+        let (state, members, _) = watched_pod();
+        members.pod_ready("r1", MOVED.into());
+        members.pod_terminating("r1", Some(MOVED.into()));
+        members.pod_ready("r2", POD.into());
+        let r2 = state.read()["r2"].clone();
+        confirm(&state, &r2, "r2", POD);
+        let r2 = state.read()["r2"].clone();
+        let pending = Probe::start(&r2, &state.read(), "m");
+        members.pod_terminating("r1", Some(ANOTHER_POD.into()));
+        let reply = answer("r2", POD, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let alias_before_the_watch_ends_at_removal: Row = || {
+        let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+        let members = MemberTable::new(Arc::clone(&state), "m");
+        let discovery = NodeState {
+            version: 9,
+            ..entry("r1", POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![discovery.clone()]);
+        confirm(&state, &discovery, "a", ELSEWHERE);
+        members.pod_ready("r1", POD.into());
+        members.pod_terminating("r1", Some(POD.into()));
+        let a = state.read()["a"].clone();
+        let pending = Probe::start(&a, &state.read(), "m");
+        members.pod_deleted("r1");
+        let late = answer("a", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+    };
+    let alias_yielded_to_a_successor_counts: Row = || {
+        let (state, members, pod) = watched_pod();
+        confirm(&state, &pod, "a", ELSEWHERE);
+        members.pod_terminating("r1", Some(POD.into()));
+        let newer = NodeState {
+            version: 9,
+            ..entry("r1", POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![newer.clone()]);
+        members.pod_not_ready("r2", Some(POD.into()));
+        let reprobe = Probe::start(&newer, &state.read(), "m");
+        let again = answer("a", ELSEWHERE, NodeStatus::Alive);
+        if GossipController::record_in_table(&state, "m", &reprobe, &again).is_none() {
+            return false;
+        }
+        let a = state.read()["a"].clone();
+        let pending = Probe::start(&a, &state.read(), "m");
+        members.pod_deleted("r1");
+        let reply = answer("a", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let alias_past_a_port_change_ends_at_removal: Row = || {
+        let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+        let members = MemberTable::new(Arc::clone(&state), "m");
+        let discovery = NodeState {
+            version: 9,
+            ..entry("r1", POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![discovery.clone()]);
+        confirm(&state, &discovery, "a", ELSEWHERE);
+        members.pod_ready("r1", POD.into());
+        members.pod_ready("r1", MOVED.into());
+        let a = state.read()["a"].clone();
+        let pending = Probe::start(&a, &state.read(), "m");
+        members.pod_deleted("r1");
+        let late = answer("a", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+    };
+    let newer_discovery_over_a_repeated_termination_stands: Row = || {
+        let (state, members, _) = watched_pod();
+        members.pod_terminating("r1", Some(POD.into()));
+        let newer = NodeState {
+            version: 9,
+            ..entry("r1", POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![newer.clone()]);
+        members.pod_terminating("r1", Some(MOVED.into()));
+        let held = state.read()["r1"].clone();
+        held == newer
+    };
     let pod_report_of_name_answered_as_stands: Row = || {
         let (state, members, pod) = watched_pod();
         confirm(&state, &pod, "r2", ELSEWHERE);
@@ -1248,6 +1328,26 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
             pod_report_of_name_answered_as_stands,
         ),
         ("a name holding a newline", name_holding_a_newline_void),
+        (
+            "a socket it left before terminating at a new one",
+            vacated_socket_counts,
+        ),
+        (
+            "an alias bound before the watch saw it, at its removal",
+            alias_before_the_watch_ends_at_removal,
+        ),
+        (
+            "an alias it yielded to a successor",
+            alias_yielded_to_a_successor_counts,
+        ),
+        (
+            "an alias bound before the watch saw it, past a port change",
+            alias_past_a_port_change_ends_at_removal,
+        ),
+        (
+            "a newer discovery where it terminated, as it terminates at a new socket",
+            newer_discovery_over_a_repeated_termination_stands,
+        ),
     ]
     .into_iter()
     .filter(|(_, holds)| !holds())

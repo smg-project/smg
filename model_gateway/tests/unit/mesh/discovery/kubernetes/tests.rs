@@ -1212,6 +1212,119 @@ fn a_namesake_takes_the_name_with_its_latest_pods_readiness_only() {
     }
 }
 
+/// A relist that finds the holder replaced at a waiting namesake's socket and the
+/// namesake gone leaves the replacement there.
+#[test]
+fn a_namesakes_end_spares_the_socket_its_holder_has_taken() {
+    use Event::{Apply, Init, InitApply, InitDone};
+
+    let (config, blue, green) = router_namesakes();
+    let mut blue_at_green = blue.clone();
+    blue_at_green.metadata.uid = Some("uid-blue-after".into());
+    blue_at_green.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.2".into());
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    for event in [
+        Apply(blue),
+        Apply(green),
+        Init,
+        InitApply(blue_at_green),
+        InitDone,
+    ] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let held = state.read()["r1"].clone();
+    assert_eq!(
+        (status_of(&held), held.address.as_str()),
+        (NodeStatus::Alive, "10.1.0.2:7100")
+    );
+}
+
+/// A namesake's earlier sight is replayed in its latest state, so a handover to a ready
+/// pod suspects no live member at its latest socket.
+#[test]
+fn a_handover_to_a_ready_namesake_leaves_its_live_member_alive() {
+    use Event::Apply;
+
+    let (config, blue, green) = router_namesakes();
+    let mut without_ip = blue.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let mut at_this_gateway = blue;
+    at_this_gateway.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let mut green_moved = green.clone();
+    green_moved.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.5".into());
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    for event in [Apply(without_ip), Apply(green), Apply(green_moved)] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let member = NodeState {
+        name: "r1".into(),
+        address: "10.1.0.5:7100".into(),
+        status: NodeStatus::Alive as i32,
+        version: 9,
+        ..NodeState::default()
+    };
+    state.write().insert(member.name.clone(), member);
+    routers.apply_router_event(&Apply(at_this_gateway), &config, &table, 7000);
+    let held = state.read()["r1"].clone();
+    assert_eq!(
+        (status_of(&held), held.address.as_str()),
+        (NodeStatus::Alive, "10.1.0.5:7100")
+    );
+}
+
+/// A relist that hands the name on publishes no namesake it has not listed yet.
+#[test]
+fn a_handover_during_a_relist_publishes_no_namesake_it_has_not_listed() {
+    use Event::{Apply, Init, InitApply, InitDone};
+
+    let (config, blue, green) = router_namesakes();
+    let mut without_ip = blue.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let mut at_this_gateway = blue;
+    at_this_gateway.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    for event in [Apply(without_ip), Apply(green)] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    discover_r1(&state, "10.1.0.5:7100");
+    for event in [Init, InitApply(at_this_gateway), InitDone] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let held = state.read()["r1"].clone();
+    assert_eq!(
+        (status_of(&held), held.address.as_str()),
+        (NodeStatus::Alive, "10.1.0.5:7100")
+    );
+}
+
+/// A holder replaced by a pod at this gateway's socket hands its name on.
+#[test]
+fn a_holder_replaced_at_this_gateways_socket_hands_on_its_name() {
+    use Event::Apply;
+
+    let (config, blue, green) = router_namesakes();
+    let mut replacement = blue.clone();
+    replacement.metadata.uid = Some("uid-blue-after".into());
+    replacement.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    for event in [Apply(blue), Apply(green), Apply(replacement)] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let held = state.read()["r1"].clone();
+    assert_eq!(
+        (status_of(&held), held.address.as_str()),
+        (NodeStatus::Alive, "10.1.0.2:7100")
+    );
+}
+
 /// A peer's ready discovery of `r1` at `address`.
 fn discover_r1(state: &ClusterState, address: &str) {
     let discovery = NodeState {
@@ -1479,5 +1592,98 @@ fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
             (NodeStatus::Alive, "10.1.0.2:7100", &b""[..]),
             "{what}"
         );
+    }
+}
+
+/// A waiting pod ends at a socket it leaves for none, and at one its delete carries.
+#[test]
+fn a_waiting_pod_ends_at_its_last_socket_and_at_its_deletes() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let mut green_without_ip = green.clone();
+    green_without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let rows = [
+        (
+            "seen next with no socket",
+            [Apply(green.clone()), Apply(green_without_ip.clone())],
+        ),
+        (
+            "deleted at a socket first seen then",
+            [Apply(green_without_ip), Delete(green)],
+        ),
+    ];
+    for (case, events) in rows {
+        let state = table_with_this_gateway_at("10.9.0.9:7000");
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        routers.apply_router_event(&Apply(blue.clone()), &config, &table, 7000);
+        discover_r1(&state, "10.1.0.2:7100");
+        for event in events {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        assert_eq!(status_of(&state.read()["r1"]), NodeStatus::Down, "{case}");
+    }
+}
+
+/// A handover ends no pod that keeps waiting: one already ended, or one a relist under
+/// way lists next.
+#[test]
+fn a_handover_ends_no_pod_that_keeps_waiting() {
+    use Event::{Apply, Delete, Init, InitApply, InitDone};
+
+    let (config, blue, green) = router_namesakes();
+    let mut red = green.clone();
+    red.metadata.namespace = Some("red".into());
+    red.metadata.uid = Some("uid-red".into());
+    red.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.6".into());
+    let mut without_ip = blue.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let mut at_this_gateway = blue.clone();
+    at_this_gateway.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let rows = [
+        (
+            "terminating",
+            [
+                Apply(blue.clone()),
+                Apply(green.clone()),
+                Apply(terminating(red.clone())),
+            ],
+            vec![Delete(blue)],
+        ),
+        (
+            "listed after the handover",
+            [Apply(without_ip), Apply(green.clone()), Apply(red.clone())],
+            vec![
+                Init,
+                InitApply(green),
+                InitApply(at_this_gateway),
+                InitApply(red),
+                InitDone,
+            ],
+        ),
+    ];
+    for (case, seen, then) in rows {
+        let state = table_with_this_gateway_at("10.1.0.3:7100");
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        for event in seen {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        state
+            .write()
+            .entry("this-gateway".into())
+            .and_modify(|own| {
+                own.metadata.insert(
+                    "probe-peer:r2".to_owned(),
+                    [[0].as_slice(), &[0; 16], b"10.1.0.6:7100"].concat(),
+                );
+            });
+        let report = || state.read()["this-gateway"].metadata["probe-peer:r2"].clone();
+        let before = report();
+        for event in then {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        assert_eq!(report(), before, "{case}");
     }
 }
