@@ -96,7 +96,7 @@ fn a_pair_read_whole_writes_over_its_rows_and_picks_as_a_first_decision() {
     }
 }
 
-/// The later call rewrites the held prefill row and, for a counted decode, its row too.
+/// The later call rewrites the held prefill row and, for a counted decode, every decode row.
 #[test]
 fn another_writer_of_the_threads_rows_leaves_none_standing() {
     let hosts = [(); 3].map(|()| host_of(ring_pair(None), 4, 4));
