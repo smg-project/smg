@@ -1,8 +1,5 @@
-//! What an encode request's placement states of its prefill: the share of
-//! the request's blocks that worker holds, as a pair's placement states it,
-//! where the request's own profile reads who holds the prompt at the
-//! prefill phase. A count that credits a remainder takes the prefill's send
-//! less that share.
+//! As for a pair, an encode placement reports overlap in blocks when the prefill profile
+//! reads prompt holders. Uncached credit subtracts the held share in tokens from the send.
 
 use super::{super::unleased::counted, *};
 use crate::{
@@ -15,11 +12,8 @@ const PROMPT: u32 = 4_096;
 /// The deepest boundary the prompt reaches.
 const HEAD: u32 = 256;
 
-/// The encode presets with `prefill` on the prefills and `round_robin` on
-/// the decodes and on the encoders, under a hash index with two
-/// boundaries. A `cache_aware` prefill side stands as a gateway's flags
-/// mean it under a hash index: no warm-up stage, and a match threshold of
-/// 0. `credit` writes the uncached credit on it.
+/// Match the gateway's `cache_aware` flags for a hash index by omitting warm-up and
+/// setting the match threshold to zero.
 fn document(prefill: &str, credit: bool) -> PolicySpec {
     let side = "round_robin";
     let mut document = PolicySpec::epd_presets(side, prefill, side).expect("presets");
@@ -45,20 +39,15 @@ fn document(prefill: &str, credit: bool) -> PolicySpec {
     document
 }
 
-/// Two prefills, two decodes and one encoder.
 fn lists() -> Three {
     Three::of([2, 2, 1], |_, _| false)
 }
 
-/// One encode request of the prompt `tokens` and one item over `three`,
-/// placed and sent on both sides: its prefill, and what its placement
-/// states that worker holds.
 fn send(engine: &'static InProcess, three: &Three, tokens: &[u32]) -> (WorkerId, Overlap) {
     send_at(engine, three, tokens, 0)
 }
 
-/// [`send`] at the request's `attempt`: 0 is its first ask, and 1 a retry
-/// that names no worker as tried.
+/// Attempt 0 is the first ask. Retry 1 lists no tried worker.
 fn send_at(
     engine: &'static InProcess,
     three: &Three,
@@ -85,13 +74,7 @@ fn send_at(
     (worker_id(placement.worker.as_ref()), placement.overlap)
 }
 
-/// An encode request's placement states what its prefill holds, as a
-/// pair's does. A prompt's first request states a miss of its blocks. Its
-/// next goes back to that prefill, which the engine's record of sent
-/// prefixes names at the head of 256 tokens, the deepest boundary the
-/// prompt reaches: the placement states that head of the prompt's blocks.
-/// A retry states it as a first ask does, as a pair's retry does. No
-/// admission stands here: the statement is the pick's, in every band.
+/// Without admission the pick reports overlap in every band, including on retry.
 #[test]
 fn an_encode_requests_placement_states_what_its_prefill_holds() {
     let engine = hosted(engine_of(&document("cache_aware", false)));
@@ -113,9 +96,6 @@ fn an_encode_requests_placement_states_what_its_prefill_holds() {
     }
 }
 
-/// Under a prefill profile that reads no holder the placement states
-/// none, for a prompt's first request and for its next: nothing names a
-/// worker that holds it.
 #[test]
 fn an_encode_request_whose_prefill_profile_reads_no_holder_states_none() {
     let engine = hosted(engine_of(&document("round_robin", false)));
@@ -130,12 +110,7 @@ fn an_encode_request_whose_prefill_profile_reads_no_holder_states_none() {
     }
 }
 
-/// An encode host's own documents say the word a pass states by, as a
-/// pair's do: under the `epd` presets whose prefill profile reads who
-/// holds a prompt the build says it, and under those that read none it
-/// says none. The word is the lookup's under both, by the call the encode
-/// pass asks it through. The documents written by hand, one of them
-/// stating a request field, stand in the pair's case of the same name.
+/// For these presets the prefill flags must agree with the per-model affinity lookup.
 #[test]
 fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     let words = |document: &PolicySpec, model: &str| {
@@ -152,12 +127,7 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     assert_eq!(words(&drawn, MODEL), (false, false), "none reads");
 }
 
-/// Under the uncached credit an encode request's prefill send counts what
-/// is left by the engine's record of sent prefixes, as a pair's does: the
-/// prefill profile's count takes the send less the share of its tokens
-/// that the placement states its prefill holds. A prompt's first request
-/// is a miss and counts whole. Its next goes back to that prefill, and
-/// counts the prompt less the head.
+/// Here the sent-prefix record matches through `HEAD`. Each reported block covers 16 tokens.
 #[test]
 fn an_encode_requests_prefill_send_counts_what_is_left_under_the_uncached_credit() {
     let engine = hosted(engine_of(&document("cache_aware", true)));

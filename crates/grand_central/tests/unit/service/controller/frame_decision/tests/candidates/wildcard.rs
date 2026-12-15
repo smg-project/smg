@@ -1,31 +1,21 @@
-//! The cases of a frame's model, read as the worker crate's registry reads
-//! a request's. A frame that states that crate's wildcard is decided over
-//! every worker of its role, whatever model each serves: a single
-//! request's frame, a pair's at its prefill, and a decode call. A frame
-//! that states a model's name is decided over that model's workers alone,
-//! and one that states a name nobody serves is shed over no list.
+//! The registry wildcard covers every worker of the requested role across models. A model name
+//! limits that role to workers serving the model. An unserved name gives the decision no list.
 
 use smg_worker::UNKNOWN_MODEL_ID;
 
 use super::*;
 
-/// One more model, beside [`MODEL`] and [`PAIRED`].
 const SECOND: &str = "model-b";
 
-/// A name no worker of a case serves.
 const NOBODY: &str = "model-nobody";
 
-/// `frame` for `model` in place of its own.
 fn stating(mut frame: proto::DecideRequest, model: &str) -> proto::DecideRequest {
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
     model.clone_into(&mut facts.model);
     frame
 }
 
-/// Every worker a pick of sixty-four seeded frames of [`GATEWAY`]'s names,
-/// an alternate too. `frame` makes each by its number, and each is
-/// decided as a single request's. A frame that is answered no pick fails
-/// the case.
+/// Count alternates too. Every frame must yield a pick.
 fn singles_named(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -43,9 +33,7 @@ fn singles_named(
     named
 }
 
-/// A store under the stock pair plan with a prefill and a decode of
-/// [`PAIRED`], and one of each of [`SECOND`]: the store, the holder, the
-/// two prefills and the two decodes, each model's in that order.
+/// The prefill and decode arrays both follow model order (`PAIRED`, `SECOND`).
 fn two_paired_models() -> (
     Arc<MemoryStore>,
     Arc<Objects<Members>>,
@@ -64,13 +52,7 @@ fn two_paired_models() -> (
     (store, objects, prefills, decodes)
 }
 
-/// A single request's frame that states the wildcard is decided over every
-/// single worker, whatever model each serves, and over no worker of
-/// another role. A host states the wildcard and no prompt for a request
-/// whose body it does not read, and the wildcard beside the prompt's
-/// blocks for a request it reads that names no model: both are decided so.
-/// A frame that states a model's name is decided over that model's
-/// singles alone.
+/// The host sends no prompt for an unread body and prompt blocks for a parsed one with no model.
 #[test]
 fn a_frame_that_states_the_wildcard_is_decided_over_every_single_worker() {
     let store = Arc::new(MemoryStore::new());
@@ -92,11 +74,8 @@ fn a_frame_that_states_the_wildcard_is_decided_over_every_single_worker() {
         .apply(preset("random", 1))
         .expect("above the unbound start");
     let every: BTreeSet<WorkerId> = firsts.iter().chain(&seconds).copied().collect();
-    // As a route that reads no body states it: the wildcard, no prompt.
     let unread = |n: u8| frame_for(UNKNOWN_MODEL_ID, n, u64::from(n));
     assert_eq!(singles_named(&store, &objects, unread), every);
-    // As a route states a request it read that names no model: the
-    // wildcard beside the prompt's blocks.
     let read = |n: u8| {
         let mut frame = unread(n);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -112,10 +91,6 @@ fn a_frame_that_states_the_wildcard_is_decided_over_every_single_worker() {
     assert_eq!(named(SECOND), BTreeSet::from(seconds));
 }
 
-/// A frame that states a name nobody serves is shed over no list, beside
-/// ready workers of other models: the wildcard alone names them all. A
-/// frame that states the wildcard over a registry of no worker is shed as
-/// one over no worker too.
 #[test]
 fn a_frame_that_states_a_name_nobody_serves_is_shed_over_no_list() {
     let store = Arc::new(MemoryStore::new());
@@ -139,10 +114,7 @@ fn a_frame_that_states_a_name_nobody_serves_is_shed_over_no_list() {
     );
 }
 
-/// A pair's frame that states the wildcard is decided over every prefill
-/// and every decode, whatever model each serves: its picks name the pairs
-/// across the two models too. A pair's frame that states a model's name
-/// names that model's one pair.
+/// With the wildcard, the prefill and decode may serve different models.
 #[test]
 fn a_pairs_frame_that_states_the_wildcard_is_decided_over_every_side_worker() {
     let (store, objects, prefills, decodes) = two_paired_models();
@@ -170,9 +142,6 @@ fn a_pairs_frame_that_states_the_wildcard_is_decided_over_every_side_worker() {
     assert_eq!(named(SECOND), BTreeSet::from([(prefills[1], decodes[1])]));
 }
 
-/// A decode call whose frame states the wildcard is decided over every
-/// decode, whatever model each serves, behind the prefill its pair holds.
-/// A call that states the prefill's model names that model's one decode.
 #[test]
 fn a_decode_call_that_states_the_wildcard_is_decided_over_every_decode() {
     let (store, objects, prefills, decodes) = two_paired_models();

@@ -12,17 +12,12 @@ use axum::{
 };
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    model_card::ModelCard, worker::WorkerStatus,
+    model_card::ModelCard,
 };
 use serde_json::{json, Value};
-use smg_worker::{
-    connection::engine::EngineConnection,
-    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
-    identity::{
-        basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerMetadata, WorkerType},
-        error::WorkerResult,
-    },
-};
+#[cfg(feature = "gateway-api")]
+use smg_worker::identity::basic::BasicWorker;
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 
 use super::*;
 use crate::{
@@ -30,7 +25,7 @@ use crate::{
     routers::{
         common::{
             lora::tests::{registry, worker},
-            snapshot::WorkerRegistry,
+            snapshot::{test_support::counted, WorkerRegistry},
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -214,10 +209,7 @@ async fn lora_requests_do_not_read_worker_metadata() {
                 .runtime_type(RuntimeType::Sglang)
                 .build();
             registry
-                .register(Arc::new(CountedWorker {
-                    inner,
-                    reads: Arc::clone(&reads),
-                }))
+                .register(counted(inner, Arc::clone(&reads)))
                 .expect("register")
         };
         for index in 1..size {
@@ -337,10 +329,10 @@ async fn scoped_adapters_use_only_their_own_regular_workers() {
     let reads = Arc::new(AtomicUsize::new(0));
     let register = |port, pool, mode, role| {
         registry
-            .register(Arc::new(CountedWorker {
-                inner: pool_worker(port, pool, mode, role),
-                reads: Arc::clone(&reads),
-            }))
+            .register(counted(
+                pool_worker(port, pool, mode, role),
+                Arc::clone(&reads),
+            ))
             .expect("register")
     };
     register(9601, "ml/other", ConnectionMode::Grpc, WorkerType::Regular);
@@ -414,90 +406,4 @@ async fn scoped_adapters_use_only_their_own_regular_workers() {
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     registry.remove(&here).expect("remove in-pool gRPC worker");
     assert_eq!(request().await.status(), StatusCode::SERVICE_UNAVAILABLE);
-}
-
-#[derive(Debug)]
-struct CountedWorker {
-    inner: BasicWorker,
-    reads: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl Worker for CountedWorker {
-    fn metadata(&self) -> &WorkerMetadata {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.metadata()
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn url(&self) -> &str {
-        self.inner.url()
-    }
-    fn api_key(&self) -> Option<&String> {
-        self.inner.api_key()
-    }
-    fn worker_type(&self) -> &WorkerType {
-        &self.metadata().spec.worker_type
-    }
-    fn connection_mode(&self) -> &ConnectionMode {
-        &self.metadata().spec.connection_mode
-    }
-    fn status(&self) -> WorkerStatus {
-        self.inner.status()
-    }
-    fn set_status(&self, status: WorkerStatus) {
-        self.inner.set_status(status);
-    }
-    fn load(&self) -> usize {
-        self.inner.load()
-    }
-    fn increment_load(&self) {
-        self.inner.increment_load();
-    }
-    fn decrement_load(&self) {
-        self.inner.decrement_load();
-    }
-    fn routing_key_load(&self) -> usize {
-        self.inner.routing_key_load()
-    }
-    fn routing_key_inflight(&self, key: &str) -> usize {
-        self.inner.routing_key_inflight(key)
-    }
-    fn increment_routing_key_load(&self, key: &str) {
-        self.inner.increment_routing_key_load(key);
-    }
-    fn decrement_routing_key_load(&self, key: &str) {
-        self.inner.decrement_routing_key_load(key);
-    }
-    fn processed_requests(&self) -> usize {
-        self.inner.processed_requests()
-    }
-    fn increment_processed(&self) {
-        self.inner.increment_processed();
-    }
-    fn circuit_breaker_state(&self) -> CircuitState {
-        self.inner.circuit_breaker_state()
-    }
-    fn circuit_breaker_can_execute(&self) -> bool {
-        self.inner.circuit_breaker_can_execute()
-    }
-    fn record_circuit_breaker_outcome(&self, success: bool) {
-        self.inner.record_circuit_breaker_outcome(success);
-    }
-    fn resilience(&self) -> &ResolvedResilience {
-        self.inner.resilience()
-    }
-    fn http_client(&self) -> Arc<reqwest::Client> {
-        self.inner.http_client()
-    }
-    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
-        self.inner.http_client_handle_if_initialized()
-    }
-    async fn check_health_async(&self) -> WorkerResult<()> {
-        self.inner.check_health_async().await
-    }
-    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
-        self.inner.engine_connection().await
-    }
 }

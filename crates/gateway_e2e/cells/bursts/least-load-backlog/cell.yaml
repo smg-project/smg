@@ -1,0 +1,28 @@
+shows: Under a least-load profile twenty requests that leave together all go to the idle worker, as the gateway's count of what the burst sent it stays under the busy worker's queue.
+
+workers:
+  - name: idle
+  - name: busy
+    # A slow engine that runs one request at a time, so that what it is
+    # sent piles up in its own queue for the cell's whole length.
+    args: [--engine, realistic, --timing, linear, --max-running, "1", --decode-base-ms, "10000"]
+
+script:
+  # Six long prompts sent to the busy worker itself: one runs, five wait.
+  - send: { as: backlog, to: busy, count: 6, prompt_tokens: 16000, open: true }
+  - until:
+      report_read: { worker: busy, running: 1, waiting: 5 }
+  # Decided before any report shows them: the scorer counts each at 1,024
+  # tokens, so twenty reach 20,480, under busy's 80,000 waiting tokens.
+  - send: { as: burst, count: 20, at_once: true }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { idle: 20 }
+  - received: { idle: 20, busy: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 20
