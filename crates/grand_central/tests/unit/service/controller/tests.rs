@@ -53,6 +53,9 @@ use crate::{
     store::{HealthPolicy, Registrant, WorkerFacts, WorkerStatus},
 };
 
+#[cfg(feature = "follower")]
+mod silent_gateways;
+
 /// A lease that stores `writes` writes: the thread that steps it panics
 /// at the next.
 struct GivesWay {
