@@ -199,7 +199,8 @@ fn a_page_that_does_not_continue_the_copy_before_it_is_refused() {
     page.last_page = true;
     page.tenant_fingerprints[0] = 8;
 
-    let cases: [(&str, fn(&mut proto::RateLimitCopy)); 9] = [
+    type Change = (&'static str, fn(&mut proto::RateLimitCopy));
+    let cases: [Change; 9] = [
         ("the next page", |_| {}),
         ("a skipped page", |page| page.page = 2),
         ("another sample", |page| page.source_seq -= 1),
@@ -1005,7 +1006,8 @@ fn a_snapshot_a_take_landed_inside_is_refused() {
 /// A dropped frame is unsent: the reopened stream sends at once, the word if it moved state.
 #[test]
 fn a_frame_the_fence_drops_after_its_build_is_unsent() {
-    let cases: [(&str, fn(&mut Feed, Instant), bool); 4] = [
+    type Frame = (&'static str, fn(&mut Feed, Instant), bool);
+    let cases: [Frame; 4] = [
         (
             "a heartbeat",
             |feed, at| assert!(matches!(feed.look(at), Step::Batch(_))),
