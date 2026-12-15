@@ -160,6 +160,7 @@ smg_router_request_body_path_total{{path="buffered"}} 400
             answers: BTreeMap::from([("chats".into(), vec![answer; 400])]),
             received: BTreeMap::from([("a".into(), a), ("b".into(), b)]),
             metrics: metrics::parse(&page),
+            ..Seen::default()
         };
         let findings = expect::check(&cell.expect, &seen, &str::to_owned);
         let matches = match failure {
