@@ -47,6 +47,7 @@ from smg_grpc_servicer.sglang.compat import (
     get_multimodal_types,
     get_tokenizer,
     redact_engine_secrets,
+    resolved_server_args,
 )
 from smg_grpc_servicer.sglang.config_view import EngineConfigView, v41_vision
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
@@ -821,12 +822,14 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         engine release (see `ServerArgsSection.attention_dp_width`: the pinned
         release's ``dp_size`` under ``--enable-dp-attention``, the newer
         releases' resolved ``attn_dp_size``)."""
-        return EngineConfigView(self.server_args).server_args.attention_dp_width
+        return EngineConfigView(
+            resolved_server_args(self.server_args)
+        ).server_args.attention_dp_width
 
     def _rank_count(self) -> int:
         """How many schedulers publish a load snapshot, on either engine
         release (see `ServerArgsSection.scheduler_count`)."""
-        return EngineConfigView(self.server_args).server_args.scheduler_count
+        return EngineConfigView(resolved_server_args(self.server_args)).server_args.scheduler_count
 
     def _running_window(self) -> int:
         """The running window the schedulers enforce, in the flag's units: the

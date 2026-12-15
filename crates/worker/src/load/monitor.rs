@@ -639,9 +639,11 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
     {
         let declared = pushed_expected_dp_ranks(worker);
         if declared > 1 {
-            load.dp_rank_count = load
-                .dp_rank_count
-                .max(i32::try_from(declared).unwrap_or(i32::MAX));
+            let floor = i32::try_from(declared).unwrap_or(i32::MAX);
+            if floor > load.dp_rank_count {
+                load.dp_rank_count = floor;
+                load.dp_rank_count_unverified = true;
+            }
         }
     }
 }
@@ -1472,9 +1474,11 @@ impl<G: Generation> WorkerMonitor<G> {
             min_count = min_count.max(learned);
         }
         if min_count > 0 {
-            load.dp_rank_count = load
-                .dp_rank_count
-                .max(i32::try_from(min_count).unwrap_or(i32::MAX));
+            let floor = i32::try_from(min_count).unwrap_or(i32::MAX);
+            if floor > load.dp_rank_count {
+                load.dp_rank_count = floor;
+                load.dp_rank_count_unverified = true;
+            }
         }
     }
 
@@ -1599,6 +1603,9 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         if pushed > 0 {
+            // Pushed files stay unverified until per-rank width tracking lands,
+            // so any poll carrying pushed rows stays conservatively unverified.
+            load.dp_rank_count_unverified = true;
             // Date each row so a carried push cannot acknowledge a later send.
             load.sampled_at = Some(report.sampled_at.map_or(received, |at| at.min(received)));
             for row in &mut load.loads {
@@ -2978,6 +2985,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 mut response,
             }) => {
                 response.loads = loads;
+                // Native HTTP `/v1/loads` and `/loads` JSON responses do not carry
+                // a `dp_rank_count_verified` field, so keep them unverified.
+                response.dp_rank_count_unverified = true;
                 NativeLoads::Available(response)
             }
             // Not a load response.
@@ -3323,13 +3333,14 @@ impl<G: Generation> WorkerMonitor<G> {
             // never mistake a truncated report for a full listing.
             if let Some(answer) = report {
                 let one_engine = answer.ranks_are_dp_ranks();
+                let before = answer.loads.len();
                 let left =
                     value_bounds::bound_ranks(&mut answer.loads, member.dp_rank(), one_engine);
                 if member.dp_rank().is_some() {
                     // `for_dp_rank` counted the scoped rows, a repeated one
                     // among them: a pinned member's count is its rows kept.
                     answer.dp_rank_count = i32::try_from(answer.loads.len()).unwrap_or(i32::MAX);
-                } else if one_engine && left != 0 {
+                } else if one_engine && (left != 0 || answer.loads.len() != before) {
                     answer.dp_rank_count_unverified = true;
                 }
             }
@@ -5221,6 +5232,58 @@ mod native_loads_tests {
         assert_eq!((last(&polled.loads), last(pushed)), (Some(63), Some(63)));
         assert_eq!((kept.loads.len(), kept.dp_rank_count), (1, 1));
         assert_eq!((last(&kept.loads), last(filed)), (Some(64), Some(64)));
+
+        // Duplicate-only removal (no out-of-range rank) must also invalidate verification.
+        let mut dup_only = host_answer(2);
+        dup_only.loads.insert(1, dup_only.loads[0].clone());
+        let dup_connector = SourceConnector::keeping(Some(dup_only));
+        let dup_worker = hosted_worker("http://dup-only.invalid:8000", &dup_connector, None);
+        let dup_polled = engine_fetch(vec![dup_worker], &DashMap::new())
+            .await
+            .pop()
+            .flatten()
+            .expect("the source's answer");
+        assert_eq!(dup_polled.loads.len(), 2);
+        assert_eq!(
+            dup_polled.verified_dp_rank_count(),
+            None,
+            "duplicate-only rank removal must invalidate verification"
+        );
+
+        // Synthetic `Starting` placeholder (`idle_load`, even on a 65-rank worker
+        // capped at 64) and native HTTP JSON responses must remain unverified.
+        let mut starting_spec = WorkerSpec::new("http://starting-dp65.invalid:8000");
+        starting_spec.dp_size = Some(65);
+        let starting_worker: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::from_spec(starting_spec).build());
+        starting_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&starting_worker)).unwrap();
+        let _ = monitor
+            .load_state
+            .publish(vec![(Arc::clone(&starting_worker), LoadOutcome::Start)]);
+        let starting = monitor
+            .load_state
+            .snapshot()
+            .sample_for(&starting_worker)
+            .expect("starting placeholder")
+            .load
+            .clone();
+        assert_eq!(starting.dp_rank_count, 64);
+        assert_eq!(
+            starting.verified_dp_rank_count(),
+            None,
+            "synthetic Starting idle report must not certify verified rank width"
+        );
+        let stub = spawn_engine(StatusCode::OK, NATIVE_DP_BODY).await;
+        let http_worker = gauge_worker(&stub.url);
+        let (_, native) = WorkerMonitor::fetch_native_loads(&http_worker, None, 0)
+            .await
+            .expect("expected native HTTP load response");
+        assert_eq!(
+            native.verified_dp_rank_count(),
+            None,
+            "native HTTP JSON response without wire verification must stay unverified"
+        );
     }
 
     /// The rank workers of one engine share one call of their source: the
