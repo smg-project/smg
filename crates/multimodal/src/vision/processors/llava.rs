@@ -4306,6 +4306,8 @@ mod tests {
         let smaller = lcg_rgb_image(448, 448, 86);
         let huge_a = DynamicImage::ImageRgb8(RgbImage::new(2048, 2048));
         let small_b = lcg_rgb_image(336, 336, 87);
+        let same_width = lcg_rgb_image(512, 448, 88);
+        let same_height = lcg_rgb_image(448, 512, 89);
         buffer_pool::with_pool(&MISMATCH_POOL, || {
             // Prime the pool with the exact 4 MiB class a 2-image 512x512 bf16
             // batch (3 MiB) would take, and verify a mismatched batch leaves
@@ -4334,6 +4336,18 @@ mod tests {
                 primed_cap,
                 "large mismatched batch took nothing from the pool"
             );
+            // A later image that differs from the first in one dimension only.
+            for (second, case) in [
+                (&same_width, "mismatched 512x512 + 512x448"),
+                (&same_height, "mismatched 512x512 + 448x512"),
+            ] {
+                assert_llava_wire_matches_float_tensor(&passthrough, &[&big, second], case);
+                assert_eq!(
+                    MISMATCH_POOL.held(),
+                    primed_cap,
+                    "{case} took nothing from the pool"
+                );
+            }
         });
 
         // Batch byte length overflow refuses before taking any pool buffer.
