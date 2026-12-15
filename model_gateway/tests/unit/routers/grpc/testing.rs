@@ -1,11 +1,5 @@
-//! Test support of the gRPC router: the `AppContext` a test constructs its
-//! router over, with the components `GrpcRouter::new` needs (the parser
-//! factories always; an initialized MCP orchestrator, which the Responses
-//! contexts of the regular and the disaggregated modes read), and the
-//! labelled worker selection the stages' tests read a decode worker's
-//! labels from, the format a processor's tests assign to a response,
-//! and the model directory a media test registers its tokenizer from, so
-//! that the model's config is not looked up on the model hub.
+//! `GrpcRouter::new` builds a parser resolver in every mode. Regular and PD routers also
+//! need an initialized MCP orchestrator for `/v1/responses`.
 
 use std::{
     sync::{Arc, Mutex, OnceLock},
@@ -40,8 +34,6 @@ use crate::{
     server::http_client,
 };
 
-/// Minimal `AppContext` for constructing a gRPC router in `mode`. Regular and
-/// PD both serve /v1/responses, so the MCP orchestrator must be initialized.
 pub(crate) async fn grpc_ctx(mode: RoutingMode) -> Arc<AppContext> {
     grpc_ctx_with_tool_parser(mode, None).await
 }
@@ -59,9 +51,7 @@ pub(crate) async fn grpc_ctx_with_tool_parser(
     grpc_ctx_from(&builder.build_unchecked(), mcp_orchestrator)
 }
 
-/// The gRPC router configuration the tests start from: `mode` over the gRPC
-/// connection mode, the random policy, the HTTP request bound at 60 s and the
-/// gRPC one at its default.
+/// Random policy with a 60 s HTTP timeout and the default gRPC timeout.
 pub(crate) fn grpc_config(mode: RoutingMode) -> RouterConfigBuilder {
     RouterConfig::builder()
         .mode(mode)
@@ -77,9 +67,7 @@ pub(crate) fn grpc_config(mode: RoutingMode) -> RouterConfigBuilder {
         .queue_timeout_secs(60)
 }
 
-/// The initialized MCP orchestrator every test context carries: PD serves
-/// /v1/responses, which needs it. Awaited before the configuration is built,
-/// so no context future holds a `RouterConfig` across the await.
+/// Await this before building the config so the context future holds no `RouterConfig` across it.
 pub(crate) async fn mcp_orchestrator() -> Arc<OnceLock<Arc<McpOrchestrator>>> {
     let mcp_orchestrator = Arc::new(OnceLock::new());
     mcp_orchestrator
@@ -92,7 +80,6 @@ pub(crate) async fn mcp_orchestrator() -> Arc<OnceLock<Arc<McpOrchestrator>>> {
     mcp_orchestrator
 }
 
-/// Minimal `AppContext` over `config` for constructing a gRPC router.
 pub(crate) fn grpc_ctx_from(
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
@@ -106,8 +93,7 @@ pub(crate) fn grpc_ctx_from(
     )
 }
 
-/// [`grpc_ctx_from`] over the given stores: a test that reads what reaches
-/// the store hands in its own (hooked) ones.
+/// Pass hooked stores to observe writes.
 pub(crate) fn grpc_ctx_over_stores(
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
@@ -133,8 +119,7 @@ pub(crate) fn grpc_ctx_over_stores(
     )
 }
 
-/// One regular gRPC worker carrying `labels`, as the selection a stage or a
-/// parser utility reads the decode worker's labels from.
+/// Stage and parser tests read decode labels from this single regular worker.
 pub(crate) fn worker(labels: &[(&str, &str)]) -> WorkerSelection {
     let mut builder =
         BasicWorkerBuilder::new("grpc://engine:50051").worker_type(WorkerType::Regular);
@@ -146,8 +131,7 @@ pub(crate) fn worker(labels: &[(&str, &str)]) -> WorkerSelection {
     }
 }
 
-/// Assign the format and replayed prompt to a response in tests that call
-/// the response processor directly, bypassing request preparation.
+/// Supply the format and replayed prompt when bypassing request preparation.
 pub(crate) fn output_assignment(
     asks: Asks<'_>,
     tool: Option<&str>,
@@ -175,8 +159,6 @@ pub(crate) fn output_assignment(
     .expect("known response format")
 }
 
-/// A chat tool declaration named `name`, with an empty object schema: what
-/// the tool-reading tests put in a request's or a message's `tools`.
 pub(crate) fn tool(name: &str) -> Value {
     json!({
         "type": "function",
@@ -184,20 +166,16 @@ pub(crate) fn tool(name: &str) -> Value {
     })
 }
 
-/// The threads a [`ThreadRecordingTokenizer`]'s encodes and decodes ran on,
-/// in order.
+/// Encode and decode thread IDs in recording order.
 pub(crate) type ThreadRecord = Arc<Mutex<Vec<ThreadId>>>;
 
-/// The mock tokenizer behind a record of the thread each of its encodes and
-/// decodes ran on: the probe of the offload policy, under which an input
-/// below the bound runs on the calling thread and one at or above it on the
-/// blocking pool.
+/// Probes the offload policy. Inputs below the threshold run on the calling thread,
+/// those at or above it on the blocking pool.
 pub(crate) struct ThreadRecordingTokenizer {
     inner: MockTokenizer,
     ran_on: ThreadRecord,
 }
 
-/// A [`ThreadRecordingTokenizer`] over the plain mock, with its record.
 pub(crate) fn thread_recording_tokenizer() -> (Arc<dyn Tokenizer>, ThreadRecord) {
     let ran_on: ThreadRecord = Arc::new(Mutex::new(Vec::new()));
     let tokenizer = Arc::new(ThreadRecordingTokenizer {
@@ -258,10 +236,8 @@ impl Tokenizer for ThreadRecordingTokenizer {
     }
 }
 
-/// Bytes the current thread allocated while `f` ran: the allocator's own
-/// per-thread counter, read before and after (frees do not subtract). The
-/// lib's test binary runs under that allocator (`lib.rs`) wherever the
-/// executable does.
+/// Bytes allocated by this thread during `f`. Frees do not subtract.
+/// The library tests use the executable's allocator where enabled (see `lib.rs`).
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -274,12 +250,9 @@ pub(crate) fn bytes_allocated_during(f: impl FnOnce()) -> u64 {
     allocated.get() - before
 }
 
-/// A model directory whose `config.json` is no JSON. A tokenizer registered
-/// from it keeps the media path's lookup of the model's config on this
-/// disk, where it fails as an unreadable checkpoint does; a directory with no
-/// `config.json` in it is a model whose configuration is found nowhere, and
-/// answers as one. The directory is gone once dropped: a test
-/// holds it while its requests run.
+/// Register the tokenizer here to keep media config lookup local. Invalid JSON simulates an
+/// unreadable checkpoint. A missing file would mean no config was found. Keep the directory
+/// alive until requests finish.
 pub(crate) fn unreadable_model_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("config.json"), "no model configuration").expect("config.json");

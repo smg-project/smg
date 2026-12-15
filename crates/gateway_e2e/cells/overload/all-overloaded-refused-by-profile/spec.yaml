@@ -7,6 +7,9 @@ admissions:
         - { limit: 8, metrics: [{ name: load.queued }] }
   batch:
     share: 1.0
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
     rate_limits:
       - { by: admission, requests_per_minute: 1, mode: enforce }
 profiles:

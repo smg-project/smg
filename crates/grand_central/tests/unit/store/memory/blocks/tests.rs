@@ -14,11 +14,8 @@ impl Blocks {
         self.kept.load().iter().map(|table| table.term).collect()
     }
 
-    /// Spends `term`'s counter but for its last `left` ids, all for
-    /// `file`: every block before the one that holds the next id is
-    /// claimed, and what is returned holds that one from the next id on.
-    /// A test's door: no run reaches a term's last ids in under 2^32
-    /// issues.
+    /// Leave `left` ids without minting nearly 2^32. Assign blocks through the next id to `file`
+    /// and return the remainder of that block. If spent, all blocks are claimed and none remain.
     pub(in crate::store::memory) fn spend(&self, term: u64, left: u32, file: u8) -> Minted {
         let next = u64::from(u32::MAX - left) + 1;
         let block = next >> BLOCK_BITS;
@@ -38,32 +35,24 @@ impl Blocks {
     }
 }
 
-/// The id of `term` and `counter`, as the mint lays an id out.
 fn id(term: u64, counter: u32) -> LeaseId {
     LeaseId(term << u32::BITS | u64::from(counter))
 }
 
-/// One file mints the counter from 1 on, as it did before the blocks:
-/// the id behind a block's last is the next block's first, and a block
-/// is claimed where its first id is minted.
+/// A file claims a block when it mints the first id in it.
 #[test]
 fn one_file_mints_the_counter_from_1_on_across_its_blocks() {
     let blocks = Blocks::default();
     let mut file = Minted::default();
     let first = [(); 3].map(|()| file.mint(&blocks, 0, 0));
     assert_eq!(first, [Some(1), Some(2), Some(3)]);
-    // From the first block's last id on.
     let mut file = blocks.spend(0, u32::MAX - (BLOCK - 2), 0);
     let across = [(); 3].map(|()| file.mint(&blocks, 0, 0));
     assert_eq!(across, [Some(BLOCK - 1), Some(BLOCK), Some(BLOCK + 1)]);
-    // Two blocks are claimed: another file's first id is the third's.
     assert_eq!(Minted::default().mint(&blocks, 0, 1), Some(2 * BLOCK));
 }
 
-/// One file mints its first block to its end and two ids on: every
-/// counter once, in its order. The first block is one id short, so
-/// its last id is the one before the second block's first, and no id
-/// is minted twice where the second block is claimed.
+/// Skipping zero shortens the first block by one id.
 #[test]
 fn one_file_mints_its_first_block_to_its_end() {
     let blocks = Blocks::default();
@@ -75,14 +64,10 @@ fn one_file_mints_its_first_block_to_its_end() {
         last = counter;
     }
     assert_eq!(last, BLOCK + 1);
-    // Two blocks are claimed: another file's first id is the third's.
     assert_eq!(Minted::default().mint(&blocks, 0, 1), Some(2 * BLOCK));
 }
 
-/// Files that mint in turn hold a block each, and every id names the
-/// file that minted it by its block's byte. A file whose block is
-/// spent claims the next block of the term, whoever holds the ones
-/// between.
+/// A file that spends its block takes the next free block regardless of intervening owners.
 #[test]
 fn an_id_names_the_file_that_minted_it() {
     let blocks = Blocks::default();
@@ -99,17 +84,13 @@ fn an_id_names_the_file_that_minted_it() {
     }
     let ids: BTreeSet<u64> = minted.iter().map(|(_, lease)| lease.0).collect();
     assert_eq!(ids.len(), minted.len(), "no id twice");
-    // The second file's block is spent: its next id opens the fourth.
     files[1].left = 0;
     let counter = files[1].mint(&blocks, 0, 1).expect("a block is left");
     assert_eq!(counter, 3 * BLOCK);
     assert_eq!(blocks.file_of(id(0, counter), files.len()), 1);
 }
 
-/// The claim past the last block fails as a spent term does: the last
-/// id of the counter is minted, and no file mints another under the
-/// term. The term's mark, three quarters of the counter, is the first
-/// id of block 3,072, claimed as any block is.
+/// Minting can cross the three-quarter mark. Exhaustion stops every file in that term.
 #[test]
 fn the_claim_past_the_last_block_fails_as_a_spent_term() {
     let blocks = Blocks::default();
@@ -125,17 +106,13 @@ fn the_claim_past_the_last_block_fails_as_a_spent_term() {
     let mut file = blocks.spend(0, u32::MAX - (mark - 2), 0);
     let at_the_mark = [(); 2].map(|()| file.mint(&blocks, 0, 0));
     assert_eq!(at_the_mark, [Some(mark - 1), Some(mark)]);
-    // The mark's block is claimed: another file's first id is the
-    // next block's.
     assert_eq!(
         Minted::default().mint(&blocks, 0, 1),
         Some((at + 1) << BLOCK_BITS)
     );
 }
 
-/// The most files a host names, each at its first id, take a sixteenth
-/// of the counter between them: no first id is near the term's mark,
-/// and the term keeps its span whatever the count of files.
+/// Even at the host's file limit, the first blocks use just 1/16 of the counter.
 #[test]
 fn the_first_ids_of_the_most_files_leave_the_term_its_span() {
     let blocks = Blocks::default();
@@ -152,11 +129,7 @@ fn the_first_ids_of_the_most_files_leave_the_term_its_span() {
     }
 }
 
-/// A rise starts the blocks again: the term that led claims nothing
-/// more and the new term's first id is 1 again. With no lease of the
-/// leaving term on file its table is gone: its ids go by their block
-/// modulo the files, and no byte it wrote names a file under the new
-/// term.
+/// Unused ids and file assignments from the old term must not carry into the new one.
 #[test]
 fn a_rise_starts_the_blocks_again_and_drops_a_table_no_lease_holds() {
     let blocks = Blocks::default();
@@ -168,8 +141,6 @@ fn a_rise_starts_the_blocks_again_and_drops_a_table_no_lease_holds() {
 
     blocks.rise(5, std::iter::empty());
     assert_eq!(blocks.claim(0, 1), None, "a term that led claims nothing");
-    // The file holds ids of the term that led: under the new term it
-    // claims, and the counter starts again.
     assert_eq!(file.mint(&blocks, 5, 1), Some(1));
     assert_eq!(blocks.file_of(id(5, 1), 2), 1, "the new term's claim");
     assert_eq!(blocks.file_of(id(5, BLOCK), 2), 0, "the old byte is gone");
@@ -178,12 +149,8 @@ fn a_rise_starts_the_blocks_again_and_drops_a_table_no_lease_holds() {
     assert!(blocks.kept.load().is_empty());
 }
 
-/// An id's file never changes while its lease can be on file: a lease
-/// dispatched under one term and ended by its Completed after the same
-/// replica took the next is found in the file that minted it. A rise
-/// keeps the table it leaves while a lease of that term is on file,
-/// through the rises that follow, and the kept tables are no more than
-/// the terms that hold a lease.
+/// While the lease stays on file, `Completed` must reach its minting file across rises on the
+/// same replica. Keep at most one table per term with leases on file.
 #[test]
 fn a_rise_keeps_the_table_of_a_term_that_holds_a_lease() {
     let blocks = Blocks::default();
@@ -200,20 +167,14 @@ fn a_rise_keeps_the_table_of_a_term_that_holds_a_lease() {
     blocks.rise(2, [lease, next].into_iter());
     assert_eq!((blocks.file_of(lease, 3), blocks.file_of(next, 3)), (2, 1));
     assert_eq!(blocks.kept.load().len(), 2, "a table a term that holds");
-    // A gateway's own id on file is of no term that led.
     let own = LeaseId(1 << 63 | u64::from(BLOCK));
     blocks.rise(3, [lease, own].into_iter());
     assert_eq!((blocks.file_of(lease, 3), blocks.file_of(next, 3)), (2, 0));
     assert_eq!(blocks.kept.load().len(), 1, "the ended term's is gone");
-    // Beside a kept table, an id of a term with none goes by its block.
     assert_eq!(blocks.file_of(id(1, 2 * BLOCK), 3), 2);
 }
 
-/// A kept table goes at the first rise that finds no lease of its term
-/// on file, and an id of a term whose table is gone is any other id:
-/// it names its file by its block modulo the files. A lease of that
-/// term restored later is filed there, where its frames then go: no
-/// rise brings the table back.
+/// Restoring a lease later cannot revive the table. Its frames must follow the fallback file.
 #[test]
 fn a_kept_table_goes_at_the_first_rise_behind_its_last_lease() {
     let blocks = Blocks::default();
@@ -228,9 +189,7 @@ fn a_kept_table_goes_at_the_first_rise_behind_its_last_lease() {
     assert!(blocks.kept.load().is_empty());
 }
 
-/// An id of a term that neither leads nor has a kept table names its
-/// file by its block modulo the files, a gateway's own id among them;
-/// with one file every id names it.
+/// Without a leading or kept table, use block number modulo file count, even for gateway ids.
 #[test]
 fn an_id_of_another_term_names_its_file_by_its_block() {
     let blocks = Blocks::default();
@@ -252,11 +211,8 @@ fn an_id_of_another_term_names_its_file_by_its_block() {
     }
 }
 
-/// An id's file is settled where no claim and no rise can name it
-/// anew: an id of the leading term from a claimed block, an id of a
-/// term below it, a gateway's own id. An id of the leading term from
-/// a block no file claimed is not, and neither is one of a term that
-/// can still lead. With one file every id is settled.
+/// With multiple files, unclaimed blocks of the leading term and terms that can still lead
+/// are unsettled until the store exceeds 31 term bits. Gateway ids are always settled.
 #[test]
 fn an_ids_file_is_settled_from_a_claimed_block_or_under_a_term_that_led() {
     let blocks = Blocks::default();
@@ -272,28 +228,20 @@ fn an_ids_file_is_settled_from_a_claimed_block_or_under_a_term_that_led() {
         assert_eq!(blocks.settled(open, 4), None, "{open:?}");
         assert_eq!(blocks.settled(open, 1), Some(0), "one file: {open:?}");
     }
-    // The claim of the second block settles its ids, and a rise leaves
-    // the term below the leading one.
     let mut other = Minted::default();
     assert_eq!(other.mint(&blocks, 9, 2), Some(BLOCK));
     assert_eq!(blocks.settled(id(9, BLOCK), 4), Some(2));
     blocks.rise(10, std::iter::empty());
     assert_eq!(blocks.settled(id(9, 5 * BLOCK + 17), 4), Some(1));
     assert_eq!(blocks.settled(id(10, 1), 4), None);
-    // A table kept is no block claimed: the next term's first block
-    // is no file's.
+    // Keeping a table claims no block in the next term.
     blocks.rise(11, [id(10, 1)].into_iter());
     assert_eq!(blocks.kept_terms(), [10]);
     assert_eq!(blocks.settled(id(11, 1), 4), None);
 }
 
-/// A restore claims the blocks up to an id another run minted under the
-/// leading term, each for the file its number names: the id's file is
-/// settled, and the files mint past its block. A block a file claimed
-/// keeps that file. Nothing is claimed for an id of another term, under
-/// a term that does not lead, or at the term's mark: the id before the
-/// mark is the last a restore claims to, and the mark's id is minted next.
-/// Past 31 bits no block is claimed, under the term that led last either.
+/// Restore claims through the block only for an id of the leading term with a counter below
+/// the mark, while the store's term fits in 31 bits. New blocks use block number modulo file count.
 #[test]
 fn a_restore_claims_the_blocks_up_to_an_id_of_the_leading_term() {
     let blocks = Blocks::default();
@@ -312,10 +260,9 @@ fn a_restore_claims_the_blocks_up_to_an_id_of_the_leading_term() {
         None,
         "the block behind"
     );
-    // The files mint past the id's block, and the first in its own.
     assert_eq!(Minted::default().mint(&blocks, 1, 3), Some(6 * BLOCK));
     assert_eq!(file.mint(&blocks, 1, 2), Some(2));
-    // A claimed block keeps its file, and the count stands.
+    // An existing claim keeps its file without advancing the count.
     assert_eq!(blocks.claim_to(1, id(1, 6 * BLOCK + 9), 4), Some(3));
     assert_eq!(blocks.claim_to(1, id(1, 3), 4), Some(2));
     assert_eq!(Minted::default().mint(&blocks, 1, 0), Some(7 * BLOCK));
@@ -335,14 +282,10 @@ fn a_restore_claims_the_blocks_up_to_an_id_of_the_leading_term() {
     assert_eq!(past.settled(listed, 4), Some(0), "no byte is written");
 }
 
-/// A block's number is past a byte. A block behind the first 256 names
-/// its file as any block does: by the leading table, by the table a
-/// rise keeps, and by its own number once no table holds its term.
 #[test]
 fn a_block_past_the_first_256_names_its_file_as_any_block_does() {
     let blocks = Blocks::default();
-    // The first file holds the blocks up to 300 and the second claims
-    // block 301, which a byte would read as block 45, the first's.
+    // Truncating block 301 to a byte would select block 45, owned by file 0.
     let [held, next] = [300_u32, 301].map(|block| block << BLOCK_BITS);
     let mut first = blocks.spend(0, u32::MAX - held + 1, 0);
     let mut second = Minted::default();
@@ -356,11 +299,7 @@ fn a_block_past_the_first_256_names_its_file_as_any_block_does() {
     assert_eq!(blocks.file_of(lease, 3), 1, "its number, 301, among 3");
 }
 
-/// One claim is made at a time: two files that claim at once take the
-/// blocks of a term between them, each block once, whichever of them
-/// takes it. Every wait ends at the case's bound and a file claims no
-/// more than two terms' blocks: a claim that never fails, or a claimer
-/// that leaves, fails the case.
+/// Claims must serialize. Bound waits and claim counts to catch a missing or endless claimant.
 #[test]
 fn two_files_that_claim_at_once_take_each_block_once() {
     const TERMS: u64 = 200;
@@ -407,16 +346,11 @@ fn two_files_that_claim_at_once_take_each_block_once() {
     );
 }
 
-/// A frame's read is of one standing: a reader beside a rise never
-/// reads the leaving term's id by a cleared byte. Each term's id is
-/// minted by the second file and stays on file through every rise
-/// that follows, so whichever of them the reader holds names that
-/// file whenever it is read. On one core a reader seldom lands inside
-/// a rise, and the case never fails a right read.
+/// Every published id stays on file across rises. A cleared byte would send it to file 0.
+/// On one core, these concurrency tests may miss the overlap between reads, claims and rises.
 #[test]
 fn a_read_beside_a_rise_is_of_one_standing() {
-    /// Ends the reader where the rising thread leaves, by its end or
-    /// by an unwind.
+    /// Stop the reader even if the rising thread unwinds.
     struct Ends<'a>(&'a AtomicBool);
     impl Drop for Ends<'_> {
         fn drop(&mut self) {
@@ -453,14 +387,7 @@ fn a_read_beside_a_rise_is_of_one_standing() {
     assert_eq!(wrong, 0, "an id read by a table that is not its term's");
 }
 
-/// A count that covers a block finds its byte written: a claim writes
-/// the byte and then steps the count, and what asks whether an id's
-/// file is settled reads the count first. Beside a file that claims a
-/// term's blocks a reader asks of the block the count covered last and
-/// of the next one: the first is the claiming file's, the next is not
-/// settled or is the claiming file's, and neither is the one a cleared
-/// byte names. On one core a reader seldom lands inside a claim, and
-/// the case never fails a right read.
+/// A claim publishes the file byte before the count. `settled` must read the count first.
 #[test]
 fn a_block_under_claim_is_not_settled_before_its_byte_is_written() {
     const ROUNDS: usize = 32;
@@ -486,8 +413,6 @@ fn a_block_under_claim_is_not_settled_before_its_byte_is_written() {
             while !reads.load(Ordering::Acquire) {
                 thread::yield_now();
             }
-            // A term's blocks and no more: a claim that never fails
-            // ends at twice as many.
             let claims = std::iter::from_fn(|| blocks.claim(0, 3));
             let claims = claims.take(2 * BLOCKS as usize).count();
             done.store(true, Ordering::Release);
@@ -500,13 +425,8 @@ fn a_block_under_claim_is_not_settled_before_its_byte_is_written() {
     assert_eq!(wrong, 0, "a block read as settled under a cleared byte");
 }
 
-/// A term past 31 bits leads no table, the least such term as any
-/// above it: the mint serves no id under it and no block is claimed.
-/// A gateway's own id, whose upper half reads as such a term, names
-/// its block's file before the store reaches that term, under it and
-/// behind it, and an id of the last term below it goes on reading
-/// that term's table. From then on every id is settled where it reads
-/// its file: no block is claimed and no term leads anew.
+/// Once the store's term exceeds 31 bits, minting stops and the last leading table stays fixed.
+/// Gateway ids have the high bit set and use their block number throughout.
 #[test]
 fn a_term_past_31_bits_leads_no_table() {
     for past in [1 << 31, 1 << 31 | 5] {
@@ -516,8 +436,6 @@ fn a_term_past_31_bits_leads_no_table() {
         let (own, held) = (id(past, 7 * BLOCK + 9), id(4, 1));
         let files = || (blocks.file_of(own, 3), blocks.file_of(held, 3));
         assert_eq!(files(), (1, 2), "ahead of {past:#x}");
-        // Not settled ahead of it: a block of the leading term that no
-        // file claimed, and a term that can still lead.
         let open = [id(4, 5 * BLOCK + 3), id(9, 5 * BLOCK + 3)];
         let settled = || open.map(|open| blocks.settled(open, 3));
         assert_eq!(settled(), [None, None]);
@@ -526,8 +444,7 @@ fn a_term_past_31_bits_leads_no_table() {
         assert_eq!((blocks.claim(past, 0), blocks.claim(4, 0)), (None, None));
         let named = (blocks.settled(own, 3), blocks.settled(held, 3));
         assert_eq!(named, (Some(1), Some(2)));
-        // No claim and no rise follows: each is settled where it reads
-        // its file, the cleared byte and the block's number among 3.
+        // The unclaimed block reads a cleared byte. The other term uses block number modulo 3.
         assert_eq!(settled(), [Some(0), Some(2)]);
         assert!(blocks.kept_terms().is_empty());
         blocks.rise(past + 1, [own, held].into_iter());
@@ -536,12 +453,7 @@ fn a_term_past_31_bits_leads_no_table() {
     }
 }
 
-/// A claim and a rise never write the word beside each other: a claim
-/// that read the word ahead of a rise would write the leaving term
-/// back over the risen one. A file claims under whatever term leads
-/// while the term rises: each rise finds the term the rise before it
-/// wrote, and the last one stands. On one core a claim seldom meets a
-/// rise, and the case never fails a right write.
+/// Claims and rises must serialize or a stale claim could write the old term back.
 #[test]
 fn a_claim_beside_a_rise_leaves_the_risen_term() {
     const TERMS: u64 = 500;

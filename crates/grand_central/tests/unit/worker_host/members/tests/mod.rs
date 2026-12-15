@@ -522,5 +522,7 @@ fn a_generations_debug_form_prints_no_credential() {
 
 /// The cases of an encode request's columns, in a file of their own.
 mod encode;
+/// The controller's pair rule beside the gateway's.
+mod gateway_pairing;
 /// The cases of a pair's classes, in a file of their own.
 mod pairs;

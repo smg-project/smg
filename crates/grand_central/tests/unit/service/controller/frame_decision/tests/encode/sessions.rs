@@ -1,8 +1,6 @@
-//! The cases of an encode request's frame under a sessions rule on its
-//! binding. The rule runs on the pair's two sides as under a pair's plan,
-//! through the entry that issues no lease, and places no item. Each case
-//! names the case it answers as: a pair's case of `sessions.rs` one folder
-//! up, or the engine's own.
+//! The sessions rule runs on the pair in the decision entry that issues no lease.
+//! With an in-flight cap, each side reads its own session's count from filed leases.
+//! The rule leaves item placement to the encode profile.
 
 use std::{sync::Arc, time::Instant};
 
@@ -40,10 +38,7 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// The encode plan's document under a sessions rule that states no cap,
-/// with the stages of `catalog`. Each of an encode request's three sides
-/// draws among the workers `filters` keep. The rule stands on the binding
-/// as `set` leaves it, and runs on the pair's two sides.
+/// The rule starts uncapped (65535) before `set` configures it.
 fn ruled_encode_plan_in(
     catalog: &StageRegistry,
     filters: &str,
@@ -74,9 +69,6 @@ fn ruled_encode_plan_in(
     staged(&document, catalog)
 }
 
-/// [`ruled_encode_plan_in`] as the stock controller's own catalog takes it,
-/// each side among the workers its health filter keeps. The rule places a
-/// new key by `assignment` under the in-flight cap `cap`, 65535 for none.
 fn ruled_encode_plan(assignment: Assignment, cap: u16) -> AppliedSpec {
     let catalog = StageRegistry::builtin();
     ruled_encode_plan_in(&catalog, r#"["healthy"]"#, |rule| {
@@ -84,14 +76,11 @@ fn ruled_encode_plan(assignment: Assignment, cap: u16) -> AppliedSpec {
     })
 }
 
-/// What a frame's pick is filed: the prefill side's lease, and the decode
-/// side's where it was issued with it.
+/// The prefill lease comes first. A decode lease appears only when issued with it.
 type Filed = Option<(Lease, Option<Lease>)>;
 
-/// One encode request's frame of [`GATEWAY`]'s decided and its pick leased
-/// under term 1, as a deciding thread does both under one load of the
-/// world. It answers the decision, the encoders its answer names, and what
-/// was filed. The load monitor published nothing.
+/// As on a deciding thread, decision and filing share one store snapshot.
+/// This fixture uses term 1 and an empty load snapshot.
 pub(super) fn leased_encode(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -115,8 +104,7 @@ pub(super) fn leased_encode(
     (decision, encoders_of(answer.encode.as_ref()), filed)
 }
 
-/// Tells `store` at `now` that the gateway's frames sent both sides of the
-/// pair `prefill` leads to its pick's first target.
+/// Dispatch to the first target pins each side's claimed key there.
 fn sent_both(store: &MemoryStore, prefill: &Lease, now: Instant) {
     let hand = open(store, GATEWAY);
     for side in [proto::Side::Prefill, proto::Side::Decode] {
@@ -125,15 +113,6 @@ fn sent_both(store: &MemoryStore, prefill: &Lease, now: Instant) {
     }
 }
 
-/// A key's encode requests follow the pins its first one claimed, on both
-/// sides of the pair, under the stock controller's own catalog. The first
-/// request claims a prefill and a decode, and its gateway's two Dispatched
-/// frames pin each side's key there. Every later request of the key is
-/// answered that pair, with an item and with none, and each side's lease
-/// states the pin.
-///
-/// The pair's case holds the same following in its last step:
-/// `a_served_pairs_decode_dispatch_elsewhere_withdraws_the_decode_sides_own_claim`.
 #[test]
 fn a_served_encode_requests_key_follows_its_pins_with_an_item_and_with_none() {
     let store = Arc::new(MemoryStore::new());
@@ -178,12 +157,9 @@ fn a_served_encode_requests_key_follows_its_pins_with_an_item_and_with_none() {
     }
 }
 
-/// The count of its key's requests each row carried into a stage, with the
-/// phase the stage decided for.
+/// Each row's phase and in-flight request count for the session key.
 type Counts = Arc<Mutex<Vec<(Phase, u16)>>>;
 
-/// A filter of a host's own build that keeps every row and notes the count
-/// of the request's key it carries.
 #[derive(Debug)]
 struct ReadsCounts(Counts);
 
@@ -198,22 +174,6 @@ impl Filter for ReadsCounts {
     }
 }
 
-/// A served encode request under a rule with an in-flight cap hands each
-/// side's key on at the cap, as a served pair's rule does. The leases on
-/// file count each side's key under the side's own session, and each side's
-/// rows carry that count through the entry that issues no lease. The key's
-/// first two requests stand on one prefill and one decode.
-///
-/// The third meets the cap on both sides. It is placed again, on the
-/// prefill and the decode that carry none of the key's requests, and each
-/// side's lease states the respill. The key's fourth request follows the
-/// move on both sides.
-///
-/// An encoder's rows carry no count. Leases filed by hand book the encoder
-/// under each side's session, up to the cap, and its rows read none of them:
-/// an item goes by its side's policy.
-///
-/// The pair's case: `a_served_pair_hands_each_sides_key_on_at_its_rules_cap`.
 #[test]
 fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
     let counts = Counts::default();
@@ -226,8 +186,7 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
         .expect("a free filter name");
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    // The rule places a key on the worker with the fewest requests: a
-    // request placed again at the cap leaves the key's worker.
+    // At the cap, `MinLoad` favors the worker with fewer requests on each side.
     let plan = ruled_encode_plan_in(&catalog, r#"["healthy", "reads-counts"]"#, |rule| {
         (rule.assignment, rule.inflight_cap) = (Assignment::MinLoad, 2);
     });
@@ -250,8 +209,6 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
         let verdicts = (prefill.session_verdict, decode.session_verdict);
         (pairs_of(&decision)[0], verdicts, prefill, decode)
     };
-    // The largest count the last frame's stages read on their rows: the
-    // prefills', the decodes', the encoders'.
     let most = || {
         [Phase::Prefill, Phase::Decode, Phase::Encode].map(|phase| {
             let seen = counts.lock();
@@ -259,8 +216,6 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
             of_phase.max()
         })
     };
-    // The key's first request claims a worker a side, and its gateway's two
-    // Dispatched frames pin each side's key there.
     let (first, claims, prefill, decode) = leased(1);
     let claimed = (
         SessionVerdict::Claimed(first.0),
@@ -268,18 +223,16 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
     );
     assert_eq!((claims, most()), (claimed, [Some(0); 3]));
     sent_both(&store, &prefill, now);
-    // The cap's two leases on the encoder under each side's session.
+    // Even at the cap under both sessions, the encoder's rows must report zero.
     let sessions = [prefill.session, decode.session];
     for (id, session) in (1..).zip(sessions.into_iter().chain(sessions)) {
         file_of(&store, id, e, session, now);
     }
-    // One request of the key in flight a side: the second stays.
     let pinned = (SessionVerdict::Pinned, SessionVerdict::Pinned);
     let (second, stays, ..) = leased(2);
     assert_eq!((second, stays), (first, pinned));
     assert_eq!(most(), [Some(1), Some(1), Some(0)], "one a side");
-    // Two in flight on each side's worker: the third request is placed
-    // again on both sides, and no Dispatched frame has come for it.
+    // The pins move at the decision, before either side dispatches the third request.
     let (third, respills, prefill, decode) = leased(3);
     assert!(
         third.0 != first.0 && third.1 != first.1,
@@ -293,24 +246,11 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
         pins, moved,
         "each side's pin, moved where the pair is decided"
     );
-    // The fourth follows the move: each side's new worker carries one.
     let (fourth, follows, ..) = leased(4);
     assert_eq!((fourth, follows), (third, pinned));
 }
 
-/// A served encode request's keyed pick counts for its key on each side's
-/// worker, under a sessions rule and the stock controller's own catalog.
-/// The prefill's worker and the decode's each carry one key more while the
-/// pair's lease stands. The encoder carries none, and a request with no key
-/// counts for none.
-///
-/// A rule that places a new key on the worker with the fewest keys reads
-/// those counts on each side. The next key's request takes the prefill and
-/// the decode that carry none, and the key after a release takes the two
-/// the release freed.
-///
-/// The pair's case:
-/// `a_served_pairs_keyed_lease_counts_its_key_on_each_sides_worker`.
+/// `MinGroup` favors the worker with the fewest active keys on each side.
 #[test]
 fn a_served_encode_requests_keyed_lease_counts_its_key_on_each_sides_worker() {
     let store = Arc::new(MemoryStore::new());
@@ -326,8 +266,6 @@ fn a_served_encode_requests_keyed_lease_counts_its_key_on_each_sides_worker() {
     member(&store, &objects, "e0", Role::Encode, PUSHING);
     MemoryStore::set_term(&store, 1);
     let now = Instant::now();
-    // What the workers' objects count, and what the pairs that stand make:
-    // the two prefills, the two decodes, then the encoder.
     let keys = || keys_on(&objects, ["p0", "p1", "d0", "d1", "e0"]);
     let made = |pairs: &[(WorkerId, WorkerId)]| {
         let carried = |id| {
@@ -356,21 +294,17 @@ fn a_served_encode_requests_keyed_lease_counts_its_key_on_each_sides_worker() {
     released(keyless);
     let (first, held) = leased(2, Some(7));
     assert_eq!(keys(), made(&[first]), "a key on each side's worker");
-    // The next key's request takes the prefill and the decode with no key.
     let (second, _) = leased(3, Some(8));
     let apart = second.0 != first.0 && second.1 != first.1;
     assert!(apart, "{first:?} {second:?}");
     assert_eq!(keys(), [1, 1, 1, 1, 0]);
-    // A release frees the key on each side, and the next key lands there.
     released(held);
     assert_eq!(keys(), made(&[second]), "the released request's key left");
     let (third, _) = leased(4, Some(9));
     assert_eq!(third, first);
 }
 
-/// A filter of a host's own build that turns an encode request's second
-/// item away. It keeps no encoder for the second key of [`encode_frame`]'s,
-/// and every row of any other decision.
+/// `encode_frame` puts the item number above the low byte of the key hash.
 #[derive(Debug)]
 struct RefusesTheSecondItem;
 
@@ -384,20 +318,7 @@ impl Filter for RefusesTheSecondItem {
     }
 }
 
-/// An item's answer that turns a served encode request away behind its pair
-/// gives back the claims that pair's decision made for the request's key.
-/// The rule places a new key's prefill and its decode on the workers that
-/// hold the fewest requests, and claims both. The request's second item is
-/// then turned away, so nothing is filed, and neither side's session keeps
-/// a pin.
-///
-/// The key's next request is placed again, by the leases as they then
-/// stand, and claims the other prefill and the other decode. A claim left
-/// standing led that request to the pair the first never reached, as a pin.
-///
-/// The engine's case:
-/// `an_item_turned_away_takes_back_the_claims_the_rules_assignment_made` in
-/// `crates/grand_central/tests/unit/engine/framework/encode/tests/pins_and_claims.rs`.
+/// If the second item fails after the first was placed, both session claims must unwind.
 #[test]
 fn a_served_encode_request_an_item_turns_away_gives_its_keys_claims_back() {
     let mut catalog = StageRegistry::builtin();
@@ -419,8 +340,6 @@ fn a_served_encode_request_an_item_turns_away_gives_its_keys_claims_back() {
     member(&store, &objects, "e0", Role::Encode, PUSHING);
     MemoryStore::set_term(&store, 1);
     let now = Instant::now();
-    // The second prefill and the second decode hold a lease each: the rule
-    // places a new key on the first of each side.
     for (id, target) in (1..).zip([p1, d1]) {
         file(&store, id, target, now);
     }
@@ -428,14 +347,10 @@ fn a_served_encode_request_an_item_turns_away_gives_its_keys_claims_back() {
         let frame = keyed(encode_frame(n, items), 7);
         leased_encode(&store, &objects, frame, now)
     };
-    // Two items: the first is placed, and the second's stage turns the
-    // request away behind its pair.
     let (turned, encoders, filed) = asked(1, 2);
     let stage = shed_of(&turned).map(|shed| shed.1);
     assert_eq!(stage, Some("refuses-the-second-item"));
     assert_eq!((encoders, filed), (vec![], None), "nothing is filed");
-    // Each side's session of the key, as a frame's reader makes them and a
-    // lease of the key states them below.
     let sessions = {
         let frame = keyed(encode_frame(9, 1), 7);
         let request = Checked::new(frame).expect("a frame the record holds");
@@ -444,11 +359,10 @@ fn a_served_encode_request_an_item_turns_away_gives_its_keys_claims_back() {
         let facts = request.facts(&read, 0, 0);
         [Phase::Prefill, Phase::Decode].map(|phase| RequestFacts { phase, ..facts }.session())
     };
-    // Neither side's session holds a worker: the table keeps no pin.
     let unpinned = [WorkerId(0); 2];
     let pins = sessions.map(|session| pins_of(&store, session).unwrap_or(unpinned));
     assert_eq!(pins, [unpinned; 2], "the claims are given back");
-    // The leases point at the second of each side by then.
+    // Reverse the load so a stale claim would act like a pin and override the new choice.
     for (id, target) in (3..).zip([p0, p0, d0, d0]) {
         file(&store, id, target, now);
     }
@@ -462,20 +376,7 @@ fn a_served_encode_request_an_item_turns_away_gives_its_keys_claims_back() {
     assert_eq!(claims, claimed, "the key followed a pair it never reached");
 }
 
-/// The decode call behind an encode request's later decode hands its side's
-/// key on at the rule's cap, as a pair's call does. An encode request that
-/// states the later decode is filed its decode side chosen, on the key's
-/// decode, and that side counts nothing there. Two whole requests of the
-/// key stand on that decode when the call comes.
-///
-/// The call's frame carries no item and is read at the decode phase. It
-/// meets the cap on the key's decode and is placed again, on the other
-/// one. The side it issues states the respill, the decode side's pin leads
-/// the other decode, and the key counts on the decode the call picked.
-///
-/// The pair's cases:
-/// `a_served_decode_call_hands_its_sides_key_on_at_its_rules_cap` and
-/// `a_served_pairs_later_decode_counts_its_key_from_its_calls_issue`.
+/// A chosen decode adds no in-flight request. Its key counts where the later call issues it.
 #[test]
 fn a_decode_call_behind_an_encode_request_hands_its_sides_key_on_at_its_rules_cap() {
     let store = Arc::new(MemoryStore::new());
@@ -496,29 +397,21 @@ fn a_decode_call_behind_an_encode_request_hands_its_sides_key_on_at_its_rules_ca
         assert_eq!(decode.is_none(), later, "frame {n}");
         (pairs_of(&decision)[0], prefill)
     };
-    // The key's first request claims a decode, and its gateway's two
-    // Dispatched frames pin each side's key.
     let (first, whole) = leased(1, false);
     sent_both(&store, &whole, now);
-    // The second request's decode is sent later: its side stands chosen on
-    // the key's decode.
     let (second, held) = leased(2, true);
     assert_eq!(second, first);
     let hand = open(&store, GATEWAY);
     let own = sent(&held, proto::Side::Prefill, 0);
     lifecycle::dispatched(&store, &hand, &own, now).expect("the frame reads");
-    // The third request is whole: the key's decode carries two of its
-    // requests, the first one's and this one's.
+    // Only the first and third requests count toward the decode cap when the call arrives.
     let (third, _) = leased(3, false);
     assert_eq!(third, first);
-    // What the decodes' objects count of the key: the key's decode alone.
     let other = usize::from(first.1 == decodes[0]);
     let keys = || keys_on(&objects, ["d0", "d1"]);
     let mut counted = [1, 1];
     counted[other] = 0;
     assert_eq!(keys(), counted, "the key's decode alone");
-    // The call states no item and names the second request's lease. It
-    // meets the cap on the key's decode.
     let mut call = keyed(encode_frame(4, 0), 7);
     (call.encode, call.decode_of) = (None, Some(held.id.0));
     let (again, issued) = leased_call(&store, &objects, call, now);

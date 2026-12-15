@@ -1,0 +1,42 @@
+shows: The veto follows the stated loads up and down across the spec's load limit, and each step's requests go where it says.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: none-over, count: 2 }
+  # Eight waiting requests reach the spec's load limit.
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - send: { as: a-over, count: 3 }
+  - state_load: { worker: b, load: { num_waiting_reqs: 9 } }
+  - until:
+      report_read: { worker: b, waiting: 9 }
+  - send: { as: both-over, count: 2 }
+  # Seven is one under the threshold: `a` leaves the set the veto skips.
+  - state_load: { worker: a, load: { num_waiting_reqs: 7 } }
+  - until:
+      report_read: { worker: a, waiting: 7 }
+  - send: { as: b-over, count: 3 }
+  - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: b, waiting: 0 }
+  - send: { as: none-again, count: 2 }
+
+expect:
+  - answers: { of: none-over, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: a-over, status: 200, worker: { b: 3 } }
+  - answers: { of: both-over, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: b-over, status: 200, worker: { a: 3 } }
+  - answers: { of: none-again, status: 200, worker: { a: 1, b: 1 } }
+  - received: { a: 6, b: 6 }
+  # The two both-over requests alone fell back.
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 2
+  - metric:
+      name: smg_worker_selection_total
+      is: 12

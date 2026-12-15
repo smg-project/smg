@@ -3225,7 +3225,13 @@ impl Admitted {
         // counts of sends: a place over a list that names one of them
         // owes its send from the next number on ([`Self::lists_one`]).
         self.list(keys.iter().map(|(_, (id, _))| *id));
-        known.lists[pool].push((Arc::downgrade(workers), keys));
+        // An empty list is lent with a cell of its request's own, so each
+        // request asks it anew: one entry of it stands, however many ask.
+        let listed = Arc::downgrade(workers);
+        let standing = &mut known.lists[pool];
+        if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
+            standing.push((listed, keys));
+        }
         self.restated(&mut kept, Update::Join(loads), clock, now)
     }
 

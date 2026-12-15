@@ -1,0 +1,44 @@
+shows: The canary profile's not-overloaded filter keeps every canary request off the overloaded worker, while the binding's own profile still takes it in turn.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests put b at the spec's load limit.
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, waiting: 8 }
+  - send: { as: canary, count: 6, headers: { x-canary: "on" } }
+  - send: { as: bare, count: 4 }
+
+expect:
+  # a is the one worker the filter leaves, so it is no fallback.
+  - answers:
+      of: canary
+      status: 200
+      worker: { a: 6 }
+  # stable reads no load, so its turns reach b.
+  - answers:
+      of: bare
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - received: { a: 8, b: 2 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 6
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 4
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 0
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 10

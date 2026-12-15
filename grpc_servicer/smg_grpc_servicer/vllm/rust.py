@@ -533,13 +533,16 @@ def _fill_frontend_defaults(ns: argparse.Namespace) -> None:
     """``run_headless`` reads a few frontend fields (``reasoning_parser_plugin``,
     ...) that only the ``vllm serve`` parser defines; a bare
     ``python -m vllm.entrypoints.grpc_server`` namespace gets their defaults."""
-    try:
-        from vllm.entrypoints.launchers.cli_args import FrontendArgs
+    try:  # vLLM 0.33+
+        from vllm.entrypoints.common.cli_args import FrontendArgs
     except ImportError:
-        try:  # older layout
-            from vllm.entrypoints.openai.cli_args import FrontendArgs
+        try:
+            from vllm.entrypoints.launchers.cli_args import FrontendArgs
         except ImportError:
-            return
+            try:  # older layout
+                from vllm.entrypoints.openai.cli_args import FrontendArgs
+            except ImportError:
+                return
     if not dataclasses.is_dataclass(FrontendArgs):
         return
     for field in dataclasses.fields(FrontendArgs):
@@ -1047,6 +1050,10 @@ def headless_namespace(
     """
     ns = argparse.Namespace(**vars(args))
     _fill_frontend_defaults(ns)
+    # vLLM 0.34+ `run_headless` reads this internal `vllm serve` argument;
+    # `None` (upstream's default) keeps the handshake with SMG's own server.
+    if not hasattr(ns, "headless_client_handshake_address"):
+        ns.headless_client_handshake_address = None
     ns.model_tag = None  # `args.model` already carries the positional
     ns.grpc = False
     ns.headless = True
