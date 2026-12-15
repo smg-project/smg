@@ -21,8 +21,8 @@ Once every request has ended, the gateway books no request on a worker and holds
 | `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding names and whose scheduler is `enforce`. An admission no binding names is off and shows none. |
 
 A worker counts a request only after the gateway booked it, so its row is on the page read next.
-A worker that a send reaches past the gateway counts the script's requests too.
-Its row is due once its count passes those, or once the script saw it count one of the gateway's.
+A send that names a worker raises its count too, by as many of the send's requests as it counted.
+Its row is due once its count passes those, so a request it refused hides no row.
 Every row of both gauges reads 0.
 The unit tests `a_hold_gauge_of_one_at_rest_is_one_finding` and `a_worker_is_booked_once_it_counts_a_request_of_the_gateway` trip it.
 

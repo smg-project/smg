@@ -82,40 +82,28 @@ fn one_workers_zero_row_does_not_stand_for_another() {
 #[test]
 fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
     let seen = Seen {
-        received: [("a", 0), ("b", 1)]
+        own: [("a", 0), ("b", 1)]
             .map(|(worker, count)| (worker.to_string(), count))
             .into(),
         ..Seen::default()
     };
-    // The worker, the requests the script sent it itself, its count at rest.
+    // The worker and its count at rest. `a` did not count the script's own
+    // request to it, a cache flush; `c` was sent none.
     let cases = [
-        ("a", 0, 1, true),
-        ("a", 0, 0, false),
-        ("a", 1, 1, false),
-        ("a", 1, 2, true),
-        ("b", 2, 1, true),
+        ("a", 0, false),
+        ("a", 1, true),
+        ("b", 1, false),
+        ("b", 2, true),
+        ("c", 0, false),
+        ("c", 1, true),
     ];
-    for (worker, sent_itself, counted, expected) in cases {
+    for (worker, counted, expected) in cases {
         assert_eq!(
-            placed(&seen, worker, sent_itself, counted),
+            placed(&seen, worker, counted),
             expected,
-            "{worker} {sent_itself} {counted}"
+            "{worker} {counted}"
         );
     }
-}
-
-#[test]
-fn the_requests_sent_past_the_gateway_add_up_by_worker() -> Result<()> {
-    let cell = crate::cell::parse(
-        "shows: A cell.\nworkers: [{ name: a }, { name: b }]\n\
-         script:\n\
-         - send: { as: one, to: a, count: 2, open: true }\n\
-         - send: { as: two, to: a, open: true }\n\
-         - send: { as: three, count: 4 }\n\
-         expect: [{ answers: { of: three, status: 200 } }]\n",
-    )?;
-    assert_eq!(sent_past_gateway(&cell), BTreeMap::from([("a", 3)]));
-    Ok(())
 }
 
 #[test]

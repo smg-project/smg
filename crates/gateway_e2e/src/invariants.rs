@@ -46,11 +46,10 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
         Err(error) => return vec![format!("the rules could not read the cell's spec: {error}")],
     };
     let holds: Vec<Series> = holding(&spec).collect();
-    let past = sent_past_gateway(&cell.cell);
     let sent = sent_to_gateway(&cell.cell);
     settle(
         sleep(REST_WITHIN),
-        || at_rest(seen, &past, bed, client),
+        || at_rest(seen, bed, client),
         |(booked, page): &(Vec<Series>, Vec<Sample>)| {
             let shown = [booked.as_slice(), holds.as_slice()].concat();
             let mut findings = nothing_held(page, &shown);
@@ -104,17 +103,10 @@ async fn settle<T, F: Future<Output = Result<T>>>(
 /// One reading at rest: the bookings the page must show, then the page. Each
 /// worker's count is read first, so a request it counted was booked at the
 /// gateway before the page is read.
-async fn at_rest(
-    seen: &Seen,
-    past: &BTreeMap<&str, u64>,
-    bed: &Bed,
-    client: &Client,
-) -> Result<(Vec<Series>, Vec<Sample>)> {
+async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<(Vec<Series>, Vec<Sample>)> {
     let mut booked = Vec::new();
     for worker in &bed.workers {
-        let name = worker.name.as_str();
-        let sent_itself = past.get(name).copied().unwrap_or(0);
-        if placed(seen, name, sent_itself, bed.received(client, worker).await?) {
+        if placed(seen, &worker.name, bed.received(client, worker).await?) {
             booked.push(Series {
                 gauge: BOOKED,
                 label: "worker",
@@ -145,11 +137,9 @@ impl Series {
 }
 
 /// Whether the gateway placed a request on `worker`, which counts `counted`
-/// requests at rest after the script sent it `sent_itself`: its count passes
-/// those, or the script saw it count one of the gateway's. A worker may
-/// refuse a request of the script's own, which it then does not count.
-fn placed(seen: &Seen, worker: &str, sent_itself: u64, counted: u64) -> bool {
-    counted > sent_itself || seen.received.get(worker).is_some_and(|count| *count > 0)
+/// requests at rest: its count passes the script's own requests it counted.
+fn placed(seen: &Seen, worker: &str, counted: u64) -> bool {
+    counted > seen.own.get(worker).copied().unwrap_or(0)
 }
 
 /// The holds the page must show: one for each bound enforcing admission.
@@ -238,20 +228,6 @@ fn sent_to_gateway(cell: &Cell) -> u64 {
         .filter(|send| counted(send.path.as_deref().unwrap_or(CHAT)))
         .map(|send| u64::from(send.count))
         .sum()
-}
-
-/// The requests the script sent each worker past the gateway, by the
-/// worker's name.
-fn sent_past_gateway(cell: &Cell) -> BTreeMap<&str, u64> {
-    let mut sent = BTreeMap::<&str, u64>::new();
-    let sends = cell.script.iter().filter_map(|step| match step {
-        Step::Send(send) => Some((send.to.as_deref()?, send.count)),
-        _ => None,
-    });
-    for (worker, count) in sends {
-        *sent.entry(worker).or_default() += u64::from(count);
-    }
-    sent
 }
 
 /// The admissions a binding names, by name: the gateway turns on only these,
