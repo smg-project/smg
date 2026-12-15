@@ -1,4 +1,4 @@
-shows: Under consistent-hash with prefix_tokens, requests with no key and one prompt prefix land on one worker, and thirty prefixes reach all three workers.
+shows: Under consistent-hash with prefix_tokens, requests with no key and one prompt prefix land on one worker, and sixty prefixes reach all three workers.
 
 workers:
   - name: a
@@ -13,14 +13,16 @@ script:
         model: mock-model
         max_tokens: 1
         messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay." }]
-  # The same opening, another tail: the first 32 tokens key it alike.
+  # The first 143 characters of `walk`, then a tail of each request's own:
+  # past the 128 bytes of the first 32 tokens, so they key the requests alike.
+  # The tail runs on past whole blocks that a deeper key would fold in.
   - send:
       as: walk-again
-      count: 6
+      count: 12
       body:
         model: mock-model
         max_tokens: 1
-        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light r And where should they eat?" }]
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and ask question ${n}: where should they eat at noon, where should they rest in the afternoon, and which bus should they take back to the harbour?" }]
   - send:
       as: bakery
       count: 6
@@ -28,10 +30,10 @@ script:
         model: mock-model
         max_tokens: 1
         messages: [{ role: user, content: "A baker opens a shop on the corner of the market square. She bakes bread before dawn, cakes by mid morning and pies for the lunch crowd. Two ovens run all day, and a third is lit on Saturdays for the market. Flour comes on Mondays, butter and eggs every other day, and fruit from the farm up the valley when it is in season. She has one helper in the week and two at the weekend. Rent is due on the first of the month, and the bank wants a plan for the next two years before it lends her the money for a fourth oven. Write that plan, month by month, and say which goods pay for the oven first, and what she should stop baking if the flour price doubles." }]
-  # Each prompt opens with its own number: thirty prefixes.
+  # Each prompt opens with its own number: sixty prefixes.
   - send:
       as: spread
-      count: 30
+      count: 60
       body:
         model: mock-model
         max_tokens: 1
@@ -40,9 +42,12 @@ script:
 expect:
   # With no key the picker would draw among every worker.
   - answers: { of: walk, status: 200, one_worker: true }
+  # Keyed by the whole prompt, the twelve would share a worker by a chance
+  # near one in 130,000.
   - answers: { of: walk-again, status: 200, one_worker: true }
   - answers: { of: bakery, status: 200, one_worker: true }
-  # A worker misses all thirty prefixes with a chance under one in 50,000.
+  # Ring shares vary with the workers' ports: a worker misses all sixty
+  # prefixes with a chance under one in a billion.
   - answers:
       of: spread
       status: 200

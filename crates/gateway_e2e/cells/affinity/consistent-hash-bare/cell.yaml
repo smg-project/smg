@@ -1,4 +1,4 @@
-shows: Under a bare consistent-hash scorer every request of one session key lands on the one worker the key hashes to, and thirty keys reach all three workers.
+shows: Under a bare consistent-hash scorer every request of one session key lands on the one worker the key hashes to, and sixty keys reach all three workers.
 
 workers:
   # Three passes of 100 ms a request: the six requests of a key overlap.
@@ -30,10 +30,10 @@ script:
       at_once: true
       headers: { x-session-id: gamma }
       body: { model: mock-model, max_tokens: 3, messages: [{ role: user, content: hello }] }
-  # Thirty keys, one request each: the ring spreads them over its members.
+  # Sixty keys, one request each: the ring spreads them over its members.
   - send:
       as: spread
-      count: 30
+      count: 60
       headers: { x-session-id: "key-${n}" }
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
@@ -42,7 +42,8 @@ expect:
   - answers: { of: alpha, status: 200, one_worker: true }
   - answers: { of: beta, status: 200, one_worker: true }
   - answers: { of: gamma, status: 200, one_worker: true }
-  # A worker misses all thirty keys with a chance under one in 50,000.
+  # Ring shares vary with the workers' ports: a worker misses all sixty
+  # keys with a chance under one in a billion.
   - answers:
       of: spread
       status: 200
@@ -50,4 +51,4 @@ expect:
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
-      is: 48
+      is: 78

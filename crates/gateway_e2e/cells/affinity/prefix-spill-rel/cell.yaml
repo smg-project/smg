@@ -1,4 +1,4 @@
-shows: Under prefix-affinity with spill.rel and prefix_margin_tokens, a short held prompt spills past twice the mean while a deep one stays home.
+shows: Under prefix-affinity with spill.rel and prefix_margin_tokens, a short held prompt spills past twice the mean but not under four times, while a deep one stays home.
 
 workers:
   # One decode pass every 100 ms: a request of N output tokens runs N passes.
@@ -17,6 +17,8 @@ script:
       report_read: { worker: b, running: 1, waiting: 4 }
   - until:
       report_read: { worker: c, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
   - send:
       as: short-first
       body:
@@ -44,6 +46,13 @@ script:
       headers: { x-pin: a }
       body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
   - send:
+      as: short-kept
+      headers: { x-rel: four }
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "Name three birds of the coast and say where each one nests in spring." }]
+  - send:
       as: short-again
       body:
         model: mock-model
@@ -59,7 +68,9 @@ script:
 expect:
   - answers: { of: short-first, status: 200, worker: { a: 1 } }
   - answers: { of: deep-first, status: 200, worker: { a: 1 } }
-  # `a` holds 8 in flight over a mean near 3. A rel of 3 would keep the short prompt on `a`.
+  # `a` holds 8 in flight, three times the mean: a rel of 4 keeps the short
+  # prompt home, where the default of 1.5 would spill it as a rel of 2 does.
+  - answers: { of: short-kept, status: 200, worker: { a: 1 } }
   - answers: { of: short-again, status: 200, worker: { a: 0 } }
   # The deep prompt's held tokens raise the margin past `a`'s lead.
   - answers: { of: deep-again, status: 200, worker: { a: 1 } }
