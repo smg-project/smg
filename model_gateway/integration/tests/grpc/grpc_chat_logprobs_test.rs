@@ -230,11 +230,6 @@ async fn a_channel_format_models_logprobs_cover_every_generated_token() {
 /// scores of the answer's own tokens, each with the alternatives it asked
 /// for; the reasoning and the EOS token stay out of the list.
 #[tokio::test]
-#[expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "test: failures should panic"
-)]
 async fn a_responses_request_gets_the_scores_of_its_answer() {
     let (router, server) = served_router(&THINK_TAGS).await;
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
