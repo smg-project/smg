@@ -59,15 +59,15 @@ pub(crate) enum Media {
 
 /// A call for the worker's data that a worker counts (`calls` in its admin
 /// answer), whether it answers the call or refuses it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
     GetLoads,
     GetTokenizer,
     GetModelInfo,
     GetServerInfo,
-    /// The wire's `HealthCheck`, a `grpc.health.v1` check, or a watch opened.
+    /// The wire's `HealthCheck`, or a `grpc.health.v1` check or watch.
     Health,
-    /// A KV-event stream opened.
+    /// A KV-event subscription, opened or refused.
     SubscribeKvEvents,
     HttpHealth,
     HttpLoad,

@@ -18,7 +18,6 @@ use super::{
     constraint, Frame, GenerateInput, LogProbs, MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
-    admin_ops::Call,
     engine::KvEventStream,
     replay::f32_json,
     script::{self, MatchedStop},
@@ -133,7 +132,6 @@ impl TrtllmService for MockScheduler {
         &self,
         _request: Request<trt::HealthCheckRequest>,
     ) -> Result<Response<trt::HealthCheckResponse>, Status> {
-        self.ops.record_call(Call::Health);
         // The engine answers `OK` while it serves and names what stops it
         // otherwise: any other status is a failed check to the gateway.
         let (healthy, message) = self.health();
@@ -158,7 +156,6 @@ impl TrtllmService for MockScheduler {
         &self,
         _request: Request<trt::GetModelInfoRequest>,
     ) -> Result<Response<trt::GetModelInfoResponse>, Status> {
-        self.ops.record_call(Call::GetModelInfo);
         self.overrides.model_info().refusal("model info")?;
         let context = i32::try_from(self.cfg.context_length).unwrap_or(i32::MAX);
         let mut info = trt::GetModelInfoResponse {
@@ -182,7 +179,6 @@ impl TrtllmService for MockScheduler {
         &self,
         _request: Request<trt::GetServerInfoRequest>,
     ) -> Result<Response<trt::GetServerInfoResponse>, Status> {
-        self.ops.record_call(Call::GetServerInfo);
         self.overrides.server_info().refusal("server info")?;
         Ok(Response::new(trt::GetServerInfoResponse {
             version: "mock".to_string(),
@@ -199,7 +195,6 @@ impl TrtllmService for MockScheduler {
         &self,
         request: Request<trt::GetLoadsRequest>,
     ) -> Result<Response<trt::GetLoadsResponse>, Status> {
-        self.ops.record_call(Call::GetLoads);
         let loads: Vec<trt::SchedulerLoad> = self
             .load_rows(request.into_inner().dp_rank)?
             .into_iter()
@@ -231,7 +226,6 @@ impl TrtllmService for MockScheduler {
         &self,
         _request: Request<smg_grpc_client::common_proto::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        self.ops.record_call(Call::GetTokenizer);
         // A replay hands back the fetch its record holds; the mock has no
         // tokenizer artifacts of its own to serve.
         match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
@@ -244,7 +238,6 @@ impl TrtllmService for MockScheduler {
         &self,
         request: Request<smg_grpc_client::common_proto::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
-        self.ops.record_call(Call::SubscribeKvEvents);
         // The engine relays no KV events on this wire; its servicer streams
         // the load records alone, to a `loads_only` subscription.
         let request = request.into_inner();

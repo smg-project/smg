@@ -5,7 +5,6 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context as _;
 use futures::future::try_join_all;
 use mock_worker::{
-    admin_ops::AdminOps,
     config::{Config, Role},
     http::serve_with_listener,
 };
@@ -15,7 +14,9 @@ use tokio::{net::TcpListener, sync::Mutex};
 use tonic_health::pb::{health_client::HealthClient, HealthCheckRequest};
 
 mod common;
-use common::{get_json, http_client, start_admin, start_grpc, start_http, wait_for_status};
+use common::{
+    get_json, http_client, start_admin, start_grpc, start_http, unnamed_listener, wait_for_status,
+};
 
 // A fleet reset in another test would also clear the old listener's cache.
 static FLEET_RESET: Mutex<()> = Mutex::const_new(());
@@ -215,13 +216,9 @@ async fn eight_open_answers_leave_a_peak_of_eight_after_they_finish() -> anyhow:
 async fn only_the_first_listener_keeps_an_early_health_override() -> anyhow::Result<()> {
     let _no_fleet_reset = FLEET_RESET.lock().await;
     // The cache route reads the first engine registered under this name.
-    let (socket, port) = loop {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        if AdminOps::find(&format!("http:{port}")).is_none() {
-            break (listener.into_std()?, port);
-        }
-    };
+    let listener = unnamed_listener().await?;
+    let port = listener.local_addr()?.port();
+    let socket = listener.into_std()?;
     let base = format!("http://127.0.0.1:{port}");
     let admin = admin_url().await?;
     let ops = format!("{admin}/ops/http:{port}");

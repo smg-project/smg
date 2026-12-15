@@ -27,7 +27,6 @@ use super::{
     MediaSpan, MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
-    admin_ops::Call,
     config::{Config, Role},
     drain::InFlight,
     engine::KvEventStream,
@@ -354,7 +353,6 @@ impl VllmEngine for MockScheduler {
         &self,
         _request: Request<vllm::HealthCheckRequest>,
     ) -> Result<Response<vllm::HealthCheckResponse>, Status> {
-        self.ops.record_call(Call::Health);
         let (healthy, message) = self.health();
         Ok(Response::new(vllm::HealthCheckResponse {
             healthy,
@@ -399,7 +397,6 @@ impl VllmEngine for MockScheduler {
         &self,
         _request: Request<vllm::GetModelInfoRequest>,
     ) -> Result<Response<vllm::GetModelInfoResponse>, Status> {
-        self.ops.record_call(Call::GetModelInfo);
         self.overrides.model_info().refusal("model info")?;
         // A replay of a record file made on this wire answers what the
         // recorded engine did; a tokenizer stated on the command line is the
@@ -455,7 +452,6 @@ impl VllmEngine for MockScheduler {
         &self,
         _request: Request<vllm::GetServerInfoRequest>,
     ) -> Result<Response<vllm::GetServerInfoResponse>, Status> {
-        self.ops.record_call(Call::GetServerInfo);
         self.overrides.server_info().refusal("server info")?;
         if let Some(recorded) = script::recorded_info(SERVER_INFO_CALL) {
             return vllm::GetServerInfoResponse::decode(recorded)
@@ -519,7 +515,6 @@ impl VllmEngine for MockScheduler {
         &self,
         request: Request<vllm::GetLoadsRequest>,
     ) -> Result<Response<vllm::GetLoadsResponse>, Status> {
-        self.ops.record_call(Call::GetLoads);
         let loads: Vec<vllm::SchedulerLoad> = self
             .load_rows(request.into_inner().dp_rank)?
             .into_iter()
@@ -552,7 +547,6 @@ impl VllmEngine for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        self.ops.record_call(Call::GetTokenizer);
         // A replay hands back the fetch its record holds; the mock has no
         // tokenizer artifacts of its own to serve.
         match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
@@ -565,7 +559,6 @@ impl VllmEngine for MockScheduler {
         &self,
         request: Request<common::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
-        self.ops.record_call(Call::SubscribeKvEvents);
         Ok(Response::new(self.kv_events(request.into_inner())?))
     }
 }
