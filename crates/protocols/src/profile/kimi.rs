@@ -886,7 +886,7 @@ impl<'a> SchemaGraph<'a> {
                 pending.extend(list);
             }
         }
-        let Some(lists) = self.record_forced_branches(&next, lists)? else {
+        let Some(lists) = self.record_forced_branches(&next, lists, &forbidden)? else {
             return Ok(());
         };
         let mut minimum = u64::from(next.nonempty & named != 0);
@@ -941,12 +941,14 @@ impl<'a> SchemaGraph<'a> {
     }
 
     /// A list the value already meets asks nothing more, and one with no branch
-    /// or a single branch of the value's kinds is no choice. Single branches
-    /// make one child that reads the value in its place; else the rest are choices.
+    /// or a single branch of the value's kinds, beside those it must miss, is no
+    /// choice. Single branches make one child that reads the value in its place;
+    /// else the rest are choices.
     fn record_forced_branches(
         &mut self,
         node: &NodeToRead<'a>,
         lists: Vec<Rc<Branches<'a>>>,
+        forbidden: &HashSet<Literal>,
     ) -> WalkResult<Option<Vec<Rc<Branches<'a>>>>> {
         let mut choices = Vec::with_capacity(lists.len());
         let mut forced = node.schemas.clone();
@@ -962,11 +964,18 @@ impl<'a> SchemaGraph<'a> {
             let mut fitting = Vec::with_capacity(2);
             for &branch in list.values() {
                 self.spend(1)?;
-                if node.named & self.bounds_of(branch).kinds.possible != 0 {
-                    fitting.push(branch);
-                    if fitting.len() == 2 {
-                        break;
+                if node.named & self.bounds_of(branch).kinds.possible == 0 {
+                    continue;
+                }
+                if !forbidden.is_empty() {
+                    let target = self.resolved(branch)?;
+                    if forbidden.contains(&self.index_literal(target)?) {
+                        continue;
                     }
+                }
+                fitting.push(branch);
+                if fitting.len() == 2 {
+                    break;
                 }
             }
             match fitting.as_slice() {
@@ -1006,10 +1015,19 @@ impl<'a> SchemaGraph<'a> {
             slots.minimum = slots.minimum.max(limit(part, "minItems", 0));
             slots.maximum = slots.maximum.min(limit(part, "maxItems", u64::MAX));
         }
-        for (min, max, schema) in parts.iter().filter_map(|part| self.dialect.contains(part)) {
+        let clauses: Vec<_> = (parts.iter())
+            .filter_map(|part| self.dialect.contains(part))
+            .collect();
+        // Every size cap is known before a clause is matched against it.
+        for &(min, max, schema) in &clauses {
             slots.minimum = slots.minimum.max(min);
             if min > max || matches!(schema, Value::Bool(true)) {
                 slots.maximum = slots.maximum.min(max);
+            }
+        }
+        for (min, max, schema) in clauses {
+            if min > max || matches!(schema, Value::Bool(true)) {
+                continue;
             } else if max == 0 {
                 slots.excluded.push(schema);
             } else if slots.maximum == min && slots.maximum != u64::MAX {
@@ -1436,6 +1454,31 @@ impl<'a> SchemaGraph<'a> {
         Ok(())
     }
 
+    /// The optional names that come with `id`, itself first, read until they
+    /// fill more than `room`.
+    fn names_brought_by(
+        &mut self,
+        id: usize,
+        required: &IndexSet<usize>,
+        rules: &Dependencies,
+        room: u64,
+    ) -> WalkResult<IndexSet<usize>> {
+        let mut names = IndexSet::from([id]);
+        let mut at = 0;
+        while let Some(trigger) = names.get_index(at) {
+            if names.len() as u64 > room {
+                break;
+            }
+            if let Some(more) = rules.get(trigger) {
+                self.spend(more.len())?;
+                // The required names already hold every name they bring.
+                names.extend(more.iter().filter(|name| !required.contains(*name)));
+            }
+            at += 1;
+        }
+        Ok(names)
+    }
+
     fn properties(
         &mut self,
         owner: usize,
@@ -1592,7 +1635,10 @@ impl<'a> SchemaGraph<'a> {
             self.candidate_names(&mut object)?;
         }
         let mut named = IndexMap::new();
+        let mut closures = IndexMap::new();
         let mut choices = Vec::new();
+        // No name brings more names than there are.
+        let capped = object.maximum < self.property_names.len() as u64;
         for (name, mut schemas) in object.fields {
             let (declared, before) = (!schemas.is_empty(), schemas.len());
             self.apply_rules(&name, &mut schemas, &object.rules)?;
@@ -1603,25 +1649,23 @@ impl<'a> SchemaGraph<'a> {
                     Some(child) => child,
                     None => self.id(&schemas, ANY, &[])?,
                 };
-                // The required names may already fill the property limit.
-                if declared && object.maximum > 0 {
+                let (required, rules) = (&object.required, &object.dependencies);
+                let closure = if minimum > 0 || (declared && capped) {
+                    self.names_brought_by(id, required, rules, object.maximum)?
+                } else {
+                    IndexSet::from([id])
+                };
+                // The required names may leave no room for this name and those it requires.
+                if declared && closure.len() as u64 <= object.maximum {
                     self.nodes[owner].optional.push(child);
                 }
                 if minimum > 0 {
                     named.insert(id, child);
+                    closures.insert(id, closure);
                 }
             } else if !schemas.iter().any(|s| matches!(s, Value::Bool(false))) {
                 choices.push((self.id(&schemas, ANY, &[])?, minimum));
             }
-        }
-        let mut closures = IndexMap::with_capacity(named.len());
-        for &id in named.keys() {
-            let mut closure = IndexSet::from([id]);
-            if object.dependencies.contains_key(&id) {
-                self.expand_names(&mut closure, &object.dependencies)?;
-                closure.retain(|name| !object.required.contains(name));
-            }
-            closures.insert(id, closure);
         }
         let other_names = choices.len();
         // Names that require each other occur together, so they count as one group.
@@ -1671,6 +1715,14 @@ impl<'a> SchemaGraph<'a> {
                     self.nodes[owner].needs.push(child);
                 }
             }
+            let fewest = self.fewest_singles(&sizes, minimum, object.maximum)?;
+            let singles: Vec<_> = (groups.iter())
+                .filter(|&&(size, _)| size == 1)
+                .map(|&(_, child)| (child, 1))
+                .collect();
+            if fewest > 0 && !singles.is_empty() {
+                self.nodes[owner].alternatives.push((fewest, singles));
+            }
         }
         if minimum > 0 {
             self.nodes[owner].alternatives.push((minimum, choices));
@@ -1680,21 +1732,45 @@ impl<'a> SchemaGraph<'a> {
 
     /// Whether whole groups of these sizes can make a count within the bounds.
     fn groups_fit(&mut self, sizes: &[usize], minimum: u64, maximum: u64) -> WalkResult<bool> {
-        let total: usize = sizes.iter().sum();
-        let Some(maximum) = usize::try_from(maximum).ok().filter(|&max| max < total) else {
-            return Ok(true);
+        // Single names fill any gap up to the maximum.
+        let singles = sizes.iter().filter(|&&size| size == 1).count() as u64;
+        let wanted = minimum.saturating_sub(singles);
+        Ok(self.largest_group_sum(sizes, maximum, wanted)? >= wanted)
+    }
+
+    /// The fewest single names a count within the bounds needs.
+    fn fewest_singles(&mut self, sizes: &[usize], minimum: u64, maximum: u64) -> WalkResult<u64> {
+        let groups = self.largest_group_sum(sizes, maximum, minimum)?;
+        Ok(minimum.saturating_sub(groups))
+    }
+
+    /// The largest sum of whole groups of more than one name within the
+    /// maximum, counted no further than `enough`.
+    fn largest_group_sum(&mut self, sizes: &[usize], maximum: u64, enough: u64) -> WalkResult<u64> {
+        let larger = sizes.iter().filter(|&&size| size > 1);
+        let total = larger.clone().sum::<usize>() as u64;
+        let within = usize::try_from(maximum)
+            .ok()
+            .filter(|_| enough > 0 && maximum < total);
+        let Some(maximum) = within else {
+            return Ok(total.min(enough));
         };
         let mut reachable = vec![false; maximum + 1];
         reachable[0] = true;
-        for &size in sizes.iter().filter(|&&size| size > 1) {
+        let mut largest = 0;
+        for &size in larger {
             self.spend(maximum + 1)?;
             for sum in (size..=maximum).rev() {
-                reachable[sum] |= reachable[sum - size];
+                if reachable[sum - size] && !reachable[sum] {
+                    reachable[sum] = true;
+                    largest = largest.max(sum as u64);
+                }
+            }
+            if largest >= enough {
+                return Ok(enough);
             }
         }
-        // Single names fill any gap up to the maximum.
-        let singles = sizes.iter().filter(|&&size| size == 1).count();
-        Ok((0..=maximum).any(|sum| reachable[sum] && (sum + singles) as u64 >= minimum))
+        Ok(largest)
     }
 
     /// Only declarations and patterns in this part exempt a name from its fallback.
@@ -1785,12 +1861,12 @@ impl<'a> SchemaGraph<'a> {
         Ok(cycle)
     }
 
-    /// The schemas and targets below a value, also in ignored siblings, so no
-    /// edge the walk could follow is missed. A definition counts only as a target.
+    /// The edges the walk follows: targets, which may lie in ignored siblings,
+    /// and the schemas of applied keywords. A definition counts only as a target.
     fn subschemas_and_targets(&mut self, value: &'a Value) -> WalkResult<Vec<&'a Value>> {
-        let (targets, _) = self.reference_and_keywords(value)?;
+        let (targets, local) = self.reference_and_keywords(value)?;
         let mut next: Vec<_> = targets.into_iter().flatten().collect();
-        if let Value::Object(schema) = value {
+        if let Some(schema) = local {
             self.dialect.push_subschemas(schema, false, &mut next);
         }
         Ok(next)

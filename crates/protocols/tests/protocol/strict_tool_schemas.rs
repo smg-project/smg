@@ -1034,6 +1034,13 @@ fn strict_tool_names_that_require_each_other_fit_the_size_limits_together() {
             "dependentRequired": more_pairs, "additionalProperties": false});
         assert_strict_tool_verdict(&schema, refusal);
     }
+    // A count past the largest sum of pairs needs a single name, any of them.
+    for (single, refusal) in [(&recursive, true), (&json!({}), false)] {
+        let schema = json!({"type": "object", "minProperties": 3, "maxProperties": 3,
+            "properties": {"a": {}, "b": {}, "c": {}, "d": {}, "l": single, "r": single},
+            "dependentRequired": pairs, "additionalProperties": false});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
 }
 
 #[test]

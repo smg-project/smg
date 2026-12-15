@@ -784,6 +784,13 @@ fn a_settled_miss_asks_more_of_a_container() {
                                "properties": {"x": {}, "y": {"$ref": "#/$defs/Loop"}},
                                "additionalProperties": {"$ref": "#/$defs/Loop"}});
     let boxed_item = json!({"type": "object", "properties": {"v": list_item}});
+    let paired_map_item = json!({"type": "object", "maxProperties": 2, "required": ["x"],
+                                 "properties": {"x": {}, "y": {"$ref": "#/$defs/Loop"}},
+                                 "dependentRequired": {"y": ["z"]},
+                                 "additionalProperties": {"$ref": "#/$defs/Loop"}});
+    let chosen_item = json!({"type": "object", "properties": {"v": list_item},
+                             "anyOf": [{"$ref": "#/contains"},
+                                       {"properties": {"v": {"maxItems": 0}}}]});
     for (item, endless_loop, missed, endless) in [
         (
             &boxed_item,
@@ -840,11 +847,40 @@ fn a_settled_miss_asks_more_of_a_container() {
             json!({"type": "object", "minProperties": 1}),
             false,
         ),
+        (
+            &paired_map_item,
+            &maps,
+            json!({"properties": {"x": false}}),
+            false,
+        ),
+        (
+            &chosen_item,
+            &lists,
+            json!({"properties": {"v": false}}),
+            false,
+        ),
     ] {
         let schema = json!({"type": "array", "minItems": 1, "items": item,
                             "contains": missed, "minContains": 0, "maxContains": 0,
                             "$defs": {"Loop": endless_loop}});
         assert_eq!(read(&schema).has_endless_schema(), endless, "{schema}");
+    }
+}
+
+/// A clause every position must match waits for every size cap, in any order.
+#[test]
+fn a_contains_clause_meets_every_size_cap_of_its_array() {
+    let item = json!({"type": "object", "properties": {"v": {
+        "type": "array", "items": {"$ref": "#/$defs/Loop"}}}});
+    let one_item = json!({"contains": true, "maxContains": 1});
+    let empty_v = json!({"contains": {"properties": {"v": {"maxItems": 0}}}});
+    let lists = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
+    for clauses in [[&one_item, &empty_v], [&empty_v, &one_item]] {
+        let schema = json!({"type": "array", "minItems": 1, "items": item,
+                            "contains": {"properties": {"v": false}},
+                            "minContains": 0, "maxContains": 0, "allOf": clauses,
+                            "$defs": {"Loop": lists}});
+        assert!(!read(&schema).has_endless_schema(), "{schema}");
     }
 }
 
@@ -870,6 +906,23 @@ fn a_reference_cycle_is_judged_alike_in_any_order_of_definitions() {
         });
         assert_eq!(verdicts, [verdict; 2], "applied: {applied}");
     }
+}
+
+/// Siblings a dialect ignores beside `$ref` give the cycle check no edge.
+#[test]
+fn ignored_reference_siblings_add_no_work_to_the_cycle_check() {
+    let root = format!("https://example.org/{}/node.json", "a".repeat(8_192));
+    let mut ignored: Vec<_> = (0..2_049)
+        .map(|i| json!({"$ref": format!("r{i}")}))
+        .collect();
+    ignored.push(json!({"$ref": "#"}));
+    let schema = json!({"$schema": "http://json-schema.org/draft-07/schema#", "$id": root,
+                        "type": "object",
+                        "properties": {"next": {"$ref": "#", "allOf": ignored}}});
+    assert_eq!(
+        judge(&schema, &mut WORK_PER_REQUEST.clone()),
+        Verdict::Finite
+    );
 }
 
 /// A cycle is refused in any order of tools, also beside tools that spend the
@@ -1090,7 +1143,44 @@ fn finite_schemas_are_served_on_the_work_they_need() {
         json!({"items": {"$ref": "#/$defs/FlagOrList"}}),
     ];
     item_rules.extend(vec![json!({"anyOf": [{"maxItems": 0}, false]}); 8]);
+    let mut pairs: Map<String, Value> = (0..600).map(|i| (format!("p{i}"), json!({}))).collect();
+    let partners: Map<String, Value> = (0..600)
+        .map(|i| (format!("p{i}"), json!([format!("p{}", i ^ 1)])))
+        .collect();
+    pairs.insert("next".to_owned(), json!({"$ref": "#"}));
+    let mut ring: Map<String, Value> = (0..600).map(|i| (format!("r{i}"), json!({}))).collect();
+    let ring_order: Map<String, Value> = (0..600)
+        .map(|i| (format!("r{i}"), json!([format!("r{}", (i + 1) % 600)])))
+        .collect();
+    ring.insert("next".to_owned(), json!({"$ref": "#"}));
+    let either: Vec<_> = (0..7)
+        .map(|i| {
+            json!({"anyOf": [{"required": [format!("a{i}")]},
+                                  {"required": [format!("b{i}")]}]})
+        })
+        .collect();
+    let mut names: Map<String, Value> = (0..7)
+        .flat_map(|i| [format!("a{i}"), format!("b{i}")])
+        .map(|name| (name, json!({"type": "string"})))
+        .collect();
+    names.insert("meta".to_owned(), json!({"$ref": "#/$defs/Meta"}));
     let cases = [
+        (
+            "a size range that pairs of names fit, beside an optional recursive name",
+            json!({"type": "object", "minProperties": 1, "maxProperties": 500,
+                   "properties": pairs, "dependentRequired": partners,
+                   "additionalProperties": false}),
+        ),
+        (
+            "a ring of names longer than the size limit, beside an optional recursive name",
+            json!({"type": "object", "maxProperties": 8, "properties": ring,
+                   "dependentRequired": ring_order}),
+        ),
+        (
+            "seven choices of names beside a reference that closes no cycle",
+            json!({"type": "object", "properties": names, "allOf": either,
+                   "$defs": {"Meta": {"properties": {"note": {"type": "string"}}}}}),
+        ),
         (
             "a reference only in example data",
             json!({"type": "object", "allOf": vec![json!({"anyOf": [{}, {}]}); 12],
