@@ -20,7 +20,6 @@ mod topology;
 mod worker;
 
 use std::{
-    io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
     slice,
@@ -56,9 +55,9 @@ const HOST: &str = "127.0.0.1";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// The pause between two looks at a program that is coming up.
 const POLL: Duration = Duration::from_millis(50);
-/// How many times a start is tried where its program file is still busy.
+/// How often a start is tried again where the program file is held open for
+/// writing, and the pause between two tries.
 const BUSY_TRIES: u32 = 100;
-/// The pause between two such tries.
 const BUSY_PAUSE: Duration = Duration::from_millis(10);
 /// How often a bed is started again where a program found its port taken:
 /// a port is free when the harness picks it, and another process can take
@@ -301,7 +300,7 @@ impl Bed {
             .stdout(out)
             .stderr(err)
             .kill_on_drop(true);
-        let child = spawn_again_if_busy(&mut command)
+        let child = spawn_past_busy_file(&mut command)
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
         self.programs.push(Program { name, log, child });
         Ok(())
@@ -417,22 +416,6 @@ impl Program {
     }
 }
 
-/// Spawns `command`. A program file written a moment ago is busy (`ETXTBSY`)
-/// while a child that another thread of this process forked, and that has not
-/// yet executed, still holds the file's write handle. The file is free once
-/// that child has executed, so a busy file is tried again.
-fn spawn_again_if_busy(command: &mut Command) -> std::io::Result<Child> {
-    for _ in 1..BUSY_TRIES {
-        match command.spawn() {
-            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
-                std::thread::sleep(BUSY_PAUSE);
-            }
-            spawned => return spawned,
-        }
-    }
-    command.spawn()
-}
-
 /// Whether a start that failed with `error` on its try `tries` is tried
 /// again by `deadline`: where a program found its port taken.
 fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) -> bool {
@@ -443,6 +426,25 @@ fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) -> bool {
 /// list and the mock worker's admin API both give.
 fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
     answer["workers"].as_array().into_iter().flatten()
+}
+
+/// Starts `command`. A program file that was written a moment ago can still
+/// be held open for writing by a child that another thread forked and that
+/// has not yet become its own program: the start then fails with "text file
+/// busy" until that child has gone on, which takes no more than a moment.
+fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+    let mut tries = 0;
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(BUSY_PAUSE);
+            }
+            started => return started,
+        }
+    }
 }
 
 #[cfg(test)]

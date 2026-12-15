@@ -146,6 +146,7 @@ async fn bed_over(
         holder: IDENTITY.to_owned(),
         term: 1,
         looked: true,
+        takeovers: [0; 2],
     });
     let script = Arc::new(Script {
         taken,
@@ -257,6 +258,7 @@ impl Bed {
             holder: IDENTITY.to_owned(),
             term,
             looked: true,
+            takeovers: [0; 2],
         });
     }
 
@@ -815,6 +817,7 @@ async fn a_budget_that_is_gone_and_a_replica_that_does_not_lead_are_told_on_the_
         holder: "controller-1@10.0.0.8:30100".to_owned(),
         term: 4,
         looked: true,
+        takeovers: [0; 2],
     });
     stream.send(frame(5, 5)).await;
     let answer = stream.answer().await;

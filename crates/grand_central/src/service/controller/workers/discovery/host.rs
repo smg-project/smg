@@ -13,12 +13,15 @@ use smg_worker::{
         endpoint::{Endpoint, EndpointKey},
     },
     jobs::WorkerJobs,
-    registry::{WorkerId, WorkerOrigin, WorkerRegistry},
+    registry::{WorkerId, WorkerOrigin},
     worker::WorkerSpec,
 };
 
 use super::flags::Credential;
-use crate::worker_host::Members;
+use crate::{
+    store::Registrant,
+    worker_host::{Members, Objects, DISCOVERY},
+};
 
 /// A worker returning to service may be a new process with different cards and labels.
 /// For rows discovered here, a label refresh marks the endpoint for [`Host::workers`]
@@ -76,19 +79,16 @@ impl Owed {
 }
 
 pub(crate) struct Host {
-    registry: Arc<WorkerRegistry<Members>>,
+    objects: Arc<Objects<Members>>,
     credential: Option<Credential>,
     jobs: OnceLock<Arc<dyn WorkerJobs>>,
     owed: Arc<Owed>,
 }
 
 impl Host {
-    pub(crate) fn new(
-        registry: Arc<WorkerRegistry<Members>>,
-        credential: Option<Credential>,
-    ) -> Self {
+    pub(crate) fn new(objects: Arc<Objects<Members>>, credential: Option<Credential>) -> Self {
         Self {
-            registry,
+            objects,
             credential,
             jobs: OnceLock::new(),
             owed: Arc::default(),
@@ -110,10 +110,16 @@ impl Host {
 }
 
 impl DiscoveryHost for Host {
-    /// Omit free addresses marked by [`Owed`]. Without a queue the pass cannot
-    /// request registration, so it lists every worker and spends no marks.
+    /// The workers whose rows this provider made, whatever labels other rows
+    /// carry. Omit free addresses marked by [`Owed`]. Without a queue the pass
+    /// cannot request registration, so it spends no marks.
     fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
-        let mut workers = self.registry.get_all_with_ids();
+        let mut workers = self.objects.registry().get_all_with_ids();
+        workers.retain(|(id, _)| {
+            self.objects.remainder(id).is_some_and(
+                |row| matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY),
+            )
+        });
         let Some(jobs) = self.queue() else {
             return workers;
         };
@@ -128,7 +134,7 @@ impl DiscoveryHost for Host {
     }
 
     fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
-        self.registry.origin_of(worker_id)
+        self.objects.registry().origin_of(worker_id)
     }
 
     /// The registration queue supplies the budget of connection attempts.
