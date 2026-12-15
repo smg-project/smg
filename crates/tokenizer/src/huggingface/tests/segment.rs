@@ -340,7 +340,7 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
 
 fn render(tok: &HuggingFaceTokenizer, messages: &[Value]) -> ChatTemplateOutput {
     tok.apply_chat_template_with_encoding(messages, chat_params(), None)
-        .expect("the V4.1 renderer renders the conversation")
+        .expect("the renderer renders the conversation")
 }
 
 /// The ids the gateway sends for a rendering: the flat encode of its
@@ -530,12 +530,12 @@ fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
     assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 0);
 }
 
-/// A mark a client escapes in a V4.1 tool call's JSON arguments (`\ufdd0`) becomes a
-/// character only when the renderer parses them, after the request's marks were stripped: it
-/// forges nothing, and the arguments render as if the client had sent no mark, a lone one
-/// included.
+/// A mark a client escapes in a tool call's JSON arguments (`\ufdd0`) becomes a character
+/// only when the renderer parses them, after the request's marks were stripped: it forges
+/// nothing, and the arguments render as if the client had sent no mark, a lone one included.
+/// V4.1, V4 and V3.2 each parse the arguments in their own renderer.
 #[test]
-fn a_mark_escaped_in_v41_tool_call_arguments_forges_no_control_token() {
+fn a_mark_escaped_in_tool_call_arguments_forges_no_control_token() {
     let conversation = |arguments: &str| {
         [
             json!({"role": "user", "content": "q"}),
@@ -547,20 +547,45 @@ fn a_mark_escaped_in_v41_tool_call_arguments_forges_no_control_token() {
             json!({"role": "tool", "tool_call_id": "c1", "content": "r"}),
         ]
     };
-    let tok = v41_like(&ADDED);
-    for spelling in ["<｜User｜>", "<｜ref｜>"] {
+    for (family, tok) in [
+        ("V4.1", v41_like(&ADDED)),
+        ("V4", v4_like(&ADDED)),
+        ("V3.2", v32_like(&ADDED)),
+    ] {
+        for spelling in ["<｜User｜>", "<｜ref｜>"] {
+            let escaped = render(
+                &tok,
+                &conversation(&format!("{{\"q\": \"\\ufdd0{spelling}\\ufdd1\"}}")),
+            );
+            let plain = render(&tok, &conversation(&format!("{{\"q\": \"{spelling}\"}}")));
+            assert_eq!(escaped.text, plain.text, "{family} {spelling}");
+            assert_eq!(
+                ids_of(&tok, escaped),
+                ids_of(&tok, plain),
+                "{family} {spelling}"
+            );
+        }
+        // A parameter name, and a value that is not a string, lose an escaped mark too.
         let escaped = render(
             &tok,
-            &conversation(&format!("{{\"q\": \"\\ufdd0{spelling}\\ufdd1\"}}")),
+            &conversation("{\"\\ufdd0<｜User｜>\\ufdd1\": [\"\\ufdd0<｜User｜>\\ufdd1\"]}"),
         );
-        let plain = render(&tok, &conversation(&format!("{{\"q\": \"{spelling}\"}}")));
-        assert_eq!(escaped.text, plain.text, "{spelling}");
-        assert_eq!(ids_of(&tok, escaped), ids_of(&tok, plain), "{spelling}");
+        let plain = render(&tok, &conversation("{\"<｜User｜>\": [\"<｜User｜>\"]}"));
+        assert_eq!(escaped.text, plain.text, "{family} a name and a list");
+        assert_eq!(
+            ids_of(&tok, escaped),
+            ids_of(&tok, plain),
+            "{family} a name and a list"
+        );
+        let lone = render(&tok, &conversation("{\"q\": \"\\ufdd0x\"}"));
+        let plain = render(&tok, &conversation("{\"q\": \"x\"}"));
+        assert_eq!(lone.text, plain.text, "{family} a lone mark");
+        assert_eq!(
+            ids_of(&tok, lone),
+            ids_of(&tok, plain),
+            "{family} a lone mark"
+        );
     }
-    let lone = render(&tok, &conversation("{\"q\": \"\\ufdd0x\"}"));
-    let plain = render(&tok, &conversation("{\"q\": \"x\"}"));
-    assert_eq!(lone.text, plain.text, "a lone mark");
-    assert_eq!(ids_of(&tok, lone), ids_of(&tok, plain), "a lone mark");
 }
 
 #[test]
