@@ -38,7 +38,7 @@ fn matches(
         && copy.by == grouping(limit)
         && copy.amount_mask == limit.amount_mask()
         && limit
-            .fixed_budget_digest(spec.digest())
+            .fixed_budget_digest()
             .is_some_and(|digest| copy.digest == digest)
 }
 

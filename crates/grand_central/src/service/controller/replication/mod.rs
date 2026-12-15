@@ -1034,6 +1034,8 @@ enum Why {
     /// An event after the standby's place copies spending of an earlier
     /// term or policy, which this leader keeps no sample of.
     Superseded,
+    /// A frame was built while the lead lapsed and dropped, with the place it moved.
+    Dropped,
 }
 
 impl fmt::Display for Why {
@@ -1053,6 +1055,7 @@ impl fmt::Display for Why {
             Self::Superseded => {
                 f.write_str("the next events copy spending of an earlier term or policy")
             }
+            Self::Dropped => f.write_str("a frame was dropped as the lead lapsed"),
         }
     }
 }
@@ -1480,7 +1483,8 @@ impl Feed {
     /// A closed fence ends the stream. Behind a leave to a named successor
     /// that end waits for the election's answer and names the successor
     /// ([`Leave`]): the looks until then find nothing to send. An end found
-    /// inside a sample or a cut while the fence is closed is that same end.
+    /// inside a sample or a cut while the fence is closed is that same end. A frame built
+    /// before the fence closed is dropped, and the word to re-sync follows if the fence reopens.
     fn look_with(&mut self, clock: impl Fn() -> Instant + Copy) -> Step {
         match self.unstamped(clock) {
             Step::Batch(mut batch) => {
@@ -1492,21 +1496,27 @@ impl Feed {
                         "replication frame exceeds 4 MiB",
                     ));
                 }
-                self.left(clock()).unwrap_or(Step::Batch(batch))
+                self.left(clock(), true).unwrap_or(Step::Batch(batch))
             }
-            Step::Close(status) => self.left(clock()).unwrap_or(Step::Close(status)),
+            Step::Close(status) => self.left(clock(), false).unwrap_or(Step::Close(status)),
             Step::Idle => Step::Idle,
         }
     }
 
-    /// The leave's step where this replica no longer leads the feed's term.
-    fn left(&mut self, now: Instant) -> Option<Step> {
+    /// The leave's step where this replica no longer leads the feed's term. A `built` frame
+    /// moved the place it is dropped with: the stream re-syncs where the fence reopens.
+    fn left(&mut self, now: Instant, built: bool) -> Option<Step> {
         if self.source.fence.leader_term(now) == Some(self.term) {
             return None;
         }
         let status = no_longer_leads(self.term);
         Some(match self.source.leave.successor(self.term) {
-            None => self.idle_until(now + RECHECK),
+            None => {
+                if built {
+                    self.restore = Restore::Word(Why::Dropped);
+                }
+                self.idle_until(now + RECHECK)
+            }
             Some(successor) if successor.is_empty() => Step::Close(status),
             Some(successor) => {
                 let left = Some((&self.take, self.term));

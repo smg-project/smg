@@ -2,25 +2,20 @@ use super::{
     super::spending::{sample, Replacement},
     *,
 };
-use crate::document::spec::Digest;
 
 #[test]
 fn copies_bind_the_budget_for_the_whole_time_between_sampling_and_installation() {
-    let document = Some(Digest::of(b"one policy"));
     let make = |share, seconds| {
         Limit::new(RateLimitBy::Admission, Some(120), None, share).bursting(seconds)
     };
-    let full = make(1.0, 60).fixed_budget_digest(document);
+    let full = make(1.0, 60).fixed_budget_digest();
     assert!(full.is_some());
     for (share, seconds, same) in [(1.0, 60, true), (0.5, 60, false), (1.0, 30, false)] {
-        assert_eq!(
-            make(share, seconds).fixed_budget_digest(document) == full,
-            same
-        );
+        assert_eq!(make(share, seconds).fixed_budget_digest() == full, same);
     }
     let moving = make(1.0, 60).following();
     moving.turn(1, SECOND);
-    assert!(moving.fixed_budget_digest(document).is_none());
+    assert!(moving.fixed_budget_digest().is_none());
 }
 
 #[test]

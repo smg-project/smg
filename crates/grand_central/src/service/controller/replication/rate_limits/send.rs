@@ -128,7 +128,7 @@ impl Replication {
             }
             let header = RateLimitCopy {
                 generation,
-                digest: limit.fixed_budget_digest(spec.digest()).ok_or_else(|| {
+                digest: limit.fixed_budget_digest().ok_or_else(|| {
                     Status::failed_precondition("rate-limit copies require a fixed policy budget")
                 })?,
                 admission: admission.to_owned(),
@@ -276,7 +276,7 @@ pub(crate) struct Pages {
 impl Pages {
     /// The cut's pages under the policy `number`; `None` until a set counts that policy, as an
     /// empty set of an older one says nothing of its limits. Copies sent with no `document`
-    /// count the policy the standby runs: it checks their number and digest against its own.
+    /// count the policy the standby runs: it checks their number, layout and budget against its own.
     pub(crate) fn new(
         document: Option<GenerationEvent>,
         samples: Option<Arc<Samples>>,

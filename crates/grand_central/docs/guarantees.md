@@ -365,7 +365,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   A snapshot sends each page separately, with at most 32,768 tenants and 2 MiB per page.
 
 - With copies enabled, sync requires all limits for the matching policy generation.
-  Each copy's digest covers the document, effective amounts, burst sizes and refill rates.
+  Each copy's digest covers effective amounts, burst sizes and refill rates, not the document, so builds that digest documents differently still agree.
   A standby rejects a copy if it cannot establish the same fixed budget.
 
 - Refill includes the time from sampling to send and from receipt through installation.

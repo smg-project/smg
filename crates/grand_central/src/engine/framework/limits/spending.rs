@@ -3,15 +3,14 @@
 use std::mem;
 
 use super::{Counter, Counters, Limit, RateLimitBy, Relaxed, Slot, Tenants, SHARDS, TENANTS};
-use crate::document::spec::Digest;
 
 impl Limit {
-    pub(crate) fn fixed_budget_digest(&self, document: Option<Digest>) -> Option<String> {
+    /// What every build agrees on about the budget: its amounts, not the document around it.
+    pub(crate) fn fixed_budget_digest(&self) -> Option<String> {
         if self.follows() {
             return None;
         }
         let mut hash = blake3::Hasher::new();
-        hash.update(document?.to_string().as_bytes());
         for amount in &self.budget.0 {
             for value in [&amount.whole, &amount.bucket, &amount.a_micro] {
                 hash.update(&value.get().to_be_bytes());

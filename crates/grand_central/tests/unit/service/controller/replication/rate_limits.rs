@@ -23,6 +23,8 @@ use crate::{
     tracking::lease::{Outcome, Said as LeaseEvent, TransportClass},
 };
 
+mod debts;
+mod other_documents;
 mod sync_with_copies;
 
 pub(super) const POLICY: &str = r#"apiVersion: smg.policy/v1

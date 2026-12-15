@@ -945,3 +945,43 @@ fn a_snapshot_a_take_landed_inside_is_refused() {
     let served = replication.cut(later).expect("the later term's snapshot");
     assert_eq!(served.at.term, later);
 }
+
+/// A frame built before the fence closed is dropped, and what its build moved stays moved.
+#[test]
+fn a_frame_the_fence_drops_after_its_build_is_followed_by_the_word_to_resync() {
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    let _first = source
+        .sample(leader.term, leader.at, true, || leader.at)
+        .expect("the first set");
+    let late = source.fence.turns_at(leader.at).expect("the lease") + Duration::from_micros(1);
+    // The election's answer to the named leave is owed, so the stream idles.
+    let mut owed = None;
+    source.names(leader.term, STANDBY.to_owned(), |answer| {
+        owed = Some(answer);
+    });
+    let calls = Cell::new(0);
+    let counting = || {
+        calls.set(calls.get() + 1);
+        leader.at
+    };
+    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
+    assert!(matches!(feed.look_with(counting), Step::Batch(_)));
+    let last = calls.replace(0);
+    let closing = || {
+        calls.set(calls.get() + 1);
+        if calls.get() < last {
+            leader.at
+        } else {
+            late
+        }
+    };
+    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
+    assert!(matches!(feed.look_with(closing), Step::Idle));
+    // The renewal reopens the fence under the same term.
+    match feed.look(leader.at) {
+        Step::Batch(word) => assert!(word.resync_required),
+        other => panic!("the word to re-sync, not {other:?}"),
+    }
+    assert!(owed.is_some());
+}
