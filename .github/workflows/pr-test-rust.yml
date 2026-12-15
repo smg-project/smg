@@ -796,7 +796,7 @@ jobs:
       && inputs.benchmarks
       && needs.build-wheel.result == 'success'
       && needs.detect-changes.result == 'success'
-    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU_4 || '4-gpu-mi300x' }}
+    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU || vars.SMG_RUNNER_AMD_GPU_4 || 'mi300x' }}
     container:
       image: lmsysorg/sglang:v0.5.21-rocm10-mi30x@sha256:4420a7e492fce623285c635b9a6a7e09ccf77a3c812006494e4414655d46662d
       options: ${{ vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --ulimit memlock=-1:-1 --volume /models:/models --env HF_HOME=/models --env HF_TOKEN' }}
@@ -1606,7 +1606,7 @@ jobs:
     with:
       engine: vllm
       gpu_tier: "1"
-      runner: ${{ vars.SMG_RUNNER_AMD_GPU_1 || '1-gpu-mi300x' }}
+      runner: ${{ vars.SMG_RUNNER_AMD_GPU || vars.SMG_RUNNER_AMD_GPU_1 || 'mi300x' }}
       resources: '{"nodes":1,"gpus_per_node":1}'
       # Measured on the AMD runner: the suite's eight vLLM workers took 18:52
       # to come up and the step 21:58 end to end before the servicers'

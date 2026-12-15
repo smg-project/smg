@@ -100,7 +100,7 @@ jobs:
     name: "${{ matrix.model.id }} / single-${{ matrix.variant.id }}"
     needs: build-wheel
     if: ${{ !cancelled() && needs.build-wheel.result == 'success' && contains(fromJSON('["all","vllm"]'), github.event.inputs.runtime || 'all') }}
-    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU_4 || '4-gpu-mi300x' }}
+    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU || vars.SMG_RUNNER_AMD_GPU_4 || 'mi300x' }}
     container:
       image: ${{ matrix.variant.image }}
       options: ${{ vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --volume /models:/models --env HF_HOME=/models --env HF_TOKEN' }}
@@ -211,7 +211,7 @@ jobs:
     name: "${{ matrix.model.id }} / single-${{ matrix.variant.id }}"
     needs: [build-wheel, single-vllm]
     if: ${{ !cancelled() && needs.build-wheel.result == 'success' && contains(fromJSON('["all","sglang"]'), github.event.inputs.runtime || 'all') }}
-    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU_4 || '4-gpu-mi300x' }}
+    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU || vars.SMG_RUNNER_AMD_GPU_4 || 'mi300x' }}
     container:
       image: ${{ matrix.variant.image }}
       options: ${{ vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --volume /models:/models --env HF_HOME=/models --env HF_TOKEN' }}
@@ -324,7 +324,7 @@ jobs:
     name: "${{ matrix.model.id }} / multi-${{ matrix.variant.id }}"
     needs: [build-wheel, single-sglang]
     if: ${{ !cancelled() && needs.build-wheel.result == 'success' && contains(fromJSON('["all","vllm"]'), github.event.inputs.runtime || 'all') }}
-    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU_4 || '4-gpu-mi300x' }}
+    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU || vars.SMG_RUNNER_AMD_GPU_4 || 'mi300x' }}
     container:
       image: ${{ matrix.variant.image }}
       options: ${{ vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --volume /models:/models --env HF_HOME=/models --env HF_TOKEN' }}
@@ -425,7 +425,7 @@ jobs:
     name: "${{ matrix.model.id }} / multi-${{ matrix.variant.id }}"
     needs: [build-wheel, multi-vllm]
     if: ${{ !cancelled() && needs.build-wheel.result == 'success' && contains(fromJSON('["all","sglang"]'), github.event.inputs.runtime || 'all') }}
-    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU_4 || '4-gpu-mi300x' }}
+    runs-on: ${{ vars.SMG_RUNNER_AMD_GPU || vars.SMG_RUNNER_AMD_GPU_4 || 'mi300x' }}
     container:
       image: ${{ matrix.variant.image }}
       options: ${{ vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --volume /models:/models --env HF_HOME=/models --env HF_TOKEN' }}

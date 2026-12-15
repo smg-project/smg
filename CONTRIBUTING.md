@@ -171,11 +171,9 @@ edits, so upstream syncs stay conflict-free.
 | `SMG_RUNNER_DOCKER_ENGINE` | `ubuntu-latest` | optional larger GitHub-hosted runner for engine images and TensorRT-LLM source builds |
 | `SMG_RUNNER_GPU` | `k8s-runner-gpu` | GPU jobs with no fixed GPU count |
 | `SMG_RUNNER_GPU_1` | `1-gpu-h100` | 1-GPU e2e jobs |
-| `SMG_RUNNER_AMD_GPU_1` | `1-gpu-mi300x` | AMD row of the 1-GPU chat e2e job (off unless `SMG_RUN_AMD_LEGS` is `true`) |
+| `SMG_RUNNER_AMD_GPU` | `mi300x` | AMD container jobs. Existing AMD enablement gates still apply. |
 | `SMG_RUNNER_GPU_2` | `2-gpu-h100` | 2-GPU e2e jobs |
 | `SMG_RUNNER_GPU_4` | `4-gpu-h100` | 4-GPU e2e and benchmark jobs |
-| `SMG_RUNNER_AMD_GPU_4` | `4-gpu-mi300x` | AMD benchmarks, started by hand alone (require `SMG_RUN_AMD_LEGS=true`) |
-| `SMG_RUNNER_AMD_GPU_8` | `8-gpu-mi300x` | AMD BFCL and nightly PD runner; automatic AMD selection requires `SMG_RUN_AMD_LEGS=true` |
 | `SMG_RUN_AMD_BFCL` | `false` | Required for every AMD BFCL selection, including explicit dispatch; keep off until shared-host admission and owned teardown are qualified |
 | `SMG_RUN_AMD_PR_BENCHMARK` | `false` | Advisory AMD performance measurements of `PR Test (SMG)`; also requires `SMG_RUN_AMD_LEGS=true` and a manual run that asks for the [model benchmarks](#benchmark-workflows). Keep off until the native environment, performance budget and shared-host admission are qualified |
 
@@ -228,9 +226,11 @@ workflow change to review.
 
 ### AMD job resources
 
-AMD container jobs keep their existing runner labels and test selection.
-The first shared caller is the one-GPU chat job. The reusable workflow validates
-declared `resources` on CPU before scheduling.
+AMD container jobs use `SMG_RUNNER_AMD_GPU` when set, then the existing
+`SMG_RUNNER_AMD_GPU_1` (chat), `_4` (benchmarks) or `_8` (BFCL and PD) override,
+then `mi300x`. The label selects a pool. `gpu_tier` still selects tests and models.
+Only chat currently requests sharing. Benchmarks, BFCL and PD retain whole-host
+admission. The reusable workflow validates `resources` on CPU before scheduling.
 
 | Job request | Admission |
 | --- | --- |
@@ -243,8 +243,11 @@ admission. The pytest timeout is unchanged. Exclusive jobs keep their original
 timeout, including any admission wait.
 
 Before rollout, qualify [the container hook](https://github.com/andyluo7/vllm-router-ci/pull/13)
-on **every** listener eligible for the AMD labels. Drain incompatible listeners
-first. No separate shared label is needed. Host jobs without a job container must
+on **every** eligible listener. Drain incompatible listeners first. Add `mi300x`
+alongside the old labels before switching workflows. Keep aliases for queued
+jobs and older refs until the rollback window closes.
+
+Host jobs without a job container must
 explicitly select a separate guarded exclusive runner (e.g. `mi300x-host-exclusive`)
 and omit `resources`. Running Docker in a step does not trigger container admission.
 

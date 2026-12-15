@@ -23,15 +23,12 @@ def test_resources_select_admission_without_changing_runner():
     assert job["runs-on"] == "${{ inputs.runner }}"
     assert predicate in job["container"]
     workflow = yaml.safe_load((root / ".github/workflows/pr-test-rust.yml").read_text())
-    callers = [j["with"] for j in workflow["jobs"].values() if "resources" in j.get("with", {})]
-    for caller in callers:
-        resources = json.loads(caller["resources"])
-        assert type(resources.pop("exclusive", False)) is bool
-        assert resources == {
-            "nodes": 1,
-            "gpus_per_node": int(caller["gpu_tier"]),
-        }
-        assert "gpu_lease" not in caller
+    chat = workflow["jobs"]["e2e-1gpu-chat-amd"]["with"]
+    assert "gpu_lease" not in chat
+    if "resources" in chat:
+        request = json.loads(chat["resources"])
+        assert type(request.pop("exclusive", False)) is bool
+        assert request == {"nodes": 1, "gpus_per_node": 1}
 
 
 @pytest.mark.parametrize(

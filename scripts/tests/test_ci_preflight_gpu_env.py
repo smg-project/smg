@@ -1196,6 +1196,34 @@ def test_main_swallows_unexpected_errors_only_on_non_rdma_lanes(monkeypatch):
     assert preflight.main(["--gpu-vendor", "nvidia"]) == 1
 
 
+def test_amd_runner_pool_and_legacy_overrides():
+    def jobs(workflow):
+        path = REPO_ROOT / ".github/workflows" / f"{workflow}.yml"
+        return yaml.safe_load(path.read_text())["jobs"]
+
+    def check(expr, tier):
+        legacy = {f"SMG_RUNNER_AMD_GPU_{tier}": "previous"}
+        ctx = {"matrix": {"vendor": "amd"}, "vars": {}}
+        assert _eval_gha_expr(expr, ctx) == "mi300x"
+        ctx["vars"].update(legacy)
+        assert _eval_gha_expr(expr, ctx) == "previous"
+        ctx["vars"]["SMG_RUNNER_AMD_GPU"] = "pool"
+        assert _eval_gha_expr(expr, ctx) == "pool"
+
+    pr = jobs("pr-test-rust")
+    check(pr["e2e-1gpu-chat-amd"]["with"]["runner"], 1)
+    check(pr["benchmarks-amd"]["runs-on"], 4)
+    benchmarks = jobs("nightly-benchmark-amd")
+    for job in ("single-vllm", "single-sglang", "multi-vllm", "multi-sglang"):
+        check(benchmarks[job]["runs-on"], 4)
+    steps = jobs("nightly-bfcl")["setup"]["steps"]
+    check(next(s["env"]["AMD_RUNNER"] for s in steps if "AMD_RUNNER" in s.get("env", {})), 8)
+    pd = jobs("nightly-pd")["pd-topologies"]["with"]["runner"]
+    check(pd, 8)
+    ctx = {"matrix": {"vendor": "nvidia"}, "vars": {"SMG_RUNNER_AMD_GPU": "pool"}}
+    assert _eval_gha_expr(pd, ctx) == "4-gpu-h100"
+
+
 @pytest.mark.parametrize("count,exclusive", [(1, False), (2, False), (1, True)])
 def test_resource_container_options_remain_owned_by_the_executor(count, exclusive):
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/e2e-gpu-job.yml").read_text())

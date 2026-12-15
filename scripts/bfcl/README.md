@@ -69,9 +69,9 @@ The manual workflow accepts `reasoning_parser` for both servers. Set `smg_reason
 | DeepSeek-V4.1-Flash-1017 (`deepseek-v4.1`) | `blackwell` | 8 (seq) | `deepseek_v41` / `deepseek_v41` (+`--tokenizer-mode deepseek_v41 --trust-remote-code`; per-commit vLLM main wheel) | `deepseek_v4.1` / — |
 | MiniMax-M3 MXFP8 (`minimax-m3`) | `blackwell` | 4 | `minimax_m3` / `minimax_m3` (+`--trust-remote-code --block-size 128 --attention_config.indexer_kv_dtype fp8`) | `minimax_m3` / `minimax_m3` |
 | GLM-5.3-Flash (`glm-5.3-flash`) | `blackwell` | 4 | `glm47` / `glm45` (+`--trust-remote-code --kv-cache-dtype fp8`; per-commit vLLM main wheel) | `glm` / — |
-| DeepSeek-V4.1-Flash-1017 (`deepseek-v4.1-amd`) | `8-gpu-mi300x` | 4 | `deepseek_v41` / `deepseek_v41` (+`--tokenizer-mode deepseek_v41 --trust-remote-code --moe-backend aiter --engram-config {"cpu_offload":true} --compilation-config {"cudagraph_mode":"FULL_DECODE_ONLY"}`; vLLM ROCm 10.0 nightly image) | `deepseek_v4.1` / — |
-| MiniMax-M3 MXFP8 (`minimax-m3-amd`) | `8-gpu-mi300x` | 8 (seq) | `minimax_m3` / `minimax_m3` (+`--trust-remote-code --block-size 128 --attention-backend TRITON_ATTN --language-model-only --async-scheduling --max-num-batched-tokens 16384`; vLLM ROCm nightly image) | `minimax_m3` / `minimax_m3` |
-| GLM-5.3-Flash (`glm-5.3-flash-amd`) | `8-gpu-mi300x` | 4 | `glm47` / `glm45` (+`--trust-remote-code --attention-backend ROCM_AITER_MLA_SPARSE --max-num-seqs 512`; vLLM ROCm nightly image) | `glm` / — |
+| DeepSeek-V4.1-Flash-1017 (`deepseek-v4.1-amd`) | `mi300x` | 4 | `deepseek_v41` / `deepseek_v41` (+`--tokenizer-mode deepseek_v41 --trust-remote-code --moe-backend aiter --engram-config {"cpu_offload":true} --compilation-config {"cudagraph_mode":"FULL_DECODE_ONLY"}`; vLLM ROCm 10.0 nightly image) | `deepseek_v4.1` / — |
+| MiniMax-M3 MXFP8 (`minimax-m3-amd`) | `mi300x` | 8 (seq) | `minimax_m3` / `minimax_m3` (+`--trust-remote-code --block-size 128 --attention-backend TRITON_ATTN --language-model-only --async-scheduling --max-num-batched-tokens 16384`; vLLM ROCm nightly image) | `minimax_m3` / `minimax_m3` |
+| GLM-5.3-Flash (`glm-5.3-flash-amd`) | `mi300x` | 4 | `glm47` / `glm45` (+`--trust-remote-code --attention-backend ROCM_AITER_MLA_SPARSE --max-num-seqs 512`; vLLM ROCm nightly image) | `glm` / — |
 
 > **gpt-oss needs no SMG tool-call-parser.** SMG reads gpt-oss with its `gpt_oss`
 > table (`crates/symphony/src/formats/gpt_oss.rs`), selected by the model card: a
@@ -94,8 +94,8 @@ a GitHub Actions matrix — one leg per model, `fail-fast: false`, each on its o
   scheduled run skips these legs while the `blackwell` runner is offline (it has
   served no job since 2026-09-18); a `workflow_dispatch`, with or without `only`,
   still runs them.
-- `8-gpu-mi300x` (AMD Instinct MI300X; label overridable with the repo variable
-  `SMG_RUNNER_AMD_GPU_8`) — `gpt-oss-amd` and `qwen3.8-amd`: the H100 legs'
+- `mi300x` (AMD Instinct MI300X; label overridable with the repo variable
+  `SMG_RUNNER_AMD_GPU`, falling back to `SMG_RUNNER_AMD_GPU_8`) — `gpt-oss-amd` and `qwen3.8-amd`: the H100 legs'
   models and parsers, TP=1 per arm, both arms concurrent on GPUs 0 and 1. The
   legs run in vLLM's ROCm image of the same CI pin
   (`vllm/vllm-openai-rocm:v0.31.0`, set up by

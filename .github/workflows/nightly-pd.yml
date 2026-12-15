@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Isolate the daily AMD schedule (8-gpu-mi300x) and manual dispatches from
+  # Isolate the daily AMD schedule and manual dispatches from
   # the main NVIDIA schedule. Keep cancel-in-progress false on the NVIDIA group
   # (4-gpu-h100 runs regularly queue 12-23h and would otherwise be cancelled
   # before finishing), while allowing the daily AMD schedule to supersede stale
@@ -203,7 +203,7 @@ jobs:
       # servicer package's default.
       servicer_impl: ${{ matrix.engine == 'tokenspeed' && 'rust' || '' }}
       gpu_tier: "4"
-      runner: ${{ matrix.vendor == 'amd' && (vars.SMG_RUNNER_AMD_GPU_8 || '8-gpu-mi300x') || (vars.SMG_RUNNER_GPU_4 || '4-gpu-h100') }}
+      runner: ${{ matrix.vendor == 'amd' && (vars.SMG_RUNNER_AMD_GPU || vars.SMG_RUNNER_AMD_GPU_8 || 'mi300x') || (vars.SMG_RUNNER_GPU_4 || '4-gpu-h100') }}
       # The AMD rows run in vLLM's ROCm image of the CI's vLLM pin
       # (scripts/ci_install_vllm.sh), which ships NIXL, UCX and MoRI. The
       # container gets the GPUs, the runner's model cache and its HF_TOKEN, but
