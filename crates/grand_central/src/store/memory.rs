@@ -266,7 +266,7 @@ impl MemoryStore {
         self.empty(turns);
         self.forget_gone(&ended);
         #[cfg(feature = "controller")]
-        self.leader_followed();
+        self.leader_followed(term);
         true
     }
 
@@ -535,7 +535,7 @@ impl MemoryStore {
             && self.decided(workers, Instant::now(), change, row, before, door);
         #[cfg(feature = "controller")]
         if landed {
-            self.leader_followed();
+            self.leader_followed(at.term);
         }
         landed
     }
@@ -788,7 +788,7 @@ impl MemoryStore {
             // Under every turn, which a take's rise waits for: no lead of
             // this store's own starts ahead of the read.
             #[cfg(feature = "controller")]
-            self.leader_followed();
+            self.leader_followed(at.term);
         }
     }
 
