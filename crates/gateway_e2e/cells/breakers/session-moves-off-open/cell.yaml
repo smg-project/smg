@@ -1,0 +1,23 @@
+shows: A session key on a worker whose breaker opens moves to one other worker and stays there.
+
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --retry-max-retries, "1"]
+
+workers:
+  - name: slow
+    args: [--context-length, "65536", --gen-ms, "60000"]
+  - name: a
+  - name: b
+
+script:
+  # The key's first request is placed on slow, and its timeout opens the breaker.
+  - send: { as: pin, headers: { x-pin: slow, x-session-id: talk-1 } }
+  - send: { as: moved, count: 6, headers: { x-session-id: talk-1 } }
+  # No key: round-robin takes a and b in turn.
+  - send: { as: bare, count: 4 }
+
+expect:
+  - answers: { of: pin, status: 504, code: call_upstream_timeout }
+  - answers: { of: moved, status: 200, one_worker: true }
+  - answers: { of: bare, status: 200, worker: { a: 2, b: 2 } }
+  - received: { slow: 1 }

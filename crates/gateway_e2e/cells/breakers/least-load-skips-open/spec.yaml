@@ -1,0 +1,6 @@
+apiVersion: smg.policy/v1
+profiles:
+  ll:
+    filter: [healthy]
+    score: [least-load]
+    pick: best

@@ -1,0 +1,23 @@
+shows: Once a key's ring owner opens its breaker, the keys it owned pass to the other workers and none reaches it again.
+
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --retry-max-retries, "1"]
+
+workers:
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: a
+  - name: b
+
+script:
+  # Thirty-two keys, one after another: slow owns none of them with a
+  # chance under one in 400 thousand. The first key it owns times out and
+  # opens its breaker, so its later keys pass it.
+  - send: { as: first, count: 32, headers: { x-key: "key-${n}" } }
+  - send: { as: again, count: 32, headers: { x-key: "key-${n}" } }
+
+expect:
+  - answers: { of: first, status: { 200: 31, 504: 1 } }
+  - answers: { of: first, only: 504, status: 504, code: call_upstream_timeout }
+  - answers: { of: again, status: 200 }
+  - received: { slow: 1 }

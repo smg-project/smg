@@ -1,0 +1,6 @@
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    filter: [healthy]
+    pick: round-robin
+
