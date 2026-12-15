@@ -883,6 +883,9 @@ struct Ticket {
     /// The number of the spec it was issued under ([`Rooms::number`]), whose limits charged its
     /// request.
     under: u64,
+    /// The word of the ask that filed it ([`Asked::minted_under`]): under a controller, the term
+    /// whose counters charged its request, though its number may be an older leader's.
+    filed_under: u64,
     /// What its end still counts. One byte: a larger record grows every entry of the file's
     /// map, so the rings keep each ticket's tenant instead ([`tenant_fair::Rings`]).
     counts: Counts,
@@ -2505,6 +2508,7 @@ impl Tickets {
                     stands: Stands::Waiting,
                     issued: now,
                     under: rooms.number(),
+                    filed_under: asked.minted_under,
                     counts: Counts::End,
                     seek: Seek::Idle,
                     held_blocks: asked.held_blocks,
@@ -3127,7 +3131,8 @@ impl Tickets {
     }
 
     /// [`Self::own_for`], returning the number of the spec that issued the ticket, as
-    /// [`Self::turned_under`] does for a ticket the engine's own call carried.
+    /// [`Self::turned_under`] does for a ticket the engine's own call carried, and the word of
+    /// the ask that filed it.
     pub(crate) fn own_under(
         &self,
         id: u64,
@@ -3135,7 +3140,7 @@ impl Tickets {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let file = self.file.lock();
         let ticket = file.tickets.get(&id)?;
         let plan = *ticket.model == *model && ticket.pools == pools;
@@ -3144,7 +3149,7 @@ impl Tickets {
             Stands::Waiting => *ticket.admission == *admission,
             Stands::Closed => false,
         };
-        (ticket.gateway == gateway && plan && stands).then_some(ticket.under)
+        (ticket.gateway == gateway && plan && stands).then_some((ticket.under, ticket.filed_under))
     }
 
     /// The count ticket `id` kept from its request's first call ([`Asked::held_blocks`]). The

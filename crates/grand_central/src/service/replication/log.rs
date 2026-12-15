@@ -116,6 +116,9 @@ struct Kept {
     /// document.
     #[cfg(feature = "controller")]
     spending: Option<u64>,
+    /// Last copy or policy with limits since a snapshot's cut.
+    #[cfg(feature = "controller")]
+    limited: Option<u64>,
 }
 
 impl Kept {
@@ -127,6 +130,8 @@ impl Kept {
             since: 0,
             #[cfg(feature = "controller")]
             spending: None,
+            #[cfg(feature = "controller")]
+            limited: None,
         }
     }
 
@@ -162,12 +167,15 @@ impl Kept {
 
     #[cfg(feature = "controller")]
     fn record_spending(&mut self, entry: &Entry, limited: impl FnOnce(u64) -> bool) {
-        let counts = match entry.event {
+        let limits = match entry.event {
             Event::RateLimits { .. } => true,
-            Event::Generation { generation } => self.spending.is_some() || limited(generation),
-            _ => false,
+            Event::Generation { generation } => limited(generation),
+            _ => return,
         };
-        if counts {
+        if limits {
+            self.limited = Some(entry.at.seq);
+        }
+        if limits || self.spending.is_some() {
             self.spending = Some(entry.at.seq);
         }
     }
@@ -190,6 +198,7 @@ impl Kept {
         {
             self.since = at.seq;
             self.spending = None;
+            self.limited = None;
         }
     }
 
@@ -460,6 +469,11 @@ impl Log {
     #[cfg(feature = "controller")]
     pub(crate) fn spending_through(&self) -> Option<u64> {
         self.ring.lock().watched.spending
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn limited_through(&self) -> Option<u64> {
+        self.ring.lock().watched.limited
     }
 
     /// The earliest place a reader continues from: every event after it is

@@ -306,17 +306,27 @@ fn held_frame(id: u8, size: u32, ticket: Option<u64>) -> proto::DecideRequest {
 /// The turn rebuilds the record from the size stated at that turn without charging again.
 /// A successful completion with counts can refund excess only under the ticket's issuing spec.
 /// If the same queue and limit carry over to a new spec while the ticket waits, settlement
-/// can only add usage above the size stated at the turn. The turn runs under term `lead`.
-fn turned(pushed: bool, lead: u64, (tokens_in, tokens_out): (u32, u32)) -> ([f64; 3], [usize; 4]) {
+/// can only add usage above the size stated at the turn. The ticket is filed under term
+/// `charged`, stating `older` if given, and its turn runs under term `lead`.
+fn turned(
+    pushed: bool,
+    [charged, lead]: [u64; 2],
+    older: Option<u64>,
+    (tokens_in, tokens_out): (u32, u32),
+) -> ([f64; 3], [usize; 4]) {
     let bed = bed_of(&holding(1));
     let store = &bed.0;
+    store.set_term(charged);
     let hand = open(store, GATEWAY);
-    let fitted = [1, 2].map(|id| leased(&bed, held_frame(id, 0, None), GATEWAY));
+    let fitted = [1, 2].map(|id| leased_under(&bed, held_frame(id, 0, None), GATEWAY, charged));
     let ahead = kept(store);
-    let waits = filed(&bed, held_frame(3, 40, None), GATEWAY).0;
+    let waits = filed_under(&bed, held_frame(3, 40, older), GATEWAY, charged).0;
     let Decision::Queue(queue) = &waits else {
         panic!("the load limit is full: {waits:?}");
     };
+    if let Some(older) = older {
+        assert_eq!(queue.ticket, older, "an older leader's number is kept");
+    }
     let (charged, waiting) = stands(store);
     if pushed {
         let next = store.apply(served_spec(&holding(2)));
@@ -340,7 +350,7 @@ fn turned(pushed: bool, lead: u64, (tokens_in, tokens_out): (u32, u32)) -> ([f64
 #[test]
 fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
     let ([charged, at_turn, spent], [ahead, waiting, at_filing, at_end]) =
-        turned(false, 1, (10, 5));
+        turned(false, [1, 1], None, (10, 5));
     about(charged, 40.0);
     about(at_turn, 40.0);
     about(spent, 15.0);
@@ -351,24 +361,27 @@ fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
         "the turn's word, which the end takes"
     );
 
-    let ([_, at_turn, spent], [.., at_filing, at_end]) = turned(true, 1, (10, 5));
+    let ([_, at_turn, spent], [.., at_filing, at_end]) = turned(true, [1, 1], None, (10, 5));
     about(at_turn, 40.0);
     about(spent, 40.0);
-    let ([.., beyond], _) = turned(true, 1, (40, 30));
+    let ([.., beyond], _) = turned(true, [1, 1], None, (40, 30));
     about(beyond, 70.0);
     assert_eq!([at_filing, at_end], [1, 0], "the word that takes alone");
 }
 
-/// Its counters may since hold a copy of another leader's spending.
+/// Under a later term its counters may hold a copy of another leader's spending.
 #[test]
-fn a_ticket_of_an_earlier_term_takes_alone_at_its_turn() {
-    for (lead, counts, spent) in [
-        (1, (10, 5), 15.0),
-        (2, (10, 5), 40.0),
-        (3, (10, 5), 40.0),
-        (2, (40, 30), 70.0),
+fn a_tickets_turn_gives_back_only_under_the_term_that_charged_it() {
+    let older = Some((1 << 32) | 7);
+    for (terms, stated, counts, spent) in [
+        ([1, 1], None, (10, 5), 15.0),
+        ([1, 2], None, (10, 5), 40.0),
+        ([1, 3], None, (10, 5), 40.0),
+        ([1, 2], None, (40, 30), 70.0),
+        ([2, 2], older, (10, 5), 15.0),
+        ([2, 3], older, (10, 5), 40.0),
     ] {
-        let ([charged, _, at_end], _) = turned(false, lead, counts);
+        let ([charged, _, at_end], _) = turned(false, terms, stated, counts);
         about(charged, 40.0);
         about(at_end, spent);
     }

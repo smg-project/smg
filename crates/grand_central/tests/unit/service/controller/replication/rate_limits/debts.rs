@@ -180,37 +180,39 @@ fn a_removal_sent_with_its_document_lands_at_its_own_place() {
     }
 }
 
-/// A policy's document stands for its limits only where the sample counted that policy.
+/// A policy's document lands at its place where the sample counted it or no limit runs from there.
 #[test]
-fn limits_replaced_past_the_door_hold_the_hand_off_at_their_document() {
-    let leader = Leader::leading();
-    let source = source(&leader);
-    let documents = Arc::clone(source.documents.as_ref().expect("the door"));
-    let mut feed = follows_from(&source, &leader, START, true);
-    batch(feed.look(leader.at));
-    feed.ack(feed.place.seq);
-    let other = POLICY.replace("requests_per_minute: 1", "requests_per_minute: 2");
-    documents
-        .apply(other.into(), Format::Yaml)
-        .expect("other limits");
-    let limited = leader.log.head().seq;
-    // The door still holds the limited document: the store's policy moved past it.
-    let past = leader.store.snapshot().spec().generation() + 1;
-    leader
-        .store
-        .apply(preset("random", past))
-        .expect("a policy with no limit");
-    feed.backlog = 1;
-    let sent = batch(feed.look(leader.at));
-    assert_eq!((sent.first_seq, sent.events.len()), (limited, 1));
-    assert!(matches!(
-        &sent.events[0].event,
-        Some(Sent::Generation(told)) if told.document.is_some()
-    ));
-    feed.ack(limited);
-    assert_eq!(
-        feed.said.load(Ordering::Relaxed),
-        limited - 1,
-        "the standby runs limits it holds no copy of"
-    );
+fn a_document_replaced_past_the_door_lands_where_no_limit_runs_from_it_on() {
+    let limited = POLICY.replace("requests_per_minute: 1", "requests_per_minute: 2");
+    for (how, managed, lands) in [
+        ("limits", limited.as_str(), false),
+        ("no limit", PLAIN, true),
+    ] {
+        let leader = Leader::leading();
+        let source = source(&leader);
+        let documents = Arc::clone(source.documents.as_ref().expect("the door"));
+        let mut feed = follows_from(&source, &leader, START, true);
+        batch(feed.look(leader.at));
+        feed.ack(feed.place.seq);
+        documents
+            .apply(managed.into(), Format::Yaml)
+            .expect("the door's policy");
+        let at = leader.log.head().seq;
+        // The door still holds its document: the store's policy moved past it.
+        let past = leader.store.snapshot().spec().generation() + 1;
+        leader
+            .store
+            .apply(preset("random", past))
+            .expect("a policy with no limit");
+        feed.backlog = 1;
+        let sent = batch(feed.look(leader.at));
+        assert_eq!((sent.first_seq, sent.events.len()), (at, 1));
+        assert!(matches!(
+            &sent.events[0].event,
+            Some(Sent::Generation(told)) if told.document.is_some()
+        ));
+        feed.ack(at);
+        let said = feed.said.load(Ordering::Relaxed);
+        assert_eq!(said == at, lands, "{how}: {said}");
+    }
 }

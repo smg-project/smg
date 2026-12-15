@@ -1238,10 +1238,19 @@ impl Feed {
         self.ack(behind);
     }
 
+    /// Whether a standby that installs policy `told` at `seq` runs what the leader ran there:
+    /// `told` carries its document, and `set` counted that policy or no limit ran from `seq` on.
+    fn lands_at_its_place(&self, told: &proto::GenerationEvent, seq: u64, set: &Samples) -> bool {
+        let unlimited_on = || self.source.log.limited_through().is_none_or(|at| at < seq);
+        told.document
+            .as_ref()
+            .is_some_and(|document| set.current(document.generation) || unlimited_on())
+    }
+
     /// A handoff waits for each missing copy. With no limits left, it waits for the latest
     /// policy only where the standby may still run removed ones: `held` is true only for a
-    /// policy sent with the document the sample counted. Reconnects keep each installed prefix
-    /// and worker writes never extend the wait.
+    /// policy that lands at its place ([`Self::lands_at_its_place`]). Reconnects keep each
+    /// installed prefix and worker writes never extend the wait.
     fn baseline(
         &mut self,
         from: u64,
@@ -1727,10 +1736,7 @@ impl Feed {
             for (event, seq) in events.iter().zip(first.seq..) {
                 match &event.event {
                     Some(Sent::Generation(told)) => {
-                        let held = told
-                            .document
-                            .as_ref()
-                            .is_some_and(|document| set.current(document.generation));
+                        let held = self.lands_at_its_place(told, seq, &set);
                         self.baseline(seq, set.positions(), &[], held);
                     }
                     Some(Sent::RateLimits(copy)) if copy.replacement_seq != 0 => {

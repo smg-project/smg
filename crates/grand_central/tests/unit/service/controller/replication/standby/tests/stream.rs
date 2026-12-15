@@ -367,7 +367,10 @@ pub(super) fn standing_by(bed: &Bed, quiet: Duration) -> (Elector, Standing, Sta
 
 /// The same, with the store and the log the replica's own journal made:
 /// the two its shared state is built over.
-fn standing_by_over(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby, Replica) {
+pub(super) fn standing_by_over(
+    bed: &Bed,
+    quiet: Duration,
+) -> (Elector, Standing, Standby, Replica) {
     let elector = Elector::alone(OWN, ElectionSettings::default())
         .expect("the default settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
@@ -736,70 +739,6 @@ async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
     // word is no ask of the standby's.
     assert_eq!(*bed.names.lock(), ["standby-0"]);
     assert_eq!(standby.lag.lag().asks(), 0);
-}
-
-#[tokio::test]
-async fn a_standby_that_takes_copies_refuses_a_copy_page_its_snapshot_cannot_hold() {
-    use crate::service::controller::replication::tests::{standby_policies, successor_snapshot};
-
-    fn part(batch: &mut proto::ReplicationBatch) -> &mut proto::ReplicationSnapshot {
-        batch.snapshot.as_mut().expect("a part")
-    }
-
-    let mut bed = Bed::new().await;
-    bed.confirm_copies();
-    let mut whole = successor_snapshot();
-    let seq = whole[0].first_seq - 1;
-    let policy = part(&mut whole[0]).generation.take().expect("the policy");
-    let page = part(&mut whole[1]).rate_limits.take().expect("a page");
-    let workers = std::mem::take(&mut part(&mut whole[3]).workers);
-    assert_eq!(workers.len(), 1);
-    for (at, mixed, matching) in [
-        (1, false, true),
-        (0, false, true),
-        (1, true, true),
-        (0, true, true),
-        (1, false, false),
-    ] {
-        let (_elector, standing, mut standby, (store, _)) = standing_by_over(&bed, FIVE);
-        let door = standby_policies(&store, matching.then_some(policy.as_ref()));
-        standby.follower = standby.follower.through(door);
-        let before = held_by(&standby.follower);
-        standing.send_replace(bed.holds("leader-1", whole[0].term));
-        let named = standby.shared.leader_elsewhere();
-        let mut parts = whole.clone();
-        part(&mut parts[at]).rate_limits = Some(page.clone());
-        let rows = if mixed { at } else { 3 };
-        part(&mut parts[rows]).workers.clone_from(&workers);
-        let valid = at == 1 && !mixed && matching;
-        let applied = AtomicBool::new(false);
-        let script = async {
-            let mut opened = bed.opened().await;
-            assert!(matches!(opened.frame().await, Some(Frame::Hello(h)) if h.rate_limit_copies));
-            opened.says(resync()).await;
-            for batch in parts {
-                opened.says(batch).await;
-            }
-            let ack = Frame::Ack(proto::ReplicationAck { seq });
-            assert_eq!(opened.frame().await, valid.then_some(ack));
-            if valid {
-                opened.refuses(Status::aborted("deposed")).await;
-            }
-        };
-        let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
-        if valid {
-            assert_eq!((ended.next, ended.applied), (Next::Lease, true));
-            assert_eq!(standby.follower.place().seq, seq);
-            continue;
-        }
-        assert_eq!((ended.next, ended.applied), (Next::Wait, false));
-        let why = ended.why.expect("the standby refused the copy");
-        let page = "rate_limits is an invalid or incomplete copy of the snapshot's rate limits";
-        assert!(why.contains(page), "{why}");
-        assert_eq!(held_by(&standby.follower), before);
-        let lag = standby.lag.lag();
-        assert!(lag.unsynced_at(lag.origin));
-    }
 }
 
 /// The generation a snapshot's first part states rides the stream to the

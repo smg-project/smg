@@ -764,9 +764,9 @@ fn charge_at(
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
             let (tickets, model) = (&own.tickets, facts.model);
-            let under = tickets.own_under(id, asker.gateway, named, model, pools)?;
-            // Nothing back for an earlier term's ticket: a copy may have replaced what it charged.
-            Some((under, id >= asker.minted_under))
+            let (under, filed_under) = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            // No refund under a later term: a copy may have replaced the counters that charged it.
+            Some((under, filed_under == asker.minted_under))
         }),
         // The engine's own call: the turn of the ticket it carried.
         None => {
