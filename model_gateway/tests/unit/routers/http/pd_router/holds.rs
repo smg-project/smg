@@ -1,9 +1,6 @@
-//! The cases of what an admission of the policy spec holds on the pair
-//! route: a token count, and a pair with the prefill admission on. The
-//! count is a single request over the prefill pool. Each waits in its
-//! route for its ticket's turn, with no byte sent. A prefill worker counts
-//! the count then, and both workers answer the pair. A wait that runs out
-//! answers the hold's 429.
+//! Here a token count is a single request to the prefill pool. Pairs also face prefill
+//! admission. Neither request states a band. Engine upkeep grants a turn after the preceding
+//! request ends. Cases that reach servers use real time. Hold timeouts need no listeners.
 
 use std::time::Duration;
 
@@ -18,13 +15,9 @@ use crate::{
     tenant::TenantKey,
 };
 
-/// The decode worker's address. Nothing listens there: a count reaches no
-/// decode.
 const DECODE: &str = "http://127.0.0.1:9721";
 
-/// A pair router over one prefill worker at `prefill` and its decode,
-/// whose engine holds a single request behind one send on a worker
-/// ([`holding_engine`]). A ticket waits `wait_ms` at the longest.
+/// `holding_engine` holds a single request behind one send for at most `wait_ms`.
 fn holding_router(prefill: &str, wait_ms: u32) -> PDRouter {
     let router = create_test_pd_router();
     register_fleet(&router, Shape::Parallel, prefill, &[DECODE]);
@@ -33,8 +26,7 @@ fn holding_router(prefill: &str, wait_ms: u32) -> PDRouter {
     router
 }
 
-/// The request ahead of a count: it takes the prefill worker's one send
-/// and keeps it until it is dropped.
+/// Holds the prefill worker's only send until drop.
 fn ahead_of(router: &PDRouter) -> Placed {
     placement::select_single(
         &router.worker_registry,
@@ -48,7 +40,6 @@ fn ahead_of(router: &PDRouter) -> Placed {
     .expect("the load limit has room")
 }
 
-/// One count on `router`, for a tenant that states no band.
 async fn count(router: &PDRouter) -> Response {
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let written = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
@@ -57,11 +48,6 @@ async fn count(router: &PDRouter) -> Response {
     counting.await
 }
 
-/// A count that an admission holds waits in its route. A request ahead
-/// takes the prefill worker's one send. The count takes a ticket and
-/// waits, and no byte of it reaches the worker. The turn comes behind that
-/// request's end, at the engine's upkeep, and the worker counts it then.
-/// The clock is the machine's own: the count reaches a server.
 #[tokio::test]
 async fn a_held_token_count_waits_for_its_turn_and_is_counted() {
     let (prefill, seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
@@ -79,9 +65,6 @@ async fn a_held_token_count_waits_for_its_turn_and_is_counted() {
     assert_eq!(sent(), 1, "the worker counts it at its turn");
 }
 
-/// A held count whose wait runs out is answered the hold's 429 under its
-/// own code, with the admission's retry hint. Nothing listens at its
-/// prefill worker's address: no byte is sent.
 #[tokio::test(start_paused = true)]
 async fn a_held_token_count_whose_wait_runs_out_is_answered_429() {
     let router = holding_router("http://127.0.0.1:9720", 50);
@@ -94,11 +77,9 @@ async fn a_held_token_count_whose_wait_runs_out_is_answered_429() {
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
 }
 
-/// A pair router with the prefill admission on, one seat a prefill worker
-/// and a queue of one, over one prefill worker at `prefill` and one decode
-/// at `decode`. Its engine holds a pair behind one send on a prefill
-/// ([`holding_engine`]). A ticket waits `wait_ms` at the longest, and the
-/// queue's own wait is far past a case's.
+/// `holding_engine` holds a pair behind one prefill send for at most `wait_ms`.
+/// Prefill admission has one seat per worker and one queue slot. Its queue timeout
+/// outlasts the test.
 fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
     let admission = PrefillAdmission::new(1, 1, PENDING_ANSWER);
     let router = PDRouter {
@@ -111,9 +92,7 @@ fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
     router
 }
 
-/// The pair ahead of a request, by the route's own selection: it takes the
-/// prefill worker's one send and the prefill admission's one seat, and
-/// keeps both until it is dropped.
+/// Holds both the prefill send and the admission seat until drop.
 async fn pair_ahead_of(router: &PDRouter) -> (PdPair, PdLoadGuards) {
     let selecting = router.select_pd_pair_with_admission(
         UNKNOWN_MODEL_ID,
@@ -125,7 +104,6 @@ async fn pair_ahead_of(router: &PDRouter) -> (PdPair, PdLoadGuards) {
     selecting.await.expect("the load limit has room")
 }
 
-/// One generate request on `router`, for a tenant that states no band.
 async fn generate(router: &PDRouter) -> Response {
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let body = serde_json::from_value(json!({"text": "hi"})).expect("a generate request");
@@ -133,19 +111,11 @@ async fn generate(router: &PDRouter) -> Response {
     generating.await
 }
 
-/// How many requests a recording stub has seen.
 fn seen_by<T>(stub: &std::sync::Mutex<Vec<T>>) -> usize {
     stub.lock().map_or(0, |seen| seen.len())
 }
 
-/// A pair that an admission holds waits in its route, with the prefill
-/// admission on. A pair ahead takes the prefill worker's one send and its
-/// one seat. The request takes a ticket and waits by it: it stands in no
-/// queue of the prefill admission, and no byte of it reaches a worker. The
-/// turn comes behind that pair's end, at the engine's upkeep. The request
-/// is asked again with its ticket and takes the seat, and both workers
-/// answer it. The clock is the machine's own: the request reaches two
-/// servers.
+/// The pair waits outside the prefill queue and takes the seat when it returns with its ticket.
 #[tokio::test]
 async fn a_held_pair_waits_for_its_turn_and_reaches_both_workers() {
     let (prefill, prefill_seen) = spawn_recording_stub("{}").await;
@@ -167,9 +137,6 @@ async fn a_held_pair_waits_for_its_turn_and_reaches_both_workers() {
     assert_eq!(sent(), (1, 1), "both workers answer it at its turn");
 }
 
-/// A held pair whose wait runs out is answered the hold's 429 under its
-/// own code, with the admission's retry hint, with the prefill admission
-/// on. Nothing listens at its workers' addresses: no byte is sent.
 #[tokio::test(start_paused = true)]
 async fn a_held_pair_whose_wait_runs_out_is_answered_429() {
     let router = holding_pair_router("http://127.0.0.1:9720", DECODE, 50);
@@ -182,8 +149,7 @@ async fn a_held_pair_whose_wait_runs_out_is_answered_429() {
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
 }
 
-/// What the page of `router`'s engine counts in an admission's `family`,
-/// summed over the rows whose labels end with `last`.
+/// Sum admission rows in `family` whose labels end in `last`.
 fn counted(router: &PDRouter, family: &str, last: &str) -> u64 {
     let engine = router.policy_registry.engine().expect("the engine runs");
     let mut page = String::new();
@@ -198,14 +164,8 @@ fn counted(router: &PDRouter, family: &str, last: &str) -> u64 {
     counts.sum()
 }
 
-/// The ask behind a held pair's turn states the turned ticket. Each round
-/// of the route's wait counts the runs of its selection anew
-/// ([`PlacementInputs::at_run`]): the first run behind a turn states the
-/// pair as it stands, with its ticket, and the engine takes the turn up.
-/// A run stated as asked again states no ticket. Were the count kept
-/// across the wait, the pair would pass the hold by that word, and its
-/// turn would stay on file until its host gave it up. So the ticket ends
-/// `turn`, and none ends given up or abandoned.
+/// Reset the run count each round. A repeat marked by `PlacementInputs::at_run` skips the
+/// hold and omits the ticket, leaving the turn pending until the host gives it up.
 #[tokio::test]
 async fn the_ask_behind_a_held_pairs_turn_states_its_ticket() {
     let (prefill, _) = spawn_recording_stub("{}").await;
