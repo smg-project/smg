@@ -1927,6 +1927,89 @@ fn direct_ascii_punctuation_and_ideograph_roads_match_the_library() {
     });
 }
 
+/// Covers the two borders of the direct ASCII road on an uncased model:
+/// 1. Upper-case and mixed-case words of 32, 33, and 34 bytes (specifically
+///    lowercase runs of 31, 32, and 33 bytes followed by an uppercase letter,
+///    which test the `< 32` stack-buffer boundary without overflowing `[0u8; 32]`).
+/// 2. Every one of the 32 ASCII punctuation marks (`0x21..=0x7E`, including `'~'`)
+///    carrying a distinct non-`[UNK]` vocabulary id, both standalone and beside
+///    ASCII words.
+#[test]
+fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library() {
+    let mut def = definition(UNCASED);
+    let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+    let mut next = vocab.len() as u64;
+    let mut punct_chars = Vec::new();
+    for byte in 0x21u8..=0x7E {
+        let ch = char::from(byte);
+        if ch.is_ascii_punctuation() {
+            punct_chars.push(ch);
+            let s = ch.to_string();
+            if !vocab.contains_key(&s) {
+                vocab.insert(s, json!(next));
+                next += 1;
+            }
+        }
+    }
+    assert_eq!(punct_chars.len(), 32, "expected 32 ASCII punctuation marks");
+    // Distinct whole-word entries at 32, 33, and 34 lowercase 'a's so any
+    // truncation or mis-split around the 32-byte stack buffer changes ids.
+    for len in [32usize, 33, 34] {
+        let word = "a".repeat(len);
+        if !vocab.contains_key(&word) {
+            vocab.insert(word, json!(next));
+            next += 1;
+        }
+    }
+    let (lib, ours) = pair(&def);
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+    let unk = lib.token_to_id("[UNK]").expect("unk id");
+
+    // Every one of the 32 ASCII punctuation marks resolves to its exact id (not [UNK]).
+    for &ch in &punct_chars {
+        let single = ch.to_string();
+        let want = library_ids(&lib, &single, false);
+        assert_ne!(want, vec![unk], "punctuation {ch:?} must be in vocab");
+        assert_eq!(direct_ids(&ours, &single, false), want, "single {ch:?}");
+        for sample in [
+            format!("hello{ch}world"),
+            format!("Hello{ch}World"),
+            format!(" {ch} "),
+            format!("{ch}{ch}"),
+        ] {
+            assert_eq!(
+                direct_ids(&ours, &sample, false),
+                library_ids(&lib, &sample, false),
+                "punct sample {sample:?}"
+            );
+        }
+    }
+
+    // Upper-case and lowercase-prefix+upper-case words of 32, 33, and 34 bytes
+    // on the uncased model.
+    let upper_cases = [
+        "A".repeat(32),
+        "A".repeat(33),
+        "A".repeat(34),
+        format!("{}A", "a".repeat(31)),
+        format!("{}A", "a".repeat(32)),
+        format!("{}A", "a".repeat(33)),
+        format!("{}Ab", "a".repeat(32)),
+        format!("{}Ab", "a".repeat(33)),
+        format!("{} {}", "A".repeat(33), "A".repeat(34)),
+        format!("{}~{}", "a".repeat(33), "A".repeat(33)),
+    ];
+    for text in &upper_cases {
+        for special in [false, true] {
+            assert_eq!(
+                direct_ids(&ours, text, special),
+                library_ids(&lib, text, special),
+                "upper border {text:?} special={special}"
+            );
+        }
+    }
+}
+
 /// Prints the text of `known.rs` below its marker (`known_lists`), the
 /// lists that amend what the classes give, read off the library.
 ///
