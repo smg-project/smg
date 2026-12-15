@@ -23,6 +23,7 @@ use crate::{
 mod aged;
 mod bands;
 mod best_fit;
+mod earlier_lead;
 mod estimate;
 mod exits;
 mod gateways;
