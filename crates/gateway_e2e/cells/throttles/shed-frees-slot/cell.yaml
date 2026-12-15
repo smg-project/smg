@@ -1,0 +1,34 @@
+shows: A request shed because every worker is overloaded frees the gateway's one slot, so each next request is shed too and not refused by the gateway.
+
+gateway:
+  # One slot and no queue: a slot a shed kept would turn the next request
+  # into the gateway's 429 admission_queue_full.
+  args: [--max-concurrent-requests, "1", --queue-size, "0"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests reach the gateway's default threshold of
+  # --worker-overload-waiting-requests: each worker states it is overloaded.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 8 }
+  - send: { as: over, count: 3 }
+
+expect:
+  - answers:
+      of: over
+      status: 503
+      code: worker_overload_protection_shed
+  - received: { a: 0, b: 0 }
+  # Every request passed the gateway's own limit.
+  - metric:
+      name: smg_http_rate_limit_total
+      labels: { result: allowed }
+      is: 3
+  - metric: { name: smg_admission_inflight, is: 0 }
