@@ -573,12 +573,14 @@ pub fn chat_reasoning_starts_in_rendered_prefill_for(
 #[cfg(test)]
 pub fn messages_reasoning_starts_in_prefill(
     request: &openai_protocol::messages::CreateMessageRequest,
+    generation_prompt: bool,
     continued_final_message: bool,
     tokenizer: &dyn Tokenizer,
 ) -> bool {
     messages_reasoning_starts_in_prefill_for(
         request,
         ProviderProfile::for_model(&request.model),
+        generation_prompt,
         continued_final_message,
         tokenizer,
     )
@@ -588,18 +590,23 @@ pub fn messages_reasoning_starts_in_prefill(
 /// model's provider profile already derived (the preparation stage derives it
 /// once per request): the `thinking` block is the user's preference
 /// (`enabled`/`adaptive` on, `disabled` off, absent → the template's default),
-/// and `continued_final_message` is the rendered prompt's (a trailing
-/// assistant message with text and no tool call is continued where the
-/// template can). `output_config.effort` is the `reasoning_effort` the
-/// template renders, as a Chat request's effective effort is. The tests ask
-/// through `messages_reasoning_starts_in_prefill`, which derives the profile
-/// first.
+/// and `generation_prompt` and `continued_final_message` are the rendered
+/// prompt's (a trailing assistant message with text and no tool call is
+/// continued where the template can; one left closed gets no generation
+/// header and opens no `<think>`). `output_config.effort` is the
+/// `reasoning_effort` the template renders, as a Chat request's effective
+/// effort is. The tests ask through `messages_reasoning_starts_in_prefill`,
+/// which derives the profile first.
 pub fn messages_reasoning_starts_in_prefill_for(
     request: &openai_protocol::messages::CreateMessageRequest,
     provider: ProviderProfile,
+    generation_prompt: bool,
     continued_final_message: bool,
     tokenizer: &dyn Tokenizer,
 ) -> bool {
+    if !generation_prompt && !continued_final_message {
+        return false;
+    }
     let kwargs =
         super::message_utils::messages_thinking_kwargs(request.thinking_toggle(), tokenizer);
     reasoning_starts_in_prefill(
@@ -607,6 +614,24 @@ pub fn messages_reasoning_starts_in_prefill_for(
         request.reasoning_effort(),
         request.thinking_toggle(),
         continued_final_message,
+        tokenizer,
+        provider,
+    )
+}
+
+/// [`resolve_user_thinking`] for a Messages API request, its `thinking` block
+/// handed to the renderer as the prompt is rendered with it.
+pub fn messages_user_thinking_for(
+    request: &openai_protocol::messages::CreateMessageRequest,
+    provider: ProviderProfile,
+    tokenizer: &dyn Tokenizer,
+) -> Option<bool> {
+    let kwargs =
+        super::message_utils::messages_thinking_kwargs(request.thinking_toggle(), tokenizer);
+    resolve_user_thinking(
+        kwargs.as_ref(),
+        request.reasoning_effort(),
+        request.thinking_toggle(),
         tokenizer,
         provider,
     )
