@@ -4354,6 +4354,52 @@ mod tests {
                     "{case} took nothing from the pool"
                 );
             }
+            // Refusal order on mismatched batches where an image also fails
+            // the decoder limit matches `preprocess` for every position: the
+            // mismatched image itself (`[336x336, 6700x6700]` on passthrough),
+            // first image refused, later image refused before or after a
+            // mismatch, and two later images both refused (the earlier wins).
+            let over_passthrough = DynamicImage::ImageLuma8(GrayImage::new(6700, 6700));
+            assert_llava_wire_matches_float_tensor(
+                &passthrough,
+                &[&small_b, &over_passthrough],
+                "passthrough [336x336, 6700x6700] limit before mismatch",
+            );
+            assert_eq!(
+                MISMATCH_POOL.held(),
+                primed_cap,
+                "passthrough limit refusal took nothing from the pool"
+            );
+
+            let pad_no_resize = LlavaProcessor::new_with_pad().with_preprocessor_config(&cfg);
+            let over_a = DynamicImage::ImageRgb8(RgbImage::new(1, 6700));
+            let over_b = DynamicImage::ImageRgb8(RgbImage::new(1, 6800));
+            for (batch, case) in [
+                (
+                    vec![&over_a, &smaller],
+                    "first image refused before mismatch",
+                ),
+                (
+                    vec![&small_b, &over_a, &smaller],
+                    "later image refused before mismatch",
+                ),
+                (vec![&small_b, &over_a], "mismatched image itself refused"),
+                (
+                    vec![&small_b, &smaller, &over_a],
+                    "later image refused after mismatch",
+                ),
+                (
+                    vec![&small_b, &over_a, &over_b],
+                    "two later images refused: first wins",
+                ),
+            ] {
+                assert_llava_wire_matches_float_tensor(&pad_no_resize, &batch, case);
+                assert_eq!(
+                    MISMATCH_POOL.held(),
+                    primed_cap,
+                    "{case} took nothing from the pool"
+                );
+            }
         });
 
         // Batch byte length overflow refuses before taking any pool buffer.

@@ -2810,3 +2810,94 @@ fn a_llava_wire_is_reserved_after_its_first_image_on_each_road() {
         "the first image's cropped RGB buffer is taken before the wire: {formula:?}"
     );
 }
+
+/// A mismatched LLaVA 1.5 batch (`2048 x 2048` and `336 x 336` with resize and crop off)
+/// returns `InvalidShape` without reserving the 64 MiB (`bfloat16`/`float16`) or 128 MiB
+/// (`float32`) wire buffer on a cold pool: zero large allocations on each wire dtype. By
+/// contrast, the float path `preprocess` allocates both images' float tensors (48 MiB and
+/// 1.3 MiB) before `stack_batch` returns the same `InvalidShape`.
+#[test]
+fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
+    use common::counting_alloc::{record, recorded};
+    use llm_multimodal::vision::processors::LlavaProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = PreProcessorConfig {
+        do_resize: Some(false),
+        do_center_crop: Some(false),
+        ..Default::default()
+    };
+    let processor = LlavaProcessor::new().with_preprocessor_config(&config);
+    let huge = DynamicImage::ImageRgb8(RgbImage::new(2048, 2048));
+    let small = DynamicImage::ImageRgb8(RgbImage::new(336, 336));
+
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (float_err, float_sizes) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let recording = record();
+                let err = processor
+                    .preprocess(&[&huge, &small])
+                    .expect_err("mismatched batch is refused");
+                drop(recording);
+                let (sizes, seen) = recorded();
+                assert!(seen <= sizes.len(), "float path: {seen} large requests");
+                (err, sizes)
+            })
+            .join()
+            .expect("the float call's thread")
+    });
+    assert!(
+        matches!(float_err, TransformError::InvalidShape { .. }),
+        "float path: {float_err:?}"
+    );
+    assert!(
+        float_sizes.contains(&(3 * 2048 * 2048 * size_of::<f32>()))
+            && float_sizes.contains(&(3 * 336 * 336 * size_of::<f32>())),
+        "float path allocates both tensors before stacking: {float_sizes:?}"
+    );
+
+    for dtype in [
+        EncoderDtype::BFloat16,
+        EncoderDtype::Float16,
+        EncoderDtype::Float32,
+    ] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (wire_err, count, sizes) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let recording = record();
+                    let (result, count) = counted(|| {
+                        processor
+                            .preprocess_wire(&[&huge, &small], dtype)
+                            .expect("a float dtype is written in one pass")
+                            .expect_err("mismatched batch is refused")
+                    });
+                    drop(recording);
+                    let (sizes, seen) = recorded();
+                    assert!(seen <= sizes.len(), "{dtype}: {seen} large requests");
+                    (result, count, sizes)
+                })
+                .join()
+                .expect("the wire call's thread")
+        });
+        assert!(
+            matches!(wire_err, TransformError::InvalidShape { .. }),
+            "{dtype}: {wire_err:?}"
+        );
+        assert_eq!(wire_err.to_string(), float_err.to_string(), "{dtype}");
+        assert_eq!(
+            count.large, 0,
+            "{dtype}: mismatched batch must reserve no wire buffer: {count:?}, large {sizes:?}"
+        );
+        assert!(
+            sizes.is_empty(),
+            "{dtype}: unexpected large requests: {sizes:?}"
+        );
+    }
+}
