@@ -556,9 +556,6 @@ struct PushedFile {
     /// Minimum expected DP rank count (1 for pinned workers; declared `dp_size`
     /// or polled width for unpinned workers so partial pushes stay incomplete).
     expected_dp_ranks: usize,
-    /// Latest positive pushed `dp_rank_count` on unpinned workers, kept separate
-    /// from declared/polled floors so a width decrease can lower the floor.
-    pushed_dp_ranks: usize,
     /// The term, generation and token count times travel with each rank.
     samples: Vec<RankSample>,
     /// Hold a non-Ready worker's series until its first publication.
@@ -705,13 +702,20 @@ impl PushedFile {
                 ..WorkerLoadResponse::default()
             },
             expected_dp_ranks,
-            pushed_dp_ranks: 0,
             pusher: Arc::clone(pusher),
             next_completion: 0,
             samples: Vec::new(),
             series_held: false,
             queued: false,
         }
+    }
+
+    fn pushed_dp_ranks(&self) -> usize {
+        self.samples
+            .iter()
+            .map(|sample| sample.pushed_width)
+            .max()
+            .unwrap_or(0)
     }
 
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
@@ -734,7 +738,7 @@ impl PushedFile {
             load.loads
                 .len()
                 .max(self.expected_dp_ranks)
-                .max(self.pushed_dp_ranks),
+                .max(self.pushed_dp_ranks()),
         )
         .unwrap_or(i32::MAX);
         Some(LoadOutcome::report(Arc::new(load)))
@@ -826,6 +830,9 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
+    /// Latest positive `dp_rank_count` advertised by this rank's push on an
+    /// unpinned worker (`0` for pinned, legacy, or poll-laid rows).
+    pushed_width: usize,
 }
 
 impl RankSample {
@@ -851,6 +858,7 @@ impl RankSample {
             used: Some(at),
             total: Some(at),
             verdict_excluded: false,
+            pushed_width: 0,
         }
     }
 
@@ -1319,26 +1327,34 @@ impl<G: Generation> WorkerMonitor<G> {
                 at
             }
         };
-        if file.pusher.dp_rank().is_none() {
-            if let Some(count) = record
+        let pushed_width = if file.pusher.dp_rank().is_none() {
+            record
                 .dp_rank_count()
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|&n| n > 0)
-            {
-                file.pushed_dp_ranks = count;
+        } else {
+            None
+        };
+        if let Some(stated) = file.samples.get_mut(at) {
+            stated.date(&mut report.loads[at], (sampled_at, received_at), version);
+            if let Some(count) = pushed_width {
+                stated.pushed_width = count;
             }
         }
+        let pushed_floor = file
+            .samples
+            .iter()
+            .map(|sample| sample.pushed_width)
+            .max()
+            .unwrap_or(0);
         report.dp_rank_count = i32::try_from(
             report
                 .loads
                 .len()
                 .max(file.expected_dp_ranks)
-                .max(file.pushed_dp_ranks),
+                .max(pushed_floor),
         )
         .unwrap_or(i32::MAX);
-        if let Some(stated) = file.samples.get_mut(at) {
-            stated.date(&mut report.loads[at], (sampled_at, received_at), version);
-        }
         report.sampled_at = Some(sampled_at);
         report.timestamp.clear();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
@@ -1488,7 +1504,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let learned = match file {
                 Some(file) => file
                     .expected_dp_ranks
-                    .max(file.pushed_dp_ranks)
+                    .max(file.pushed_dp_ranks())
                     .max(file.report.loads.len()),
                 None => self
                     .polled_dp_ranks
@@ -1614,9 +1630,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let report = &mut file.report;
         let retained = report.loads.len();
         let departed = retained < on_file;
-        if !stale_version && (width.complete || departed) {
-            file.pushed_dp_ranks = 0;
-        }
         file.expected_dp_ranks = if file.pusher.dp_rank().is_some() {
             1
         } else if !stale_version && (width.complete || departed) {
@@ -1624,12 +1637,11 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             file.expected_dp_ranks.max(width.polled).max(width.declared)
         };
-        report.dp_rank_count = i32::try_from(
-            retained
-                .max(file.expected_dp_ranks)
-                .max(file.pushed_dp_ranks),
-        )
-        .unwrap_or(i32::MAX);
+        let pushed_floor = file.pushed_dp_ranks();
+        let report = &mut file.report;
+        report.dp_rank_count =
+            i32::try_from(retained.max(file.expected_dp_ranks).max(pushed_floor))
+                .unwrap_or(i32::MAX);
         if departed {
             if let Some(classic) = &self.classic {
                 classic.retain_receipts(file.pusher.url(), report);
@@ -5353,6 +5365,47 @@ mod native_loads_tests {
             ),
             (1, 1, true),
             "pinned rank worker must ignore managed dp_rank_count=2 and publish 1/1"
+        );
+        // 4 -> 2 transition with retained sibling rank 3 must keep `[0, 3]` partial
+        // (`2/4`, `!lists_every_rank()`) until rank 3 departs or is refreshed.
+        let unpinned_4to2 = reg_worker(&registry, "grpc://advertised-4to2.invalid:9000", |b| b);
+        for rank in [0, 3] {
+            monitor.apply_pushed_load(
+                &unpinned_4to2,
+                rank,
+                &crate::common_proto::EngineLoad {
+                    running_requests: 1,
+                    dp_rank_count: Some(4),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+        }
+        monitor.apply_pushed_load(
+            &unpinned_4to2,
+            0,
+            &crate::common_proto::EngineLoad {
+                running_requests: 1,
+                dp_rank_count: Some(2),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let partial_4to2 = monitor
+            .load_state
+            .snapshot()
+            .get(unpinned_4to2.url())
+            .expect("published 4->2 partial push")
+            .clone();
+        assert_eq!(
+            (
+                partial_4to2.loads.len(),
+                partial_4to2.dp_rank_count,
+                partial_4to2.lists_every_rank()
+            ),
+            (2, 4, false),
+            "retained rank 3 from width-4 must keep [0, 3] partial (2/4) after rank 0 shrinks to 2"
         );
 
         // Duplicate-only removal (no out-of-range rank) must also invalidate verification.
