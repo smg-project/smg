@@ -107,6 +107,19 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Remove string stops before a backend can turn them into stop IDs.
+    /// Explicit IDs stay on the request. MLX carries no strings.
+    pub(crate) fn take_stop_strings(&mut self) -> Vec<String> {
+        let stops = match self {
+            Self::Sglang(req) => req.sampling_params.as_mut().map(|params| &mut params.stop),
+            Self::Vllm(req) => req.sampling_params.as_mut().map(|params| &mut params.stop),
+            Self::TokenSpeed(req) => req.sampling_params.as_mut().map(|params| &mut params.stop),
+            Self::Trtllm(req) => Some(&mut req.stop),
+            Self::Mlx(_) => None,
+        };
+        stops.map(std::mem::take).unwrap_or_default()
+    }
+
     /// Get SGLang variant (panics if not SGLang)
     #[expect(
         clippy::panic,

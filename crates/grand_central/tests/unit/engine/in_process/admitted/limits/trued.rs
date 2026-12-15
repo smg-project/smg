@@ -1,9 +1,7 @@
-//! The cases of the true-up at the engine over worker lists: under a limit
-//! of tokens a request's lease tells its end, and a good end that states
-//! its counts settles the limits that charged the request. The cases of a
-//! request that an admission holds stand with the hold's
-//! (tests/unit/engine/in_process/hold/limits), and the arithmetic's with
-//! the counters' (tests/unit/engine/framework/limits).
+//! For a first attempt placed under the same spec through completion, the engine keeps the
+//! token charge under the lease. A successful end reporting both counts settles the charging
+//! limits against actual prompt and output tokens. Unused tokens return to the budget.
+//! Debt can block requests until refill.
 
 use super::*;
 use crate::{
@@ -21,14 +19,10 @@ use crate::{
     },
 };
 
-/// One limit by admission in `enforce`: sixty tokens a minute, so a token
-/// fills again in a second.
 fn sixty() -> Value {
     json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }])
 }
 
-/// A good end that states `tokens_in` tokens of its prompt and
-/// `tokens_out` of its answer.
 fn good(tokens_in: u32, tokens_out: u32) -> Outcome {
     Outcome {
         tokens_in,
@@ -37,15 +31,12 @@ fn good(tokens_in: u32, tokens_out: u32) -> Outcome {
     }
 }
 
-/// The tokens that the first limit of the admission `batch` has spent
-/// under the document `engine` runs, and how many requests its engine
-/// keeps the word of a charge for.
 fn stands(engine: &InProcess) -> (f64, usize) {
     stands_at(engine, 0)
 }
 
-/// [`stands`] under a document whose binding at `binding` names the
-/// admission `batch`.
+/// For a binding naming `batch`, return tokens spent by its first limit and the number of
+/// charge records the engine holds.
 fn stands_at(engine: &InProcess, binding: u32) -> (f64, usize) {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -54,17 +45,13 @@ fn stands_at(engine: &InProcess, binding: u32) -> (f64, usize) {
     (spent.expect("a limit by admission"), charged(admitted))
 }
 
-/// Holds that `spent` stands at `tokens`, less what the refill gave back
-/// since: these cases run on the engine's own clock, and five seconds of
-/// it give five tokens back.
+/// Allow five seconds of refill on the engine clock at one token per second.
 #[track_caller]
 fn about(spent: f64, tokens: f64) {
     let stands = (tokens - 5.0..=tokens).contains(&spent);
     assert!(stands, "{spent} tokens are spent, not about {tokens}");
 }
 
-/// One request of no tenant over `members`, of a body that its host sizes
-/// at `body_tokens` tokens.
 fn sized(members: &PublishedList, body_tokens: u32) -> PlaceRequest<'_> {
     PlaceRequest {
         body_tokens,
@@ -72,8 +59,6 @@ fn sized(members: &PublishedList, body_tokens: u32) -> PlaceRequest<'_> {
     }
 }
 
-/// What stands behind one request of forty tokens whose placement `ends`
-/// says the end of, under an engine of its own ([`stands`]).
 fn after(ends: impl FnOnce(Placement<'_>)) -> (f64, usize) {
     let engine = hosted(&limiting(stock("round_robin"), 1, sixty()));
     let list = pool(2);
@@ -83,12 +68,6 @@ fn after(ends: impl FnOnce(Placement<'_>)) -> (f64, usize) {
     stands(engine)
 }
 
-/// A good end that states its counts settles the limit: the output's
-/// tokens and the prompt's true count, less the charge. A request that
-/// took less than its charge gives the rest back, and the next request
-/// finds that room. A long answer leaves a debt, and the next request is
-/// refused until the refill has paid it. The word of a charge stands from
-/// the decision to the end, and no longer.
 #[test]
 fn a_good_end_gives_back_or_leaves_a_debt() {
     let engine = hosted(&limiting(stock("round_robin"), 1, sixty()));
@@ -100,7 +79,6 @@ fn a_good_end_gives_back_or_leaves_a_debt() {
     assert_eq!(kept, 1, "the word stands until the end");
     placed.sent(Side::Single);
     assert_eq!(stands(engine).1, 1);
-    // A prompt of ten tokens and an answer of five: 25 under the charge.
     placed.ended(Side::Single, good(10, 5));
     let (spent, kept) = stands(engine);
     about(spent, 15.0);
@@ -108,7 +86,6 @@ fn a_good_end_gives_back_or_leaves_a_debt() {
     drop(placed);
     about(stands(engine).0, 15.0);
 
-    // Forty more fit the sixty now. The answer runs to a hundred tokens.
     let mut placed = engine.place(&sized(&members, 40)).expect("room again");
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(40, 100));
@@ -135,13 +112,8 @@ fn a_good_end_gives_back_or_leaves_a_debt() {
     );
 }
 
-/// A host that keeps its placement's side tells the request's end through
-/// a handle of the request's guard, as a gateway's route does, and that
-/// end trues the limit up. No stage of the stock document takes an
-/// outcome: its limit of tokens alone asks the host for the end. So the
-/// placement owes its events, the handle is full, and the counts stated
-/// through it are the end's. The end is said once the guard and the handle
-/// are gone.
+/// Here only the token limit needs the outcome. As on a gateway route, the guard and its
+/// handle must both drop before the reported counts settle the charge.
 #[test]
 fn an_end_stated_through_the_guards_handle_trues_the_limit_up() {
     let engine = hosted(&limiting(stock("round_robin"), 1, sixty()));
@@ -156,7 +128,6 @@ fn an_end_stated_through_the_guards_handle_trues_the_limit_up() {
     let guard = placed.guard(None);
     let end = RequestEnd::of(&guard);
     assert!(!end.is_empty(), "a limit of tokens takes the end");
-    // A prompt of ten tokens and an answer of five: 25 under the charge.
     end.add_tokens(10, 5);
     end.report(200, || true);
     let (spent, kept) = stands(engine);
@@ -168,11 +139,8 @@ fn an_end_stated_through_the_guards_handle_trues_the_limit_up() {
     assert_eq!(kept, 0, "the end took the word");
 }
 
-/// The charge stands at every other end. An end that failed keeps it, and
-/// so does a good end that states neither count. A good end that states
-/// its output and no prompt takes the output, and the prompt's charge
-/// stands. A request given up ahead of its send keeps its charge, and so
-/// does one given up behind it. Each takes the word: no record is left.
+/// Failure, release before or after dispatch, or success with neither count leaves the charge
+/// but clears the record. Success with output alone adds it to the original prompt charge.
 #[test]
 fn an_end_that_is_not_good_or_states_no_count_keeps_the_charge() {
     let failed = Outcome {
@@ -193,7 +161,6 @@ fn an_end_that_is_not_good_or_states_no_count_keeps_the_charge() {
     about(spent, 40.0);
     assert_eq!(kept, 0);
     about(ended(good(0, 30)).0, 70.0);
-    // The placement leaves at the closure's end, with no send said.
     let (spent, kept) = after(|_given_up| {});
     about(spent, 40.0);
     assert_eq!(kept, 0, "a release takes the word untrued");
@@ -202,9 +169,7 @@ fn an_end_that_is_not_good_or_states_no_count_keeps_the_charge() {
     assert_eq!(kept, 0, "and so does a send that is given up");
 }
 
-/// A pair is charged once and trued up once, at its decode side's end:
-/// that side states the request's tokens. The prefill's end leaves the
-/// word where it stands, under the pair's lease.
+/// Decode reports the pair's usage, so prefill completion must leave the charge record intact.
 #[test]
 fn a_pair_is_trued_up_at_its_decodes_end() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -243,10 +208,8 @@ fn a_pair_is_trued_up_at_its_decodes_end() {
     assert_eq!(kept, 0);
 }
 
-/// A lease that an earlier document issued is not trued up: its charge
-/// stands as the request stated it. The counter crosses the pushed
-/// document by its admission's name and its limit's place, and the word
-/// of the charge went with the earlier document's engine.
+/// With the same admission name, position and key, the counter survives this push. The charge
+/// record stays with the old engine, so its lease cannot adjust the new spec's counter.
 #[test]
 fn a_lease_of_an_earlier_document_keeps_its_charge() {
     let engine = hosted(&limiting(stock("round_robin"), 1, sixty()));
@@ -261,19 +224,14 @@ fn a_lease_of_an_earlier_document_keeps_its_charge() {
     assert_eq!(kept, 0, "the next document's engine keeps no word of it");
     placed.ended(Side::Single, good(10, 5));
     about(stands(engine).0, 40.0);
-    // A request that the next document decides is trued up under it.
     let mut placed = engine.place(&sized(&members, 10)).expect("room");
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(10, 20));
     about(stands(engine).0, 70.0);
 }
 
-/// A retry charges nothing, and takes the word made again where it names
-/// a worker it tried: that attempt was placed, so it was charged. A retry
-/// that states no size settles its output alone, and the first attempt's
-/// charge stands for its prompt. A retry that names no worker follows a
-/// refusal, which charged nothing: it takes no word, and its end is not
-/// read.
+/// A retry naming a tried worker gets a new record. Without a stated size it settles only
+/// output. No tried worker signals a refusal, so the retry gets no record.
 #[test]
 fn a_retry_that_names_a_tried_worker_is_trued_up_by_the_word_made_again() {
     let engine = hosted(&limiting(stock("round_robin"), 1, sixty()));
@@ -321,11 +279,8 @@ fn a_retry_that_names_a_tried_worker_is_trued_up_by_the_word_made_again() {
     about(stands(engine).0, 70.0);
 }
 
-/// A retry that states its size is never given tokens back, under the
-/// document of its first attempt too: the engine is told nothing of that
-/// attempt but the worker it tried. Its end under its size leaves the
-/// first attempt's charge whole, and its end beyond its size takes the
-/// rest.
+/// Even under the same spec, a tried worker alone cannot prove the original charge. A sized
+/// retry with that record pays for usage above its size but gets no refund below it.
 #[test]
 fn a_retry_is_given_nothing_back_and_pays_what_it_used_beyond_its_size() {
     let engine = hosted(&limiting(stock("round_robin"), 1, sixty()));
@@ -347,16 +302,12 @@ fn a_retry_is_given_nothing_back_and_pays_what_it_used_beyond_its_size() {
         again.ended(Side::Single, end);
         stands(engine)
     };
-    // A prompt of ten tokens and an answer of five: 25 under the size.
     let (spent, kept) = retried(good(10, 5));
     about(spent, 40.0);
     assert_eq!(kept, 0, "the end took the word");
-    // A prompt of fifty tokens and an answer of ten: twenty beyond it.
     about(retried(good(50, 10)).0, 60.0);
 }
 
-/// A limit by tenant trues up its tenant's own counter: what a request
-/// gives back is room for that tenant's next one.
 #[test]
 fn a_limit_by_tenant_trues_up_its_tenants_counter() {
     let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
@@ -378,14 +329,8 @@ fn a_limit_by_tenant_trues_up_its_tenants_counter() {
     assert_eq!(limits_of(engine), [([3, 1, 0, 0, 0], 2)]);
 }
 
-/// A retry's end gives back nothing that another request of its tenant
-/// took. The table of a limit by tenant is full, so a new tenant's first
-/// attempt passes uncounted, and fails. The upkeep drops the counters that
-/// have filled again, and another request of the tenant is charged forty
-/// of the tenant's sixty tokens. The retry names the worker it tried,
-/// charges nothing, and ends at ten tokens and five. A retry's word takes
-/// alone, so it is given nothing back: the other request's forty stand,
-/// and thirty-five more do not fit.
+/// A full table lets a new tenant pass uncounted. After a sweep drops refilled counters,
+/// the tenant's new counter reflects another request.
 #[test]
 fn a_retry_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charge() {
     let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
@@ -396,8 +341,7 @@ fn a_retry_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charg
         tenant: Some("late"),
         ..sized(&members, body_tokens)
     };
-    // As many other tenants as the table counts took one token each, at
-    // the clock's zero.
+    // Each of the other tenants spends one token at clock zero.
     let full = u64::try_from(TENANTS).expect("a count that fits");
     {
         let document = engine.in_force();
@@ -437,13 +381,7 @@ fn a_retry_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charg
     assert_eq!(limits_of(engine), [([full + 1, 1, 0, 0, 1], 1)]);
 }
 
-/// A retry's end gives back nothing from a limit that began to count
-/// tokens behind its first attempt. That attempt stood under a document
-/// that limits requests alone, and failed. A push states an amount of
-/// tokens at the limit's place, and another request takes forty of its
-/// sixty. The retry names the worker it tried, charges nothing, and ends
-/// at ten tokens and five. No limit of tokens charged its request, so
-/// nothing comes back: the other request's forty stand.
+/// The first attempt spent only a request. The new token budget holds another request's charge.
 #[test]
 fn a_retry_gets_nothing_back_from_a_limit_of_tokens_that_a_push_brought() {
     let requests = json!([{ "by": "admission", "requests_per_minute": 600, "mode": "enforce" }]);
@@ -471,8 +409,7 @@ fn a_retry_gets_nothing_back_from_a_limit_of_tokens_that_a_push_brought() {
     about(stands(engine).0, 40.0);
 }
 
-/// A request that is charged and placed nowhere keeps its charge and
-/// leaves no record: no lease is issued for it, so no word would end one.
+/// An unplaced request here gets no lease to clear a charge record. The charge still stands.
 #[test]
 fn a_request_that_is_charged_and_placed_nowhere_leaves_no_record() {
     let engine = hosted(&limiting(stock("round_robin"), 1, sixty()));
@@ -488,10 +425,7 @@ fn a_request_that_is_charged_and_placed_nowhere_leaves_no_record() {
     assert_eq!(kept, 0);
 }
 
-/// A document says once, where it is applied, whether a limit of an
-/// admission that is on counts tokens. Under one that does, each request
-/// keeps the word of its charge while it is out. Under a limit of requests
-/// alone no word is kept, and the engine reads no end.
+/// Applying the spec sets `settles` for active token limits. Request limits alone need no end.
 #[test]
 fn a_document_that_states_no_limit_of_tokens_keeps_no_word() {
     let out = |limits: Value| {
@@ -511,14 +445,8 @@ fn a_document_that_states_no_limit_of_tokens_keeps_no_word() {
     assert_eq!(out(sixty()), (true, 1));
 }
 
-/// A place that one pick or one draw decides but for a limit takes no
-/// such road under a limit of tokens: the pick of a request that a limit
-/// of tokens charges takes a lease, whose end trues it up. So no charged
-/// pick and no charged draw stands, the request is made, and the word of
-/// its charge is kept behind its whole decision. The placing call still
-/// asks a place first where one pick decides every single place: the pick
-/// ahead names no charged place. Where a draw decides, it asks a decision
-/// first.
+/// With the stock rotation here, the call still tries `Place` first because one pick would
+/// otherwise suffice for every single place. The token charge requires a whole decision.
 #[test]
 fn a_place_under_a_limit_of_tokens_takes_its_whole_decision() {
     let firsts = [SingleFirst::Place, SingleFirst::Decision];
@@ -543,13 +471,7 @@ fn a_place_under_a_limit_of_tokens_takes_its_whole_decision() {
     }
 }
 
-/// Beside a place of another kind the decision's pass picks a charged
-/// place ahead of its request's making, under a limit of requests
-/// (`a_plain_request_under_a_limit_alone_is_picked_and_charged`). Under a
-/// limit of tokens it notes no such pick, beside a place whose stage takes
-/// a word on a lease too: the charge ahead of a pick keeps no word. So
-/// the request is made, the word of its charge is kept behind its whole
-/// decision, and its end trues the limit up.
+/// Charging ahead of a pick would lose the record, even if another stage takes lease events.
 #[test]
 fn a_charged_place_beside_another_is_made_and_trued_up_under_a_limit_of_tokens() {
     for document in [mixed(sixty()), heard(sixty())] {
@@ -574,12 +496,6 @@ fn a_charged_place_beside_another_is_made_and_trued_up_under_a_limit_of_tokens()
     }
 }
 
-/// No limit charges a request whose binding names no admission, so no end
-/// trues it up. Under a spec of two bindings that one pick decides, where
-/// the second names a limit of tokens, a request of the first keeps its
-/// bare place by the pick ahead, as under no limit of tokens: no request
-/// is made, no lease is issued and no word is kept. A request of the
-/// second takes its whole decision and a lease.
 #[test]
 fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_tokens() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -602,7 +518,6 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
         let own = engine.loaded().members_of(members.lent());
         own.load_limits[0].get().is_some()
     };
-    // The words the engine keeps of its requests' charges.
     let words = || {
         let admitted = in_force.spec.engine().admitted();
         charged(admitted.expect("an admission is on"))
