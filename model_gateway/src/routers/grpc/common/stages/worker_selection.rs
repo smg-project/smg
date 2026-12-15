@@ -4482,9 +4482,11 @@ impl WorkerSelectionStage {
         }
         if no_encoder {
             // An encode pool whose every capable worker is refused by its
-            // certificate is not over: no load keeps a request from it. The
-            // roles' own verdicts answer, and the encoders' says so
-            // (`placement::no_trusted_workers`).
+            // certificate is not over: no load keeps a request from it. It
+            // is answered here (`placement::no_trusted_workers`), for no
+            // side of the pair. The roles' own verdicts judge every encoder
+            // registered: one the request cannot use, idle and trusted,
+            // would have them answer that no worker is available.
             if matches!(again, Some(Err(EngineMiss::Saturated))) {
                 let mut encoders = registered_encode
                     .iter()
@@ -4493,7 +4495,12 @@ impl WorkerSelectionStage {
                 if encoders.peek().is_some()
                     && encoders.all(|worker| worker.peer_refusal().is_some())
                 {
-                    return Err(EpdSelectionFailure::Unavailable);
+                    let verdict =
+                        PlacementFailure::Refused(placement::no_trusted_workers(model_id));
+                    return Err(EpdSelectionFailure::Placement(Box::new(PairFailure {
+                        role: WorkerRole::Single,
+                        verdict,
+                    })));
                 }
             }
             if let Some(Err(miss @ EngineMiss::Saturated)) = again {

@@ -375,6 +375,53 @@ async fn an_encode_pool_refused_whole_is_not_answered_as_an_overload() {
     assert_eq!(selection_sheds(&recorder.handle().render()), None);
 }
 
+/// The same answer where an encoder the request cannot use stands beside
+/// the refused one: idle and trusted, it takes no vision input. Every
+/// encoder the request may use is refused, and the answer says so. The
+/// roles' own verdicts judge every encoder registered, and would answer
+/// for this one that no worker is available.
+#[test]
+fn an_encode_pool_whose_capable_workers_are_refused_answers_no_trusted_workers() {
+    use smg_worker::test_support::RefusedEngine;
+
+    let (stage, registry) = overload_stage(true);
+    let refused =
+        BasicWorkerBuilder::carrying(&worker_at(&registry, 9160)).engine_connection(RefusedEngine);
+    registry.register_or_replace(Arc::new(refused.build()));
+    let encoder = worker_at(&registry, 9160);
+    encoder.set_status(WorkerStatus::Ready);
+    assert!(registry.set_worker_overloaded(&encoder, true));
+    let metadata = encoder.metadata();
+    let mut spec = (*metadata.spec).clone();
+    spec.url = "grpc://127.0.0.1:9163".to_owned();
+    let blind = BasicWorkerBuilder::from_spec(spec)
+        .health_config(metadata.health_config.clone())
+        .label("supports_vision", "false");
+    registry
+        .register(Arc::new(blind.build()))
+        .expect("a second encoder");
+    worker_at(&registry, 9163).set_status(WorkerStatus::Ready);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let result = stage.select_encode_prefill_decode_workers(
+        MODEL,
+        PlacementInputs::default(),
+        &[vec![1]],
+        tests::one_image(false),
+        None,
+    );
+    let Err(EpdSelectionFailure::Placement(failure)) = result else {
+        panic!("every encoder the request may use is refused");
+    };
+    let answer = stage.pair_failure(MODEL, *failure);
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        placement::NO_TRUSTED_WORKERS_CODE
+    );
+    assert_eq!(selection_sheds(&recorder.handle().render()), None);
+}
+
 #[tokio::test]
 async fn an_encode_overload_refusal_reaches_the_client_and_counts_once() {
     use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
