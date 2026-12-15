@@ -925,7 +925,16 @@ impl<'a> PairLists<'a> {
         // The decision's room is this entry's own, which answers it as a
         // value.
         let mut decision = undecided();
-        self.decide_over(engine, sides, loads, now, request, held, &mut decision);
+        self.decide_over(
+            engine,
+            sides,
+            loads,
+            now,
+            request,
+            None,
+            held,
+            &mut decision,
+        );
         debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
         decision
     }
@@ -944,6 +953,7 @@ impl<'a> PairLists<'a> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         request: &mut Request<'_>,
+        late: Option<&Made<'_, '_>>,
         held: Option<&Target>,
         room: &mut Decision,
     ) {
@@ -953,7 +963,7 @@ impl<'a> PairLists<'a> {
         if held.is_none() {
             let (facts, lists) = (&request.facts, [sides.0, sides.1]);
             if let Some(sized) = hold::pair_inside(engine, facts, lists, None, loads, now) {
-                self.decide_sizing_over(engine, sides, loads, now, request, sized, room);
+                self.decide_sizing_over(engine, sides, loads, now, request, late, sized, room);
                 return;
             }
         }
@@ -984,7 +994,7 @@ impl<'a> PairLists<'a> {
             |_| true,
             counted,
             None,
-            false,
+            (false, late),
             NoStep,
             room,
         );
@@ -1020,6 +1030,7 @@ impl<'a> PairLists<'a> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         request: &mut Request<'_>,
+        late: Option<&Made<'_, '_>>,
         load_limits: &Arc<LoadLimits>,
         room: &mut Decision,
     ) {
@@ -1051,7 +1062,7 @@ impl<'a> PairLists<'a> {
             |_| true,
             SessionCountedUnder::default,
             None,
-            false,
+            (false, late),
             stepped,
             room,
         );
@@ -1139,7 +1150,7 @@ impl<'a> PairLists<'a> {
         sends_to: impl Fn(&Target) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
-        unread: bool,
+        (unread, late): (bool, Option<&Made<'_, '_>>),
         mut stepped: impl PairStep,
         room: &mut Decision,
     ) {
@@ -1162,7 +1173,11 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        let verdicts = engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
+        let verdicts = if late.is_some_and(Made::passed) {
+            None
+        } else {
+            engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now)
+        };
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref())
             .unread(unread);
@@ -2734,8 +2749,20 @@ pub(super) fn decide<'p>(
     let mut decision = undecided();
     let room = &mut decision;
     decide_with(
-        own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
-        NoStep, room,
+        own,
+        lists,
+        request,
+        held,
+        loads,
+        now,
+        token_key,
+        hashed,
+        sends_to,
+        counted,
+        said,
+        (false, None),
+        NoStep,
+        room,
     );
     debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
@@ -2830,7 +2857,7 @@ fn decide_with<'p, 'h>(
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
-    unread: bool,
+    (unread, late): (bool, Option<&Made<'_, '_>>),
     stepped: impl PairStep,
     room: &mut Decision,
 ) {
@@ -2850,8 +2877,20 @@ fn decide_with<'p, 'h>(
     let kind = request.facts.hash_kind;
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
-            own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
-            unread, stepped, room,
+            own,
+            sides,
+            loads,
+            now,
+            request,
+            held,
+            token_key,
+            hashed,
+            sends_to,
+            counted,
+            said,
+            (unread, late),
+            stepped,
+            room,
         );
         return;
     }
@@ -2859,8 +2898,20 @@ fn decide_with<'p, 'h>(
     // with none comes here never, since a list's word never goes down.
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
-        own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
-        stepped, room,
+        own,
+        sides,
+        loads,
+        now,
+        request,
+        held,
+        token_key,
+        hashed,
+        sends_to,
+        counted,
+        said,
+        (unread, late),
+        stepped,
+        room,
     );
 }
 
@@ -3100,8 +3151,20 @@ pub(super) fn decided<'p, 'h>(
         }
     };
     decided_beside(
-        own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        shadowed, answer,
+        own,
+        lists,
+        request,
+        None,
+        loads,
+        now,
+        token_key,
+        hashed,
+        sends_to,
+        counted,
+        lends,
+        (unread, late),
+        shadowed,
+        answer,
     );
 }
 
@@ -3248,7 +3311,7 @@ pub(super) fn decided_again<'p, 'h>(
         sends_to,
         counted,
         lends,
-        unread,
+        (unread, None),
         shadowed,
         &mut answer,
     );
@@ -3278,7 +3341,7 @@ fn decided_beside<'p, 'h>(
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
-    unread: bool,
+    (unread, late): (bool, Option<&Made<'_, '_>>),
     shadowed: bool,
     answer: &mut DecideOutcome,
 ) {
@@ -3298,8 +3361,20 @@ fn decided_beside<'p, 'h>(
     let pair = (target, lent);
     let into = &mut answer.decision;
     decide_with(
-        own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        NoStep, into,
+        own,
+        lists,
+        request,
+        pair,
+        loads,
+        now,
+        token_key,
+        hashed,
+        sends_to,
+        counted,
+        room,
+        (unread, late),
+        NoStep,
+        into,
     );
     if shadowed {
         count_sides(own, &said, held.is_some());
@@ -3378,8 +3453,20 @@ fn decided_holding<'p, 'h>(
     let first = (None, None);
     let into = &mut answer.decision;
     decide_with(
-        own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        NoStep, into,
+        own,
+        lists,
+        request,
+        first,
+        loads,
+        now,
+        token_key,
+        hashed,
+        sends_to,
+        counted,
+        room,
+        (unread, late),
+        NoStep,
+        into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -3453,8 +3540,20 @@ fn decided_sizing<'p, 'h>(
     let first = (None, None);
     let into = &mut answer.decision;
     decide_with(
-        own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        stepped, into,
+        own,
+        lists,
+        request,
+        first,
+        loads,
+        now,
+        token_key,
+        hashed,
+        sends_to,
+        counted,
+        room,
+        (unread, late),
+        stepped,
+        into,
     );
     // A decision that reached no column was declined ahead of it.
     let facts = &request.facts;
@@ -3559,8 +3658,20 @@ fn decided_settling<'p, 'h>(
     let first = (None, None);
     let into = &mut answer.decision;
     decide_with(
-        own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        NoStep, into,
+        own,
+        lists,
+        request,
+        first,
+        loads,
+        now,
+        token_key,
+        hashed,
+        sends_to,
+        counted,
+        room,
+        (unread, late),
+        NoStep,
+        into,
     );
     if shadowed {
         count_sides(own, &said, false);

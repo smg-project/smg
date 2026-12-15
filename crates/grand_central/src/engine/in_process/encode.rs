@@ -451,7 +451,16 @@ impl EncodeLists<'_> {
         let demanded = !request.constraints.demands.is_none();
         if left_to_its_pair(&request.constraints) {
             placed.clear();
-            pair.decide_over(engine, (prefill, decode), loads, now, request, None, into);
+            pair.decide_over(
+                engine,
+                (prefill, decode),
+                loads,
+                now,
+                request,
+                None,
+                None,
+                into,
+            );
             return;
         }
         // Each side reads the count of the key's requests under the name its session is
