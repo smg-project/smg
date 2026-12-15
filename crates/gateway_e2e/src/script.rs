@@ -85,6 +85,9 @@ pub struct Seen {
     /// the worker's name. The harness's own requests to a worker are left
     /// out.
     pub received: BTreeMap<String, u64>,
+    /// How many of the script's own requests each worker counted, by the
+    /// worker's name: `received` leaves these out.
+    pub own: BTreeMap<String, u64>,
     /// The gateway's metrics page once the script has ended.
     #[serde(skip)]
     pub metrics: Vec<Sample>,
@@ -124,6 +127,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         let own = own.get(worker.name.as_str()).copied().unwrap_or(0);
         seen.received
             .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
+        seen.own.insert(worker.name.clone(), own);
     }
     seen.metrics = page_beside(&mut open, client, bed).await?;
     open::end_open(&mut open).await?;

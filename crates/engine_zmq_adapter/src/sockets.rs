@@ -475,10 +475,13 @@ mod tests {
         use std::{
             os::unix::net::UnixListener,
             sync::{
-                atomic::{AtomicBool, Ordering},
+                atomic::{AtomicBool, AtomicU32, Ordering},
                 Arc,
             },
+            time::{Duration, Instant},
         };
+        const ROUNDS: u32 = 1_000;
+        const CHURN_CYCLES: u32 = 1_000;
 
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("vanishing.sock");
@@ -486,32 +489,45 @@ mod tests {
         // A thread creates and unlinks the socket as fast as it can, so the
         // helper's stat keeps finding a socket that its unlink then misses.
         let stop = Arc::new(AtomicBool::new(false));
+        let cycles = Arc::new(AtomicU32::new(0));
         let churn = std::thread::spawn({
-            let (path, stop) = (sock_path.clone(), Arc::clone(&stop));
+            let (path, stop, cycles) = (sock_path.clone(), Arc::clone(&stop), Arc::clone(&cycles));
             move || {
-                let mut cycles = 0u32;
                 while !stop.load(Ordering::Relaxed) {
                     // Only this thread creates the file, and it is unlinked
                     // (here or by the helper) before the next bind, so the
                     // bind never finds the path taken.
                     drop(UnixListener::bind(&path).expect("bind the churned socket"));
                     let _ = std::fs::remove_file(&path);
-                    cycles += 1;
+                    cycles.fetch_add(1, Ordering::Relaxed);
                 }
-                cycles
             }
         });
-        let mut verdict = Ok(());
-        for round in 0..1_000 {
-            if let Err(e) = unlink_stale_socket(&addr).await {
-                verdict = Err(format!("round {round}: {e}"));
-                break;
-            }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Yield until the thread first cycles: on a busy machine it may not have run yet.
+        while cycles.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        let churn_start = cycles.load(Ordering::Relaxed);
+        let churned = || cycles.load(Ordering::Relaxed) - churn_start;
+        let mut verdict = Ok(());
+        let mut rounds = 0;
+        while verdict.is_ok()
+            && (rounds < ROUNDS || churned() < CHURN_CYCLES)
+            && Instant::now() < deadline
+        {
+            verdict = unlink_stale_socket(&addr).await;
+            rounds += 1;
+        }
+        let churned = churned();
         stop.store(true, Ordering::Relaxed);
-        let cycles = churn.join().expect("the churn thread");
-        assert!(cycles > 0, "the churn thread never cycled the socket");
+        churn.join().expect("the churn thread");
+        assert!(churn_start > 0, "the churn thread never started");
         verdict.expect("a socket that vanishes between the stat and the unlink counts as removed");
+        assert!(
+            rounds >= ROUNDS && churned >= CHURN_CYCLES,
+            "{rounds} rounds ran beside {churned} churn cycles before the deadline"
+        );
     }
 
     #[test]

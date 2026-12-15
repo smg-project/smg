@@ -352,6 +352,10 @@ fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
 pub(crate) mod callers;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/common/place_request/refusal_statuses.rs"]
+mod refusal_statuses;
+
+#[cfg(test)]
 mod tests {
     use axum::http::{HeaderMap, HeaderValue};
     use openai_protocol::common::CachePartition;
