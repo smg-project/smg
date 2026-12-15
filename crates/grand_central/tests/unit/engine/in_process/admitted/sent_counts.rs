@@ -72,7 +72,7 @@ fn each_end_takes_its_send_from_the_load_limit_once() {
         assert_eq!(
             load_limits_of(engine),
             [(0.0, 200.0, 2)],
-            "{name}: both ended"
+            "{name}: all three ended"
         );
     }
 }
