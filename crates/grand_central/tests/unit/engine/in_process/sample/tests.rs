@@ -36,6 +36,8 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
+mod decode_again;
+
 /// The engine of `document`, as its host holds it: for the life of the
 /// process.
 fn hosted(document: &PolicySpec) -> &'static InProcess {
