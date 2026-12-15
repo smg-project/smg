@@ -610,22 +610,7 @@ pub(crate) fn preprocess_wire(
                 grid,
                 patch,
             };
-            let by_formula = match &road {
-                // An image shorter than a patch fills no patch row: its
-                // patches are gathered, as at every other side.
-                PatchRoad::Planes(formula) if size.1 >= patch => {
-                    let pad = [0, 1, 2].map(|channel| levels[channel][0]);
-                    write_patch_planes(cells, rgb, &layout, formula, pad)
-                }
-                PatchRoad::Planes(formula) | PatchRoad::Gathered(formula) => {
-                    formula.write_patches(cells, rgb, &layout)
-                }
-                PatchRoad::Tables => false,
-            };
-            if !by_formula {
-                let (cells, _) = cells.as_chunks_mut::<2>();
-                write_wire_patches(rgb, size, grid, patch, &levels, cells);
-            }
+            write_image_wire(cells, rgb, &layout, &road, &levels);
             written.set(written.get() + elements);
         },
         |wire, total_patches| {
@@ -634,6 +619,41 @@ pub(crate) fn preprocess_wire(
                 .map_err(TransformError::ShapeError)
         },
     ))
+}
+
+/// One image's patches of `layout` over `rgb` as `cells`, two bytes a cell,
+/// by `road`: the planes for an image at least a patch high on the planes
+/// road, the gathered formula otherwise, and the tables' walk over every
+/// cell wherever the road's writer says it did not write them all.
+#[inline]
+fn write_image_wire(
+    cells: &mut [u8],
+    rgb: &[u8],
+    layout: &PatchGrid,
+    road: &PatchRoad,
+    levels: &WireLevels,
+) {
+    let PatchGrid {
+        image: size,
+        grid,
+        patch,
+    } = *layout;
+    let by_formula = match road {
+        // An image shorter than a patch fills no patch row: its patches are
+        // gathered, as at every other side.
+        PatchRoad::Planes(formula) if size.1 >= patch => {
+            let pad = [0, 1, 2].map(|channel| levels[channel][0]);
+            write_patch_planes(cells, rgb, layout, formula, pad)
+        }
+        PatchRoad::Planes(formula) | PatchRoad::Gathered(formula) => {
+            formula.write_patches(cells, rgb, layout)
+        }
+        PatchRoad::Tables => false,
+    };
+    if !by_formula {
+        let (cells, _) = cells.as_chunks_mut::<2>();
+        write_wire_patches(rgb, size, grid, patch, levels, cells);
+    }
 }
 
 /// The pipeline of [`preprocess`] written once as a `float32` wire into a
@@ -1645,9 +1665,10 @@ mod tests {
     /// that holds no patch formula it writes the planes of the filled patch
     /// rows and says `false` where rows lie below them (the image's bottom
     /// edge cuts a patch row, or the grid reaches past the image), and
-    /// `true`, with the tables' words in every cell, where none do. After a
-    /// `false`, the tables' walk over the same cells gives every cell the
-    /// tables' words, as the caller's walk does.
+    /// `true`, with the tables' words in every cell, where none do. The
+    /// image's wire as a request writes it ([`write_image_wire`] on the
+    /// planes road holding that writer) has the tables' word in every cell
+    /// either way.
     #[test]
     fn the_planes_writer_says_false_where_it_cannot_gather_the_rows_below() {
         let norm = wire_norm(&params_with_patch(14));
@@ -1682,10 +1703,21 @@ mod tests {
                     by_planes != by_tables.as_flattened(),
                     "{label}: rows left as they were"
                 );
-                let (rewritten, _) = by_planes.as_chunks_mut::<2>();
-                write_wire_patches(&rgb, image, grid, patch, &levels, rewritten);
-                assert!(by_planes == by_tables.as_flattened(), "{label}: rewritten");
             }
+            // The image's wire as the request writes it, through the road
+            // that holds this writer: every cell the tables' word.
+            let road = PatchRoad::chosen(
+                WireWriter::of_table(&norm.table_f32(), EncoderDtype::BFloat16),
+                patch,
+                true,
+            );
+            assert!(matches!(road, PatchRoad::Planes(_)), "{label}");
+            let mut wire = vec![0xAAu8; 2 * cells];
+            write_image_wire(&mut wire, &rgb, &layout, &road, &levels);
+            assert!(
+                wire == by_tables.as_flattened(),
+                "{label}: the request's wire"
+            );
         }
     }
 }
