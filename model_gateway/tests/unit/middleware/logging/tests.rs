@@ -168,6 +168,13 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
         )
         .route("/worker_hold_full", get(worker_hold_full))
         .route(
+            "/relayed_preempted",
+            get(|| async {
+                let header = [(HEADER_X_SMG_PREEMPTED, "true")];
+                (StatusCode::SERVICE_UNAVAILABLE, header)
+            }),
+        )
+        .route(
             "/no_workers",
             get(|| async { service_unavailable("no_available_workers", "none") }),
         )
@@ -195,6 +202,7 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
             Some("scheduler_preempted"),
         ),
         ("/worker_hold_full", failed, true, None),
+        ("/relayed_preempted", failed, true, None),
         ("/no_workers", failed, true, None),
         ("/rate_limited", client_error, false, None),
         ("/reported", reported, true, None),

@@ -474,16 +474,16 @@ impl<B> OnRequest<B> for RequestLogger {
     }
 }
 
-/// The code of a 5xx the gateway gave for a policy decision: an admission
-/// refusal or a preemption (`X-SMG-Preempted`), never a worker's answer.
+/// The code the gateway minted for a 5xx admission refusal or preemption,
+/// never a worker's answer, whatever code or `X-SMG-Preempted` it bears.
 fn policy_refusal_code<B>(response: &Response<B>) -> Option<&str> {
     if !response.status().is_server_error()
         || response.extensions().get::<UpstreamAnswer>().is_some()
     {
         return None;
     }
-    let preempted = response.headers().contains_key(HEADER_X_SMG_PREEMPTED);
     let code = extract_error_code_from_response(response);
+    let preempted = !code.is_empty() && response.headers().contains_key(HEADER_X_SMG_PREEMPTED);
     (preempted || is_admission_refusal(code)).then_some(code)
 }
 
