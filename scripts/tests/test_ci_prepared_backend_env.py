@@ -73,7 +73,7 @@ if [ "$*" = 'pip show flashinfer-python' ]; then echo 'Version: 0.7.0'; fi
         self.write_tool("python3", self.python_wrapper())
         for name, version in {
             "vllm": "0.31.0",
-            "sglang": "0.5.21",
+            "sglang": "0.5.23",
             "tensorrt-llm": "1.3.0rc24",
             "cuda-bindings": "13.3.1",
             "typer": "0.25.0",
@@ -310,7 +310,7 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
         self.write_torch("13.0")
         self.run_script("ci_setup_python_venv.sh")
         self.run_script("ci_install_sglang.sh", SMG_BUILD_PREPARED_ENV="1")
-        self.assertIn("sglang[all]==0.5.21", self.commands())
+        self.assertIn("sglang[all]==0.5.23", self.commands())
         self.assertNotIn("--torch-backend", self.commands())
         self.assertIn("nixl==1.3.0 nixl-cu13==1.3.0", self.commands())
         self.assertIn("mooncake-transfer-engine-cuda13==0.3.14", self.commands())
