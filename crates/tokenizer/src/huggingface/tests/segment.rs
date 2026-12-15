@@ -499,12 +499,12 @@ fn grounding_tokens_of_an_assistant_turn_are_control_tokens_and_typed_ones_are_t
     assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 1);
 }
 
-/// A V4.1 tool call's parameter names and values carry the assistant's
-/// grounding tokens as control tokens, string values and the JSON text of
-/// other values alike; V4 leaves them text, and a tool result's spellings
-/// stay text.
+/// A tool call's parameter names and values keep grounding tokens as text, in
+/// string values and in the JSON text of other values alike, as DeepSeek's
+/// official API encodes them (DeepSeek-V4.1-Flash-1214's own encoder makes them
+/// control tokens). A tool result keeps them as text too.
 #[test]
-fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
+fn grounding_tokens_in_a_tool_calls_arguments_stay_text() {
     let messages = [
         json!({"role": "user", "content": "where is the cat"}),
         json!({"role": "assistant", "content": "", "tool_calls": [{
@@ -517,17 +517,24 @@ fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
         }]}),
         json!({"role": "tool", "tool_call_id": "c1", "content": "at <｜ref｜>home<｜/ref｜>"}),
     ];
-    let tok = v41_like(&ADDED);
-    let rendered = render(&tok, &messages);
-    assert!(matches!(rendered.encoding, PromptEncoding::Deferred(_)));
-    let ids = ids_of(&tok, rendered);
-    assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 3);
-    assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 3);
-
-    let tok = v4_like(&ADDED);
-    let ids = ids_of(&tok, render(&tok, &messages));
-    assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 0);
-    assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 0);
+    for tok in [v41_like(&ADDED), v4_like(&ADDED)] {
+        let rendered = render(&tok, &messages);
+        for spelled in [
+            "<｜ref｜>k<｜/ref｜>",
+            "the <｜ref｜>cat<｜/ref｜>",
+            "<｜ref｜>dog<｜/ref｜>",
+        ] {
+            assert!(
+                rendered.text.contains(spelled),
+                "{spelled}: {}",
+                rendered.text
+            );
+        }
+        assert!(matches!(rendered.encoding, PromptEncoding::Deferred(_)));
+        let ids = ids_of(&tok, rendered);
+        assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 0);
+        assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 0);
+    }
 }
 
 /// A mark a client escapes in a V4.1 tool call's JSON arguments (`\ufdd0`) becomes a
