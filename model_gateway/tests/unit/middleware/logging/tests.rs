@@ -16,14 +16,17 @@ use tracing_subscriber::Layer;
 
 use super::*;
 use crate::{
-    middleware::HttpMetricsLayer,
+    middleware::{scheduler::SchedulerError, HttpMetricsLayer},
     observability::{
         inflight_tracker::InFlightRequestTracker,
         logging::test_support::{test_subscriber, ResponseLines},
     },
-    routers::error::{
-        service_unavailable, too_many_requests, HOLD_FULL_CODE, POLICY_PREEMPTED_CODE,
-        POLICY_RATE_LIMIT_CODE,
+    routers::{
+        common::{
+            attempt_ledger::mark_upstream_answer,
+            placement::{preempted, PREEMPTED_CODE},
+        },
+        error::{service_unavailable, too_many_requests, HOLD_FULL_CODE, POLICY_RATE_LIMIT_CODE},
     },
 };
 
@@ -136,8 +139,9 @@ async fn a_reported_refusal_is_not_logged_again_at_error() {
     }
 }
 
-/// A policy refusal with a 5xx is one WARN line naming its code and leaves
-/// the span's status unset; any other 5xx is still the server's failure.
+/// A policy refusal or preemption with a 5xx is one WARN line naming its code
+/// and leaves the span's status unset; any other 5xx, a worker's own included,
+/// is still the server's failure.
 #[tokio::test]
 async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
     let reported = || async {
@@ -146,15 +150,23 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
         response.extensions_mut().insert(ReportedRefusal);
         response
     };
+    // A worker's 503 under a policy code, kept as the Decisions adapter keeps it.
+    let worker_hold_full = || async {
+        let mut response = service_unavailable(HOLD_FULL_CODE, "full");
+        mark_upstream_answer(&mut response);
+        response
+    };
     let app = Router::new()
         .route(
             "/hold_full",
             get(|| async { service_unavailable(HOLD_FULL_CODE, "full") }),
         )
+        .route("/preempted", get(|| async { preempted(None) }))
         .route(
-            "/preempted",
-            get(|| async { service_unavailable(POLICY_PREEMPTED_CODE, "put out") }),
+            "/scheduler_preempted",
+            get(|| async { SchedulerError::Preempted }),
         )
+        .route("/worker_hold_full", get(worker_hold_full))
         .route(
             "/no_workers",
             get(|| async { service_unavailable("no_available_workers", "none") }),
@@ -175,7 +187,14 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
     );
     for (path, (level, message), span_failed, code) in [
         ("/hold_full", refused, false, Some(HOLD_FULL_CODE)),
-        ("/preempted", refused, false, Some(POLICY_PREEMPTED_CODE)),
+        ("/preempted", refused, false, Some(PREEMPTED_CODE)),
+        (
+            "/scheduler_preempted",
+            refused,
+            false,
+            Some("scheduler_preempted"),
+        ),
+        ("/worker_hold_full", failed, true, None),
         ("/no_workers", failed, true, None),
         ("/rate_limited", client_error, false, None),
         ("/reported", reported, true, None),

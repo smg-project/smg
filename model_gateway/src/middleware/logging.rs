@@ -49,6 +49,7 @@ use super::{
     metrics::{matched_path_label, BodyProgress, CLIENT_CLOSED_REQUEST_STATUS},
     request_id::RequestId,
     request_start::{clock_now, RequestStarted},
+    scheduler::HEADER_X_SMG_PREEMPTED,
 };
 #[cfg(feature = "gateway-api")]
 use crate::gateway_api::listeners::ClientCertIdentity as GatewayClientCertIdentity;
@@ -58,8 +59,9 @@ use crate::{
         metrics::{method_to_static_str, Metrics},
         otel_trace::{extract_trace_context_http, inject_trace_context_http, is_otel_enabled},
     },
-    routers::error::{
-        extract_error_code_from_response, is_admission_refusal, POLICY_PREEMPTED_CODE,
+    routers::{
+        common::attempt_ledger::UpstreamAnswer,
+        error::{extract_error_code_from_response, is_admission_refusal},
     },
     server::ClientCertIdentity,
 };
@@ -472,6 +474,19 @@ impl<B> OnRequest<B> for RequestLogger {
     }
 }
 
+/// The code of a 5xx the gateway gave for a policy decision: an admission
+/// refusal or a preemption (`X-SMG-Preempted`), never a worker's answer.
+fn policy_refusal_code<B>(response: &Response<B>) -> Option<&str> {
+    if !response.status().is_server_error()
+        || response.extensions().get::<UpstreamAnswer>().is_some()
+    {
+        return None;
+    }
+    let preempted = response.headers().contains_key(HEADER_X_SMG_PREEMPTED);
+    let code = extract_error_code_from_response(response);
+    (preempted || is_admission_refusal(code)).then_some(code)
+}
+
 /// Custom on_response handler
 #[derive(Clone, Debug, Default)]
 pub struct ResponseLogger;
@@ -485,15 +500,12 @@ impl<B> OnResponse<B> for ResponseLogger {
         span.record("status_code", status_code);
         // Use microseconds as integer to avoid format! string allocation
         span.record("latency", latency.as_micros() as u64);
-        // A refusal block may give a policy refusal a 5xx; it keeps its code.
-        let policy_refusal = status
-            .is_server_error()
-            .then(|| extract_error_code_from_response(response))
-            .filter(|&code| is_admission_refusal(code) || code == POLICY_PREEMPTED_CODE);
+        let policy_refusal = policy_refusal_code(response);
         // The span's status, so the trace backend can filter by outcome: a
-        // 5xx other than a policy refusal is the server's failure (as is a
-        // body that fails later, see `StreamFailureLogger`); anything else is
-        // left unset, as the HTTP server conventions have it.
+        // 5xx is the server's failure (as is a body that fails later, see
+        // `StreamFailureLogger`); anything else is left unset, as the HTTP
+        // server conventions have it. A 5xx policy refusal is left unset too,
+        // against those conventions: a decision, not a failure.
         if status.is_server_error() && policy_refusal.is_none() {
             span.record("otel.status_code", "ERROR");
         }
