@@ -1,9 +1,8 @@
-//! The cases of a pair made with no block hashed. Under a document whose
-//! prefix rings alone read a request's block hashes, a ring its caller
-//! lends places a pair by its heads, and no stage reads a block of it. A
-//! pair each side of which states a place there is made with none hashed.
-//! A pair one side of which states no place is hashed at its making: that
-//! side's ring keys the request by its blocks.
+//! When only prefix rings read block hashes, a pair can skip hashing if the prompt length
+//! fits `u32` (token count, otherwise text bytes) and the lent ring supplies a start for
+//! each position list. The pair uses one list for equal prefix depths or a single ring side.
+//! With two lists, even a missing plain key forces hashing because the check sees only
+//! positions. A prefix stage without a lent position keys by blocks on its own ring.
 
 use super::{
     super::{lent_ring::stated_of, prompt_entry::Entry},
@@ -11,8 +10,7 @@ use super::{
     *,
 };
 
-/// The six workers of two lists of three in the order a ring names them,
-/// the two lists mixed: a prefill or a decode, by its place in its list.
+/// Interleaved ring order as (is prefill, index within that side).
 const ORDER: [(bool, usize); 6] = [
     (false, 1),
     (true, 2),
@@ -22,7 +20,6 @@ const ORDER: [(bool, usize); 6] = [
     (false, 2),
 ];
 
-/// The ring of the workers of `lists`, in [`ORDER`].
 fn ring_of(lists: &Lists) -> Lent {
     let address = |&(prefill, at): &(bool, usize)| {
         let list = if prefill {
@@ -35,24 +32,13 @@ fn ring_of(lists: &Lists) -> Lent {
     Lent(ORDER.iter().map(address).collect())
 }
 
-/// The first worker of a side that the walk of [`ring_of`] reaches from
-/// `start`, by its place in that side's list.
 fn reached(start: u64, prefill: bool) -> usize {
     let walk = ORDER.iter().cycle().skip((start % 6) as usize);
     let mut side = walk.filter(|side| side.0 == prefill);
     side.next().expect("a worker of the side").1
 }
 
-/// A pair under the prefix form on both sides, or on one beside a side
-/// that reads no ring, states one list of places for its two sides. On a
-/// ring that places its heads no stage reads a block of it, so the call
-/// makes it with none hashed, of token ids and of text. It states the size
-/// the same pair states hashed, and each side that reads the ring goes
-/// where the ring's walk reaches from the first place.
-///
-/// With no ring lent the pair is keyed by its blocks on each stage's own
-/// ring, and so it is where the lender places no head: both are hashed at
-/// their making.
+/// Skipping hashes must preserve prompt size for both text and token IDs.
 #[test]
 fn a_pair_a_lent_ring_places_on_both_sides_is_made_with_no_block_hashed() {
     let lists = Lists::of(3, 3);
@@ -105,12 +91,6 @@ fn a_pair_a_lent_ring_places_on_both_sides_is_made_with_no_block_hashed() {
     }
 }
 
-/// A pair whose two sides read the lent ring by two words is made with no
-/// block hashed where each side states a place. A routing value gives the
-/// plain ring's side the place of its own text and the prefix form's side
-/// its place as a head. A client's value places the plain ring's side
-/// beside the prompt's head. Two depths cut one prompt into a head a side.
-/// Each side goes where the ring's walk reaches from its own place.
 #[test]
 fn a_pair_of_two_ring_words_is_made_with_no_block_hashed_where_each_side_states_a_place() {
     let lists = Lists::of(3, 3);
@@ -164,16 +144,6 @@ fn a_pair_of_two_ring_words_is_made_with_no_block_hashed_where_each_side_states_
     }
 }
 
-/// A pair one side of which states no place on the lent ring is hashed at
-/// its making, as it is with no ring lent: that side's ring keys the
-/// request by its blocks, on the stage's own ring. Here the lender places a
-/// key's own text and no head, under a client's value. The plain ring's
-/// side states the value's place and the prefix form's side states none:
-/// that side goes where the same request goes with no ring lent.
-///
-/// The rule reads the two lists of places and asks no stage what it reads.
-/// So a pair with no key at all is hashed too, on a ring that places its
-/// head: the plain ring's side states nothing there.
 #[test]
 fn a_pair_one_side_of_which_states_no_place_is_hashed_at_its_making() {
     let lists = Lists::of(3, 3);
@@ -181,8 +151,7 @@ fn a_pair_one_side_of_which_states_no_place_is_hashed_at_its_making() {
     let ids: Vec<u32> = (0..300).collect();
     let client = [("x-forwarded-for", "10.0.0.1")];
     let (ringed, prefixed) = ("consistent_hashing", "prefix_hash");
-    // The pair's two profiles, the request's headers, whether the lender
-    // places heads, and which side states no place: the decode's or not.
+    // The last flags indicate head support and whether the missing position is the decode's.
     let rows: [(&str, &str, &dyn HeaderRead, bool, bool); 3] = [
         (ringed, prefixed, &client, false, true),
         (prefixed, ringed, &client, false, false),
@@ -221,8 +190,6 @@ fn a_pair_one_side_of_which_states_no_place_is_hashed_at_its_making() {
         assert!(unlent > 0, "hashed with no ring lent");
         assert_eq!((hashed, size), (unlent, unlent_size), "{prefill}, {decode}");
 
-        // The side of the prefix form that states no place keys the
-        // request on its stage's own ring, as with no ring lent.
         let went = |request: &PlaceRequest<'_>| {
             let placement = engine.place(request).expect("a placement");
             lists.places(&placement)
@@ -236,10 +203,7 @@ fn a_pair_one_side_of_which_states_no_place_is_hashed_at_its_making() {
     }
 }
 
-/// A pair that states an entry for its prompt is hashed at its making
-/// under a document whose lookup names a request's holders. The making
-/// leaves the list to that lookup for a request over one list alone: a
-/// pair's sides read the list in their columns.
+/// Both sides need hashes here. A single list can defer with this entry and a `u32` length.
 #[test]
 fn a_pair_that_states_an_entry_is_hashed_at_its_making_under_a_lookup_of_holders() {
     let engine = hosted(engine_of(&pair("cache_aware", "cache_aware")));
@@ -259,7 +223,6 @@ fn a_pair_that_states_an_entry_is_hashed_at_its_making_under_a_lookup_of_holders
     };
     let (hashed, _, _) = stated_of(engine, &request);
     assert!(hashed > 0, "a pair's sides read the list in their columns");
-    // The same prompt over one list leaves its list to the lookup.
     let alone = PlaceRequest {
         prompt,
         ..PlaceRequest::of(MODEL, WorkerLists::Single(lists.published[0].lent()))
