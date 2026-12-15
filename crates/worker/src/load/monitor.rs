@@ -710,18 +710,42 @@ impl PushedFile {
         }
     }
 
-    fn pushed_dp_ranks(&self, rows: usize) -> usize {
-        let advertised = self
-            .samples
+    /// The widest positive `dp_rank_count` a rank on file last pushed (`0`
+    /// when none has been advertised or after a confirmed complete poll).
+    fn advertised_pushed_dp_ranks(&self) -> usize {
+        self.samples
             .iter()
             .map(|sample| sample.pushed_width)
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    /// The rank count a report of `rows` rows publishes at least, from the
+    /// pushes on file: the widest positive `dp_rank_count` a rank on file
+    /// last pushed and, while any rank on file last pushed a `Some(0)`
+    /// placeholder, one more than `rows` so the report reads as partial. That
+    /// count is no width: a single-rank worker whose engine has not reported
+    /// yet publishes `1/2`.
+    fn pushed_dp_ranks(&self, rows: usize) -> usize {
+        let advertised = self.advertised_pushed_dp_ranks();
         if self.samples.iter().any(|sample| sample.pushed_placeholder) {
             advertised.max(rows.saturating_add(1))
         } else {
             advertised
         }
+    }
+
+    /// Whether any row in `load` matches a rank on file whose latest sample is
+    /// still an unready `Some(0)` placeholder.
+    fn load_contains_placeholder(&self, load: &WorkerLoadResponse) -> bool {
+        load.loads.iter().any(|row| {
+            self.report
+                .loads
+                .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
+                .ok()
+                .and_then(|i| self.samples.get(i))
+                .is_some_and(|sample| sample.pushed_placeholder)
+        })
     }
 
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
@@ -1345,12 +1369,16 @@ impl<G: Generation> WorkerMonitor<G> {
         if let Some(stated) = file.samples.get_mut(at) {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
             if file.pusher.dp_rank().is_none() {
-                if let Some(count) = record.dp_rank_count().and_then(|n| usize::try_from(n).ok()) {
-                    if count > 0 {
+                match record.dp_rank_count().and_then(|n| usize::try_from(n).ok()) {
+                    Some(count) if count > 0 => {
                         stated.pushed_width = count;
                         stated.pushed_placeholder = false;
-                    } else {
+                    }
+                    Some(0) => {
                         stated.pushed_placeholder = true;
+                    }
+                    _ => {
+                        stated.pushed_placeholder = false;
                     }
                 }
             }
@@ -1512,10 +1540,17 @@ impl<G: Generation> WorkerMonitor<G> {
             && carries_per_rank_telemetry(is_grpc, load)
         {
             let learned = match file {
-                Some(file) => file
-                    .expected_dp_ranks
-                    .max(file.pushed_dp_ranks(load.loads.len().max(file.report.loads.len())))
-                    .max(file.report.loads.len()),
+                Some(file) => {
+                    let pushed_floor = if file.load_contains_placeholder(load) {
+                        file.advertised_pushed_dp_ranks()
+                            .max(load.loads.len().saturating_add(1))
+                    } else {
+                        file.advertised_pushed_dp_ranks()
+                    };
+                    file.expected_dp_ranks
+                        .max(pushed_floor)
+                        .max(file.report.loads.len())
+                }
                 None => self
                     .polled_dp_ranks
                     .lock()
@@ -1589,8 +1624,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let width = PolledWidth::of(&file.pusher, load);
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
         let clear_pushed_width = !stale_version && width.complete;
-        let clear_pushed_placeholder =
-            clear_pushed_width || (!stale_version && load.verified_dp_rank_count().is_some());
+        let clear_pushed_placeholder = !stale_version && load.verified_dp_rank_count().is_some();
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
@@ -5452,6 +5486,30 @@ mod native_loads_tests {
             (1, 2, false),
             "placeholder-only Some(0) push must stay partial (1/2) before any positive width arrives"
         );
+        // Reconnecting that rank to a legacy servicer (`dp_rank_count: None`) must
+        // clear the superseded placeholder flag instead of sticking at `1/2`.
+        monitor.apply_pushed_load(
+            &placeholder_only,
+            1,
+            &PushedRecord::requests(1, 0),
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let legacy_after_ph = monitor
+            .load_state
+            .snapshot()
+            .get(placeholder_only.url())
+            .expect("published legacy push after placeholder")
+            .clone();
+        assert_eq!(
+            (
+                legacy_after_ph.loads.len(),
+                legacy_after_ph.dp_rank_count,
+                legacy_after_ph.lists_every_rank()
+            ),
+            (1, 1, true),
+            "legacy None push must clear a superseded Some(0) placeholder flag"
+        );
 
         // Duplicate-only removal (no out-of-range rank) must also invalidate verification.
         let mut dup_only = host_answer(2);
@@ -8874,6 +8932,54 @@ mod native_loads_tests {
             verified_zcap_out.verified_dp_rank_count(),
             Some(2),
             "verified zero-capacity [0, 1] poll remains verified after clearing placeholder"
+        );
+
+        // A flushed placeholder rank 3 retained on file (not merged into the poll)
+        // must not invalidate an outgoing verified zero-capacity `[0, 1]` poll.
+        let omitted_ph = reg_worker(&reg, "grpc://omitted-ph-verified.invalid:50051", vllm);
+        mon.apply_pushed_load(&omitted_ph, 3, &width_rec(0), t0);
+        mon.flush_pushed();
+        let mut omitted_ph_eng = vec![(Arc::clone(&omitted_ph), Some(dp_poll(2, &[0, 1], 0)))];
+        let _ = mon.reconcile_engine(&mut omitted_ph_eng, t0 + Duration::from_secs(1));
+        let omitted_ph_out = omitted_ph_eng[0].1.as_ref().unwrap();
+        assert_eq!(
+            shape(omitted_ph_out),
+            (2, 2, true),
+            "omitted flushed placeholder rank 3 must not inflate verified [0, 1] poll"
+        );
+        assert_eq!(
+            omitted_ph_out.verified_dp_rank_count(),
+            Some(2),
+            "omitted flushed placeholder rank 3 must preserve poll verification"
+        );
+
+        // A complete-by-capacity but unverified poll (e.g. Rust servicer GetLoads
+        // while rank 1 is still zero-filled) must not clear rank 1's placeholder flag.
+        let still_ph = reg_worker(&reg, "grpc://complete-unverified-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&still_ph, 0, &width_rec(2), t0);
+        mon.apply_pushed_load(&still_ph, 1, &width_rec(0), t0);
+        mon.flush_pushed();
+        let unverified_poll = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(2, &[0, 1], 1000)
+        };
+        let mut still_ph_eng = vec![(Arc::clone(&still_ph), Some(unverified_poll))];
+        let _ = mon.reconcile_engine(&mut still_ph_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(still_ph_eng[0].1.as_ref().unwrap()),
+            (2, 3, false),
+            "unverified complete poll must keep rank 1's placeholder flag"
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &still_ph,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (2, 3, false),
+            "subsequent rank 0 push must remain partial while rank 1 is still a placeholder"
         );
     }
 
