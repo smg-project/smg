@@ -886,6 +886,9 @@ jobs:
       # The docs-only shortcut (defined in the "Decide the e2e lanes" step): a
       # pull request that changes docs alone.
       docs-only: ${{ steps.lanes.outputs.docs-only }}
+      # The comment-only shortcut (the "Classify a comment-only change" step): true
+      # for a change that edits nothing but comments in Rust sources.
+      comment-only: ${{ steps.comment-only.outputs.comment-only }}
       # The version-only shortcut (the "Classify a version-only change" step): the
       # commit whose passed run stands for this change's card tier; empty otherwise.
       card-tier-from: ${{ steps.version-only.outputs.card-tier-from }}
@@ -1140,6 +1143,36 @@ jobs:
               - 'scripts/ci_cargo_audit.sh'
               - '.github/workflows/pr-test-rust.yml'
 
+      # The comment-only shortcut: a change that edits nothing but comments in Rust
+      # sources (scripts/ci_comments_only.py; a doc comment counts only in a file where
+      # no macro reads it) builds the binaries its base built. On a pull request the
+      # lanes on GPU runners (the card tier) skip. The vendor lanes run on CPU and keep
+      # what the tier table gives them, as for a docs-only change. On a push the card
+      # tier is inherited by the version-only rule alone (the next step reads this
+      # verdict): from a base whose own run outside a pull request passed; with no such
+      # run every lane runs, since this run then stands for the commits before it too.
+      # The guards are the version-only step's.
+      - name: Classify a comment-only change
+        id: comment-only
+        env:
+          FORCE_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          comment_only=false
+          if [ "$FORCE_FULL" = "true" ]; then
+            echo "the label ci:full: every lane"
+          elif [[ ! "$BASE" =~ ^[0-9a-f]{40}$ || "$BASE" =~ ^0{40}$ ]]; then
+            echo "no commit to classify against (${BASE:-none}): every lane"
+          elif ! git fetch --quiet --depth=1 origin "$BASE"; then
+            echo "cannot fetch $BASE: every lane"
+          elif verdict=$(python3 scripts/ci_comments_only.py "$BASE" HEAD); then
+            comment_only=true
+            echo "$verdict" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "$verdict"
+          fi
+          echo "comment-only=$comment_only" >> "$GITHUB_OUTPUT"
+
       # The version-only shortcut: a change that moves nothing but the release version
       # carriers (scripts/ci_version_only.py: the manifests' version lines and workspace
       # pins, the lock file's entries for the workspace crates, the Python packages'
@@ -1148,11 +1181,12 @@ jobs:
       # or dispatch run of this workflow passed, the lanes on GPU runners (the card tier)
       # are inherited from it, on a push as on a pull request, and the host rows run as
       # the tier table says. A pull request's run stands for nothing: it can pass with the
-      # card lanes skipped (the docs-only shortcut); a push, schedule, or dispatch run keeps every
-      # lane, or inherits it by this very rule one commit earlier. The commit is the pull
-      # request's base, or the tip a push replaced; a schedule, manual run, new branch, or
-      # commit with no such run keeps every lane. release.sh check reads the same
-      # classifier when it takes the parent's run for such a head.
+      # card lanes skipped (the docs-only or comment-only shortcut); a push, schedule, or
+      # dispatch run keeps every lane, or inherits it by this very rule one commit
+      # earlier. The commit is the pull request's base, or the tip a push replaced; a
+      # schedule, manual run, new branch, or commit with no such run keeps every lane.
+      # release.sh check reads the same classifier when it takes the parent's run for
+      # such a head. A comment-only push (the step above) inherits by this rule too.
       - name: Classify a version-only change
         id: version-only
         env:
@@ -1162,6 +1196,7 @@ jobs:
           # the e2e lanes" step reads for its own shortcut).
           FORCE_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          COMMENT_ONLY_PUSH: ${{ github.event_name == 'push' && steps.comment-only.outputs.comment-only == 'true' }}
         run: |
           from=""
           if [ "$FORCE_FULL" = "true" ]; then
@@ -1170,16 +1205,18 @@ jobs:
             echo "no commit to classify against (${BASE:-none}): every lane"
           elif ! git fetch --quiet --depth=1 origin "$BASE"; then
             echo "cannot fetch $BASE: every lane"
-          elif python3 scripts/ci_version_only.py "$BASE" HEAD; then
+          elif [ "$COMMENT_ONLY_PUSH" = "true" ] || python3 scripts/ci_version_only.py "$BASE" HEAD; then
             # the newest passed run of the base outside a pull request: a pull request's run can
-            # pass with the card lanes skipped, a push, schedule, or dispatch run never does
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pr-test-rust.yml/runs?head_sha=$BASE&per_page=20" \
-                    --jq '[.workflow_runs[] | select(.conclusion == "success" and .event != "pull_request")][0].html_url // empty' 2>/dev/null || true)
-            if [ -n "$run" ]; then
+            # pass with the card lanes skipped, a push, schedule, or dispatch run never does.
+            # gh prints an error reply's body, so only a read that succeeded is looked at.
+            if ! run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pr-test-rust.yml/runs?head_sha=$BASE&per_page=20" \
+                    --jq '[.workflow_runs[] | select(.conclusion == "success" and .event != "pull_request")][0].html_url // empty'); then
+              echo "cannot read the runs of $BASE: every lane"
+            elif [ -n "$run" ]; then
               from=$BASE
               echo "card tier inherited from $BASE ($run)" | tee -a "$GITHUB_STEP_SUMMARY"
             else
-              echo "version-only on $BASE, which has no passed non-PR run of this workflow: every lane"
+              echo "$BASE has no passed non-PR run of this workflow: every lane"
             fi
           fi
           echo "card-tier-from=$from" >> "$GITHUB_OUTPUT"
@@ -1209,6 +1246,7 @@ jobs:
           NON_DOCS: ${{ steps.filter.outputs.non-docs }}
           TESTS: ${{ steps.filter.outputs.tests }}
           CARD_TIER_FROM: ${{ steps.version-only.outputs.card-tier-from }}
+          COMMENT_ONLY: ${{ steps.comment-only.outputs.comment-only }}
         run: |
           python3 - <<'EOF'
           import json, os, re, sys
@@ -1221,6 +1259,9 @@ jobs:
           # The version-only shortcut (the step above): the commit whose passed run
           # stands for this change's card tier; the lanes on GPU runners skip then.
           card_tier_from = env.get("CARD_TIER_FROM", "")
+          # The comment-only shortcut (its step yields to the label too): on a pull request
+          # the lanes on GPU runners skip; a push inherits through card_tier_from alone.
+          comment_only = pull_request and env.get("COMMENT_ONLY") == "true"
 
           # Only pull requests take the docs-only shortcut; a push keeps its coverage.
           docs_only = (
@@ -1522,16 +1563,20 @@ jobs:
           print(f"{why}: lanes reached: {named(reached)}")
 
           # No lane for a docs-only change; the host rows alone for a version-only one
-          # (its card tier is inherited); otherwise the lanes of the areas the changed
-          # paths reach (the tier table decides, Symphony's crate included).
+          # (its card tier is inherited) or a comment-only pull request; otherwise the
+          # lanes of the areas the changed paths reach (the tier table decides,
+          # Symphony's crate included).
+          card_tier_skips = bool(card_tier_from) or comment_only
           skip = {
-              area: docs_only or (bool(card_tier_from) and area in CARD_AREAS) or area not in reached
+              area: docs_only or (card_tier_skips and area in CARD_AREAS) or area not in reached
               for area in AREAS
           }
           # The vendor lanes have no docs-only shortcut.
           skip["vendor"] = "vendor" not in reached
           if card_tier_from:
               print(f"card tier inherited from {card_tier_from}: the lanes on GPU runners skip")
+          elif comment_only:
+              print("comment-only: the lanes on GPU runners skip")
 
           decided = {"docs-only": docs_only}
           decided.update((f"skip-{area}", skipped) for area, skipped in skip.items())
@@ -2439,6 +2484,8 @@ jobs:
           source "$HOME/.cargo/env"
           cargo build --locked -p smg -p mock-worker -p gateway-e2e \
             --bin smg --bin mock-worker --bin gateway-e2e
+          cargo build --locked -p smg-grand-central --features controller,discovery \
+            --bin smg-grand-central
 
       # A failed cell fails the step on a pull request only: outside one the
       # release check reads this job. Every other failure fails it on every

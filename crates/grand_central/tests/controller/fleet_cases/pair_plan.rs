@@ -1,6 +1,4 @@
-//! A pair plan over the fleet: a request at either phase is answered its
-//! prefill for both sides. A handle asked over a link asks its decode again
-//! of the served controller.
+//! Prefill picks both sides of a pair. A later decode call needs the prefill's lease.
 
 use std::time::Instant;
 
@@ -18,17 +16,12 @@ use crate::{
     for_model, given_up, monitored, nth, row_of, Picked, ASKS, CASE, HELD,
 };
 
-/// The model the pair's engines serve.
 const PAIRED: &str = "fleet-paired-model";
 
-/// The requests the case holds on the decode side's engine: more than it
-/// asks pairs. A pair's decode stands in the controller's counts of sends
-/// from its issue until its worker's next report, though the pair is given
-/// up unsent. The case asks its pairs faster than an engine reports.
+/// Even if released unsent, a decode can count from issue until its worker reports or the
+/// send count expires. Keep the busy decode heavier even with all `ASKS` between reports.
 const HELD_DECODES: u32 = HELD + ASKS as u32;
 
-/// The pair's fleet: two engines prefill and two decode, each of one rank
-/// on the first wire.
 const PAIR_FLEET: [Shape; 4] = [
     Shape {
         model: PAIRED,
@@ -56,8 +49,6 @@ const PAIR_FLEET: [Shape; 4] = [
     },
 ];
 
-/// The pair plan's document, as an operator writes it: a request at either
-/// phase of a pair is decided under the plan, each side by the least load.
 const PAIR_PLAN: &str = r#"{
   "apiVersion": "smg.policy/v1",
   "profiles": {
@@ -71,8 +62,6 @@ const PAIR_PLAN: &str = r#"{
   ]
 }"#;
 
-/// The `n`th ask of the pair's run: for the pair's model, at the plan's
-/// prefill.
 fn at_prefill(n: u64) -> DecideRequest {
     let mut ask = for_model(nth("pair", n), PAIRED);
     if let Some(facts) = &mut ask.facts {
@@ -81,11 +70,8 @@ fn at_prefill(n: u64) -> DecideRequest {
     ask
 }
 
-/// Asks at a pair's prefill, and reads the pick's first target as the two
-/// rows of the fleet it names: the prefill side's, then the decode side's.
-/// The answer carries a lease a side under one id, the prefill side's
-/// first. Both are given up by that id, and have left the store's file
-/// before the next ask reads the rows.
+/// Return prefill then decode. Releasing their shared ID must clear both leases before the
+/// next request reads the rows.
 async fn paired(harness: &mut Harness, ask: DecideRequest) -> Result<(Picked, Picked), String> {
     let before = harness.leases(GATEWAY);
     let answer = harness.client().decide(ask).await;
@@ -125,14 +111,6 @@ async fn paired(harness: &mut Harness, ask: DecideRequest) -> Result<(Picked, Pi
     Ok(rows)
 }
 
-/// A pair plan answers a request that enters at its prefill once, for both
-/// sides, over a fleet of its own: two engines that prefill and two that
-/// decode. Each side's worker is the one whose engine reports no requests,
-/// and the answer's two leases are one id's.
-///
-/// Each pair is given up unsent, and its decode stays in the count of sends
-/// until its engine's next report. The decode that reports no requests is
-/// still the lighter one at every ask ([`HELD_DECODES`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engines_told() {
     let case = async {
@@ -162,8 +140,6 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
         .await
         .expect("the pair's fleet turns ready");
 
-        // One engine of each side holds requests: its own report says so,
-        // and no other row of its side reads them.
         for (_, held, count) in sides {
             harness
                 .hold(held, count as usize)
@@ -187,19 +163,14 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
         .await
         .expect("the loads follow on both sides");
 
-        // A decision is given the load monitor's snapshot, where the pools
-        // above are the store's table. The monitor polls each engine on its
-        // own clock: it has polled all four since the table read so.
+        // Check one monitor snapshot for samples from all four engines since the pool checks.
         let told = Instant::now();
         monitored(&harness, &engines, told)
             .await
             .expect("the monitor's reports follow");
 
-        // The pair plan's document is applied in the case's process. A
-        // request enters the plan at its prefill and is answered once, for
-        // both sides, and neither names the engine that holds requests.
-        // Unread, a side's loads leave its pick to a draw of two: 64 asks
-        // miss it less than once in 10^19 runs.
+        // If a side ignores load, 64 fair draws between two engines miss the busy one
+        // less than once in 10^19 runs.
         let document = serde_json::from_str(PAIR_PLAN).expect("a well-formed document");
         harness
             .apply_document(document)
@@ -224,18 +195,7 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
         .expect("the case ends inside its outer bound");
 }
 
-/// A handle its host asked over a link asks its decode again of a served
-/// controller. The request states its later decode, so the pair plan's
-/// answer comes under the prefill's lease alone and the decode stands
-/// chosen. Behind the prefill's dispatch the handle's own call is answered
-/// a decode of the fleet behind the prefill the handle holds, and that
-/// decode's dispatch books it. The two sides' ends leave no lease of the
-/// gateway on the store's file.
-///
-/// The handle asks until a call takes the decode. The dispatch rides the
-/// session's stream and the call its own, so a call can reach the
-/// controller first: it is then refused, and the decode stands chosen
-/// again.
+/// With `decode_later`, only prefill gets a lease up front. Decode dispatch books that side.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handle_over_a_link_asks_its_decode_again_of_a_served_controller() {
     use smg_grand_central::{
@@ -293,6 +253,8 @@ async fn a_handle_over_a_link_asks_its_decode_again_of_a_served_controller() {
         let first = handle.take(0).expect("a pair's first target");
         handle.dispatched(Instant::now());
 
+        // The decode call runs on its own stream and can arrive before the session's prefill
+        // dispatch. The controller then refuses the call and leaves the decode chosen for retry.
         let until = Instant::now() + ROOM;
         let taken = loop {
             let again = Box::pin(handle.asked_decode(&asked, Instant::now(), ROOM)).await;

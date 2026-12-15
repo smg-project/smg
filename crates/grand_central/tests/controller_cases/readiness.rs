@@ -271,7 +271,9 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
         // The lease reads again: the next step takes it.
         std::fs::remove_dir(&lease).expect("the directory goes");
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        assert_eq!(fence.leader_term(Instant::now()), Some(1));
+        let term = fence
+            .leader_term(Instant::now())
+            .expect("the leader's term");
         assert_eq!(health(gateway, "").await, Ok(ServingStatus::Serving));
         let leader = client
             .leader(LeaderRequest::default())
@@ -281,11 +283,12 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
         assert!(leader.is_leader);
         assert_eq!(leader.controller_id, "test-controller");
         assert_eq!(leader.address, gateway.to_string());
-        assert_eq!(leader.term, 1);
+        assert_eq!(leader.term, term);
 
         stop.send(()).expect("the serve is listening for the stop");
+        term
     };
-    let (served, ()) = tokio::join!(serve, probe);
+    let (served, term) = tokio::join!(serve, probe);
     served.expect("a clean stop");
 
     // The stop released the lease: the file names nobody, under the term.
@@ -294,5 +297,5 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
         .expect("the lease file reads")
         .expect("the lease file holds a record");
     assert!(record.is_released(), "{record:?}");
-    assert_eq!(record.term, 1);
+    assert_eq!(record.term, term);
 }

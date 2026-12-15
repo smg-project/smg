@@ -1,323 +1,23 @@
-//! `--admission held|unheld|enforced|enforced-unheld|shared|shared-unheld`:
-//! the cell's binding names an admission that is on, under `count-only` but
-//! for the two words of `enforced`. It keeps one load limit a side of the
-//! binding's plan: the side's sends, against a limit no run reaches, so
-//! its gate stands open. Under `held` the admission holds the band every
-//! request of the bench states, band 0: each request is judged against the
-//! load limits and counted, and placed at once. Under `unheld` it holds the
-//! bands under zero. Its queue states `priority: -1`, so a request
-//! pays its lists' words and one compare of its band. Under either, each
-//! request takes its whole decision and its send is counted in the load
-//! limits. Under `enforced` the admission holds band 0 under `enforce`, and
-//! the run's host says that it holds requests: each request books its part
-//! on the load limits ahead of its decision, and its send ends the booking.
-//! Under `enforced-unheld` the admission holds the bands under zero under
-//! `enforce`: a request pays what it pays under `unheld`, and the count
-//! beside that word's is what the hold costs a band it does not hold. Under
-//! `shared` the admission holds band 0 under `count-only` at a `share` of
-//! 0.5: each request books its part as under `enforced`, and its send ends
-//! the booking. Under `shared-unheld` that admission holds the bands under
-//! zero: the count beside `unheld`'s is what the share costs a band it does
-//! not hold. The count beside the same run without the switch is what a
-//! count-only admission costs the requests of its binding. A cell whose host
-//! adds no stage takes the switch. An encode request's cell takes the four
-//! words and the two of `shared`, with a load limit for its prefills and
-//! one for its decodes: under the two words of `enforced`, and under
-//! `shared`, its request books its part as its pair does. Its admission
-//! keeps a third load limit, for its encoders: that load limit reads the
-//! requests that wait at each encoder, as the reports state them, against a
-//! limit no run reaches.
+//! Compare `--admission held` with the same run without admission to measure count-only
+//! checks. Cells whose host adds no stage can use the switch. Ordinary load limits leave
+//! room for the workload, with one limit per side (see `named` for encoders).
 //!
-//! `--admission elsewhere`: the admission is `unheld`'s, and a copy of the
-//! cell's binding under another model's name states it, ahead of the
-//! cell's own binding, which names none. No request of the run is that
-//! model's. The count beside the same run without the switch is what a
-//! document that turns an admission on costs a request whose binding names
-//! none. A single request's cell takes the word, and an encode request's.
-//! An encode request's admission writes no third load limit: the document then
-//! writes no load limit of the encoders, and the cell counts what such a
-//! document pays.
+//! At priority 0, `held` checks and counts requests. `unheld` holds only lower priorities,
+//! so the check stops after reading the lists and comparing priority. Both use `count-only`,
+//! take the full decision and count sends.
 //!
-//! `--admission elsewhere-encoders`: `elsewhere`'s run, and the other
-//! model's admission keeps the third load limit too. The cell counts a request
-//! that reads no load limit of the encoders under a document that writes one.
-//! A single request's cell has no encoders: under this word its run is
-//! `elsewhere`'s own.
+//! With `enforced` the host supports holding requests and the scheduler enforces the limits.
+//! Both `enforced` and `shared` book capacity before deciding and release it on send.
+//! `shared` uses `count-only` with a fixed share of 0.5. Compare each `-unheld` variant
+//! with `unheld` to measure the cost outside the held priorities. These modes also cover
+//! pairs and encode requests.
 //!
-//! `--admission elsewhere-pair`: `elsewhere`'s run in an encode request's
-//! cell, where the other model's binding is a pair's: the copy states the
-//! plan `pd-pair`, and no encode profile. No binding of the plan `epd` then
-//! names the admission. Beside `--line uncached` the cell counts an encode
-//! request of a document that sizes its pairs alone: it pays one test for
-//! the metric.
+//! For admissions outside the request's binding, see `named` and `pooled`. For ticket timings,
+//! `stand` sets up the single-caller runs, including `--put-out 4`. See `threads` for
+//! `enforced-mix` and `enforced-queue`.
 //!
-//! `--admission beside`: `elsewhere`'s run in an encode request's cell,
-//! where the copy keeps the cell's own model and matches a tenant that no
-//! request of the run states. The model then has two bindings, and the
-//! admission holds the requests of one alone: the run's requests take the
-//! other. Beside `--line uncached` the cell counts an encode request whose
-//! own binding names no admission, beside a binding of its own model whose
-//! admission reads the metric. A cell whose sides read who holds a prompt
-//! takes no such word: a document that tells two bindings of a model apart
-//! by a fact of the request takes no such side, so none of its requests
-//! has an estimate, and each pays one test for the metric.
-//!
-//! `--admission elsewhere-asked`: `elsewhere`'s document, with the other
-//! model's own list of the run's workers asked once ahead of the run, by
-//! one request of that model ([`pooled`]). The workers then stand in the
-//! admission's pool, as the workers that two models share do, and a load
-//! limit reads each send to them: every request of the run owes its send.
-//! Under `elsewhere` no pool takes a worker of the run's list: where the
-//! document's counts of sends serve its load limits alone, no load limit
-//! reads a send over that list, and a request of the run owes none. The
-//! count beside `elsewhere`'s is what a list whose workers a pool shares
-//! pays for its send. A single request's cell takes the word.
-//!
-//! `--admission enforced-issue` and `enforced-turn` time a ticket. The
-//! admission holds band 0 under `enforce` by one load limit that judges
-//! each worker by itself, and that a single request fills on its worker:
-//! its ceiling is a request and a half over the list's workers, so the load
-//! limit is never at its ceiling and each request reads its room. A request
-//! takes a ticket only where every worker is full, and the profile picks
-//! with no look at room. So ahead of the run every worker of the list but
-//! one holds one request that is never sent, which is over its share of the
-//! load limit: its verdict is overloaded, the profile's `not-overloaded`
-//! filter passes over it, and every pick takes the worker left, the one
-//! that a turn fills and frees ([`stand`]).
-//! The run of `--put-out 4` and every run below that times one caller's
-//! ticket stand the same way. One caller asks the one call. Under `enforced-issue` a request that the run places once
-//! and never sends keeps the load limit full, and each turn is one request
-//! that takes a ticket and gives it up ([`issue`]). Under `enforced-turn`
-//! each turn fills the load limit, has two requests take tickets behind it,
-//! frees the load limit and gives the second ticket up, which wakes the
-//! order: the first ticket's turn comes, and its request is placed again
-//! with it ([`turn`]). Such a turn is a pass, two issues, a give-up and a
-//! turn taken up.
-//!
-//! `--admission enforced-stopped` times a ticket too, under the same
-//! admission. Each turn fills the load limit and has two requests take
-//! tickets behind it. It gives the second ticket up while the load limit
-//! is full, which wakes the order: the first ticket does not fit, and the
-//! order stops at it ([`stopped`]). Then it gives the first ticket up and
-//! frees the load limit. Such a turn is a pass, two issues, two give-ups
-//! and an order that stops.
-//!
-//! `--admission enforced-reach` times an order that is woken over a full
-//! reach, under the same admission. The run's first 32 tickets are never
-//! given up: they wait to the run's end, as many as one pass of an order
-//! reads. Each turn behind them is a request that takes a ticket and gives
-//! it up, as under `enforced-issue`, and the give-up wakes the order while
-//! the load limit is full ([`reach`]). No ticket fits, so an order that
-//! reads on reads the 32 that stand. The run names its order (`--order`):
-//! the order's entry holds the tickets that stand, under the longest wait
-//! a queue states, and ages a millisecond under that wait, so none of them
-//! is shed or starved. The count beside `enforced-issue` under the same
-//! order is what a full reach costs a filing and a wake.
-//!
-//! `--admission enforced-full` times a request that a full queue refuses,
-//! under the same admission. Its queue of band 0 holds eight tickets,
-//! under the longest wait a queue states, and so does the scheduler's
-//! cap. The run's first eight tickets are never given up: they fill the
-//! queue to the run's end. Each turn behind them is a request that finds
-//! the load limit full and the queue full, and is shed under the
-//! admission's name ([`full`]).
-//!
-//! `--admission enforced-mix` has many callers take the tickets of one load
-//! limit, by the clock (`--seconds`, the bench's `threads` file). The
-//! admission holds band 0 under `enforce` by one load limit that holds a
-//! request a caller, and each caller keeps one request between its turns.
-//! Every second turn of a caller ends that request first: its next is
-//! placed where no ticket waits. Every other turn asks the next while the
-//! last stands, finds the load limit full and takes a ticket. The caller
-//! then ends its last request. An end turns no ticket, so the caller wakes
-//! the order by the engine's own event: a second request takes a ticket
-//! behind its own, and the caller gives that one up. It then waits for its
-//! own ticket's turn and is placed again with it. So the run mixes requests
-//! that pass with tickets, give-ups and turns, all in one band.
-//!
-//! `--admission enforced-queue` has every request of such callers take a
-//! ticket. Its load limit holds fewer requests than the callers, or a lone
-//! caller's one (`--room`, one where the run states none), and every turn
-//! of a caller asks the next request while the last stands. Where a caller
-//! asks, the load limit is full or a ticket waits ahead of its request, so
-//! the request takes a ticket. The caller then ends its last request, wakes
-//! the order and waits for its turn, as under `enforced-mix`. So the turns
-//! pass from caller to caller: under `--room 1` one behind another, each
-//! behind the wake of the one caller whose turn came.
-//!
-//! `--bands 1`: the admission of a run that times a ticket lists one queue
-//! of its own, for band 0 alone, with a cap of 4 tickets and a longest
-//! wait of half a second: each ticket of the run reads its entry's two
-//! words and is counted under its entry. No run reaches the cap. The count
-//! beside the same run without the switch is what a band's own words cost
-//! a ticket.
-//!
-//! `--bands 2`: that entry ages too, at 400 milliseconds, under its wait.
-//! No ticket of the run waits so long, so none is starved: where an order
-//! that holds a ticket is woken, and ahead of an arrival's own booking,
-//! the entry's first ticket is asked its age and the order goes on. The
-//! count beside `--bands 1` is what an entry that ages costs such a turn.
-//!
-//! `--bands 3`: that entry says `first-fit` too (`order`). A ticket's
-//! filing then takes a look at its part, and an order that stops at its
-//! first ticket reads on through that ticket's band. The count beside
-//! `--bands 2` is what the word costs: a look a filing, and under
-//! `enforced-stopped` a pass over the one ticket that waits.
-//!
-//! `--order W`: the admission lists one queue for band 0 that says the
-//! order `W` by its word (`order`) and ages at 400 milliseconds, as
-//! every order but `fifo` asks. Under a run that times one caller's ticket
-//! the entry keeps the cap and the wait of `--bands`, so `--order
-//! first-fit` is the document of `--bands 3`. The entry of `enforced-reach`
-//! holds the tickets that stand instead, and ages a millisecond under its
-//! wait. Under `enforced-queue` the entry takes the other bands' cap and
-//! wait, which hold a ticket of every caller: the turns a second beside the
-//! same run under another order are what an order costs a queue with every
-//! caller in it. An order that the validator refuses stops the run in the
-//! validator's words.
-//!
-//! `--queues N`: the scheduler lists `N` queues, 8 at the most, the extra
-//! ones over the requests' own. Under `enforced-queue` and `enforced-mix`
-//! each turn's request states one of the `N` priorities, by its seed.
-//!
-//! `--sizes K`: the plain prompt is cut into `K` equal parts, and each
-//! request of a run of `enforced-queue` states its first part, its first
-//! two, and so on to all `K`: one of those prompts, by its turn's seed.
-//! The load limit then counts tokens (`sent.tokens`) and holds `--room` of
-//! the largest prompt, so a ticket fits by its size: a small one where a
-//! large one does not. `--tenants K`: each request of such a run states
-//! one of `K` tenants by its turn's seed. Without the two, every ticket of
-//! a queue is one prompt of no tenant, and an order that reads a ticket's
-//! size, its fit or its tenant finds them all equal: the line then says
-//! what the order costs to keep, and nothing of what it chooses.
-//!
-//! `--reserve 1`: the admission holds band 1 too, and lists a queue of
-//! its own for it that reserves a quarter of every load limit. Each request
-//! of the run, of band 0, reads its band's level and is judged under three
-//! quarters of each load limit's ceiling, which no run reaches. A run that
-//! times a ticket keeps the load limit that one request fills: its band's
-//! part of that ceiling is a request and an eighth. The count beside the
-//! same run without the switch is what an entry's reserve costs a request
-//! of a band under it. An admission that holds the requests' band takes
-//! the switch.
-//!
-//! `--reserve 2`: the admission lists that queue for band -1, under the
-//! requests' own. Each request of the run reads its band's level, with no
-//! reserve over it, and is judged under each load limit's whole ceiling.
-//! The count beside the same run without the switch is what the entry
-//! costs a request of a band above every reserve.
-//!
-//! `--line tokens|uncached`: each load limit of the run's admission reads
-//! another metric of its side's sends than their number. Under `tokens` it
-//! reads the sends' prompt tokens, each send whole. Under `uncached` it
-//! reads the tokens left to prefill (`sent.uncached_tokens`): a send counts
-//! at its prompt less what its worker holds, and a held request is sized by
-//! its estimate of that, where its decision is handed its named rows. The
-//! count beside the same run under `tokens` is what that metric costs a
-//! request of its load limits. Every cell takes `uncached`: a pair is sized
-//! by its prefills' column, and so is an encode request, and their decodes
-//! read whole tokens. A pair or an encode request whose prefill profile
-//! reads no holder is sized whole, ahead of its decision. A run that times a
-//! ticket keeps its load limit of requests.
-//!
-//! `--window 1`: each load limit of the run's admission takes
-//! `limit: load.max_running`, and each worker's label states a window no
-//! run reaches ([`WINDOW`]). The count beside the same run without it is
-//! what the limit's form costs. A single request's cell that times no ticket
-//! takes it, with the load limit of requests and no `--labels`.
-//!
-//! `--limit admission|tenant|no-tenant`: the cell's admission states one
-//! limit, of requests and of tokens. Each request takes its whole decision
-//! and is charged at it: in the admission's one counter, in its tenant's
-//! among the 1,024 the requests of the placing call take turns among, or in
-//! none where the limit counts by tenant and the requests state none. No
-//! request states a size of its body, so each is charged one request and no
-//! token. The limit states tokens, so each request takes a lease, and a
-//! limit that charged it trues it up at its end by the 1,024 tokens that
-//! end states: the word of the charge is kept from the decision to the end.
-//! Each amount is 4,000,000,000 a minute. No run reaches the requests', and
-//! a run reaches the tokens' behind 3,906,250 requests in one minute, far
-//! past a counted run. With no `--admission` the admission states the rate
-//! limit and no load limit, and holds no request. The count beside the same
-//! run without the switch is what a count-only limit costs the requests of
-//! its binding. The admission stands at the cell's own binding, behind the
-//! other models' where the run states some: under `--other-models 1
-//! --labels N --labels-at 0` the other model's binding lists a label, so
-//! the document mixes the cell's charged place with a place of another
-//! kind.
-//!
-//! `--limit-tokens 0`: each limit states its requests alone. No request
-//! takes a lease for a limit and none is trued up. With no `--admission`
-//! the placing call then charges a request of a cell that one pick
-//! decides and picks its place, and one of a cell that a draw of two rows
-//! decides and draws it: every other request takes its whole decision and
-//! is charged ahead of it. So the count beside the same run without the
-//! switch is what a limit of tokens adds: the whole decision where a pick
-//! or a draw decided, the lease, the word of the charge, and the end that
-//! takes it.
-//!
-//! `--limit-kinds 1`: each limit states a budget for the output's tokens,
-//! the uncached input's, the cached input's and the whole input's too. Its
-//! counters keep six numbers, and each end corrects the four kinds. The count beside the
-//! same run without the switch is what a limit by kind costs a request.
-//! A request that states no size of its body takes no estimate of a
-//! cached part under such a limit. The turns of the `cache_aware_body`
-//! cell state theirs: each is charged inside its decision, by the part of
-//! its prompt that its deepest holder holds.
-//!
-//! `--limit-elsewhere 1`: a copy of the cell's binding under another
-//! model's name states the limit's admission, ahead of the cell's own
-//! binding, which names none. No request of the run is that model's, so no
-//! limit charges one. The count beside the same run with no `--limit` is
-//! what a document that states a limit costs a request whose binding names
-//! no admission. With `--admission` the cell's own binding names the
-//! admission of the load limits, which states no rate limit, and the rate
-//! limit stands in an admission of its own at the copy. The count beside
-//! the same run under `--limit-tokens 0` is what a limit of tokens costs a
-//! request under an admission that states none.
-//!
-//! `--limit both`: the admission states two such limits, one by admission
-//! and one by tenant, and each request states a tenant.
-//!
-//! `--limit-mode enforce|refused`: each limit is written in `enforce`.
-//! Under `enforce` the amounts are the same, so every request passes
-//! while the budget of tokens lasts: it
-//! is looked at in each limit, under their locks held together, and
-//! charged. The count beside the same run without the switch is what the
-//! mode costs a request that passes. Under `refused` a limit holds one
-//! request a minute: every request behind a budget's first is shed under
-//! the limits' name. The count beside the run under `enforce` sets a
-//! refused request against a passed one.
-//!
-//! `--hosts N`: the run's host says that it states the count of hosts,
-//! states `N` to each engine ahead of the run, and runs one upkeep behind
-//! the word ([`counted`]). Each admission of the run leaves `share` out,
-//! which reads `auto`: the run's requests read a part of 1 over `N`. A
-//! run without the switch states no count: its host is one host alone, and
-//! each admission that leaves `share` out is built at the whole. Beside
-//! `--admission held` the
-//! hold stays in `count-only`, and its requests book their part as under
-//! `shared`: at `--hosts 1` the count beside the same run without the
-//! switch is what a host that states its count pays beside one that stands
-//! alone. Beside `--limit` each limit reads its budget in force,
-//! and the count beside the same run without the switch is that read. A
-//! run that names an admission or a limit takes the switch, and no run of
-//! the two words of `shared`: their admission writes a number.
-//!
-//! `--refusal-block lent|written`: each request of the run lends the cell
-//! that the engine writes a refusal's block in
-//! (`PlaceRequest::refusal_block_kept`), and its turn reads the block, as
-//! a host that answers by one does. Under `lent` the run's document
-//! writes no block: a refusal hands the place's own answer, made where
-//! the document was applied. Under `written` each place of the run's
-//! admission that refuses writes a block of a status and two headers: the
-//! rate limits, and the scheduler. Under `--limit-mode refused`, the limit
-//! must apply to the request's binding and budget. A `no-tenant` limit
-//! passes every request. The switch also applies to `enforced-issue`,
-//! whose held request reads the scheduler's block with its ticket, and a
-//! run of `enforced-full`. The count beside the same run without the
-//! switch is what the hand-over costs a refusal, and the line's
-//! allocations a decision say that it allocates nothing.
+//! `--limit` alone adds rate limiting without holding requests. Compare with `--limit-tokens 0`
+//! to isolate token accounting. `counted` explains how `--hosts` affects automatic shares.
 
 use std::{
     borrow::Cow,
@@ -344,13 +44,10 @@ use smg_worker::identity::basic::Worker;
 
 use super::{place, Host, Run, Shadowed, MODEL};
 
-/// What a run under `--admission` times of a ticket: nothing, its issue
-/// (`enforced-issue`), its turn (`enforced-turn`), an order that stops
-/// at it (`enforced-stopped`), an order that is woken over a full reach
-/// (`enforced-reach`), a full queue's refusal (`enforced-full`), or the
-/// tickets that many callers take of one load limit: some of their
-/// requests (`enforced-mix`) or every one (`enforced-queue`), by the
-/// bench's `threads` file.
+/// In the clock runs `Mix` and `Queue`, callers keep a request between turns. `Mix` ends
+/// it first on alternate turns. `Queue` always asks first to keep tickets waiting. Ending a
+/// request alone does not wake the order, so callers use a second request and give up its
+/// ticket if issued (see `threads`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ticketed {
     No,
@@ -363,9 +60,8 @@ pub(super) enum Ticketed {
     Queue,
 }
 
-/// What a run's requests do with a refusal's block (`--refusal-block`):
-/// nothing, lend the cell that the engine writes it in, or lend it under
-/// a document whose places that refuse each write a block.
+/// Both modes lend storage. `lent` returns the default built at spec application, `written`
+/// an explicit block. Compare allocations per decision to check for an allocation-free handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Block {
     No,
@@ -374,7 +70,6 @@ pub(super) enum Block {
 }
 
 impl Block {
-    /// What the word `value` of `--refusal-block` asks.
     pub(super) fn named(value: &str) -> Self {
         match value {
             "lent" => Self::Lent,
@@ -383,9 +78,6 @@ impl Block {
         }
     }
 
-    /// The block that a place of a run under `written` writes, as a
-    /// document's JSON with its comma: a status and two headers. Nothing
-    /// under any other word.
     const fn words(self) -> &'static str {
         match self {
             Self::Written => {
@@ -397,13 +89,11 @@ impl Block {
 }
 
 impl Ticketed {
-    /// Whether many callers take the tickets, by the clock.
     pub(super) fn by_many(self) -> bool {
         matches!(self, Self::Mix | Self::Queue)
     }
 }
 
-/// What the word `value` of `--admission` times of a ticket.
 pub(super) fn ticketed(value: &str) -> Ticketed {
     match value {
         "enforced-issue" => Ticketed::Issue,
@@ -417,26 +107,20 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
     }
 }
 
-/// The requests that the load limit of a run of `enforced-queue` holds:
-/// what the run states (`--room`), or one.
+/// `--room` defaults to one request, or one largest prompt with `--sizes`.
 pub(super) fn room(run: &Run) -> usize {
     run.room.max(1)
 }
 
-/// The tickets that stand to the end of a run of `enforced-reach`: as many
-/// as one pass of an order reads.
+/// Keep one full pass of the order waiting throughout `enforced-reach`.
 const STANDING: usize = 32;
 
-/// The tickets that the queue of a run of `enforced-full` holds, and the
-/// scheduler's cap there: they stand to the run's end.
+/// In `enforced-full` the standing tickets fill both the queue and the scheduler.
 const FULL: usize = 8;
 
 /// The longest wait a queue states, in milliseconds: an hour less one.
 const LONGEST_MS: u32 = 3_599_999;
 
-/// The tickets that stand to the run's end: [`STANDING`] under
-/// `enforced-reach`, and none under any other word. Those of
-/// `enforced-full` are the queue's whole size, not tickets beside it.
 fn standing(run: &Run) -> usize {
     if run.ticketed == Ticketed::Reach {
         STANDING
@@ -445,16 +129,11 @@ fn standing(run: &Run) -> usize {
     }
 }
 
-/// When timing one ticket, a second caller would find the one-request
-/// limit full. The order needs the requests' band to have a single entry.
-/// In `enforced-reach` that entry holds the tickets that stay queued.
-///
-/// The clock runs differ. `enforced-mix` holds one request per caller.
-/// `enforced-queue` holds fewer, or one for a lone caller. With room
-/// for every caller the queue could empty. Neither handles refusals
-/// and only the queue states tenants. With varied sizes the room counts
-/// the largest prompt, while a caller holds the mean one. Reserving part
-/// of one place for another band could exclude the largest prompt.
+/// A second caller would find the single-caller limit full. A named order needs one entry
+/// for the requests' priority, large enough for the standing tickets in `enforced-reach`.
+/// `Mix` allows one request per caller. With that much room `Queue` could empty, except
+/// that a lone caller needs one slot. Neither loop handles refusals. Only `Queue` varies
+/// ticket tenants. A reserve could exclude the largest prompt when there is room for one.
 pub(super) fn fits(run: &Run) {
     let single = run.cell.single_request() && run.entry == "place";
     let fits = match run.ticketed {
@@ -536,8 +215,7 @@ pub(super) fn fits(run: &Run) {
         run.sizes as usize <= place::PROMPT.len(),
         "--sizes: no more sizes than the plain prompt has tokens"
     );
-    // The room counts the largest prompt, and a caller holds the mean one:
-    // half the smallest and the largest together.
+    // Compare room in largest prompts with demand at the mean of the two extreme sizes.
     let sizes = run.sizes as usize;
     assert!(
         sizes == 0 || 2 * sizes * room(run) < run.callers.max(2) * (sizes + 1),
@@ -594,24 +272,22 @@ pub(super) fn met(run: &Run) {
     );
 }
 
-/// The window each worker's label states under `--window 1`: the widest a
-/// label states.
+/// `--window 1` uses the widest label value so the run stays below `load.max_running`.
 pub(super) const WINDOW: (&str, &str) = ("max_running_requests", "65535");
 
-/// The metric that each load limit of a run's admission reads of its side's
-/// sends.
+/// `--line` counts requests by default. `tokens` counts the full prompt per send. Compare
+/// with `uncached` to measure counting only tokens the worker lacks. A held request uses its
+/// estimate when given named rows. For `uncached`, pairs and encode requests use the prefill
+/// column. Without a prefill holder lookup they are sized whole before deciding. Decodes
+/// count the full prompt.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Term {
-    /// `sent.requests`: one a send.
     Requests,
-    /// `sent.tokens`: a send's whole prompt.
     Tokens,
-    /// `sent.uncached_tokens`: a send's prompt left to prefill.
     Uncached,
 }
 
 impl Term {
-    /// The metric `value` names.
     pub(super) fn named(value: &str) -> Self {
         match value {
             "requests" => Self::Requests,
@@ -621,7 +297,6 @@ impl Term {
         }
     }
 
-    /// The metric's name as a load limit writes it.
     const fn word(self) -> &'static str {
         match self {
             Self::Requests => "sent.requests",
@@ -631,8 +306,7 @@ impl Term {
     }
 }
 
-/// The metric of the run's load limits: what the run states (`--line`), and
-/// under `--sizes` the tokens, by which a ticket fits or does not.
+/// With `--sizes` a small ticket may fit where a large one cannot.
 const fn line(run: &Run) -> Term {
     if run.sizes == 0 {
         run.line
@@ -641,35 +315,34 @@ const fn line(run: &Run) -> Term {
     }
 }
 
-/// The limit a run's admission states: whose budget it is, and whether
-/// the run's requests state a tenant.
+/// `--limit` sets an admission budget, a tenant budget or both. `Tenant` and `Both` supply a
+/// tenant. `NoTenant` exercises a tenant limit without a tenant or charge.
+/// Token limits use a full decision and a lease. Without a body size, an applicable charge
+/// starts at one request and zero tokens, with no cached estimate for `--limit-kinds 1`.
+/// Keep the charge until settlement at lease end.
+/// Request-only limits need no lease or correction of their own. Without `--admission`,
+/// a passing request can still use a single pick or two-row draw where applicable. Other
+/// passing requests in that case take the full decision after charging.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Limit {
-    /// One budget for every request of the binding.
     Admission,
-    /// One budget a tenant, over requests that each state one.
     Tenant,
-    /// One budget a tenant, over requests that state none.
     NoTenant,
-    /// Two limits: one budget for every request of the binding, and one a
-    /// tenant, over requests that each state one.
     Both,
 }
 
-/// The mode a run's admission writes each limit in.
+/// `--limit-mode` defaults to counting without refusal. Enforcement checks applicable limits
+/// with their locks held together and charges passing requests.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
-    /// `count-only`: a limit counts, and refuses no request.
     Counted,
-    /// `enforce`, in amounts no counted run reaches: every request passes.
+    /// Requests pass while the budgets last. A counted run stays within them.
     Enforced,
-    /// `enforce`, with one request a minute: every request behind a
-    /// budget's first is refused.
+    /// One request per minute per budget. Later requests are refused until it refills.
     Refused,
 }
 
 impl Mode {
-    /// The mode `value` names.
     pub(super) fn named(value: &str) -> Self {
         match value {
             "count-only" => Self::Counted,
@@ -679,7 +352,6 @@ impl Mode {
         }
     }
 
-    /// The mode, as a document writes it.
     const fn word(self) -> &'static str {
         match self {
             Self::Counted => "count-only",
@@ -689,7 +361,6 @@ impl Mode {
 }
 
 impl Limit {
-    /// The limit `value` names.
     pub(super) fn named(value: &str) -> Self {
         match value {
             "admission" => Self::Admission,
@@ -700,8 +371,6 @@ impl Limit {
         }
     }
 
-    /// The key of each limit the run's admission states, as a document
-    /// writes it.
     const fn keys(self) -> &'static [&'static str] {
         match self {
             Self::Admission => &["admission"],
@@ -711,8 +380,7 @@ impl Limit {
     }
 }
 
-/// The four kinds' budgets as a limit writes them under `--limit-kinds
-/// 1`: of the amount of the limit's tokens, which no counted run reaches.
+/// The four extra budgets match the token budget and are corrected at lease end.
 const KINDS: &str = concat!(
     r#""output_tokens_per_minute":4000000000,"#,
     r#""uncached_tokens_per_minute":4000000000,"#,
@@ -720,8 +388,6 @@ const KINDS: &str = concat!(
     r#""input_tokens_per_minute":4000000000,"#,
 );
 
-/// Whether the run's requests each state a tenant: under `--limit tenant`
-/// and `--limit both`.
 pub(super) fn states_tenants(run: &Run) -> bool {
     matches!(run.limit, Some(Limit::Tenant | Limit::Both))
 }
@@ -745,15 +411,14 @@ pub(super) fn refuses_before_pick(run: &Run) -> bool {
     refuses(run) && own_rate_limit(run).is_some_and(|limit| limit != Limit::NoTenant)
 }
 
-/// The scheduler's queues of a run, from the lowest, each by its priority and
-/// as written, and the cap over them where one is written: the one place a
-/// queue's priority is chosen ([`priorities`]).
+/// Keep queues in ascending order for `priorities`, with one queue per gap.
+/// `--bands 1` measures per-priority accounting below the cap. `--bands 2` checks the first
+/// waiting ticket's age on wake and before booking without triggering starvation.
+/// `--bands 3` adds a size check on filing and a first-fit scan within the priority
+/// when the first ticket cannot fit.
 fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
-    // The most tickets that wait at once: eight, or where many callers
-    // take them two a caller where that is more, so no ticket of the
-    // run is shed. The tickets that stand under `enforced-reach` wait
-    // beside those eight. Under `enforced-full` the eight are the
-    // tickets that stand, and the next one is shed.
+    // `Mix` and `Queue` need space for two tickets per caller to allow for wakes.
+    // `Reach` needs extra space for standing tickets. Only `Full` fills the queue on purpose.
     let waiting = if run.ticketed.by_many() {
         (2 * run.callers).max(8)
     } else if run.ticketed == Ticketed::Full {
@@ -761,30 +426,18 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
     } else {
         8 + standing(run)
     };
-    // The highest band that the scheduler holds: the band of the run's
-    // requests, zero. Under `--reserve 1` it holds the band over the
-    // requests' too: a queue reserves room there. A run whose requests
-    // are not held holds the bands under theirs.
     let most = if held {
         i32::from(run.reserve == 1)
     } else {
         -1
     };
-    // A queue of its own for the band of the run's requests, inside
-    // the cap and under the wait that the other bands' queues state
-    // below. Where it ages, its threshold stands under its own wait. A
-    // queue that says `first-fit` ages too, as the validator asks. And
-    // one for the band over it, which reserves a quarter of every load
-    // limit: the requests' band reads the rest. Or that one for the
-    // band under it: the requests' band reads the whole.
+    // `--reserve 1` leaves priority 0 three quarters of each ceiling (1.125 requests for a
+    // single-caller ticket run). `--reserve 2` reserves below priority 0, so priority 0
+    // still reads the full ceiling.
     let mut own: Vec<(i32, String)> = Vec::new();
-    // The queue of a run that names its order. It ages, as every order
-    // but `fifo` asks. One caller's keeps the cap and the wait of
-    // `--bands`. The queue of `enforced-queue` takes the cap and the
-    // wait of the other bands, which hold a ticket of every caller. The
-    // queue of `enforced-reach` holds the tickets that stand, under the
-    // longest wait a queue states, and ages a millisecond under it: no
-    // ticket that stands is shed or starved while the run lasts.
+    // Non-FIFO orders require aging below the timeout. Keep both thresholds beyond the
+    // run for `Reach` so standing tickets neither expire nor starve. For single-caller
+    // ticket benchmarks that allow both options, `--order first-fit` matches `--bands 3`.
     if let Some(order) = &run.order {
         let stands = run.ticketed == Ticketed::Reach;
         let sized = if stands {
@@ -808,9 +461,7 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
         };
         own.push((0, words.to_owned()));
     }
-    // The queue of `enforced-full`: the band of the run's requests, at
-    // the size of the tickets that stand and under the longest wait a
-    // queue states, so none of them ends while the run lasts.
+    // The queue must stay full through the timed turns.
     if run.ticketed == Ticketed::Full {
         own.push((0, format!(r#""size":{FULL},"timeout_ms":{LONGEST_MS}"#)));
     }
@@ -820,23 +471,15 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
         2 => own.push((-1, reserving)),
         _ => {}
     }
-    // Under `--put-out` the queue of the requests' band says
-    // `can_preempt`: the bench's `waited` file writes it. Each queue
-    // under it then lets its requests be put out (`preemptible`): the
-    // validator takes the right over such a queue alone.
+    // The validator requires a preemptible lower queue for `can_preempt`.
     let right = super::waited::queue(run, waiting);
     let puts_out = right.is_some();
     own.extend(right.map(|words| (0, words)));
-    // Under `--queues` every queue holds the run's tickets and ages.
     let spread = format!(r#""size":{waiting},"timeout_ms":1000,"starvation_threshold_ms":400"#);
     if run.queues != 0 && run.ticketed.by_many() && own.is_empty() {
         own.push((0, spread.clone()));
     }
     own.sort_by_key(|(band, _)| *band);
-    // The scheduler's queues, from the lowest band: each band that has
-    // a queue of its own, and one queue a stretch of the held bands
-    // between them, with the cap and the wait of every band that no
-    // queue of its own names.
     let stretch = |last: i32| {
         let reach = if puts_out && last < 0 {
             r#","preemptible":"before_first_byte""#
@@ -861,7 +504,6 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
     if least.is_none_or(|least| least <= most) {
         queues.push((most, stretch(most)));
     }
-    // `--queues N`: the extra queues, a cap of one ticket each.
     assert!(
         run.queues == 0 || queues.len() <= run.queues,
         "--queues: no fewer than the queues that the run's other words write"
@@ -877,8 +519,7 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
     for priority in (most + 1..).take(over) {
         queues.push((priority, format!(r#"{{"priority":{priority},{more}}}"#)));
     }
-    // The cap over all queues is written where the scheduler lists
-    // more than one queue: one queue alone is its own cap.
+    // A single default queue supplies its own cap.
     let cap = if own.is_empty() && over == 0 {
         String::new()
     } else {
@@ -887,8 +528,7 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
     (queues, cap)
 }
 
-/// The priorities the requests of a run of `--queues` state among: its
-/// queues' own. None without the switch, where every request states 0.
+/// `Mix` and `Queue` default to priority 0. With `--queues` the seed selects one of up to eight.
 pub(super) fn priorities(run: &Run) -> &'static [i32] {
     if run.queues == 0 {
         return &[];
@@ -901,42 +541,34 @@ pub(super) fn priorities(run: &Run) -> &'static [i32] {
         .leak()
 }
 
-/// Writes the run's admission into `document` and names it at the cell's
-/// own binding (`--other-models`): nothing where the run asks for none. Under
-/// `elsewhere` a copy of that binding under another model's name states
-/// it, ahead of the cell's own. Under `--limit-elsewhere 1` that copy
-/// states an admission of the rate limits alone, and the cell's own binding
-/// keeps the admission of the load limits where the run asks for one.
+/// `elsewhere` puts the unheld admission on an earlier copy of the binding for another
+/// model. Timed requests use the original binding with no admission. See `pooled` for the
+/// shared-worker case. `elsewhere-encoders` adds an unused encoder limit for encode cells
+/// and behaves like `elsewhere` for single requests.
+/// Without an `elsewhere` or `beside` admission, `--limit-elsewhere 1` puts rate limits in a
+/// separate admission on another model. Local load limits still apply. Compare request-only
+/// and token limits there to isolate the cost of a token limit outside the timed binding.
 pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.admission.is_none() && run.limit.is_none() {
         assert_eq!(run.hosts, 0, "--hosts: beside --admission or --limit");
         return;
     }
-    // The cell's own binding stands behind the other models' and the one a
-    // shadow of another model put ahead of it.
+    // Other models and any other-model shadow precede the cell's own binding.
     let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
     let binding = &document.bindings[own];
     let mut written = Vec::new();
-    // Whether a load limit reads the encoders' reports: under the plan `epd`.
     let mut gated = false;
     if let Some(held) = run.admission {
-        // One load limit for a single request's role or one for each of a
-        // pair's roles. A binding of the plan `epd` adds one for its
-        // encoders, which reads what they report: no count takes an
-        // encoder's send.
+        // Encoder sends are not counted. An encoder limit reads reported queue depth instead.
         let plan = binding.plan.unwrap_or_default();
         let pools: &[&str] = if plan == PlanName::Single {
             &["single"]
         } else {
             &["prefill", "decode"]
         };
-        // A run that times a ticket keeps a load limit that one request fills:
-        // its ceiling, over the list's workers, is a request and a half.
-        // Under `enforced-mix` it holds one request a caller, and a half,
-        // and under `enforced-queue` the run's room, and a half. Under
-        // `--sizes` that room is in tokens: as many of the largest prompt,
-        // and half a token.
-        // Any other run's load limit no run reaches, in requests or in tokens.
+        // Ticket runs add half a request across the list to keep occupancy below the ceiling
+        // when checking room. With `--sizes` the unit is tokens, so allow `room` largest
+        // prompts plus half a token. Non-ticket runs use load limits beyond the workload.
         let capacity = match run.ticketed {
             _ if run.window => r#""load.max_running""#.to_owned(),
             Ticketed::No if run.line != Term::Requests => "1e12".to_owned(),
@@ -959,9 +591,6 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             format!(r#""{pool}":[{{"limit":{capacity},"metrics":[{{"name":"{term}"}}]}}]"#)
         };
         let mut load_limits: Vec<_> = pools.iter().map(load_limit).collect();
-        // Under `elsewhere` no request of the run is the admission's: its
-        // document writes no load limit of the encoders, but for the word that
-        // asks for one.
         let load_limited = !run.elsewhere || run.elsewhere_encoders;
         gated = plan == PlanName::Epd && load_limited;
         if gated {
@@ -977,7 +606,6 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         } else {
             ""
         };
-        // The scheduler's block, under `--refusal-block written`.
         let block = run.block.words();
         written.push(format!(
             r#""load_limits":{{{}}},
@@ -986,13 +614,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             queues.into_iter().map(|(_, queue)| queue).collect::<Vec<_>>().join(",")
         ));
     }
-    // The limits of a run that names them at another model's binding: they
-    // stand in an admission of their own.
     let mut apart = None;
     if let Some(limit) = run.limit {
-        // Amounts no counted run reaches, but for a run that a limit
-        // refuses: one request a minute. The tokens are left out where the
-        // run states its limits of requests alone.
+        // At the default 1,024 tokens per end, an unscaled token budget covers 3,906,250
+        // requests per minute, well beyond a counted run.
         let requests: u64 = if refuses(run) { 1 } else { 4_000_000_000 };
         let mode = run.limit_mode.word();
         let tokens = if run.limit_tokens {
@@ -1001,8 +626,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             ""
         };
         let kinds = if run.limit_kinds { KINDS } else { "" };
-        // Each limit's block, under `--refusal-block written`: the same
-        // one, as limits that state one amount answer alike.
+        // Use the same refusal for limits with the same amounts.
         let block = run.block.words();
         let one = |by: &&str| {
             format!(
@@ -1017,14 +641,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             apart = Some(limits);
         }
     }
-    // Each admission of the run leaves `share` out but under `shared`,
-    // and so reads `auto`: the one of the load limits, and the one of
-    // limits that stand apart. Under `--hosts` its part follows the count.
     assert!(run.hosts == 0 || !run.shared, "--hosts: no run of `shared`");
     let named = |name: &str| Some(name.to_owned());
-    // The admission `batch` states the run's load limits, and its rate
-    // limits where they stand at the cell's own binding. A run that names
-    // its rate limits elsewhere and no load limit writes none.
+    // With `--other-models 1 --labels N --labels-at 0`, a labelled binding precedes the
+    // cell's charged binding, so the spec mixes two kinds of placement.
     let batch = run.admission.is_some() || apart.is_none();
     if charges_own_binding(run) {
         document.bindings[own].admission = named("batch");
@@ -1035,12 +655,11 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         (None, false) => None,
     };
     if let Some(name) = elsewhere {
-        // A copy of the cell's binding and of each profile it names, under
-        // another model's name and ahead of the cell's own.
         let mut other = document.bindings[own].clone();
         if run.beside {
-            // The cell's own model, behind a tenant that no request of the
-            // run states: the model's second binding, which none takes.
+            // `beside` matches a tenant the run never uses. Distinguishing bindings of one
+            // model by tenant rules out sides that look up prompt holders. With `--line uncached`
+            // the timed binding has no estimate and pays just the metric check.
             document
                 .tenants
                 .insert("nobody".to_owned(), TenantSpec::default());
@@ -1050,8 +669,8 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         }
         if let Some(ProfileNames::Sides(sides)) = &mut other.profile {
             if run.elsewhere_pair {
-                // The other model's binding is a pair's: its two sides, and no
-                // encoders.
+                // With `elsewhere-pair`, `--line uncached` sizes pairs alone. No EPD binding
+                // names the admission, so the encode request pays one metric check.
                 other.plan = Some(PlanName::PdPair);
                 sides.remove("encode");
             }
@@ -1076,9 +695,8 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         document.admissions.insert("limited".to_owned(), limited);
     }
     if gated {
-        // A load limit that reads a report needs the view's age limit: the
-        // longest the view takes where the cell states none, a millisecond
-        // under an hour, which no run reaches.
+        // Report-based limits require an age bound. Default to the maximum, 1 ms short of
+        // an hour, so reports stay within it for the run.
         document.view.max_report_age_ms.get_or_insert(3_599_999);
     }
 }
@@ -1089,7 +707,6 @@ pub(super) fn validator(
     run: &Run,
     mut catalog: StageRegistry,
 ) -> impl Fn(&PolicySpec) -> AppliedSpec {
-    // A priority table that names tenants has the host state each request's.
     if run.priority_tenants.is_some_and(|tenants| tenants != 0) {
         catalog = catalog.stating_tenants();
     }
@@ -1111,11 +728,10 @@ pub(super) fn validator(
     move |document| AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
 }
 
-/// Under `--hosts`: states the run's count of hosts to `engine`, as a host
-/// does ahead of its first request, and runs the engine's upkeep once
-/// behind the word. So the run's first request reads the part of 1 over
-/// that count, whether a thread turns the engine's task or none does. Any
-/// other run states no count.
+/// Omitting `share` selects `auto`, including for separate rate limits. Without a host count
+/// that gives the whole budget. Sweep after setting `--hosts N` so even without a background
+/// task the first request sees 1/N. With `--hosts 1`, `held` books capacity in `count-only`
+/// mode and rate limits read their effective budgets. Fixed shares preclude `--hosts`.
 pub(super) fn counted(run: &Run, engine: &InProcess) {
     if let Some(hosts) = NonZeroU32::new(run.hosts) {
         engine.set_hosts(hosts);
@@ -1123,12 +739,10 @@ pub(super) fn counted(run: &Run, engine: &InProcess) {
     }
 }
 
-/// Under `--admission elsewhere-asked`: the other model's own list of the
-/// run's workers, as `list` publishes it, asked once ahead of the run by a
-/// request of that model. The list's first ask enters its workers in the
-/// admission's pool, so a load limit reads each send to them and every request
-/// of the run owes its send. The run keeps the list to its end: a pool is
-/// the workers of its lists that stand. `None` under any other word.
+/// For `elsewhere-asked`, publish the same workers for the other model and ask once before
+/// timing. Keep that list alive throughout the run so its pool counts each send. In plain
+/// `elsewhere` no pool includes these workers, so sends need no accounting when only load
+/// limits use the counts.
 pub(super) fn pooled(
     run: &Run,
     engine: &'static InProcess,
@@ -1148,7 +762,6 @@ pub(super) fn pooled(
     Some(list)
 }
 
-/// One request of the run by the one call, with the ticket it waited on.
 pub(super) fn asked<'h>(host: &'h Host, ticket: Option<Ticket>) -> Result<Placement<'h>, Unplaced> {
     let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
     request.prompt.tokens = Some(&place::PROMPT);
@@ -1157,8 +770,7 @@ pub(super) fn asked<'h>(host: &'h Host, ticket: Option<Ticket>) -> Result<Placem
     host.engine.place(&request)
 }
 
-/// One of the prompts of a run under `--sizes`: the plain prompt's first
-/// token ids, and their entry in a token tree, under no cache partition.
+/// A prompt prefix with an unpartitioned token-tree key.
 pub(super) struct Cut(&'static [u32]);
 
 impl PromptEntry for Cut {
@@ -1167,10 +779,9 @@ impl PromptEntry for Cut {
     }
 }
 
-/// The prompts of a run under `--sizes`, from the smallest: the plain
-/// prompt cut into as many equal parts, then its first part, its first two,
-/// and so on. None for a run that states no sizes. They stand to the
-/// program's end, as the engine that reads them does.
+/// `--sizes K` yields prefixes in equal steps, shortest first. They must live as long as the
+/// engine. Without sizes or tenants, tickets have equal size and no tenant, so comparisons
+/// by size, fit or tenant measure maintenance alone.
 pub(super) fn cuts(run: &Run) -> &'static [Cut] {
     let sizes = run.sizes as usize;
     let step = place::PROMPT.len().checked_div(sizes).unwrap_or(0);
@@ -1178,12 +789,9 @@ pub(super) fn cuts(run: &Run) -> &'static [Cut] {
     cuts.collect::<Vec<_>>().leak()
 }
 
-/// What the request of a caller's turn states in a queue whose tickets
-/// differ. Where the run states sizes, one of `cuts` by the upper half of
-/// the turn's `seed`: `None` is the plain prompt. Where it states tenants,
-/// one of `tenants` by the seed's lower half, as a run under a limit by
-/// tenant names them: 0 is no tenant. So a ticket's size says nothing of
-/// its tenant, and under `--queues` one of its queues' priorities ([`priorities`]).
+/// Choose size from the upper half of the seed and tenant from the full seed, using the same
+/// fingerprint as `place::of_tenants`. `None` means the plain prompt and hash 0 means no
+/// tenant. See `priorities` for `--queues`.
 pub(super) fn stated(
     cuts: &'static [Cut],
     (tenants, priorities): (u64, &'static [i32]),
@@ -1201,9 +809,7 @@ pub(super) fn stated(
     (cut, tenant, priority)
 }
 
-/// [`asked`] in a queue whose tickets differ: the request states the prompt
-/// `cut`, the plain one under `None`, the tenant of the fingerprint
-/// `tenant`, none under 0, and the band `priority` ([`stated`]).
+/// Reuse the prompt, tenant and priority from `stated` when retrying with the ticket.
 pub(super) fn asked_of<'h>(
     host: &'h Host,
     ticket: Option<Ticket>,
@@ -1226,15 +832,10 @@ pub(super) fn asked_of<'h>(
     host.engine.place(&request)
 }
 
-/// Under a run that times one caller's ticket: stands every worker of
-/// `workers`, the host's list, but one full ahead of the run. Each such
-/// worker takes one request that is never sent, so its part stays booked
-/// to the run's end. One request is over a worker's share of the load
-/// limit, so the worker's verdict is overloaded from then on and the
-/// profile's `not-overloaded` filter passes over it: each request lands on
-/// a worker not filled yet. Then one worker is left with room, every pick
-/// of the run takes it, and the load limit is full wherever a turn fills
-/// it. Nothing under any other run.
+/// Pass the host's worker list. In single-caller ticket runs a ticket requires every worker
+/// to be full, but the profile picks without checking room. Keep one unsent booking on each
+/// worker but one. Each booking exceeds that worker's share, so `not-overloaded` skips it
+/// and every timed pick goes to the worker left free.
 pub(super) fn stand(run: &Run, host: &Host, workers: &[Arc<dyn Worker>]) {
     let one_caller = matches!(
         run.ticketed,
@@ -1259,11 +860,9 @@ pub(super) fn stand(run: &Run, host: &Host, workers: &[Arc<dyn Worker>]) {
     }
 }
 
-/// Keeps `placed` booked to the run's end: the request that fills the one
-/// worker, which [`stand`] left free. Every worker is then full, so a
-/// second request kept is one that should have taken a ticket.
+/// Keep the worker left free by `stand` booked until the run ends. A second placement
+/// should have taken a ticket.
 fn keep(placed: Placement<'_>) {
-    /// Whether the run kept its request.
     static KEPT: AtomicBool = AtomicBool::new(false);
     assert!(
         !KEPT.swap(true, Ordering::Relaxed),
@@ -1272,7 +871,6 @@ fn keep(placed: Placement<'_>) {
     std::mem::forget(placed);
 }
 
-/// The ticket a request takes where the load limit is full.
 fn held(host: &Host) -> Ticket {
     match asked(host, None) {
         Err(Unplaced::Held(ticket)) => ticket,
@@ -1280,16 +878,9 @@ fn held(host: &Host) -> Ticket {
     }
 }
 
-/// One turn of `enforced-issue`: a request finds the load limit full and takes
-/// a ticket, and its host gives the ticket up.
-///
-/// The load limit is filled by the run's own turns. A held request looks no
-/// report up, and a run's first requests are made until the list's
-/// reports are converted: until then a turn's request is placed and
-/// given up ahead of its send, which frees the load limit. The first request
-/// placed behind that is never sent: its part stays booked to the run's
-/// end on the one worker [`stand`] left free, so every worker is
-/// full, and every turn from there is a ticket's ([`keep`]).
+/// Held requests skip report lookup. Drop placements before send until the list's reports
+/// have been converted, then keep the first subsequent booking on the last free worker.
+/// Each timed `enforced-issue` turn can then take a ticket and give it up.
 fn issue(host: &Host) {
     match asked(host, None) {
         Err(Unplaced::Held(ticket)) => host.engine.give_up(ticket, ReleaseReason::ClientGone),
@@ -1299,9 +890,6 @@ fn issue(host: &Host) {
     }
 }
 
-/// [`asked`] by a host that answers by a refusal's block, with no ticket:
-/// the request lends `lent`, the cell that the engine writes the block in,
-/// and the answer comes with what the request reads there behind the call.
 fn asked_lending<'h>(
     host: &'h Host,
     lent: &'h Cell<Option<RefusalBlock>>,
@@ -1314,9 +902,8 @@ fn asked_lending<'h>(
     (answer, request.refusal_block())
 }
 
-/// [`issue`] by a host that answers by a refusal's block
-/// (`--refusal-block`): the held request reads the scheduler's block with
-/// its ticket, for the refusal that its wait may end in.
+/// As in `issue`, but read the scheduler's block with the ticket in case the wait ends
+/// in refusal.
 fn issue_lending(host: &Host) {
     let lent = Cell::new(None);
     let (answer, block) = asked_lending(host, &lent);
@@ -1331,17 +918,10 @@ fn issue_lending(host: &Host) {
     }
 }
 
-/// One turn of `enforced-full`: a request finds the load limit full and
-/// the queue full, and is shed.
-///
-/// The load limit is filled as under `enforced-issue` ([`issue`]). The
-/// run's first tickets behind that, the queue's whole size ([`FULL`]), are
-/// never given up: they stand to the run's end, and every turn from there
-/// is a refusal. They are taken among the list's first requests, which no
-/// run times.
+/// Fill the load limit as in `issue` and leave the first `FULL` tickets queued during warmup.
+/// Timed requests then measure the full queue's refusal.
 fn full(host: &Host) {
     match asked(host, None) {
-        // A ticket of the queue's own stands: nobody gives it up.
         Err(Unplaced::Held(_) | Unplaced::Shed { .. }) => {}
         Ok(placed) if host.conversions() == 0 => drop(placed),
         Ok(kept) => keep(kept),
@@ -1349,9 +929,7 @@ fn full(host: &Host) {
     }
 }
 
-/// [`full`] by a host that answers by a refusal's block
-/// (`--refusal-block`): the request that the full queue refuses reads the
-/// scheduler's block.
+/// As in `full`, with the scheduler's block read on refusal.
 fn full_lending(host: &Host) {
     let lent = Cell::new(None);
     let (answer, block) = asked_lending(host, &lent);
@@ -1366,12 +944,8 @@ fn full_lending(host: &Host) {
     }
 }
 
-/// One turn of `enforced-turn`. A request fills the load limit on the one
-/// worker that [`stand`] left free, and two more take tickets behind it. The first is given up ahead of its send, which
-/// frees the load limit, and the last ticket is given up, which wakes the
-/// order: the first ticket's turn comes, and its request is placed again
-/// with it. That placement is given up ahead of its send too, so the next
-/// turn finds the load limit free.
+/// Free the last worker before giving up the second ticket. That wakes the order with room
+/// for the first ticket. Drop the retry before send to leave room for the next turn.
 fn turn(host: &Host) {
     let filled = asked(host, None).expect("the load limit is free where a turn starts");
     let (waits, wakes) = (held(host), held(host));
@@ -1381,11 +955,8 @@ fn turn(host: &Host) {
     drop(placed);
 }
 
-/// One turn of `enforced-stopped`. A request fills the load limit, and two
-/// more take tickets behind it. The last ticket is given up while the load
-/// limit is full, which wakes the order: its first ticket does not fit, and
-/// the order stops at it. That ticket is given up too, and then the first
-/// request ahead of its send, so the next turn finds the load limit free.
+/// Unlike `turn`, wake the order while the worker is full so the first ticket cannot fit.
+/// Give it up before freeing the worker for the next turn.
 fn stopped(host: &Host) {
     let filled = asked(host, None).expect("the load limit is free where a turn starts");
     let (waits, wakes) = (held(host), held(host));
@@ -1394,22 +965,13 @@ fn stopped(host: &Host) {
     drop(filled);
 }
 
-/// One turn of `enforced-reach`: a request takes a ticket behind a full
-/// reach and its host gives the ticket up, which wakes the order while the
-/// load limit is full. No ticket fits, so an order that reads on reads the
-/// whole reach.
-///
-/// The load limit is filled as under `enforced-issue` ([`issue`]). The
-/// run's first tickets behind that, as many as a pass reads
-/// ([`STANDING`]), are never given up: they stand in the order to the
-/// run's end, and every turn from there is a ticket's behind them. They
-/// are taken among the list's first requests, which no run times.
+/// Fill the load limit as in `issue`. Leave `STANDING` tickets queued from warmup through
+/// the run. Giving up each later ticket wakes the order with no room, so an order that
+/// looks past the first ticket scans a full pass. Compare `issue` under the same order.
 fn reach(host: &Host) {
-    /// The tickets the run took so far.
     static TAKEN: AtomicUsize = AtomicUsize::new(0);
     match asked(host, None) {
         Err(Unplaced::Held(ticket)) => {
-            // The run's first tickets stand: nobody gives them up.
             if TAKEN.fetch_add(1, Ordering::Relaxed) >= STANDING {
                 host.engine.give_up(ticket, ReleaseReason::ClientGone);
             }
@@ -1420,13 +982,9 @@ fn reach(host: &Host) {
     }
 }
 
-/// The turn of a run that times one caller's ticket: `None` for every
-/// other run. The callers of `enforced-mix` and `enforced-queue` keep
-/// requests between their turns, so their turn is their own (the bench's
-/// `threads` file).
+/// Only single-caller ticket benchmarks use these turns. Select separate lending variants
+/// to keep refusal-block storage out of ordinary ticket timings.
 pub(super) fn turn_of(run: &Run) -> Option<fn(&Host)> {
-    // A turn of its own under `--refusal-block`: no other run's turn
-    // lends a cell.
     let lends = run.block != Block::No;
     match run.ticketed {
         Ticketed::No | Ticketed::Mix | Ticketed::Queue => None,
@@ -1440,8 +998,6 @@ pub(super) fn turn_of(run: &Run) -> Option<fn(&Host)> {
     }
 }
 
-/// The words a run's admission and limits, its tenants among them, add to
-/// its result line.
 pub(super) fn word(run: &Run) -> String {
     let admission = match run.admission {
         Some(_) if run.ticketed == Ticketed::Issue => " admission=enforced-issue",

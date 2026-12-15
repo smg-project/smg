@@ -1,0 +1,17 @@
+# A round-robin profile with a sessions rule. The routing key has a session
+# source, x-conv, and a client source, x-client: a client's key pins no
+# session, so the rule pins only the keys of x-conv.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }, { header: x-client, client: true }]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  # The key comes from view.routing_key, so the rule names no header.
+  pin: {}
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: pin
