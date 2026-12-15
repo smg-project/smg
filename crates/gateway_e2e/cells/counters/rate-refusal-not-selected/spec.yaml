@@ -1,0 +1,15 @@
+# A budget of 3 requests a minute for each tenant, enforced.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - shared: false
+        requests_per_minute: 3
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

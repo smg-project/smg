@@ -1,10 +1,6 @@
-//! The control-plane route list the API document is generated from, against
-//! the production route table: every listed route sits behind the
-//! control-plane authentication and answers its method, and every route the
-//! table registers is listed. A route added to one side without the other
-//! fails here. The RL list is read against the RL crate's router the same
-//! way: the gateway nests that router under `/v1/rl` only with the RL flag,
-//! so the route table above never carries it.
+//! The API document's source lists must match the control-plane methods and paths.
+//! Check RL separately. The gateway mounts `/v1/rl` under the same control-plane
+//! authentication only with RL enabled.
 
 use std::collections::BTreeSet;
 
@@ -18,7 +14,6 @@ use crate::common::{
     TestWorkerConfig,
 };
 
-/// A listed path with its parameters filled, so the request matches the route.
 fn concrete(path: &str) -> String {
     path.replace("{worker_id}", "no-such-worker")
         .replace("{module_uuid}", "no-such-module")
@@ -37,14 +32,12 @@ async fn every_listed_route_sits_behind_the_control_plane_authentication_and_ans
 
     for (method, path) in CONTROL_PLANE_ROUTES {
         let path = concrete(path);
-        // Without a credential the control-plane layer answers 401; an
-        // unknown path answers 404 from the fallback, outside the layer.
+        // An unknown path hits the 404 fallback outside authentication.
         assert_eq!(
             status(&app, method, &path, None).await,
             StatusCode::UNAUTHORIZED,
             "{method} {path} is not behind the control-plane authentication"
         );
-        // With the admin key a method the path does not take answers 405.
         assert_ne!(
             status(&app, method, &path, Some(ADMIN_KEY)).await,
             StatusCode::METHOD_NOT_ALLOWED,
@@ -55,15 +48,11 @@ async fn every_listed_route_sits_behind_the_control_plane_authentication_and_ans
     ctx.shutdown().await;
 }
 
-/// The server source the route groups are read from.
 const SERVER_SOURCE: &str = include_str!("../../../src/server.rs");
 
-/// The RL crate's source: the gateway nests its router under `/v1/rl`,
-/// behind the control-plane authentication and outside the groups above.
 const RL_SOURCE: &str = include_str!("../../../../crates/rl/src/lib.rs");
 
-/// The region of a source from one marker to the next, the first one
-/// included. A missing marker is a test bug; the panic names it.
+/// Include the start marker and exclude the end marker.
 #[expect(
     clippy::panic,
     reason = "test helper: a missing marker in a source is a test bug, named in the panic"
@@ -78,14 +67,11 @@ fn between(source: &'static str, start_marker: &str, end_marker: &str) -> &'stat
     &source[start..start + end]
 }
 
-/// The region of the server source from one marker to the next, the first
-/// one included.
 fn source_between(start_marker: &str, end_marker: &str) -> &'static str {
     between(SERVER_SOURCE, start_marker, end_marker)
 }
 
-/// `source` without its `//` line comments (outside string literals), so a
-/// route call a comment holds or mentions is not read as a registered one.
+/// Ignore commented-out routes while preserving `//` in quoted paths.
 fn without_line_comments(source: &str) -> String {
     let mut kept = String::with_capacity(source.len());
     for line in source.lines() {
@@ -115,8 +101,6 @@ fn without_line_comments(source: &str) -> String {
     kept
 }
 
-/// The (method, path) pairs a region of a source registers: every
-/// `.route("<path>", <methods>)` in it outside its comments.
 #[expect(
     clippy::expect_used,
     reason = "test helper: a route call without a path is a test bug"
@@ -141,8 +125,6 @@ fn routes_in(region: &str) -> BTreeSet<(String, String)> {
     routes
 }
 
-/// The (method, path) pairs `build_apps` registers on its control-plane
-/// groups: between the admin group's start and the authentication closure.
 fn registered_routes() -> BTreeSet<(String, String)> {
     routes_in(source_between(
         "let admin_routes = Router::new()",
@@ -150,19 +132,13 @@ fn registered_routes() -> BTreeSet<(String, String)> {
     ))
 }
 
-/// The (method, path) pairs `gated_control_plane_routes` registers: the
-/// function's body, up to its closing brace.
 fn gated_group_routes() -> BTreeSet<(String, String)> {
     routes_in(source_between("fn gated_control_plane_routes()", "\n}\n"))
 }
 
-/// The RL router's path parameters by the names the API document uses: the
-/// router names them for its handlers, the document for its clients, and the
-/// list test reads the router's paths through this table.
+/// Map the RL handlers' parameter names to the ones clients see in the API document.
 const RL_PARAMETER_NAMES: &[(&str, &str)] = &[("{id}", "{worker_id}"), ("{*path}", "{path}")];
 
-/// The (method, path) pairs `smg_rl::router` registers, as the gateway mounts
-/// them: under `/v1/rl`, with the parameter names the API document uses.
 fn rl_router_routes() -> BTreeSet<(String, String)> {
     routes_in(between(RL_SOURCE, "pub fn router<", "\n}\n"))
         .into_iter()
@@ -226,9 +202,8 @@ fn every_route_the_gated_group_registers_is_listed() {
 
 #[test]
 fn every_route_the_table_registers_is_listed() {
-    // The gated group is a function of its own, outside the parsed region;
-    // the test above reads it against its list both ways, so the list stands
-    // in for the group here.
+    // The gated group lies outside `registered_routes`. Its separate equality test lets
+    // `GATED_ROUTES` stand in for it here.
     let mut registered = registered_routes();
     registered.extend(
         GATED_ROUTES

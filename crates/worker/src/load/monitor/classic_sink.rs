@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tracing::warn;
 
-use super::{dp_rank_token_loads, LoadConsumer, PushedFile, WorkerLoadManager};
+use super::{dp_rank_token_loads, LoadConsumer, MergedPoll, PushedFile, WorkerLoadManager};
 use crate::{
     health::overload::{log_overload_edge, OverloadReading},
     identity::basic::Worker,
@@ -75,23 +75,27 @@ impl<G: Generation> ClassicLoadSink<G> {
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
     }
 
-    // A report made entirely of pushes has already voted in `record_at`.
+    // A poll reads the rows a push's verdict reads, under either sink. A
+    // report made entirely of pushes has already voted in `record_at`. The
+    // default sink judges it again if the poll took a row out of the rows
+    // that vote read. A writer does not: it would count one push twice.
     pub(super) fn judge_poll(
         &self,
         worker: &Arc<dyn Worker>,
         report: &WorkerLoadResponse,
         file: Option<&PushedFile>,
-        pushed: usize,
-        version: (u64, u64),
+        merged: &MergedPoll,
+        version: Option<(u64, u64)>,
     ) {
-        if pushed == report.loads.len() {
+        let rejudge = version.is_none() && merged.dropped_from_verdict;
+        if merged.pushed == report.loads.len() && !rejudge {
             return;
         }
         let reading = match file {
-            Some(file) if pushed > 0 => file.for_verdict(report, Some(version)),
+            Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
-        self.apply_overload_verdict(worker, Some(&reading), "poll", Some(version));
+        self.apply_overload_verdict(worker, Some(&reading), "poll", version);
     }
 
     /// A missing report clears the default sink's veto. A host that writes
@@ -326,11 +330,6 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
     }
 
     fn tick(&self, tick: &GroupTick<'_>) {
-        if self.load_consumer.overload_writer().is_none() {
-            for polled in tick.reports {
-                self.apply_overload_verdict(polled.worker, Some(polled.report), "poll", None);
-            }
-        }
         // The poll is also the reconciliation tick: each policy trims what it
         // booked on a worker to the requests the router still holds there,
         // the safety net behind the load guard's completion report. It runs
@@ -358,6 +357,12 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
             }
             self.load_consumer.reconcile_in_flight(worker.as_ref());
         }
+        self.update_rank_cache(tick);
+    }
+}
+
+impl<G: Generation> ClassicLoadSink<G> {
+    fn update_rank_cache(&self, tick: &GroupTick<'_>) {
         // The DP cache deliberately keeps last-known-good entries so routing
         // decisions still have a hint to fall back to when the upstream is
         // briefly unreachable.

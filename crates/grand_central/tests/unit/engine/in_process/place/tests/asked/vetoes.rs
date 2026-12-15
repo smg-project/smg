@@ -1,4 +1,8 @@
-//! Breaker vetoes the host reports and overload fallbacks it accepts.
+//! When enabled, the link can report a target rejected by its breaker once per worker per open
+//! window in the session. The veto states the time left and precedes dispatch or release.
+//! A breaker veto needs a substitute or the controller would have to shed. The substitute must be
+//! ready by status, reachable by this gateway and free of link vetoes of any kind. It must support
+//! every wire the refused worker supports.
 
 use super::*;
 use crate::engine::LiftedVeto;
@@ -85,8 +89,7 @@ async fn a_later_decode_reports_only_a_new_accepted_overload_fallback() {
     }
 }
 
-/// The length in microseconds of the veto of the breaker's kind the link
-/// says next, under the record `row`: no other frame comes ahead of it.
+/// The next frame must be the row's breaker veto. Return its duration in microseconds.
 async fn veto_said(peer: &mut Peer, row: WorkerId) -> u32 {
     let Frame::Veto(said) = report(peer).await else {
         panic!("a veto comes first");
@@ -101,13 +104,6 @@ async fn veto_said(peer: &mut Peer, row: WorkerId) -> u32 {
 /// second of its opening, in the microseconds a veto of it states.
 const WINDOW_LEFT: std::ops::RangeInclusive<u32> = 29_000_001..=30_000_000;
 
-/// A target passed over for the host's own circuit breaker says the host's
-/// veto of its worker, where the host turned the saying on. A link that
-/// was not told says nothing. Told, it says one frame of the breaker's
-/// kind under the target's record, for what is left of the breaker's open
-/// window, ahead of the dispatch of the target taken. Each later answer
-/// that names the worker inside that window is passed over with nothing
-/// said: one frame a window.
 #[tokio::test(start_paused = true)]
 async fn a_target_its_breaker_refuses_says_the_hosts_veto_once_a_window() {
     let mut peer = Peer::new(4);
@@ -115,7 +111,6 @@ async fn a_target_its_breaker_refuses_says_the_hosts_veto_once_a_window() {
     let host = Host::new(3, &peer);
     trip(&host.workers[0]);
     for (turn, id) in ["\u{1}", "\u{2}", "\u{3}", "\u{4}"].into_iter().enumerate() {
-        // The first answer finds a link that was not told.
         if turn == 1 {
             host.link.say_breaker_vetoes();
         }
@@ -144,9 +139,7 @@ async fn a_target_its_breaker_refuses_says_the_hosts_veto_once_a_window() {
     assert!(silent(&mut peer));
 }
 
-/// A target passed over for another cause says no veto: one that is not
-/// ready by its status and one whose object left the list, each with its
-/// breaker open, and one the route's rule refuses.
+/// A missing or unready worker can have an open breaker without the breaker causing the rejection.
 #[tokio::test(start_paused = true)]
 async fn a_target_passed_over_for_another_cause_says_no_veto() {
     let mut peer = Peer::new(1);
@@ -156,8 +149,6 @@ async fn a_target_passed_over_for_another_cause_says_no_veto() {
     let told = pick_of(&host.rows);
     let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
 
-    // The first worker turned not ready with its breaker open, and the
-    // second left the list with its breaker open.
     trip(&host.workers[0]);
     host.workers[0].set_status(WorkerStatus::NotReady);
     trip(&host.workers[1]);
@@ -178,9 +169,6 @@ async fn a_target_passed_over_for_another_cause_says_no_veto() {
     assert_eq!(sent.target_index, 3);
 }
 
-/// A pair's side says the host's veto as a single request's worker does:
-/// a prefill its own breaker refuses, then the decode of the next target.
-/// Each is one frame under its own record, and the third target is taken.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_side_its_breaker_refuses_says_the_hosts_veto() {
     let mut peer = Peer::new(1);
@@ -205,9 +193,6 @@ async fn a_pairs_side_its_breaker_refuses_says_the_hosts_veto() {
     assert_eq!(sent.target_index, 2);
 }
 
-/// A decode call's decode says the host's veto too: one its own breaker
-/// refuses is passed over with one frame under its record, ahead of the
-/// dispatch of the decode taken.
 #[tokio::test(start_paused = true)]
 async fn a_decode_calls_decode_its_breaker_refuses_says_the_hosts_veto() {
     let mut peer = Peer::speaking(2, 2);
@@ -232,9 +217,6 @@ async fn a_decode_calls_decode_its_breaker_refuses_says_the_hosts_veto() {
     assert_eq!(sent.target_index, 1);
 }
 
-/// An encoder its own breaker refuses says the host's veto too, under its
-/// own record. Behind it no target is taken: the veto is said ahead of the
-/// release that gives the answer up.
 #[tokio::test(start_paused = true)]
 async fn an_encoder_its_breaker_refuses_says_the_hosts_veto() {
     let mut peer = Peer::new(1);
@@ -266,18 +248,10 @@ async fn an_encoder_its_breaker_refuses_says_the_hosts_veto() {
     assert_eq!(report(&mut peer).await, given_up);
 }
 
-/// The release of the answer's lease that follows a placement of the
-/// host's own engine, or its refusal, behind an answer none of whose
-/// targets held: no veto was said ahead of it.
 async fn given_up_with_no_veto(peer: &mut Peer) {
     assert_eq!(report(peer).await, released(Reason::CommitFailed));
 }
 
-/// A worker its breaker refuses says no veto where no other worker of its
-/// list is ready by its status. The controller would be left nothing to
-/// answer, and its shed would be the request's answer. So the target is
-/// passed over with nothing said, and the host's own engine is asked, as
-/// with no veto: it finds no worker either.
 #[tokio::test(start_paused = true)]
 async fn a_worker_left_alone_by_the_others_status_says_no_veto() {
     let mut peer = Peer::new(1);
@@ -296,13 +270,7 @@ async fn a_worker_left_alone_by_the_others_status_says_no_veto() {
     assert!(silent(&mut peer));
 }
 
-/// A worker its breaker refuses says no veto where the one other worker
-/// of its list bears this link's veto already. The first worker's veto is
-/// said: the second stands. Then the second worker's breaker opens inside
-/// that window, and the first one's lets requests through again. The
-/// second is passed over with nothing said, and the answer's next target
-/// takes the request: the first worker, which the controller of this case
-/// still names.
+/// The peer still names the first worker even though resetting its breaker leaves its veto active.
 #[tokio::test(start_paused = true)]
 async fn a_worker_left_alone_by_the_links_own_veto_says_no_veto() {
     let mut peer = Peer::new(2);
@@ -343,22 +311,14 @@ async fn a_worker_left_alone_by_the_links_own_veto_says_no_veto() {
     assert!(silent(&mut peer));
 }
 
-/// A second model the first worker of a case's host names beside
-/// [`MODEL`]: no other worker of the host serves it.
 const SECOND_MODEL: &str = "second-model";
 
-/// A worker of two models says no veto where it stands alone in one of
-/// them. Its request's own list holds another worker, and the holder's
-/// registry lists it alone under its second model: a veto would leave the
-/// controller nothing to answer a request of that model. A worker of two
-/// models that stands beside another in both says its veto.
+/// The second model needs a substitute in its registry list even if this request has alternatives.
 #[tokio::test(start_paused = true)]
 async fn a_worker_of_two_models_alone_in_one_says_no_veto() {
     for (beside, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
         let mut peer = Peer::new(1);
         peer.read_hello().await;
-        // The first worker names both models, and so does the second
-        // where the case stands it beside the first.
         let models = |at: usize| {
             let mut named = vec![MODEL.to_owned()];
             if at == 0 || (at == 1 && beside) {
@@ -392,12 +352,7 @@ async fn a_worker_of_two_models_alone_in_one_says_no_veto() {
     }
 }
 
-/// A worker its breaker refuses says no veto where the one other worker
-/// of its list bears the host's own veto of the other kind. A worker is
-/// vetoed for the gateway while one kind stands, so the controller holds
-/// that worker back too, and a breaker's veto beside it would leave the
-/// host none. Nothing is said, and the answer's next target takes the
-/// request: the case's controller still names it.
+/// A liveness veto also excludes a substitute even if the test peer still names it.
 #[tokio::test(start_paused = true)]
 async fn a_worker_left_alone_by_the_hosts_veto_of_another_kind_says_no_veto() {
     let mut peer = Peer::new(1);
@@ -426,14 +381,8 @@ async fn a_worker_left_alone_by_the_hosts_veto_of_another_kind_says_no_veto() {
     assert!(silent(&mut peer));
 }
 
-/// A worker its breaker refuses says its veto only beside a worker this
-/// host dials. The host follows every row of its models, another
-/// gateway's host-local worker among them, and holds that worker's object
-/// ready by its status. The controller answers this host no such worker,
-/// so a veto beside it alone would leave the host none: nothing is said.
-/// Beside a host-local worker of this host's own the veto is said. The
-/// case's answer names both workers, to show what is said behind the
-/// first: a controller names the second to the gateway that dials it.
+/// The test peer names both workers. The host tracks the other gateway's local worker as ready,
+/// but the controller would offer it only to that gateway.
 #[tokio::test(start_paused = true)]
 async fn a_worker_beside_one_another_gateway_alone_dials_says_no_veto() {
     for (own, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
@@ -470,12 +419,7 @@ async fn a_worker_beside_one_another_gateway_alone_dials_says_no_veto() {
     }
 }
 
-/// A redial under another name that fails leaves the guard the key of
-/// the session that stands. The host is in session under one name, and
-/// its redial under another reaches a listener that answers nothing. The
-/// one worker beside the refused one is a host-local worker of that other
-/// name. The controller answers this host no such worker, so a veto
-/// beside it alone would leave the host none: nothing is said.
+/// A failed redial leaves the current session's gateway key in force.
 #[tokio::test(start_paused = true)]
 async fn a_redial_that_fails_under_another_name_says_no_veto_beside_one_that_name_dials() {
     let mut peer = Peer::new(1);
@@ -517,10 +461,7 @@ async fn a_redial_that_fails_under_another_name_says_no_veto_beside_one_that_nam
     assert!(silent(&mut peer));
 }
 
-/// A redial that is welcomed under another name moves the key the guard
-/// reads: the welcome that stands echoes the other subject. Beside a
-/// host-local worker of the first name nothing is said, and beside one of
-/// the name the session stands under the veto is said.
+/// The guard uses the gateway echoed in the new welcome.
 #[tokio::test(start_paused = true)]
 async fn a_redial_welcomed_under_another_name_says_its_veto_beside_one_that_name_dials() {
     let other = "another-gateway";
@@ -563,14 +504,7 @@ async fn a_redial_welcomed_under_another_name_says_its_veto_beside_one_that_name
     }
 }
 
-/// An answer placed while the link's next session waits for its welcome
-/// says no veto. The host is in session under one name when its answer
-/// comes, and the worker beside the refused one is a host-local worker of
-/// that name: placed under that session, the answer says the veto. Placed
-/// while the link is dialed again, it says nothing. The next session is
-/// seated, and the welcome that names its gateway has not come: it can
-/// name one that does not dial that worker. That session sends its hello
-/// alone, and the link bears no veto.
+/// A replacement session awaiting its welcome may name a gateway that cannot dial the alternative.
 #[tokio::test(start_paused = true)]
 async fn an_answer_placed_ahead_of_the_next_welcome_says_no_veto() {
     for (redialed, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
@@ -611,11 +545,7 @@ async fn an_answer_placed_ahead_of_the_next_welcome_says_no_veto() {
     }
 }
 
-/// A link whose welcome echoes no subject is no gateway the guard can
-/// name. Beside a host-local worker nothing is said, whichever gateway
-/// its row names: the guard leans on no row that names a gateway. Beside
-/// a worker every gateway reaches the veto is said, as under a welcome
-/// that echoes a subject.
+/// After a welcome without a subject, only workers reachable by every gateway qualify.
 #[tokio::test(start_paused = true)]
 async fn a_welcome_that_echoes_no_subject_says_no_veto_beside_one_a_gateway_alone_dials() {
     for (named, turn) in [(true, "\u{1}"), (false, "\u{2}")] {
@@ -659,14 +589,8 @@ async fn a_welcome_that_echoes_no_subject_says_no_veto_beside_one_a_gateway_alon
     }
 }
 
-/// A worker its breaker refuses says its veto only beside a worker that
-/// states every wire it states. A frame that states one wire takes the
-/// workers that state it. So beside a worker of fewer wires a veto would
-/// leave the frames of the missing wire no worker: nothing is said.
-/// Beside a worker of the same wires, or of more, the veto is said. A
-/// worker that states no wire is taken by the frames that state none,
-/// which take whomever the host dials: its veto is said beside any
-/// worker the host dials, one of no wire among them.
+/// A frame naming one wire needs that wire. If the refused worker states none, any otherwise
+/// eligible substitute covers its frames, even one with no wires.
 #[tokio::test(start_paused = true)]
 async fn a_worker_beside_one_of_fewer_wires_says_no_veto() {
     let both = WireModes::HTTP.union(WireModes::GRPC);

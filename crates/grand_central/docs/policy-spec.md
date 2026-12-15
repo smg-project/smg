@@ -1628,8 +1628,8 @@ Decode profiles that read holders share their table, including when the host ask
 - So is the decision of a request with encode items under `epd`.
   That binding's `profile.encode` places each item, and its pair is picked under it.
 
-- Bindings that can take the same requests must agree on the plan and, for `pd-pair` and `epd`, on `overload`.
-  They can differ in `match`, labels, profiles, `sessions` and canaries.
+- Bindings that can take the same requests must agree on the plan but may differ in profiles, canaries, labels, `match` and `sessions`.
+  For `pd-pair` and `epd`, they must also agree on `overload` and the [refusal rule](stages.md#when-every-worker-is-overloaded) from profiles, canaries and allowed overrides.
 
 - A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
   The canaries of two such bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
@@ -1797,7 +1797,7 @@ It also says what a decision does when the overload veto refuses every usable wo
 | Field | Default | Meaning |
 |---|---|---|
 | `enabled` | `true` | Whether the host's default thresholds veto a worker. The switch does not touch a worker's own thresholds. |
-| `shed_when_all_vetoed` | `false` | `true` sheds a request where the overload veto refuses every usable worker. |
+| `shed_when_all_vetoed` | `false` | `true` sheds a request where the overload veto refuses every usable worker. `has-capacity` with `refuse_when_all_overloaded` says the same on the profile. |
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
 
@@ -1858,8 +1858,8 @@ A host builds its workers with one default set of thresholds, so a spec's bindin
 
 - A controller refuses bindings that differ at its start, at an apply, a dry run and a rollback, and where a standby is told a spec by its leader.
 
-- A host that reads one shed word asks the spec.
-  `PolicySpec::shed_word` answers the word the bindings say together, or the place and the word of the first binding that says another word than the first.
+- The gateway reads its process-wide dispatch rule only from the bindings' `overload` blocks.
+  `PolicySpec::shed_word` returns their common value or the position and value of the first binding that differs from the first.
 
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
 
@@ -1867,7 +1867,7 @@ A host builds its workers with one default set of thresholds, so a spec's bindin
   Its overload series count that monitor's verdicts.
 
 **When the overload veto refuses every usable worker.**
-`shed_when_all_vetoed` controls fallback for the `single` plan, a pair's decode pool and an encode pool, and disables [`session_key_keeps_overloaded_owner`](#a-ring-that-holds-a-key-across-the-overload-veto) when true.
+When the binding and its profiles [refuse overload](stages.md#when-every-worker-is-overloaded), selection disables [`session_key_keeps_overloaded_owner`](#a-ring-that-holds-a-key-across-the-overload-veto).
 
 - A worker under its thresholds that only the liveness check doubts is not refused by this veto.
 
@@ -2432,7 +2432,7 @@ The whole ring walk skips `not-overloaded`, so an overloaded successor can win a
 All of these conditions must hold.
 
 - Validation accepts `true` only for a lone ring without `prefix_tokens` or `bounded_load`, under `best` without parameters.
-- The binding uses the `single` plan and steers (`shed_when_all_vetoed` is false).
+- The binding uses the `single` plan and its [overload rule](stages.md#when-every-worker-is-overloaded) steers.
 - Every worker the request may take must be a regular worker.
 - If the binding has a sessions rule, the rule delegates and no routable pin takes the request first.
   Its cap is off, or the host holds the key's counts.
@@ -2457,10 +2457,10 @@ An apply in audit mode names such shadows itself: [An audit](guarantees.md#an-au
 - Under `pd-pair` and `epd` the field is a map of profiles by side, `prefill`, `decode` or both, as in `shadow: { decode: next-d }`.
   A side the map leaves out is not shadowed, and the encode side takes none.
 
-- Request handling runs the live profile, and only its decision serves the request.
+- Only the live decision serves the request.
+  The engine over worker lists runs the shadow on the caller's thread before committing that decision.
 
-- The engine over worker lists decides the shadow beside a live decision of that binding.
-  It does so on the caller's thread, ahead of the decision's commit.
+- The shadow uses the [overload rule](stages.md#when-every-worker-is-overloaded) it would have if promoted, keeping any side it leaves unchanged.
 
 - Beside a [canary](#a-canary-profile) on its binding, the shadow is asked for the requests the canary does not decide.
 
@@ -3064,9 +3064,9 @@ A host that hands names says so when it validates the spec.
 There a request that names `spread` takes the next worker in rotation.
 A request that names no profile is decided by `chat`.
 
-- A named request is decided as the same spec would decide it with the binding's `profile` written as that name and its `canary` left out.
+- A request that names another profile uses it and skips the canary draw.
 
-- The binding's `sessions`, `overload` and `shadow` stay, and so does the spec's routing key.
+- The binding's `sessions`, [overload rule](stages.md#when-every-worker-is-overloaded) and `shadow` stay, and so does the spec's routing key.
   A key keeps its pins under either profile.
 
 - A request may name any profile of the spec that the binding could name.
@@ -3084,13 +3084,13 @@ A request that names no profile is decided by `chat`.
 - For a binding that says the word, the engine tells its host every profile's needs.
   A named request reads what its profile reads.
 
-- Such a spec is validated once more for each other profile when it is applied.
-  A spec without the word pays nothing.
+- Applying the spec checks which profiles the binding can take.
+  A spec without `override: allowed` skips that check.
 
 **Under `pd-pair` and `epd`.**
 One name speaks for both sides of the pair.
 
-- A named request is decided as the same spec would decide it with `profile.prefill` and `profile.decode` of its binding both written as that name.
+- A named request uses the named profile for both `profile.prefill` and `profile.decode`.
 
 - A request that names the profile of one side is decided by that profile on both sides.
   No request names one side alone.
