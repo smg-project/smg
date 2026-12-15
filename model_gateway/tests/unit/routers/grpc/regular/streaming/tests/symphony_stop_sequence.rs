@@ -1089,8 +1089,8 @@ async fn each_chunks_score_list_scores_its_own_tokens_alone() {
         ("z", &[("a", "ab"), ("c", "c"), ("d", "d")][..], "acd"),
         (
             "z",
-            &[("a", "a"), ("b", "ab"), ("c", ""), ("d", "abcd")],
-            "abd",
+            &[("a", "a"), ("b", "ab"), ("c", ""), ("e", "abce")],
+            "abe",
         ),
         ("z", &[("ab", "b"), ("c", "abc")], "bc"),
         ("z", &[("cdef", "bdef")], "def"),
@@ -1580,12 +1580,12 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             assert_eq!(row["top_logprobs"][0]["token"], expected);
         }
     };
-    // TokenSpeed's gRPC list, the tail of a running list, may lead with an
-    // earlier chunk's rows; every other wire scores its own chunk alone.
+    // TokenSpeed's gRPC list, cut from a running list, counts only as the
+    // chunk's own run; every other wire scores its own chunk alone.
     for (chunk, scored, running, own) in [
         ("cdef", "cdef", &[0, 1][..], &[0, 1][..]),
         ("cdef", "cdefg", &[0, 1], &[0, 1]),
-        ("cdef", "def", &[0], &[0]),
+        ("cdef", "def", &[], &[0]),
         // The chunk's own run wins over a later row repeating one of its IDs.
         ("cdef", "cdefc", &[0, 1], &[0, 1]),
         ("cdef", "cf", &[], &[0]),
@@ -1593,9 +1593,9 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         ("cdef", "cbe", &[], &[]),
         // A last stop ID, the decoder's or the engine's alone, that no token of
         // the chunk takes scored a stop the worker trimmed.
-        ("cd", "dg", &[0], &[0]),
-        ("cd", "bdg", &[1], &[1]),
-        ("cd", "dh", &[0], &[0]),
+        ("cd", "dg", &[], &[0]),
+        ("cd", "bdg", &[], &[1]),
+        ("cd", "dh", &[], &[0]),
         ("cd", "ch", &[], &[0]),
         ("adef", "ab", &[], &[]),
     ] {

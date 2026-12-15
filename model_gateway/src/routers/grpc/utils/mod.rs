@@ -153,17 +153,17 @@ impl PendingLogprobs {
     }
 }
 
-// A chunk's scores are its last run of rows equal to its IDs. Otherwise a
-// list of its own chunk follows the IDs in order, a repeated ID taking its
-// last position; TokenSpeed's gRPC list, a running list's tail, may lead with
-// earlier chunks' rows, so only its tail equal to the IDs' tail counts. A last
-// stop ID no ID of the chunk takes scored a trimmed stop and is never published.
+// A chunk's scores are its last run of rows equal to its IDs. TokenSpeed's
+// gRPC list is cut from a running list by count, so any other cut may hold
+// earlier chunks' rows that IDs cannot tell apart, and none is published.
+// Another wire's list scores its own chunk and follows the IDs in order, a
+// repeated ID taking its last position. A last stop ID no ID of the chunk
+// takes scored a trimmed stop and is never published.
 fn scored_positions(
     ids: &[u32],
     scores: ProtoOutputLogProbs<'_>,
     stops_on: impl Fn(u32) -> bool,
 ) -> Vec<(usize, usize)> {
-    let running_tail = matches!(scores, ProtoOutputLogProbs::TokenSpeed(_));
     let id_at = |row| scores.position(row).map(|score| score.token_id);
     let whole_run = (0..=scores.len().saturating_sub(ids.len()))
         .rev()
@@ -175,6 +175,9 @@ fn scored_positions(
     if let Some(start) = whole_run {
         return (0..ids.len()).map(|at| (start + at, at)).collect();
     }
+    if matches!(scores, ProtoOutputLogProbs::TokenSpeed(_)) {
+        return Vec::new();
+    }
     let tail_end = match scores.len().checked_sub(1) {
         Some(last) if id_at(last).is_some_and(|id| stops_on(id) && !ids.contains(&id)) => last,
         _ => scores.len(),
@@ -184,11 +187,7 @@ fn scored_positions(
         .rev()
         .map_while(|row| {
             let id = id_at(row)?;
-            let (at, _) = if running_tail {
-                unmatched.next().filter(|&(_, &token)| token == id)?
-            } else {
-                unmatched.find(|&(_, &token)| token == id)?
-            };
+            let (at, _) = unmatched.find(|&(_, &token)| token == id)?;
             Some((row, at))
         })
         .collect();
