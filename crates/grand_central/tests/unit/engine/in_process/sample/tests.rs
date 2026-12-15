@@ -40,6 +40,8 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
+mod decode_again;
+
 fn hosted(document: &PolicySpec) -> &'static InProcess {
     let spec = AppliedSpec::validate(document).expect("the document validates");
     Box::leak(Box::new(InProcess::new(spec)))
