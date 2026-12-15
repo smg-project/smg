@@ -21,7 +21,7 @@ use engine_zmq_client::{
     protocol::{
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
-        sglang::{request::SglangRequest, SglangProtocol},
+        sglang::{request::SglangRequest, takes_dispatch_notices, SglangProtocol},
         tokenspeed::{
             request::TokenSpeedRequestType, wire_carries_control_calls, TokenSpeedProtocol,
         },
@@ -258,6 +258,12 @@ pub(crate) struct ZmqConnectionMeta {
     /// connection ([`PerImageItems::declared`]): on the SGLang wire, whose
     /// translation alone asks it.
     per_image: PerImageItems,
+    /// Whether every rank's scheduler takes the encode dispatch's failure
+    /// notice ([`takes_dispatch_notices`]), read once at the handshake: a
+    /// request whose media goes to the encoders is refused before its
+    /// dispatch on a connection where one does not. Only the SGLang wire's
+    /// generate path asks it.
+    ranks_take_dispatch_notices: bool,
     /// What the ranks declared at their handshakes of where a request is
     /// placed, of the logprob columns and of an item's grid tensors, read
     /// once here for every request of the connection
@@ -726,6 +732,10 @@ impl ZmqEngineClient {
                 PerImageItems::default()
             }
         };
+        let ranks_take_dispatch_notices = transport
+            .engines
+            .iter()
+            .all(|engine| takes_dispatch_notices(&engine.ready_response));
         let tokenspeed = match dialect {
             ZmqDialect::TokenSpeed => TokenSpeedHandshakes::declared(&transport.engines),
             ZmqDialect::Vllm | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
@@ -756,6 +766,7 @@ impl ZmqEngineClient {
                 pin_yield: PinYieldNote::default(),
                 request_timeout: OnceLock::new(),
                 per_image,
+                ranks_take_dispatch_notices,
                 tokenspeed,
                 tokenspeed_session_cache: OnceLock::new(),
                 #[cfg(test)]
@@ -1733,6 +1744,14 @@ impl ZmqEngineClient {
                         "multimodal payload carries media references but no preprocessed \
                          tensors, and this worker runs no encode dispatch (not a language-only \
                          worker of an encode/prefill-disaggregated deployment)",
+                    ));
+                }
+                (Some(_), Some(_)) if !self.meta.ranks_take_dispatch_notices => {
+                    return Err(tonic::Status::failed_precondition(
+                        "a scheduler plugin of this worker does not declare the encode-dispatch \
+                         failure notice (EncoderDispatchErrorReq): a request whose media is \
+                         encoded on encoder workers needs SGLang 0.5.20 or later and a plugin \
+                         that declares it",
                     ));
                 }
                 (Some(media), Some(dispatcher)) => {
@@ -2878,7 +2897,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
         let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-        let mut ready = default_ready_response();
+        let mut ready = engine_zmq_client::mock_engine::sglang_ready_response();
         ready.sglang_managed = Some(ManagedSglangHandshake {
             version: 1,
             role: "prefill".into(),

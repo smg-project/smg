@@ -1697,8 +1697,13 @@ fn split_tap(tap: i32) -> (i16, i16) {
 /// second time in `wide`, as the vector that sums two outputs at once reads
 /// them: per two outputs `(2j, 2j + 1)` and per pair, eight lanes, the pair
 /// of the even output four times and the pair of the odd one four times (zero
-/// where the axis ends on an even output). Whole taps of every width pass
-/// stand with `fours`, where every four outputs read ([`four_starts`]).
+/// where the axis ends on an even output). Split taps of a width pass over
+/// three- or four-channel pixels interleave each pair's high and low halves
+/// `[hi, lo]` in `lo` (`2 * pairs` words per output, `hi` empty) so each
+/// group of four taps is four contiguous words. Whole taps of every width pass
+/// and split taps over three or four channels of up to
+/// [`SPLIT_FOURS_MAX_GROUPS`] groups stand with `fours`, where every four
+/// outputs read ([`four_starts`]).
 #[cfg(target_arch = "x86_64")]
 struct SplitTaps {
     hi: Vec<i32>,
@@ -1723,6 +1728,12 @@ struct FourStarts {
 /// The longest distance [`FourStarts`] holds.
 #[cfg(target_arch = "x86_64")]
 const NEAR_STEPS: usize = u8::MAX as usize;
+
+/// The largest group count (groups of four taps) that [`avx2::h_split_fours`]
+/// runs in a fixed-group form reading [`SplitTaps`]' `fours`; longer split
+/// windows loop with `G = 0`, which discards `near` and never reads `fours`.
+#[cfg(target_arch = "x86_64")]
+const SPLIT_FOURS_MAX_GROUPS: usize = 6;
 
 /// [`FourStarts`] of every whole four of the outputs of `bounds` over
 /// `C`-channel pixels. Empty where one window begins before its four's
@@ -1767,7 +1778,7 @@ impl SplitTaps {
     /// [`avx2::h_whole_levels`]).
     fn of_width<const C: usize>(kernel: &FixedKernel) -> Self {
         let whole_step = if C == 1 { 16 } else { 4 };
-        let mut split = Self::new(kernel, 0, kernel.bounds.len(), 4, whole_step);
+        let mut split = Self::build(kernel, 0, kernel.bounds.len(), 4, whole_step, C != 1);
         if split.whole && C != 1 {
             let pairs = split.pairs;
             // One allocation of the table's length (eight lanes a pair for
@@ -1783,7 +1794,10 @@ impl SplitTaps {
             }));
             split.wide = wide;
         }
-        if split.whole {
+        // Whole taps of every width pass and split taps over three or four
+        // channels up to `SPLIT_FOURS_MAX_GROUPS` groups read `fours`; longer
+        // split kernels loop with `G = 0` and leave `fours` empty.
+        if split.whole || (C != 1 && split.pairs / 2 <= SPLIT_FOURS_MAX_GROUPS) {
             split.fours = four_starts::<C>(&kernel.bounds);
         }
         split
@@ -1795,6 +1809,17 @@ impl SplitTaps {
         count: usize,
         step: usize,
         whole_step: usize,
+    ) -> Self {
+        Self::build(kernel, first, count, step, whole_step, false)
+    }
+
+    fn build(
+        kernel: &FixedKernel,
+        first: usize,
+        count: usize,
+        step: usize,
+        whole_step: usize,
+        interleave: bool,
     ) -> Self {
         let outputs = kernel.taps.rows(first..first + count);
         let longest = outputs.clone().map(<[i32]>::len).max().unwrap_or(0);
@@ -1820,6 +1845,25 @@ impl SplitTaps {
             };
         }
         let pairs = longest.max(1).next_multiple_of(step) / 2;
+        if interleave {
+            let mut lo = vec![0_i32; count * 2 * pairs];
+            for (dst, taps) in lo.chunks_exact_mut(2 * pairs).zip(outputs) {
+                for (slot, pair) in dst.as_chunks_mut::<2>().0.iter_mut().zip(taps.chunks(2)) {
+                    let (hi0, lo0) = split_tap(pair[0]);
+                    let (hi1, lo1) = pair.get(1).map_or((0, 0), |&tap| split_tap(tap));
+                    slot[0] = lane_pair(hi0, hi1);
+                    slot[1] = lane_pair(lo0, lo1);
+                }
+            }
+            return Self {
+                hi: Vec::new(),
+                lo,
+                wide: Vec::new(),
+                fours: Vec::new(),
+                pairs,
+                whole,
+            };
+        }
         let mut hi = vec![0_i32; count * pairs];
         let mut lo = vec![0_i32; count * pairs];
         for ((hi, lo), taps) in hi
@@ -2244,15 +2288,12 @@ mod avx2 {
     /// a multiple of four taps reads at most three pixels past its last tap.
     const PADDING_PIXELS: usize = 4;
 
-    /// Output rows `[y0, y0 + band.len() / (out_w * C))` of the width pass,
-    /// two source rows per step. Each row is spread to four bytes per pixel
-    /// in a zero-padded scratch row; per output, every four source pixels of
-    /// the two rows load as one vector (a row per 128-bit half), two
-    /// shuffles pair the bytes of pixels (0, 1) and (2, 3) channel by
-    /// channel as 16-bit lanes, and the multiply-adds against the taps'
-    /// pairs `(t0, t1)` and `(t2, t3)` sum two pixels of one channel per
-    /// lane, the high and the low halves of the taps into accumulators of
-    /// their own. A band's odd last row runs alone in both halves.
+    /// Output rows `[y0, y0 + band.len() / (out_w * C))` of the width pass:
+    /// whole taps go to [`h_whole_band`], split taps over three or four
+    /// channels go to [`h_split_band`], and split taps over one channel spread
+    /// two rows per step to four bytes per pixel in a zero-padded scratch row
+    /// and sum them in [`h_outputs`]. A band's odd last row runs alone in both
+    /// halves.
     #[target_feature(enable = "avx2")]
     #[expect(
         clippy::too_many_arguments,
@@ -2271,6 +2312,9 @@ mod avx2 {
         if split.whole {
             return h_whole_band::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
         }
+        if C != 1 {
+            return h_split_band::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
+        }
         let row_in = in_w * C;
         let row_out = out_w * C;
         let scratch_len = (in_w + PADDING_PIXELS) * 4;
@@ -2284,16 +2328,394 @@ mod avx2 {
         let mut pairs = band.chunks_exact_mut(2 * row_out);
         let mut y = y0;
         for pair in pairs.by_ref() {
-            spread::<C>(&src[y * row_in..(y + 1) * row_in], first);
-            spread::<C>(&src[(y + 1) * row_in..(y + 2) * row_in], second);
+            spread(&src[y * row_in..(y + 1) * row_in], first);
+            spread(&src[(y + 1) * row_in..(y + 2) * row_in], second);
             let (out_a, out_b) = pair.split_at_mut(row_out);
             h_outputs::<C>(first, second, kernel, split, out_a, Some(out_b));
             y += 2;
         }
         let rest = pairs.into_remainder();
         if !rest.is_empty() {
-            spread::<C>(&src[y * row_in..(y + 1) * row_in], first);
+            spread(&src[y * row_in..(y + 1) * row_in], first);
             h_outputs::<C>(first, first, kernel, split, rest, None);
+        }
+    }
+
+    /// The width pass over split 22-bit taps ([`SplitTaps`], `!split.whole`)
+    /// for three- or four-channel pixels: the rows are read where they lie, no
+    /// spread copy. An output reads `reach` bytes from its window's first
+    /// pixel (its padded taps, and for three channels the four bytes a
+    /// sixteen-byte load takes past its four pixels); the outputs whose read
+    /// would pass the row's end read a copy of the row's last pixels with
+    /// zeros behind it instead, the only bytes the scratch holds. Two rows go
+    /// together, four outputs per pack ([`h_split_fours`]), then the row's
+    /// last outputs ([`h_split_outputs`]).
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass's scratch rides along so every band of a pass reuses it"
+    )]
+    fn h_split_band<const C: usize>(
+        src: &[u8],
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        in_w: usize,
+        out_w: usize,
+        y0: usize,
+        band: &mut [u8],
+        scratch: &mut BandScratch,
+    ) {
+        debug_assert!(
+            C == 3 || C == 4,
+            "h_split_band takes three- or four-channel pixels"
+        );
+        debug_assert!(
+            split.pairs >= 2 && split.pairs.is_multiple_of(2),
+            "split width taps are padded to groups of four (even pair count >= 2)"
+        );
+        let row_in = in_w * C;
+        let row_out = out_w * C;
+        let reach = 4 * C * (split.pairs / 2 - 1) + 16;
+        // The first output whose read passes the row, and the first pixel
+        // any output from it on reads.
+        let safe = kernel
+            .bounds
+            .iter()
+            .position(|&(x0, _)| x0 * C + reach > row_in)
+            .unwrap_or(out_w);
+        // The outputs before it that pack four at a time across two rows.
+        let fours = safe - safe % 4;
+        // The outputs of them whose fours read the rows under one bounds test.
+        let near = 4 * split
+            .fours
+            .iter()
+            .take(fours / 4)
+            .take_while(|four| four.base as usize + NEAR_STEPS + reach <= row_in)
+            .count();
+        let tail_from = kernel.bounds[safe..]
+            .iter()
+            .map(|&(x0, _)| x0)
+            .min()
+            .unwrap_or(in_w);
+        let kept = (in_w - tail_from) * C;
+        let tail_len = kept + reach;
+        let tails = scratch.bytes(2 * tail_len);
+        let (tail_a, tail_b) = tails.split_at_mut(tail_len);
+        // The zeros behind the copied pixels, so the kernel owes nothing to
+        // what the scratch held before this band.
+        tail_a[kept..].fill(0);
+        tail_b[kept..].fill(0);
+        let mut steps = band.chunks_exact_mut(2 * row_out);
+        let mut y = y0;
+        for step in steps.by_ref() {
+            let rows = src[y * row_in..(y + 2) * row_in].split_at(row_in);
+            tail_a[..kept].copy_from_slice(&rows.0[tail_from * C..]);
+            tail_b[..kept].copy_from_slice(&rows.1[tail_from * C..]);
+            let (out_a, out_b) = step.split_at_mut(row_out);
+            h_split_fours::<C, true>(rows, (fours, near), kernel, split, (out_a, out_b));
+            h_split_outputs::<C>(rows, 0, fours..safe, kernel, split, out_a, Some(out_b));
+            let tails = (&*tail_a, &*tail_b);
+            h_split_outputs::<C>(
+                tails,
+                tail_from * C,
+                safe..out_w,
+                kernel,
+                split,
+                out_a,
+                Some(out_b),
+            );
+            y += 2;
+        }
+        let rest = steps.into_remainder();
+        if !rest.is_empty() {
+            let row_a = &src[y * row_in..(y + 1) * row_in];
+            tail_a[..kept].copy_from_slice(&row_a[tail_from * C..]);
+            let rows = (row_a, row_a);
+            h_split_fours::<C, false>(rows, (fours, near), kernel, split, (rest, &mut []));
+            h_split_outputs::<C>(rows, 0, fours..safe, kernel, split, rest, None);
+            h_split_outputs::<C>(
+                (tail_a, tail_a),
+                tail_from * C,
+                safe..out_w,
+                kernel,
+                split,
+                rest,
+                None,
+            );
+        }
+    }
+
+    /// Outputs `0..fours` (a multiple of four) of two rows of three- or
+    /// four-channel pixels over split taps into `outs.0` and, when `TWO_ROWS`
+    /// is true, `outs.1`. Each output sums both rows in one vector (one row
+    /// per 128-bit half) against its broadcast high and low tap halves, and
+    /// every four outputs pack both rows together without a cross-lane shuffle
+    /// ([`h_split_fours_of`]). Windows of up to six groups of four taps run in
+    /// the form fixed to their group count; longer windows loop.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn h_split_fours<const C: usize, const TWO_ROWS: bool>(
+        rows: (&[u8], &[u8]),
+        counts: (usize, usize),
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        outs: (&mut [u8], &mut [u8]),
+    ) {
+        if counts.0 == 0 {
+            return;
+        }
+        // The fixed-group arms below must match `SPLIT_FOURS_MAX_GROUPS`.
+        const _: () = assert!(super::SPLIT_FOURS_MAX_GROUPS == 6);
+        match split.pairs / 2 {
+            1 => h_split_fours_of::<C, 1, TWO_ROWS>(rows, counts, kernel, split, outs),
+            2 => h_split_fours_of::<C, 2, TWO_ROWS>(rows, counts, kernel, split, outs),
+            3 => h_split_fours_of::<C, 3, TWO_ROWS>(rows, counts, kernel, split, outs),
+            4 => h_split_fours_of::<C, 4, TWO_ROWS>(rows, counts, kernel, split, outs),
+            5 => h_split_fours_of::<C, 5, TWO_ROWS>(rows, counts, kernel, split, outs),
+            6 => h_split_fours_of::<C, 6, TWO_ROWS>(rows, counts, kernel, split, outs),
+            _ => h_split_fours_of::<C, 0, TWO_ROWS>(rows, counts, kernel, split, outs),
+        }
+    }
+
+    /// [`h_split_fours`] over windows of `G` groups of four taps; `0` loops
+    /// over `split.pairs / 2` groups ([`split_two_rows`]). Outputs `0..near`
+    /// read both rows by [`SplitTaps`]' `fours` under one bounds test per four
+    /// outputs; `near..fours`, and every four when `G == 0`, test each window
+    /// by itself.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn h_split_fours_of<const C: usize, const G: usize, const TWO_ROWS: bool>(
+        (row_a, row_b): (&[u8], &[u8]),
+        (fours, near): (usize, usize),
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        (out_a, out_b): (&mut [u8], &mut [u8]),
+    ) {
+        let shuffles = (paired::<C>(0), paired::<C>(1));
+        let half = _mm256_set1_epi32(kernel.half());
+        let shift = _mm_cvtsi32_si128(kernel.precision as i32);
+        let groups = if G == 0 { split.pairs / 2 } else { G };
+        let stride = 4 * groups;
+        let reach = 4 * C * (groups - 1) + 16;
+        let row_len = row_a.len().min(row_b.len());
+        let (row_a, row_b) = (&row_a[..row_len], &row_b[..row_len]);
+        let out_len = if TWO_ROWS {
+            out_a.len().min(out_b.len())
+        } else {
+            out_a.len()
+        };
+        let mut place_a = &mut out_a[..out_len];
+        let mut place_b = if TWO_ROWS {
+            &mut out_b[..out_len]
+        } else {
+            out_b
+        };
+        let near = if G == 0 { 0 } else { near.min(fours) };
+        let (taps_near, taps_far) = split.lo[..fours * stride].split_at(near * stride);
+        for (four, taps_four) in split.fours[..near / 4]
+            .iter()
+            .zip(taps_near.chunks_exact(4 * stride))
+        {
+            let base = four.base as usize;
+            let (ra, rb) = (
+                &row_a[base..base + NEAR_STEPS + reach],
+                &row_b[base..base + NEAR_STEPS + reach],
+            );
+            let [s1, s2, s3] = four.steps;
+            let (s1, s2, s3) = (usize::from(s1), usize::from(s2), usize::from(s3));
+            let r0 = split_two_rows_of::<C, G>(
+                &ra[..reach],
+                &rb[..reach],
+                &taps_four[..stride],
+                shuffles,
+                half,
+                shift,
+            );
+            let r1 = split_two_rows_of::<C, G>(
+                &ra[s1..s1 + reach],
+                &rb[s1..s1 + reach],
+                &taps_four[stride..2 * stride],
+                shuffles,
+                half,
+                shift,
+            );
+            let r2 = split_two_rows_of::<C, G>(
+                &ra[s2..s2 + reach],
+                &rb[s2..s2 + reach],
+                &taps_four[2 * stride..3 * stride],
+                shuffles,
+                half,
+                shift,
+            );
+            let r3 = split_two_rows_of::<C, G>(
+                &ra[s3..s3 + reach],
+                &rb[s3..s3 + reach],
+                &taps_four[3 * stride..4 * stride],
+                shuffles,
+                half,
+                shift,
+            );
+            let (bytes_a, bytes_b) = two_rows_of_four::<C>([r0, r1, r2, r3]);
+            place_a = put_four::<C>(place_a, bytes_a);
+            if TWO_ROWS {
+                place_b = put_four::<C>(place_b, bytes_b);
+            }
+        }
+        for (bounds, taps_four) in kernel.bounds[near..fours]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(taps_far.chunks_exact(4 * stride))
+        {
+            let mut rows = [_mm256_setzero_si256(); 4];
+            for k in 0..4 {
+                let at = bounds[k].0 * C;
+                let (wa, wb) = (&row_a[at..at + reach], &row_b[at..at + reach]);
+                let t = &taps_four[k * stride..(k + 1) * stride];
+                rows[k] = if G == 0 {
+                    split_two_rows::<C>(wa, wb, t, shuffles, half, shift)
+                } else {
+                    split_two_rows_of::<C, G>(wa, wb, t, shuffles, half, shift)
+                };
+            }
+            let (bytes_a, bytes_b) = two_rows_of_four::<C>(rows);
+            place_a = put_four::<C>(place_a, bytes_a);
+            if TWO_ROWS {
+                place_b = put_four::<C>(place_b, bytes_b);
+            }
+        }
+    }
+
+    /// Four outputs of two rows from their shifted channel sums (low half
+    /// `row_a`, high half `row_b`): saturating packs put each row's four
+    /// pixels in order inside its 128-bit half, and for three channels one
+    /// in-lane shuffle closes over the unused fourth byte in both rows.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn two_rows_of_four<const C: usize>([r0, r1, r2, r3]: [__m256i; 4]) -> (__m128i, __m128i) {
+        let bytes = _mm256_packus_epi16(_mm256_packs_epi32(r0, r1), _mm256_packs_epi32(r2, r3));
+        let packed = if C == 4 {
+            bytes
+        } else {
+            let closed = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+            _mm256_shuffle_epi8(bytes, _mm256_set_m128i(closed, closed))
+        };
+        (
+            _mm256_castsi256_si128(packed),
+            _mm256_extracti128_si256::<1>(packed),
+        )
+    }
+
+    /// Shifted channel sums of one output across two rows over `G` groups of
+    /// four split taps stored interleaved as `[h0, l0, h1, l1]` per group (low
+    /// half `window_a`, high half `window_b`).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn split_two_rows_of<const C: usize, const G: usize>(
+        window_a: &[u8],
+        window_b: &[u8],
+        taps: &[i32],
+        (first, second): (__m256i, __m256i),
+        half: __m256i,
+        shift: __m128i,
+    ) -> __m256i {
+        let (mut sum_hi, mut sum_lo) = (_mm256_setzero_si256(), half);
+        for group in 0..G {
+            let (Some(a), Some(b), Some(&[h0, l0, h1, l1])) = (
+                window_a[group * 4 * C..].first_chunk::<16>(),
+                window_b[group * 4 * C..].first_chunk::<16>(),
+                taps[group * 4..].first_chunk::<4>(),
+            ) else {
+                break;
+            };
+            let pixels = _mm256_set_m128i(load16(b), load16(a));
+            let p01 = _mm256_shuffle_epi8(pixels, first);
+            let p23 = _mm256_shuffle_epi8(pixels, second);
+            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p01, _mm256_set1_epi32(h0)));
+            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p01, _mm256_set1_epi32(l0)));
+            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p23, _mm256_set1_epi32(h1)));
+            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p23, _mm256_set1_epi32(l1)));
+        }
+        recombined(sum_hi, sum_lo, shift)
+    }
+
+    /// Shifted channel sums of one output across two rows over interleaved
+    /// split taps `[h0, l0, h1, l1]` whose group count is read from `taps`
+    /// (low half `window_a`, high half `window_b`).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn split_two_rows<const C: usize>(
+        window_a: &[u8],
+        window_b: &[u8],
+        taps: &[i32],
+        (first, second): (__m256i, __m256i),
+        half: __m256i,
+        shift: __m128i,
+    ) -> __m256i {
+        let (mut sum_hi, mut sum_lo) = (_mm256_setzero_si256(), half);
+        for (group, &[h0, l0, h1, l1]) in taps.as_chunks::<4>().0.iter().enumerate() {
+            let (Some(a), Some(b)) = (
+                window_a[group * 4 * C..].first_chunk::<16>(),
+                window_b[group * 4 * C..].first_chunk::<16>(),
+            ) else {
+                break;
+            };
+            let pixels = _mm256_set_m128i(load16(b), load16(a));
+            let p01 = _mm256_shuffle_epi8(pixels, first);
+            let p23 = _mm256_shuffle_epi8(pixels, second);
+            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p01, _mm256_set1_epi32(h0)));
+            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p01, _mm256_set1_epi32(l0)));
+            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p23, _mm256_set1_epi32(h1)));
+            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p23, _mm256_set1_epi32(l1)));
+        }
+        recombined(sum_hi, sum_lo, shift)
+    }
+
+    /// Outputs `outputs` of two rows of three- or four-channel pixels over
+    /// interleaved split taps, into `out_a` and, when given, `out_b`: `rows`
+    /// holds the rows' bytes from byte `origin` on.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn h_split_outputs<const C: usize>(
+        (row_a, row_b): (&[u8], &[u8]),
+        origin: usize,
+        outputs: Range<usize>,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        out_a: &mut [u8],
+        mut out_b: Option<&mut [u8]>,
+    ) {
+        let shuffles = (paired::<C>(0), paired::<C>(1));
+        let half = _mm256_set1_epi32(kernel.half());
+        let shift = _mm_cvtsi32_si128(kernel.precision as i32);
+        let zero = _mm256_setzero_si256();
+        let stride = 2 * split.pairs;
+        for x in outputs {
+            let (x0, n) = kernel.bounds[x];
+            let groups = n.div_ceil(4);
+            let at = x0 * C - origin;
+            let span = if groups == 0 {
+                0
+            } else {
+                4 * C * (groups - 1) + 16
+            };
+            let (window_a, window_b) = (&row_a[at..at + span], &row_b[at..at + span]);
+            let taps = &split.lo[x * stride..x * stride + 4 * groups];
+            let shifted = split_two_rows::<C>(window_a, window_b, taps, shuffles, half, shift);
+            let bytes = _mm256_packus_epi16(_mm256_packs_epi32(shifted, shifted), zero);
+            store::<C>(
+                out_a,
+                x,
+                _mm_cvtsi128_si32(_mm256_castsi256_si128(bytes)).to_le_bytes(),
+            );
+            if let Some(out_b) = out_b.as_deref_mut() {
+                store::<C>(
+                    out_b,
+                    x,
+                    _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(bytes)).to_le_bytes(),
+                );
+            }
         }
     }
 
@@ -2907,49 +3329,18 @@ mod avx2 {
         sums
     }
 
-    /// `row` (`C`-channel pixels) as four bytes per pixel at the start of
-    /// `rgbx`, the bytes a pixel lacks zero (the fourth for three channels,
-    /// the last three for one); the bytes past the row keep the scratch's
-    /// zeros.
-    #[target_feature(enable = "avx2")]
+    /// `row` (one-channel pixels) as four bytes per pixel at the start of
+    /// `rgbx`, the last three bytes of each word zero; the bytes past the row
+    /// keep the scratch's zeros.
     #[inline]
-    fn spread<const C: usize>(row: &[u8], rgbx: &mut [u8]) {
-        if C == 4 {
-            rgbx[..row.len()].copy_from_slice(row);
-            return;
-        }
-        if C == 1 {
-            // A level leads its word and the lanes of the channels a grey
-            // row lacks sum zeros; the scratch is resliced to the stores'
-            // exact length first, as below.
-            let (wide, _) = rgbx.split_at_mut(4 * row.len());
-            for (wide, &level) in wide.as_chunks_mut::<4>().0.iter_mut().zip(row) {
-                *wide = u32::from(level).to_le_bytes();
-            }
-            return;
-        }
-        // Four pixels (12 bytes) spread to 16 per step; the step reads 16
-        // bytes, so every group whose read ends inside the row is done here
-        // (`12 * groups + 4 <= row.len()`, which is what `first_chunk` finds)
-        // and the last pixels one by one. The scratch is resliced to the
-        // stores' exact length first, so a short one panics on the bound
-        // instead of being written past.
-        let spread = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
-        let groups = row.len().saturating_sub(4) / 12;
-        let (wide, rest) = rgbx.split_at_mut(16 * groups);
-        for (group, wide) in wide.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            if let Some(bytes) = row[12 * group..].first_chunk::<16>() {
-                store16(wide, _mm_shuffle_epi8(load16(bytes), spread));
-            }
-        }
-        for (pixel, wide) in row[12 * groups..]
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(rest.as_chunks_mut::<4>().0.iter_mut())
-        {
-            wide[..3].copy_from_slice(pixel);
-            wide[3] = 0;
+    fn spread(row: &[u8], rgbx: &mut [u8]) {
+        // A level leads its word and the lanes of the channels a gray row
+        // lacks sum zeros; the scratch is resliced to the stores' exact length
+        // first, so a short one panics on the bound instead of being written
+        // past.
+        let (wide, _) = rgbx.split_at_mut(4 * row.len());
+        for (wide, &level) in wide.as_chunks_mut::<4>().0.iter_mut().zip(row) {
+            *wide = u32::from(level).to_le_bytes();
         }
     }
 
@@ -2961,8 +3352,9 @@ mod avx2 {
         unsafe { _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), bytes) }
     }
 
-    /// Every output of the two spread rows `row_a` (the low halves) and
-    /// `row_b` (the high halves) into `out_a` and, when given, `out_b`.
+    /// Every output of the two spread one-channel rows `row_a` (the low
+    /// halves) and `row_b` (the high halves) into `out_a` and, when given,
+    /// `out_b`.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn h_outputs<const C: usize>(
@@ -4322,8 +4714,8 @@ const KEPT_SETS: usize = 4;
 /// ([`ResampleKernels::held_bytes`], 288 bytes of it the allocation on
 /// x86-64). Four sets of the largest resize a release class asks for
 /// (7680x4320 to 3584x2016) take, by filter, on the portable, AVX2 and
-/// AVX-512 layouts: Bicubic 1,310,944, 1,999,072 and 3,169,408 bytes;
-/// Lanczos 1,689,824, 2,607,328 and 4,098,944; Bilinear 926,096, 1,384,848
+/// AVX-512 layouts: Bicubic 1,310,944, 2,027,744 and 3,169,408 bytes;
+/// Lanczos 1,689,824, 2,636,000 and 4,098,944; Bilinear 926,096, 1,413,520
 /// and 2,233,904. A test holds that
 /// they fit. Were four sets of one size not to fit on an arm, keeping the
 /// fourth would push the least recently used out, and four such sizes in
@@ -8227,6 +8619,208 @@ mod tests {
         }
     }
 
+    /// Pillow 22-bit split-tap resizes equal the per-sample `i64` reference
+    /// across every width-pass road: all three filters; one, three and four
+    /// channels; every output width remainder modulo four (`out_w` from 1
+    /// through 17 and 29 through 33, hitting zero fours, `fours..safe`,
+    /// `safe..out_w`, and `near..fours`); one-row, two-row and odd-height
+    /// frames (kept height and banded height); and scale factors covering
+    /// every group count from one through six, seven and twelve and beyond
+    /// (looping with `G = 0` and empty `fours`), and a downscale past 28:1
+    /// (empty `fours`). On AVX2-capable x86-64 hosts, also invokes
+    /// `WidthPass::Avx2(split).rows::<C>` directly against
+    /// `WidthPass::Portable.rows::<C>` so the AVX2 split-tap pass runs even on
+    /// hosts where `WidthArm::here` selects AVX-512.
+    #[test]
+    fn pillow_split_tap_width_pass_equals_the_i64_reference_across_every_road() {
+        fn check_all<const C: usize>(
+            (in_w, in_h, out_w, out_h): (usize, usize, usize, usize),
+            filter: PilResizeFilter,
+            seed: usize,
+        ) {
+            let data = gradient_of::<C>(in_w, in_h, seed);
+            let actual = resize_pil_bytes::<C>(
+                &data,
+                in_w as u32,
+                in_h as u32,
+                out_w as u32,
+                out_h as u32,
+                filter,
+                KernelQuantization::Pillow,
+            );
+            let expected = per_sample_reference_channels::<C>(
+                &data,
+                in_w,
+                in_h,
+                out_w,
+                out_h,
+                filter,
+                KernelQuantization::Pillow,
+            );
+            assert_same_bytes(
+                &actual,
+                &expected,
+                &format!("C={C} {filter:?} {in_w}x{in_h}->{out_w}x{out_h}"),
+            );
+        }
+
+        // Widths modulo 4 with 1, 2 and 3 rows (odd-only, pairs-only, both),
+        // kept height and resized height.
+        for out_w in [1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 29, 30, 31, 32, 33] {
+            for (in_h, out_h) in [(1, 1), (2, 2), (3, 3), (5, 3)] {
+                for filter in [
+                    PilResizeFilter::Bilinear,
+                    PilResizeFilter::Bicubic,
+                    PilResizeFilter::Lanczos,
+                ] {
+                    check_all::<3>((100, in_h, out_w, out_h), filter, out_w * 7 + in_h);
+                }
+                check_all::<4>((100, in_h, out_w, out_h), PilResizeFilter::Bicubic, out_w);
+                check_all::<1>((100, in_h, out_w, out_h), PilResizeFilter::Bicubic, out_w);
+            }
+        }
+
+        // Group counts G = 1..=6, G = 7 (650->101), G = 12 (1150->101),
+        // 4000->336 Lanczos, empty `fours` (>28:1), narrow source (1 pixel
+        // wide), and upscale past row length.
+        let group_cases = [
+            (1, 3, 7, 3),
+            (37, 3, 61, 3),
+            (160, 3, 101, 3),
+            (250, 3, 101, 3),
+            (350, 3, 101, 3),
+            (450, 3, 101, 3),
+            (550, 3, 101, 3),
+            (650, 3, 101, 3),
+            (1150, 3, 101, 3),
+            (4000, 3, 336, 3),
+            (300, 3, 9, 3),
+            (300, 1, 9, 1),
+            (257, 7, 131, 5),
+        ];
+        for (i, case) in group_cases.into_iter().enumerate() {
+            for filter in [
+                PilResizeFilter::Bilinear,
+                PilResizeFilter::Bicubic,
+                PilResizeFilter::Lanczos,
+            ] {
+                check_all::<3>(case, filter, i * 19 + 5);
+            }
+            check_all::<4>(case, PilResizeFilter::Bicubic, i * 23 + 7);
+            check_all::<1>(case, PilResizeFilter::Bicubic, i * 29 + 11);
+        }
+
+        // On x86-64: verify the exact group counts, the `SPLIT_FOURS_MAX_GROUPS`
+        // table gate (non-empty for G <= 6 within NEAR_STEPS, empty for G > 6
+        // and C == 1), and execute `WidthPass::Avx2(split).rows::<C>` directly
+        // against `WidthPass::Portable` on AVX2-capable hosts (independent of
+        // whether `WidthArm::here` prefers AVX-512).
+        #[cfg(target_arch = "x86_64")]
+        {
+            fn check_avx2_rows<const C: usize>(
+                in_w: usize,
+                rows: usize,
+                out_w: usize,
+                filter: PilResizeFilter,
+                seed: usize,
+            ) -> usize {
+                let kernel = FixedKernel::new(in_w, out_w, filter, KernelQuantization::Pillow);
+                let split = SplitTaps::of_width::<C>(&kernel);
+                assert!(
+                    !split.whole,
+                    "C={C} {filter:?} {in_w}->{out_w} uses split taps"
+                );
+                let groups = split.pairs / 2;
+                if C == 1 {
+                    assert!(split.fours.is_empty(), "C=1 split taps leave fours empty");
+                } else {
+                    assert!(split.hi.is_empty(), "C={C} split taps interleave in lo");
+                    if groups > SPLIT_FOURS_MAX_GROUPS {
+                        assert!(
+                            split.fours.is_empty() && split.fours.capacity() == 0,
+                            "C={C} {filter:?} {in_w}->{out_w} ({groups} groups) skips fours"
+                        );
+                    } else if !four_starts::<C>(&kernel.bounds).is_empty() {
+                        assert_eq!(
+                            split.fours.len(),
+                            out_w / 4,
+                            "C={C} {filter:?} {in_w}->{out_w} ({groups} groups) builds fours"
+                        );
+                    }
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let data = gradient_of::<C>(in_w, rows, seed);
+                    let mut portable = vec![0_u8; rows * out_w * C];
+                    WidthPass::Portable.rows::<C>(
+                        &data,
+                        &kernel,
+                        in_w,
+                        out_w,
+                        0,
+                        &mut portable,
+                        &mut BandScratch::default(),
+                    );
+                    let mut vector = vec![0_u8; rows * out_w * C];
+                    let pass = WidthPass::Avx2(split);
+                    if C != 1 && groups > SPLIT_FOURS_MAX_GROUPS {
+                        let expected_bytes = match &pass {
+                            WidthPass::Avx2(s) => capacity_bytes(&s.lo),
+                            _ => 0,
+                        };
+                        assert_eq!(
+                            pass.heap_bytes(),
+                            expected_bytes,
+                            "C={C} {filter:?} {in_w}->{out_w}: no FourStarts bytes kept"
+                        );
+                    }
+                    pass.rows::<C>(
+                        &data,
+                        &kernel,
+                        in_w,
+                        out_w,
+                        0,
+                        &mut vector,
+                        &mut BandScratch::default(),
+                    );
+                    assert_same_bytes(
+                        &vector,
+                        &portable,
+                        &format!("forced AVX2 C={C} {filter:?} {in_w}x{rows}->{out_w} ({groups}g)"),
+                    );
+                }
+                groups
+            }
+
+            let mut seen_groups = Vec::new();
+            for (i, (in_w, rows, out_w, _)) in group_cases.into_iter().enumerate() {
+                for filter in [
+                    PilResizeFilter::Bilinear,
+                    PilResizeFilter::Bicubic,
+                    PilResizeFilter::Lanczos,
+                ] {
+                    let g = check_avx2_rows::<3>(in_w, rows, out_w, filter, i * 31 + 3);
+                    if filter == PilResizeFilter::Bicubic {
+                        seen_groups.push(g);
+                    }
+                    check_avx2_rows::<4>(in_w, rows, out_w, filter, i * 37 + 5);
+                    check_avx2_rows::<1>(in_w, rows, out_w, filter, i * 41 + 7);
+                }
+            }
+            for out_w in [1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 29, 30, 31, 32, 33] {
+                for rows in [1, 2, 3] {
+                    check_avx2_rows::<3>(100, rows, out_w, PilResizeFilter::Bicubic, out_w + rows);
+                    check_avx2_rows::<4>(100, rows, out_w, PilResizeFilter::Bicubic, out_w + rows);
+                }
+            }
+            for g in [1, 2, 3, 4, 5, 6, 7, 12] {
+                assert!(
+                    seen_groups.contains(&g),
+                    "group count {g} missing from {seen_groups:?}"
+                );
+            }
+        }
+    }
+
     /// A window of the resample computed alone equals the crop of the whole,
     /// under both tap quantizations, on each of three calls through the
     /// process's store (which other tests use at the same time, so the test
@@ -9760,15 +10354,22 @@ mod tests {
         }
         let grey = SplitTaps::of_width::<1>(&torch);
         assert!(grey.whole && grey.pairs.is_multiple_of(8));
-        // Pillow's 22-bit taps do not fit a lane: the split stands.
+        // Pillow's 22-bit taps do not fit a lane: the split stands, separate
+        // for one channel and interleaved `[hi, lo]` in `lo` for three or four.
         let pillow = FixedKernel::new(
             1024,
             336,
             PilResizeFilter::Bilinear,
             KernelQuantization::Pillow,
         );
-        let split = SplitTaps::of_width::<3>(&pillow);
-        assert!(!split.whole && split.hi.len() == split.lo.len());
+        let split_grey = SplitTaps::of_width::<1>(&pillow);
+        assert!(!split_grey.whole && split_grey.hi.len() == split_grey.lo.len());
+        let split_rgb = SplitTaps::of_width::<3>(&pillow);
+        assert!(
+            !split_rgb.whole
+                && split_rgb.hi.is_empty()
+                && split_rgb.lo.len() == 2 * 336 * split_rgb.pairs
+        );
     }
 
     /// Whole taps lie a second time for two outputs a vector: each output's
@@ -9807,10 +10408,11 @@ mod tests {
         assert!(SplitTaps::of_width::<3>(&pillow).wide.is_empty());
     }
 
-    /// Every four outputs of a width pass over whole taps stand with the
-    /// first byte they read and the distance of the other three windows
-    /// from it; a pass whose windows lie further apart than a byte counts
-    /// holds none, so its kernel tests every window by itself.
+    /// Every four outputs of a width pass over whole taps (or split taps over
+    /// three or four channels) stand with the first byte they read and the
+    /// distance of the other three windows from it; a pass whose windows lie
+    /// further apart than a byte counts holds none, so its kernel tests every
+    /// window by itself.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn pil_fours_start_within_a_byte_of_their_first() {
