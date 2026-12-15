@@ -1,0 +1,50 @@
+shows: Under min_load each new key goes to the worker with fewer requests in flight, where round-robin would alternate, and stays there after the load flips.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # One request stays in flight on `a` for the cell's whole length.
+  - send:
+      as: held-a
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # Four new keys, one after the other: each finds `b` idle.
+  - send:
+      as: new
+      count: 4
+      headers: { x-session-id: "k-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Two in flight on `b` now, one on `a`: the load has flipped.
+  - send:
+      as: held-b
+      count: 2
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # The same four keys follow their pins.
+  - send:
+      as: again
+      count: 4
+      headers: { x-session-id: "k-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # New keys go to `a`, now the less loaded.
+  - send:
+      as: fresh
+      count: 2
+      headers: { x-session-id: "fresh-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: new, status: 200, worker: { b: 4 } }
+  - answers: { of: again, status: 200, worker: { b: 4 } }
+  - answers: { of: fresh, status: 200, worker: { a: 2 } }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 6

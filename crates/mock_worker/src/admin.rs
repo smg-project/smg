@@ -34,6 +34,7 @@
 //!   and the generation requests the worker received or was told to stop
 //!   (`all`: every worker).
 //!   HTTP rows add `in_flight` (admitted requests still open) and `peak_in_flight` (most at once).
+//!   `calls` counts each call for the worker's data by method, refused ones too (see the README).
 //! - `GET` and `POST /admin/serving/{port}` read and set HTTP or gRPC health.
 //!   With `{"serving":false}`, `/health` and `/health_generate` return 503 instead of 200.
 //! - `POST /admin/load/{worker}` with the fields of a load report: what the
