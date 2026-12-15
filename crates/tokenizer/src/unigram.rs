@@ -46,6 +46,35 @@ struct Best {
     id: u32,
 }
 
+/// Minimum characters of [`UnigramEncoder::unit`] counted by the scan
+/// (three-byte CJK characters beyond ASCII, or unkept ASCII bytes other than
+/// a carriage return) seen before a stopping character for
+/// [`UnigramEncoder::mapped`] to split a non-empty taken prefix instead of
+/// handing the stretch whole to the library.
+const SPLIT_UNITS: usize = 1;
+// `mapped` reads `bytes[at - 1]` and `at - 3` only once a counted character
+// stands before `at`.
+const _: () = assert!(SPLIT_UNITS >= 1);
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes passed to [`UnigramEncoder::map_taken`] on the current thread,
+    /// used by tests to verify that [`UnigramEncoder::mapped`] matches
+    /// [`UnigramEncoder::taken`], apart from a stretch that opens with a kept
+    /// line feed right before a stopping character.
+    static TAKEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Second UTF-8 byte of a three-byte scalar value (`U+0800..=U+FFFF`).
+const fn utf8_b1(code: u32) -> u8 {
+    0x80 | ((code >> 6) & 0x3F) as u8
+}
+
+/// Third UTF-8 byte of a three-byte scalar value (`U+0800..=U+FFFF`).
+const fn utf8_b2(code: u32) -> u8 {
+    0x80 | (code & 0x3F) as u8
+}
+
 /// CJK Symbols and Punctuation, up to the tone marks U+302A to U+302F
 /// (class Extend).
 const CJK_PUNCTUATION_FIRST: u32 = 0x3000;
@@ -335,7 +364,7 @@ impl UnigramEncoder {
     /// a time, and between two bytes of ASCII there is always a cluster
     /// boundary (a carriage return before a line feed apart). So a run of
     /// bytes the map keeps is copied as it is, and the rest is mapped by
-    /// [`Self::stretch`]; a kept byte beside a character beyond ASCII goes
+    /// [`Self::mapped`]; a kept byte beside a character beyond ASCII goes
     /// with that character, for the two may be one cluster.
     fn normalized<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
         if text.bytes().all(|byte| self.keeps(byte)) {
@@ -345,20 +374,121 @@ impl UnigramEncoder {
     }
 
     /// `text`, which holds a byte the map may change, as the map leaves it:
-    /// each run of bytes the map keeps copied, and [`Self::stretch`]
-    /// writing the rest. `#[inline(never)]`: a text the map keeps whole
-    /// pays its check in [`Self::normalized`] and nothing of this function.
+    /// each run of bytes the map keeps is copied, and each stretch between
+    /// runs is mapped according to what the scan saw in it. A stretch with
+    /// no stopping character (neither a carriage return nor a character
+    /// beyond ASCII for which [`Self::unit`] is false) is mapped one
+    /// character at a time by [`Self::map_taken`], with no library call. A
+    /// stretch with a stopping character after at least [`SPLIT_UNITS`]
+    /// counted characters (a character of [`Self::unit`] beyond ASCII, or an
+    /// unkept ASCII byte other than a carriage return — line feeds, tabs,
+    /// controls, and map-changed ASCII) and a non-empty taken prefix maps
+    /// that prefix by [`Self::map_taken`] and hands the rest to the library
+    /// in one call. Any other stretch with a stopping character goes to the
+    /// library whole, scanned in a tight loop to the next copied run. Every
+    /// character taken by [`Self::map_taken`] has the stretch's start or a
+    /// taken character on its left (never a carriage return, for
+    /// [`Self::kept`] holds none) and either a line feed's right edge, a
+    /// character of [`Self::unit`], or the stretch's end on its right, so
+    /// under the property [`Self::unit`] states each is a cluster of its
+    /// own. `#[inline(never)]`: a text the map keeps whole pays its check in
+    /// [`Self::normalized`] and nothing of this function.
     #[inline(never)]
     fn mapped<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
         let bytes = text.as_bytes();
         out.clear();
         let mut done = 0;
         let mut at = 0;
+        // Whether `bytes[done..at]` has met a stopping character, how many
+        // counted `unit` characters (CJK beyond ASCII, or unkept ASCII other
+        // than `\r`) appeared before it, whether `at` sits right after a
+        // three-byte CJK character, and the byte offset where the taken
+        // prefix ends when `stopped` is true and `units >= SPLIT_UNITS`.
+        let mut stopped = false;
+        let mut units = 0usize;
+        let mut last_cjk = false;
+        let mut taken_end = 0usize;
         while at < bytes.len() {
-            if !self.keeps(bytes[at]) {
+            let byte = bytes[at];
+            if byte >= 0x80 {
+                if Self::unit(bytes, at) {
+                    units += 1;
+                    last_cjk = true;
+                    at += 3;
+                    continue;
+                }
+                if units >= SPLIT_UNITS {
+                    taken_end = if last_cjk {
+                        at - 3
+                    } else if bytes[at - 1] != b'\n' {
+                        at - 1
+                    } else {
+                        at
+                    };
+                }
+                stopped = true;
+                at += byte.leading_ones() as usize;
+            } else if !self.keeps(byte) {
+                if byte == b'\r' {
+                    taken_end = at;
+                    stopped = true;
+                } else {
+                    units += 1;
+                    last_cjk = false;
+                    at += 1;
+                    continue;
+                }
                 at += 1;
+            }
+            if stopped {
+                // Tight scan to the next kept run once the stretch has stopped:
+                // no per-byte `stopped` or `unit` checks until the stretch ends.
+                while at < bytes.len() {
+                    if !self.keeps(bytes[at]) {
+                        at += 1;
+                        continue;
+                    }
+                    // Kept inline with its twin in the not-stopped path below so the
+                    // scan stays flat inside `mapped` without extra reloads; a mismatch
+                    // fails `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
+                    let mut start = at;
+                    while at < bytes.len() && self.keeps(bytes[at]) {
+                        at += 1;
+                    }
+                    let mut end = at;
+                    if start > 0 && (bytes[start - 1] >= 0x80 || bytes[start - 1] == b'\r') {
+                        start += 1;
+                    }
+                    if end < bytes.len() && bytes[end] >= 0x80 {
+                        end -= 1;
+                    }
+                    if start < end {
+                        if done < start {
+                            // Kept inline with its twin in the end-of-text tail below so the
+                            // scan stays flat inside `mapped` without extra reloads; a mismatch
+                            // fails `line_feed_and_every_split_class_splits_before_a_stop`.
+                            if units >= SPLIT_UNITS && taken_end > done {
+                                let rest = map.normalize_string(&text[taken_end..start]);
+                                out.reserve((taken_end - done) + rest.len());
+                                Self::map_taken(map, &text[done..taken_end], out);
+                                out.push_str(&rest);
+                            } else {
+                                out.push_str(&map.normalize_string(&text[done..start]));
+                            }
+                        }
+                        out.push_str(&text[start..end]);
+                        done = end;
+                        stopped = false;
+                        units = 0;
+                        last_cjk = false;
+                        break;
+                    }
+                }
                 continue;
             }
+            // Kept inline with its twin in the stopped scan above so the scan
+            // stays flat inside `mapped` without extra reloads; a mismatch fails
+            // `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
             let mut start = at;
             while at < bytes.len() && self.keeps(bytes[at]) {
                 at += 1;
@@ -370,61 +500,56 @@ impl UnigramEncoder {
             if end < bytes.len() && bytes[end] >= 0x80 {
                 end -= 1;
             }
+            last_cjk = false;
             if start < end {
                 if done < start {
-                    Self::stretch(map, &text[done..start], out);
+                    Self::map_taken(map, &text[done..start], out);
                 }
                 out.push_str(&text[start..end]);
                 done = end;
+                units = 0;
             }
         }
         if done < bytes.len() {
-            Self::stretch(map, &text[done..], out);
+            if !stopped {
+                Self::map_taken(map, &text[done..], out);
+            // Kept inline with its twin in the stopped scan above so the scan
+            // stays flat inside `mapped` without extra reloads; a mismatch fails
+            // `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
+            } else if units >= SPLIT_UNITS && taken_end > done {
+                let rest = map.normalize_string(&text[taken_end..]);
+                out.reserve((taken_end - done) + rest.len());
+                Self::map_taken(map, &text[done..taken_end], out);
+                out.push_str(&rest);
+            } else {
+                out.push_str(&map.normalize_string(&text[done..]));
+            }
         }
         out
     }
 
-    /// `stretch` as the character map leaves it, written to `out`. The
-    /// stretch starts at the start of a text or at a byte of ASCII, and
-    /// ends so too. The library maps a stretch one grapheme cluster at a
-    /// time. The map is asked for each character of the prefix
-    /// [`Self::taken`] gives, as the library asks it for a cluster of one
-    /// character, and the rest of the stretch goes to the library whole, in
-    /// one call; a stretch with no such prefix goes to the library whole.
-    fn stretch(map: &Precompiled, stretch: &str, out: &mut String) {
+    /// `stretch`, every character of which is a byte of ASCII or a
+    /// three-byte character of [`Self::unit`] taken alone, as the character
+    /// map leaves it, written to `out`.
+    fn map_taken(map: &Precompiled, stretch: &str, out: &mut String) {
         let bytes = stretch.as_bytes();
-        let taken = Self::taken(bytes);
-        if taken == 0 {
-            out.push_str(&map.normalize_string(stretch));
-            return;
-        }
+        #[cfg(test)]
+        TAKEN_BYTES.with(|count| count.set(count.get() + bytes.len()));
         let mut at = 0;
-        while at < taken {
+        while at < bytes.len() {
             let end = if bytes[at] < 0x80 { at + 1 } else { at + 3 };
             let character = &stretch[at..end];
             out.push_str(map.transform(character).unwrap_or(character));
             at = end;
         }
-        if taken < bytes.len() {
-            out.push_str(&map.normalize_string(&stretch[taken..]));
-        }
     }
 
     /// How many bytes from the start of `bytes`, a stretch, are taken one
-    /// character at a time. A byte of ASCII other than a carriage return,
-    /// or a character of three bytes for which [`Self::unit`] holds, is
-    /// taken where the character after it is one for which [`Self::unit`]
-    /// holds or the stretch ends; a line feed is taken whatever follows it,
-    /// for the segmenter cuts after every line feed. The walk stops at the
-    /// first character it does not take and does not go on past it. Each
-    /// character taken has the stretch's start or a character taken before
-    /// it on its left, and neither is a carriage return: a stretch never
-    /// starts right after one, for [`Self::kept`] holds no carriage return
-    /// and so a run copied as it is never ends with one. So, under the
-    /// property [`Self::unit`] states and the test
-    /// `every_character_of_the_ranges_is_cut_from_its_neighbors` checks,
-    /// each character taken is a cluster of its own, and the end of the
-    /// prefix is a place no cluster spans.
+    /// character at a time: the prefix rule [`Self::mapped`] computes in
+    /// one pass while finding stretches, except that a stretch which opens
+    /// with a kept line feed right before a stopping character (no counted
+    /// character before the stop) goes to the library whole.
+    #[cfg(test)]
     fn taken(bytes: &[u8]) -> usize {
         let mut at = 0;
         while at < bytes.len() {
@@ -466,22 +591,71 @@ impl UnigramEncoder {
     /// code point of the ranges to the property in every build. Hangul is
     /// not taken: its syllables join the jamo after them, and the ranges
     /// hold characters of the class Other only.
+    #[inline]
     fn unit(bytes: &[u8], at: usize) -> bool {
+        const E3_PUNC_FIRST: u8 = utf8_b2(CJK_PUNCTUATION_FIRST);
+        const E3_PUNC_LAST: u8 = utf8_b2(CJK_PUNCTUATION_LAST);
+        const E3_MID_FIRST: u8 = utf8_b2(CJK_PUNCTUATION_MIDDLE_FIRST);
+        const E3_MID_LAST: u8 = utf8_b2(CJK_PUNCTUATION_MIDDLE_LAST);
+        const E3_END_FIRST: u8 = utf8_b2(CJK_PUNCTUATION_END_FIRST);
+        const E3_END_LAST: u8 = utf8_b2(CJK_PUNCTUATION_END_LAST);
+        const E3_HIRA_FIRST: u8 = utf8_b2(HIRAGANA_FIRST);
+        const E3_HIRA_LAST: u8 = utf8_b2(HIRAGANA_LAST);
+        const E3_KANA_FIRST: u8 = utf8_b2(KANA_FIRST);
+        const E3_KANA_LAST_B1: u8 = utf8_b1(KANA_LAST);
+        const E3_KATA_EXT_B1: u8 = utf8_b1(KATAKANA_EXTENSIONS_FIRST);
+        const E3_KATA_EXT_FIRST: u8 = utf8_b2(KATAKANA_EXTENSIONS_FIRST);
+        const E3_KATA_EXT_LAST: u8 = utf8_b2(KATAKANA_EXTENSIONS_LAST);
+        const E3_EXT_A_B1: u8 = utf8_b1(IDEOGRAPHS_EXTENSION_A_FIRST);
+        const E4_EXT_A_LAST_B1: u8 = utf8_b1(IDEOGRAPHS_EXTENSION_A_LAST);
+        const E4_IDEO_FIRST_B1: u8 = utf8_b1(IDEOGRAPHS_FIRST);
+        const E9_IDEO_LAST_B0: u8 = 0xE0 | (IDEOGRAPHS_LAST >> 12) as u8;
+        const EF_COMPAT_FIRST_B1: u8 = utf8_b1(COMPATIBILITY_IDEOGRAPHS_FIRST);
+        const EF_COMPAT_LAST_B1: u8 = utf8_b1(COMPATIBILITY_IDEOGRAPHS_LAST);
+        const EF_FULL_FIRST_B1: u8 = utf8_b1(FULLWIDTH_FORMS_FIRST);
+        const EF_FULL_FIRST_B2: u8 = utf8_b2(FULLWIDTH_FORMS_FIRST);
+        const EF_FULL_LAST_B1: u8 = utf8_b1(FULLWIDTH_FORMS_LAST);
+        const EF_FULL_LAST_B2: u8 = utf8_b2(FULLWIDTH_FORMS_LAST);
+
         let first = bytes[at];
         match first {
-            ..0x80 => true,
-            0xE3..=0xE9 | 0xEF => {
-                let code = u32::from(first & 0x0F) << 12
-                    | u32::from(bytes[at + 1] & 0x3F) << 6
-                    | u32::from(bytes[at + 2] & 0x3F);
-                Self::alone(code)
+            ..0x80 | 0xE5..=E9_IDEO_LAST_B0 => true,
+            0xE4 => {
+                let b1 = bytes[at + 1];
+                b1 <= E4_EXT_A_LAST_B1 || b1 >= E4_IDEO_FIRST_B1
             }
+            0xE3 => {
+                let b1 = bytes[at + 1];
+                if b1 >= E3_EXT_A_B1 {
+                    return true;
+                }
+                let b2 = bytes[at + 2];
+                match b1 {
+                    0x80 => {
+                        (E3_PUNC_FIRST..=E3_PUNC_LAST).contains(&b2)
+                            || (E3_MID_FIRST..=E3_MID_LAST).contains(&b2)
+                            || (E3_END_FIRST..=E3_END_LAST).contains(&b2)
+                    }
+                    0x81 => b2 >= E3_HIRA_FIRST,
+                    0x82 => b2 <= E3_HIRA_LAST || b2 >= E3_KANA_FIRST,
+                    E3_KANA_LAST_B1 => true,
+                    E3_KATA_EXT_B1 => (E3_KATA_EXT_FIRST..=E3_KATA_EXT_LAST).contains(&b2),
+                    _ => false,
+                }
+            }
+            0xEF => match bytes[at + 1] {
+                EF_COMPAT_FIRST_B1..=EF_COMPAT_LAST_B1 => true,
+                EF_FULL_FIRST_B1 => bytes[at + 2] >= EF_FULL_FIRST_B2,
+                EF_FULL_LAST_B1 => bytes[at + 2] <= EF_FULL_LAST_B2,
+                _ => false,
+            },
             _ => false,
         }
     }
 
     /// Whether `code`, a code point of three bytes in UTF-8, is of the
-    /// ranges [`Self::unit`] takes alone. The ideographs are asked first.
+    /// ranges [`Self::unit`] takes alone.
+    #[cfg(test)]
     fn alone(code: u32) -> bool {
         matches!(code, IDEOGRAPHS_FIRST..=IDEOGRAPHS_LAST)
             || matches!(
