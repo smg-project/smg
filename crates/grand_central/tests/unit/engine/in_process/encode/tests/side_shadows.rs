@@ -467,8 +467,8 @@ fn paired(host: &Host, asks: &impl LendsLists) -> DecideOutcome {
     decided.expect("a whole decision").0
 }
 
-/// With an empty pair list, a subset hint or a hard demand that empties a side causes a shed
-/// before the encode pass. The pair entry counts skips for the same sheds.
+/// This test pins a limit for requests without items. When a pair list is empty, a subset hint
+/// or a hard demand that empties a side causes a shed before the pass. The pair entry counts skips.
 #[test]
 fn over_a_list_with_no_worker_a_demanding_or_hinted_encode_request_counts_no_side() {
     let next = [Some(Rule::Place(0)); 2];

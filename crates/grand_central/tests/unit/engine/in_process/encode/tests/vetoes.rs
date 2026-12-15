@@ -211,7 +211,7 @@ fn a_stage_of_the_encode_profile_reads_the_encoders_mask_and_hold() {
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(encoders.len(), 1);
     assert_eq!(read(), [none()]);
-    // Stock filters leave only encoder 1 open, so the key sees an empty mask.
+    // Stock filters close held encoder 2. The key sees only encoder 1 of class 1 and an empty mask.
     let mut host = filtering("reads-vetoes", false, &catalog, 3);
     host.encoder_vetoes = [vec![2], vec![2]];
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
