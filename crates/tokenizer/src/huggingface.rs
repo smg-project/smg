@@ -586,7 +586,7 @@ impl DirectEncoders {
         &mut self,
         model: &ModelWrapper,
         listing: Option<&Listing>,
-        walk: Option<&[[u32; 3]]>,
+        walk: Option<Box<[[u32; 3]]>>,
     ) {
         if let Some(native) = &mut self.native {
             native.seed_vocabulary(model, listing, walk);
@@ -1695,8 +1695,7 @@ impl HuggingFaceTokenizer {
                 .and_then(|read| read.pairs.take());
         }
         let tokenizer = HfTokenizer::from(tokenizer);
-        encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked.as_deref());
-        drop(walked);
+        encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked);
         let glm = tokenizer_path.parent().and_then(glm::Checkpoint::load);
         let renderer = glm
             .as_ref()
