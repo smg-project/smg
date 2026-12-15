@@ -4,18 +4,18 @@ workers:
   - name: a
 
 script:
-  # Counts of 1, 2, 4 and 8, one send for each binding. A gold long prompt
-  # holds for all four bindings and takes the first; a gold short one holds
-  # for the second and the fourth; a long one of no tier for the third and
-  # the fourth.
+  # Counts of 1, 2, 4 and 8, one send for each binding. A gold prompt of
+  # 600 holds for all four bindings and takes the first; a gold one of 500
+  # holds for the second, third and fourth, so it tells the second from the
+  # third; a prompt of 600 with no tier holds for the third and the fourth.
   - send: { as: gold-long, count: 1, headers: { x-tier: gold }, prompt_tokens: 600 }
-  - send: { as: gold-short, count: 2, headers: { x-tier: gold }, prompt_tokens: 100 }
+  - send: { as: gold-middling, count: 2, headers: { x-tier: gold }, prompt_tokens: 500 }
   - send: { as: long, count: 4, prompt_tokens: 600 }
   - send: { as: short, count: 8, prompt_tokens: 100 }
 
 expect:
   - answers: { of: gold-long, status: 200 }
-  - answers: { of: gold-short, status: 200 }
+  - answers: { of: gold-middling, status: 200 }
   - answers: { of: long, status: 200 }
   - answers: { of: short, status: 200 }
   - metric:

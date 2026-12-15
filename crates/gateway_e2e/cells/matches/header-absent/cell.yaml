@@ -8,7 +8,7 @@ script:
   # value, would move a total.
   - send: { as: gold, count: 1, headers: { x-tier: gold } }
   - send: { as: other-value, count: 2, headers: { x-tier: anything } }
-  # Another header, which the view does not list: no x-tier is carried.
+  # Another header, which the view lists: it is carried, but no x-tier is.
   - send: { as: other-header, count: 4, headers: { x-class: gold } }
   - send: { as: bare, count: 8 }
 

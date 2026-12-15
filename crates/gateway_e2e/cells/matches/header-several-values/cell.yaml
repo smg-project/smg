@@ -9,8 +9,8 @@ script:
   - send: { as: gold, count: 1, headers: { x-tier: gold } }
   - send: { as: silver, count: 2, headers: { x-tier: silver } }
   - send: { as: bronze, count: 4, headers: { x-tier: bronze } }
-  # The match compares the value as the request wrote it: no case is
-  # folded, as the priority table's values are.
+  # The match compares the value as the request wrote it: unlike the
+  # priority table's values, it folds no case.
   - send: { as: upper, count: 8, headers: { x-tier: Gold } }
   # A listed value is no prefix.
   - send: { as: longer, count: 16, headers: { x-tier: golden } }

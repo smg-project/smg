@@ -3,7 +3,7 @@
 # asks the header's presence alone.
 apiVersion: smg.policy/v1
 view:
-  headers: [x-tier]
+  headers: [x-class, x-tier]
 profiles:
   carried:
     pick: round-robin

@@ -1,6 +1,6 @@
 shows: A gateway that does not trust the tenant header keeps each request's tenant at its address, so a tenant header moves no request off the binding of that address.
 
-# No `--trust-tenant-header`: the `x-smg-tenant-id` header names no tenant.
+# The gateway does not trust the tenant header: `x-smg-tenant-id` names no tenant.
 
 workers:
   - name: a
