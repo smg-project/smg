@@ -481,27 +481,33 @@ async fn a_plan_a_narrowed_window_cannot_fit_stops_waiting_at_once() {
     assert_eq!(decode.pd_waiting_rooms(), 0, "the place is given back");
 }
 
-/// A claim holds only if the window read after it is no narrower than the
-/// reading it was made against.
+/// A try is decided by the newest window it reads: a claim holds only if
+/// the window read after it is no narrower, else the try runs again on that
+/// reading, which may find the plan wider than the window.
 #[test]
-fn a_claim_holds_only_if_the_window_after_it_is_no_narrower() {
-    for (held, window, after, holds) in [
-        (0, 2, 2, true),
-        (0, 2, 3, true),
-        (1, 2, 1, false),
-        (0, 2, 1, false),
-        (2, 2, 2, false),
+fn a_try_is_decided_by_the_newest_window_it_reads() {
+    for (held, rooms, readings, tried, window) in [
+        (0, 1, &[2, 2][..], Try::Claimed, 2),
+        (0, 1, &[2, 3][..], Try::Claimed, 2),
+        (0, 1, &[2, 1, 1][..], Try::Claimed, 1),
+        (1, 1, &[2, 1][..], Try::Full, 1),
+        (2, 1, &[2][..], Try::Full, 2),
+        (0, 2, &[2, 1][..], Try::Wider, 1),
+        (0, 2, &[1][..], Try::Wider, 1),
     ] {
         let decode = decode_worker("http://d-reread:8000", None);
-        assert!(decode.try_admit_pd(held, window));
-        let place = Place::take(decode.as_ref(), 1);
-        let claimed = place.claim(1, window, || after);
+        assert!(decode.try_admit_pd(held, 2));
+        let mut reads = readings.iter().copied();
+        let place = Place::take(decode.as_ref(), rooms);
+        let decided = place.claim(rooms, || reads.next().expect("a reading"));
         drop(place);
+        let claimed = matches!(tried, Try::Claimed);
         assert_eq!(
-            (claimed, decode.pd_admitted()),
-            (holds, held + usize::from(holds)),
-            "{held} held, a window of {window} then {after}"
+            (decided, decode.pd_admitted()),
+            ((tried, window), held + if claimed { rooms } else { 0 }),
+            "{held} held, {rooms} rooms, readings {readings:?}"
         );
+        assert_eq!(reads.next(), None, "every reading is taken");
     }
 }
 
@@ -590,6 +596,32 @@ fn a_window_a_record_states_moves_the_gauge() {
     let line = rendered
         .lines()
         .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9910\""))
+        .unwrap_or_else(|| panic!("no window gauge:\n{rendered}"));
+    assert!(line.ends_with(" 8"), "{line}");
+}
+
+/// A rebuilt decode worker's gauge follows the window of the new object,
+/// which the gate reads, not that of the object it replaced.
+#[test]
+fn the_gauge_follows_the_window_of_a_rebuilt_decode() {
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let decode = decode_worker("grpc://127.0.0.1:9911", None);
+    let rendered = render_with_recorder(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            announce_decode_window(decode.as_ref());
+            let rebuilt: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&decode).build());
+            follow_rebuilt_decode_window(rebuilt.as_ref());
+            rebuilt.record_running_window(&stating(8));
+            tokio::task::yield_now().await;
+        });
+    });
+    let line = rendered
+        .lines()
+        .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9911\""))
         .unwrap_or_else(|| panic!("no window gauge:\n{rendered}"));
     assert!(line.ends_with(" 8"), "{line}");
 }

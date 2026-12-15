@@ -173,17 +173,26 @@ impl<'a> Place<'a> {
         self.worker.pd_wake(self.place)
     }
 
-    /// Claim `rooms` against `window`, this try's reading. A record may narrow
-    /// it meanwhile, so the claim holds only if `reread`, after it, is no narrower.
-    fn claim(&self, rooms: usize, window: usize, reread: impl FnOnce() -> usize) -> bool {
-        if !(self.may_claim() && self.worker.try_admit_pd(rooms, window)) {
-            return false;
-        }
-        if reread() < window {
+    /// One try for `rooms`, under the window `read` gives, and the reading
+    /// that decided it. A record may narrow the window meanwhile, so a claim
+    /// holds only if the window read after it is no narrower. A narrower
+    /// reading gives the claim back and decides the try again.
+    fn claim(&self, rooms: usize, mut read: impl FnMut() -> usize) -> (Try, usize) {
+        let mut window = read();
+        loop {
+            if rooms > window {
+                return (Try::Wider, window);
+            }
+            if !(self.may_claim() && self.worker.try_admit_pd(rooms, window)) {
+                return (Try::Full, window);
+            }
+            let after = read();
+            if after >= window {
+                return (Try::Claimed, window);
+            }
             self.worker.release_pd(rooms);
-            return false;
+            window = after;
         }
-        true
     }
 }
 
@@ -194,6 +203,7 @@ impl Drop for Place<'_> {
 }
 
 /// What one try inside the wait came to.
+#[derive(Debug, PartialEq, Eq)]
 enum Try {
     Claimed,
     /// The window is full, or an older place is in line for the rooms.
@@ -286,17 +296,11 @@ pub(crate) async fn admit_decode(
         // mid-wait included.
         let place = Place::take(decode.as_ref(), rooms);
         let wake = place.wake();
-        // A load record may narrow the window during the wait, so each try
-        // reads it once and that reading decides the try and names the answer.
+        // The reading that decided the last try names the answer.
         claim_within(wait, wake.as_deref(), || {
-            window = window_now(decode.as_ref(), window);
-            if rooms > window {
-                Try::Wider
-            } else if place.claim(rooms, window, || window_now(decode.as_ref(), window)) {
-                Try::Claimed
-            } else {
-                Try::Full
-            }
+            let (tried, read) = place.claim(rooms, || window_now(decode.as_ref(), window));
+            window = read;
+            tried
         })
         .await
     };
@@ -377,9 +381,9 @@ pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried 
     };
     let rooms = rooms.max(1);
     let place = Place::take(decode.as_ref(), rooms);
-    let claimed = place.claim(rooms, window, || window_now(decode.as_ref(), window));
+    let (tried, _) = place.claim(rooms, || window_now(decode.as_ref(), window));
     drop(place);
-    if claimed {
+    if matches!(tried, Try::Claimed) {
         Tried::Claimed(PdAdmissionGuard {
             worker: Arc::clone(decode),
             rooms,
@@ -416,11 +420,7 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
     if !matches!(worker.worker_type(), WorkerType::Decode) {
         return;
     }
-    // Subscribed before the read, so a move made after it is still published.
-    let moves = worker.running_window_moves();
-    let window = admission_window(worker);
-    Metrics::set_pd_admission_window(worker.url(), window);
-    match window {
+    match publish_decode_window(worker) {
         Some(window) => debug!(
             worker = worker.redacted_url(),
             window, "PD admission bounds dispatch to this decode worker by its running window"
@@ -435,9 +435,28 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
              runs at once queues at the engine, not at the gateway"
         ),
     }
+}
+
+/// Publish the window of a decode worker that an update rebuilt, as
+/// `announce_decode_window` did for the object it replaced, which the gate
+/// no longer reads; the announcement is not made again.
+pub(crate) fn follow_rebuilt_decode_window(worker: &dyn Worker) {
+    if matches!(worker.worker_type(), WorkerType::Decode) {
+        publish_decode_window(worker);
+    }
+}
+
+/// Publish the window the gate reads for `worker`, and each move a load
+/// record makes to it while `worker` lives.
+fn publish_decode_window(worker: &dyn Worker) -> Option<u16> {
+    // Subscribed before the read, so a move made after it is still published.
+    let moves = worker.running_window_moves();
+    let window = admission_window(worker);
+    Metrics::set_pd_admission_window(worker.url(), window);
     if let Some(moves) = moves.filter(|_| !PD_ADMISSION_DISABLED.load(Ordering::Relaxed)) {
         publish_window_moves(worker.url(), moves);
     }
+    window
 }
 
 /// Publish each window a load record moves the worker at `url` to, as the
