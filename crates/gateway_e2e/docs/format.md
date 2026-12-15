@@ -17,10 +17,10 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
 | `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Not supported yet. |
-| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. See [the controller bed](deployment.md). |
+| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. A name follows the rule of a gateway's name, and no program of the cell shares it. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
-| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. |
+| `gateways` | The gateways' names, each a process of its own: small letters, digits and dashes, and no other program's name, `worker-<name>` included. Unwritten, one gateway named `gateway`. |
 | `not_under` | Cases the cell is not run in: each names values of `mode`, `wire` and `gateways`, and a `why`. Not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
@@ -49,7 +49,7 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one o
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. The requests of an open send always leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
-| `held` | `true`, on an open send to the gateway: the gateway holds the requests. The next step is an `until` of a metric that waits for them, or the cell is refused. | The step waits for the workers' count. |
+| `held` | `true`, on an open send to the gateway: the gateway holds the requests. The next step is an `until` of a metric that waits for them, or the cell is refused. Not supported yet under `controller`. | The step waits for the workers' count. |
 | `path` | The route. It begins with `/`. | `/v1/chat/completions` |
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
@@ -94,7 +94,7 @@ A cell reads the refusals it expects with a send that is not open.
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
 **`until`** pauses the script until a condition holds, and fails the cell when it does not hold in time.
-The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of the gateway's metrics page.
+The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of the gateway's metrics page. `report_read` is not supported yet under `controller`.
 
 | Word | What it is | Unwritten |
 |---|---|---|

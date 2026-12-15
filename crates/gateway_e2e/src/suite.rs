@@ -354,6 +354,11 @@ pub async fn run(
         let of = || format!("the cell {}", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
         cell.cell.check().with_context(of)?;
+        ensure!(
+            settings.programs.controller.is_some() || !cell.cell.states_controller(),
+            "the cell {} states a controller, and no controller program is named",
+            cell.name
+        );
     }
     // Each named cell's run folder is made, or taken as the harness's own,
     // here, ahead of every cell: two names are one where the file system of

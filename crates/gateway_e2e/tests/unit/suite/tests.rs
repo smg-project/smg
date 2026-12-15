@@ -64,6 +64,33 @@ async fn a_cell_whose_bed_does_not_come_up_fails_and_fails_the_run() {
     assert_eq!(exit_code(&[passed]), ALL_PASSED);
 }
 
+#[tokio::test]
+async fn a_controller_cell_with_no_controller_program_is_refused_before_a_run_folder_is_touched() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let only = cells.join("plans/only");
+    let cell_file = fs::read_to_string(only.join(CELL_FILE)).unwrap();
+    fs::write(
+        only.join(CELL_FILE),
+        format!("{cell_file}controller: {{ replicas: [lead] }}\n"),
+    )
+    .unwrap();
+    let controlled = cell::load(&cells, &only).unwrap();
+    let out = root.path().join("out");
+    let kept = out.join("plans/only").join(SEEN_FILE);
+    bed::own_run_folder(&out.join("plans/only")).unwrap();
+    fs::write(&kept, "kept").unwrap();
+    let mut settings = stand_ins(out);
+    settings.programs.controller = None;
+
+    let refused = run(vec![controlled], &[], settings).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("no controller program"),
+        "{refused:#}"
+    );
+    assert_eq!(fs::read_to_string(kept).unwrap(), "kept");
+}
+
 #[test]
 fn a_run_folder_that_meets_the_cells_folder_is_refused() {
     let root = tempfile::tempdir().unwrap();
