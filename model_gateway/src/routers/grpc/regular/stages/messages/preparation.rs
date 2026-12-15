@@ -175,6 +175,7 @@ impl MessagePreparationStage {
         let switch = utils::messages_reasoning_starts_in_prefill_for(
             request,
             provider,
+            processed_messages.generation_prompt,
             processed_messages.continued_final_message,
             tokenizer.as_ref(),
         );
@@ -230,13 +231,8 @@ impl MessagePreparationStage {
             reading.as_ref(),
             prompt_thought,
             || {
-                utils::resolve_user_thinking(
-                    None,
-                    request.reasoning_effort(),
-                    request.thinking_toggle(),
-                    tokenizer.as_ref(),
-                    provider,
-                ) == Some(false)
+                utils::messages_user_thinking_for(request, provider, tokenizer.as_ref())
+                    == Some(false)
             },
             request.is_stream(),
             &processed_messages.text,
