@@ -1,6 +1,4 @@
-//! The loop's log lines: the one line a streak of a fallen term, of late
-//! renewals and of a record that is gone, a take's lines of its wait and of
-//! leading, and the lines of a holder whose record is emptied.
+//! The election logs a take and the start of leadership separately when the fence opens later.
 
 use super::*;
 
@@ -29,10 +27,7 @@ fn a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again() {
     let follower = Elector::new(Box::new(lease.clone()), "b@127.0.0.1:2", settings)
         .expect("the settings are in order");
     let (standing, mut stood) = watch::channel(ElectionObservation::default());
-    // The loop itself, on a thread of the case's own under a subscriber
-    // that keeps its lines. A second subscriber stays registered beside
-    // it: with one alone a line is on or off by the thread that reaches
-    // it first, and a case beside this one reaches it under none.
+    // Keep a second dispatch alive for the same reason as in `Looping`.
     let lines = Logged(Arc::new(Mutex::new(Vec::new())));
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -48,7 +43,6 @@ fn a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again() {
     });
     until("the first look", || stood.borrow().holder == first.holder);
 
-    // A streak of looks under the fallen term: one line.
     assert_eq!(
         lease.write(Some(&first), &fallen).expect("a write"),
         ConditionalWriteOutcome::Done
@@ -57,7 +51,6 @@ fn a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again() {
         stood.borrow().holder.is_empty()
     });
     looks(&mut stood, 5);
-    // The term comes back and falls again: one line more.
     assert_eq!(
         lease.write(Some(&fallen), &back).expect("a write"),
         ConditionalWriteOutcome::Done
@@ -74,8 +67,7 @@ fn a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again() {
     });
     looks(&mut stood, 5);
     stop.send(Word::Stop).expect("the loop runs");
-    // Bounded like every wait here: a loop that ignored its stop fails
-    // this case by name.
+    // Bound the wait before joining so an ignored stop fails this test by name.
     until("the loop's end after its stop", || looping.is_finished());
     looping.join().expect("the loop ends");
 
@@ -96,12 +88,9 @@ fn a_late_renewal_logs_one_line_a_streak_and_one_more_when_renewals_turn_late_ag
     );
 }
 
-/// One try of the case above: 300 ms of room, three renew periods.
 fn late_renewals_log_one_line_a_streak() {
-    // A slow write takes four periods under a deadline of four: every
-    // renewal of a slow streak lands on a fence that had closed. A fast
-    // one lands a period after the stamp before it, three periods inside
-    // the deadline: a held host has that room.
+    // A slow renewal takes the full deadline and lands after the fence closes.
+    // A fast one normally leaves three periods (300 ms) for scheduling delays.
     let period = Duration::from_millis(100);
     let slow = Arc::new(AtomicBool::new(false));
     let began = Arc::new(Mutex::new(Vec::new()));
@@ -120,8 +109,7 @@ fn late_renewals_log_one_line_a_streak() {
         .expect("the settings are in order");
     let (standing, _stood) = watch::channel(ElectionObservation::default());
     let looping = looping(leader, standing);
-    // Waits until `more` more writes began: all but the last of them
-    // have landed by then.
+    // All but the last of these writes have finished by the time the last starts.
     let writes = |more: usize| {
         let from = began.lock().len();
         until("the writes", || began.lock().len() >= from + more);
@@ -130,17 +118,14 @@ fn late_renewals_log_one_line_a_streak() {
     // A slow streak, two late renewals at the least: one line.
     slow.store(true, Ordering::SeqCst);
     writes(4);
-    // Fast again: the streak ends at the first renewal that lands
-    // inside the deadline.
+    // The first renewal inside the deadline ends the streak.
     slow.store(false, Ordering::SeqCst);
     writes(4);
-    // Late again: one line more.
     slow.store(true, Ordering::SeqCst);
     writes(3);
     slow.store(false, Ordering::SeqCst);
     let (late, text) = looping.stopped_with("a renewal landed on a fence that had closed");
-    // The bound on the clock: every fast renewal landed inside the
-    // deadline. A host that held one past it made one more late line.
+    // A scheduling delay can push a fast renewal past the deadline and add a warning.
     bound!(late == 2, "{late} late lines:\n{text}");
 }
 
@@ -166,14 +151,11 @@ fn a_record_that_is_gone_logs_one_line_a_streak_and_one_more_when_it_goes_again(
     let looping = looping(follower, standing);
     until("the first look", || stood.borrow().holder == held.holder);
 
-    // A streak of looks at a record that is gone: one line, nobody
-    // named, the term kept.
     store.lose();
     until("the look at the loss", || stood.borrow().holder.is_empty());
     looks(&mut stood, 5);
     assert_eq!(stood.borrow().term, 5);
-    // The record is back and goes again, replaced by an empty one this
-    // time: one line more, and no line of a fallen term beside it.
+    // An empty record also counts as gone, even though its term is lower.
     store.put(&held);
     until("the look at the record come back", || {
         stood.borrow().holder == held.holder
@@ -189,7 +171,6 @@ fn a_record_that_is_gone_logs_one_line_a_streak_and_one_more_when_it_goes_again(
         !text.contains("the lease's term is under the highest"),
         "{text}"
     );
-    // The holder followed again after the first streak is named anew.
     assert_eq!(text.matches(": following").count(), 2, "{text}");
 }
 
@@ -236,11 +217,8 @@ fn a_take_whose_slow_step_closed_its_fence_logs_no_wait() {
         renew_period: Duration::from_millis(20),
         renew_deadline: Duration::from_millis(400),
     };
-    // A holder's release is taken at once and waits for nobody. This
-    // take's step began a second before its report, as over a store that
-    // answers slowly: the fence reads closed at the report, past its
-    // renew deadline, and no line names a wait that was not made. The
-    // take says its own line: it holds the lease and leads nothing.
+    // Taking a released lease here requires no wait. Backdating the step simulates a slow
+    // write that leaves the fence closed at reporting time.
     let mut lease = MemoryLease::new();
     let released = LeaseRecord {
         term: 1,
@@ -289,9 +267,7 @@ fn a_take_with_no_holder_to_wait_for_logs_its_take_and_leading_once_the_fence_op
         renew_period: Duration::from_millis(20),
         renew_deadline: Duration::from_millis(400),
     };
-    // Stopped inside the renew deadline of a take over no record: the
-    // take's line alone. The deadline is half a minute: the case ends
-    // inside it.
+    // Keep the fence closed through shutdown to isolate the take's log line.
     let patient = ElectionSettings {
         duration: Duration::from_secs(60),
         renew_deadline: Duration::from_secs(30),
@@ -309,8 +285,6 @@ fn a_take_with_no_holder_to_wait_for_logs_its_take_and_leading_once_the_fence_op
     let (leading, text) = inside.stopped_with(": leading");
     assert_eq!((leading, text.matches(TOOK).count()), (0, 1), "{text}");
 
-    // The same take under a deadline the case outlives: one line of
-    // leading, after the take's, at the first step after the opening.
     let mut lease = MemoryLease::new();
     let taker = Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", settings)
         .expect("the settings are in order");
@@ -322,9 +296,7 @@ fn a_take_with_no_holder_to_wait_for_logs_its_take_and_leading_once_the_fence_op
     });
     // The fence opens between two steps: the next one writes the line.
     until("the line of leading", || outlived.said(": leading"));
-    // Another holder takes the lease away and stalls. Its record is
-    // waited out and taken above: a holder was waited for, so that take
-    // leads at once, under the line of leading and no line of the take.
+    // Waiting out the stalled holder lets this take lead at once, without a separate wait line.
     let other = LeaseRecord {
         holder: "x@127.0.0.1:8".to_owned(),
         term: 2,
@@ -352,7 +324,6 @@ fn a_holder_whose_record_is_emptied_logs_that_it_is_gone_and_no_fallen_term() {
     );
 }
 
-/// One try of the case above, inside the wait: half a second of room.
 fn an_emptied_record_is_gone() {
     let settings = ElectionSettings {
         duration: Duration::from_millis(600),
@@ -368,15 +339,10 @@ fn an_emptied_record_is_gone() {
     until("the fence's opening", || {
         fence.leader_term(Instant::now()) == Some(1)
     });
-    // The record is replaced by an empty one under its holder. The
-    // holder's step reads a loss to nobody, the next one a record that
-    // is gone: one line, and none of a fallen term, which never comes
-    // back. The case ends inside the wait.
+    // The empty record first costs the holder its lease. The next step reports it as gone.
     let emptied = Instant::now();
     store.put(&LeaseRecord::default());
-    // The look at the loss names nobody under the term it held. Past
-    // the wait the holder takes again, under the next term: the wait
-    // ends on that too, and the bound below tells the two apart.
+    // If delayed past the wait, the test may see the next take instead of the loss.
     until("the look at the loss", || {
         let look = stood.borrow();
         look.holder.is_empty() || look.term > 1
@@ -384,14 +350,11 @@ fn an_emptied_record_is_gone() {
     looks(&mut stood, 5);
     let term = stood.borrow().term;
     let (gone, text) = looping.stopped_with("the lease's record is gone or names no holder");
-    // No hold explains a fallen term, which never comes back: its line
-    // is read before the bound.
+    // A scheduling delay cannot explain a fallen term, so check it before the time bound.
     assert!(
         !text.contains("the lease's term is under the highest"),
         "{text}"
     );
-    // The bound on the clock: the case ended inside the wait. A host
-    // that held it past the wait's end let the holder take again.
     let took = emptied.elapsed();
     bound!(
         took < settings.duration,

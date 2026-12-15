@@ -1,27 +1,24 @@
-//! What the host's own engine counts of the host's own ticket: at its mint,
-//! at each of its ends, and of the request that waited on it.
+//! Minting a host ticket counts the request as `held` once. While the admission stays in `enforce`
+//! mode, retries on that ticket or its replacements add no second result, even after close. With
+//! no ticket, the engine counts its answer.
+//! Host and engine tickets use the same counters. Each end records one wait from minting. Allow
+//! credit for each ask that must reach the peer.
 
 use super::*;
 
-/// The page the host's own engine appends for its admission's series.
 fn page(host: &Host) -> String {
     let mut page = String::new();
     host.engine.render_series(&mut page);
     page
 }
 
-/// What `page` reads in the row `row`: the text behind the row's name and
-/// labels.
 fn read<'p>(page: &'p str, row: &str) -> &'p str {
     let reads = |line: &'p str| line.strip_prefix(row)?.strip_prefix(' ');
     let found = page.lines().find_map(reads);
     found.unwrap_or_else(|| panic!("no row {row}: {page}"))
 }
 
-/// What the host's own engine counted for the admission `batch` in the
-/// band 0, as its page shows it: the requests it passed, the requests it
-/// held and the requests it shed at the cap and behind the close, the
-/// tickets by their five ends, the tickets that wait now, and the waits.
+/// Request and ticket counts for `batch` at priority 0, with admission-wide waits and gauge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counted {
     passed: u64,
@@ -34,7 +31,6 @@ struct Counted {
     waits: u64,
 }
 
-/// [`Counted`] as the host's page reads now.
 fn counted(host: &Host) -> Counted {
     let told = page(host);
     let count = |row: String| read(&told, &row).parse::<u64>().expect("a count");
@@ -61,14 +57,8 @@ fn counted(host: &Host) -> Counted {
     }
 }
 
-/// The host's own engine counts the ticket it mints itself, by the calls
-/// that count its own file's tickets. The request counts as `held` at the
-/// mint, and the gauge reads the ticket while it waits. An ask made again
-/// that keeps the ticket counts nothing more. A request over the
-/// admission's cap counts as `full`.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_counts_as_held_at_its_mint_and_as_full_at_the_cap() {
-    // A window for each ask of the case: an ask with no credit sends none.
     let mut peer = Peer::speaking(16, 3);
     peer.read_hello().await;
     let host = Host::of(holding(true), 2, &peer);
@@ -81,8 +71,7 @@ async fn the_hosts_own_ticket_counts_as_held_at_its_mint_and_as_full_at_the_cap(
         ..Counted::default()
     };
     assert_eq!(counted(&host), minted);
-    // The gauge sums an admission's two files by its name: the tickets
-    // of the engine's own file, and the ones the host minted itself.
+    // The gauge combines engine and host tickets by admission name.
     let name = |admission: &str| Arc::<str>::from(admission);
     let own_file = vec![(name("batch"), 3), (name("other"), 2)];
     let summed = [(name("batch"), 4), (name("other"), 2)];
@@ -109,13 +98,7 @@ async fn the_hosts_own_ticket_counts_as_held_at_its_mint_and_as_full_at_the_cap(
     assert_eq!(counted(&host), full);
 }
 
-/// The host's own ticket makes no load limit of its admission: its mint
-/// reads the admission's own table. So the upkeep's pass says no warning of
-/// a load limit that counts no worker, the host's engine tells no load
-/// limit of the model, and its page shows neither series of a load limit.
-/// The ticket counts as it did. The model's load limit is made where the
-/// host's own engine decides a request of the model, and is told from there
-/// with the workers it counts.
+/// Minting reads the admission table. The engine creates the model's limit when it judges locally.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_makes_no_load_limit_of_its_admission() {
     let mut peer = Peer::speaking(8, 3);
@@ -146,18 +129,12 @@ async fn the_hosts_own_ticket_makes_no_load_limit_of_its_admission() {
     };
     assert_eq!(counted(&host), minted, "the ticket counts as it did");
 
-    // The host's own engine decides a request of the model: its judge
-    // asks the list, and the load limit counts the list's two workers.
     let placement = host.engine.place(&request).expect("room");
     assert_eq!(told(), [2], "the load limit the engine's judge reads");
     drop(placement);
 }
 
-/// A controller's answer to the ask that states the host's own ticket
-/// ends that ticket as a `turn`: its ticket, its pick and its shed alike.
-/// The host's own hold is over there, so the gauge lets the request go,
-/// and the wait from the mint is told once. The host counts nothing of
-/// its controller's ticket, and no shed of its controller's.
+/// The host counts the end of its hold, without counting the controller's ticket or shed.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_answer_ends_the_hosts_own_ticket_as_a_turn() {
     let mut peer = Peer::speaking(8, 3);
@@ -219,11 +196,8 @@ async fn a_controllers_answer_ends_the_hosts_own_ticket_as_a_turn() {
     assert_eq!(host.engine.turn(own).await, Turn::Now, "on file no more");
 }
 
-/// The host's own ticket ends as `waited` at its longest wait, and its
-/// request is refused: no ask is made for it. Its wait is the admission's
-/// longest, one second here, whatever its waiter's own deadline. The
-/// upkeep's pass ends one that nobody waited on by the same word and the
-/// same wait.
+/// Expiry refuses the request without asking again. The wait is the admission's one-second maximum
+/// here, regardless of the waiter's deadline, even when upkeep expires an unwatched ticket.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_ends_as_waited_at_its_longest_wait() {
     let mut peer = Peer::speaking(8, 3);
@@ -265,9 +239,7 @@ async fn the_hosts_own_ticket_ends_as_waited_at_its_longest_wait() {
     assert!(silent(&mut peer), "no word of the host's own tickets");
 }
 
-/// The host's own ticket ends as `client` where its host gives it up, and
-/// where the wait on it is dropped: its client left. No word of it goes
-/// to the controller.
+/// Dropping a pending wait also means the client left.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_given_up_ends_as_its_clients() {
     let mut peer = Peer::speaking(8, 3);
@@ -294,12 +266,7 @@ async fn the_hosts_own_ticket_given_up_ends_as_its_clients() {
     assert!(silent(&mut peer), "no word of the host's own tickets");
 }
 
-/// The host's close is the one end of every ticket the host minted
-/// itself: one that waits, and one between two waits, whose host is to
-/// ask again. Each counts as `closed` there, once, and the gauge lets it
-/// go. What ends it on the file later counts nothing more. A request
-/// behind the close is shed there, and counts as `closed` among the
-/// requests.
+/// Close also ends tickets between retries. Giving one up later cannot count it again.
 #[tokio::test(start_paused = true)]
 async fn the_close_ends_every_own_ticket_as_closed_once() {
     let mut peer = Peer::speaking(8, 3);
@@ -344,13 +311,7 @@ async fn the_close_ends_every_own_ticket_as_closed_once() {
     assert!(silent(&mut peer), "no word of the host's own tickets");
 }
 
-/// Two ends stand apart. An ask that no later one mends ends the host's
-/// own ticket as a `turn`: under a wait of zero nothing is asked, the
-/// hold is over and the host's own engine decides the request at once.
-/// No client left, so it is no `client`. The engine's pass counts nothing
-/// more among the requests: the mint counted the request `held`. A ticket
-/// whose own longest wait ran out ends as `waited`, and nothing decides
-/// its request.
+/// Zero ask time ends the hold with a local decision. Ticket expiry leaves the request undecided.
 #[tokio::test(start_paused = true)]
 async fn an_ask_no_later_one_mends_ends_the_hosts_own_ticket_as_a_turn() {
     let mut peer = Peer::speaking(8, 3);
@@ -390,15 +351,6 @@ async fn an_ask_no_later_one_mends_ends_the_hosts_own_ticket_as_a_turn() {
     assert!(silent(&mut peer), "no word of the host's own tickets");
 }
 
-/// The host's own engine counts no second answer of a request the host
-/// held on a ticket of its own: the mint counted that request `held`. A
-/// controller's pick that is given up leaves the request to the engine,
-/// which places it as one its controller judged and counts nothing more.
-/// Where the engine's own load limit holds a request that it judges, the
-/// ticket it takes counts as a ticket alone, with no second `held`.
-/// Behind the close the engine's refusal counts no `closed` among the
-/// requests. A request that states no ticket counts by the engine's
-/// answer.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_ticket() {
     let mut peer = Peer::speaking(8, 3);
@@ -415,9 +367,8 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
         ..host.request()
     };
 
-    // A pick of a row the watch never told is given up, and the engine
-    // places the request as one its controller judged: it books no part
-    // on the load limit.
+    // The watch never reported this row. The controller still judged the request, so local
+    // placement books no capacity against the engine's load limit.
     let again = stating(own_ticket(&host, &mut peer, &request).await);
     let told = pick_of(&[WorkerId(999)]);
     let (_, asked) = host.asked(&mut peer, &again, told).await;
@@ -432,7 +383,6 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     };
     assert_eq!(counted(&host), turned, "a pass behind an answer given up");
 
-    // Two requests that state no ticket take the load limit's two rooms.
     let second = host.engine.place(&request).expect("room");
     let third = host.engine.place(&request).expect("the last room");
     let filled = Counted {
@@ -441,7 +391,6 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     };
     assert_eq!(counted(&host), filled, "two new arrivals' passes");
 
-    // The engine's own load limit holds the next request the host held.
     let own = own_ticket(&host, &mut peer, &request).await;
     let again = stating(own);
     let unasked = host
@@ -463,8 +412,6 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     };
     assert_eq!(counted(&host), held_on, "a ticket alone");
 
-    // The close ends the last own ticket and the engine's, and the engine
-    // refuses the request that asks again.
     let last = stating(own_ticket(&host, &mut peer, &request).await);
     host.engine.close_admission();
     let refused = unanswered(&host, &mut peer, &last).await;
@@ -481,17 +428,11 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     drop((first, second, third));
 }
 
-/// A ticket of the engine's own file is the engine's to take at its turn,
-/// behind a pick that the host gives up too. No word of the host's own
-/// file ends such a ticket, so its request states it to the engine still.
-/// The engine takes the request at that turn, and the ticket ends as a
-/// `turn`: no client left. The engine counts no second answer of the
-/// request, which the host's mint counted `held`.
+/// The host's ticket file cannot end the engine's ticket. The retry must present it at its turn.
 #[tokio::test(start_paused = true)]
 async fn a_pick_given_up_at_its_turn_leaves_the_engines_own_ticket_to_the_engine() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    // Two workers of one send each: the load limit's ceiling is two.
     let mut tight = admitting("enforce");
     let line = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let batch = tight.admissions.get_mut("batch").expect("the admission");
@@ -505,7 +446,6 @@ async fn a_pick_given_up_at_its_turn_leaves_the_engines_own_ticket_to_the_engine
     let first = host.engine.place(&request).expect("room");
     let second = host.engine.place(&request).expect("the last room");
 
-    // The engine's own load limit holds the request the host held.
     let again = stating(own_ticket(&host, &mut peer, &request).await);
     let unasked = host
         .engine
@@ -525,9 +465,6 @@ async fn a_pick_given_up_at_its_turn_leaves_the_engines_own_ticket_to_the_engine
     };
     assert_eq!(counted(&host), held_on, "the engine's ticket waits");
 
-    // A room comes free, and the ticket's turn with it. The request is
-    // asked again at that turn, and its pick names a row the watch never
-    // told.
     drop(first);
     host.engine.upkeep(Instant::now());
     assert_eq!(host.engine.turn(engines).await, Turn::Now);
@@ -550,11 +487,8 @@ async fn a_pick_given_up_at_its_turn_leaves_the_engines_own_ticket_to_the_engine
     drop((second, third));
 }
 
-/// A spec that turns the admission to `count-only` while the host's own
-/// ticket waits counts its request by its own mode, where the host's own
-/// engine decides it: the requests' rows are the later mode's, as they
-/// are for a request on a ticket of the engine's own file. The ticket
-/// ends as a `turn` under the admission's name.
+/// After a switch to `count-only`, local decisions use the new mode's request rows for both kinds
+/// of ticket. Ticket ends stay with the admission.
 #[tokio::test(start_paused = true)]
 async fn a_push_to_count_only_counts_the_request_on_the_hosts_own_ticket_by_its_mode() {
     let mut peer = Peer::speaking(8, 3);
@@ -590,18 +524,9 @@ async fn a_push_to_count_only_counts_the_request_on_the_hosts_own_ticket_by_its_
     assert!(silent(&mut peer), "no word of the host's own tickets");
 }
 
-/// One request's rounds on its host's page. Its first ask gets no answer:
-/// the mint counts it `held`, and the gauge reads its ticket. Its
-/// controller then queues it: that ticket takes the own ticket's place,
-/// which ends as a `turn` and leaves the gauge. An ask that no later one
-/// mends gives the controller's ticket up, and the host's own engine
-/// decides the request: it counts no second answer of it. Neither does it
-/// behind a second queue that took the first one's place, nor behind a
-/// pick the host gives up. A request its controller queued at its first
-/// ask counts by the engine's answer: no mint counted it.
+/// The `held` count survives successive controller queues and a pick the host gives up.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted() {
-    // A window for each ask of the case: an ask with no credit sends none.
     let mut peer = Peer::speaking(16, 3);
     peer.read_hello().await;
     let host = Host::of(holding(true), 2, &peer);
@@ -616,7 +541,6 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
         waits: ended,
         ..Counted::default()
     };
-    // The count of the requests the host placed without its controller.
     let without = |reason: &str| {
         let mut page = String::new();
         host.engine.render_series(&mut page);
@@ -625,7 +549,6 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
         count.map_or(0, |count| count.parse::<u64>().expect("a count"))
     };
 
-    // The mint counts the request, and the gauge reads its ticket.
     let own = own_ticket(&host, &mut peer, &request).await;
     let minted = Counted {
         held: 1,
@@ -633,7 +556,6 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
         ..Counted::default()
     };
     assert_eq!(counted(&host), minted, "the mint");
-    // Its controller's queue takes the own ticket's place.
     let again = stating(own);
     let (_, asked) = host.asked(&mut peer, &again, queued(TICKET)).await;
     let queue = kept_by(asked.place(&again));
@@ -648,7 +570,6 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
         unwritten(&host),
         "a held request and a kept ticket count nothing"
     );
-    // Under a wait of zero nothing is asked, and no later ask mends it.
     let again = stating(queue);
     let unasked = host
         .engine
@@ -661,7 +582,6 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
     assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
     assert_eq!(counted(&host), turned(1), "no second answer of it");
 
-    // A second queue takes the first one's place, and keeps the word.
     let again = stating(own_ticket(&host, &mut peer, &request).await);
     let (_, asked) = host.asked(&mut peer, &again, queued(TICKET + 1)).await;
     let again = stating(kept_by(asked.place(&again)));
@@ -679,7 +599,6 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
     assert_eq!(report(&mut peer).await, word);
     assert_eq!(counted(&host), turned(2), "behind a second queue");
 
-    // A pick of a row the watch never told is given up.
     let again = stating(own_ticket(&host, &mut peer, &request).await);
     let (_, asked) = host.asked(&mut peer, &again, queued(TICKET + 3)).await;
     let again = stating(kept_by(asked.place(&again)));

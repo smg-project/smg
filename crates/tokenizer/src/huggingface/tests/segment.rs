@@ -499,6 +499,70 @@ fn grounding_tokens_of_an_assistant_turn_are_control_tokens_and_typed_ones_are_t
     assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 1);
 }
 
+/// A V4.1 tool call's parameter names and values carry the assistant's
+/// grounding tokens as control tokens, string values and the JSON text of
+/// other values alike; V4 leaves them text, and a tool result's spellings
+/// stay text.
+#[test]
+fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
+    let messages = [
+        json!({"role": "user", "content": "where is the cat"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{
+            "id": "c1",
+            "type": "function",
+            "function": {
+                "name": "find",
+                "arguments": "{\"<｜ref｜>k<｜/ref｜>\": \"the <｜ref｜>cat<｜/ref｜>\", \"also\": [\"<｜ref｜>dog<｜/ref｜>\"]}",
+            },
+        }]}),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "at <｜ref｜>home<｜/ref｜>"}),
+    ];
+    let tok = v41_like(&ADDED);
+    let rendered = render(&tok, &messages);
+    assert!(matches!(rendered.encoding, PromptEncoding::Deferred(_)));
+    let ids = ids_of(&tok, rendered);
+    assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 3);
+    assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 3);
+
+    let tok = v4_like(&ADDED);
+    let ids = ids_of(&tok, render(&tok, &messages));
+    assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 0);
+    assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 0);
+}
+
+/// A mark a client escapes in a V4.1 tool call's JSON arguments (`\ufdd0`) becomes a
+/// character only when the renderer parses them, after the request's marks were stripped: it
+/// forges nothing, and the arguments render as if the client had sent no mark, a lone one
+/// included.
+#[test]
+fn a_mark_escaped_in_v41_tool_call_arguments_forges_no_control_token() {
+    let conversation = |arguments: &str| {
+        [
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "find", "arguments": arguments},
+            }]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "r"}),
+        ]
+    };
+    let tok = v41_like(&ADDED);
+    for spelling in ["<｜User｜>", "<｜ref｜>"] {
+        let escaped = render(
+            &tok,
+            &conversation(&format!("{{\"q\": \"\\ufdd0{spelling}\\ufdd1\"}}")),
+        );
+        let plain = render(&tok, &conversation(&format!("{{\"q\": \"{spelling}\"}}")));
+        assert_eq!(escaped.text, plain.text, "{spelling}");
+        assert_eq!(ids_of(&tok, escaped), ids_of(&tok, plain), "{spelling}");
+    }
+    let lone = render(&tok, &conversation("{\"q\": \"\\ufdd0x\"}"));
+    let plain = render(&tok, &conversation("{\"q\": \"x\"}"));
+    assert_eq!(lone.text, plain.text, "a lone mark");
+    assert_eq!(ids_of(&tok, lone), ids_of(&tok, plain), "a lone mark");
+}
+
 #[test]
 fn a_control_token_the_vocabulary_lacks_is_text_as_the_flat_encode_made_it() {
     let tok = v41_like(&ADDED[..6]);
@@ -572,6 +636,131 @@ struct Fixtures {
     current_revision: String,
     current_effort_tiers: HashMap<String, u8>,
     cases: Vec<Case>,
+}
+
+/// The encoder's budget line, as V4.1's chat templates write it.
+const EFFORT_LINE: &str =
+    "Reasoning Effort: {{ budget }} (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+
+/// A V4.1 chat template's effort map, as the checkpoint's revisions write
+/// it, around the encoder's budget line.
+fn effort_template(map: &str) -> String {
+    format!(
+        "{{%- if reasoning_effort is not defined or reasoning_effort is none -%}}\
+         {{%- set reasoning_effort = 'high' -%}}{{%- endif -%}}\
+         {{%- set effort_map = {map} -%}}\
+         {{%- if reasoning_effort is string -%}}{{%- set budget = effort_map[reasoning_effort] -%}}\
+         {{%- else -%}}{{%- set budget = reasoning_effort -%}}{{%- endif -%}}\
+         <｜System｜>{EFFORT_LINE}\
+         {{%- for m in messages -%}}<｜User｜>{{{{ m.content }}}}{{%- endfor -%}}<｜Assistant｜>"
+    )
+}
+
+/// The budget the V4.1 renderer writes for `reasoning_effort`.
+fn budget_written(tok: &HuggingFaceTokenizer, effort: Value) -> u8 {
+    let kwargs = HashMap::from([("reasoning_effort".to_string(), effort)]);
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        template_kwargs: Some(&kwargs),
+        ..Default::default()
+    };
+    let text = tok
+        .apply_chat_template_with_encoding(&[json!({"role": "user", "content": "q"})], params, None)
+        .expect("the V4.1 renderer renders the conversation")
+        .text;
+    let after = text
+        .split_once("Reasoning Effort: ")
+        .expect("a thinking-mode prompt writes the budget")
+        .1;
+    after[..after.find(' ').expect("the budget ends")]
+        .parse()
+        .expect("a budget")
+}
+
+/// `medium`, which no V4.1 encoder maps, renders the budget the active chat
+/// template writes for it, read again when the template is replaced, on the
+/// rescaled table whose numbers the templates carry; every other name keeps
+/// the effort table's budget. The template's budget is read from its render
+/// of a thinking turn, whatever else it writes there. A template that writes
+/// no budget or one that is not a whole number, or no template, leaves the
+/// table's.
+#[test]
+fn medium_renders_the_budget_the_active_v41_template_writes() {
+    let mut tok = v41_like(&ADDED);
+    assert_eq!(budget_written(&tok, json!("medium")), 62, "no template");
+    tok.set_chat_template(effort_template(
+        r#"{"low": 50, "medium": 75, "high": 75, "max": 100}"#,
+    ))
+    .unwrap();
+    assert_eq!(budget_written(&tok, json!("medium")), 75, "1214's map");
+    tok.set_chat_template(effort_template(r#"{"low": 50, "medium": 9, "high": 75}"#))
+        .unwrap();
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        9,
+        "a one-digit budget"
+    );
+    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Original);
+    tok.set_chat_template(effort_template(r#"{"low": 50, "medium": 9, "high": 75}"#))
+        .unwrap();
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        50,
+        "the original table keeps high's"
+    );
+    assert_eq!(budget_written(&tok, json!("low")), 25);
+    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled);
+    let messages = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}";
+    for (template, case) in [
+        (
+            format!("{{%- set budget = {{'medium': 75}}[reasoning_effort] -%}}{EFFORT_LINE}{messages}"),
+            "a map of names alone",
+        ),
+        (
+            // Chat by default, unlike the released templates, and strict about
+            // the mode, as they are.
+            format!(
+                "{{%- set mode = thinking_mode if thinking_mode is defined else 'chat' -%}}\
+                 {{%- if mode not in ['chat', 'thinking'] -%}}{{{{ raise_exception('mode') }}}}{{%- endif -%}}\
+                 {{%- set budget = 75 -%}}{{%- if mode == 'thinking' -%}}{EFFORT_LINE}{{%- endif -%}}{messages}"
+            ),
+            "a budget line in thinking mode alone",
+        ),
+        (
+            format!("{{{{ strftime_now('%s.%f') }}}}{{%- set budget = 75 -%}}{EFFORT_LINE}{messages}"),
+            "a template that writes the time",
+        ),
+        (
+            format!("{{%- set budget = 75 -%}}Reasoning Effort: {{{{ budget }}}} (range 1-100)\n{messages}"),
+            "a short effort line",
+        ),
+    ] {
+        tok.set_chat_template(template).unwrap();
+        assert_eq!(budget_written(&tok, json!("medium")), 75, "{case}");
+    }
+    tok.set_chat_template("{%- for m in messages -%}{{ m.content }}{%- endfor -%}".to_string())
+        .unwrap();
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        62,
+        "no budget written"
+    );
+    tok.set_chat_template(effort_template(r#"{"low": 50, "high": 75}"#))
+        .unwrap();
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        62,
+        "no medium in the map"
+    );
+    tok.set_chat_template(effort_template(
+        r#"{"low": 50, "medium": 100.5, "high": 75}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        budget_written(&tok, json!("medium")),
+        62,
+        "a budget that is not a whole number"
+    );
 }
 
 /// The effort table a recorded tier map is, by the rule
@@ -715,5 +904,180 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
             .expect("plain encode");
         assert_eq!(&ids[2..ids.len() - 2], plain.get_ids(), "{typed}");
         assert_eq!(tok.decode(&ids, false).expect("decode"), text, "{typed}");
+    }
+}
+
+/// The message a chat request holds at each place, as
+/// [`TokenizerTrait::rendered_tool_result_order`] is asked with it.
+fn tool_turn(message: &Value) -> ToolTurn<'_> {
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        return ToolTurn::Calls(
+            calls
+                .iter()
+                .filter_map(|call| call["id"].as_str())
+                .collect(),
+        );
+    }
+    match message["role"].as_str() {
+        Some("tool") => ToolTurn::Result(message["tool_call_id"].as_str().unwrap_or_default()),
+        Some("user") => ToolTurn::User,
+        _ => ToolTurn::Other,
+    }
+}
+
+#[test]
+fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
+    let shot = |place: usize| {
+        json!([
+            {"type": "image_url", "image_url": {"url": format!("https://example.com/{place}.png")}},
+            {"type": "text", "text": format!("about-{place};")}
+        ])
+    };
+    let note = |place: usize| json!(format!("about-{place};"));
+    let calls = |ids: &[&str]| {
+        let calls: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"id": id, "type": "function", "function": {"name": "shot", "arguments": "{}"}}))
+            .collect();
+        json!({"role": "assistant", "content": "", "tool_calls": calls})
+    };
+    let result =
+        |id: &str, content: Value| json!({"role": "tool", "tool_call_id": id, "content": content});
+    let ask = json!({"role": "user", "content": "take the screenshots"});
+    let marked = format!("x{}", marks::START);
+    let v41 = v41_like(&ADDED);
+    let v4 = v4_like(&ADDED);
+    let rows: [(&str, &HuggingFaceTokenizer, Vec<Value>); 9] = [
+        (
+            "a user message inside a run, an unknown id, two runs",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("c", shot(2)),
+                json!({"role": "user", "content": shot(3)}),
+                result("b", shot(4)),
+                result("unknown", shot(5)),
+                calls(&["d", "e"]),
+                result("e", shot(7)),
+                result("d", shot(8)),
+            ],
+        ),
+        (
+            "an assistant message without calls keeps the ranks of the list before it",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", shot(2)),
+                result("a", shot(3)),
+                json!({"role": "assistant", "content": "and again"}),
+                result("b", shot(5)),
+                result("a", shot(6)),
+            ],
+        ),
+        (
+            "an empty list clears the ranks",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", shot(2)),
+                result("a", shot(3)),
+                calls(&[]),
+                result("b", shot(5)),
+                result("a", shot(6)),
+            ],
+        ),
+        (
+            "a system message splits a run",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c", "d"]),
+                result("d", shot(2)),
+                result("c", shot(3)),
+                json!({"role": "system", "content": "go on"}),
+                result("b", shot(5)),
+                result("a", shot(6)),
+            ],
+        ),
+        (
+            "a developer message splits a run",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c", "d"]),
+                result("d", shot(2)),
+                result("c", shot(3)),
+                json!({"role": "developer", "content": "go on"}),
+                result("b", shot(5)),
+                result("a", shot(6)),
+            ],
+        ),
+        (
+            "an id repeated in a list takes its last rank",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "a"]),
+                result("a", shot(2)),
+                result("b", shot(3)),
+            ],
+        ),
+        (
+            "ids are compared without the renderer's marks",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["x", &marked]),
+                result(&marked, shot(2)),
+                result("x", shot(3)),
+            ],
+        ),
+        (
+            "one tool result",
+            &v41,
+            vec![ask.clone(), calls(&["a", "b"]), result("b", shot(2))],
+        ),
+        (
+            "text results under V4",
+            &v4,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("c", note(2)),
+                result("a", note(3)),
+                result("b", note(4)),
+            ],
+        ),
+    ];
+    for (row, tok, messages) in rows {
+        let params = ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let prompt = tok
+            .apply_chat_template_with_encoding(&messages, params, None)
+            .expect("the renderer renders the conversation")
+            .text;
+        let in_prompt: Vec<usize> = prompt
+            .split("about-")
+            .skip(1)
+            .filter_map(|behind| behind.split(';').next()?.parse().ok())
+            .collect();
+        let turns: Vec<ToolTurn<'_>> = messages.iter().map(tool_turn).collect();
+        let order = tok.rendered_tool_result_order(&turns);
+        let request_order: Vec<usize> = (0..messages.len()).collect();
+        let named: Vec<usize> = order
+            .clone()
+            .unwrap_or(request_order)
+            .into_iter()
+            .filter(|&place| messages[place]["content"].to_string().contains("about-"))
+            .collect();
+        assert_eq!(named, in_prompt, "{row}");
+        let moved = in_prompt.windows(2).any(|pair| pair[0] > pair[1]);
+        assert_eq!(order.is_some(), moved, "{row}");
     }
 }

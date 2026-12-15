@@ -301,6 +301,44 @@ impl Sequence {
         &self.tokenizer
     }
 
+    pub(crate) fn token_to_id(&self, text: &str) -> Option<TokenIdType> {
+        self.tokenizer.token_to_id(text)
+    }
+
+    /// Decode one token in isolation under this stream's special-token policy.
+    pub(crate) fn decode_token(&self, id: TokenIdType) -> Result<String> {
+        self.tokenizer.decode(&[id], self.skip_special_tokens)
+    }
+
+    pub(crate) fn preserves_strings(
+        &self,
+        strings: &[String],
+        markers: &[&str],
+        stops_on: impl Fn(TokenIdType) -> bool,
+    ) -> Result<bool> {
+        for &marker in markers {
+            let Some(id) = self.token_to_id(marker) else {
+                return Ok(false);
+            };
+            if self.decode_token(id)? != marker {
+                return Ok(false);
+            }
+        }
+        if self.skip_special_tokens {
+            for text in strings {
+                let encoded = self.tokenizer.encode(text, false)?;
+                let ids = encoded.token_ids();
+                if matches!(ids, [id] if stops_on(*id)) {
+                    continue;
+                }
+                if self.tokenizer.decode(ids, true)? != self.tokenizer.decode(ids, false)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Get the current token ids in the buffer (sliding window, not full history).
     /// Empty, apart from any seed tokens, when the tokenizer provides its own
     /// incremental decoder (see [`append_token`](Self::append_token)).
