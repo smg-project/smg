@@ -18,6 +18,8 @@
 //! [`crate::transport::chunking`]; this module composes it into
 //! the message layer.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::{
@@ -112,33 +114,36 @@ pub fn build_heartbeat(sequence: u64, self_name: &str) -> StreamMessage {
 /// tiny entries into near-`MAX_MESSAGE_SIZE` batches defeat both
 /// `DEFAULT_MAX_ASSEMBLER_BYTES` and subscriber backpressure.
 ///
-/// The chunk assembler scopes in-flight state by `peer_id` so
-/// concurrent chunked values from different senders under the same
-/// key don't collide.
-pub fn dispatch_stream_batch(
+/// Reuses the connection-scoped `Arc<str>` in `source_peer` across
+/// batches so slow subscribers never retain separate copies of the
+/// peer name per batch. The chunk assembler scopes in-flight state
+/// by `source_peer` so concurrent chunked values from different
+/// senders under the same key don't collide.
+pub(crate) fn dispatch_stream_batch(
     mesh_kv: &MeshKV,
-    peer_id: &str,
+    source_peer: Option<&Arc<str>>,
     entries: impl IntoIterator<Item = StreamEntry>,
 ) {
+    let peer_key = source_peer.map_or("", Arc::as_ref);
     for entry in entries {
         let data = Bytes::copy_from_slice(&entry.data);
         if entry.total_chunks == 1 {
             // A fresh single-chunk value supersedes any in-flight
             // multi-chunk assembly for the same (peer, key); drop the
             // stale fragments so they don't wait for GC.
-            mesh_kv.chunk_assembler().drop_pending(peer_id, &entry.key);
-            mesh_kv.notify_subscribers(&entry.key, Some(vec![data]));
+            mesh_kv.chunk_assembler().drop_pending(peer_key, &entry.key);
+            mesh_kv.notify_subscribers_from(source_peer, &entry.key, Some(vec![data]));
         } else {
             let key = entry.key.clone();
             if let Some(fragments) = mesh_kv.chunk_assembler().receive_chunk(
-                peer_id,
+                peer_key,
                 &key,
                 entry.generation,
                 entry.chunk_index,
                 entry.total_chunks,
                 data,
             ) {
-                mesh_kv.notify_subscribers(&key, Some(fragments));
+                mesh_kv.notify_subscribers_from(source_peer, &key, Some(fragments));
             }
         }
     }
