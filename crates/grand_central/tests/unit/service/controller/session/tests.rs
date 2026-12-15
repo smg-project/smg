@@ -77,6 +77,7 @@ use crate::{
 
 mod counts;
 mod floors;
+mod gateway_failures;
 mod generations;
 mod named;
 mod pages;
