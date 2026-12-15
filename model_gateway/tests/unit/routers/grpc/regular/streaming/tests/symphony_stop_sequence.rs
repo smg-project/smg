@@ -25,6 +25,7 @@ use openai_protocol::{
 };
 use serde_json::{json, Value};
 use smg_grpc_client::{
+    mlx_engine::proto as mlx_proto,
     sglang_proto::{self as sglang, generate_response::Response as SchedulerEvent},
     tokenspeed_proto::{self, generate_complete::MatchedStop as TokenSpeedMatchedStop},
     trtllm_proto,
@@ -1579,9 +1580,9 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             assert_eq!(row["top_logprobs"][0]["token"], expected);
         }
     };
-    // A cumulative list may lead with an earlier chunk's rows; a delta list
-    // (vLLM) scores its own chunk alone.
-    for (chunk, scored, cumulative, delta) in [
+    // TokenSpeed's gRPC list, the tail of a running list, may lead with an
+    // earlier chunk's rows; every other wire scores its own chunk alone.
+    for (chunk, scored, running, own) in [
         ("cdef", "cdef", &[0, 1][..], &[0, 1][..]),
         ("cdef", "cdefg", &[0, 1], &[0, 1]),
         ("cdef", "def", &[0], &[0]),
@@ -1601,8 +1602,9 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
         let ids = marked_ids(scored);
         let token_logprobs: Vec<f32> = (0..ids.len()).map(|row| -(row as f32) - 0.5).collect();
         let top = |id| (vec![-0.5, -1.5], vec![id, u32::from('z')]);
+        let token_ids = marked_ids(chunk);
         let frame = ProtoGenerateStreamChunk::TokenSpeed(tokenspeed_proto::GenerateStreamChunk {
-            token_ids: marked_ids(chunk),
+            token_ids: token_ids.clone(),
             output_logprobs: Some(tokenspeed_proto::OutputLogProbs {
                 token_logprobs: token_logprobs.clone(),
                 top_logprobs: ids
@@ -1616,11 +1618,11 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
             }),
             ..Default::default()
         });
-        check(frame, scored, cumulative);
+        check(frame, scored, running);
         let frame = ProtoGenerateStreamChunk::Vllm(proto::GenerateStreamChunk {
-            token_ids: marked_ids(chunk),
+            token_ids: token_ids.clone(),
             output_logprobs: Some(proto::OutputLogProbs {
-                token_logprobs,
+                token_logprobs: token_logprobs.clone(),
                 top_logprobs: ids
                     .iter()
                     .map(|&id| {
@@ -1628,31 +1630,63 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
                         proto::TopLogProbs { values, token_ids }
                     })
                     .collect(),
-                token_ids: ids,
+                token_ids: ids.clone(),
             }),
             ..Default::default()
         });
-        check(frame, scored, delta);
-    }
-    let token_ids = marked_ids("cdef");
-    let logprobs = token_ids
-        .iter()
-        .enumerate()
-        .map(|(row, &token_id)| trtllm_proto::TokenLogprob {
-            token_id,
-            logprob: -(row as f32) - 0.5,
-            top_logprobs: vec![trtllm_proto::TopLogprob {
+        check(frame, scored, own);
+        let frame = ProtoGenerateStreamChunk::Sglang(sglang::GenerateStreamChunk {
+            token_ids: token_ids.clone(),
+            output_logprobs: Some(sglang::OutputLogProbs {
+                token_logprobs: token_logprobs.clone(),
+                top_logprobs: ids
+                    .iter()
+                    .map(|&id| {
+                        let (values, token_ids) = top(id);
+                        sglang::TopLogProbs { values, token_ids }
+                    })
+                    .collect(),
+                token_ids: ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        check(frame, scored, own);
+        let frame = ProtoGenerateStreamChunk::Mlx(mlx_proto::GenerateStreamChunk {
+            token_ids: token_ids.clone(),
+            output_logprobs: Some(mlx_proto::OutputLogProbs {
+                token_logprobs: token_logprobs.clone(),
+                top_logprobs: ids
+                    .iter()
+                    .map(|&id| {
+                        let (values, token_ids) = top(id);
+                        mlx_proto::TopLogProbs { values, token_ids }
+                    })
+                    .collect(),
+                token_ids: ids.clone(),
+            }),
+            ..Default::default()
+        });
+        check(frame, scored, own);
+        let logprobs = ids
+            .iter()
+            .zip(&token_logprobs)
+            .map(|(&token_id, &logprob)| trtllm_proto::TokenLogprob {
                 token_id,
-                logprob: -0.5,
-            }],
-        })
-        .collect();
-    let frame = ProtoGenerateStreamChunk::Trtllm(trtllm_proto::GenerateStreamChunk {
-        token_ids,
-        logprobs,
-        ..Default::default()
-    });
-    check(frame, "cdef", &[0, 1]);
+                logprob,
+                top_logprobs: vec![trtllm_proto::TopLogprob {
+                    token_id,
+                    logprob: -0.5,
+                }],
+            })
+            .collect();
+        let frame = ProtoGenerateStreamChunk::Trtllm(trtllm_proto::GenerateStreamChunk {
+            token_ids,
+            logprobs,
+            ..Default::default()
+        });
+        check(frame, scored, own);
+    }
 }
 
 #[tokio::test]
