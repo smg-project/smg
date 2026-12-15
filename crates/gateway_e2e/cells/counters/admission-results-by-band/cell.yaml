@@ -76,6 +76,15 @@ expect:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "100", result: band-full }
       is: 1
+  # Every result of a band together: a refusal counted twice shows here.
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0" }
+      is: 3
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100" }
+      is: 2
   - metric:
       name: smg_policy_admission_tickets_total
       labels: { admission: gate, band: "0", end: waited }

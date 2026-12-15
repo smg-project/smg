@@ -23,7 +23,6 @@ expect:
       is: 6
   - metric:
       name: smg_worker_overload_shed_total
-      labels: { stage: selection }
       is: 0
   - metric:
       name: smg_worker_selection_total

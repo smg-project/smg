@@ -21,6 +21,10 @@ expect:
       name: smg_worker_overload_shed_total
       labels: { stage: selection }
       is: 3
+  # Over every stage too: no shed is counted twice.
+  - metric:
+      name: smg_worker_overload_shed_total
+      is: 3
   - metric:
       name: smg_worker_overload_fallback_total
       labels: { stage: selection }

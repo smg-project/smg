@@ -33,3 +33,7 @@ expect:
       name: smg_policy_shadow_decisions_total
       labels: { binding: "0", side: single, kind: agreed }
       is: 3
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-target }
+      is: 3
