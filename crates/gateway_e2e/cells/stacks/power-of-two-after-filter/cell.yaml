@@ -1,0 +1,35 @@
+shows: Under has-capacity and power-of-two both workers drawn come from the two the filter keeps, so the better of them serves every request and the worse none.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # Queues of one and two million tokens for `a` and `c`. A send no report
+  # shows yet counts 1,024 tokens, so `a` keeps the better score for the
+  # whole cell. `b`'s eight waiting reach the default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 1 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 8 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 2 }
+  - send: { as: draws, count: 30 }
+
+expect:
+  # Two of the two kept are drawn every time, and `a` wins each pair. A
+  # draw over the whole list would pair `b` with `c` a third of the time,
+  # and `c` would serve about ten.
+  - answers:
+      of: draws
+      status: 200
+      worker: { a: 30 }
+  - received: { a: 30, b: 0, c: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: two }
+      is: 30

@@ -1,0 +1,9 @@
+# No admission: the gateway's own limits on its command line are the only
+# ones a request meets.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
