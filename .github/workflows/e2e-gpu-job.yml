@@ -205,7 +205,8 @@ jobs:
     # A skipped validator is expected for legacy callers without resources.
     if: ${{ !cancelled() && inputs.enabled && (needs.validate-resources.result == 'success' || (inputs.resources == '' && needs.validate-resources.result == 'skipped')) }}
     runs-on: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && (vars[format('SMG_RUNNER_AMD_SHARED_GPU_{0}', fromJSON(inputs.resources).gpus_per_node)] || format('{0}-gpu-mi300x-shared', fromJSON(inputs.resources).gpus_per_node)) || inputs.runner }}
-    container: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(format('{{"image":{0}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE))) || ((inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE) != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE), toJSON(format('{0}{1}', inputs.container_options, !contains(inputs.container_options, 'memlock=') && format('{0}--ulimit memlock=-1:-1', inputs.container_options != '' && ' ' || '') || '')))) || '') }}
+    # Runner builds prepare_job from container.env before it applies step env.
+    container: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(format('{{"image":{0},"env":{{"AMD_CI_NODES":"1","AMD_CI_GPU_COUNT":"{1}"}}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE), fromJSON(inputs.resources).gpus_per_node)) || ((inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE) != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE), toJSON(format('{0}{1}', inputs.container_options, !contains(inputs.container_options, 'memlock=') && format('{0}--ulimit memlock=-1:-1', inputs.container_options != '' && ' ' || '') || '')))) || '') }}
     timeout-minutes: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(needs.validate-resources.outputs.job-timeout) || inputs.timeout }}
     permissions:
       contents: read
@@ -214,8 +215,6 @@ jobs:
       E2E_RUNTIME: ${{ inputs.engine }}
       E2E_STARTUP_PROFILE: ${{ inputs.startup_profile }}
       E2E_GPU_TIER: ${{ inputs.gpu_tier }}
-      AMD_CI_NODES: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && (fromJSON(inputs.resources).nodes || 1) || '' }}
-      AMD_CI_GPU_COUNT: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(inputs.resources).gpus_per_node || '' }}
       E2E_VLLM_KV_BACKEND: ${{ inputs.vllm_kv_backend }}
       E2E_VLLM_MORIIO_MODE: ${{ inputs.vllm_moriio_mode }}
       E2E_VLLM_MORIIO_BACKEND: ${{ inputs.vllm_moriio_backend }}

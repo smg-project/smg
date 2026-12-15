@@ -1196,16 +1196,14 @@ def test_main_swallows_unexpected_errors_only_on_non_rdma_lanes(monkeypatch):
     assert preflight.main(["--gpu-vendor", "nvidia"]) == 1
 
 
-@pytest.mark.parametrize("exclusive", [False, True])
-def test_resource_container_options_remain_owned_by_the_executor(exclusive):
-    workflow = yaml.safe_load(
-        (REPO_ROOT / ".github/workflows/e2e-gpu-job.yml").read_text()
-    )
+@pytest.mark.parametrize("count,exclusive", [(1, False), (2, False), (1, True)])
+def test_resource_container_options_remain_owned_by_the_executor(count, exclusive):
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/e2e-gpu-job.yml").read_text())
     result = _eval_gha_expr(
         workflow["jobs"]["run"]["container"],
         {
             "inputs": {
-                "resources": json.dumps({"gpus_per_node": 1, "exclusive": exclusive}),
+                "resources": json.dumps({"gpus_per_node": count, "exclusive": exclusive}),
                 "container_image": "",
                 "container_options": "--ipc=host",
             },
@@ -1215,6 +1213,8 @@ def test_resource_container_options_remain_owned_by_the_executor(exclusive):
     expected = {"image": "rocm:1"}
     if exclusive:
         expected["options"] = "--ipc=host --ulimit memlock=-1:-1"
+    else:
+        expected["env"] = {"AMD_CI_NODES": "1", "AMD_CI_GPU_COUNT": str(count)}
     assert result == expected
 
 
