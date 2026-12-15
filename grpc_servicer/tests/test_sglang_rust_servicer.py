@@ -1366,6 +1366,32 @@ def test_a_language_only_launch_ends_its_warm_up_with_one_image_through_the_enco
     assert rust.SglangLauncher().warmup_inputs(_server_args(encoder_only=True), facts) is None
 
 
+def test_the_sglang_launcher_reads_and_validates_the_prefill_step_warmup_knob(monkeypatch):
+    """SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP is validated in prepare before
+    any engine work and flows into WarmupInputs.prefill_only_step on a prefill
+    side."""
+    from smg_grpc_servicer.sglang import compat
+
+    monkeypatch.setattr(compat, "get_disaggregation_types", lambda: (object, "2.2.2.2"))
+    monkeypatch.setattr(rust, "prepare_model_metadata", lambda _args: None)
+    facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
+    prefill_args = _server_args(disaggregation_mode="prefill", chunked_prefill_size=4096)
+
+    monkeypatch.delenv(rust.PREFILL_STEP_ENV, raising=False)
+    default_launcher = rust.SglangLauncher()
+    default_launcher.prepare(prefill_args)
+    assert default_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is False
+
+    monkeypatch.setenv(rust.PREFILL_STEP_ENV, "on")
+    opted_launcher = rust.SglangLauncher()
+    opted_launcher.prepare(prefill_args)
+    assert opted_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is True
+
+    monkeypatch.setenv(rust.PREFILL_STEP_ENV, "bogus")
+    with pytest.raises(rust.ServicerConfigError, match=rust.PREFILL_STEP_ENV):
+        rust.SglangLauncher().prepare(prefill_args)
+
+
 def test_serve_rust_serves_a_prefill_decode_launch(monkeypatch, tmp_path):
     """A disaggregated role is no longer a configuration error on the Rust
     path: the server binds and the ranks start as for a single engine."""
