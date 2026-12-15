@@ -23,9 +23,12 @@
 //! The reference encoders of the engines this crate is measured against
 //! pre-form characters under the same three conditions.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Merge, MergeTable};
+
+#[cfg(test)]
+mod tests;
 
 /// Bits of a token id in a BMP entry; the rule index takes the rest.
 const ID_BITS: u32 = 22;
@@ -317,8 +320,11 @@ impl Preformed {
             }
         }
         // Adjacent whole characters inside any token (a fragment token's
-        // whole characters count too).
-        let mut pairs: Vec<u64> = Vec::new();
+        // whole characters count too), each pair once: their count sizes the
+        // filter. A pair stands in many tokens: one found again in the slot
+        // its last occurrence went through is not looked up in the set.
+        let mut pairs: FxHashSet<u64> = FxHashSet::default();
+        let mut last = [u64::MAX; 1 << 12];
         for (_, raw) in raws.iter() {
             let mut prev: Option<(u32, usize)> = None;
             let mut i = 0;
@@ -327,7 +333,11 @@ impl Preformed {
                     Some((c, len)) => {
                         if let Some((p, end)) = prev {
                             if end == i {
-                                pairs.push(u64::from(p) << 21 | u64::from(c));
+                                let pair = u64::from(p) << 21 | u64::from(c);
+                                let slot = &mut last[bigram_bit(pair, last.len())];
+                                if std::mem::replace(slot, pair) != pair {
+                                    pairs.insert(pair);
+                                }
                             }
                         }
                         prev = Some((c, i + len));
@@ -340,15 +350,6 @@ impl Preformed {
                 }
             }
         }
-        // A pair stands in many tokens: one found again in the slot its
-        // last occurrence went through leaves before the sort.
-        let mut last = [u64::MAX; 1 << 12];
-        pairs.retain(|&pair| {
-            let slot = &mut last[bigram_bit(pair, last.len())];
-            std::mem::replace(slot, pair) != pair
-        });
-        pairs.sort_unstable();
-        pairs.dedup();
         let bits = (pairs.len() * BIGRAM_BITS_PER_PAIR)
             .next_power_of_two()
             .max(64);
@@ -468,26 +469,34 @@ pub(super) fn char_len(lead: u8) -> usize {
 
 /// The character `bytes` spells, when it spells exactly one.
 fn one_char(bytes: &[u8]) -> Option<char> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut chars = text.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) => Some(c),
+    match whole_char(bytes)? {
+        (cp, len) if len == bytes.len() => char::from_u32(cp),
         _ => None,
     }
 }
 
 /// The whole character at the start of `bytes` and its length, if one is
-/// there.
+/// there: the bytes its lead byte names, each after the first a
+/// continuation byte, spelling a code point in the range of that length
+/// (not an overlong form), not a surrogate and not past U+10FFFF. These
+/// are the sequences `str::from_utf8` takes as one character.
+#[inline(always)]
 fn whole_char(bytes: &[u8]) -> Option<(u32, usize)> {
-    if bytes[0] < 0x80 {
-        return Some((u32::from(bytes[0]), 1));
+    let lead = *bytes.first()?;
+    if lead < 0x80 {
+        return Some((u32::from(lead), 1));
     }
-    let len = char_len(bytes[0]);
-    if len == 1 || len > bytes.len() {
+    let len = char_len(lead);
+    if len == 1 || len > bytes.len() || !bytes[1..len].iter().all(|&b| is_continuation(b)) {
         return None;
     }
-    let c = one_char(&bytes[..len])?;
-    Some((u32::from(c), len))
+    let cp = code_point(bytes, len);
+    let least = match len {
+        2 => 0x80,
+        3 => 0x800,
+        _ => 0x1_0000,
+    };
+    (cp >= least && !(0xD800..0xE000).contains(&cp) && cp <= 0x10_FFFF).then_some((cp, len))
 }
 
 /// The code point of the character of `len` bytes at `bytes` (valid UTF-8).
