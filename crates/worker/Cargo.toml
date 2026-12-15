@@ -85,7 +85,7 @@ futures = { workspace = true, optional = true }
 kv-index = { workspace = true, optional = true }
 metrics = { version = "0.24.6", optional = true }
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false, optional = true }
-metrics-util = { version = "0.20.4", default-features = false, features = ["registry"], optional = true }
+metrics-util = { version = "0.21.0", default-features = false, features = ["registry"], optional = true }
 once_cell = { version = "1.21.4", optional = true }
 openmetrics-parser = { version = "0.4.4", optional = true }
 parking_lot = { workspace = true, optional = true }

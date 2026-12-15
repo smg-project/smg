@@ -2087,7 +2087,7 @@ dependencies = [
  "futures",
  "kv-index",
  "llm-tokenizer",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "openai-protocol",
  "portpicker",
@@ -4093,6 +4093,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4105,8 +4115,8 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "metrics",
- "metrics-util",
+ "metrics 0.24.6",
+ "metrics-util 0.20.4",
  "quanta",
  "thiserror 2.0.21",
  "tokio",
@@ -4122,12 +4132,28 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "metrics",
+ "metrics 0.24.6",
  "quanta",
  "rand 0.9.5",
- "rand_xoshiro",
+ "rand_xoshiro 0.7.0",
  "rapidhash",
- "sketches-ddsketch",
+ "sketches-ddsketch 0.3.1",
+]
+
+[[package]]
+name = "metrics-util"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d79fb220b4d9d7f17069360c58dfcefa37cc9d1eb455b340de00551d14139d89"
+dependencies = [
+ "crossbeam-utils",
+ "hashbrown 0.17.1",
+ "loom",
+ "metrics 0.25.1",
+ "rand 0.10.4",
+ "rand_xoshiro 0.8.2",
+ "rapidhash",
+ "sketches-ddsketch 0.4.2",
 ]
 
 [[package]]
@@ -6052,6 +6078,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_xoshiro"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "905ba3ffb2d41441ed3382287a8c9d7cde1bdf49c33db808956e9f01ebb13436"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "rapidhash"
 version = "4.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7208,6 +7243,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c6f73aeb92d671e0cc4dca167e59b2deb6387c375391bc99ee743f326994a2b"
 
 [[package]]
+name = "sketches-ddsketch"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e53e2f8d4e9c692f23a90208fad6a64862f413e286d533f1f649f160e2d5caee"
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7262,9 +7303,9 @@ dependencies = [
  "lru",
  "memchr",
  "memmap2",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
- "metrics-util",
+ "metrics-util 0.21.0",
  "mock-worker",
  "ndarray",
  "once_cell",
@@ -7394,7 +7435,7 @@ dependencies = [
  "http",
  "http-body-util",
  "memchr",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "multer",
  "once_cell",
@@ -7467,7 +7508,7 @@ dependencies = [
  "kv-index",
  "llm-multimodal",
  "llm-tokenizer",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "mock-worker",
  "openai-protocol",
@@ -7562,7 +7603,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kv-index",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "mock-worker",
  "openai-protocol",
@@ -7670,7 +7711,7 @@ dependencies = [
  "futures",
  "http",
  "hyper-util",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "openssl",
  "parking_lot 0.13.0",
@@ -7755,7 +7796,7 @@ dependencies = [
  "futures",
  "http",
  "http-body-util",
- "metrics",
+ "metrics 0.24.6",
  "openai-protocol",
  "reqwest 0.13.4",
  "rustls",
@@ -7779,7 +7820,7 @@ dependencies = [
  "http",
  "k8s-openapi",
  "kube",
- "metrics",
+ "metrics 0.24.6",
  "notify",
  "openai-protocol",
  "openssl",
@@ -7825,7 +7866,7 @@ dependencies = [
  "http",
  "http-body-util",
  "llm-tokenizer",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
  "mock-worker",
  "openai-protocol",
@@ -7884,9 +7925,9 @@ dependencies = [
  "futures",
  "http",
  "kv-index",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
- "metrics-util",
+ "metrics-util 0.21.0",
  "once_cell",
  "openmetrics-parser",
  "openssl",
