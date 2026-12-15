@@ -1,84 +1,38 @@
-//! The making of a request's priority band: the band it asks, and the cut
-//! of that band to its tenant's cap.
+//! Cut a request's priority band to its tenant's cap before binding, admission and
+//! plugins read it. A spec needs `TenantBands` if it sets priorities (`view.priority`
+//! or `tenants`) or reads them in binding matches or admission load limits.
 //!
-//! A document may state a request's priority: by the values of a header
-//! (`view.priority`), and by each tenant's own priority and its cap
-//! (`tenants`). The engine of a document that states one, or reads one by
-//! a binding's match or by an admission's load limits, holds a table of
-//! those words (`TenantBands`). Under such a document a request's band is
-//! made in two steps.
+//! With a table and no band made yet, [`PlaceRequest::stated_band`] takes the first
+//! available priority from the mapped header, nonzero host value, tenant or table default.
+//! Host-made facts supply the band directly, without a header lookup.
 //!
-//! **The band it asks** is read where a request's facts are stated of its
-//! headers ([`PlaceRequest::stated_band`]): the header's
-//! value through the table, else the number its host states, else its
-//! tenant's own priority, else the table's default. A request that the
-//! engine makes of a caller's request
-//! states that band, and so does a frame that asks a controller. A request
-//! whose facts its host made states its band whole: no header is read for
-//! it.
+//! - Local placement shares one cut band for the call ([`Loaded::make_band`]), including
+//!   named requests placed by estimate count (`overriding::placed_by_count`).
+//! - `ByModel::walked` applies the cap independently, even before a request is made.
+//!   Named profiles, pair decodes and controller frames thus match on the cut band.
+//! - [`Loaded::made`] cuts host-made requests unless the entry handles the cut itself.
+//!   A pair's decode made before the spec is known is cut without copying.
+//!   For a request supplied with the host's own lists, `PairLists::decide` and
+//!   `EncodeLists::decide` cut the host's request in place before admission.
+//! - A controller frame carries the uncut band. The controller applies its own spec
+//!   at entry after making the request ([`Loaded::cut_asked`]). Encode requests
+//!   are also cut after construction.
 //!
-//! **The cut** follows where the request enters a call, so a binding's
-//! match, an admission and a plugin all read the cut band:
-//!
-//! - **The engine's own placing calls** take the request as their caller
-//!   states it, and read its band at several places ahead of its making.
-//!   A call that places a request makes the band once, out of line
-//!   (`place::placed_cut`), and writes it into the request's own cell
-//!   for the length of the call ([`Loaded::make_band`]): one read of the
-//!   header and one lookup of the tenant a call, and no copy of the
-//!   request. Each reader of the call reads that band
-//!   (`PlaceRequest::band`), and the request the call makes states it.
-//!   A named request that the count of its estimate places has its band
-//!   made on that road (`overriding::placed_by_count`).
-//! - **A binding's match** cuts the band it reads by itself, of whatever
-//!   facts a lookup hands it (`ByModel::walked`). So a request that names
-//!   its profile, a pair's decode call and a controller's frame find
-//!   their binding by the cut band, with a request made or with none.
-//! - **A request that its host makes** is cut where it is made
-//!   ([`Loaded::made`]). So is the request of a call that makes it ahead
-//!   of the document in force, with no copy: a pair's decode call. A
-//!   controller's frame is cut right behind its making, at the entry its
-//!   deciding thread calls ([`Loaded::cut_asked`]), and an encode
-//!   request's there too. An ask of a controller states the band that
-//!   its request asks, uncut: that controller cuts it by its own
-//!   document.
-//! - **A request that its host hands made**, over its own lists, is cut
-//!   in the host's own request, ahead of the admission's judge
-//!   (`PairLists::decide`, `EncodeLists::decide`).
-//! - **A host's own ticket under a controller** is held, counted and kept
-//!   in the cut band, made so too. Its mint is its request's first
-//!   decision at this host ([`Loaded::count_cut`]).
-//!
-//! The cut is the lower of two numbers, so a band cut once more stands as
-//! it stood.
-//!
-//! The engine counts a request whose asked band stood over its tenant's
-//! cap, once, at its first decision (`InProcess::render_series`): where
-//! the band is first cut. A retry, a request that states a ticket, an ask
-//! made again and a pair's decode decided again count nothing. A
-//! controller counts a frame as its admission judges one: a frame that
-//! states no retry and hands back no ticket is a first decision. So is
-//! one that it decides over no worker, with a ticket too: no step reads
-//! the ticket there.
-//!
-//! Under a document that neither states a priority nor reads one a
-//! request pays one test at each place it passes, and nothing here runs.
-//! No such test stands between a request's making and its use: the cut
-//! reads the made request's own fields in line, and its lookup alone
-//! stands out of line.
+//! Taking the minimum twice under the same cap leaves the band unchanged.
+//! Count a reduction once, at the first decision. Retries, repeated asks and a pair's
+//! decode decided again do not count. A returned ticket normally suppresses counting.
+//! See `Loaded::cut_asked` for the controller exception and `Loaded::count_cut` for
+//! a host's own ticket.
 
 use std::{cell::Cell, sync::atomic::Ordering};
 
 use super::{hold::Asker, request::PlaceRequest, Loaded};
 use crate::engine::{decision_engine::Request, view::Identity};
 
-/// The band that a call made of a request, standing in the request's own
-/// cell ([`Loaded::make_band`]). Dropped, it takes the band back out: the
-/// call's end, by whatever road the call leaves.
+/// Keep the band in the request's cell for one call. Drop clears it on every exit.
 pub(super) struct MadeBand<'r> {
     made: &'r Cell<Option<i32>>,
-    /// Whether the band stands under the one that the request asked: what
-    /// a host's own ticket counts at its mint ([`Loaded::count_cut`]).
+    /// Whether the cap lowered the band, for deferred counting at ticket mint.
     #[cfg(feature = "follower")]
     cut: bool,
 }
@@ -90,40 +44,27 @@ impl Drop for MadeBand<'_> {
 }
 
 impl Loaded<'_, '_> {
-    /// Whether the document states a priority or reads one: the word an
-    /// entry reads ahead of its cut ([`Self::band_of`]).
+    /// True if the spec sets or reads priority.
     #[inline(always)]
     pub(super) fn cuts_bands(self) -> bool {
         self.document.cuts_bands
     }
 
-    /// Makes the band of `request` for the call under way, under a
-    /// document that states a priority or reads one: the band it asks,
-    /// cut to its tenant's cap, by one read of the table's header and one
-    /// lookup of the tenant ([`PlaceRequest::made_band`]). The band is written into the
-    /// request's own cell (`PlaceRequest::made`), where every reader of
-    /// the call finds it: no copy of the request is made. The answer
-    /// takes the band back out where it drops, at the call's end, so a
-    /// caller's request states none behind the call. Its caller asks
-    /// behind one test of the document's word ([`Self::cuts_bands`]), and
-    /// for a request whose band no call made yet ([`Self::band_made`]).
-    /// Out of line and cold: a request under any other document holds no
-    /// part of it.
+    /// Call only if [`Self::cuts_bands`] and the request's band cell is empty
+    /// (see [`Self::band_made`]). Hold the guard through the call so all readers share
+    /// one header read and one tenant lookup ([`PlaceRequest::made_band`]) without copying
+    /// the request.
     ///
-    /// `first` says whether the call may be the request's first decision.
-    /// The cut is then counted, unless the request states a retry, a
-    /// ticket or an ask made again. A request behind a pick that its
-    /// host gave up comes as such an ask: its controller judged it, so
-    /// this engine cuts its band and counts no cut of it.
+    /// Set `first` if this may be the first decision. A retry, ticket or repeated ask
+    /// suppresses counting. Giving up a controller pick makes the next ask a repeat,
+    /// so the local engine applies the cap without counting the cut.
     #[cold]
     #[inline(never)]
     pub(super) fn make_band<'r>(self, request: &'r PlaceRequest<'_>, first: bool) -> MadeBand<'r> {
         self.band_made_in_line(request, first)
     }
 
-    /// [`Self::make_band`] built into its caller: for the placing call's
-    /// own arm under such a document (`place::placed_cut`), which stands
-    /// out of line itself and runs for every request of the document.
+    /// Inline [`Self::make_band`] in `place::placed_cut`, which is already out of line.
     #[inline(always)]
     pub(super) fn band_made_in_line<'r>(
         self,
@@ -144,9 +85,7 @@ impl Loaded<'_, '_> {
         }
     }
 
-    /// [`Self::make_band`] behind its two tests: nothing under a document
-    /// that neither states a priority nor reads one, and nothing for a
-    /// request whose band a call made already.
+    /// Check both preconditions of [`Self::make_band`].
     #[inline(always)]
     pub(super) fn band_made<'r>(
         self,
@@ -157,12 +96,10 @@ impl Loaded<'_, '_> {
         makes.then(|| self.make_band(request, first))
     }
 
-    /// Counts the request of `made` where the making cut its band
-    /// ([`Self::make_band`]): the count of a call that made the band
-    /// ahead of knowing the request for its own. Its caller knows the
-    /// request for a first attempt that states no ticket: a host's own
-    /// ticket under a controller, at its mint. A request whose band an
-    /// earlier call made hands none, and counts nothing here.
+    /// Use `first = false` when making the band before the host knows it owns the request.
+    /// Minting its own ticket under a controller is the host's first decision. The caller
+    /// must have a first attempt without a ticket. Hold, count and keep the ticket in the
+    /// cut band. Pass `None` if an earlier call made the band, so this call counts no cut.
     #[cfg(feature = "follower")]
     pub(super) fn count_cut(self, made: Option<&MadeBand<'_>>) {
         if made.is_some_and(|made| made.cut) {
@@ -170,15 +107,11 @@ impl Loaded<'_, '_> {
         }
     }
 
-    /// Cuts the band of `request` as it was made: the band its facts
-    /// state, which is the band it asks. `first` is the word of
-    /// [`Self::make_band`]: a request made states its retry, and
-    /// nothing else that this cut reads. A band at or under the table's
-    /// lowest cap is cut by none, so its tenant is not looked up.
-    ///
-    /// In line, and it hands the lookup the request's fields by value:
-    /// a made request whose address a call out of line took is built
-    /// apart and copied whole into its place, under every document.
+    /// Use the band in the made facts. For `first` ([`Self::make_band`]), only the retry
+    /// is visible here. The caller must account for other exclusions.
+    /// No cap can lower a band at or below the lowest cap. Keep this check inline and
+    /// pass fields by value. Passing the request's address out of line can force a copy
+    /// of the entire request under every spec.
     #[inline(always)]
     pub(super) fn cut_made(self, request: &mut Request<'_>, first: bool) {
         let facts = &mut request.facts;
@@ -188,13 +121,9 @@ impl Loaded<'_, '_> {
         }
     }
 
-    /// [`Self::cut_made`] for the request of a controller's frame, where
-    /// its deciding thread's entry has made it, behind the one test of
-    /// the document's word. A frame that hands back a ticket is no first
-    /// decision, by the word of its `asker`. That word is read behind the
-    /// test: a frame under a document that cuts no band reads none of it.
-    /// An entry that is handed no asker reads no ticket: a controller
-    /// hands none with a frame that it decides over no worker.
+    /// Match controller admission. A first decision requires no retry and no ticket
+    /// from `asker`. Check the ticket only if the spec uses priorities. With no workers
+    /// the controller passes no asker, so a ticket alone cannot suppress the cut count.
     #[inline(always)]
     pub(super) fn cut_asked(self, request: &mut Request<'_>, asker: Option<&Asker>) {
         if self.document.cuts_bands {
@@ -203,11 +132,7 @@ impl Loaded<'_, '_> {
         }
     }
 
-    /// The band that a request of `tenant` is decided in where it asks
-    /// `band`: the lower of `band` and its tenant's cap, and `band` under
-    /// a document that holds no table. One lookup of the tenant. Where
-    /// `first` is set and the band was cut, the request is counted. Out
-    /// of line and cold, as [`Self::make_band`] is.
+    /// One tenant lookup with a table. Without one, the requested band stands.
     #[cold]
     #[inline(never)]
     fn band_of(self, tenant: Identity<'_>, band: i32, first: bool) -> i32 {
