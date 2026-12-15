@@ -1,13 +1,11 @@
-//! The cases of a retry: the pass and the rotation it is put to, the ranks
-//! of an engine it tried, the list of tried workers it reads, its lease, the
-//! lent tree it is decided inside, and the turn it takes over a list at
-//! rest.
+//! While an untried candidate remains, retries skip the entire engine of a listed tried rank,
+//! even for alternates. As in the classic gateway, the filter yields if all candidates were tried.
+//! If the registry removes the tried rank first, its siblings stay candidates here. The classic
+//! gateway still excludes them by base address while another candidate is available.
 
 use super::*;
 
-/// What the one turn does not decide goes to the whole pass over
-/// records: a retry never meets the worker it tried, and a pool whose
-/// every worker is overloaded is answered by the binding's own rule.
+/// When all workers are overloaded, the binding determines whether to lift the veto or shed.
 #[test]
 fn a_retry_and_a_pool_no_turn_admits_are_put_to_the_whole_pass() {
     let engine = preset("round_robin");
@@ -34,19 +32,8 @@ fn a_retry_and_a_pool_no_turn_admits_are_put_to_the_whole_pass() {
     }
 }
 
-/// A retry takes no turn of the list: it turns the rotation of the
-/// workers it has not tried, at every size. So the first attempts
-/// between the retries take the list's workers one after the other,
-/// and each worker not tried takes an exact share of the retries. The
-/// gateway's classic placement hands its policy a retry's untried
-/// workers as a list of their own, which nobody names
-/// (`model_gateway/src/routers/common/placement.rs:1256-1269`,
-/// `:1277`), and its policy takes the list's turn for a list named
-/// whole alone (`model_gateway/src/policies/round_robin.rs:145`), a set's
-/// rotation for any other (`:158-167`).
-///
-/// A request that names a worker it tried is a retry whatever number it
-/// states: a host that states none is answered as one that does.
+/// A tried worker marks a retry even at attempt zero. Classic round robin rotates the unnamed
+/// subset of untried workers separately from the named list.
 #[test]
 fn a_retry_turns_the_untried_workers_rotation_and_no_turn_of_the_list() {
     let sizes = [4, DRAW_FROM, 64];
@@ -62,9 +49,7 @@ fn a_retry_turns_the_untried_workers_rotation_and_no_turn_of_the_list() {
             Asks::of(request(), Some(&members)),
             Asks::of(retry, Some(&members)),
         );
-        // As many first attempts as turn the list once for each worker
-        // not tried, and a retry behind each: the retries go once round
-        // the untried workers for each worker of the list.
+        // Complete both rotations so equal shares are exact.
         let requests = workers * (workers - 1);
         let (mut firsts, mut retries) = (Vec::new(), vec![0_usize; workers]);
         for _ in 0..requests {
@@ -84,16 +69,8 @@ fn a_retry_turns_the_untried_workers_rotation_and_no_turn_of_the_list() {
     }
 }
 
-/// A retry that states its number alone takes no turn of the list either:
-/// the worker it tried has left its list, so it names none. A request
-/// stated ahead says of itself that it is not plain
-/// ([`RequestMaker::plain`]), so the entry makes it and decides it whole,
-/// and the draw leaves a retry. The first attempts between such retries
-/// take the list's workers one after the other, and the retries go round
-/// every worker of the list, at every size. The call that places a request
-/// answers such a retry the same
-/// (`a_retry_whose_tried_worker_left_the_list_takes_no_turn_of_it`, among
-/// the placing call's cases).
+/// If the tried worker left, a nonzero attempt alone makes the request non-plain.
+/// The retry rotates over all remaining workers separately, as in the placement call.
 #[test]
 fn a_retry_stated_by_its_number_alone_takes_no_turn_of_the_list() {
     for workers in [4, DRAW_FROM, 64] {
@@ -106,14 +83,10 @@ fn a_retry_stated_by_its_number_alone_takes_no_turn_of_the_list() {
             Asks::of(request(), Some(&members)),
             Asks::of(retry, Some(&members)),
         );
-        // As many first attempts as turn the list once for each worker but
-        // one, and a retry behind each: the retries go a whole number of
-        // times round the list.
         let requests = workers * (workers - 1);
         let (mut firsts, mut retries) = (Vec::new(), vec![0_usize; workers]);
         for _ in 0..requests {
             firsts.push(placed(&engine, &first).place as usize);
-            // No place is answered a retry: it is decided whole.
             let decided = decided(&engine, &retry);
             let pick = decided.decision.pick().expect("a pick");
             retries[pick.targets.first().expect("the target").position as usize] += 1;
@@ -127,23 +100,10 @@ fn a_retry_stated_by_its_number_alone_takes_no_turn_of_the_list() {
     }
 }
 
-/// A retry leaves every rank of the engine it tried while its list
-/// holds another worker: no target it is answered, first or
-/// alternate, is a rank of that engine, under each built-in policy,
-/// over a short list and over one long enough for the passes that
-/// draw. Named the tried rank alone, the stages kept the engine's
-/// other ranks. That is the gateway's classic answer: its tried list
-/// names an engine by the base address its ranks share, and a tried
-/// engine steps aside for the retry while another candidate is
-/// available (`model_gateway/src/routers/common/placement.rs:556-576`
-/// and `:1174-1179` at main `ef096118a`).
 #[test]
 fn a_retry_leaves_every_rank_of_the_engine_it_tried() {
-    // Four ranks, a worker alone, two ranks and a worker alone; then
-    // three engines of eight ranks.
     for shape in [&[4, 1, 2, 1][..], &[8, 8, 8]] {
         let (list, engine_of) = engines(shape);
-        // The first engine's last rank was tried.
         let tried = [worker_id(list[shape[0] - 1].as_ref())];
         for name in [
             "round_robin",
@@ -185,14 +145,6 @@ fn a_retry_leaves_every_rank_of_the_engine_it_tried() {
     }
 }
 
-/// Over a list that is one engine, a retry is handed the engine again:
-/// no other worker is left, so the stage that passes tried workers over
-/// steps aside for the whole list, the tried rank with the others. That
-/// is the gateway's classic answer: where no untried candidate is
-/// available, its pool is used whole
-/// (`model_gateway/src/routers/common/placement.rs:571-573` at main
-/// `ef096118a`). Named the tried rank alone, the stage kept the other
-/// ranks and never handed that one.
 #[test]
 fn a_retry_over_one_engine_is_handed_its_ranks_again() {
     let engine = preset("random");
@@ -212,23 +164,12 @@ fn a_retry_over_one_engine_is_handed_its_ranks_again() {
     assert_eq!(firsts, BTreeSet::from([0, 1, 2, 3]), "the engine whole");
 }
 
-/// A key pinned on one rank of an engine leaves that engine on a retry
-/// that tried another of its ranks: the key's rows are read under the
-/// retry's whole list of tried workers, so the pin is not followed, and
-/// the whole pass places the request on another engine. The gateway's
-/// classic sticky policy is handed its candidates with the tried
-/// engines out, and picks another worker where none of its key's is
-/// among them (`model_gateway/src/routers/common/placement.rs:556-576`
-/// and `model_gateway/src/policies/manual.rs:303-308` at main
-/// `ef096118a`).
+/// With another engine available, pin lookup skips the tried engine as in classic sticky routing.
 #[test]
 fn a_keyed_retry_leaves_the_engine_its_key_is_pinned_on() {
-    // The stock sessions rule: its binding pins a key.
     let engine = preset("manual");
     let (list, engine_of) = engines(&[4, 4]);
     let members = PublishedList::new(Arc::clone(&list));
-    // One request of `key` that tried `tried`, served by its first
-    // target: that target's place.
     let sent = |key: u64, tried: &[WorkerId]| {
         let mut keyed = request();
         keyed.facts.seed = key;
@@ -251,11 +192,7 @@ fn a_keyed_retry_leaves_the_engine_its_key_is_pinned_on() {
     }
 }
 
-/// The workers a retry is decided to have tried stand in the calling
-/// thread's own list, which only a retry over ranks takes: a first
-/// attempt leaves it as it was, and so does a retry over workers that
-/// each stand alone. It grows at a thread's first such retry and is
-/// kept: the retries behind it allocate nothing for it.
+/// The thread reuses the expanded list's allocation on a repeat retry.
 #[test]
 fn only_a_retry_over_ranks_takes_the_threads_list_and_it_grows_once() {
     let engine = preset("power_of_two");
@@ -263,7 +200,6 @@ fn only_a_retry_over_ranks_takes_the_threads_list_and_it_grows_once() {
     let ranked = PublishedList::new(Arc::clone(&ranks));
     let alone = pool(8);
     let unranked = PublishedList::new(Arc::clone(&alone));
-    // Where the thread's list stands and what it holds room for.
     let kept = || {
         let list = TRIED.take();
         let stands = (list.as_ptr(), list.capacity());
@@ -288,11 +224,8 @@ fn only_a_retry_over_ranks_takes_the_threads_list_and_it_grows_once() {
     assert_eq!(kept(), grown, "the list is kept as it grew");
 }
 
-/// Over a list of workers that each stand alone the records hand no list
-/// of tried workers back ([`PoolRecords::tried_engines`]). A retry decided
-/// there by the function a retry over ranks runs ([`retried`]) reads the
-/// request's own list: the worker the retry names is passed over. The
-/// decision's own entry asks that function of no such list.
+/// Without ranks, `tried_engines` supplies no expanded list. Call `retried` directly here
+/// because the normal entry bypasses it for this list.
 #[test]
 fn a_retry_decided_over_workers_that_stand_alone_reads_the_requests_own_list() {
     let engine = preset("round_robin");
@@ -333,12 +266,9 @@ fn a_retry_decided_over_workers_that_stand_alone_reads_the_requests_own_list() {
     }
 }
 
-/// A retry decided under its whole list of tried workers is leased as
-/// a first attempt is: its lease is dated at the decision's instant on
-/// the engine's clock, which the decision writes into the request.
+/// The retry copies the decision time back to the request in microseconds on the engine's clock.
 #[test]
 fn a_retry_over_ranks_is_leased_at_its_decisions_instant() {
-    // The stock sessions rule takes a word on a lease.
     let engine = preset("manual");
     let (list, _) = engines(&[4, 4]);
     let members = PublishedList::new(Arc::clone(&list));
@@ -358,19 +288,10 @@ fn a_retry_over_ranks_is_leased_at_its_decisions_instant() {
     assert_eq!(dated(&tried), first, "the retry's lease is dated alike");
 }
 
-/// A tried worker its list no longer holds names itself alone: the
-/// list says nothing of its engine, so the engine's other ranks stay
-/// candidates. A list holds some ranks of an engine and not the others
-/// while its registry removes them, one after another. The gateway's
-/// classic passes them over there: its tried list names the engine's
-/// base address, whichever of its ranks the list still holds
-/// (`model_gateway/src/routers/common/placement.rs:1174-1179` at main
-/// `ef096118a`).
 #[test]
 fn a_tried_worker_its_list_no_longer_holds_names_itself_alone() {
     let engine = preset("random");
     let (whole, engine_of) = engines(&[4, 4]);
-    // The first engine's first rank was tried, and has left the list.
     let tried = [worker_id(whole[0].as_ref())];
     let list: Arc<[Arc<dyn Worker>]> = whole[1..].iter().cloned().collect();
     let members = PublishedList::new(Arc::clone(&list));
@@ -384,8 +305,6 @@ fn a_tried_worker_its_list_no_longer_holds_names_itself_alone() {
         let pick = outcome.decision.pick().expect("a pick");
         firsts.insert(pick.targets.first().expect("a target").position);
     }
-    // A place of the shorter list is one less than the worker's place
-    // in the whole one.
     let stayed = firsts
         .iter()
         .any(|&place| engine_of[place as usize + 1] == 0);
@@ -395,12 +314,7 @@ fn a_tried_worker_its_list_no_longer_holds_names_itself_alone() {
     );
 }
 
-/// A retry over a list where an engine holds several workers is decided
-/// inside the lent tree as a first attempt is. Its facts are a copy
-/// that names every worker of the engines it tried, and the copy goes
-/// to the same lookup with the request's maker: the host is asked for
-/// the entry once. The tree names the worker the first attempt was
-/// sent to, and the retry leaves that worker's engine.
+/// The tree lookup must receive the copied facts with expanded ranks and the original maker.
 #[test]
 fn a_retry_over_ranks_is_decided_inside_the_lent_tree() {
     let (engine, _tree) = lent("cache_aware", Also::Nothing);
@@ -426,13 +340,8 @@ fn a_retry_over_ranks_is_decided_inside_the_lent_tree() {
     assert_ne!(engine_of[again], engine_of[first]);
 }
 
-/// Under the rotation a retry over a list at rest is answered through the
-/// engine's entry with no record written and no worker object read: the
-/// workers it has not tried take their set's turn off the list's fixed
-/// rows, at every size. Once a worker of the list moved, the next retry
-/// is the whole pass's over every record, written once each, and the list
-/// rests again when the worker does. No target is the worker tried on
-/// either road.
+/// At rest, a rotation-only spec can use fixed rows without reading worker objects.
+/// Marking one worker overloaded here forces the next retry through the full pass.
 #[test]
 fn a_retry_over_a_list_at_rest_writes_no_record() {
     use crate::engine::records::RECORDS_WRITTEN;
@@ -460,12 +369,7 @@ fn a_retry_over_a_list_at_rest_writes_no_record() {
     }
 }
 
-/// Under a document that holds a profile of another kind beside the
-/// rotation, a retry leaves a first attempt's road at no size of its
-/// list. The rotation's retry is decided as it was, every record written
-/// once, at rest too: its set's turn off the fixed rows is asked under a
-/// document of rotations alone. So a retry under the other profile pays
-/// nothing for that turn.
+/// Limiting the shortcut to rotation-only specs spares other profiles the retry turn check.
 #[test]
 fn a_retry_under_a_document_of_two_kinds_is_decided_as_it_was() {
     use crate::engine::records::RECORDS_WRITTEN;

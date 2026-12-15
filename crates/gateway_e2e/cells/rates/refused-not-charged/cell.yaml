@@ -1,0 +1,37 @@
+shows: Requests an enforced budget refuses take nothing from it, so a refill of the whole bucket passes the whole bucket again.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: within, count: 2 }
+  - send: { as: refused, count: 6 }
+  # Two seconds refill the whole bucket, and no more than the bucket.
+  - wait: { ms: 2200 }
+  - send: { as: after, count: 3 }
+
+expect:
+  - answers:
+      of: within
+      status: 200
+  - answers:
+      of: refused
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: "1"
+  # Charged, the six refusals would leave a debt of 4 that the wait does
+  # not pay, and every request after it would be refused.
+  - answers:
+      of: after
+      status: { 200: 2, 429: 1 }
+      worker: { a: 2 }
+  - received: { a: 4 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: burst, result: passed }
+      is: 4
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: burst, result: refused, amount: requests }
+      is: 7
