@@ -3,9 +3,12 @@
 # worker, the age rule is off, and at `blocks: 0` an empty index is thin.
 # Mock workers send no cache events, so the model's index holds no block:
 # only the rule that nobody warms over such an index keeps the slice idle.
+# The setup binding's admission refuses nothing: its load limit shows the
+# loads the engine has read, and it rotates over the workers.
 apiVersion: smg.policy/v1
 view:
-  headers: [x-profile]
+  headers: [x-profile, x-setup]
+  max_report_age_ms: 5000
 profiles:
   plain:
     filter: [healthy]
@@ -18,7 +21,18 @@ profiles:
       - warmup-slice: { weight: 8, secs: 0, share: 1, blocks: 0, miss_share: 1, divert_every: 1, thin_ratio: 1 }
       - resident-work: { request_tokens: 0 }
     pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.running }]
 bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
   - match: { model: "*", header: { name: x-profile, values: [sliced] } }
     profile: sliced
   - match: { model: "*" }

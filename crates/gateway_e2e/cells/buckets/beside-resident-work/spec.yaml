@@ -2,8 +2,13 @@
 # second, and the balance rule spills at any difference. It orders a prefill
 # alone, and these workers serve whole requests, so it scores every worker
 # alike and resident-work decides. Resident-work weighs half of the bucket,
-# so a bucket that ordered these would outweigh it, not tie it.
+# so a bucket that ordered these would outweigh it, not tie it. The setup
+# binding's admission refuses nothing: its load limit shows the loads the
+# engine has read, and it rotates over the workers.
 apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
+  max_report_age_ms: 5000
 profiles:
   default:
     filter: [healthy]
@@ -11,6 +16,17 @@ profiles:
       - bucket: { abs_threshold: 0, rel_threshold: 1, adjust_interval_s: 1 }
       - resident-work: { request_tokens: 0, weight: 0.5 }
     pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.running }]
 bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
   - match: { model: "*" }
     profile: default

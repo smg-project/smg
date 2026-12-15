@@ -2,8 +2,13 @@
 # it can, at eight times the weight of the cost, so a worker it took would
 # lead; at `blocks: 0` an empty index is thin. Mock workers send no cache
 # events, so the model's index holds no block, nobody warms over it, and
-# the cost alone decides.
+# the cost alone decides. The setup binding's admission refuses nothing:
+# its load limit shows the queues the engine has read, and it rotates over
+# the workers.
 apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
+  max_report_age_ms: 5000
 profiles:
   default:
     filter: [healthy]
@@ -13,6 +18,17 @@ profiles:
           terms: { load.queued: 1 }
           unreported: missing-as-zero
     pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.queued }]
 bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
   - match: { model: "*" }
     profile: default
