@@ -587,9 +587,12 @@ impl IncrementalDecoder for MetaspaceStream {
 #[cfg(test)]
 pub(crate) mod tests {
     use tokenizers::{
-        decoders::wordpiece::WordPiece as WordPieceDecoder,
+        decoders::{
+            sequence::Sequence as DecoderSequence, strip::Strip,
+            wordpiece::WordPiece as WordPieceDecoder,
+        },
         models::{bpe::Vocab, unigram::Unigram, wordpiece::WordPiece},
-        normalizers::BertNormalizer,
+        normalizers::{utils::Lowercase, BertNormalizer},
         pre_tokenizers::{bert::BertPreTokenizer, byte_level::ByteLevel, metaspace::Metaspace},
         processors::bert::BertProcessing,
         AddedToken,
@@ -599,7 +602,7 @@ pub(crate) mod tests {
     use crate::{
         huggingface::HuggingFaceTokenizer,
         sequence::Sequence,
-        traits::{Encoder, Tokenizer},
+        traits::{Decoder, Encoder, Tokenizer},
     };
 
     /// A small WordPiece vocabulary: words and continuations, the
@@ -880,5 +883,399 @@ pub(crate) mod tests {
         tokenizer.with_decoder(None::<DecoderWrapper>);
         assert!(!TokenTextTable::applies(&tokenizer));
         assert!(TokenTextTable::build(&tokenizer).is_none());
+        // A Metaspace decoder inside a Sequence (carrying Strip, etc.) stays out.
+        let mut chained = metaspace(PrependScheme::Always);
+        chained.with_decoder(Some(DecoderWrapper::Sequence(DecoderSequence::new(vec![
+            Metaspace::new('\u{2581}', PrependScheme::Always, true).into(),
+            Strip::new(' ', 1, 0).into(),
+        ]))));
+        assert!(!TokenTextTable::applies(&chained));
+        assert!(TokenTextTable::build(&chained).is_none());
+    }
+
+    /// A Metaspace vocabulary carrying every edge case of the step rules:
+    /// specials, `<unk>`, a normalized special whose lowercase decode spelling
+    /// is kept, lone and double markers, internal and trailing markers, an
+    /// empty piece, pieces holding U+FFFD in the middle and at the end
+    /// (including `x\u{FFFD}\u{2581}`, whose `first` ends in U+FFFD while its
+    /// `later` ends in a space), a special ending in U+FFFD, combining and
+    /// joining characters, added tokens with strip rules, and an id gap.
+    fn rich_metaspace(marker: char, scheme: PrependScheme) -> HfTokenizer {
+        let m = marker.to_string();
+        let pieces: Vec<String> = vec![
+            "<pad>".into(),           // 0: special
+            "</s>".into(),            // 1: special
+            "<unk>".into(),           // 2: special
+            m.clone(),                // 3: lone marker
+            format!("{m}{m}"),        // 4: double marker
+            format!("{m}hello"),      // 5: marked word
+            format!("{m}world"),      // 6: marked word
+            "he".into(),              // 7: unmarked
+            format!("he{m}llo"),      // 8: internal marker
+            format!("end{m}"),        // 9: trailing marker
+            String::new(),            // 10: empty piece
+            format!("{m}a\u{FFFD}b"), // 11: U+FFFD inside
+            format!("{m}x\u{FFFD}"),  // 12: ends in U+FFFD
+            "\u{FFFD}".into(),        // 13: lone U+FFFD
+            format!("x\u{FFFD}{m}"),  // 14: first ends in U+FFFD, later ends in space
+            format!("{m}e"),          // 15: base before combining mark
+            "\u{0301}".into(),        // 16: combining acute
+            "\u{200D}".into(),        // 17: ZWJ
+            format!("{m}sp\u{FFFD}"), // 18: special ending in U+FFFD
+        ];
+        let model = Unigram::from(
+            pieces
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.clone(), -(i as f64) - 1.0))
+                .collect(),
+            Some(2),
+            false,
+        )
+        .expect("unigram");
+        let mut tokenizer = HfTokenizer::new(model);
+        tokenizer
+            .with_normalizer(Some(Lowercase))
+            .expect("normalizer");
+        tokenizer.with_pre_tokenizer(Some(Metaspace::new(marker, scheme, true)));
+        tokenizer.with_decoder(Some(Metaspace::new(marker, scheme, true)));
+        tokenizer
+            .add_special_tokens([
+                AddedToken::from("<pad>", true),
+                AddedToken::from("</s>", true),
+                AddedToken::from("<unk>", true),
+                AddedToken::from(format!("{m}sp\u{FFFD}"), true),
+                // Normalized special: `Lowercase` turns its spelling to `<up>`,
+                // which `is_special_token` does not treat as special, so decode
+                // keeps it even when `skip_special_tokens` is on.
+                AddedToken::from("<UP>", true).normalized(true), // 19
+            ])
+            .expect("specials");
+        tokenizer
+            .add_tokens([AddedToken::from(format!("{m}<strip>"), false)
+                .lstrip(true)
+                .rstrip(true)
+                .single_word(true)]) // 20
+            .expect("added");
+        tokenizer
+    }
+
+    /// Runs `main`'s window step (`Decoder::decode_step_into` + `finish_[unseeded_]decode`)
+    /// directly on `tokenizer`, giving `(per-step outputs, finish output)` with no test hook.
+    fn window_stream(
+        tokenizer: &dyn Tokenizer,
+        seed: &[u32],
+        ids: &[u32],
+        skip: bool,
+    ) -> (Vec<(bool, String)>, String) {
+        let mut retained = seed.to_vec();
+        let mut prefix = String::new();
+        let mut prefix_index = seed.len();
+        let mut steps = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let mut out = String::new();
+            let step = tokenizer
+                .decode_step_into(
+                    id,
+                    &mut retained,
+                    &mut prefix,
+                    &mut prefix_index,
+                    skip,
+                    false,
+                    &mut out,
+                )
+                .expect("window step");
+            steps.push((step.appended, out));
+        }
+        let tail = if seed.is_empty() {
+            tokenizer
+                .finish_unseeded_decode(&mut retained, &mut prefix, &mut prefix_index, skip)
+                .expect("window finish")
+        } else {
+            tokenizer
+                .finish_decode(&mut retained, &mut prefix, &mut prefix_index, skip)
+                .expect("window finish")
+        };
+        (steps, tail.into_text())
+    }
+
+    /// Every `Later` flag matches the token's kind and `later` text; `is_metaspace`
+    /// separates standalone `Metaspace` from `WordPiece`; `incremental_decoder` stays
+    /// `None` so gateway logprob replay keeps its decode-window context.
+    #[test]
+    fn the_packed_later_flags_classify_every_token_kind() {
+        let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
+        let table = TokenTextTable::build(&hf).expect("table");
+        assert!(table.is_metaspace());
+        assert_eq!(table.later[5].flag(), TEXT_PLAIN, "plain marked word");
+        assert_eq!(
+            table.later[3].flag(),
+            TEXT_PLAIN,
+            "lone marker has later = space"
+        );
+        assert_eq!(table.later[11].flag(), TEXT_PLAIN, "U+FFFD in the middle");
+        assert_eq!(
+            table.later[14].flag(),
+            TEXT_PLAIN,
+            "first ends in U+FFFD, later ends in space"
+        );
+        assert_eq!(table.later[0].flag(), SPECIAL_PLAIN, "plain special");
+        assert_eq!(table.later[2].flag(), SPECIAL_PLAIN, "<unk> is special");
+        assert_eq!(
+            table.later[19].flag(),
+            TEXT_PLAIN,
+            "normalized special whose decode spelling is kept"
+        );
+        assert_eq!(table.later[10].flag(), TEXT_ODD, "empty piece");
+        assert_eq!(table.later[12].flag(), TEXT_ODD, "piece ending in U+FFFD");
+        assert_eq!(table.later[13].flag(), TEXT_ODD, "lone U+FFFD");
+        assert_eq!(
+            table.later[18].flag(),
+            SPECIAL_ODD,
+            "special ending in U+FFFD"
+        );
+        // Oversized length rejected.
+        assert!(Later::of(Token::Text, (0, MAX_LATER_LEN + 1), "x").is_none());
+        // Absent slot from a vocabulary gap (ids 0, 1 and 5 present; ids 2..5 absent).
+        let gapped_json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "<unk>", "vocab": {"<unk>": 0, "\u{2581}a": 1, "\u{2581}far": 5}},
+            "decoder": {"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "always", "split": true}
+        });
+        let gapped =
+            HfTokenizer::from_bytes(serde_json::to_vec(&gapped_json).expect("json")).expect("tok");
+        let gap_table = TokenTextTable::build(&gapped).expect("gap table");
+        assert_eq!(gap_table.later[1].flag(), TEXT_PLAIN);
+        assert_eq!(gap_table.later[2].flag(), ABSENT, "gap id is ABSENT");
+        assert_eq!(gap_table.later[5].flag(), TEXT_PLAIN);
+        let gap_smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(gapped));
+        for ids in [&[2u32, 1][..], &[1, 2, 5][..]] {
+            let (want, want_tail) = window_stream(gap_smg.as_ref(), &[], ids, false);
+            let mut seq = Sequence::new(Arc::clone(&gap_smg));
+            let got: Vec<(bool, String)> = ids
+                .iter()
+                .map(|&id| {
+                    let mut out = String::new();
+                    (seq.append_token_into(id, &mut out).expect("gap"), out)
+                })
+                .collect();
+            assert_eq!(got, want, "gap ids {ids:?}");
+            assert_eq!(seq.finish().expect("gap finish"), want_tail);
+        }
+        let wp_table = TokenTextTable::build(&word_piece(true)).expect("wp table");
+        assert!(!wp_table.is_metaspace());
+        assert_eq!(wp_table.later[19].flag(), TEXT_ODD, "WordPiece empty ##");
+        assert_eq!(wp_table.later[20].flag(), TEXT_ODD, "WordPiece x+U+FFFD");
+        assert_eq!(wp_table.later[1].flag(), SPECIAL_PLAIN, "WordPiece [CLS]");
+        let smg = HuggingFaceTokenizer::from_tokenizer(hf);
+        assert!(Decoder::incremental_decoder(&smg, false).is_none());
+        assert!(Decoder::incremental_decoder(&smg, true).is_none());
+        assert!(Decoder::sequence_decoder(&smg, false).is_some());
+        assert!(Decoder::sequence_decoder(&smg, true).is_some());
+        let wp_smg = HuggingFaceTokenizer::from_tokenizer(word_piece(true));
+        assert!(Decoder::incremental_decoder(&wp_smg, false).is_none());
+        assert!(Decoder::sequence_decoder(&wp_smg, false).is_none());
+    }
+
+    /// `Sequence` (direct, wrapped in `CachedTokenizer`, and inside
+    /// `StopSequenceDecoder`) emits the exact same bytes at every step and at
+    /// `finish` as `main`'s window step on every Metaspace edge case: first-id
+    /// marker rule, all three `PrependScheme`s, seeds of every shape (empty,
+    /// specials only, absent ids, lone marker, ending in U+FFFD, 0 generated
+    /// tokens), skipped and normalized specials, `<unk>`, U+FFFD pieces,
+    /// combining/joining characters, lone and double markers, empty pieces,
+    /// out-of-vocabulary ids, strip-rule added tokens, and reuse after
+    /// `finish` / `clear`.
+    #[test]
+    fn metaspace_stream_matches_the_window_step_on_every_edge_case() {
+        use crate::{
+            cache::CachedTokenizer,
+            stop::{SequenceDecoderStep, StopSequenceConfig, StopSequenceDecoder},
+            CacheConfig,
+        };
+
+        let seeds: &[&[u32]] = &[
+            &[],
+            &[0],
+            &[0, 1, 2, 999],
+            &[3],
+            &[3, 3],
+            &[5],
+            &[12],
+            &[5, 12],
+            &[5, 12, 10],
+            &[5, 12, 3],
+            &[14],
+            &[5, 14],
+            &[18],
+            &[5, 18],
+            &[19],
+        ];
+        let sequences: &[&[u32]] = &[
+            &[],
+            &[0],
+            &[2],
+            &[3],
+            &[3, 3],
+            &[3, 5],
+            &[3, 0, 5],
+            &[3, 12, 6],
+            &[4, 5],
+            &[5, 3, 6],
+            &[5, 3, 0, 6],
+            &[5, 3, 12],
+            &[5, 12],
+            &[5, 12, 0],
+            &[5, 12, 10],
+            &[5, 12, 13, 6],
+            &[14, 6],
+            &[5, 14, 6],
+            &[10, 5],
+            &[11, 6],
+            &[15, 16, 17, 6],
+            &[18, 6],
+            &[0, 18, 0, 6],
+            &[0, 19, 5],
+            &[5, 19, 6],
+            &[20, 5],
+            &[999, u32::MAX, 5],
+            &[5, 999, 6],
+        ];
+
+        for (marker, scheme) in [
+            ('\u{2581}', PrependScheme::Always),
+            ('\u{2581}', PrependScheme::First),
+            ('\u{2581}', PrependScheme::Never),
+            ('_', PrependScheme::Always),
+        ] {
+            let hf = rich_metaspace(marker, scheme);
+            let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+            let cached: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
+                Arc::clone(&smg),
+                CacheConfig::default(),
+            ));
+
+            for &seed in seeds {
+                for &ids in sequences {
+                    for skip in [false, true] {
+                        let (want_steps, want_tail) = window_stream(smg.as_ref(), seed, ids, skip);
+                        for (wrap, tok) in [("direct", &smg), ("cached", &cached)] {
+                            // `append_token_into`
+                            let mut seq = if seed.is_empty() {
+                                Sequence::new_with_options(Arc::clone(tok), skip)
+                            } else {
+                                Sequence::with_tokens_and_options(
+                                    Arc::clone(tok),
+                                    seed.to_vec(),
+                                    skip,
+                                )
+                            };
+                            let mut got_steps = Vec::with_capacity(ids.len());
+                            for &id in ids {
+                                let mut out = String::new();
+                                let appended = seq.append_token_into(id, &mut out).expect("into");
+                                got_steps.push((appended, out));
+                            }
+                            let got_tail = seq.finish().expect("finish");
+                            assert_eq!(
+                                got_steps, want_steps,
+                                "{wrap} {scheme:?} seed={seed:?} ids={ids:?} skip={skip}"
+                            );
+                            assert_eq!(
+                                got_tail, want_tail,
+                                "{wrap} finish {scheme:?} seed={seed:?} ids={ids:?} skip={skip}"
+                            );
+
+                            // Reuse after `finish` (and `clear`) behaves as a fresh unseeded stream.
+                            seq.clear();
+                            let mut owned_steps = Vec::with_capacity(ids.len());
+                            for &id in ids {
+                                let text = seq.append_token(id).expect("owned");
+                                owned_steps.push((!text.is_empty(), text));
+                            }
+                            let owned_tail = seq.finish().expect("owned finish");
+                            let (fresh_steps, fresh_tail) =
+                                window_stream(smg.as_ref(), &[], ids, skip);
+                            assert_eq!(owned_steps, fresh_steps);
+                            assert_eq!(owned_tail, fresh_tail);
+                        }
+                    }
+                }
+            }
+
+            // Through `StopSequenceDecoder` (`new` and `for_stop_matching`).
+            for &ids in sequences {
+                for skip in [false, true] {
+                    let (want_steps, want_tail) = window_stream(smg.as_ref(), &[], ids, skip);
+                    for eager in [false, true] {
+                        let cfg = StopSequenceConfig::default();
+                        let mut dec = if eager {
+                            StopSequenceDecoder::for_stop_matching(Arc::clone(&smg), cfg, skip)
+                        } else {
+                            StopSequenceDecoder::new(Arc::clone(&smg), cfg, skip)
+                        };
+                        let mut got_steps = Vec::with_capacity(ids.len());
+                        for &id in ids {
+                            let mut out = String::new();
+                            let step = dec.process_token_into(id, &mut out).expect("stop step");
+                            let appended = matches!(
+                                step,
+                                SequenceDecoderStep::Text | SequenceDecoderStep::StoppedWithText
+                            );
+                            got_steps.push((appended, out));
+                        }
+                        let mut tail = String::new();
+                        dec.finish_into(&mut tail).expect("stop finish");
+                        assert_eq!(
+                            got_steps, want_steps,
+                            "stop eager={eager} {scheme:?} ids={ids:?} skip={skip}"
+                        );
+                        assert_eq!(
+                            tail, want_tail,
+                            "stop finish eager={eager} {scheme:?} ids={ids:?} skip={skip}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reusing a `Sequence` after `finish` without calling `clear` starts a
+    /// fresh stream: the next marked word drops its leading marker and any
+    /// previously held U+FFFD text is not re-emitted.
+    #[test]
+    fn reusing_a_sequence_after_finish_without_clear_starts_fresh() {
+        let hf = rich_metaspace('\u{2581}', PrependScheme::Always);
+        let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        for skip in [false, true] {
+            // Plain stream finished, then reused without `clear`.
+            let mut seq = Sequence::new_with_options(Arc::clone(&smg), skip);
+            let mut out = String::new();
+            assert!(seq.append_token_into(5, &mut out).expect("first"));
+            assert_eq!(out, "hello");
+            assert_eq!(seq.finish().expect("finish"), "");
+            out.clear();
+            assert!(seq.append_token_into(6, &mut out).expect("reused"));
+            assert_eq!(out, "world", "reused stream must drop the leading marker");
+            assert_eq!(seq.finish().expect("second finish"), "");
+
+            // Held U+FFFD stream finished, then reused without `clear`.
+            let mut seq = Sequence::new_with_options(Arc::clone(&smg), skip);
+            out.clear();
+            assert!(seq.append_token_into(5, &mut out).expect("first"));
+            assert_eq!(out, "hello");
+            out.clear();
+            assert!(!seq.append_token_into(12, &mut out).expect("held"));
+            assert_eq!(out, "");
+            assert_eq!(seq.finish().expect("finish held"), " x\u{FFFD}");
+            out.clear();
+            assert!(seq.append_token_into(6, &mut out).expect("reused"));
+            assert_eq!(
+                out, "world",
+                "reused stream after held finish must not re-emit pending or prepend space"
+            );
+            assert_eq!(seq.finish().expect("second finish"), "");
+        }
     }
 }
