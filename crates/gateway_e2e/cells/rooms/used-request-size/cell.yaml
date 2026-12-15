@@ -1,0 +1,39 @@
+shows: A has-room rule on the request's size sends a long prompt and a long answer past the worker that has room for a short request.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # a holds 500 of its 1000, b none. b's queue makes a the pick.
+  - state_load: { worker: a, load: { num_running_reqs: 5, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 3 } }
+  - until:
+      report_read: { worker: a, running: 5, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 3 }
+  # A prompt of one word and 10 output tokens fit in a's other 500.
+  - send:
+      as: short
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+  # 800 prompt tokens, with the harness chat's output limit of 4, do not.
+  - send: { as: long-prompt, prompt_tokens: 800 }
+  # Nor do 600 output tokens behind a prompt of one word.
+  - send:
+      as: long-answer
+      body: { model: mock-model, max_tokens: 600, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: short
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: long-prompt
+      status: 200
+      worker: { b: 1 }
+  - answers:
+      of: long-answer
+      status: 200
+      worker: { b: 1 }
+  - received: { a: 1, b: 2 }
