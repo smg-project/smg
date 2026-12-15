@@ -146,6 +146,7 @@ async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
             false,
             false,
         ));
+        monitor.start_event_loop();
         poll_group_once_for_test(&monitor, &group, Duration::from_secs(10), Instant::now()).await;
         assert!(probed.iter().all(|seen| seen.load(Relaxed)), "{runtime:?}");
         let engine = engine_under(&registry, &flags_spec(true));
@@ -162,6 +163,10 @@ async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
                 bulk,
             )
         };
+        until("the engine reads the starting records", || {
+            ask_http().is_ok()
+        })
+        .await;
         let mut served: Vec<_> = (0..4)
             .map(|_| ask_http().expect("a placement").worker().url().to_owned())
             .collect();
@@ -212,10 +217,16 @@ async fn a_worker_that_joins_later_is_judged_by_the_flags_limits() {
         registry.register(worker).expect("the worker registers");
     };
     joined("http://w:2");
-    let mut picked = placed(&registry, &policies, 4);
-    picked.sort();
-    picked.dedup();
-    assert_eq!(picked, ["http://w:1", "http://w:2"]);
+    // The monitor gives a worker that joins a starting record: it reads as
+    // idle until its first report.
+    feed.publish_with_starting(&reports(&[("http://w:1", 0)]), &["http://w:2"]);
+    until("the joined w:2 placed on its starting record", || {
+        let mut picked = placed(&registry, &policies, 4);
+        picked.sort();
+        picked.dedup();
+        picked == ["http://w:1", "http://w:2"]
+    })
+    .await;
     feed.publish(&reports(&[("http://w:1", 0), ("http://w:2", 8)]));
     until("the joined w:2 left out", || {
         placed(&registry, &policies, 4) == ["http://w:1"; 4]
@@ -258,16 +269,16 @@ async fn a_flags_gateway_with_the_shed_flag_refuses_a_pool_over_everywhere() {
         .count();
     assert_eq!(flagged, 0, "no worker carries the old flag");
 
-    feed.publish(&reports(&[("http://w:2", 9)]));
-    until("only w:2 contributes load", || {
-        usage(engine) == [(1, 9.0, 8.0), (1, 100.0, 800.0)]
+    feed.publish_with_starting(&reports(&[("http://w:2", 9)]), &["http://w:1"]);
+    until("w:1 counts as idle beside the reporting w:2", || {
+        usage(engine) == [(2, 9.0, 16.0), (2, 100.0, 1600.0)]
     })
     .await;
     assert_eq!(placed(&registry, &policies, 4), ["http://w:1"; 4]);
 
-    feed.publish(&reports(&[]));
-    until("the monitor cleared its snapshot", || {
-        usage(engine) == [(0, 0.0, 0.0); 2]
+    feed.publish_with_starting(&reports(&[]), &["http://w:1", "http://w:2"]);
+    until("both workers stand on their starting records", || {
+        usage(engine) == [(2, 0.0, 16.0), (2, 0.0, 1600.0)]
     })
     .await;
     let mut picks = placed(&registry, &policies, 4);
