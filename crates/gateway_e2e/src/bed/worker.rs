@@ -89,23 +89,12 @@ impl Bed {
     /// How many generation requests a worker says it received, whoever sent
     /// them.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
-        self.own_count(client, worker, "requests").await
-    }
-
-    /// The most generation requests an HTTP worker ran at once, whoever sent
-    /// them. A gRPC listener states no peak.
-    pub async fn peak_in_flight(&self, client: &Client, worker: &Worker) -> Result<u64> {
-        self.own_count(client, worker, "peak_in_flight").await
-    }
-
-    /// The count `field` of the worker's row on its admin API.
-    async fn own_count(&self, client: &Client, worker: &Worker, field: &str) -> Result<u64> {
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
         let count = rows(&ops)
             .find(|row| row["worker"] == worker.listener.as_str())
-            .and_then(|row| row[field].as_u64());
-        count.ok_or_else(|| anyhow!("{url} states no `{field}` of {}", worker.listener))
+            .and_then(|row| row["requests"].as_u64());
+        count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))
     }
 }
 

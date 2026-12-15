@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::{select, time::sleep};
 
 use crate::{
-    bed::{Bed, Worker},
+    bed::Bed,
     cell::{Cell, Loaded, Step},
     http,
     metrics::{self, Sample},
@@ -31,9 +31,6 @@ const CHAT: &str = "/v1/chat/completions";
 /// The gateway's routes the harness reads itself, whose answers are not the
 /// script's.
 const HARNESS_ROUTES: [&str; 2] = ["/workers", "/readiness"];
-/// The load limit metric that counts the gateway's own requests in flight on
-/// a worker, from placement until the request ends.
-const IN_FLIGHT: &str = "sent.in_flight";
 /// How long the gateway may take to come to rest once the script has ended:
 /// a request the script cut ends at the gateway a moment after the cut, and
 /// is answered and let go of only then.
@@ -48,30 +45,28 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
         Ok(spec) => spec,
         Err(error) => return vec![format!("the rules could not read the cell's spec: {error}")],
     };
-    let shown: Vec<Series> = booked(seen, bed).chain(holding(&spec)).collect();
+    let holds: Vec<Series> = holding(&spec).collect();
+    let past = sent_past_gateway(&cell.cell);
     let sent = sent_to_gateway(&cell.cell);
-    let mut findings = settle(
+    settle(
         sleep(REST_WITHIN),
-        || page(bed, client),
-        |page| {
+        || at_rest(seen, &past, bed, client),
+        |(booked, page): &(Vec<Series>, Vec<Sample>)| {
+            let shown = [booked.as_slice(), holds.as_slice()].concat();
             let mut findings = nothing_held(page, &shown);
             findings.extend(metrics_add_up(sent, page));
             findings
         },
     )
-    .await;
-    if let Some(limit) = peak_cap(&cell.cell, &spec) {
-        findings.extend(peaks(&cell.cell, limit, bed, client).await);
-    }
-    findings
+    .await
 }
 
-/// The findings of `rules` on the first page that breaks none, or on the
-/// last page read before `deadline`, the reads included.
-async fn settle<F: Future<Output = Result<Vec<Sample>>>>(
+/// The findings of `rules` on the first reading that breaks none, or on the
+/// last one read before `deadline`, the reads included.
+async fn settle<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
     mut read: impl FnMut() -> F,
-    rules: impl Fn(&[Sample]) -> Vec<String>,
+    rules: impl Fn(&T) -> Vec<String>,
 ) -> Vec<String> {
     let mut last = None;
     let reads = async {
@@ -80,7 +75,7 @@ async fn settle<F: Future<Output = Result<Vec<Sample>>>>(
                 Ok(page) => rules(&page),
                 Err(error) => {
                     return vec![format!(
-                        "the rules could not read the gateway's metrics page: {error:#}"
+                        "the rules could not read the gateway at rest: {error:#}"
                     )]
                 }
             };
@@ -105,13 +100,33 @@ async fn settle<F: Future<Output = Result<Vec<Sample>>>>(
     })
 }
 
-async fn page(bed: &Bed, client: &Client) -> Result<Vec<Sample>> {
+/// One reading at rest: the bookings the page must show, then the page. Each
+/// worker's count is read first, so a request it counted was booked at the
+/// gateway before the page is read.
+async fn at_rest(
+    seen: &Seen,
+    past: &BTreeMap<&str, u64>,
+    bed: &Bed,
+    client: &Client,
+) -> Result<(Vec<Series>, Vec<Sample>)> {
+    let mut booked = Vec::new();
+    for worker in &bed.workers {
+        let name = worker.name.as_str();
+        let sent_itself = past.get(name).copied().unwrap_or(0);
+        if placed(seen, name, sent_itself, bed.received(client, worker).await?) {
+            booked.push(Series {
+                gauge: BOOKED,
+                label: "worker",
+                value: worker.url.clone(),
+            });
+        }
+    }
     let page = http::get_text(client, bed.metrics_page(None)?).await?;
-    Ok(metrics::parse(&page))
+    Ok((booked, metrics::parse(&page)))
 }
 
 /// A row the page must show: the row of `gauge` whose `label` reads `value`.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Series {
     pub gauge: &'static str,
     pub label: &'static str,
@@ -128,19 +143,12 @@ impl Series {
     }
 }
 
-/// The bookings the page must show: one for each worker that counted a
-/// request of the gateway.
-fn booked<'a>(seen: &'a Seen, bed: &'a Bed) -> impl Iterator<Item = Series> + 'a {
-    let placed = |worker: &&Worker| {
-        seen.received
-            .get(&worker.name)
-            .is_some_and(|count| *count > 0)
-    };
-    bed.workers.iter().filter(placed).map(|worker| Series {
-        gauge: BOOKED,
-        label: "worker",
-        value: worker.url.clone(),
-    })
+/// Whether the gateway placed a request on `worker`, which counts `counted`
+/// requests at rest after the script sent it `sent_itself`: its count passes
+/// those, or the script saw it count one of the gateway's. A worker may
+/// refuse a request of the script's own, which it then does not count.
+fn placed(seen: &Seen, worker: &str, sent_itself: u64, counted: u64) -> bool {
+    counted > sent_itself || seen.received.get(worker).is_some_and(|count| *count > 0)
 }
 
 /// The holds the page must show: one for each bound enforcing admission.
@@ -233,105 +241,18 @@ fn sent_to_gateway(cell: &Cell) -> u64 {
         .sum()
 }
 
-/// The findings of rule "peak under the limit" on each HTTP worker that no
-/// send reaches past the gateway. A gRPC listener counts no peak.
-async fn peaks(cell: &Cell, limit: f64, bed: &Bed, client: &Client) -> Vec<String> {
-    let past: Vec<&str> = cell
-        .script
-        .iter()
-        .filter_map(|step| match step {
-            Step::Send(send) => send.to.as_deref(),
-            _ => None,
-        })
-        .collect();
-    let mut findings = Vec::new();
-    for worker in &bed.workers {
-        if worker.url.starts_with("http:") && !past.contains(&worker.name.as_str()) {
-            let peak = bed.peak_in_flight(client, worker).await;
-            findings.extend(peak_under_limit(&worker.name, peak, limit));
-        }
-    }
-    findings
-}
-
-/// Rule "peak under the limit": the most requests a worker ran at once, as
-/// the mock worker counts them, stays within the cap every request to it
-/// passes.
-pub fn peak_under_limit(worker: &str, peak: Result<u64>, limit: f64) -> Option<String> {
-    match peak {
-        Err(error) => Some(format!(
-            "peak under the limit: `{worker}` states no peak in flight, under a limit of {limit}: \
-             {error:#}"
-        )),
-        Ok(peak) if peak as f64 > limit => Some(format!(
-            "peak under the limit: `{worker}` ran {peak} requests at once, over its limit of {limit}"
-        )),
-        Ok(_) => None,
-    }
-}
-
-/// The cap of rule "peak under the limit", `None` for a cell that leaves
-/// requests open: the gateway frees a cut request's place before its worker
-/// sees the cut, and may place a held request beside it.
-fn peak_cap(cell: &Cell, spec: &Value) -> Option<f64> {
-    if cell.opens_to_gateway() {
-        return None;
-    }
-    worker_limit(spec)
-}
-
-/// The cap every request to a worker passes: where a binding takes every
-/// request and each binding names an admission with a cap, the largest of
-/// those caps. `None` where a request can reach a worker past one.
-fn worker_limit(spec: &Value) -> Option<f64> {
-    let bindings = spec["bindings"].as_array()?;
-    let spared = |binding: &Value| binding["admission"].is_null();
-    if !bindings.iter().any(takes_every_request) || bindings.iter().any(spared) {
-        return None;
-    }
-    let mut largest = None::<f64>;
-    for admission in bound_admissions(spec).into_values() {
-        let cap = cap(admission)?;
-        largest = Some(largest.map_or(cap, |largest| largest.max(cap)));
-    }
-    largest
-}
-
-/// The fewest requests an admission's `single` limits let a worker run at
-/// once, where it holds every request and puts none out: the scheduler
-/// enforces, a top queue, one with no `priority`, makes the queues take
-/// every band, and no queue preempts, as a put-out request's place is let go
-/// before its worker sees the cut. A limit counts requests where its one
-/// metric is the gateway's requests in flight, each request weighing the
-/// metric's multiplier. A worker takes a request while under its limit, so
-/// the cap is rounded up.
-fn cap(admission: &Value) -> Option<f64> {
-    let queues = admission["scheduler"]["queues"].as_array()?;
-    let every_band = queues.iter().any(|queue| queue.get("priority").is_none());
-    let puts_out = queues.iter().any(|queue| queue["can_preempt"] == true);
-    if !enforces(admission) || !every_band || puts_out {
-        return None;
-    }
-    let in_requests = |single: &Value| match single["metrics"].as_array()?.as_slice() {
-        [metric] if metric["name"] == IN_FLIGHT => {
-            let weight = metric["multiplier"].as_f64().unwrap_or(1.0);
-            Some((single["limit"].as_f64()? / weight).ceil())
-        }
+/// The requests the script sent each worker past the gateway, by the
+/// worker's name.
+fn sent_past_gateway(cell: &Cell) -> BTreeMap<&str, u64> {
+    let mut sent = BTreeMap::<&str, u64>::new();
+    let sends = cell.script.iter().filter_map(|step| match step {
+        Step::Send(send) => Some((send.to.as_deref()?, send.count)),
         _ => None,
-    };
-    let singles = admission["load_limits"]["single"].as_array()?;
-    singles.iter().filter_map(in_requests).reduce(f64::min)
-}
-
-/// Whether a binding takes every request: its `match` sets nothing but a
-/// `model` of `*`. A request that no binding takes passes no admission.
-fn takes_every_request(binding: &Value) -> bool {
-    let fields = binding["match"].as_object();
-    fields.is_some_and(|fields| {
-        fields
-            .iter()
-            .all(|(field, value)| field == "model" && value == "*")
-    })
+    });
+    for (worker, count) in sends {
+        *sent.entry(worker).or_default() += u64::from(count);
+    }
+    sent
 }
 
 /// The admissions a binding names, by name: the gateway turns on only these,

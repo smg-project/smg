@@ -1,6 +1,5 @@
 use std::future::{pending, ready};
 
-use anyhow::anyhow;
 use serde_json::json;
 use tokio::{sync::Notify, task::yield_now};
 
@@ -25,7 +24,8 @@ fn series(gauge: &'static str, label: &'static str, value: &str) -> Series {
     }
 }
 
-/// A spec whose one admission caps a worker at `limit` requests in flight.
+/// A spec whose one admission holds a request where no worker has fewer
+/// than `limit` in flight.
 fn gated(limit: u64, mode: &str) -> Value {
     json!({
         "admissions": { "gate": {
@@ -38,123 +38,6 @@ fn gated(limit: u64, mode: &str) -> Value {
         } },
         "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "gate" }],
     })
-}
-
-#[test]
-fn a_peak_of_three_under_a_limit_of_two_is_one_finding() {
-    let limit = worker_limit(&gated(2, "enforce"));
-    assert_eq!(limit, Some(2.0));
-    let findings: Vec<String> = [("a", 3), ("b", 2)]
-        .into_iter()
-        .filter_map(|(worker, peak)| peak_under_limit(worker, Ok(peak), 2.0))
-        .collect();
-    assert_eq!(findings.len(), 1, "{findings:?}");
-    assert!(
-        findings[0].starts_with("peak under the limit: `a` ran 3"),
-        "{findings:?}"
-    );
-}
-
-#[test]
-fn only_a_cap_that_holds_every_request_bounds_a_worker() -> Result<()> {
-    let preempting = json!({ "size": 10, "timeout_ms": 60000, "can_preempt": true });
-    let unqueued = json!([{ "priority": -1, "size": 10, "timeout_ms": 60000 }]);
-    let not_alone = json!([{ "name": "load.running" }, { "name": "sent.requests" }]);
-    let spared = json!({ "match": { "model": "*" }, "profile": "default" });
-    let weighed = |multiplier: f64| json!({ "name": "sent.in_flight", "multiplier": multiplier });
-    let in_flight = "/admissions/gate/load_limits/single/0/metrics/0";
-    let pinned = json!([{
-        "match": { "model": "*", "header": { "name": "x-pin", "values": ["b"] } },
-        "profile": "default",
-        "admission": "gate",
-    }]);
-    let cases: [(&str, &str, Value, Option<f64>); 10] = [
-        (
-            "count-only",
-            "/admissions/gate/scheduler/mode",
-            json!("count-only"),
-            None,
-        ),
-        (
-            "a queue that puts a placed request out",
-            "/admissions/gate/scheduler/queues/0",
-            preempting,
-            None,
-        ),
-        (
-            "a band no queue takes, as in admissions/unqueued-band-not-held",
-            "/admissions/gate/scheduler/queues",
-            unqueued,
-            None,
-        ),
-        (
-            "reported load",
-            "/admissions/gate/load_limits/single/0/metrics",
-            not_alone,
-            None,
-        ),
-        (
-            "tokens",
-            "/admissions/gate/load_limits/single/0/metrics/0/name",
-            json!("sent.tokens"),
-            None,
-        ),
-        ("a binding with no admission", "/bindings/1", spared, None),
-        ("no binding takes every request", "/bindings", pinned, None),
-        (
-            "a request weighing one half",
-            in_flight,
-            weighed(0.5),
-            Some(4.0),
-        ),
-        ("a request weighing two", in_flight, weighed(2.0), Some(1.0)),
-        (
-            "a second request of two under a limit of three",
-            "/admissions/gate/load_limits/single/0",
-            json!({ "limit": 3, "metrics": [weighed(2.0)] }),
-            Some(2.0),
-        ),
-    ];
-    for (case, pointer, value, cap) in cases {
-        let mut spec = gated(2, "enforce");
-        if let Some(bindings) = spec["bindings"].as_array_mut() {
-            bindings.push(bindings[0].clone());
-        }
-        let field = spec.pointer_mut(pointer);
-        *field.ok_or_else(|| anyhow!("{case}: the spec has no {pointer}"))? = value;
-        assert_eq!(worker_limit(&spec), cap, "{case}");
-    }
-    Ok(())
-}
-
-#[test]
-fn the_cell_whose_unmarked_band_no_queue_takes_has_no_cap() -> Result<()> {
-    let spec: Value = serde_yaml::from_str(include_str!(
-        "../../../cells/admissions/unqueued-band-not-held/spec.yaml"
-    ))?;
-    assert_eq!(worker_limit(&spec), None);
-    Ok(())
-}
-
-#[test]
-fn a_cell_that_leaves_requests_open_is_not_read_for_a_peak() -> Result<()> {
-    let cell = |open: bool| {
-        serde_yaml::from_str::<Cell>(&format!(
-            "shows: A cell.\nworkers: [{{ name: a }}]\n\
-             script: [{{ send: {{ as: one, count: 3, open: {open} }} }}]\n\
-             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
-        ))
-    };
-    let spec = gated(2, "enforce");
-    assert_eq!(peak_cap(&cell(false)?, &spec), Some(2.0));
-    assert_eq!(peak_cap(&cell(true)?, &spec), None);
-    Ok(())
-}
-
-#[test]
-fn a_worker_that_states_no_peak_under_a_limit_is_a_finding() {
-    let finding = peak_under_limit("a", Err(anyhow!("no row")), 1.0);
-    assert!(finding.is_some_and(|finding| finding.starts_with("peak under the limit")));
 }
 
 #[test]
@@ -194,6 +77,45 @@ fn one_workers_zero_row_does_not_stand_for_another() {
         findings[0].ends_with("worker `http://127.0.0.1:2`"),
         "{findings:?}"
     );
+}
+
+#[test]
+fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
+    let seen = Seen {
+        received: [("a", 0), ("b", 1)]
+            .map(|(worker, count)| (worker.to_string(), count))
+            .into(),
+        ..Seen::default()
+    };
+    // The worker, the requests the script sent it itself, its count at rest.
+    let cases = [
+        ("a", 0, 1, true),
+        ("a", 0, 0, false),
+        ("a", 1, 1, false),
+        ("a", 1, 2, true),
+        ("b", 2, 1, true),
+    ];
+    for (worker, sent_itself, counted, expected) in cases {
+        assert_eq!(
+            placed(&seen, worker, sent_itself, counted),
+            expected,
+            "{worker} {sent_itself} {counted}"
+        );
+    }
+}
+
+#[test]
+fn the_requests_sent_past_the_gateway_add_up_by_worker() -> Result<()> {
+    let cell: Cell = serde_yaml::from_str(
+        "shows: A cell.\nworkers: [{ name: a }, { name: b }]\n\
+         script:\n\
+         - send: { as: one, to: a, count: 2 }\n\
+         - send: { as: two, to: a }\n\
+         - send: { as: three, count: 4 }\n\
+         expect: [{ answers: { of: three, status: 200 } }]\n",
+    )?;
+    assert_eq!(sent_past_gateway(&cell), BTreeMap::from([("a", 3)]));
+    Ok(())
 }
 
 #[test]
@@ -273,7 +195,7 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
             Ok(page)
         }
     };
-    let rules = |page: &[Sample]| nothing_held(page, &[]);
+    let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
     let findings = settle(deadline.notified(), read, rules).await;
     assert_eq!(findings, nothing_held(&breaking, &[]));
     let never = || pending::<Result<Vec<Sample>>>();

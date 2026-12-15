@@ -17,11 +17,14 @@ Once every request has ended, the gateway books no request on a worker and holds
 
 | Gauge | What it counts | Must be shown |
 | --- | --- | --- |
-| `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each worker that counted a request of the gateway. |
+| `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each worker that has counted a request of the gateway, read just before the page. |
 | `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding names and whose scheduler is `enforce`. An admission no binding names is off and shows none. |
 
+A worker counts a request only after the gateway booked it, so its row is on the page read next.
+A worker that a send reaches past the gateway counts the script's requests too.
+Its row is due once its count passes those, or once the script saw it count one of the gateway's.
 Every row of both gauges reads 0.
-The unit test `a_hold_gauge_of_one_at_rest_is_one_finding` trips it.
+The unit tests `a_hold_gauge_of_one_at_rest_is_one_finding` and `a_worker_is_booked_once_it_counts_a_request_of_the_gateway` trip it.
 
 ## Metrics add up
 
@@ -38,27 +41,10 @@ The unit tests `answers_that_sum_to_one_less_than_the_sends_are_one_finding` and
 The `smg_policy_admission_requests_total` family counts only the requests of a held band.
 So it cannot sum to every request, and this rule does not read it.
 
-## Peak under the limit
+## No rule reads a worker's peak
 
-A worker runs at most as many requests at once as the cap every request to it passes.
-A cap is a `single` load limit whose one metric is `sent.in_flight`, the gateway's own requests in flight on the worker.
-Each request weighs the metric's `multiplier`, so the cap is the limit over it.
-A worker takes a request while it is under the limit, so the cap is rounded up.
-
-The cap holds every request only under an `enforce` scheduler with a top queue, one with no `priority`.
-A request of a band that no queue takes is placed at once, even at a full limit.
-A queue with `can_preempt` puts a placed request out, whose place is let go before its worker sees the cut, so it gives no cap.
-A request that no binding takes passes no admission, so one binding's `match` must set nothing but a `model` of `*`.
-Each binding must name an admission with a cap, and the rule takes the largest of their smallest caps.
-
-The mock worker counts its peak in flight, `peak_in_flight` on `GET /admin/ops/all`.
-The rule reads it on each HTTP worker; a gRPC listener counts no peak.
-A worker that a send reaches past the gateway is left out.
-
-A cell that leaves requests open is not read, as the script cuts them at its end.
-The gateway lets a cut request's place go before the worker sees the cut.
-It may then place a held request beside the cut one, and the worker's peak would pass a cap the gateway kept.
-
-The unit tests `a_peak_of_three_under_a_limit_of_two_is_one_finding` and `only_a_cap_that_holds_every_request_bounds_a_worker` trip it.
-`a_cell_that_leaves_requests_open_is_not_read_for_a_peak` tests the cells it leaves out.
-No cell caps a worker yet, so no cell reads this rule yet.
+A load limit under an `enforce` scheduler holds a request only while no worker has room.
+It caps no single worker.
+An arrival passes while the admission is open, before its pick books a worker, so a burst can pass together.
+The profile may also pick a worker over its limit while another has room.
+So a worker may run past its limit under a gateway that works as designed, and no rule bounds its peak.
