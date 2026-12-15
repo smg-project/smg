@@ -1,71 +1,44 @@
-//! Per-runtime PD (prefill/decode) disaggregation protocol descriptors.
-//!
-//! Every way one runtime's PD implementation differs from another's is a row
-//! in [`PdProtocol::for_runtime`]: dispatch shape, rendezvous carrier, DP
-//! placement carrier, and the encode handoff of its EPD (encode/prefill/decode)
-//! form. Stage code branches on these semantic axes, never on `RuntimeType`
-//! identity, so teaching the router a new runtime's PD protocol means deciding
-//! the four axes in one place — the exhaustive match below turns a skipped
-//! decision into a compile error instead of an audit of scattered
-//! `== RuntimeType::X` checks.
-//!
-//! The encode handoff's form is the worker crate's word for the runtime
-//! ([`encode_handoff`], an exhaustive match of its own): the table takes it,
-//! and so does a controller's reading of a worker it found, so one rule
-//! states the form for both.
+//! Branch on the protocol fields in [`PdProtocol::for_runtime`] instead of `RuntimeType`.
+//! The exhaustive match requires a dispatch, rendezvous, DP placement and encode handoff
+//! decision for each PD runtime. The gateway and controller share the worker crate's
+//! `encode_handoff` for EPD (encode/prefill/decode).
 
 use smg_worker::{identity::basic::RuntimeType, pd::encode::encode_handoff};
 
-/// Shape of the disaggregated dispatch.
+/// Parallel dispatch requires decode's first output to follow the prefill KV handoff.
+/// It may precede prefill's response by an engine step, so the prefill silence check
+/// (`liveness::prefill_side_reprieve`) treats it as evidence of prefill progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdDispatch {
-    /// Prefill runs to completion first, then decode: the router relays the
-    /// KV handoff state between the sides (vLLM `kv_transfer_params`).
+    /// Decode waits for prefill to finish. `sequential_pd` can relay vLLM `kv_transfer_params`
+    /// from prefill to decode.
     Sequential,
-    /// Prefill and decode dispatch together and rendezvous on bootstrap info
-    /// carried in the request itself. The decode side's first output follows
-    /// the prefill side's KV handoff, and may come an engine step before the
-    /// prefill side's own response: the prefill silence rule takes it as the
-    /// prefill worker's sign of life (`liveness::prefill_side_reprieve`). A
-    /// runtime whose decode could answer without the handoff does not fit
-    /// this shape as it stands.
+    /// Dispatch both sides together with bootstrap information in the request.
     Parallel,
 }
 
-/// How the prefill/decode rendezvous travels to the engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdRendezvous {
-    /// SGLang-style `DisaggregatedParams` bootstrap metadata (host, port,
-    /// room), injected by `helpers::maybe_inject_pd_metadata`.
+    /// SGLang `DisaggregatedParams` (host, port, room) via `helpers::maybe_inject_pd_metadata`.
     SglangBootstrap,
-    /// KV bootstrap host/port/room fields on the generate request
-    /// (TokenSpeed), injected by `helpers::maybe_inject_pd_rendezvous`.
+    /// TokenSpeed generate fields (host, port, room) via `helpers::maybe_inject_pd_rendezvous`.
     KvBootstrapRoom,
-    /// No in-request rendezvous: the sequential dispatch path relays the
-    /// handoff state between the sides instead.
+    /// No bootstrap rendezvous in the request. See `PdDispatch::Sequential`.
     None,
 }
 
-/// How DP placement constrains rendezvous construction; requests also carry rank pins.
+/// Each side carries its selected DP-aware worker's `data_parallel_rank` pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DpPlacement {
-    /// The engine honors the per-request `data_parallel_rank` pin field, set
-    /// on each side from its selected dp-aware virtual worker.
+    /// The engine honors the request's rank pin.
     PinField,
-    /// The room encodes the prefill rank: the prefill engine places a request
-    /// by its room's residue, a rank pin yielding to it, and the decode
-    /// receiver locates its KV source there. Each request also carries its
-    /// selected rank pin; an engine must support PD pins to honor independent
-    /// decode placement.
+    /// The room residue overrides the prefill pin and locates the KV source for decode.
+    /// Independent decode placement requires PD pin support. See `helpers::mint_room`.
     RoomResidue,
 }
 
-/// How an encode worker's output reaches the prefill side under EPD: the
-/// worker crate's three forms. What each form asks of this gateway stands
-/// over the table ([`PdProtocol::for_runtime`]).
 pub(crate) use smg_worker::pd::encode::EncodeHandoff;
 
-/// PD disaggregation protocol for one runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PdProtocol {
     pub dispatch: PdDispatch,
@@ -76,27 +49,18 @@ pub(crate) struct PdProtocol {
 }
 
 impl PdProtocol {
-    /// The PD protocol table. `None` means the runtime does not support PD
-    /// disaggregated mode.
+    /// Returns `None` for runtimes without PD. For EPD, the gateway follows `EncodeHandoff`.
     ///
-    /// The `encode` column is the worker crate's word for the runtime. What
-    /// each of its forms asks of this gateway:
-    ///
-    /// - `PreparedInput`: SGLang E-local processing and native transfer,
-    ///   followed by P layout export.
-    /// - `Rendezvous`: the gateway mints one bootstrap room per encode item
-    ///   and carries it in the prefill request; the encode job is dispatched
-    ///   beside the prefill/decode pair and the prefill side pulls the
-    ///   embedding at the room. The encoder is reached by its RPC (a gRPC
-    ///   encode worker) or by the encode frame of an encode server on the
-    ///   ZMQ lane (TokenSpeed).
-    /// - `Push`: the encoder answers first, with the prompt's expanded
-    ///   identity and the transfer handles; the prefill side consumes a
-    ///   pixel-less prompt that names them. A push connector also needs the
-    ///   consumer replica's address and gateway-minted transfer ids, which
-    ///   the gateway releases when the prefill side never takes them (vLLM's
-    ///   EC connectors). The handoff is bound to the replica it reserved on,
-    ///   so an attempt that encoded is never replayed on another pair.
+    /// - `PreparedInput` uses local processing on the SGLang encoder and native transfer,
+    ///   then prefill exports the layout.
+    /// - `Rendezvous` dispatches encode alongside PD via gRPC or a TokenSpeed ZMQ encode
+    ///   frame. The gateway mints one room per item and includes it in the prefill request
+    ///   so prefill can pull the embedding.
+    /// - With `Push`, the encoder answers first with the expanded prompt identity and
+    ///   transfer handles. The pixel-free prefill prompt names both. Push connectors such
+    ///   as vLLM's EC connectors need the consumer replica's address and gateway-issued
+    ///   transfer IDs. The gateway releases IDs prefill never takes. The handoff binds to
+    ///   the reserved replica, so never retry an encoded attempt on another pair.
     pub(crate) fn for_runtime(runtime: RuntimeType) -> Option<Self> {
         match runtime {
             RuntimeType::Sglang => Some(Self {
@@ -125,8 +89,7 @@ impl PdProtocol {
         }
     }
 
-    /// The encode handoff of a runtime's EPD form; `None` for a runtime
-    /// without PD or without an encode role.
+    /// Returns `None` without PD or without an encode role.
     pub(crate) fn encode_handoff(runtime: RuntimeType) -> Option<EncodeHandoff> {
         Self::for_runtime(runtime).and_then(|protocol| protocol.encode)
     }
