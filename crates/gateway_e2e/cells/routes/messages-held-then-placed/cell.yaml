@@ -31,9 +31,9 @@ script:
   - until:
       report_read: { worker: a, running: 1 }
       within_ms: 2000
-  # Held and open, as `after` is: the harness fails the cell on a stream of
-  # either that holds an error event or ends short of message_stop. The
-  # bands tell the two turns apart.
+  # Held and open, as `after` is: the harness fails the cell if either is
+  # answered with no event stream, with an error event or short of
+  # message_stop. The bands tell the two turns apart.
   - send:
       as: behind
       open: true
