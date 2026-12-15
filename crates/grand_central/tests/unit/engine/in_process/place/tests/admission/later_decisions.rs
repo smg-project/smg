@@ -1,20 +1,9 @@
-//! A call's later decisions, held to the workers its route's rule takes:
-//! the rule's one worker in a long list, placed though tried or
-//! overloaded, the places kept in ascending order, a key whose owner the
-//! rule refuses and a fresh key's pin, what the call has left of the
-//! budget, a rule that changes its answer or panics at the list, first
-//! picks that are not ready, and what an ask is made of.
+//! After an unsuccessful first decision, `hold_to_rule` restricts later picks to
+//! the places the rule accepts. A held set is reused even if the rule changes its
+//! answer on a pick.
 
 use super::*;
 
-/// The one worker of a long list the route's rule takes is found by the
-/// call's second decision: the first names four others, the rule refuses
-/// them, the rule is asked of the sixteen workers of the list, and the
-/// second decision is held to the worker it takes.
-///
-/// The classic router places such a request too: it narrows the list by
-/// the rule ahead of its policy
-/// (`model_gateway/src/routers/common/placement.rs:504-509`).
 #[test]
 fn the_one_worker_a_rule_takes_in_a_long_list_is_found_by_the_second_decision() {
     let (engine, heard) = in_order(false);
@@ -39,17 +28,8 @@ fn the_one_worker_a_rule_takes_in_a_long_list_is_found_by_the_second_decision() 
     assert_eq!(heard.lock().as_slice(), said);
 }
 
-/// The call's later decisions are made among the workers the rule takes,
-/// so the rule's one worker is placed where a decision over the whole list
-/// never names it. A retry that tried it is handed it again: the filter of
-/// tried workers is soft. Over its overload thresholds, it is answered by
-/// the binding's rule for a list wholly over them: taken where the binding
-/// falls back, shed as saturated where the binding sheds.
-///
-/// The classic router answers the same three ways: it narrows by the rule
-/// first (`model_gateway/src/routers/common/placement.rs:504-509`), steps
-/// the tried workers aside while another is left (`:556-576`), and falls
-/// back over a pool that is all overloaded (`:577-579`).
+/// Like classic selection, the tried filter yields when no alternative remains.
+/// An overloaded sole candidate triggers the binding's all-vetoed fallback or shed.
 #[test]
 fn the_rules_only_worker_is_placed_though_tried_or_overloaded() {
     let engine = hosted(preset("passthrough"));
@@ -94,10 +74,7 @@ fn the_rules_only_worker_is_placed_though_tried_or_overloaded() {
     assert_eq!(reason, ShedReason::Saturated);
 }
 
-/// The places a call keeps are the list's places whose worker the rule
-/// takes, ascending, each once, ready or not. Under a profile that draws,
-/// sixty-four requests all land on workers the rule takes, and on more
-/// than one of them.
+/// Keep each accepted place once in list order, including unready workers.
 #[test]
 fn the_places_a_rule_takes_are_ascending_and_hold_every_later_pick() {
     let engine = hosted(preset("random"));
@@ -113,7 +90,6 @@ fn the_places_a_rule_takes_are_ascending_and_hold_every_later_pick() {
     };
     let mut call = Call::default();
     call.missed.push(worker_id(list[1].as_ref()));
-    // A request that states no rule keeps no places.
     let unruled = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     hold_to_rule(&unruled, Some(members.lent()), None, &mut call.admitted).expect("no rule");
     assert_eq!(call.admitted.as_deref(), None);
@@ -131,15 +107,8 @@ fn the_places_a_rule_takes_are_ascending_and_hold_every_later_pick() {
     assert!(placed.len() > 1, "more than one of the rule's workers");
 }
 
-/// A keyed request whose owner the rule refuses is placed among the
-/// workers the rule takes, and the key's next request under the same rule
-/// lands on the same worker. A key that held one worker keeps it: its
-/// request with no rule lands there as before. Under the sessions rule the
-/// first decision names the key's pin alone, so every such request asks
-/// the rule of the list: one call for the pin, sixteen for the list, one
-/// for the pick. Under the hash ring the first decision names the owner
-/// and three workers behind it, and the list is asked where the rule
-/// refuses all four.
+/// Refusal leaves the owner intact for unruled requests. Here sessions offer only the pin,
+/// so refusal triggers a list check. On the ring it takes four refusals, owner included.
 #[test]
 fn a_keyed_request_whose_owner_the_rule_refuses_stays_on_one_worker() {
     for policy in ["manual", "consistent_hashing"] {
@@ -180,15 +149,8 @@ fn a_keyed_request_whose_owner_the_rule_refuses_stays_on_one_worker() {
     }
 }
 
-/// A fresh key whose first decision names workers the rule refuses keeps no
-/// pin of them: the commit refused every target of that decision, and the
-/// claim it made goes with it. The request is sent to the rule's one
-/// worker, and that worker is the key's pin: the key's request with no rule
-/// lands there.
-///
-/// The classic router pins no worker its rule refuses: it narrows the list
-/// by the rule ahead of its policy (`Candidates::of`,
-/// `model_gateway/src/routers/common/placement.rs`).
+/// If commit rejects every target, it must release the fresh claim so the worker
+/// that serves the key can become its pin.
 #[test]
 fn a_fresh_key_keeps_no_pin_of_a_worker_its_rule_refused() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
@@ -219,11 +181,8 @@ fn a_fresh_key_keeps_no_pin_of_a_worker_its_rule_refused() {
     assert_eq!(next.id(), busy, "the pin is the worker that served the key");
 }
 
-/// A call that holds nothing ahead of its first decision gives that decision
-/// the request's whole budget, and a later
-/// one what the call has left of it. A request none of whose budget is left
-/// is shed under `budget`, with no further decision. A request that states
-/// no budget is given none, and no instant is kept for it.
+/// Without a hold ahead, the first decision gets the whole budget. Exhaustion stops
+/// further decisions. A zero budget means no limit and needs no clock.
 #[test]
 fn a_later_decision_is_given_what_the_call_has_left_of_the_budget() {
     let slow = |list: &Arc<[Arc<dyn Worker>]>| {
@@ -246,8 +205,7 @@ fn a_later_decision_is_given_what_the_call_has_left_of_the_budget() {
     assert!(Arc::ptr_eq(&placement.worker, &list[6]));
     let given = budgets.lock().clone();
     assert_eq!((given.len(), given[0]), (2, 10_000_000));
-    // Less by the rule's calls at least, and not a tenth of the budget
-    // gone: what is left of it, and no other number.
+    // Allow up to a second of elapsed time but charge at least one 2 ms rule call.
     let left = 9_000_000..=10_000_000 - 2_000;
     assert!(left.contains(&given[1]), "{given:?}");
     drop(placement);
@@ -276,10 +234,7 @@ fn a_later_decision_is_given_what_the_call_has_left_of_the_budget() {
     );
 }
 
-/// A rule that takes a worker when it is asked of the list and refuses it
-/// as a pick places no request on it: the pick's answer stands. The call
-/// asks the list no second time, names the worker again while no other is
-/// left, and ends with no worker.
+/// With no alternative the next decision can name the refused worker again.
 #[test]
 fn a_rule_that_changes_its_answer_places_no_request_on_a_refused_pick() {
     let (engine, heard) = in_order(false);
@@ -287,8 +242,7 @@ fn a_rule_that_changes_its_answer_places_no_request_on_a_refused_pick() {
     let members = PublishedList::new(Arc::clone(&list));
     let id = |at: usize| worker_id(list[at].as_ref());
     let calls = Cell::new(0);
-    // Calls 5 to 12 are the list's walk: the sixth worker is taken there,
-    // and nowhere else.
+    // Only the list walk (calls 5 through 12) admits the sixth worker.
     let admits = |worker: &dyn Worker| {
         calls.set(calls.get() + 1);
         (5..=12).contains(&calls.get()) && worker_id(worker) == id(5)
@@ -305,19 +259,8 @@ fn a_rule_that_changes_its_answer_places_no_request_on_a_refused_pick() {
     );
 }
 
-/// A call whose first decision names workers that are not ready has its
-/// route's rule asked of the list behind that decision, though the rule
-/// refused nobody: a pick that is not ready is not asked of it, so such a
-/// decision learns nothing of the rule. Over a list whose first twelve
-/// workers are not ready, three decisions over the whole list name them
-/// four by four, and the request had no worker though the thirteenth is
-/// ready and the rule takes it. Held to that worker, the second decision
-/// names it.
-///
-/// The classic router places it: it narrows the list by the rule
-/// (`accepted_by`, `model_gateway/src/routers/common/placement.rs:474-483`
-/// on main `77d6a42d3`) and picks among the workers that are available
-/// (`:1338-1341` there).
+/// Unready picks tell us nothing about the rule. Without a hold, three decisions
+/// of four targets could miss the ready thirteenth worker.
 #[test]
 fn a_call_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
     let (engine, heard) = in_order(false);
@@ -346,8 +289,6 @@ fn a_call_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
     drop(placement);
     heard.lock().clear();
 
-    // A rule that takes that worker of the list and refuses it as a pick:
-    // the list is asked once, and the third decision is the call's last.
     calls.set(0);
     let fickle = |worker: &dyn Worker| {
         calls.set(calls.get() + 1);
@@ -363,9 +304,7 @@ fn a_call_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
     assert_eq!(heard.lock().as_slice(), three.concat());
 }
 
-/// The rule is asked of the list while the call holds no decision: where it
-/// panics there, the decision it refused was given up by name already, and
-/// no lease is left behind.
+/// Give up the rejected lease by name before calling the rule on the list, in case it panics.
 #[test]
 fn a_rule_that_panics_at_the_list_leaves_no_lease_behind() {
     let (engine, heard) = in_order(false);
@@ -373,7 +312,6 @@ fn a_rule_that_panics_at_the_list_leaves_no_lease_behind() {
     let members = PublishedList::new(Arc::clone(&list));
     let first = worker_id(list[0].as_ref());
     let calls = Cell::new(0);
-    // The four picks are refused, and the list's first worker panics.
     let admits = |_: &dyn Worker| {
         calls.set(calls.get() + 1);
         assert!(calls.get() <= 4, "this rule panics");
@@ -389,9 +327,7 @@ fn a_rule_that_panics_at_the_list_leaves_no_lease_behind() {
     assert_eq!(engine.unheard(), 0);
 }
 
-/// An ask is made of what its call's earlier asks handed on: the targets
-/// they could not send to are left out of its decision, so it is not plain,
-/// and the prompt's blocks are the ones the call's first making hashed.
+/// Missed targets rule out a plain ask. Later asks reuse the first ask's prompt hashes.
 #[test]
 fn an_ask_is_made_of_what_its_call_handed_on() {
     let engine = preset("cache_aware");
