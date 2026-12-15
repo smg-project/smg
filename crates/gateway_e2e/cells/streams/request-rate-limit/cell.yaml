@@ -1,0 +1,46 @@
+shows: An enforced budget of three requests a minute passes three streamed chats, then refuses two more with 429 policy_rate_limit_exceeded.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  - send:
+      as: within
+      count: 3
+      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }], stream: true }
+  - send:
+      as: over
+      count: 2
+      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }], stream: true }
+
+expect:
+  # Three under one round-robin cursor: one each.
+  - answers:
+      of: within
+      status: 200
+      worker: { a: 1, b: 1, c: 1 }
+      in_turn: true
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 16, max: 20 }
+  - received: { a: 1, b: 1, c: 1 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 2
+  # A refused request is never placed.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rr }
+      is: 3

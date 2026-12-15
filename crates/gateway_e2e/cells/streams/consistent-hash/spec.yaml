@@ -1,0 +1,14 @@
+# A ring keyed by the routing key, read from the x-conv header. No sessions
+# rule pins a key: only the ring sends a key's requests back to one worker.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }]
+profiles:
+  ring:
+    filter: [healthy]
+    score: [consistent-hash]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: ring

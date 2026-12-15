@@ -1,0 +1,46 @@
+shows: Under a least-load profile every streamed chat, sent one by one or at once, goes to the worker with no queue, past the one that states eight waiting requests.
+
+workers:
+  - name: idle
+  - name: busy
+
+script:
+  # 80,000 waiting tokens outweigh the fourteen sends to the idle worker,
+  # which the scorer counts at 1,024 tokens each until a report shows them.
+  - state_load: { worker: busy, load: { num_waiting_reqs: 8, num_waiting_uncached_tokens: 80000 } }
+  - until:
+      report_read: { worker: busy, waiting: 8 }
+  - send:
+      as: burst
+      count: 10
+      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }], stream: true }
+  # Four in flight at once weigh far less than the busy worker's queue.
+  - send:
+      as: together
+      count: 4
+      at_once: true
+      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }], stream: true }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { idle: 10 }
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: together
+      status: 200
+      worker: { idle: 4 }
+      headers:
+        content-type: "text/event-stream"
+  # The busy worker's own count agrees: the gateway sent it nothing.
+  - received: { idle: 14, busy: 0 }
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${idle}" }
+      is: 14
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 14
