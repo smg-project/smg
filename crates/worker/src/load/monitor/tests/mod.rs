@@ -5595,8 +5595,8 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
                 file_report.dp_rank_count,
                 file_report.verified_dp_rank_count()
             ),
-            (vec![0], 2, None),
-            "retired rank 1 must be dropped while confirmed live rank 0 keeps an invalidated row"
+            (vec![0, 2], 2, None),
+            "retired rank 1 must be dropped while confirmed [0, 2] stays unverified due to rank 0's invalidated push"
         );
     }
     assert!(
@@ -5612,6 +5612,13 @@ async fn width_transitions_and_older_polls_cannot_recertify_stale_rows() {
         2,
         &pushed(0).dp_rank_count(2),
         t2 + Duration::from_millis(1_500),
+    );
+    assert_eq!(
+        monitor.pushed_reports.lock()[w_replace_first.url()]
+            .report
+            .verified_dp_rank_count(),
+        None,
+        "complete [0, 2] file must remain unverified after rank 2 pushes because rank 0's width stayed Invalidated"
     );
     assert_eq!(
         monitor.poll_mode(
@@ -6392,6 +6399,29 @@ async fn zero_rank_retraction_clears_anchor_and_empty_managed_poll_keeps_pushed_
         PollMode::Poll,
         "dropped aged push must leave normal polling active"
     );
+    // Continuing sibling rank-2 pushes must NOT suppress fallback polling while
+    // poll-confirmed rank 0 still has no fresh receipt.
+    monitor.apply_pushed_load(
+        &w_aged_receipt,
+        2,
+        &pushed(0).dp_rank_count(2),
+        t2 + Duration::from_millis(50),
+    );
+    monitor.apply_pushed_load(
+        &w_aged_receipt,
+        2,
+        &pushed(0).dp_rank_count(2),
+        t2 + Duration::from_millis(95),
+    );
+    assert_eq!(
+        monitor.poll_mode(
+            w_aged_receipt.url(),
+            t2 + Duration::from_millis(100),
+            Duration::from_millis(100),
+        ),
+        PollMode::Fallback,
+        "continuing rank-2 pushes must stay in Fallback while confirmed rank 0 has no receipt"
+    );
     // Even after rank 0 pushes live, a delayed aged push arriving after a complete shrink
     // poll started (`observed_at < poll_start`) must be pruned when that poll reconciles.
     monitor.apply_pushed_load(
@@ -6523,5 +6553,245 @@ async fn zero_rank_retraction_clears_anchor_and_empty_managed_poll_keeps_pushed_
         ),
         (None, None),
         "superseded poll removing rank 3 must not create verification even after zero-row partial B"
+    );
+
+    // Pre-retraction/older first push on a poll-confirmed rank (and fresh idle sibling
+    // pushes) must preserve the newer polled overload veto until a fresher push arrives.
+    let w_polled_veto: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://polled-veto:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w_polled_veto.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&w_polled_veto)).unwrap();
+    monitor.apply_pushed_load(&w_polled_veto, 1, &pushed(0).dp_rank_count(1), t0);
+    reconcile_one(&monitor, &w_polled_veto, poll_of(0, &[]), t1);
+    let mut busy_reconfirmed = poll_of(2, &[0, 2]);
+    busy_reconfirmed.loads[0].num_waiting_reqs = 10;
+    reconcile_one(
+        &monitor,
+        &w_polled_veto,
+        busy_reconfirmed,
+        t1 + Duration::from_millis(100),
+    );
+    assert!(w_polled_veto.is_overloaded());
+    let mut older_idle_r0 = pushed(0).dp_rank_count(2);
+    older_idle_r0.age = Duration::from_millis(100);
+    monitor.apply_pushed_load(
+        &w_polled_veto,
+        0,
+        &older_idle_r0,
+        t1 + Duration::from_millis(110),
+    );
+    assert!(
+        w_polled_veto.is_overloaded(),
+        "first push predating the reconfirming poll must not clear its overload veto"
+    );
+    monitor.apply_pushed_load(
+        &w_polled_veto,
+        2,
+        &pushed(0).dp_rank_count(2),
+        t1 + Duration::from_millis(120),
+    );
+    assert!(
+        w_polled_veto.is_overloaded(),
+        "fresh idle sibling push must not clear confirmed rank 0's polled overload veto"
+    );
+    monitor.apply_pushed_load(
+        &w_polled_veto,
+        0,
+        &pushed(0).dp_rank_count(2),
+        t1 + Duration::from_millis(150),
+    );
+    assert!(
+        !w_polled_veto.is_overloaded(),
+        "fresher idle push on rank 0 clears its polled overload veto"
+    );
+
+    // Nonempty membership change (`[0, 1]` -> `[0, 2]`, partial poll `[2]`): an omitted
+    // rank's in-margin busy push must stay verdict-excluded until clearing `min_verified_at`.
+    let w_omitted_change: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://omitted-change:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w_omitted_change.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&w_omitted_change)).unwrap();
+    monitor.apply_pushed_load(&w_omitted_change, 0, &pushed(0).dp_rank_count(2), t0);
+    monitor.apply_pushed_load(&w_omitted_change, 1, &pushed(0).dp_rank_count(2), t0);
+    reconcile_one(&monitor, &w_omitted_change, poll_of(2, &[2]), t1);
+    assert!(!w_omitted_change.is_overloaded());
+    monitor.apply_pushed_load(
+        &w_omitted_change,
+        1,
+        &PushedRecord::requests(1, 10).dp_rank_count(2),
+        t1 + Duration::from_millis(5),
+    );
+    assert!(
+        !w_omitted_change.is_overloaded(),
+        "omitted rank 1 push still inside membership-change invalidation margin must stay excluded"
+    );
+    monitor.apply_pushed_load(
+        &w_omitted_change,
+        1,
+        &PushedRecord::requests(1, 10).dp_rank_count(2),
+        t1 + Duration::from_millis(30),
+    );
+    assert!(
+        w_omitted_change.is_overloaded(),
+        "post-invalidation push on rank 1 restores overload voting"
+    );
+
+    // Intervening verified width change retires stale partial-poll rank IDs while
+    // preserving poll ordering, so a later expansion to `[0, 1]` verifies cleanly.
+    // Use `gc_monitor` (versioned) so an older-version partial poll `[2]` anchors
+    // width 2 + rank 2 without inserting rank 2 into `file.report.loads`, letting a
+    // fresh width-1 push on rank 0 supersede and verify a shrink to width 1.
+    let w_retire_anchor = ready_grpc_worker("grpc://retire-anchor:9000", "m");
+    gc_registry.register(Arc::clone(&w_retire_anchor)).unwrap();
+    gc_monitor.apply_pushed_load(&w_retire_anchor, 0, &pushed(0).dp_rank_count(1), t0);
+    let mut older_ver_partial = vec![(Arc::clone(&w_retire_anchor), Some(poll_of(2, &[2])))];
+    gc_monitor.reconcile_poll(&mut older_ver_partial, t1, Some((0, 1)));
+    gc_monitor.apply_pushed_load(&w_retire_anchor, 0, &pushed(0).dp_rank_count(1), t2);
+    gc_monitor.flush_pushed();
+    assert_eq!(verified_ranks(&gc_monitor, &w_retire_anchor), Some(1));
+    let t3 = t2 + Duration::from_millis(50);
+    let mut next_partial = vec![(Arc::clone(&w_retire_anchor), Some(poll_of(2, &[0])))];
+    gc_monitor.reconcile_poll(&mut next_partial, t3, Some((1, 1)));
+    gc_monitor.apply_pushed_load(
+        &w_retire_anchor,
+        0,
+        &pushed(0).dp_rank_count(2),
+        t3 + Duration::from_millis(20),
+    );
+    gc_monitor.apply_pushed_load(
+        &w_retire_anchor,
+        1,
+        &pushed(0).dp_rank_count(2),
+        t3 + Duration::from_millis(20),
+    );
+    gc_monitor.flush_pushed();
+    assert_eq!(
+        verified_ranks(&gc_monitor, &w_retire_anchor),
+        Some(2),
+        "stale rank 2 from pre-shrink partial poll must not leak into later width-2 [0, 1]"
+    );
+
+    // Pre-push verified partial busy poll in `load_state` seeds the first push's
+    // file so an aged idle first push cannot clear the newer polled overload veto,
+    // while under an `OverloadWriter` the seeded row has version `None` so it never
+    // forges a vote under a new policy/term generation.
+    let w_pre_partial: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://pre-partial-veto:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w_pre_partial.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&w_pre_partial)).unwrap();
+    let mut pre_partial_busy = poll_of(2, &[0]);
+    pre_partial_busy.loads[0].num_waiting_reqs = 10;
+    pre_partial_busy.sampled_at = Some(t1);
+    let _ = monitor.load_state.publish(vec![(
+        Arc::clone(&w_pre_partial),
+        LoadOutcome::report(Arc::new(pre_partial_busy.clone())),
+    )]);
+    registry.set_worker_overloaded(&w_pre_partial, true);
+    let mut aged_first = pushed(0).dp_rank_count(2);
+    aged_first.age = Duration::from_millis(80);
+    monitor.apply_pushed_load(
+        &w_pre_partial,
+        0,
+        &aged_first,
+        t1 + Duration::from_millis(10),
+    );
+    assert!(
+        w_pre_partial.is_overloaded(),
+        "aged first push predating a pre-push verified partial poll must not clear overload veto"
+    );
+
+    struct CaptureWriter {
+        last: Mutex<Option<bool>>,
+    }
+    impl OverloadWriter for CaptureWriter {
+        fn version(&self) -> Option<(u64, u64)> {
+            Some((1, 2))
+        }
+        fn write(&self, _worker: &Arc<dyn Worker>, overloaded: bool, _version: (u64, u64)) -> bool {
+            *self.last.lock() = Some(overloaded);
+            true
+        }
+    }
+    impl LoadConsumer for CaptureWriter {
+        fn needs_loads(&self) -> bool {
+            false
+        }
+        fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
+        fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+            Some(self)
+        }
+    }
+    let cap_registry = Arc::new(WorkerRegistry::new());
+    let cap_writer = Arc::new(CaptureWriter {
+        last: Mutex::new(None),
+    });
+    let cap_monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&cap_registry),
+        Arc::clone(&cap_writer),
+        5,
+        false,
+        false,
+    ));
+    let w_pre_ver: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://pre-ver-seed:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(5),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w_pre_ver.set_status(WorkerStatus::Ready);
+    cap_registry.register(Arc::clone(&w_pre_ver)).unwrap();
+    let mut pre_busy_r1 = poll_of(2, &[0, 1]);
+    pre_busy_r1.loads[1].num_waiting_reqs = 10;
+    pre_busy_r1.sampled_at = Some(t1);
+    let _ = cap_monitor.load_state.publish(vec![(
+        Arc::clone(&w_pre_ver),
+        LoadOutcome::report(Arc::new(pre_busy_r1)),
+    )]);
+    cap_monitor.apply_pushed_load(
+        &w_pre_ver,
+        0,
+        &pushed(0).dp_rank_count(2),
+        t1 + Duration::from_millis(10),
+    );
+    assert_eq!(
+        *cap_writer.last.lock(),
+        Some(false),
+        "pre-push seeded busy rank 1 must not forge a vote under a new OverloadWriter generation"
     );
 }

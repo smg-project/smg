@@ -24,15 +24,21 @@ use crate::{
     worker::WorkerLoadResponse,
 };
 
+/// Per-worker stream receipt state: the last receipt instant per pushing rank
+/// plus any live rank IDs confirmed by verified polls that must also push
+/// freshly before polling can be suppressed.
+#[derive(Default)]
+struct WorkerReceipts {
+    pushed_at: BTreeMap<i32, Instant>,
+    confirmed: Vec<i32>,
+}
+
 pub(super) struct ClassicLoadSink<G> {
     worker_registry: Arc<WorkerRegistry<G>>,
     load_consumer: Arc<dyn LoadConsumer>,
     worker_load_manager: Arc<WorkerLoadManager>,
-    /// When each rank of a worker last pushed a load record, by receipt:
-    /// the tick's poll decision reads it (see [`PollMode`]). Keyed by the
-    /// worker's URL, a string the host registered, and every record looks
-    /// its worker up: it hashes with FxHash.
-    pushed_at: Mutex<FxHashMap<String, BTreeMap<i32, Instant>>>,
+    /// Per-URL receipt and poll-confirmed rank state read by [`PollMode`].
+    pushed_at: Mutex<FxHashMap<String, WorkerReceipts>>,
 }
 
 impl<G: Generation> ClassicLoadSink<G> {
@@ -49,6 +55,10 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
     }
 
+    pub(super) fn has_overload_writer(&self) -> bool {
+        self.load_consumer.overload_writer().is_some()
+    }
+
     pub(super) fn version(&self) -> Option<(u64, u64)> {
         self.load_consumer.overload_writer()?.version()
     }
@@ -60,10 +70,43 @@ impl<G: Generation> ClassicLoadSink<G> {
         // The receipt proves the stream works regardless of the engine's clock.
         // Copy the key only for the first record.
         let mut receipts = self.pushed_at.lock();
-        if let Some(ranks) = receipts.get_mut(url) {
-            ranks.insert(rank, received_at);
+        if let Some(entry) = receipts.get_mut(url) {
+            entry.pushed_at.insert(rank, received_at);
         } else {
-            receipts.insert(url.to_string(), BTreeMap::from([(rank, received_at)]));
+            receipts.insert(
+                url.to_string(),
+                WorkerReceipts {
+                    pushed_at: BTreeMap::from([(rank, received_at)]),
+                    confirmed: Vec::new(),
+                },
+            );
+        }
+    }
+
+    /// Syncs the verified poll-confirmed rank IDs for `url` so sibling pushes
+    /// cannot suppress fallback polling while a confirmed rank has no receipt.
+    pub(super) fn sync_confirmed_ranks(&self, url: &str, ranks: &[i32]) {
+        let mut receipts = self.pushed_at.lock();
+        if ranks.is_empty() {
+            if let Some(entry) = receipts.get_mut(url) {
+                entry.confirmed.clear();
+                if entry.pushed_at.is_empty() {
+                    receipts.remove(url);
+                }
+            }
+            return;
+        }
+        if let Some(entry) = receipts.get_mut(url) {
+            entry.confirmed.clear();
+            entry.confirmed.extend_from_slice(ranks);
+        } else {
+            receipts.insert(
+                url.to_string(),
+                WorkerReceipts {
+                    pushed_at: BTreeMap::new(),
+                    confirmed: ranks.to_vec(),
+                },
+            );
         }
     }
 
@@ -147,10 +190,16 @@ impl<G: Generation> ClassicLoadSink<G> {
     pub(super) fn poll_mode_of(&self, url: &str, now: Instant, interval: Duration) -> PollMode {
         let pushed = self.pushed_at.lock();
         match pushed.get(url) {
-            Some(ranks) if !ranks.is_empty() => {
-                let fresh = ranks
-                    .values()
-                    .all(|&at| now.saturating_duration_since(at) < interval);
+            Some(entry) if !entry.pushed_at.is_empty() => {
+                let all_confirmed = entry
+                    .confirmed
+                    .iter()
+                    .all(|rank| entry.pushed_at.contains_key(rank));
+                let fresh = all_confirmed
+                    && entry
+                        .pushed_at
+                        .values()
+                        .all(|&at| now.saturating_duration_since(at) < interval);
                 if fresh {
                     PollMode::Suppressed
                 } else {
@@ -194,7 +243,7 @@ impl<G: Generation> ClassicLoadSink<G> {
             load.has_absolute_token_data() && load.lists_every_rank()
         };
         let pushed_at = self.pushed_at.lock();
-        let receipts = pushed_at.get(url);
+        let receipts = pushed_at.get(url).map(|entry| &entry.pushed_at);
         for row in &report.loads {
             let pushed_since = receipts
                 .and_then(|times| times.get(&row.dp_rank))
@@ -210,13 +259,17 @@ impl<G: Generation> ClassicLoadSink<G> {
     /// A poll from an older term or policy can omit a row that survives.
     /// Only the final file tells us which receipts can go.
     pub(super) fn retain_receipts(&self, url: &str, report: &WorkerLoadResponse) {
-        if let Some(times) = self.pushed_at.lock().get_mut(url) {
-            times.retain(|rank, _| {
+        let mut receipts = self.pushed_at.lock();
+        if let Some(entry) = receipts.get_mut(url) {
+            entry.pushed_at.retain(|rank, _| {
                 report
                     .loads
                     .binary_search_by_key(rank, |row| row.dp_rank)
                     .is_ok()
             });
+            if entry.pushed_at.is_empty() && entry.confirmed.is_empty() {
+                receipts.remove(url);
+            }
         }
     }
 
@@ -226,7 +279,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         self.pushed_at
             .lock()
             .get(url)
-            .is_some_and(|ranks| ranks.contains_key(&rank))
+            .is_some_and(|entry| entry.pushed_at.contains_key(&rank))
     }
 
     /// One polled member of an engine's answer: rows are merged, an answer

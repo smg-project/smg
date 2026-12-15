@@ -614,8 +614,8 @@ impl PollWindow {
     }
 }
 
-/// Latest verified poll width (and sorted rank IDs when the poll was complete)
-/// retained on [`PushedFile`], ordered by `started_at`.
+/// Latest verified poll width retained on [`PushedFile`], ordered by
+/// `started_at`, with the rank IDs that verified polls at that width named.
 struct PolledAnchor {
     width: usize,
     started_at: Instant,
@@ -642,15 +642,12 @@ struct PushedFile {
     /// worker, `dp_size` or unambiguous engine-reported registration width
     /// otherwise).
     initial_managed_ranks: Option<usize>,
-    /// Latest verified poll width and optional complete rank-ID set for this
-    /// worker incarnation.
+    /// Latest verified poll width and observed rank-ID union for this worker
+    /// incarnation.
     polled_anchor: Option<PolledAnchor>,
     /// Earliest sample instant (`sampled_at`) eligible to certify after a
     /// zero-rank retraction, width change, or rank-ID contradiction.
     min_verified_at: Option<Instant>,
-    /// Start instant of the latest zero-rank retraction, keeping rows excluded
-    /// in its transit margin from voting until a post-retraction sample arrives.
-    retracted_at: Option<Instant>,
     /// Hold a non-Ready worker's series until its first publication.
     series_held: bool,
     /// One queue entry per pusher, even across multiple ranks.
@@ -829,7 +826,6 @@ impl PushedFile {
             initial_managed_ranks,
             polled_anchor: None,
             min_verified_at: None,
-            retracted_at: None,
             series_held: false,
             queued: false,
         }
@@ -876,9 +872,9 @@ impl PushedFile {
             || self.min_verified_at.is_some_and(|at| started_at < at)
     }
 
-    /// Records verified poll width, complete rank IDs, or a zero-rank retraction
-    /// ordered by `window.started_at`, returning whether unseen surviving rows
-    /// must be invalidated until observed again.
+    /// Records verified poll width, observed rank IDs, or a zero-rank
+    /// retraction ordered by `window.started_at`, returning whether unseen
+    /// surviving rows must be invalidated until observed again.
     fn observe_poll(&mut self, load: &WorkerLoadResponse, window: PollWindow) -> bool {
         let PollWindow {
             started_at,
@@ -895,16 +891,13 @@ impl PushedFile {
                 self.min_verified_at
                     .map_or(started_at, |prev| prev.max(started_at)),
             );
-            self.retracted_at = Some(
-                self.retracted_at
-                    .map_or(started_at, |prev| prev.max(started_at)),
-            );
             return true;
         }
         if self.pusher.dp_rank().is_some()
             || attested_unverified
             || attested_count <= 0
             || !load.ranks_are_dp_ranks()
+            || (!load.loads.is_empty() && !load.has_absolute_token_data())
         {
             return false;
         }
@@ -977,12 +970,53 @@ impl PushedFile {
         false
     }
 
+    fn confirmed_ranks(&self) -> &[i32] {
+        self.polled_anchor
+            .as_ref()
+            .map_or(&[], |anchor| anchor.ranks.as_slice())
+    }
+
+    /// Inserts polled rows for confirmed ranks not yet present on file so older
+    /// pushes or idle sibling pushes cannot overwrite a newer polled measurement.
+    fn insert_polled_rows(
+        &mut self,
+        load: &WorkerLoadResponse,
+        read_at: Instant,
+        poll_at: Instant,
+        version: Option<(u64, u64)>,
+        row_width: RowWidth,
+    ) {
+        let pinned = self.pusher.dp_rank();
+        for polled_row in &load.loads {
+            if !value_bounds::considers(pinned, polled_row.dp_rank) {
+                continue;
+            }
+            if let Err(at) = self
+                .report
+                .loads
+                .binary_search_by_key(&polled_row.dp_rank, |row| row.dp_rank)
+            {
+                let mut inserted = polled_row.clone();
+                inserted.sampled_at = Some(read_at);
+                self.report.loads.insert(at, inserted);
+                self.samples.insert(
+                    at,
+                    RankSample::polled(read_at, Some(poll_at), version, row_width),
+                );
+            }
+        }
+    }
+
     /// Updates `report.dp_rank_count_unverified` from per-row width consensus
     /// and any active [`PolledAnchor`], keeping unverified unpinned
     /// `report.dp_rank_count` at or above observed row widths (so
     /// `lists_every_rank()` rejects partial pushes without poisoning
     /// `expected_dp_ranks`) and syncing `expected_dp_ranks` once verified.
-    fn refresh_verification(&mut self) {
+    ///
+    /// When `preserve_only` is `Some(prev)` (a superseded poll), verification
+    /// may only preserve `prev == Some(rows)` and never newly certify or mutate
+    /// `expected_dp_ranks` / `polled_anchor`.
+    fn refresh_verification(&mut self, preserve_only: Option<Option<usize>>) {
         let rows = self.report.loads.len();
         let observed_max_width = if self.pusher.dp_rank().is_none() {
             self.samples
@@ -1006,7 +1040,7 @@ impl PushedFile {
             return;
         }
         if self.pusher.dp_rank().is_some() {
-            let unverified = rows != 1;
+            let unverified = rows != 1 || preserve_only.is_some_and(|prev| prev != Some(1));
             self.report.dp_rank_count_unverified = unverified;
             if !unverified {
                 self.expected_dp_ranks = 1;
@@ -1042,8 +1076,9 @@ impl PushedFile {
             self.report.dp_rank_count_unverified = true;
             return;
         }
-        // A verified poll anchor governs width and exact rank IDs unless every
-        // row on file was freshly sampled strictly after the poll completed
+        // A verified poll anchor governs width and observed rank membership
+        // (every anchored rank must be present on file) unless every row on
+        // file was freshly sampled strictly after the poll completed
         // (`row.sampled_at` already subtracts `record.age() + PUSHED_ONE_WAY_MARGIN`).
         let mut superseded = false;
         if let Some(anchor) = &self.polled_anchor {
@@ -1075,9 +1110,19 @@ impl PushedFile {
             self.report.dp_rank_count_unverified = true;
             return;
         }
+        if preserve_only.is_some_and(|prev| prev != Some(rows)) {
+            self.report.dp_rank_count_unverified = true;
+            return;
+        }
         self.report.dp_rank_count_unverified = false;
         self.expected_dp_ranks = rows;
         self.report.dp_rank_count = i32::try_from(rows).unwrap_or(i32::MAX);
+        if superseded {
+            if let Some(anchor) = &mut self.polled_anchor {
+                anchor.width = rows;
+                anchor.ranks.clear();
+            }
+        }
     }
 
     // When a rank leaves, remove its sample at the same index.
@@ -1623,6 +1668,31 @@ impl<G: Generation> WorkerMonitor<G> {
                     sample.load,
                     PollWindow::from_load(sample.sampled_at, sample.sampled_at, sample.load),
                 );
+                if !sample.load.dp_rank_count_unverified
+                    && sample.load.dp_rank_count > 0
+                    && sample.load.ranks_are_dp_ranks()
+                    && sample.load.has_absolute_token_data()
+                {
+                    if let Some(width) = usize::try_from(sample.load.dp_rank_count)
+                        .ok()
+                        .and_then(NonZeroUsize::new)
+                    {
+                        let width = if worker.dp_rank().is_some() {
+                            NonZeroUsize::MIN
+                        } else {
+                            width
+                        };
+                        // Unknown poll version: preserves default-sink vetoes without
+                        // forging a current `OverloadWriter` term/policy generation.
+                        started.insert_polled_rows(
+                            sample.load,
+                            sample.sampled_at,
+                            sample.sampled_at,
+                            None,
+                            RowWidth::Verified(width),
+                        );
+                    }
+                }
             }
             if let Some(left) = reports.insert(url.to_string(), started) {
                 // The report replaced was a worker's whose eviction is still
@@ -1636,6 +1706,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 self.sink.forget(&left.pusher);
                 self.clear_series(&reports, &left.pusher, Some(&left.report));
             }
+            if let Some(classic) = &self.classic {
+                if let Some(file) = reports.get(url) {
+                    classic.sync_confirmed_ranks(url, file.confirmed_ranks());
+                }
+            }
             on_file = reports.get_mut(url);
         }
         let Some(file) = on_file else {
@@ -1643,7 +1718,10 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let predates_invalidation = file.min_verified_at.is_some_and(|at| sampled_at < at);
         let stale_before_invalidation = file.min_verified_at.is_some_and(|at| observed_at < at);
-        let in_retraction_margin = file.retracted_at.is_some_and(|at| sampled_at < at);
+        let stale_before_anchor = file
+            .polled_anchor
+            .as_ref()
+            .is_some_and(|anchor| observed_at < anchor.started_at);
         let confirmed_live = file
             .polled_anchor
             .as_ref()
@@ -1653,7 +1731,11 @@ impl<G: Generation> WorkerMonitor<G> {
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
         match existing {
-            Err(_) if predates_invalidation && (!confirmed_live || stale_before_invalidation) => {
+            Err(_)
+                if (confirmed_live && stale_before_anchor)
+                    || (predates_invalidation
+                        && (!confirmed_live || stale_before_invalidation)) =>
+            {
                 return;
             }
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
@@ -1718,7 +1800,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let mut keep_excluded = false;
         if let Some(stated) = file.samples.get_mut(at) {
-            keep_excluded = stated.verdict_excluded && in_retraction_margin;
+            keep_excluded = stated.verdict_excluded && predates_invalidation;
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
             if keep_excluded {
                 stated.verdict_excluded = true;
@@ -1729,7 +1811,10 @@ impl<G: Generation> WorkerMonitor<G> {
         report.sampled_at = Some(sampled_at);
         report.timestamp.clear();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
-        file.refresh_verification();
+        file.refresh_verification(None);
+        if let Some(classic) = &self.classic {
+            classic.sync_confirmed_ranks(url, file.confirmed_ranks());
+        }
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker. When
         // the incoming row stays verdict-excluded (still predating an
@@ -1979,6 +2064,7 @@ impl<G: Generation> WorkerMonitor<G> {
             classic.merge(url, load, Some(&file.report), started_at, &mut local);
         }
         let width = PolledWidth::of(&file.pusher, load);
+        let polled_has_capacity = load.has_absolute_token_data();
         let older_poll = file.is_older_poll(started_at);
         let is_retraction = PushedFile::is_retraction(load);
         let invalidated_rows = file.observe_poll(load, window);
@@ -1995,13 +2081,20 @@ impl<G: Generation> WorkerMonitor<G> {
             RowWidth::Unknown
         };
         let polled_width = usize::try_from(load.dp_rank_count).ok();
-        let pre_verified = file.report.verified_dp_rank_count();
+        let pre_verified = file
+            .report
+            .verified_dp_rank_count()
+            .and_then(|n| usize::try_from(n).ok());
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut excluded = false;
         let mut departed_from_verdict = false;
+        let unversioned_classic = self
+            .classic
+            .as_ref()
+            .is_some_and(|classic| !classic.has_overload_writer());
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (raw_pushed, raw_leaving) = match host {
@@ -2042,7 +2135,12 @@ impl<G: Generation> WorkerMonitor<G> {
                         started_at.min(read_at)
                     };
                     let pushed_at = Some(sample.pushed_at.map_or(poll_at, |at| at.max(poll_at)));
-                    *sample = RankSample::polled(read_at, pushed_at, version, polled_row_width);
+                    let row_version = if unversioned_classic && sample.received.is_none() {
+                        None
+                    } else {
+                        version
+                    };
+                    *sample = RankSample::polled(read_at, pushed_at, row_version, polled_row_width);
                     return true;
                 }
             }
@@ -2095,40 +2193,51 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         self.unqueue(file);
         file.queued = false;
-        let report = &mut file.report;
-        let retained = report.loads.len();
+        let retained = file.report.loads.len();
         let departed = retained < on_file;
+        if departed {
+            if let Some(classic) = &self.classic {
+                classic.retain_receipts(file.pusher.url(), &file.report);
+            }
+        }
+        if !older_poll
+            && !stale_version
+            && !is_retraction
+            && !polled_rows_untrusted
+            && !attested_unverified
+            && attested_count > 0
+            && polled_has_capacity
+        {
+            let poll_at = if self.classic.is_some() {
+                started_at
+            } else {
+                started_at.min(read_at)
+            };
+            let row_version = if unversioned_classic { None } else { version };
+            file.insert_polled_rows(load, read_at, poll_at, row_version, polled_row_width);
+        }
         if !older_poll {
             file.expected_dp_ranks = if file.pusher.dp_rank().is_some() {
                 1
             } else if !stale_version && (width.complete || departed) {
-                width.declared.max(width.polled).max(retained)
+                width
+                    .declared
+                    .max(width.polled)
+                    .max(file.report.loads.len())
             } else {
                 file.expected_dp_ranks.max(width.polled).max(width.declared)
             };
         }
-        if departed {
-            if let Some(classic) = &self.classic {
-                classic.retain_receipts(file.pusher.url(), report);
-            }
-        }
         if pushed > 0 {
             // Date each row so a carried push cannot acknowledge a later send.
-            load.sampled_at = Some(report.sampled_at.map_or(read_at, |at| at.min(read_at)));
+            load.sampled_at = Some(file.report.sampled_at.map_or(read_at, |at| at.min(read_at)));
             for row in &mut load.loads {
                 row.sampled_at.get_or_insert(read_at);
             }
         }
-        let prev_expected = file.expected_dp_ranks;
-        file.refresh_verification();
-        // A superseded poll can preserve an already-verified file, never create one.
-        if older_poll && file.report.verified_dp_rank_count() != pre_verified {
-            file.report.dp_rank_count_unverified = true;
-            file.expected_dp_ranks = prev_expected;
-            file.report.dp_rank_count = file
-                .report
-                .dp_rank_count
-                .max(i32::try_from(prev_expected).unwrap_or(i32::MAX));
+        file.refresh_verification(older_poll.then_some(pre_verified));
+        if let Some(classic) = &self.classic {
+            classic.sync_confirmed_ranks(file.pusher.url(), file.confirmed_ranks());
         }
         MergedPoll {
             pushed,
