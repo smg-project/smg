@@ -10,6 +10,10 @@
 //! hears. The stub serves both wires: the one whose pairs go out both at
 //! once, and the one whose pairs go out one behind the other.
 
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/pipeline/tests/pair_outcome/thinking_budget.rs"]
+mod thinking_budget;
+
 use openai_protocol::worker::WorkerStatus;
 use vllm_proto::vllm_engine_server::{VllmEngine, VllmEngineServer};
 

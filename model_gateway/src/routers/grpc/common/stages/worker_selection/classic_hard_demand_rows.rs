@@ -638,6 +638,7 @@ impl Bed {
                 MODEL,
                 context,
                 media,
+                false,
                 admits,
                 None,
                 None,
@@ -662,6 +663,7 @@ impl Bed {
                         media,
                         CachePartitionDemand::default(),
                         context,
+                        false,
                         miss,
                         None,
                     );
