@@ -1,0 +1,70 @@
+shows: A queue of size one holds one request, refuses the next with 429 policy_hold_full while it holds it, and places the held one when the worker frees.
+
+workers:
+  # One decode pass every 250 ms: a request of 8 output tokens runs 2 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send:
+      as: queued
+      open: true
+      held: true
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 1
+  - send:
+      as: refused
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # `ahead` ends after 2 seconds, and the held request takes its turn.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 15000
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # A queue read as holding two would hold this one too.
+  - answers:
+      of: refused
+      status: 429
+      code: policy_hold_full
+      worker: { a: 0 }
+      headers:
+        retry-after: { min: 1, max: 5 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: full }
+      is: 1

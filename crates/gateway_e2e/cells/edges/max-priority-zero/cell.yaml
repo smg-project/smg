@@ -1,0 +1,58 @@
+shows: A tenant whose highest band is 0 and that asks for the top band is held and counted in band 0.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  # One decode pass every 250 ms: a request of 8 output tokens runs 2 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  # The interactive class is band 100. The request waits behind `ahead`,
+  # which ends after 2 seconds.
+  - send:
+      as: capped
+      headers: { x-smg-tenant-id: capped, x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: capped
+      status: 200
+      worker: { a: 1 }
+  # An uncut request would be held in band 100.
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: held }
+      is: 0
+  - received: { a: 3 }

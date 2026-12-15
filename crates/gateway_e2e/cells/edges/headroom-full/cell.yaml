@@ -1,0 +1,32 @@
+shows: A has-room rule at its greatest headroom keeps only an idle worker, and keeps every worker once none is idle.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One running is over the bound of 0.04; none is under it.
+  - state_load: { worker: a, load: { num_running_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1 } }
+  - until:
+      report_read: { worker: a, running: 0 }
+  - until:
+      report_read: { worker: b, running: 1 }
+  - send: { as: one-idle, count: 4 }
+  # No worker has room: the rule refuses nothing and keeps both.
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - send: { as: none-idle, count: 4 }
+
+expect:
+  - answers:
+      of: one-idle
+      status: 200
+      worker: { a: 4 }
+  - answers:
+      of: none-idle
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - received: { a: 6, b: 2 }

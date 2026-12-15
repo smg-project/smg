@@ -1,0 +1,24 @@
+# One worker may carry one request. The one queue holds one request, so a
+# second request that finds the load limit crossed is refused.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 1
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
