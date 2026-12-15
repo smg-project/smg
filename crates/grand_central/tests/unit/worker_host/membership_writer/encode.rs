@@ -1,11 +1,4 @@
-//! A found encoder's end of the encode handoff at a door's write of its
-//! row. A registration states what the worker's runtime and its labels
-//! say, one whose labels move the end is written in place under the
-//! worker's id, the worker's own end stands over one another hand laid on
-//! its row, an add tried again over a row of another end is refused, and
-//! the end weighs in the row's size.
-//!
-//! Every worker of this file is of one runtime, whose encoders push.
+//! All fixtures use a runtime whose encoders report a push handoff even without a connector role.
 
 use std::slice;
 
@@ -17,9 +10,6 @@ use super::{
 };
 use crate::store::encoding::{EncodeHandoff, EncodeOffer};
 
-/// `built` as a worker of the type `kind` on the gRPC wire, of the runtime
-/// whose encoders push. Under `connector` it states the producer's role on
-/// that connector by its three labels, and under none it states no role.
 fn under(built: BasicWorkerBuilder, kind: WorkerType, connector: Option<&str>) -> Arc<dyn Worker> {
     let built = built
         .worker_type(kind)
@@ -35,8 +25,6 @@ fn under(built: BasicWorkerBuilder, kind: WorkerType, connector: Option<&str>) -
     Arc::new(built.build())
 }
 
-/// The end the row of an encoder states ([`under`]): a push, and the
-/// producer's role on `connector` where the encoder states one.
 fn end(connector: Option<&str>) -> EncodeOffer {
     EncodeOffer {
         handoff: EncodeHandoff::Push,
@@ -46,7 +34,6 @@ fn end(connector: Option<&str>) -> EncodeOffer {
     }
 }
 
-/// An encoder built at [`URL`] under one label, on `connector` or on none.
 fn encoding(tier: &str, connector: Option<&str>) -> Arc<dyn Worker> {
     let built = <BasicWorkerBuilder>::new(URL)
         .model(ModelCard::new("m"))
@@ -54,9 +41,7 @@ fn encoding(tier: &str, connector: Option<&str>) -> Arc<dyn Worker> {
     under(built, WorkerType::Encode, connector)
 }
 
-/// A worker of the type `kind` at [`URL`] whose labels fill its row: four
-/// of 3,900 bytes, and one of `last` bytes. It states the producer's role
-/// on the connector `c`.
+/// `last` sets one padding label's length in bytes without changing the producer labels.
 fn filled(kind: WorkerType, last: usize) -> Arc<dyn Worker> {
     let mut built = <BasicWorkerBuilder>::new(URL)
         .model(ModelCard::new("m"))
@@ -67,7 +52,6 @@ fn filled(kind: WorkerType, last: usize) -> Arc<dyn Worker> {
     under(built, kind, Some("c"))
 }
 
-/// The three cases of this file at one door.
 #[cfg(feature = "controller")]
 pub(crate) fn check_encode(open: Open) -> Result<(), &'static str> {
     check_moved_end_is_written_in_place(open)?;
@@ -81,34 +65,17 @@ fn a_registration_whose_labels_move_the_encode_end_is_written_in_place() {
     check_moved_end_is_written_in_place(local_door).expect("the row and its registrations");
 }
 
-/// A registration states an encoder's end of the encode handoff by the
-/// worker's runtime and its labels. An encoder that states no role states
-/// its runtime's form alone, and its row says so. A registration whose
-/// labels state another end than the row holds is written in place, and
-/// the worker keeps its id: under an upsert, under an update in place and
-/// under a replacement by id, to a role on a connector, to another
-/// connector and away from the role. Under each verb an equal worker
-/// writes nothing, behind a moved end too.
-///
-/// A connector is stated as the store holds one, past the blanks around
-/// it. So a worker whose label holds such blanks finds its row unmoved at
-/// its next registration.
-///
-/// The end is the worker's own over one another hand laid on its row.
-/// Where a row says that an encoder with no role produces on a connector,
-/// the worker's next registration states its own end, in place and under
-/// each verb, though the worker is the one that registered before.
+/// Upserts, in-place updates and replacements by id take the encoder's offer from its runtime
+/// and labels. Changing those labels or correcting just the offer preserves the row id here.
+/// A repeat with equal facts leaves the row unchanged.
 fn check_moved_end_is_written_in_place(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let (_, door) = open();
     let maker = Registrant::Control;
     let row = || door.read_under(URL).ok_or("the row under the URL");
-    // The worker of the first registration. A write that names its verb
-    // names it as the object the write is laid over: a door holds a write
-    // against no object, and reads the verb.
+    // The door reads the verb without checking the supplied object, so `first` can be reused.
     let first = encoding("gold", None);
 
-    // An encoder that states no role: its row states the form alone.
     let registered = door.found_built(&maker, Precondition::Absent, &first, None);
     let bare = row()?;
     assert_eq!(registered, Ok(Registered(bare.id)));
@@ -121,8 +88,6 @@ fn check_moved_end_is_written_in_place(open: Open) -> Result<(), &'static str> {
         (Some(Over::Replaced(&first)), "bronze", "iron"),
     ];
     for (verb, stands, tier) in verbs {
-        // What a write of the encoder under `tier`, on `connector` or on
-        // none, answers, the row before it and the row behind it.
         let wrote = |tier: &str, connector: Option<&str>| {
             let old = row()?;
             let expect = match verb {
@@ -132,15 +97,12 @@ fn check_moved_end_is_written_in_place(open: Open) -> Result<(), &'static str> {
             let answer = door.found_built(&maker, expect, &encoding(tier, connector), verb);
             Ok::<_, &'static str>((answer, old, row()?))
         };
-        // A write that is laid in place: under the worker's id, one
-        // revision on. The end of the row behind it is the answer.
         let laid = |tier: &str, connector: Option<&str>| {
             let (answer, old, new) = wrote(tier, connector)?;
             assert_eq!(answer, Ok(InPlace(id)), "{tier} on {connector:?}");
             assert_eq!((new.id, new.revision), (id, old.revision + 1));
             Ok::<_, &'static str>(new.facts.encode)
         };
-        // A write that moves nothing: the row stands as it stood.
         let unmoved = |tier: &str, connector: Option<&str>| {
             let (answer, old, new) = wrote(tier, connector)?;
             assert_eq!(answer, Ok(Unmoved(id)), "{tier} on {connector:?}");
@@ -148,26 +110,20 @@ fn check_moved_end_is_written_in_place(open: Open) -> Result<(), &'static str> {
             Ok::<_, &'static str>(())
         };
 
-        // An equal worker, and another label alone.
         unmoved(stands, None)?;
         assert_eq!(laid(tier, None)?, end(None));
 
-        // The labels that state the role, and the same worker again.
         assert_eq!(laid(tier, Some("a"))?, end(Some("a")));
         unmoved(tier, Some("a"))?;
 
-        // Blanks around the connector move the label, and not the end the
-        // row holds: the same worker again writes nothing.
+        // Padding changes the label. `encode_offer` trims the connector to match the store.
         assert_eq!(laid(tier, Some(" a "))?, end(Some("a")));
         unmoved(tier, Some(" a "))?;
 
-        // Another connector, and the labels gone.
         assert_eq!(laid(tier, Some("b"))?, end(Some("b")));
         assert_eq!(laid(tier, None)?, end(None));
 
-        // Another hand lays an end on the row of the encoder that states
-        // no role. The worker registers again as it stands, and its own
-        // end is written in place.
+        // Even an unchanged encoder must correct a role another writer put on its row.
         let other = door.found(&maker, Precondition::Any, URL, &|standing| WorkerFacts {
             encode: end(Some("z")),
             ..found::facts(encoding(tier, None).as_ref(), standing)
@@ -185,16 +141,8 @@ fn an_add_tried_again_over_a_row_of_another_encode_end_is_refused() {
     check_add_again_over_another_end(local_door).expect("the ranks and their writes");
 }
 
-/// An add tried again reads a rank that stands as every write reads a
-/// standing row, and an encoder's end is its own. Where the row states
-/// another, the row's facts differ: a row written before this reading
-/// states no end of an encoder whose labels state a role, and a row can
-/// state a role of an encoder whose labels state none. The add is then
-/// refused as standing at every try, with nothing written. An upsert lays
-/// both ranks: the rank that stood is written in place under its id, and
-/// the other is registered. Where the row states what the worker states,
-/// it is the same add: the rank answers unmoved and the other is
-/// registered.
+/// Retrying a partial add requires matching facts, including the existing rank's encode offer.
+/// An offer mismatch rejects the whole retry. An upsert can fix it in place and add the rest.
 fn check_add_again_over_another_end(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let maker = Registrant::Control;
@@ -204,9 +152,7 @@ fn check_add_again_over_another_end(open: Open) -> Result<(), &'static str> {
             .dp_config(at, 2);
         under(built, WorkerType::Encode, connector)
     };
-    // A door where rank 0 of two stands alone, its worker on `connector`
-    // and its row stating `stood`: what an add that lost its lead behind
-    // its first row left.
+    // Simulate an add that lost leadership after writing rank 0.
     let cut = |connector: Option<&str>, stood: EncodeOffer| {
         let (store, door) = open();
         let bare = rank(0, connector);
@@ -226,8 +172,7 @@ fn check_add_again_over_another_end(open: Open) -> Result<(), &'static str> {
         door.found_rows(&maker, Precondition::Absent, ranks, None)
     };
 
-    // The row states another end than the worker: none over labels that
-    // state a role, and a role over labels that state none.
+    // The stored offer can omit a labelled role or claim one absent from the labels.
     let others = [(Some("a"), EncodeOffer::default()), (None, end(Some("a")))];
     for (connector, stood) in others {
         let (_, door, old) = cut(connector, stood)?;
@@ -249,8 +194,6 @@ fn check_add_again_over_another_end(open: Open) -> Result<(), &'static str> {
         assert_eq!(ends, [end(connector), end(connector)], "on {connector:?}");
     }
 
-    // The row states what the worker states: the same add, which lays the
-    // rest.
     for connector in [Some("a"), None] {
         let (_, door, old) = cut(connector, end(connector))?;
         let ranks = both(connector);
@@ -267,29 +210,17 @@ fn a_row_that_states_an_encode_end_weighs_more_at_its_bound() {
     check_end_weighs_at_the_bound(local_door);
 }
 
-/// A row whose encode offer states anything weighs 11 bytes more than one
-/// whose offer states nothing ([`WorkerFacts::ENCODE`]), and its connector
-/// weighs its bytes and 5 more, as any text does ([`WorkerFacts::FRAME`]).
-/// A row may weigh [`WorkerFacts::ROW_BYTES`]. Two found workers of one
-/// runtime hold the same labels, which state the producer's role on a
-/// connector of one byte: a decode, whose row states no end, and an
-/// encoder, whose row states that role. Where the decode's row weighs the
-/// bound, it is registered, and the encoder is refused for its row's
-/// size. So it is with 16 bytes to spare. With 17 to spare both are
-/// registered.
+/// A nonempty offer adds 11 bytes. A connector adds its byte length plus 5 bytes of framing.
+/// With identical labels here, only the encoder includes the offer. The row limit is inclusive.
 fn check_end_weighs_at_the_bound(open: Open) {
     use MembershipWriteOutcome::Registered;
     use WorkerType::{Decode, Encode};
-    // The bytes of the last label that bring the decode's row to the bound.
     let last = WorkerFacts::ROW_BYTES - weight(&filled(Decode, 0));
     assert_eq!(weight(&filled(Decode, last)), WorkerFacts::ROW_BYTES);
     let more = WorkerFacts::ENCODE + 1 + WorkerFacts::FRAME;
     assert_eq!(more, 17);
     let over = WorkerFacts::ROW_BYTES + more;
     assert_eq!(weight(&filled(Encode, last)), over);
-    // What a door with no row answers the worker's registration, beside
-    // the registration of the row that stands behind the answer and the
-    // row's end.
     let asked = |kind: WorkerType, last: usize| {
         let (_, door) = open();
         let built = filled(kind, last);

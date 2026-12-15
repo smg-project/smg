@@ -1,5 +1,4 @@
-//! The cache-event series of the fixture's worker, read from a recorder
-//! of the case's own. The recorder's crates come with the controller.
+//! Each test records cache events separately using the controller feature's metrics crates.
 
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 
@@ -17,8 +16,6 @@ impl Series {
         Self { recorder, handle }
     }
 
-    /// The value of `name` for the fixture's worker under `labels`,
-    /// where the series stands.
     fn read(&self, name: &str, labels: &[&str]) -> Option<f64> {
         let worker = format!("worker=\"{URL}\"");
         let open = format!("{name}{{");
@@ -30,8 +27,7 @@ impl Series {
         })
     }
 
-    /// Whether any cache-event series names the fixture's worker.
-    /// The worker's object has series of its own.
+    /// Restrict the search to cache events because the worker object has its own series.
     fn names_the_worker(&self) -> bool {
         let worker = format!("worker=\"{URL}\"");
         let rendered = self.handle.render();
@@ -40,10 +36,6 @@ impl Series {
     }
 }
 
-/// A batch the cursor takes counts its blocks by operation and
-/// itself as applied, publishes its pace and sets the worker's
-/// index blocks. A removal behind it counts its blocks and moves
-/// the gauge.
 #[test]
 fn an_applied_batch_counts_its_blocks_and_sets_the_workers_gauge() {
     let series = Series::new();
@@ -81,8 +73,6 @@ fn an_applied_batch_counts_its_blocks_and_sets_the_workers_gauge() {
     });
 }
 
-/// A snapshot chunk counts its blocks and itself under the
-/// snapshot's own words, and publishes no pace.
 #[test]
 fn a_snapshot_chunk_counts_under_its_own_words_and_publishes_no_pace() {
     let series = Series::new();
@@ -108,8 +98,7 @@ fn a_snapshot_chunk_counts_under_its_own_words_and_publishes_no_pace() {
     });
 }
 
-/// A batch behind its lane's cursor counts as stale, and a gap
-/// counts the replay the collector asks.
+/// A gap counts the collector's replay request. A batch behind the lane cursor counts as stale.
 #[test]
 fn a_stale_batch_and_a_gap_count_under_their_own_words() {
     let series = Series::new();
@@ -135,7 +124,6 @@ fn a_stale_batch_and_a_gap_count_under_their_own_words() {
         );
         let asked = &["outcome=\"replay_requested\""];
         assert_eq!(series.read("smg_kv_event_gaps_total", asked), Some(1.0));
-        // Neither moved the applied count or the stored blocks.
         let applied = &["disposition=\"applied\""];
         assert_eq!(
             series.read("smg_kv_event_batches_total", applied),
@@ -146,7 +134,6 @@ fn a_stale_batch_and_a_gap_count_under_their_own_words() {
     });
 }
 
-/// A reset counts under its reason, each reason by itself.
 #[test]
 fn a_reset_counts_under_its_reason() {
     let series = Series::new();
@@ -166,9 +153,8 @@ fn a_reset_counts_under_its_reason() {
     });
 }
 
-/// A recorder that asks two things at each counter it is asked for:
-/// whether the adapter's records are free, and whether its row still
-/// holds a block.
+/// Removal takes the rows lock before the feeds lock. Calling the host recorder under the
+/// feeds lock during reset could block removal if the recorder calls back into the adapter.
 struct AsksAtItsCounter<'a> {
     sink: &'a KvAdapter,
     row: WorkerId,
@@ -226,13 +212,7 @@ impl metrics::Recorder for AsksAtItsCounter<'_> {
     }
 }
 
-/// A reset writes its series last: behind the reset, with the adapter's
-/// records let go. A recorder is the host's. A removal asks for the
-/// records under the rows' lock, so a recorder that called the adapter
-/// under the records could stop that removal. And a feed could open and
-/// store inside the call of a recorder that ran ahead of the reset,
-/// which then cleared that store. A row with no record writes no
-/// series, whatever record another row has.
+/// An early recorder callback could let a feed store blocks that the reset would erase.
 #[test]
 fn a_reset_writes_its_series_last_with_the_records_let_go() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -241,7 +221,7 @@ fn a_reset_writes_its_series_last_with_the_records_let_go() {
         sink.admit(f.row, 0, facts(1), &wide(1, 32)),
         BatchOutcome::Applied
     );
-    // A second row, with no feed open.
+    // A row without its own feed record emits no reset counter even if another row has a record.
     let other = f.store.upsert(WorkerFacts {
         key: "http://b:8000".into(),
         engine: "http://b:8000".into(),
@@ -268,13 +248,8 @@ fn a_reset_writes_its_series_last_with_the_records_let_go() {
     assert_eq!(read(&recorder.ahead), 0, "the row is reset");
 }
 
-/// A reset reads its feed's record ahead of the reset itself. So a last
-/// removal that takes the record while the reset stands still at its
-/// row's lane costs the reset no series: it is written under the feed's
-/// worker, behind the reset. The case holds the lane as a batch's body
-/// does. The record's own count of holders is the probe: the reset holds
-/// one more from its read on. The case looks for that holder, and then
-/// for the removal's take of the record, for ten seconds each.
+/// The reset counts under the feed's URL even if the last removal takes the record while
+/// the reset waits for the lane.
 #[test]
 fn a_reset_reads_its_record_ahead_of_the_reset() {
     let series = Series::new();
@@ -293,13 +268,11 @@ fn a_reset_reads_its_record_ahead_of_the_reset() {
     let bound = || std::time::Instant::now() + std::time::Duration::from_secs(10);
     let tables = &f.tables;
     let (read, taken) = std::thread::scope(|scope| {
-        // The word that lets the body go is this scope's own: where the
-        // case unwinds it is dropped, and the body goes on.
+        // Own the sender in this scope so unwinding releases the batch before joining threads.
         let release = release;
         scope.spawn(move || {
             let outcome = tables.admit_through(row, 0, facts(2), &mut |_| {
                 entered.send(()).expect("the case waits for the body");
-                // Let go by the case's word, or where the case unwinds.
                 let _ = held.recv();
             });
             assert_eq!(outcome, BatchOutcome::Applied);
@@ -310,24 +283,22 @@ fn a_reset_reads_its_record_ahead_of_the_reset() {
                 sink.resync(row, None, ResyncReason::DataLoss);
             });
         });
+        // Look for the reset's extra reference, then for removal. Each check gets ten seconds.
         let (mut read, deadline) = (false, bound());
         while !read && std::time::Instant::now() < deadline {
             read = Arc::strong_count(&record) > holders;
             std::thread::yield_now();
         }
-        // The row's last removal: its hold takes the record, and its
-        // clear waits for the lane as the reset does.
+        // Removal takes the record before waiting on the same lane to clear the row.
         let removal = scope.spawn(|| sink.removed(row));
-        // The probe asks for the records' lock and does not wait for it:
-        // a reset that held it at the lane would stop the case there.
+        // Blocking here could hang if the reset held the feeds lock while waiting for the lane.
         let (mut taken, deadline) = (false, bound());
         while !taken && std::time::Instant::now() < deadline {
             let feeds = sink.feeds.try_lock();
             taken = feeds.is_some_and(|feeds| feeds.is_empty());
             std::thread::yield_now();
         }
-        // The body is let go before any failure is said, so a case that
-        // fails ends: no thread of it waits on the lane.
+        // Release the lane before asserting the results so a failure cannot strand a thread.
         release.send(()).expect("the body waits");
         reset.join().expect("the reset ends");
         removal.join().expect("the removal ends");
@@ -339,9 +310,7 @@ fn a_reset_reads_its_record_ahead_of_the_reset() {
     assert_eq!(series.read("smg_kv_event_resyncs_total", lost), Some(1.0));
 }
 
-/// A store whose parent the row does not hold is placed as a chain
-/// of its own and counted for the worker: the rules' own count
-/// reaches a series.
+/// If the row lacks the named parent, the new chain can match from its first block.
 #[test]
 fn a_parentless_store_is_counted_for_the_worker() {
     let series = Series::new();
@@ -365,16 +334,12 @@ fn a_parentless_store_is_counted_for_the_worker() {
     });
 }
 
-/// The rows that hold the block `hash` as the first block of a
-/// request, each with its count of the request's leading blocks.
+/// Each matching row reports its overlap in leading blocks.
 fn first_block_holders(f: &Fixture, hash: i64) -> Vec<(WorkerId, u32)> {
     let request = [kv_index::compute_content_hash(&tokens_of(hash)).0];
     f.tables.overlaps(MODEL, &request)
 }
 
-/// A worker that holds blocks stores under a parent it does not
-/// hold: the store is counted for the worker and starts a chain of
-/// its own, which a request reads from its first block.
 #[test]
 fn a_parentless_store_behind_held_blocks_is_counted_and_starts_a_chain() {
     let series = Series::new();
@@ -405,8 +370,7 @@ fn a_parentless_store_behind_held_blocks_is_counted_and_starts_a_chain() {
     });
 }
 
-/// One store from `parent` of the block 1 and the block `hash`
-/// behind it, each as wide as the block of record.
+/// Both blocks use the fixture's block width.
 fn forked(hash: i64, parent: Option<i64>) -> KvBlocksStored {
     let wide = |hash: i64| KvBlock {
         block_size: 32,
@@ -419,14 +383,11 @@ fn forked(hash: i64, parent: Option<i64>) -> KvBlocksStored {
     }
 }
 
-/// Blocks the index declines at a size cap are counted for the
-/// worker: on a store from the root, and on the retry from the root
-/// of a store whose parent the worker does not hold.
+/// Size refusals count both at the root and on a retry from the root after a missing parent.
 #[test]
 fn blocks_declined_at_a_size_cap_are_counted_for_the_worker() {
-    // The first chain's second block lengthens the first block's
-    // own run. Each later chain's second block is one more entry of
-    // the table behind that run, which holds 196,608 at the most.
+    // The first chain extends the run. Each later chain's second block needs a table entry.
+    // The table holds at most 196,608 entries.
     const CHAINS: i64 = 196_609;
     let series = Series::new();
     metrics::with_local_recorder(&series.recorder, || {
@@ -451,8 +412,6 @@ fn blocks_declined_at_a_size_cap_are_counted_for_the_worker() {
         let over = batch([Data::Stored(forked(2_000_000, None))]);
         assert_eq!(sink.admit(f.row, 0, facts(2), &over), BatchOutcome::Applied);
         assert_eq!((count(stores), count(blocks)), (Some(1.0), Some(1.0)));
-        // Under a parent the worker does not hold, the retry from
-        // the root is declined the same way.
         let orphan = batch([Data::Stored(forked(2_000_001, Some(99)))]);
         assert_eq!(
             sink.admit(f.row, 0, facts(3), &orphan),
@@ -465,9 +424,7 @@ fn blocks_declined_at_a_size_cap_are_counted_for_the_worker() {
     });
 }
 
-/// A batch that holds a released state names no series. It took its
-/// row's state ahead of its stream's removal and comes behind it: it is
-/// passed over ahead of the row's cursor, which stays unheard.
+/// Skip a late batch before consulting the cursor if removal released the state it captured.
 #[test]
 fn a_batch_that_holds_a_released_state_names_no_series() {
     let series = Series::new();
@@ -486,8 +443,7 @@ fn a_batch_that_holds_a_released_state_names_no_series() {
     });
 }
 
-/// A stream that left names no series: its batch is passed over and
-/// counted nowhere, and a reset it begins then counts under no worker.
+/// With no feed record the adapter skips the batch and attributes the reset to no worker.
 #[test]
 fn a_stream_that_left_names_no_series() {
     let series = Series::new();

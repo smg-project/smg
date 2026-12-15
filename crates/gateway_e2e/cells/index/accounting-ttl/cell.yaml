@@ -1,0 +1,52 @@
+shows: With no cache events the accounting time does not age a sent prompt, so its repeats return to its worker long after that time.
+
+workers:
+  - name: a
+  - name: b
+
+# The index of cache events holds no block, so prefix affinity reads the
+# gateway's record of sent prompts, and nothing ages a placement of it.
+script:
+  # The first ask goes to `a`, the one worker not busy.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - send:
+      as: first
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A small school plans a science fair for the end of the spring term. Each class builds one stand, and the older pupils help the younger ones with theirs. The hall opens at nine, parents come from ten, and the judges walk round after lunch. There are prizes for the best question, the neatest table of results and the boldest model. The caretaker sets out forty tables, ten power points and a long bench by the stage for the plants. The kitchen makes tea and buns for the visitors. Two teachers check that every stand is safe before the doors open. Write the plan for the day hour by hour, and say what the school should do if it rains and the outdoor rocket stand must move inside." }]
+  # Five times the accounting time.
+  - wait: { ms: 1000 }
+  # Now `b` is the one worker not busy.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: repeat
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A small school plans a science fair for the end of the spring term. Each class builds one stand, and the older pupils help the younger ones with theirs. The hall opens at nine, parents come from ten, and the judges walk round after lunch. There are prizes for the best question, the neatest table of results and the boldest model. The caretaker sets out forty tables, ten power points and a long bench by the stage for the plants. The kitchen makes tea and buns for the visitors. Two teachers check that every stand is safe before the doors open. Write the plan for the day hour by hour, and say what the school should do if it rains and the outdoor rocket stand must move inside." }]
+  # A prompt no worker holds goes by load alone.
+  - send:
+      as: other
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A cycling club rides to the coast every summer. The riders meet at the station at seven, check their tyres and brakes, and set off in two groups by speed. They stop for breakfast at a farm cafe, ride along the river to the old mill, and climb the long hill before the sea comes into view. A van carries spare wheels, water and the bags of anyone who tires. The club has thirty riders this year, five of them under sixteen. List what each group must carry, where the groups should meet again, and how the club keeps the young riders safe on the main road." }]
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  # A placement aged out after 200 ms would send the repeats to `b`.
+  - answers: { of: repeat, status: 200, worker: { a: 3 } }
+  - answers: { of: other, status: 200, worker: { b: 3 } }
+  - received: { a: 4, b: 3 }
