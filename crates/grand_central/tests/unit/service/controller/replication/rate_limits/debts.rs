@@ -8,9 +8,9 @@ fn each_copy_of_a_returned_policy_inherits_the_wait_of_the_pointer_it_replaces()
     let leader = Leader::leading();
     let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
     feed.place.seq = 9;
-    feed.baseline(10, [11].into_iter(), &[]);
+    feed.baseline(10, [11].into_iter(), &[], true);
     feed.owe(11, [(11, 13)]);
-    feed.baseline(12, [13, 14].into_iter(), &[]);
+    feed.baseline(12, [13, 14].into_iter(), &[], true);
     feed.place.seq = 14;
     feed.ack(13);
     assert_eq!(feed.owed, vec![(12, 14)]);
@@ -134,7 +134,48 @@ fn a_removal_sent_without_its_document_lands_with_the_policy_that_carries_it() {
         removal - 1,
         "the standby still runs the limits"
     );
-    batch(feed.look(leader.at));
+    let replacement = batch(feed.look(leader.at));
+    assert!(matches!(
+        &replacement.events[0].event,
+        Some(Sent::Generation(told)) if told.document.is_some()
+    ));
     feed.ack(removal + 1);
     assert_eq!(feed.said.load(Ordering::Relaxed), removal + 1);
+}
+
+/// With no limits left, a hand-off waits for the latest policy only where the standby may run removed ones.
+#[test]
+fn a_removal_sent_with_its_document_lands_at_its_own_place() {
+    // Whether replay sends the removal with its document (none: a redial at the removal),
+    // and whether its acknowledgement lands it.
+    type Reached = (&'static str, Option<bool>, bool);
+    let cases: [Reached; 3] = [
+        ("with its document", Some(true), true),
+        ("without its document", Some(false), false),
+        ("a redial", None, false),
+    ];
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let documents = Arc::clone(source.documents.as_ref().expect("the door"));
+    let before = leader.log.head();
+    documents
+        .apply(PLAIN.into(), Format::Yaml)
+        .expect("the limits removed");
+    let removal = leader.log.head();
+    documents
+        .apply(PLAIN.replace("random", "round-robin").into(), Format::Yaml)
+        .expect("another policy with no limit");
+    assert_eq!(leader.log.spending_through(), Some(removal.seq + 1));
+    for (how, sent, lands) in cases {
+        let place = if sent.is_some() { before } else { removal };
+        // A replayed row joins without copies: the join's own debt would hide the row's.
+        let mut feed = follows_from(&source, &leader, place, sent.is_none());
+        if let Some(document) = sent {
+            feed.baseline(removal.seq, std::iter::empty(), &[], document);
+        }
+        feed.place = removal;
+        feed.ack(removal.seq);
+        let said = feed.said.load(Ordering::Relaxed);
+        assert_eq!(said == removal.seq, lands, "{how}: {said}");
+    }
 }

@@ -1234,15 +1234,23 @@ impl Feed {
             self.restore = Restore::Word(Why::Uncovered);
             self.vouched = false;
         }
-        self.baseline(1, copies, installed);
+        self.baseline(1, copies, installed, false);
         self.ack(behind);
     }
 
-    /// A handoff waits for each missing copy or the latest policy since the limits left.
-    /// Reconnects keep each installed prefix and worker writes never extend the wait.
-    fn baseline(&mut self, from: u64, copies: impl Iterator<Item = u64>, installed: &[u64]) {
+    /// A handoff waits for each missing copy. With no limits left, it waits for the latest
+    /// policy only where the standby may still run removed ones: `held` is false for a policy
+    /// sent without its document and for a reconnect. Reconnects keep each installed prefix
+    /// and worker writes never extend the wait.
+    fn baseline(
+        &mut self,
+        from: u64,
+        copies: impl Iterator<Item = u64>,
+        installed: &[u64],
+        held: bool,
+    ) {
         let mut copies = copies.peekable();
-        let boundary = if copies.peek().is_none() {
+        let boundary = if copies.peek().is_none() && !held {
             self.source.log.spending_through().filter(|&at| at > from)
         } else {
             None
@@ -1718,7 +1726,9 @@ impl Feed {
             }
             for (event, seq) in events.iter().zip(first.seq..) {
                 match &event.event {
-                    Some(Sent::Generation(_)) => self.baseline(seq, set.positions(), &[]),
+                    Some(Sent::Generation(told)) => {
+                        self.baseline(seq, set.positions(), &[], told.document.is_some());
+                    }
                     Some(Sent::RateLimits(copy)) if copy.replacement_seq != 0 => {
                         self.owe(seq, [(seq, copy.replacement_seq)]);
                     }
