@@ -341,6 +341,11 @@ async fn saturation_is_judged_by_the_binding_even_when_the_pool_has_unflagged_wo
             }}});
             spec["bindings"][0]["admission"] = json!("batch");
         } else {
+            // The flags' spec judges its workers by the load limits it writes,
+            // over a worker's own flag. This case reads the flag, so the
+            // binding names no load limit.
+            spec["admissions"] = json!({});
+            spec["bindings"][0]["admission"] = json!(null);
             let gold = registry.get_by_url(&first).expect("gold worker");
             assert!(registry.set_worker_overloaded(&gold, true));
         }

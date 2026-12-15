@@ -1,0 +1,30 @@
+shows: A send stops counting after the profile's limit, so the next request returns to the worker that took it.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 6 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      report_read: { worker: b, waiting: 6 }
+  # Costs 0 and 4 against b's 6: both go to `a`, which then costs 8.
+  - send: { as: before, count: 2 }
+  - wait: { ms: 1500 }
+  # Both sends are over a second old: `a` costs 0 again.
+  - send: { as: after }
+
+expect:
+  - answers:
+      of: before
+      status: 200
+      worker: { a: 2 }
+  # Still counted, the two sends would cost 8 and send this to `b`.
+  - answers:
+      of: after
+      status: 200
+      worker: { a: 1 }
+  - received: { a: 3, b: 0 }

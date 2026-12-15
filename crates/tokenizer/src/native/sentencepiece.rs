@@ -144,13 +144,17 @@ impl CharSymbols {
     /// Reads one vocabulary token: the pairs of bytes it holds adjacent, and
     /// the character it stands for when it is one.
     fn read_token(&mut self, token: &str, id: u32) -> Result<(), Declined> {
-        if token.contains("<0x") && !is_byte_token(token) {
+        // A token that holds `<0x` holds the pair `<0`: only such a token is
+        // searched for a byte token's spelling.
+        let mut spells = false;
+        for pair in token.as_bytes().array_windows() {
+            self.bridge[pair_entry(*pair)] = true;
+            spells |= *pair == *b"<0";
+        }
+        if spells && token.contains("<0x") && !is_byte_token(token) {
             return Err(Declined::from(format!(
                 "the token {token:?} spells a byte token inside it"
             )));
-        }
-        for pair in token.as_bytes().array_windows() {
-            self.bridge[pair_entry(*pair)] = true;
         }
         let mut chars = token.chars();
         if let (Some(c), None) = (chars.next(), chars.next()) {

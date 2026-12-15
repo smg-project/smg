@@ -427,41 +427,41 @@ impl TestFeed {
         joined: &[&str],
     ) {
         let now = Instant::now();
-        let starting = |url: &str| {
-            let idle = WorkerLoadResponse {
-                dp_rank_count: 1,
-                loads: vec![SchedulerLoadSnapshot {
-                    num_resident_tokens: Some(0),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            let sample = Reading::new(Arc::new(idle), now, SampleState::Starting);
-            (url.to_owned(), sample)
-        };
-        let mut snapshot = Arc::into_inner(LoadSnapshot::from_loads_for_test(
-            loads
-                .iter()
-                .map(|(url, load)| (url.clone(), load.clone()))
-                .collect(),
-        ))
-        .expect("a snapshot nobody else holds");
         let publication = next_publication();
-        for (url, sample) in joined
+        let idle = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                num_resident_tokens: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let reported = loads.iter().map(|(url, load)| {
+            let at = load.sampled_at.unwrap_or(now);
+            let sample = Reading::new(Arc::new(load.clone()), at, SampleState::Live);
+            (url.as_str(), sample)
+        });
+        let starting = joined
             .iter()
             .filter(|url| !loads.contains_key(**url))
-            .map(|url| starting(url))
-        {
-            let entry = LoadEntry {
-                source: LoadSnapshot::no_source(),
-                publication,
-                sample: Some(sample),
-            };
-            snapshot
-                .entries
-                .insert(Arc::<str>::from(url.as_str()), entry);
-        }
-        self.0.send_replace(Arc::new(snapshot));
+            .map(|url| {
+                (
+                    *url,
+                    Reading::new(Arc::clone(&idle), now, SampleState::Starting),
+                )
+            });
+        let entries = reported
+            .chain(starting)
+            .map(|(url, sample)| {
+                let entry = LoadEntry {
+                    source: LoadSnapshot::no_source(),
+                    publication,
+                    sample: Some(sample),
+                };
+                (Arc::<str>::from(url), entry)
+            })
+            .collect();
+        self.0.send_replace(Arc::new(LoadSnapshot { entries }));
     }
 
     /// Publish `loads` while reconciling each worker's `local_at_sample`

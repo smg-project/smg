@@ -208,6 +208,11 @@ impl PoolMembers {
         let Some(admitted) = engine.admitted() else {
             return (None, false);
         };
+        // An empty list is lent with a cell of its request's own: each
+        // request would enter it again and leave its load limits behind.
+        if self.workers.is_empty() {
+            return (None, false);
+        }
         let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
             return (None, false);
         };

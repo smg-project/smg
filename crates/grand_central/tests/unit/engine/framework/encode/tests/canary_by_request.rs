@@ -1,10 +1,5 @@
-//! The cases of an encode request under a document whose `epd` bindings ask
-//! a fact of the request and name a canary. Each binding's canary takes its
-//! own requests alone: the pass and the pair's decision ask the canary of
-//! the binding the request takes. A decode decided again follows its pair,
-//! and reads the canary of the binding its own call's request finds. What
-//! the engine says a decision of the model reads holds each canary's
-//! profiles.
+//! Only the matching `epd` binding's canary can take a request. Model-wide encode reads
+//! include each possible binding's canary needs and whether a stage may refuse by late report.
 
 use super::{
     by_request::{place_of, RefusesFirstDecode},
@@ -15,19 +10,12 @@ use super::{
 use crate::engine::framework::FollowsBy;
 use crate::stages::StageRegistry;
 
-/// The requests a canary of these cases decides: the ones that carry the
-/// header `x-canary`, or every request of its binding.
 const BY_HEADER: &str = r#""header":{"name":"x-canary"}"#;
 const EVERY: &str = r#""percent":100"#;
 
-/// The document of [`engine`] with its binding stated twice, and a copy of
-/// each of its profiles for a canary to name: `next-encode`, with
-/// [`RefusesFirst`], `next-prefill`, and `next-decode`, with
-/// [`RefusesFirstDecode`]. One binding takes a prompt of 4,096 token ids or
-/// more and names the canary `long`. The other takes every other request
-/// and names the canary `rest`. Each is a canary's fields, or nothing for a
-/// binding that names none. `long_first` says which stands first: the first
-/// binding asks its sizes, and the second takes what the first leaves.
+/// `long` applies at 4,096 prompt tokens or more, `rest` below that. An empty string
+/// omits that binding's canary. Only the first binding tests size, so reversing the
+/// order must also reverse the bounds.
 fn canaried(long: &str, rest: &str, long_first: bool) -> PolicySpec {
     let mut stated = document();
     for (name, own, refuses) in [
@@ -68,8 +56,6 @@ fn canaried(long: &str, rest: &str, long_first: bool) -> PolicySpec {
     stated
 }
 
-/// The engine of `spec` in a host that hands a later decode its pair's
-/// first decision, over a catalog that holds the two filters.
 fn built(spec: &PolicySpec) -> Engine {
     let mut catalog = StageRegistry::builtin().following_first_decisions();
     let added = catalog.filter("refuses-first", || Box::new(RefusesFirst));
@@ -80,9 +66,7 @@ fn built(spec: &PolicySpec) -> Engine {
         .expect("the document validates")
 }
 
-/// A bed of two encoders of one class and two decodes of one pair class.
-/// The first of each holds no request and the second three: a side's own
-/// profile takes the first, and a copy that refuses the first the second.
+/// On either side the base profile picks row 0 and the copy that refuses it picks row 1.
 fn two_of_each() -> Bed {
     let mut bed = Bed::new();
     bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 3)];
@@ -91,9 +75,7 @@ fn two_of_each() -> Bed {
     bed
 }
 
-/// What a pick shows: whether its pair says that a canary took it, the
-/// place of the profile that ran its prefill side, the row of its decode
-/// and the row of its one item's encoder.
+/// Canary choice, prefill profile index, decode position and the single item's encoder position.
 fn shown(decision: &Decision, placed: &EncodePlaced) -> (bool, u16, u32, u32) {
     let pick = decision.pick().expect("a pair");
     let pair = pick.targets.first().and_then(|target| target.pair);
@@ -110,25 +92,14 @@ fn shown(decision: &Decision, placed: &EncodePlaced) -> (bool, u16, u32, u32) {
     )
 }
 
-/// An encode request is asked the canary of the binding it takes, and no
-/// other binding's. Here long prompts fall to a canary by a header that
-/// names a profile for the encode side, which takes the second encoder
-/// where the bindings' own takes the first. A long prompt that carries the
-/// header is the canary's: its pair says so, and its item goes to the
-/// second encoder. A long prompt that does not is the binding's own. Every
-/// other request is its own binding's: where that binding names no canary,
-/// the header takes none of them. Where it names a canary that takes every
-/// request of its own and names a prefill profile, each of them runs that
-/// prefill profile and the binding's own encode profile, and no long
-/// prompt runs it. The two bindings stand in either order.
+/// A canary that replaces only prefill leaves item placement to its binding's encode profile.
 #[test]
 fn an_encode_request_is_asked_the_canary_of_the_binding_it_takes() {
     let encodes = format!(r#""profile":{{"encode":"next-encode"}},{BY_HEADER}"#);
     let prefills = format!(r#""profile":{{"prefill":"next-prefill"}},{EVERY}"#);
     let bed = two_of_each();
     let (facts, pool) = bed.asked();
-    // A prompt's size and whether it carries the header, then whether a
-    // canary took its pair, its prefill profile and its encoder's row.
+    // (prompt tokens, header present) → (canary took the pair, prefill profile, encoder row).
     let beside_none = [
         ((4096, true), (true, "prefill", 1)),
         ((4096, false), (false, "prefill", 0)),
@@ -162,16 +133,7 @@ fn an_encode_request_is_asked_the_canary_of_the_binding_it_takes() {
     }
 }
 
-/// A caller that holds the pair of an encode request hands what the pair
-/// says, and the decode decided again asks no canary. Here long prompts
-/// fall to a canary that takes every pair of its binding and names a decode
-/// profile, which takes the second decode where the bindings' own takes the
-/// first. The binding of every other request names no canary. A pair the
-/// canary took runs the canary's decode profile where its later call
-/// states a long prompt too, and the other binding's own where that call
-/// states another size: that binding names no canary. A pair the canary
-/// left runs the bindings' own decode profile, whatever size its later
-/// call states.
+/// A caller holding the pair passes its canary choice. The decode does not ask the canary again.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_held_encode_requests_later_decode_follows_its_pair_under_each_binding() {
@@ -198,8 +160,7 @@ fn a_held_encode_requests_later_decode_follows_its_pair_under_each_binding() {
                 let called =
                     engine.decode_again(&sized(again), &pool, bed.pools(), held, &cx, &mut scratch);
                 let pick = called.pick().expect("a decode");
-                // The binding the later call's request finds names the
-                // canary, or none.
+                // The later request selects the binding. Here only the long binding has a canary.
                 let canarys = under && again == 4096;
                 let profile = if canarys { "next-decode" } else { "decode" };
                 let at = place_of(&spec, profile);
@@ -213,14 +174,7 @@ fn a_held_encode_requests_later_decode_follows_its_pair_under_each_binding() {
     }
 }
 
-/// The engine's two entries hold no pair. They find their binding by the
-/// call's own request and ask that binding's canary again, for the pair of
-/// an encode request as for any pair. Here long prompts fall to a canary
-/// that takes every pair of its binding, and every other request to a
-/// canary by a header that no call here carries. A call that states a long
-/// prompt is the first canary's, by the first decision's seed or by its own
-/// key. A call that states another size asks the other canary and is that
-/// binding's own. A call with no key and no seed is its binding's own.
+/// Without a held pair, a keyless decode needs the first decision's seed even for a 100% share.
 #[test]
 fn a_call_that_holds_no_pair_asks_the_canary_of_the_epd_binding_its_request_finds() {
     let every = format!(r#""profile":{{"decode":"next-decode"}},{EVERY}"#);
@@ -280,14 +234,6 @@ fn a_call_that_holds_no_pair_asks_the_canary_of_the_epd_binding_its_request_find
     }
 }
 
-/// What the engine says an encode decision of the model reads holds the
-/// encode profile of each binding's canary, whichever of the model's `epd`
-/// bindings names it: that profile's needs, in the decision's reads and in
-/// what a host feeds the model's encoders, and its word of a stage that may
-/// refuse by a late report. Here a canary's encode profile holds a stage of
-/// the host's own that reads the request's text. No one binding is the
-/// model's: the answer is the union over the bindings its requests can
-/// take, each with its canary.
 #[test]
 fn a_models_encode_reads_hold_what_each_epd_bindings_canary_reads() {
     let encodes = format!(r#""profile":{{"encode":"next-encode"}},{EVERY}"#);

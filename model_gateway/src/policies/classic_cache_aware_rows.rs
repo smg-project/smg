@@ -1,45 +1,21 @@
-//! The recorder of the gateway's cache-aware policy in single placement:
-//! each row is the policy's configuration, the matcher its requests reach
-//! (the tree of text, the tree of token ids, or the index of the blocks the
-//! workers report), a pool of workers, what the router holds of each one
-//! (the requests in flight, its state and its load report), a list of steps
-//! and the worker the gateway's single-worker placement answered at each
-//! request. The Grand Central crate replays the rows through its own
-//! decision (`crates/grand_central/tests/classic_rows.rs`).
+//! Record cache-aware single-worker placements for Grand Central replay
+//! (`crates/grand_central/tests/classic_rows.rs`). Each run uses a fresh pool and policy.
+//! Sequence rows must agree across 20 runs. Drawn rows must place every request.
 //!
-//! A prompt is a list of runs of token ids, `[first, count]` each: the ids
-//! `first`, `first + 1` and so on. Under the text matcher a prompt is
-//! carried as text, each id spelled as four hex digits. Every prompt and
-//! every shared prefix of the rows is whole blocks: sixteen token ids, or
-//! sixteen characters of a text.
+//! Tree matchers add the prompt to its worker on placement. Only worker reports (`Stored` and
+//! `Removed`) change the event index. Every `Events` pick requires a stored block because
+//! the policy uses the token tree when the index is empty.
 //!
-//! A request's answer is the worker it was placed on, by its place in the
-//! row's list. A request that is placed nowhere is recorded as a number past
-//! the last worker: the count of the workers when the gateway sheds it as an
-//! overload shed, the count plus one when it finds no worker to use.
+//! Prompts and shared prefixes span whole blocks of 16 token IDs or 16 text characters.
+//! Text uses four hex digits per ID.
 //!
-//! This file is an ignored test of the gateway crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the Grand Central crate replays are in
-//! `crates/grand_central/tests/classic/sheets`; to record this one again:
+//! Set `CLASSIC_ROWS_COMMIT` to the checkout being recorded. Replay sheets live in
+//! `crates/grand_central/tests/classic/sheets`.
 //!
 //! ```text
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
 //!   cargo test -p smg --lib policies::classic_cache_aware_rows -- --ignored --nocapture
 //! ```
-//!
-//! A sequence row is recorded twenty times from a fresh pool and a fresh
-//! policy and must come out the same each time; a drawn row records how
-//! often each worker took the row's last request over its draws, each draw
-//! from a fresh pool and a fresh policy, and every request of a draw is
-//! placed.
-//!
-//! The tree matchers write at every request: the worker a request was
-//! placed on holds its prompt from then on. The index is written by the
-//! row's `stored` and `removed` steps alone, as the workers' own reports
-//! write it. A row under the index stores a block before its first request:
-//! over an empty index the policy reads its tree of token ids.
 
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, thread, time::Duration};
 
@@ -67,23 +43,17 @@ use crate::{
 
 const MODEL: &str = "m";
 
-/// What a request's prompt is matched by.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Matcher {
-    /// The tree of text: the request carries its prompt as text.
     Text,
-    /// The tree of token ids: the request carries token ids and no worker
-    /// reports its blocks.
+    /// Token tree without worker block reports.
     Tokens,
-    /// The index of the blocks the workers report.
     Events,
 }
 
-/// The policy's configuration, each field in the spelling of the gateway's
-/// configuration file. A row writes a selection temperature, an overlap
-/// decay, an accounting time and the uncached credit only where it sets
-/// one, and the policy's default stands elsewhere: zero, and no credit.
+/// Use gateway configuration names. Omitted temperature, decay and accounting time
+/// default to zero. Uncached credit defaults to off.
 #[derive(Clone, Copy, Serialize)]
 struct Config {
     cache_threshold: f32,
@@ -102,7 +72,6 @@ struct Config {
     balance_uncached_credit: Option<bool>,
 }
 
-/// What the router holds of a worker besides its requests and its report.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
@@ -110,13 +79,11 @@ enum State {
     Free,
     /// Ready and over its overload thresholds.
     Over,
-    /// Not ready.
     Down,
 }
 
-/// What a worker's report says: running and waiting requests, the resident
-/// context tokens when the worker counts them, the token-work of its queue,
-/// the tokens per second it drains (`0`: unknown) and its KV-cache usage.
+/// `resident_tokens` counts context when reported. `waiting_tokens` counts uncached queue
+/// work. Throughput is in tokens per second, with zero for unknown.
 #[derive(Clone, Copy, Serialize)]
 struct Report {
     running: u32,
@@ -127,8 +94,6 @@ struct Report {
     kv_usage_permille: u16,
 }
 
-/// One worker of a row: the requests the router holds on it, its state and
-/// its report, if the policy has one.
 #[derive(Clone, Copy, Serialize)]
 struct WorkerState {
     in_flight: u32,
@@ -142,23 +107,19 @@ type Prompt = Vec<[u32; 2]>;
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: its prompt and the workers an earlier attempt of it
-    /// already tried. The picked worker then holds one more request.
+    /// `tried` lists workers tried for this request. Placement adds one in-flight request.
     Pick { prompt: Prompt, tried: Vec<usize> },
-    /// The request of an earlier `Pick` ends, named by its number among the
-    /// row's picks: its worker holds one fewer and the policy is told.
+    /// Index of an earlier successful `Pick` among all picks. Decrement load and notify the policy.
     Complete(usize),
     /// The requests the router holds on each worker, from here on.
     Loads(Vec<u32>),
     /// Each worker's state, from here on.
     States(Vec<State>),
-    /// A new report of every worker (`None`: no report of it), sampled
-    /// after the picks before it.
+    /// One sample per worker after preceding dispatches. `None` means no report for that worker.
     Reports(Vec<Option<Report>>),
     /// A worker reports that it stored the blocks of a prompt.
     Stored { worker: usize, prompt: Prompt },
-    /// A worker reports that it removed the blocks of a prompt past the
-    /// first `kept_blocks`.
+    /// A worker reports removing the prompt's blocks after the first `kept_blocks`.
     Removed {
         worker: usize,
         prompt: Prompt,
@@ -173,8 +134,7 @@ enum Step {
 enum Outcome {
     /// The answer to each `Pick` step, in order.
     Sequence(Vec<usize>),
-    /// How often each worker took the row's last request over `draws` runs
-    /// of the row.
+    /// Count only the last request of each draw, by worker.
     Counts { draws: u32, counts: Vec<u32> },
 }
 
@@ -199,7 +159,6 @@ fn url(i: usize) -> String {
     format!("http://w{i}:8000")
 }
 
-/// The token ids of a prompt.
 fn ids(prompt: &[[u32; 2]]) -> Vec<u32> {
     prompt
         .iter()
@@ -207,14 +166,11 @@ fn ids(prompt: &[[u32; 2]]) -> Vec<u32> {
         .collect()
 }
 
-/// A prompt as the text matcher's requests carry it: each id spelled as
-/// four hex digits.
 fn text(ids: &[u32]) -> String {
     ids.iter().map(|id| format!("{id:04x}")).collect()
 }
 
-/// The whole blocks of a prompt as a worker reports them: each block's
-/// content hash, named by the hash of the prefix that ends at it.
+/// Each whole block's content hash is keyed by the prefix hash through that block.
 fn blocks(ids: &[u32], block_size: usize) -> Vec<StoredBlock> {
     let contents: Vec<ContentHash> = ids
         .chunks_exact(block_size)
@@ -254,9 +210,7 @@ fn loads_of(reports: impl Iterator<Item = Option<Report>>) -> HashMap<String, Wo
         .collect()
 }
 
-/// The policy's configuration as the gateway's own configuration file
-/// spells it: the row's fields, no eviction sweep and room for every prompt
-/// of a row in the trees.
+/// Disable eviction sweeps and leave room for every prompt in a row.
 fn config_of(config: &Config) -> PolicyConfig {
     let mut text = serde_json::to_value(config).expect("the row's configuration");
     let fields = text.as_object_mut().expect("an object of fields");
@@ -266,15 +220,12 @@ fn config_of(config: &Config) -> PolicyConfig {
     serde_json::from_value(text).expect("the policy's configuration")
 }
 
-/// The index of a row under the index matcher, with the blocks it holds of
-/// each worker, by the index's own numbers.
+/// `held` pairs each worker's index ID with its blocks.
 struct Index {
     indexer: Arc<KvIndex>,
     held: Vec<(u32, WorkerBlocks)>,
 }
 
-/// A fresh registry of ready workers under a fresh policy, in the row's
-/// starting state.
 struct Bed {
     registry: WorkerRegistry,
     policies: PolicyRegistry,
@@ -283,7 +234,6 @@ struct Bed {
     matcher: Matcher,
     block_size: usize,
     index: Option<Index>,
-    /// The worker of each request so far.
     picked: Vec<usize>,
 }
 
@@ -358,9 +308,8 @@ impl Bed {
         }
     }
 
-    /// One request through the gateway's single-worker placement: the
-    /// worker's place, or a number past the last worker for a request that
-    /// is placed nowhere. The picked worker holds one more request.
+    /// Return the worker's index in the row, the worker count for an overload shed,
+    /// or the count plus one for any other placement failure.
     fn pick(&mut self, prompt: &[[u32; 2]], tried: &[usize]) -> usize {
         if let Some(index) = &self.index {
             assert!(
@@ -420,9 +369,6 @@ impl Bed {
         place
     }
 
-    /// The request of pick `n` ends: its worker holds one fewer, and the
-    /// policy that placed it is told. A row ends no request that was
-    /// placed nowhere.
     fn complete(&self, n: usize) {
         let worker = self
             .workers
@@ -455,7 +401,6 @@ impl Bed {
         index.indexer.apply_removed(*id, &hashes, held);
     }
 
-    /// One step; a request answers where it was placed.
     fn step(&mut self, step: &Step) -> Option<usize> {
         match step {
             Step::Pick { prompt, tried } => return Some(self.pick(prompt, tried)),
@@ -463,7 +408,6 @@ impl Bed {
             Step::Loads(loads) => self.loads(loads),
             Step::States(states) => self.states(states),
             Step::Reports(reports) => {
-                // A report is sampled after the dispatches before it.
                 thread::sleep(Duration::from_millis(2));
                 self.feed.publish(&loads_of(reports.iter().copied()));
             }
@@ -544,9 +488,7 @@ fn drawn_row(
     }
 }
 
-/// The configuration of most rows: a match over half the prompt is a hit,
-/// the count gate at a relative 1.1 and an absolute 32, blocks of sixteen,
-/// both KV gates off.
+/// A tree hit requires more than half the prompt. Both KV gates are off.
 const PLAIN: Config = Config {
     cache_threshold: 0.5,
     balance_abs_threshold: 32,
@@ -560,9 +502,7 @@ const PLAIN: Config = Config {
     balance_uncached_credit: None,
 };
 
-/// The gateway's command line defaults where the policy's own differ: a
-/// match over three tenths of the prompt is a hit, and the count gate
-/// stands at a relative 1.5 and an absolute 64.
+/// Command-line defaults differ from the policy's own. A tree match over 30% is a hit.
 const COMMAND_LINE: Config = Config {
     cache_threshold: 0.3,
     balance_abs_threshold: 64,
@@ -577,7 +517,6 @@ const UNDER_THE_FLOOR: Config = Config {
     ..PLAIN
 };
 
-/// Free workers with no report, by their requests in flight.
 fn free(in_flight: &[u32]) -> Vec<WorkerState> {
     in_flight
         .iter()
@@ -589,7 +528,6 @@ fn free(in_flight: &[u32]) -> Vec<WorkerState> {
         .collect()
 }
 
-/// A report of an idle queue at `kv_usage_permille` of KV-cache usage.
 fn usage(kv_usage_permille: u16) -> Report {
     Report {
         running: 0,
@@ -601,8 +539,7 @@ fn usage(kv_usage_permille: u16) -> Report {
     }
 }
 
-/// Free workers that report, by their requests in flight and their KV-cache
-/// usage.
+/// Pairs of in-flight count and KV usage in thousandths for free workers.
 fn reporting(workers: &[(u32, u16)]) -> Vec<WorkerState> {
     workers
         .iter()
@@ -643,29 +580,22 @@ fn removed(worker: usize, prompt: &[[u32; 2]], kept_blocks: usize) -> Step {
     }
 }
 
-/// A prompt of four blocks.
 const WHOLE: [[u32; 2]; 1] = [[1000, 64]];
-/// Its first block, its first two and its first three alone.
 const FIRST: [[u32; 2]; 1] = [[1000, 16]];
 const HALF: [[u32; 2]; 1] = [[1000, 32]];
 const MOST: [[u32; 2]; 1] = [[1000, 48]];
-/// Prompts of four blocks that share its first three and its first two.
 const THREE: [[u32; 2]; 2] = [[1000, 48], [5000, 16]];
 const TWO: [[u32; 2]; 2] = [[1000, 32], [6000, 32]];
-/// A prompt of 256 blocks, four times the load scorer's mean prefill, and
-/// its first half alone.
+/// Four times the load scorer's mean prefill of 1,024 tokens.
 const LONG: [[u32; 2]; 1] = [[1000, 4096]];
 const LONG_HEAD: [[u32; 2]; 1] = [[1000, 2048]];
-/// Prompts of 32, 128 and 192 blocks that share nothing with it.
 const OTHER_SHORT: [[u32; 2]; 1] = [[9000, 512]];
 const OTHER_HALF: [[u32; 2]; 1] = [[9000, 2048]];
 const OTHER_MOST: [[u32; 2]; 1] = [[9000, 3072]];
-/// Prompts that share nothing with it.
 const OTHER: [[u32; 2]; 1] = [[9000, 64]];
 const ANOTHER: [[u32; 2]; 1] = [[8000, 64]];
 const ASIDE: [[u32; 2]; 1] = [[7000, 16]];
-/// The same as text: four ids are one block of sixteen characters, and no
-/// two runs start with the same character.
+/// Four IDs fill a text block. Distinct run starts differ in their first character.
 const TEXT_WHOLE: [[u32; 2]; 1] = [[100, 16]];
 const TEXT_THREE: [[u32; 2]; 2] = [[100, 12], [9000, 4]];
 const TEXT_TWO: [[u32; 2]; 2] = [[100, 8], [9000, 8]];
@@ -673,7 +603,6 @@ const TEXT_TWO: [[u32; 2]; 2] = [[100, 8], [9000, 8]];
 fn rows() -> Vec<Row> {
     use Matcher::{Events, Text, Tokens};
     use State::{Down, Free, Over};
-    // The KV gates, each alone: the usage spread, then the usage ceiling.
     let spread = Config {
         balance_token_usage_threshold: 0.3,
         ..PLAIN
@@ -682,12 +611,8 @@ fn rows() -> Vec<Row> {
         overload_token_usage_threshold: 0.8,
         ..PLAIN
     };
-    // A holder at 900 of 1,000 beside two workers at 100.
     let hot = vec![Some(usage(900)), Some(usage(100)), Some(usage(100))];
     let mut rows = vec![
-        // The tree of token ids. The worker a request was placed on holds its
-        // prompt: a later prompt that shares more than half of itself with it
-        // goes there, over an idle worker.
         sequence_row(
             "tokens-a-holder-keeps-its-prefix-over-an-idle-worker",
             Tokens,
@@ -695,9 +620,8 @@ fn rows() -> Vec<Row> {
             free(&[2, 0, 2]),
             vec![pick(&WHOLE), Step::Loads(vec![1, 3, 0]), pick(&THREE)],
         ),
-        // A holder over the count gate spills to the fewest in flight under it.
-        // The spill's worker holds the prompt too, and the two holders then go
-        // by their loads.
+        // The spill goes to the fewest in flight under the gate. Load then breaks the
+        // tie between the two holders.
         sequence_row(
             "tokens-a-holder-over-the-count-gate-spills-and-the-prefix-gains-a-holder",
             Tokens,
@@ -712,7 +636,6 @@ fn rows() -> Vec<Row> {
                 pick(&WHOLE),
             ],
         ),
-        // Half of the prompt is not more than half: a miss.
         sequence_row(
             "tokens-a-match-at-the-threshold-is-a-miss",
             Tokens,
@@ -720,8 +643,6 @@ fn rows() -> Vec<Row> {
             free(&[2, 0, 2]),
             vec![pick(&WHOLE), Step::Loads(vec![0, 3, 1]), pick(&TWO)],
         ),
-        // At the command line's defaults a match over three tenths is a
-        // hit: the same half keeps its holder.
         sequence_row(
             "tokens-at-the-command-lines-defaults-a-match-of-half-is-a-hit",
             Tokens,
@@ -729,8 +650,6 @@ fn rows() -> Vec<Row> {
             free(&[2, 0, 2]),
             vec![pick(&WHOLE), Step::Loads(vec![0, 3, 1]), pick(&TWO)],
         ),
-        // A miss goes to the fewest in flight, and a request that ends frees
-        // its worker for the next one.
         sequence_row(
             "tokens-a-completion-frees-its-worker-for-the-next-miss",
             Tokens,
@@ -743,9 +662,8 @@ fn rows() -> Vec<Row> {
                 pick(&ANOTHER),
             ],
         ),
-        // The tree names the holders of the deepest match alone. With that
-        // holder tried, the request is a miss, though another worker holds
-        // three blocks of its four.
+        // The tree returns only the deepest matches. Once the deepest holder has been
+        // tried, a three-block match on another worker cannot prevent this miss.
         sequence_row(
             "tokens-the-deepest-holder-tried-is-a-miss-beside-a-shallower-holder",
             Tokens,
@@ -759,8 +677,6 @@ fn rows() -> Vec<Row> {
                 retry(&WHOLE, &[0]),
             ],
         ),
-        // A holder that is not ready is passed by, and holds again when it is
-        // back, beside the worker that took its request meanwhile.
         sequence_row(
             "tokens-a-holder-that-is-not-ready-is-a-miss-and-holds-again-when-it-is-back",
             Tokens,
@@ -789,9 +705,7 @@ fn rows() -> Vec<Row> {
             ],
         ),
     ];
-    // Under KV pressure affinity is dropped for the whole pool: the holder,
-    // the hottest worker, yields to the lowest expected wait. With both
-    // gates off the same holder keeps its prompt.
+    // Either KV gate can drop affinity pool-wide in favor of lowest expected wait.
     for (name, config) in [
         (
             "tokens-under-the-kv-spread-gate-a-hot-holder-yields-to-the-expected-wait",
@@ -823,9 +737,6 @@ fn rows() -> Vec<Row> {
         vec![pick(&OTHER)],
     ));
 
-    // The index of the blocks the workers report. Every worker holds its
-    // own depth: the deepest holder takes the request, and equal holders go
-    // by their loads.
     rows.push(sequence_row(
         "events-the-deepest-holder-keeps-the-request-and-equal-holders-go-by-load",
         Events,
@@ -865,9 +776,8 @@ fn rows() -> Vec<Row> {
         free(&[2, 1, 0]),
         vec![stored(0, &WHOLE), pick(&OTHER)],
     ));
-    // Where the two readings part: with the deepest holder tried or over
-    // its thresholds, the index names the next holder, and it takes the
-    // request over an idle worker.
+    // The event index can still prefer a shallower holder to an idle worker when
+    // the deepest holder was tried or is overloaded.
     rows.push(sequence_row(
         "events-the-deepest-holder-tried-a-shallower-holder-takes-the-request",
         Events,
@@ -887,10 +797,7 @@ fn rows() -> Vec<Row> {
             pick(&WHOLE),
         ],
     ));
-    // A removed block shortens what its worker holds: a worker that held
-    // less then holds more and takes the request. The last removed block
-    // ends a hold. A third worker's block of another prompt keeps the index
-    // from standing empty.
+    // `ASIDE` keeps the index nonempty after the last matching block is removed.
     rows.push(sequence_row(
         "events-a-removed-block-shortens-the-hold-and-the-last-one-ends-it",
         Events,
@@ -909,9 +816,8 @@ fn rows() -> Vec<Row> {
             pick(&WHOLE),
         ],
     ));
-    // At the command line's defaults the count gate takes a factor of 1.5.
-    // A holder over the mean by more than the margin keeps its prefix while
-    // the factor allows it, and spills past the factor.
+    // In both cases the holder exceeds the effective absolute margin above the mean.
+    // Only the second exceeds 1.5 times the mean and spills.
     for (name, in_flight) in [
         (
             "events-at-the-command-lines-defaults-a-holder-under-the-factor-keeps-its-prefix",
@@ -930,8 +836,6 @@ fn rows() -> Vec<Row> {
             vec![stored(0, &WHOLE), pick(&WHOLE)],
         ));
     }
-    // A margin set under the floor decides: it spills a holder the floor
-    // would keep.
     rows.push(sequence_row(
         "events-a-margin-under-the-floor-spills-a-holder-the-floor-would-keep",
         Events,
@@ -957,8 +861,7 @@ fn rows() -> Vec<Row> {
             vec![stored(0, &WHOLE), pick(&WHOLE)],
         ));
     }
-    // Equal holders at equal loads are drawn, and an idle worker that holds
-    // nothing is never picked.
+    // Only tied holders enter this draw, even beside an idle nonholder.
     rows.push(drawn_row(
         "events-equal-holders-at-equal-loads-are-drawn",
         Events,
@@ -966,11 +869,8 @@ fn rows() -> Vec<Row> {
         free(&[2, 2, 0]),
         vec![stored(0, &WHOLE), stored(1, &WHOLE), pick(&WHOLE)],
     ));
-    // Under a selection temperature the policy draws which holders keep
-    // the request: a holder weighs by its depth among the holders, the
-    // holder drawn names its depth, and the loads settle among the holders
-    // of that depth. A worker that holds nothing is never drawn. The rows
-    // stand at the command line's defaults, at 0.05 and at 0.3.
+    // Temperature weights each holder by relative depth. The draw selects a depth,
+    // then load decides among holders at that depth. Nonholders do not enter the draw.
     let at = |selection_temperature| Config {
         selection_temperature: Some(selection_temperature),
         ..COMMAND_LINE
@@ -978,8 +878,6 @@ fn rows() -> Vec<Row> {
     let equal = vec![stored(0, &WHOLE), stored(1, &WHOLE), pick(&WHOLE)];
     let deeper = vec![stored(0, &WHOLE), stored(1, &HALF), pick(&WHOLE)];
     let lone = vec![stored(0, &WHOLE), pick(&WHOLE)];
-    // Equal holders are one group at any temperature: the lighter one
-    // takes the request, whatever the workers that hold nothing carry.
     for (name, temperature, in_flight) in [
         (
             "events-at-a-temperature-of-0.05-equal-holders-go-by-load",
@@ -1010,8 +908,6 @@ fn rows() -> Vec<Row> {
             equal.clone(),
         ));
     }
-    // A lone holder is drawn among nobody: it keeps the request over idle
-    // workers.
     for (name, temperature) in [
         (
             "events-at-a-temperature-of-0.05-a-lone-holder-keeps-the-request",
@@ -1030,9 +926,8 @@ fn rows() -> Vec<Row> {
             lone.clone(),
         ));
     }
-    // Holders of two depths, the deeper one busier. At 0.05 the shallower
-    // holder weighs exp(-20) of the deeper one and is never drawn. At 0.3
-    // it weighs exp(-1 / 0.3) and takes about one request in thirty.
+    // The shallower holder's relative weight is exp(-20) at 0.05 and exp(-1/0.3) at 0.3,
+    // about one pick in thirty at the higher temperature.
     rows.push(sequence_row(
         "events-at-a-temperature-of-0.05-the-deeper-holder-keeps-the-request",
         Events,
@@ -1047,9 +942,8 @@ fn rows() -> Vec<Row> {
         free(&[3, 1, 0, 0]),
         deeper,
     ));
-    // At a temperature of 1 the weights stand closer. Holders of three
-    // depths weigh 1, exp(-1/2) and exp(-1): the weight reads a depth by
-    // its place between the shallowest holder and the deepest.
+    // At temperature 1, normalizing between the shallowest and deepest gives weights
+    // of 1, exp(-1/2) and exp(-1) from deepest to shallowest.
     rows.push(drawn_row(
         "events-at-a-temperature-of-1-holders-of-three-depths-are-drawn-by-depth",
         Events,
@@ -1062,9 +956,7 @@ fn rows() -> Vec<Row> {
             pick(&WHOLE),
         ],
     ));
-    // Each holder weighs for its depth: two shallower holders weigh twice
-    // exp(-1) against the deeper one, and the lighter of the two takes
-    // the requests their depth is drawn for.
+    // Two shallower holders give their depth twice the weight of one, 2 × exp(-1).
     rows.push(drawn_row(
         "events-at-a-temperature-of-1-two-holders-of-a-depth-weigh-twice-and-go-by-load",
         Events,
@@ -1078,19 +970,13 @@ fn rows() -> Vec<Row> {
         ],
     ));
 
-    // Under an overlap decay a holder's depth is divided by one plus the
-    // decay times its backlog: its waiting uncached tokens above the least
-    // among the holders that report, in blocks, over the request's blocks.
-    // A holder at the least stands whole, and so does one with no report.
-    // The prompt is four blocks of sixteen tokens: 64 tokens of backlog
-    // are one request's size. The rows stand at the command line's
-    // defaults.
+    // Divide depth by (1 + decay × excess backlog). Measure waiting uncached tokens above
+    // the minimum among reporting holders in units of this four-block request (64 tokens).
+    // Holders at the minimum or without a report keep their full depth.
     let decayed = |overlap_decay| Config {
         overlap_decay: Some(overlap_decay),
         ..COMMAND_LINE
     };
-    // Free workers by their requests in flight and the tokens waiting in
-    // their queues (`None`: no report).
     let waiting = |workers: &[(u32, Option<u32>)]| -> Vec<WorkerState> {
         workers
             .iter()
@@ -1105,9 +991,7 @@ fn rows() -> Vec<Row> {
             .collect()
     };
     let two_depths = vec![stored(0, &WHOLE), stored(1, &MOST), pick(&WHOLE)];
-    // Four blocks one request's size over the least stand at 4 / 1.5 under
-    // a decay of 0.5, below the three blocks of the holder at the least,
-    // and at 4 / 1.1 under a decay of 0.1, above them.
+    // One request behind, four blocks score below three at decay 0.5 and above at 0.1.
     let behind = waiting(&[(0, Some(64)), (0, Some(0)), (0, Some(0)), (0, Some(0))]);
     rows.push(sequence_row(
         "events-under-a-decay-of-0.5-a-backlog-gives-the-request-to-a-shallower-holder",
@@ -1123,8 +1007,6 @@ fn rows() -> Vec<Row> {
         behind,
         two_depths.clone(),
     ));
-    // The least is taken among the holders: one backlog on both decays
-    // neither, whatever the workers that hold nothing wait on.
     rows.push(sequence_row(
         "events-under-a-decay-one-backlog-on-every-holder-decays-nobody",
         Events,
@@ -1132,8 +1014,6 @@ fn rows() -> Vec<Row> {
         waiting(&[(0, Some(512)), (0, Some(512)), (0, Some(0)), (0, Some(0))]),
         two_depths.clone(),
     ));
-    // A holder with no report is not decayed: its three blocks stand
-    // whole, over four blocks ten request's sizes behind a holder of one.
     rows.push(sequence_row(
         "events-under-a-decay-a-holder-with-no-report-is-not-decayed",
         Events,
@@ -1146,9 +1026,7 @@ fn rows() -> Vec<Row> {
             pick(&WHOLE),
         ],
     ));
-    // Two depths that stand alike are one group: under a decay of 1, four
-    // blocks one request's size behind stand at two, beside two blocks at
-    // the least. The loads settle the group, either way.
+    // At decay 1, four blocks one request behind tie two at the minimum. Load breaks the tie.
     let alike = vec![stored(0, &WHOLE), stored(1, &HALF), pick(&WHOLE)];
     for (name, in_flight) in [
         (
@@ -1173,9 +1051,7 @@ fn rows() -> Vec<Row> {
             alike.clone(),
         ));
     }
-    // Under a temperature a holder weighs by its decayed depth: four
-    // blocks four request's sizes behind stand at 4 / 3, and weigh
-    // exp(-1) against the three blocks at the least.
+    // Decay reduces four blocks to 4 / 3, giving weight exp(-1) relative to three blocks.
     rows.push(drawn_row(
         "events-under-a-decay-and-a-temperature-holders-are-drawn-by-their-decayed-depths",
         Events,
@@ -1186,9 +1062,8 @@ fn rows() -> Vec<Row> {
         waiting(&[(0, Some(256)), (0, Some(0)), (0, Some(0)), (0, Some(0))]),
         two_depths,
     ));
-    // The tree of token ids names the holders of its match alike, and the
-    // decay tells them apart: the one four request's sizes behind gives
-    // the request to the one at the least, which carries more in flight.
+    // Decay breaks a token-tree tie in favor of the empty queue despite more requests
+    // in flight. The other holder is four request sizes behind.
     rows.push(sequence_row(
         "tokens-under-a-decay-the-holder-at-the-least-takes-the-request",
         Tokens,
@@ -1210,20 +1085,14 @@ fn rows() -> Vec<Row> {
         ],
     ));
 
-    // Under an accounting time the policy books each dispatch for its
-    // worker, by the prompt's block hashes. A request inside the time reads
-    // the booking as blocks the worker holds, though the engines have
-    // reported none of them. A booking deeper than the index's view stands
-    // in for it, and takes no decay. The policy books beside its index of
-    // cache events alone, so these rows stand under the index matcher. A
-    // time of a minute holds every request of a row inside it. A time of
-    // twenty milliseconds with a wait of sixty holds the request behind it.
+    // With accounting enabled, only `Events` books dispatches by prefix hash. Until expiry,
+    // a deeper booking overrides reported overlap without decay, even before any matching
+    // block report. A minute covers these rows. A 60 ms wait outlasts a 20 ms booking.
     let timed = |selection_accounting_ttl_ms| Config {
         selection_accounting_ttl_ms: Some(selection_accounting_ttl_ms),
         ..PLAIN
     };
-    // The first request goes to the idlest worker. The loads then move
-    // against that worker, so a miss goes elsewhere.
+    // Changing the loads makes a miss choose a different worker from the first pick.
     let again = |second: &[[u32; 2]], wait: Option<u64>| {
         let mut steps = vec![
             stored(0, &OTHER),
@@ -1256,7 +1125,6 @@ fn rows() -> Vec<Row> {
         idlest_second.clone(),
         again(&WHOLE, Some(60)),
     ));
-    // A prompt that shares the first one's leading blocks follows it.
     rows.push(sequence_row(
         "events-inside-an-accounting-time-a-prompt-follows-the-blocks-it-shares",
         Events,
@@ -1264,10 +1132,8 @@ fn rows() -> Vec<Row> {
         idlest_second.clone(),
         again(&THREE, None),
     ));
-    // The index holds half the prompt for the third worker, which the
-    // first request has tried: it goes to the idlest of the others. The
-    // booking of the whole prompt then leads over the index's half. With
-    // no time the index's holder takes the second request.
+    // The retry excludes the indexed half's holder. The idlest remaining worker wins
+    // and can book the full prompt. Without accounting the indexed half wins next.
     let deeper = vec![
         stored(2, &HALF),
         retry(&WHOLE, &[2]),
@@ -1288,10 +1154,8 @@ fn rows() -> Vec<Row> {
         idlest_second.clone(),
         deeper,
     ));
-    // A booking takes no decay: the worker booked the whole prompt leads
-    // eight request's sizes behind (staying under the 1,024-token queue spill
-    // floor), over three blocks the index holds for a worker with an empty
-    // queue.
+    // A backlog of eight prompts stays below the 1,024-token queue spill floor, isolating
+    // the full booking's advantage over three reported blocks on an empty queue.
     rows.push(sequence_row(
         "events-inside-an-accounting-time-a-booking-takes-no-decay",
         Events,
@@ -1317,22 +1181,16 @@ fn rows() -> Vec<Row> {
         ],
     ));
 
-    // Under the uncached credit a pick on a holder is booked the prompt
-    // its worker still has to prefill: the prompt less the tokens the
-    // worker holds, at the load scorer's mean prefill of 1,024 tokens at
-    // the least. Any other pick is booked the whole prompt. Every worker
-    // reports an empty queue, so the bookings alone order a miss: it goes
-    // to the worker booked the least. The index names the holders, and a
-    // row with no credit stands beside each credited one.
+    // Here uncached credit books a hit's remaining prefill, at least the 1,024-token mean.
+    // Without credit or on a miss or spill, book the whole prompt. In the idle pairs the
+    // reported queues are empty, so the least booked worker wins a miss.
     let credited = Config {
         balance_uncached_credit: Some(true),
         ..PLAIN
     };
     let idle = |workers: usize| reporting(&vec![(0, 0); workers]);
-    // The holder of the whole prompt is booked the mean prefill under the
-    // credit, and the whole prompt without. The second request is a miss
-    // and goes to the other worker, booked its 2,048 tokens. The third is
-    // a miss too: it goes back to the holder under the credit alone.
+    // Only credit puts the full holder below the other worker's 2,048-token booking
+    // for the third pick.
     let whole_held = vec![
         stored(0, &LONG),
         pick(&LONG),
@@ -1353,8 +1211,7 @@ fn rows() -> Vec<Row> {
         idle(2),
         whole_held,
     ));
-    // The holder of the prompt's first half is booked the other half under
-    // the credit: 2,048 tokens, under the 3,072 of the miss behind it.
+    // The half hit books 2,048 tokens with credit, below the next miss's 3,072.
     let half_held = vec![
         stored(0, &LONG_HEAD),
         pick(&LONG),
@@ -1375,9 +1232,7 @@ fn rows() -> Vec<Row> {
         idle(2),
         half_held,
     ));
-    // The credit is never under the mean prefill: the holder of a whole
-    // prompt of 2,048 tokens is booked 1,024, over the 512 of the miss
-    // behind it, which takes the third request too.
+    // The 1,024-token floor leaves the worker booked for the 512-token miss lightest.
     rows.push(sequence_row(
         "events-under-the-uncached-credit-a-booking-is-never-under-the-mean-prefill",
         Events,
@@ -1390,10 +1245,8 @@ fn rows() -> Vec<Row> {
             pick(&ASIDE),
         ],
     ));
-    // A spill gives no prefix up: the deepest holder stands over the count
-    // gate, and the request goes to the worker that holds the prompt's
-    // first half, booked the whole prompt. The third worker reports 3,072
-    // waiting tokens and takes the miss behind it.
+    // A count-gate spill books the entire prompt even on a half-prefix holder. That puts
+    // it above the third worker's 3,072 waiting tokens for the next miss.
     rows.push(sequence_row(
         "events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt",
         Events,
@@ -1419,8 +1272,6 @@ fn rows() -> Vec<Row> {
         ],
     ));
 
-    // The tree of text decides as the tree of token ids does, over
-    // characters.
     rows.push(sequence_row(
         "text-a-holder-keeps-its-prefix-over-an-idle-worker",
         Text,
