@@ -223,9 +223,46 @@ async fn a_serve_whose_election_thread_is_gone_ends_with_an_error() {
     }
 }
 
-/// The serve hands its deciders the planned hand-over: a controller
-/// alone over its lease leaves at its term's mark, takes its next term
-/// at the election's next step and decides under it.
+#[tokio::test]
+async fn overlapping_lone_binds_issue_distinct_first_leases_under_the_store_lock() {
+    use std::{sync::atomic::AtomicU64, time::UNIX_EPOCH};
+
+    use crate::service::elector::TERMS_FROM;
+
+    let directory = tempfile::tempdir().expect("a spec store");
+    let (first, second) = tokio::join!(Controller::bind(valid()), Controller::bind(valid()));
+    let mut ids = Vec::new();
+    for (bound, serving_second) in [(first, 41), (second, 42)] {
+        let mut controller = bound.expect("bind");
+        let clock = AtomicU64::new(serving_second);
+        controller
+            .elector
+            .starts_at(40, move || {
+                UNIX_EPOCH + TERMS_FROM + Duration::from_secs(clock.fetch_add(1, Ordering::Relaxed))
+            })
+            .expect("both bound in second 40");
+        controller.spec_store(directory.path()).await.expect("lock");
+        let mut readiness = controller.readiness();
+        let shared = Arc::clone(&controller.shared);
+        let store = controller.store();
+        let workers = controller.workers();
+        let serve = controller.serve(async {
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            bed::fleet(&store, &workers);
+            store.apply(bed::preset("random", 1)).expect("a policy");
+            let (send, mut answers) = mpsc::channel(16);
+            let issued = bed::burst(&shared.deciders, &send, &mut answers).await;
+            ids.push(issued.into_iter().flatten().min().expect("a lease"));
+        });
+        timeout(Duration::from_secs(20), serve)
+            .await
+            .expect("the serve ends")
+            .expect("a clean stop");
+    }
+    assert_eq!(ids, [(41_u64 << 32) | 1, (42_u64 << 32) | 1]);
+}
+
+/// At the lease id mark the deciders request a hand-over and resume under the next term.
 #[tokio::test]
 async fn a_served_controller_decides_under_its_next_term_past_a_terms_mark() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
@@ -237,24 +274,31 @@ async fn a_served_controller_decides_under_its_next_term_past_a_terms_mark() {
     });
     let case = async {
         let (wait, begun) = (Duration::from_secs(20), Instant::now());
-        while shared.leading(Instant::now()).is_none() {
+        let first = loop {
+            if let Some(term) = shared.leading(Instant::now()) {
+                break term;
+            }
             assert!(begun.elapsed() < wait, "no first take");
             tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        };
         bed::fleet(&store, &workers);
         let applied = store.apply(bed::preset("random", 1));
         applied.expect("above the unbound start");
         store.spend_ids(u32::MAX - TERM_MARK + 4);
         let (sender, mut answers) = mpsc::channel(64);
         let mut terms = Vec::new();
-        while !terms.contains(&2) {
+        while !terms.contains(&(first + 1)) {
             assert!(begun.elapsed() < wait, "no pick under the next term");
             let read = bed::burst(&shared.deciders, &sender, &mut answers).await;
             terms.extend(read.into_iter().flatten().map(|id| id >> 32));
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         terms.dedup();
-        assert_eq!(terms, [1, 2], "the term of the mark, then the next");
+        assert_eq!(
+            terms,
+            [first, first + 1],
+            "the term of the mark, then the next"
+        );
         stop.send(()).expect("the serve waits for its stop");
     };
     let (served, ()) = timeout(Duration::from_secs(60), async { tokio::join!(serve, case) })
@@ -793,9 +837,8 @@ async fn a_serve_under_a_grace_period_the_clock_cannot_hold_leaves_with_its_leas
             }
             leave.send(()).expect("the serve waits for its leave");
         };
-        let (served, ()) = timeout(Duration::from_secs(60), async { tokio::join!(serve, told) })
-            .await
-            .expect("the serve ends");
+        let wait = timeout(Duration::from_secs(60), async { tokio::join!(serve, told) });
+        let (served, ()) = Box::pin(wait).await.expect("the serve ends");
         if by_error {
             assert!(matches!(served, Err(Error::Task(_))), "{served:?}");
         } else {

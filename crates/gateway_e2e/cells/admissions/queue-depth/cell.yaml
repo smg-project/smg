@@ -6,12 +6,14 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
+  # In a band no count of the cell reads: it can wait for the worker's idle record.
   - send:
       as: ahead
+      headers: { x-smg-priority: bulk }
       open: true
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
-      gateway_reads: { worker: a, running: 1 }
+      report_read: { worker: a, running: 1 }
   - send:
       as: queued
       count: 8
@@ -21,6 +23,7 @@ script:
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }
   - send: { as: ninth }
+  # `ahead` ends, and the first held request takes its turn.
   - until:
       metric:
         name: smg_policy_admission_tickets_total
@@ -46,6 +49,7 @@ expect:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: held }
       is: 9
+  # The ninth is counted once, on the streamed body path too.
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: full }

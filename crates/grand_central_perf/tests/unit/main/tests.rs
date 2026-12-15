@@ -50,11 +50,22 @@ fn a_run_takes_its_lists_by_commas() {
     assert_eq!(counted.counters, Counters::Valgrind);
     assert_eq!(counted.counted_counts, [2000, 6000]);
     assert_eq!(counted.counted_repeats, Some(1));
+    let failing = run_of(&[
+        "--fail-on",
+        "allocation_calls_per_decision,valgrind_instructions_per_decision",
+    ]);
+    assert_eq!(
+        failing.fail_on,
+        [
+            "allocation_calls_per_decision",
+            "valgrind_instructions_per_decision"
+        ]
+    );
 
     let plain = run_of(&[]);
     assert!(plain.cells.is_empty() && plain.sizes.is_empty() && plain.counts.is_empty());
     assert_eq!(plain.counters, Counters::Auto);
-    assert!(plain.base.is_none() && plain.gates.is_none());
+    assert!(plain.base.is_none() && plain.gates.is_none() && plain.fail_on.is_empty());
 }
 
 #[test]
@@ -69,6 +80,7 @@ fn a_report_gives_a_finished_runs_code_again() {
             out: dir.path().to_path_buf(),
             gates: None,
             bars: None,
+            fail_on: Vec::new(),
         };
         run_report(&cmd).unwrap()
     };
@@ -112,6 +124,8 @@ fn a_run_refuses_lengths_and_sizes_that_cannot_count() {
     assert!(refused(&["--counts", "few"]));
     assert!(refused(&["--counters", "guess"]));
     assert!(refused(&["--counted-repeats", "0"]));
+    // A metric no table is made for would never fail the run.
+    assert!(refused(&["--fail-on", "allocations_per_decision"]));
     // One length, or two the wrong way round, is refused before a folder is opened.
     for switch in ["--counts", "--counted-counts"] {
         for counts in ["2000", "6000,2000", "2000,2000", "0,2000", "1,2,3"] {

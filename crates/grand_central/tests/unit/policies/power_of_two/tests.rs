@@ -1,7 +1,9 @@
+use std::cell::Cell;
+
 use super::*;
 use crate::{
     document::spec::ScoreSpec,
-    engine::framework::Scorer,
+    engine::{framework::Scorer, refused_places::RefusedSet},
     stages::{
         pickers::CountFirst,
         scorers::{
@@ -10,6 +12,111 @@ use crate::{
         },
     },
 };
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_picker_uses_live_positions_when_its_open_count_is_zero() {
+    let pool: Vec<_> = (0..16).map(|at| candidate(at, 0)).collect();
+    let reopened = RefusedSet::new(pool.len());
+    for picker in [&PowerOfTwo as &dyn Picker, &PowerOfTwoCountFirst] {
+        let mut draw = Draw::new(5);
+        let mut kept = Vec::new();
+        let retried =
+            picker.draw_first_open(&pool, &mut |_| true, &mut kept, &mut draw, &reopened, 0);
+        assert_eq!(retried, Some(0), "{}", picker.name());
+        let mut expected = Draw::new(5);
+        let (first, second) = two_below(&mut expected, pool.len());
+        assert_eq!(kept, [first as u32, second as u32], "{}", picker.name());
+        assert_eq!(draw.state(), expected.state(), "{}", picker.name());
+    }
+}
+
+#[test]
+fn rejected_positions_do_not_exhaust_a_shrinking_hint() {
+    let pool: Vec<_> = (0..512).map(|at| candidate(at, 0)).collect();
+    for (seed, expected, checked, retries) in [
+        (423, [0, 1], [3, 0, 2, 1], 3),
+        (15, [1, 0], [1, 2, 3, 0], 3),
+        (5, [0, 1], [2, 0, 3, 1], 4),
+    ] {
+        let view = RefusedSet::new(pool.len());
+        for at in 4..pool.len() {
+            assert!(view.refuse(at));
+        }
+        let mut asked = Vec::new();
+        let mut kept = Vec::new();
+        let retried = draw_two_kept(
+            &mut Draw::new(seed),
+            &pool,
+            &mut |row| {
+                asked.push(row.position);
+                if row.position < 2 {
+                    return true;
+                }
+                assert!(view.refuse(row.position as usize));
+                false
+            },
+            &mut kept,
+            Some((&view, 4)),
+        );
+        assert_eq!(kept, expected, "seed {seed}, checked {asked:?}");
+        assert_eq!(asked, checked, "seed {seed}");
+        assert_eq!(retried, Some(retries), "seed {seed}");
+    }
+}
+
+#[test]
+fn rank_losses_leave_the_draw_to_live_positions_at_the_bound_or_an_empty_range() {
+    const PLACES: usize = 1025;
+
+    #[derive(Debug)]
+    struct ClosingRanks {
+        empty: bool,
+        calls: Cell<u32>,
+    }
+
+    impl RefusedPlaces for ClosingRanks {
+        fn list_size(&self) -> usize {
+            PLACES
+        }
+
+        fn refused_count(&self) -> usize {
+            1
+        }
+
+        fn open_at(&self, _: Option<usize>, rank: usize) -> Result<usize, usize> {
+            self.calls.set(self.calls.get() + 1);
+            Err(if self.empty { 0 } else { rank })
+        }
+    }
+
+    let pool: Vec<_> = (0..PLACES as u32).map(|at| candidate(at, 0)).collect();
+    for (empty, losses) in [(true, 1), (false, DRAW_BOUND)] {
+        let view = ClosingRanks {
+            empty,
+            calls: Cell::new(0),
+        };
+        let mut draw = Draw::new(5);
+        let mut kept = Vec::new();
+        let retried = draw_two_kept(
+            &mut draw,
+            &pool,
+            &mut |_| true,
+            &mut kept,
+            Some((&view, PLACES - 1)),
+        );
+        assert_eq!(retried, Some(losses), "empty range {empty}");
+        assert_eq!(view.calls.get(), losses, "empty range {empty}");
+
+        let mut expected = Draw::new(5);
+        for _ in 0..losses {
+            expected.next_u64();
+        }
+        let (first, second) = two_below(&mut expected, PLACES);
+        assert_eq!(kept, [first as u32, second as u32]);
+        assert_eq!(draw.state(), expected.state());
+    }
+}
 
 #[test]
 fn power_of_two_takes_the_better_scored_of_two_draws() {

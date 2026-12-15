@@ -18,6 +18,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   reference's `function` written as a JSON array of their fields are refused, as the other roles
   were. Breaking: `ChatMessage` (every role), `ContentPart` (every known kind), `ImageUrl`,
   `AudioUrl`, `InputAudio`, `VideoUrl`, `Tool` and `FunctionChoice` carry an `extra` field.
+- A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
+  longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
+  of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted
+  worker bounds the budget by its window, and the hosted API refuses a larger one by itself.
 - A stop sequence longer than 1,024 bytes is refused on every request form (`stop` of a
   chat, completion or responses request and of the generate `sampling_params`,
   `stop_sequences` of an interactions or messages request) with the code

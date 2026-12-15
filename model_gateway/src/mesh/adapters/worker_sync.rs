@@ -1,13 +1,9 @@
 //! `worker:` CRDT adapter: gateway ↔ mesh bridge for `WorkerState`.
 //!
-//! Outbound: `start` spawns a loop over the registry's `WorkerEvent`
-//! stream that publishes every locally-owned worker's state under
-//! `worker:{worker_id}` (and a tombstone on removal). Mesh-imported
-//! workers are filtered out by their registration origin so a peer's
-//! state is never re-published, and `Zmq` workers are filtered out as
-//! host-local capacity (their `ipc://` endpoint is unreachable off this
-//! machine). On broadcast lag the loop re-publishes all local workers
-//! and tombstones any it published that no longer exist.
+//! The outbound loop publishes shareable local workers under `worker:{worker_id}`.
+//! Imports belong to their peers. ZMQ sockets, pool credentials and gRPC
+//! worker keys stay local. After broadcast lag the loop reconciles its
+//! publications with the registry.
 //!
 //! Inbound: `start` also spawns a task that subscribes to the
 //! namespace, routes each non-tombstone update through
@@ -31,13 +27,9 @@
 //! `DEAD_OWNER_GRACE`. The key itself stays until its owner returns and
 //! re-publishes or tombstones it; a returning owner's keys import again.
 //!
-//! Removed endpoints: the adapter also remembers every endpoint this gateway
-//! removed locally (it is where this owner's keys are tombstoned), with the
-//! instance that held it, and holds back a peer's state for the same
-//! instance, or one naming no instance, until a fresh local registration
-//! re-admits the endpoint. That covers the keys the owner rule cannot see
-//! (an owner this node cannot tell is gone, a peer that is behind) without
-//! the registry or service discovery knowing anything about the mesh.
+//! A lagging peer can still advertise an endpoint this node removed. Hold
+//! back the same or an unknown instance until a fresh local registration.
+//! A private claim covers only its own scheme and rank.
 //!
 //! Restarts: a node that comes back under its name after a crash registers
 //! its endpoints under fresh ids, and the keys of its earlier life gossip
@@ -142,13 +134,42 @@ struct Published {
     instance: Option<String>,
 }
 
-/// Endpoints this gateway removed locally. Bounded: past
-/// [`RETIRED_ENDPOINTS_CAP`] the oldest endpoints are dropped.
-#[derive(Debug, Default)]
+#[derive(PartialEq, Eq)]
+enum Publication {
+    Shared,
+    Private,
+    HostLocal,
+    NoLocalWorker,
+}
+
+// A key belongs to one registration. Removing a discovered endpoint covers all its spellings.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RetiredAddress {
+    Registration(Endpoint, Option<usize>),
+    Endpoint(EndpointKey),
+}
+
+impl RetiredAddress {
+    fn registration(url: &str) -> Option<Self> {
+        let (endpoint, rank) = Endpoint::parse_with_rank(url).ok()?;
+        Some(Self::Registration(endpoint, rank))
+    }
+
+    fn matching(url: &str) -> impl Iterator<Item = Self> {
+        Endpoint::parse_with_rank(url)
+            .into_iter()
+            .flat_map(|(endpoint, rank)| {
+                let all = Self::Endpoint(endpoint.key());
+                [Self::Registration(endpoint, rank), all]
+            })
+    }
+}
+
+/// Past [`RETIRED_ENDPOINTS_CAP`] the oldest retirements are dropped.
+#[derive(Default)]
 struct RetiredEndpoints {
-    by_endpoint: HashMap<EndpointKey, RetiredEndpoint>,
-    /// Insertion order of the endpoints, for the cap.
-    order: VecDeque<EndpointKey>,
+    entries: HashMap<RetiredAddress, RetiredEndpoint>,
+    order: VecDeque<RetiredAddress>,
 }
 
 #[derive(Debug)]
@@ -277,7 +298,9 @@ impl WorkerSyncAdapter {
     /// so overlap with a concurrent live event is fine.
     fn backfill_existing(&self) {
         self.refresh_membership();
-        self.backfill_keys(self.workers.keys(""));
+        let keys = self.workers.keys("");
+        self.worker_registry
+            .batch_membership(keys.len(), || self.backfill_keys(keys));
     }
 
     /// Dead owners' keys go first: a dead key may remove the import at a URL
@@ -327,28 +350,29 @@ impl WorkerSyncAdapter {
         // to test membership, and feeds the backfill below so the
         // namespace is scanned once per pass.
         let live: HashSet<String> = self.workers.keys("").into_iter().collect();
-        for (id, worker) in self.worker_registry.get_all_with_ids() {
-            let key = format!("{PREFIX}{}", id.as_str());
-            if live.contains(&key) {
-                continue;
+        let registered = self.worker_registry.get_all_with_ids();
+        let writes = live.len() + registered.len();
+        self.worker_registry.batch_membership(writes, || {
+            for (id, worker) in registered {
+                let key = format!("{PREFIX}{}", id.as_str());
+                if live.contains(&key) {
+                    continue;
+                }
+                // A local-only worker has no key to restore.
+                if matches!(
+                    self.publication(&id, &worker),
+                    Publication::Private | Publication::HostLocal
+                ) {
+                    continue;
+                }
+                // Missing backing key: same handling as a live tombstone
+                // event — imports are removed, locally-owned state is
+                // re-asserted. What a tombstone vacates, the backfill below
+                // refills from the live keys.
+                self.sync_key_from_store(&key, id.as_str());
             }
-            // A local worker this node never publishes (`is_publishable`
-            // keeps a host-local ZMQ worker off the mesh) has no key by
-            // design: nothing is missing for it, where a published worker's
-            // missing key is a foreign tombstone to re-assert and an
-            // import's a tombstone to apply.
-            let never_published = self.worker_registry.origin_of(&id) == Some(WorkerOrigin::Local)
-                && !self.is_publishable(&id, &worker);
-            if never_published {
-                continue;
-            }
-            // Missing backing key: same handling as a live tombstone
-            // event — imports are removed, locally-owned state is
-            // re-asserted. What a tombstone vacates, the backfill below
-            // refills from the live keys.
-            self.sync_key_from_store(&key, id.as_str());
-        }
-        self.backfill_keys(live);
+            self.backfill_keys(live);
+        });
     }
 
     /// Bring the registry in line with the store's current state for one
@@ -372,7 +396,7 @@ impl WorkerSyncAdapter {
                 // re-assert the authoritative state — otherwise the worker
                 // stays delisted everywhere until its next status change.
                 if let Some(worker) = self.worker_registry.get(&id) {
-                    if self.is_publishable(&id, &worker) {
+                    if self.publication(&id, &worker) == Publication::Shared {
                         warn!(
                             worker_id,
                             "re-publishing locally-owned worker after foreign tombstone"
@@ -487,8 +511,13 @@ impl WorkerSyncAdapter {
         let Some(worker) = self.worker_registry.get(&id) else {
             return false;
         };
-        if !self.is_publishable(&id, &worker) {
-            return false;
+        match self.publication(&id, &worker) {
+            Publication::Private => {
+                self.withdraw_private(&id, &worker);
+                return true;
+            }
+            Publication::HostLocal | Publication::NoLocalWorker => return false,
+            Publication::Shared => {}
         }
         let current = worker_state_of(&id, &worker, &self.node_name);
         let stored_outranks = state.version > current.version
@@ -510,17 +539,20 @@ impl WorkerSyncAdapter {
         true
     }
 
-    /// Whether this node should export the worker to the cluster. Only
-    /// locally-owned workers are ours to publish. A `Zmq` worker is host-local
-    /// by construction (its `ipc://` endpoint names a socket on this machine
-    /// only), and discovery-owned `InferencePool` workers (both plaintext and
-    /// TLS) carry process-local `PoolBackendTlsRegistry` guards and
-    /// `BackendTLSPolicy` credentials that mesh state does not replicate (each
-    /// node discovers its own pool endpoints locally).
-    fn is_publishable(&self, worker_id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
-        self.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Local)
-            && *worker.connection_mode() != ConnectionMode::Zmq
-            && !is_inference_pool_spec(&worker.metadata().spec)
+    /// The mesh carries neither gRPC keys nor the guards and credentials each
+    /// node discovers for its own InferencePools. ZMQ sockets are host-local.
+    fn publication(&self, id: &WorkerId, worker: &Arc<dyn Worker>) -> Publication {
+        if self.worker_registry.origin_of(id) != Some(WorkerOrigin::Local) {
+            Publication::NoLocalWorker
+        } else if private_grpc_worker(worker) {
+            Publication::Private
+        } else if *worker.connection_mode() == ConnectionMode::Zmq
+            || is_inference_pool_spec(&worker.metadata().spec)
+        {
+            Publication::HostLocal
+        } else {
+            Publication::Shared
+        }
     }
 
     /// Re-read the cluster state: a peer shown `Down` or `Leaving` keeps the
@@ -668,25 +700,28 @@ impl WorkerSyncAdapter {
     /// the keys neither covers (an owner this node cannot tell is gone, a peer
     /// that is behind). A fresh local registration re-admits the endpoint.
     fn retire(&self, url: &str, instance: Option<String>) {
-        let Ok(key) = endpoint_key(url) else {
-            return;
-        };
+        if let Ok(key) = endpoint_key(url) {
+            self.hold_back(RetiredAddress::Endpoint(key), instance);
+        }
+    }
+
+    fn hold_back(&self, key: RetiredAddress, instance: Option<String>) {
         let mut retired = self.retired.lock();
-        let RetiredEndpoints { by_endpoint, order } = &mut *retired;
-        if !by_endpoint.contains_key(&key) {
+        let RetiredEndpoints { entries, order } = &mut *retired;
+        if !entries.contains_key(&key) {
             order.push_back(key.clone());
         }
-        by_endpoint.insert(
+        entries.insert(
             key,
             RetiredEndpoint {
                 instance,
                 logged: false,
             },
         );
-        while by_endpoint.len() > RETIRED_ENDPOINTS_CAP {
+        while entries.len() > RETIRED_ENDPOINTS_CAP {
             match order.pop_front() {
                 Some(oldest) => {
-                    by_endpoint.remove(&oldest);
+                    entries.remove(&oldest);
                 }
                 None => break,
             }
@@ -695,12 +730,12 @@ impl WorkerSyncAdapter {
 
     /// A local registration at `url` re-admits the endpoint for import.
     fn readmit(&self, url: &str) {
-        let Ok(key) = endpoint_key(url) else {
-            return;
-        };
+        let keys = RetiredAddress::matching(url);
         let mut retired = self.retired.lock();
-        if retired.by_endpoint.remove(&key).is_some() {
-            retired.order.retain(|k| k != &key);
+        for key in keys {
+            if retired.entries.remove(&key).is_some() {
+                retired.order.retain(|k| k != &key);
+            }
         }
     }
 
@@ -712,88 +747,55 @@ impl WorkerSyncAdapter {
     /// first held-back state per endpoint is logged at info. The caller also
     /// removes the import the key may already have created.
     fn holds_back(&self, state: &WorkerState) -> bool {
-        let Ok(key) = endpoint_key(&state.url) else {
-            return false;
-        };
+        let keys = RetiredAddress::matching(&state.url);
         let mut retired = self.retired.lock();
-        let Some(entry) = retired.by_endpoint.get_mut(&key) else {
-            return false;
-        };
-        let incoming = instance_of(&state.spec);
-        if let (Some(removed), Some(incoming)) = (&entry.instance, &incoming) {
-            if removed != incoming {
-                return false;
+        for key in keys {
+            let Some(entry) = retired.entries.get_mut(&key) else {
+                continue;
+            };
+            let incoming = instance_of(&state.spec);
+            if let (Some(removed), Some(incoming)) = (&entry.instance, &incoming) {
+                if removed != incoming {
+                    continue;
+                }
             }
+            if !entry.logged {
+                entry.logged = true;
+                info!(
+                    url = %Endpoint::redacted_str(&state.url),
+                    removed_instance = ?entry.instance,
+                    incoming_instance = ?incoming,
+                    "Ignoring a peer's state for a worker this gateway withdrew"
+                );
+            }
+            return true;
         }
-        if !entry.logged {
-            entry.logged = true;
-            info!(
-                url = %Endpoint::redacted_str(&state.url),
-                removed_instance = ?entry.instance,
-                incoming_instance = ?incoming,
-                "Ignoring a peer's state for an endpoint this gateway removed (logged once per endpoint)"
-            );
-        }
-        true
+        false
     }
 
-    /// Publish loop: forward every locally-owned worker mutation to the
-    /// mesh. `published` tracks the keys this loop has written so removals
-    /// can be tombstoned even after the registry has dropped the worker's
-    /// origin entry, and so lag recovery can tombstone removals missed in
-    /// the lag window.
+    /// Publication history survives loss of the worker's origin on removal
+    /// and lets a resync withdraw keys whose removal events were lost.
     async fn run_outbound(self: Arc<Self>, mut events: broadcast::Receiver<WorkerEvent>) {
         let mut published: HashMap<WorkerId, Published> = HashMap::new();
         self.resync_local(&mut published);
         loop {
             match events.recv().await {
-                Ok(WorkerEvent::Registered { worker_id, worker }) => {
-                    if self.is_publishable(&worker_id, &worker) {
-                        self.on_worker_changed(
-                            worker_id.as_str(),
-                            &worker_state_of(&worker_id, &worker, &self.node_name),
-                        );
-                        // A fresh local registration re-admits its endpoint.
-                        self.readmit(worker.url());
-                        published.insert(worker_id, published_of(&worker));
+                Ok(
+                    WorkerEvent::Registered { worker_id, .. }
+                    | WorkerEvent::Replaced { worker_id, .. }
+                    | WorkerEvent::StatusChanged { worker_id, .. },
+                ) => {
+                    // An earlier status event can arrive after a private claim.
+                    if let Some(worker) = self.worker_registry.get(&worker_id) {
+                        self.sync_publication(&mut published, worker_id, &worker, false);
                     }
                 }
-                // Gated on live origin (not the published set) so a worker
-                // promoted to Local ownership mid-life — e.g. a mesh import
-                // claimed by register_or_replace — starts publishing from its
-                // next mutation.
-                Ok(WorkerEvent::Replaced { worker_id, new, .. }) => {
-                    if self.is_publishable(&worker_id, &new) {
-                        self.on_worker_changed(
-                            worker_id.as_str(),
-                            &worker_state_of(&worker_id, &new, &self.node_name),
-                        );
-                        self.readmit(new.url());
-                        published.insert(worker_id, published_of(&new));
-                    } else if published.remove(&worker_id).is_some() {
-                        // The replacement is no longer exportable (e.g. the
-                        // endpoint moved to a host-local ZMQ transport):
-                        // withdraw the key peers already imported.
-                        self.on_worker_removed(worker_id.as_str());
-                    }
-                }
-                Ok(WorkerEvent::StatusChanged {
-                    worker_id, worker, ..
-                }) => {
-                    if self.is_publishable(&worker_id, &worker) {
-                        self.on_worker_changed(
-                            worker_id.as_str(),
-                            &worker_state_of(&worker_id, &worker, &self.node_name),
-                        );
-                        published.insert(worker_id, published_of(&worker));
-                    }
-                }
-                Ok(WorkerEvent::Removed { worker_id, .. }) => {
-                    if let Some(removed) = published.remove(&worker_id) {
-                        self.on_worker_removed(worker_id.as_str());
-                        // This gateway removed the worker: its endpoint is not
-                        // re-imported from a peer until registered here again.
-                        self.retire(&removed.url, removed.instance);
+                Ok(WorkerEvent::Removed { worker_id, worker }) => {
+                    let previous = published.remove(&worker_id);
+                    if private_grpc_worker(&worker) {
+                        self.withdraw_private(&worker_id, &worker);
+                    } else if let Some(removed) = previous {
+                        self.withdraw(&worker_id, &removed);
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -808,6 +810,49 @@ impl WorkerSyncAdapter {
         }
     }
 
+    fn sync_publication(
+        &self,
+        published: &mut HashMap<WorkerId, Published>,
+        id: WorkerId,
+        worker: &Arc<dyn Worker>,
+        resync: bool,
+    ) {
+        match self.publication(&id, worker) {
+            // An import can reuse a local ID before its removal event reaches us.
+            Publication::NoLocalWorker => {}
+            Publication::Shared => {
+                let state = worker_state_of(&id, worker, &self.node_name);
+                if !resync || !self.store_matches(&id, &state) {
+                    self.on_worker_changed(id.as_str(), &state);
+                }
+                if published.insert(id, published_of(worker)).is_none() {
+                    self.readmit(worker.url());
+                }
+            }
+            Publication::Private => {
+                published.remove(&id);
+                self.withdraw_private(&id, worker);
+            }
+            Publication::HostLocal => {
+                if published.remove(&id).is_some() {
+                    self.on_worker_removed(id.as_str());
+                }
+            }
+        }
+    }
+
+    fn withdraw_private(&self, id: &WorkerId, worker: &Arc<dyn Worker>) {
+        if let Some(key) = RetiredAddress::registration(worker.url()) {
+            self.hold_back(key, instance_label(worker));
+        }
+        self.on_worker_removed(id.as_str());
+    }
+
+    fn withdraw(&self, id: &WorkerId, removed: &Published) {
+        self.on_worker_removed(id.as_str());
+        self.retire(&removed.url, removed.instance.clone());
+    }
+
     /// Re-publish every locally-owned worker and tombstone any key this
     /// loop published whose worker no longer exists. Doubles as the
     /// bootstrap (empty prior set) and the lag-recovery path. Workers whose
@@ -816,25 +861,16 @@ impl WorkerSyncAdapter {
     /// key, so a blanket resync of W workers would burst W ops to every
     /// peer even when nothing changed.
     fn resync_local(&self, published: &mut HashMap<WorkerId, Published>) {
-        let mut current = HashMap::new();
-        for (id, worker) in self.worker_registry.get_all_with_ids() {
-            if self.is_publishable(&id, &worker) {
-                let state = worker_state_of(&id, &worker, &self.node_name);
-                if !self.store_matches(&id, &state) {
-                    self.on_worker_changed(id.as_str(), &state);
-                }
-                current.insert(id, published_of(&worker));
+        published.retain(|id, previous| {
+            if self.worker_registry.origin_of(id) == Some(WorkerOrigin::Local) {
+                return true;
             }
+            self.withdraw(id, previous);
+            false
+        });
+        for (id, worker) in self.worker_registry.get_all_with_ids() {
+            self.sync_publication(published, id, &worker, true);
         }
-        for (stale, removed) in published
-            .iter()
-            .filter(|(id, _)| !current.contains_key(*id))
-        {
-            info!(worker_id = %stale.as_str(), "tombstoning worker removed during lag");
-            self.on_worker_removed(stale.as_str());
-            self.retire(&removed.url, removed.instance.clone());
-        }
-        *published = current;
     }
 
     /// True when the store already holds an equivalent state for the
@@ -859,15 +895,27 @@ impl WorkerSyncAdapter {
         }
     }
 
-    /// Publish a tombstone for a worker, removing it from the CRDT.
+    /// A peer can claim and republish an ID while it remains in our publication history.
     pub fn on_worker_removed(&self, worker_id: &str) {
-        self.workers.delete(&format!("{PREFIX}{worker_id}"));
+        let key = format!("{PREFIX}{worker_id}");
+        let stored = self
+            .workers
+            .get(&key)
+            .and_then(|bytes| decode_worker_state(&bytes).ok());
+        if stored.is_some_and(|state| state.owner == self.node_name && state.worker_id == worker_id)
+        {
+            self.workers.delete(&key);
+        }
     }
 }
 
-/// A mesh record as the registry takes it: the six fields the registry
-/// reads, moved out of the record. The published load and the owner stay
-/// behind; the registry reads neither.
+fn private_grpc_worker(worker: &Arc<dyn Worker>) -> bool {
+    worker
+        .connection_mode()
+        .requires_local_grpc_key(worker.api_key().map(String::as_str))
+}
+
+/// The registry ignores the owner and any load sent by older peers.
 fn remote_worker_state(state: WorkerState) -> RemoteWorkerState {
     RemoteWorkerState {
         worker_id: state.worker_id,
@@ -898,7 +946,7 @@ fn worker_state_of(worker_id: &WorkerId, worker: &Arc<dyn Worker>, owner: &str) 
         model_id: worker.model_id().to_string(),
         url: worker.url().to_string(),
         health: worker.is_healthy(),
-        load: worker.load() as f64,
+        load: 0.0, // Bincode is positional. Older peers expect an f64 before `version`.
         version: worker.revision(),
         spec,
         owner: owner.to_string(),
@@ -910,8 +958,7 @@ fn is_gone(status: i32) -> bool {
 }
 
 /// Whether two states of one key are equivalent: the same specification at
-/// the same version and health. `load` is not compared (volatile and unread
-/// by importers).
+/// the same version and health. Load from older peers is ignored.
 fn states_match(stored: &WorkerState, state: &WorkerState) -> bool {
     stored.health == state.health
         && stored.version == state.version
@@ -951,13 +998,17 @@ fn specification_matches(stored: &WorkerState, state: &WorkerState) -> bool {
 fn published_of(worker: &Arc<dyn Worker>) -> Published {
     Published {
         url: worker.url().to_string(),
-        instance: worker
-            .metadata()
-            .spec
-            .labels
-            .get(DISCOVERY_ID_LABEL)
-            .cloned(),
+        instance: instance_label(worker),
     }
+}
+
+fn instance_label(worker: &Arc<dyn Worker>) -> Option<String> {
+    worker
+        .metadata()
+        .spec
+        .labels
+        .get(DISCOVERY_ID_LABEL)
+        .cloned()
 }
 
 /// The provider's instance id a published spec carries, if it decodes and

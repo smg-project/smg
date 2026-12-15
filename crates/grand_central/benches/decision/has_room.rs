@@ -1,22 +1,8 @@
-//! The cost of one decision under a `has-room` rule the document writes, at
-//! 8, 64 and 512 candidates, beside the same profile without the rule. A
-//! profile that names the rule folds into no single test of a row: its
-//! filters are asked one at a time. Two profiles say what that costs.
-//! `scored` ranks the kept rows by `least-load` and picks the best, so its
-//! filters pass over the whole pool. `drawn` picks by `power-of-two`, which
-//! draws first and asks the filters of the rows it drew.
-//!
-//! Each stands `without` the rule, `with_rule`, and `with_sends`: the rule
-//! over rows that each hold a send its count has not let go.
-//! `with_signals` and `with_signal_sends` are the same two under a rule
-//! that names signals: one in its sum, one as its capacity. Each row's
-//! cells state what its report states, so both rules keep the same rows.
-//! Ids: `engine/has_room/<profile>_<form>/<n>`.
-//!
-//! The fleet is the `decision` bench's with a resident count in every
-//! report, so that about one row in six is over the rule's bound. The
-//! decision runs with a fresh seed per iteration. A bench target of its
-//! own: the `decision` binary takes no new id.
+//! Compare decisions with and without a spec's `has-room` filter. With the rule,
+//! filters run individually. `scored` tests the whole pool before ranking by least load.
+//! `drawn` uses `power-of-two` with fresh seeds. At 64 and 512 rows it can draw before
+//! filtering, while at eight it reads the whole pool. A separate target keeps these
+//! rows out of the `decision` gate.
 
 #![expect(
     clippy::expect_used,
@@ -44,30 +30,18 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// The rule a document writes: a row holds its resident tokens, the tokens
-/// sent to it since its report and the request, and can hold two hundred
-/// thousand less a twentieth.
 const RULE: &str = r#"{"has-room":{"used":{"load.resident_tokens":1,"sent.tokens":1,"request.prompt_tokens":1},"capacity_per_worker":200000,"headroom":0.05}}"#;
 
-/// The rule under signals. A row holds what its signal says is used, the
-/// tokens sent to it since its report, and the request. It can hold its
-/// signal's capacity less a twentieth.
 const SIGNAL_RULE: &str = r#"{"has-room":{"used":{"signal.kv_tokens_used":1,"sent.tokens":1,"request.prompt_tokens":1},"capacity_per_worker":"signal.kv_tokens_capacity","headroom":0.05}}"#;
 
-/// The two signals [`SIGNAL_RULE`] names, as a policy spec declares them.
-/// In name order the capacity is column 0 and what is used column 1.
+/// Signals sort by name. Capacity must occupy column 0 and usage column 1.
 const SIGNALS: &str =
     r#""signals":{"kv_tokens_capacity":{"unit":"tokens"},"kv_tokens_used":{"unit":"tokens"}},"#;
 
-/// The engine of a document with one profile: three stock filters, the rule
-/// among them where `with_rule`, the `least-load` score, and the picker:
-/// `power-of-two` where `drawn`, `best` where not.
 fn policy(with_rule: bool, drawn: bool) -> Engine {
     policy_of("", if with_rule { RULE } else { "" }, drawn)
 }
 
-/// [`policy`] with `rule` among the filters, or none where it is empty,
-/// under a policy spec whose head holds `signals`.
 fn policy_of(signals: &str, rule: &str, drawn: bool) -> Engine {
     let rule = if rule.is_empty() {
         String::new()
@@ -82,9 +56,8 @@ fn policy_of(signals: &str, rule: &str, drawn: bool) -> Engine {
     document.validate().expect("a valid policy")
 }
 
-/// The bench's fleet with a resident count in every report, a share of the
-/// row's cache use: a row past three quarters of that use is over the
-/// rule's bound.
+/// Scale resident tokens so the 190,000-token bound falls near 75% cache use.
+/// Roughly one row in six exceeds it with the request included.
 fn rows(n: usize) -> Vec<Candidate> {
     let mut view = Vec::with_capacity(n);
     build_view(&fleet(n), &mut view);
@@ -97,9 +70,8 @@ fn rows(n: usize) -> Vec<Candidate> {
     view
 }
 
-/// Each row's two cells: a capacity of two hundred thousand, and in use
-/// what the row's report states as resident. So [`SIGNAL_RULE`] sums what
-/// [`RULE`] sums for every row, under the same bound.
+/// Match [`RULE`] in both usage and capacity so [`SIGNAL_RULE`] keeps the same rows,
+/// including when both count sends since the report.
 fn signal_cells(rows: &[Candidate]) -> SignalCells {
     let mut cells = Vec::with_capacity(rows.len() * 2);
     for row in rows {
@@ -112,8 +84,7 @@ fn signal_cells(rows: &[Candidate]) -> SignalCells {
     SignalCells::new(cells, 2)
 }
 
-/// Tells the engine of one send to each row, stated after every report of
-/// the fleet was sampled: the rule's count holds it at each decision.
+/// Date each send after every sample so the rule still counts it at each decision.
 fn send_each(engine: &Engine, rows: &[Candidate]) {
     let mut lease = Lease::default();
     lease.issued_micros = 999_500;
@@ -128,8 +99,6 @@ fn send_each(engine: &Engine, rows: &[Candidate]) {
 
 fn paths(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/has_room");
-    // Each path: whether the profile holds the rule, whether it draws, and
-    // whether every row holds a send.
     let cells = [
         ("scored_without", false, false, false),
         ("scored_with_rule", true, false, false),
@@ -165,7 +134,6 @@ fn paths(c: &mut Criterion) {
                 });
             });
         }
-        // The rule under signals, over the same rows with their cells.
         let stated = signal_cells(&view);
         for (path, drawn, sends) in [
             ("scored_with_signals", false, false),

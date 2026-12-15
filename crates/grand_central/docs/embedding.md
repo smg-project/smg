@@ -256,12 +256,12 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - A snapshot that the host has published and the task has not read yet is read by no decision whose request gives none.
 
-- While the task tells the stages a new snapshot, a request without its own snapshot reads the one the task kept last.
+- A call that lands while the task tells a newer snapshot reads the one before until the task has kept the newer one.
+  The spec's load limits read the newest at the task's next step: the next publication, or the next upkeep.
 
-- The task updates load limits before it keeps the snapshot.
-  When a list joins a pool, admission compares the request's snapshot, the task's publication and the reports already in the pool.
-  It uses the last report published for each worker.
-  Sample times determine freshness.
+- The task tells a new snapshot to a spec's load limits first, and keeps it then.
+  When a list joins, admission compares the request's snapshot, the task's publication and the pool's records.
+  It uses each worker's latest publication, including withdrawals.
 
 - An engine whose task was never spawned keeps no snapshot, and reads no report but one its request gives (`RequestMaker::loads`).
 

@@ -1,13 +1,10 @@
-//! A stage that panics at an issue costs its call or its request nothing:
-//! at a decode call's issue, at a pair's first issue, and at a pair's
-//! prefill issue, which leaves the decode side untold.
+//! A stage panic during issue counts as one unheard notification. The guard keeps the issued
+//! sides for dispatch and completion. The classic gateway picks both sides together, asks
+//! each policy for one pick and sends those policies no issue notifications.
 
 use super::*;
 
-/// [`hearing`] with a prefill side that picks through [`StopsAt`]: at
-/// the decode side's issue, or at the prefill side's where `prefill`.
-/// The decode profile's stage, which keeps what it hears, is told each
-/// word ahead of it.
+/// The decode profile records events before the prefill picker can panic on the selected issue.
 fn stopping(prefill: bool) -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
     let stage: OwnPicker = if prefill {
         ("stops-at", || Box::new(StopsAt(Side::Prefill)))
@@ -17,16 +14,6 @@ fn stopping(prefill: bool) -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
     hearing_with(Some(stage))
 }
 
-/// A stage that panics at the issue of a decode decided again is held
-/// and counted with the words a stage did not hear. The call answers
-/// its pick and its guard holds the side as issued, so the stage that
-/// heard the issue ahead of the panic hears the side's dispatch and its
-/// end. Before, the call answered a fault, its guard kept the first
-/// decode as chosen, and no word ended the issue that stage had heard.
-///
-/// The gateway's own routing picks a pair's decode with its prefill and
-/// has no stage that hears an issue
-/// (`model_gateway/src/routers/common/placement.rs:1227`).
 #[test]
 fn a_stage_that_panics_at_a_decode_calls_issue_costs_the_call_nothing() {
     let host = Host::under(stopping(false), 1, 2);
@@ -57,26 +44,13 @@ fn a_stage_that_panics_at_a_decode_calls_issue_costs_the_call_nothing() {
             ("completed", Side::Decode, decode, at),
         ]
     );
-    // The held panic alone is counted, and no later word of the side.
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 1));
 }
 
-/// A stage that panics at an issue of a pair's first decision is held
-/// and counted with the words a stage did not hear. The decision
-/// answers its pick and its lease, so the guard holds both sides as
-/// issued: the stage that heard each issue ahead of the panic hears
-/// each side's dispatch and its end. Before, the request was answered
-/// a fault and no word ended the two issues that stage had heard.
-///
-/// The classic pass tells a policy nothing where a pick is issued: it
-/// asks each side's policy for one pick
-/// (`model_gateway/src/routers/common/placement.rs:2758`, `:2820`).
 #[test]
 fn a_stage_that_panics_at_a_pairs_first_issue_costs_the_request_nothing() {
     let host = Host::under(stopping(false), 1, 2);
     let classes = every(1, 2);
-    // The decode is issued with its prefill: its issue is the one the
-    // stage panics at, behind the prefill side's.
     let (asks, now) = (host.asks(&classes, false), Instant::now());
     let mut guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
         .expect("a decision");
@@ -100,16 +74,10 @@ fn a_stage_that_panics_at_a_pairs_first_issue_costs_the_request_nothing() {
             ("completed", Side::Decode, decode, at),
         ]
     );
-    // The held panic alone is counted: no decision faulted.
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 1));
 }
 
-/// Where the stage panics at the prefill side's issue, the one catch
-/// holds both issues: the stage ahead of it heard the prefill's, and
-/// no stage hears the decode side's. The decision answers its pick and
-/// its lease all the same, so the guard holds both sides as issued,
-/// and a stage hears the decode side's dispatch and its end with no
-/// issue ahead of them, as the lifecycle's doc says a stage may.
+/// One catch covers both issues. A stage may hear decode dispatch and completion without issue.
 #[test]
 fn a_stage_that_panics_at_a_pairs_prefill_issue_leaves_the_decode_side_untold() {
     let host = Host::under(stopping(true), 1, 2);
@@ -139,8 +107,6 @@ fn a_stage_that_panics_at_a_pairs_prefill_issue_leaves_the_decode_side_untold() 
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 1));
 }
 
-/// A picker that picks as [`Best`] and panics at the issue of the side
-/// it names.
 #[derive(Debug)]
 struct StopsAt(Side);
 

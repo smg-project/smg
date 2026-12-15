@@ -1,15 +1,12 @@
-//! The engine's own task: what a host of the engine no longer does by hand.
+//! Engine upkeep, registry events and load publications share one task ([`InProcess::run`]).
+//! A stage that blocks on a report delays all three.
 //!
-//! A host hands the engine its load monitor's channel
-//! ([`InProcess::set_loads`]) and its worker registry
-//! ([`InProcess::set_registry`]), and spawns [`InProcess::run`] once.
-//! The task runs the engine's upkeep once a second and keeps the newest
-//! load snapshot at hand, so a decision whose request gives none reads the
-//! engine's and never touches the channel. It tells the document's stages
-//! a worker that joined or was removed, by the registry's events and under
-//! the id the host states of the worker. And it tells the stages that keep
-//! load reports ([`Lifecycle::keeps_loads`]) each worker's new report,
-//! ahead of keeping the snapshot that holds it.
+//! Before notifying stages that keep reports ([`Lifecycle::keeps_loads`]), the task
+//! processes ready registry events. Stages hear reports for joined workers under
+//! the ID the host supplied at join. See [`super::told_loads`] for sample comparisons.
+//! For a later join, stages normally hear the first report at the next snapshot.
+//! A delayed registry read can trigger a replay ([`InProcess::step`]). The channel
+//! holds one snapshot, so stages can miss intermediate reports from the same worker.
 
 use std::{
     fmt,
@@ -21,10 +18,7 @@ use std::{
 
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
-use smg_worker::{
-    identity::basic::Worker,
-    load::state::{LoadReceiver, LoadSnapshot},
-};
+use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
 use tokio::time::{self, MissedTickBehavior};
 
 use super::{
@@ -40,19 +34,14 @@ use crate::{
     stages::Lifecycle,
 };
 
-/// How often the task runs the engine's upkeep.
 const UPKEEP: Duration = Duration::from_secs(1);
 
-/// The engine's own view of its host's load channel.
 #[derive(Default)]
 pub(super) struct Loads {
-    /// The channel the host handed last, with the count of its hand-overs
-    /// ([`InProcess::set_loads`]). The task takes the lock once a
-    /// second, and no decision takes it.
+    /// Latest handover number and channel. The task checks once per upkeep.
+    /// Decisions never take this lock.
     feed: Mutex<(u64, Option<LoadReceiver>)>,
-    /// The newest snapshot the engine's task kept at hand, behind its
-    /// telling to the stages that keep reports. The task alone writes it
-    /// ([`InProcess::run`]), whatever the document in force.
+    /// Only [`InProcess::run`] writes this, under every spec.
     newest: ArcSwapOption<LoadSnapshot>,
 }
 
@@ -66,27 +55,25 @@ impl fmt::Debug for Loads {
 }
 
 impl Loads {
-    /// The newest snapshot the task has at hand: none where the host handed
-    /// no channel, or the task has not read it yet.
+    /// None until the task first reads a channel.
     #[inline]
     pub(super) fn newest(&self) -> Guard<Option<Arc<LoadSnapshot>>> {
         self.newest.load()
     }
 
-    /// Counts one more hand-over of the channel that stands: the task
-    /// takes it again at its next step, as behind a new document.
+    /// A spec change requires a fresh handover even if the channel is unchanged.
     pub(super) fn handed_again(&self) {
         self.feed.lock().0 += 1;
     }
 
-    /// The channel the host handed last and its count, where the task took
-    /// the hand-over of another count: `taken`.
     fn handed_past(&self, taken: u64) -> Option<(u64, Option<LoadReceiver>)> {
         let feed = self.feed.lock();
         (feed.0 != taken).then(|| feed.clone())
     }
 
-    /// The engine's snapshot changes only after `tell` returns.
+    /// Finish `tell` before exposing the snapshot through `newest`.
+    /// A list first requested between notification and storage reads the newer reports
+    /// from admission's latest publication.
     fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&Arc<LoadSnapshot>)) {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
@@ -96,18 +83,13 @@ impl Loads {
     }
 }
 
-/// The snapshot one decision reads, held for as long as the decision reads
-/// it ([`Loaded::loads_read`]).
+/// Hold the selected snapshot, if any, for the decision ([`Loaded::loads_read`]).
 pub(super) enum LoadsRead<'a> {
-    /// The snapshot the request gives.
     Given(&'a Arc<LoadSnapshot>),
-    /// The engine's newest, read where the request gives none.
     Kept(Option<Guard<Option<Arc<LoadSnapshot>>>>),
 }
 
 impl LoadsRead<'_> {
-    /// The snapshot: none where the request gives none and the engine
-    /// keeps none at hand.
     #[inline]
     pub(super) fn snapshot(&self) -> Option<&Arc<LoadSnapshot>> {
         match self {
@@ -117,8 +99,7 @@ impl LoadsRead<'_> {
     }
 }
 
-/// The load monitor's next publication on `feed`: `false` where the monitor
-/// ended. Never ready with no channel.
+/// Channel closure returns false. Without a channel this branch stays pending.
 async fn published(feed: Option<&mut LoadReceiver>) -> bool {
     match feed {
         Some(feed) => feed.changed().await.is_ok(),
@@ -127,126 +108,57 @@ async fn published(feed: Option<&mut LoadReceiver>) -> bool {
 }
 
 impl InProcess {
-    /// Hands the engine its host's load channel: its load monitor's
-    /// subscription. A host hands it at its start, and again where it
-    /// builds another monitor: a channel ends with its monitor. Of two
-    /// hand-overs the newest stands: a later one replaces the one before.
-    /// The engine keeps the channel whatever its document, and its task
-    /// keeps the channel's newest snapshot at hand whatever the document
-    /// ([`Self::run`]). So a document put in force later finds the last
-    /// report at hand from its first decision ([`Self::apply`]). Who
-    /// reads the snapshot is read of the document in force. Under a
-    /// document that reads no load report
-    /// ([`Needs::loads`](crate::document::spec::Needs::loads)) and no named
-    /// signal
-    /// ([`Needs::signal_cells`](crate::document::spec::Needs::signal_cells))
-    /// no decision reads it. The task tells its reports to the stages
-    /// that keep them ([`Lifecycle::keeps_loads`]), and to nobody where
-    /// such a document has no such stage. A named signal's values stand in
-    /// the same reports, so a document that reads one reads the channel as
-    /// one that reads a report does.
+    /// Pass the load monitor's subscription at startup and whenever the host replaces
+    /// the monitor. The latest handover wins. [`Self::run`] takes it at the next upkeep
+    /// and updates the snapshot on publication. The channel ends with its monitor.
+    /// Its last snapshot remains available until the task takes another.
     ///
-    /// The engine's task reads the channel ([`Self::run`]). A decision
-    /// reads the snapshot its request gives where it gives one
-    /// ([`RequestMaker::loads`]), and
-    /// the newest the task keeps at hand otherwise: a single request's, a
-    /// pair's first, and a pair's decode decided again.
+    /// Decisions use [`RequestMaker::loads`] first. Only specs that read load reports or
+    /// named signals fall back to the engine's latest snapshot. Until the first channel
+    /// read, that fallback supplies no report. This holds for single requests, a pair's
+    /// first decision and any repeat decision on its decode.
+    ///
+    /// The task keeps the snapshot even under a spec that ignores it, so a new spec
+    /// can use it from its first decision.
     pub fn set_loads(&self, loads: LoadReceiver) {
         let mut feed = self.loads.feed.lock();
         *feed = (feed.0 + 1, Some(loads));
     }
 
-    /// The engine's own task: what its host no longer does by hand. The
-    /// host spawns it once, at its start, on a runtime whose timer is
-    /// enabled, and it runs for as long as the engine stands.
+    /// Spawn once at startup on a runtime with timers enabled, for the engine's lifetime.
+    /// The first poll runs upkeep and takes any registry and load channel supplied before
+    /// spawn. Later upkeeps run once a second, taking new handovers. A delayed task runs
+    /// one sweep for missed ticks, dated by the runtime clock at execution.
     ///
-    /// Its first upkeep runs at its first poll, and each later one a
-    /// second behind the one before. So what a host handed ahead of the
-    /// spawn is taken at that poll: a host relies on the registry it
-    /// handed and on its load channel once the task has been polled once.
-    ///
-    /// - The upkeep once a second ([`DecisionEngine::sweep`]), dated at its
-    ///   run by the runtime's clock. A task that was not run for a while
-    ///   runs it once for the seconds it missed. A panic in it is held and
-    ///   counted ([`Self::upkeep_faults`]): the task goes on.
-    /// - The newest load snapshot kept at hand, under every document: read
-    ///   from the host's channel at the first upkeep behind its hand-over,
-    ///   so within a second of it, and swapped when the load monitor
-    ///   publishes one. Until that upkeep, and for an engine handed no
-    ///   channel, a decision whose request gives no snapshot reads no
-    ///   report. The channel is taken again at the first upkeep behind a
-    ///   new document ([`Self::apply`]). A decision ahead of that upkeep
-    ///   reads the snapshot the task kept last, whatever the document
-    ///   before it read. A monitor that ended leaves its last snapshot
-    ///   standing until another is handed.
-    /// - Each worker's new load report told to the stages that keep them
-    ///   ([`Lifecycle::keeps_loads`]), ahead of the snapshot that holds it
-    ///   being kept at hand: for the workers the task told them as joined,
-    ///   under the id of the join, where the report's sample instant is
-    ///   not the one last told of the worker. A telling hears the
-    ///   registry's words that stand ready first. A worker told as joined
-    ///   behind a snapshot is told its report at the next one. A whole read
-    ///   that a panic of the host's own code put off to a later upkeep
-    ///   tells its workers the snapshot at hand at that upkeep. The channel
-    ///   keeps one snapshot, so of two reports of one worker the task took
-    ///   no snapshot between, the earlier is told to no stage. A request
-    ///   that gives a snapshot of its own can show its decision a report
-    ///   ahead of the telling. So can a document that comes in force
-    ///   behind a snapshot the task kept ([`Self::apply`]): the stages it
-    ///   built new hear the reports at the task's next upkeep. A stage's
-    ///   panic at a report, and a report's conversion that panics, are
-    ///   held and counted
-    ///   ([`Self::upkeep_faults`]): that report counts as told, for that
-    ///   stage or for all, and the task goes on. A stage that waits at a
-    ///   report holds back the task's other work.
-    /// - A worker that joined or was removed told to the document's
-    ///   stages, by the events of the registry the host handed
-    ///   ([`Self::set_registry`]) and under the id the host states of the
-    ///   worker: followed from the first upkeep behind the hand-over, so
-    ///   within a second of it, with the workers that stand then told as
-    ///   joined. The registry is read whole again where its channel
-    ///   dropped events or closed, and at the first upkeep behind a new
-    ///   document. A panic of the host's own code in the
-    ///   follow is held and counted ([`Self::upkeep_faults`]): the task
-    ///   goes on, and reads the registry whole again at its next upkeep.
-    /// - The cells of a model's worker lists filled ahead of the model's
-    ///   requests, for an engine handed its program's lists
-    ///   ([`Self::set_lists`]): behind the registry's words of membership,
-    ///   and behind each whole read of the registry. A panic in a fill is
-    ///   held and counted ([`Self::upkeep_faults`]): the task goes on to
-    ///   the next list, and a list it did not fill is filled at its first
-    ///   ask.
+    /// - The first registry read reports current workers as joined ([`Self::set_registry`]).
+    ///   See [`Self::set_lists`] for filling worker lists after membership changes.
+    /// - The task finishes notifying stages of new reports for joined workers before storing
+    ///   the snapshot. A request's own snapshot can expose a report sooner ([`Self::set_loads`]).
+    /// - After [`Self::apply`], decisions can see the last snapshot before new stages hear its
+    ///   reports at the next upkeep, which rereads the registry and retakes the channel.
+    /// - The task continues after the panics counted by [`Self::upkeep_faults`].
     pub async fn run(&self) {
         self.run_with(|now| self.sweep(now)).await;
     }
 
-    /// How many steps of the engine's own task panicked ([`Self::run`]): a
-    /// run of the upkeep, a step of the registry's follow in the host's own
-    /// code, a stage's hearing of a load report, a report's conversion for
-    /// the stages, or a fill of worker lists' cells ahead of their
-    /// requests. Each was held, and the task went on. A run of the upkeep
-    /// at the tick of a host that spawns no task of the engine is held
-    /// and counted with them, and so is that host's read of a load
-    /// snapshot for an admission's load limits. While the upkeep's
-    /// panics raise the count it does not run whole: session keys past
-    /// their end can stay on file, though every request is still answered.
-    /// While the follow's raise it, a join whose answer of the host
-    /// panicked is lost until a whole read of the registry succeeds. A
-    /// removal asks the host nothing ahead of its telling and is still
-    /// told. A host whose code panics at one worker every time fails every
-    /// whole read. A stage that panics at a load report keeps of it what it
-    /// wrote ahead of the panic, and a report whose conversion panics is
-    /// told to no stage. A list whose fill panics is left to its first ask,
-    /// and a panic of the program's own code where it hands a model's lists
-    /// leaves the lists it had not handed to theirs.
+    /// Counts caught panics in [`Self::run`] and in a host's own upkeep and admission
+    /// load reads when it runs no engine task.
+    ///
+    /// - An incomplete sweep can leave expired session keys while requests still get answers.
+    /// - If host code panics on a registry event or read, the next upkeep retries a full read.
+    ///   A missed join is lost until one succeeds. A worker that always triggers a host panic
+    ///   defeats every full read. Removal needs no host lookup and is still reported.
+    /// - A stage that panics on a load report keeps what it wrote before the panic.
+    ///   If conversion panics, no stage hears that report. The report counts as told to
+    ///   the affected stage or, for conversion, to all stages.
+    /// - After a fill panic the task continues with the next list. An unfilled list falls
+    ///   back to first use, including lists a panic prevented the program from supplying.
     #[must_use]
     pub fn upkeep_faults(&self) -> u64 {
         self.held.upkeep.load(Ordering::Relaxed)
     }
 
-    /// One step of the engine's task under the task's catch: `None` where
-    /// it panicked. The panic is held and counted
-    /// ([`Self::upkeep_faults`]), and the task goes on.
+    /// A caught panic returns `None` and increments [`Self::upkeep_faults`].
     pub(super) fn held<R>(&self, step: impl FnOnce() -> R) -> Option<R> {
         match catch_unwind(AssertUnwindSafe(step)) {
             Ok(done) => Some(done),
@@ -258,39 +170,25 @@ impl InProcess {
         }
     }
 
-    /// The engine's upkeep at `now` under the task's catch
-    /// ([`Self::held`]), for a host that spawns no task of the engine and
-    /// runs the upkeep at a tick of its own. A panic in it is held and
-    /// counted ([`Self::upkeep_faults`]): the host's tick goes on.
+    /// For hosts that run their own tick instead of spawning [`Self::run`].
+    /// [`Self::held`] lets the tick continue after an upkeep panic.
     pub(crate) fn upkeep(&self, now: Instant) {
         let _swept = self.held(|| self.sweep(now));
     }
 
-    /// A load snapshot at `now` under the task's catch ([`Self::held`]):
-    /// what an admission that is on reads of `loads`
-    /// ([`Self::admitted_loads`]). It is for a host that spawns no task of
-    /// the engine and reads its load monitor's channel itself. A panic in
-    /// it is held and counted ([`Self::upkeep_faults`]): the host's read
-    /// goes on.
+    /// For hosts that read the monitor channel themselves instead of spawning [`Self::run`].
+    /// [`Self::held`] lets the host continue if an active admission's load read panics.
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
 
-    /// The task's loop. `upkeep` is the step it runs once a second under
-    /// a catch of its own: [`Self::run`] hands the engine's own.
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
-        // The first upkeep runs at this poll, below, and the first tick is
-        // due a second behind it. A tick due at once still waits on the
-        // runtime's timer: a host that spawned the task and yielded once
-        // would decide ahead of it.
+        // Run the first step directly. Even an immediately due tick can wait on the timer
+        // and let a host decide first after yielding once.
         let mut tick = time::interval_at(time::Instant::now() + UPKEEP, UPKEEP);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // The host's channel while its monitor publishes, and the count of
-        // the hand-over it came with.
         let (mut taken, mut feed) = (0, None);
-        // The follow of the host's registry, once it is handed.
         let mut members = None;
-        // The named values of the report a telling tells, one row.
         let mut told = SignalCells::default();
         self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
         loop {
@@ -310,13 +208,7 @@ impl InProcess {
         }
     }
 
-    /// Keeps the channel's newest snapshot at hand, whatever the document
-    /// in force, and tells it first where that document has a use for it
-    /// ([`Self::uses_loads`]). Under any other document the snapshot is
-    /// kept untold: no decision reads it and no stage hears it. It stands
-    /// for a document that comes in force later, whose first decision
-    /// finds the last report at hand ([`Self::apply`]).
-    /// `told` is the row a telling states a report's named values in.
+    /// Reuse `told` for one report's named values at a time.
     fn keep_loads(
         &self,
         members: &mut Option<Follow>,
@@ -332,55 +224,17 @@ impl InProcess {
         self.loads.keep(feed, tell);
     }
 
-    /// Checks each healthy worker and its indexed models for data missing
-    /// from the report an enforced limit reads. A controller has its own feed.
-    pub fn missing_load_reports<'w>(
-        &self,
-        healthy: impl IntoIterator<Item = (&'w Arc<dyn Worker>, Vec<String>)>,
-        missing: impl FnMut(&dyn Worker, Vec<String>),
-    ) {
-        if self.asks.load(Ordering::Acquire) {
-            return;
-        }
-        let document = self.document.load();
-        let spec = &document.spec;
-        let snapshot = self.loads.newest();
-        let now = self.clock.micros(time::Instant::now().into_std());
-        spec.engine().missing_load_reports(
-            spec.lists(),
-            snapshot.as_deref(),
-            &self.clock,
-            now,
-            healthy,
-            missing,
-        );
-    }
-
-    /// Whether the document in force has a use for a load snapshot: it
-    /// reads a load report or a named signal, or a stage of it keeps
-    /// reports.
+    /// Named signals set `reads_loads` because their values come from load reports.
     fn uses_loads(&self) -> bool {
         let document = self.document.load();
         document.reads_loads || document.spec.engine().keeps_loads()
     }
 
-    /// One upkeep of the task, at its first poll and then once a second:
-    /// `upkeep` under a catch of its own, then what the host handed since
-    /// the upkeep before. That is the follow of the registry the host
-    /// handed ([`Self::follow_registry`]), then the host's load channel,
-    /// where it handed one the task has not taken: `taken` counts the
-    /// hand-over `feed` came with. The hand-over is read ahead of the
-    /// follow and told behind it: a new document owes its whole read of
-    /// the registry ahead of its hand-over ([`Self::apply`]), so a
-    /// hand-over the step reads finds that read made by its telling,
-    /// whenever the document came in. Where a program's own code panicked
-    /// in that read, the hand-over was told ahead of it: an upkeep behind
-    /// one that owed the read and did not make it tells the snapshot at
-    /// hand, so the workers the read tells as joined hear their reports at
-    /// its upkeep and not at the monitor's next publication. It tells
-    /// where the document in force has a use for the snapshot
-    /// ([`Self::uses_loads`]), as a keep does. `told` is the row the task
-    /// keeps for the named values of the report a telling tells.
+    /// Read the handover before following the registry, but deliver reports afterward.
+    /// `apply` schedules a full read before renewing the handover, so the follow sees
+    /// the read owed for any renewal seen here. If the last upkeep missed an owed read
+    /// and there is no new handover, replay any kept snapshot when [`Self::uses_loads`]
+    /// holds. This covers newly joined workers without waiting for another publication.
     fn step(
         &self,
         upkeep: &impl Fn(Instant),
@@ -389,12 +243,9 @@ impl InProcess {
         taken: &mut u64,
         feed: &mut Option<LoadReceiver>,
     ) {
-        // Dated at this run, not at the second its tick was due.
         let now = time::Instant::now().into_std();
         let _swept = self.held(|| upkeep(now));
         let handed = self.loads.handed_past(*taken);
-        // Ahead of a hand-over's telling: it tells the reports of the
-        // workers the follow told as joined.
         let again = self.follow_registry(members);
         if let Some(handed) = handed {
             (*taken, *feed) = handed;
@@ -408,12 +259,7 @@ impl InProcess {
 }
 
 impl Loaded<'_, '_> {
-    /// The snapshot a made request's decision reads, held for the
-    /// decision ([`LoadsRead`]): the one the request gives where it gives
-    /// one. Otherwise the newest the task keeps at hand, where the
-    /// decision's document reads a load report or a named signal, and none
-    /// under any other document. A single request's decision, a pair's
-    /// first and a pair's decode decided again all read theirs here.
+    /// A supplied snapshot wins even when the spec skips the fallback ([`InProcess::set_loads`]).
     #[inline]
     pub(super) fn loads_read<'a>(self, maker: &'a impl RequestMaker) -> LoadsRead<'a> {
         match maker.loads() {

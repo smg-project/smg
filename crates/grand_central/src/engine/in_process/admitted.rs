@@ -66,9 +66,13 @@ use crate::{
 /// one that is on.
 pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
 
-/// A request with three lists and no media item uses only the prefill and decode lists.
-/// Register its encoders too, so admission counts them from the first request.
-/// Once the list has its answer, later calls read no report or clock.
+/// Has `members`, the encoders' list of a request of `model` that lends three lists and states no
+/// item, asked its word of the model's admission, once a list ([`PoolMembers::load_limits`]). The
+/// pair's road, which decides such a request, asks the pair's two lists alone. So a load limit that
+/// reads the encoders' pool counts the list's workers from the first request that lends the list,
+/// whichever road that request takes. Each worker is read its report of the snapshot the engine
+/// keeps at hand, under the phase of a pair's first decision. A list that was asked reads its cell
+/// here, and no report and no clock.
 #[cold]
 #[inline(never)]
 pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: &str) {
@@ -166,8 +170,10 @@ impl PoolMembers {
         loads: Option<&LoadSnapshot>,
         now: Instant,
     ) -> Option<(&Arc<LoadLimits>, bool)> {
-        let find = || {
-            let found = self.load_limits_found(own, (model, phase), pool, loads, now);
+        let mut reopened = false;
+        let mut find = || {
+            let (found, woke) = self.load_limits_found(own, (model, phase), pool, loads, now);
+            reopened = woke;
             // What an encode request reads off its prefills' list.
             self.keep_encoders_load_limit(&found);
             found
@@ -176,13 +182,19 @@ impl PoolMembers {
             .load_limits
             .get(pool)?
             .get_or_init(|| (model.into(), find()));
+        if reopened {
+            own.object.tickets.reported(own.document, now);
+        }
         let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
         Some((load_limits, *every))
     }
 
-    /// Before the first decision, enter the workers that match the binding's labels.
-    /// Each worker keeps its most recently published report across lists.
-    /// Moving this into the closure cost 2 or 3 instructions per decision (Callgrind).
+    /// A list's first ask of its load limits in the pool `pool` ([`Self::load_limits`]): enters the
+    /// list's workers in that pool, each read the newer of its report of `loads` and of the latest
+    /// publication, so the request that asks first is judged over the pool it reads. Where the
+    /// bindings hold their workers to labels, the workers entered are the list's own cut for the
+    /// labels. Kept out of the first ask's closure, which cost a judge 2 or 3 instructions more
+    /// (Callgrind).
     fn load_limits_found(
         &self,
         own: Loaded<'_, '_>,
@@ -190,17 +202,23 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
-    ) -> LoadLimitsWord {
+    ) -> (LoadLimitsWord, bool) {
         let spec = &own.document.spec;
         let engine = spec.engine();
-        let admitted = engine.admitted()?;
-        let (admission, every, labels) = engine.admission_for(model, phase)?;
-        let load_limits = admitted.load_limits(admission, model)?;
+        let Some(admitted) = engine.admitted() else {
+            return (None, false);
+        };
+        let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
+            return (None, false);
+        };
+        let Some(load_limits) = admitted.load_limits(admission, model) else {
+            return (None, false);
+        };
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
-        Some((load_limits, every))
+        let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
+        (Some((load_limits, every)), reopened)
     }
 
     /// Whether an encode request over this list, its prefills', may read
@@ -383,7 +401,14 @@ impl<'d> Loaded<'_, 'd> {
             let at = engine.binding_position_of(facts, facts.phase)?;
             admitted.of_binding(at)?;
         }
-        admitted.refresh(&self.clock, now);
+        if admitted.refresh(&self.clock, now) {
+            self.object.tickets.reported(self.document, now);
+        }
+        if limits.needs_unobservable_recheck()
+            && (admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed())
+        {
+            self.object.tickets.reported(self.document, now);
+        }
         Some((admitted, limits))
     }
 }
@@ -1296,8 +1321,16 @@ impl InProcess {
         }
     }
 
-    /// The engine task or the host publishes each snapshot here. Update the
-    /// limits for workers with new samples before waking queued requests.
+    /// A load snapshot was published: each worker whose report is new in
+    /// `loads` has its part restated in the load limits that count it, and no
+    /// other worker has. The engine's own task calls it at each snapshot
+    /// it takes of its host's channel. A host that runs no such task
+    /// calls it at each snapshot it reads itself ([`Self::reported`]),
+    /// and one that does neither feeds its load limits no report. A snapshot
+    /// told twice restates nothing the second time.
+    ///
+    /// A report may open room: each order of tickets is woken behind it,
+    /// on the load limits as the report left them.
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {

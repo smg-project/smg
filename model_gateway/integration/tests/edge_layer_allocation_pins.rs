@@ -1,9 +1,9 @@
-//! What the HTTP edge's three outermost layers (the request id, the HTTP
-//! metrics, the request span) allocate for one request, pinned at today's
-//! count, so the next change that adds a box, a copy or a per-request label
-//! to the edge fails a test rather than moving a bench inside its noise. A
-//! separate executable, so it can declare the counting allocator the pin
-//! needs.
+//! A separate executable lets the HTTP edge use a counting allocator to catch changes that
+//! benchmark noise can hide. The per-request budget includes the route's own response.
+//! It covers the fresh ID and header value, the request extension map (box and table) with the ID,
+//! the route's empty body and boxed future, the response extension map for the span layer's duties,
+//! one body wrapper and two header tables for the echoed ID. The entry stamp is task-local.
+//! There is no allowance for boxing layer futures, cloning the route or parsing header names.
 
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 #![expect(
@@ -66,16 +66,13 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// The route the edge wraps, boxed as the router boxes every route (a clone
-/// of it is a heap copy of the service inside, as it is in the server); it
-/// answers at once with an empty body and counts its calls.
+/// Box the route as the server does so a clone would copy the service on the heap.
 fn route(calls: Arc<AtomicUsize>) -> BoxCloneSyncService<Request, Response, Infallible> {
     BoxCloneSyncService::new(service_fn(move |_request: Request| {
         calls.fetch_add(1, Ordering::Relaxed);
@@ -83,9 +80,7 @@ fn route(calls: Arc<AtomicUsize>) -> BoxCloneSyncService<Request, Response, Infa
     }))
 }
 
-/// The server's three outermost layers as it stacks them: the request id
-/// outside, the HTTP metrics, the request span inside, the access log with
-/// no optional field, as it is by default.
+/// Match the server's layer order and its default access log with no optional fields.
 fn edge(calls: Arc<AtomicUsize>) -> impl Service<Request, Response = Response, Error = Infallible> {
     ServiceBuilder::new()
         .layer(RequestIdLayer::new(vec!["x-request-id".to_owned()]))
@@ -94,9 +89,7 @@ fn edge(calls: Arc<AtomicUsize>) -> impl Service<Request, Response = Response, E
         .service(route(calls))
 }
 
-/// One request through `edge`, polled to its answer and to its body's end on
-/// this thread (the route answers at once, so no runtime is needed). The
-/// edge's own id is on the response.
+/// Poll on the counting thread. The route answers immediately, so no runtime is needed.
 fn one_request(edge: &mut impl Service<Request, Response = Response, Error = Infallible>) {
     let request = Request::builder()
         .method("POST")
@@ -126,20 +119,8 @@ fn one_request(edge: &mut impl Service<Request, Response = Response, Error = Inf
     }
 }
 
-/// What a request costs the three layers, with the route's own answer in
-/// the count: the fresh id and its header value; the request's extension
-/// map (its box and its table) with the id in it, the entry stamp being a
-/// task-local of the request, not an entry; the
-/// route's empty body and its boxed future; the response's extension map
-/// with the duties the span layer hands the edge; the edge's one body
-/// wrapper; the response header map's two tables for the echoed id. Nothing
-/// per request beyond those: no boxed layer future, no copy of the route a
-/// layer clones to call it, no header name built from its text.
-///
-/// The in-flight tracker's map is sharded and a shard allocates its table
-/// on its first insert; which shard a request lands in follows the process's
-/// hash seed, so after a warm-up the count is read as the least over a run
-/// of requests: a cold shard shows as the odd request above it.
+/// Take the minimum after warm-up. The process hash seed can still send a request to an in-flight
+/// tracker shard that allocates its table on first insert.
 const EDGE_ALLOCATIONS_PER_REQUEST: usize = 14;
 
 #[test]
@@ -148,8 +129,7 @@ fn the_edge_s_layers_allocate_this_much_per_request() {
     force_on_this_thread(Some(true));
     let calls = Arc::new(AtomicUsize::new(0));
     let mut edge = edge(Arc::clone(&calls));
-    // Warm: the kept handles of the request's series exist and the maps that
-    // hold them have their tables.
+    // Warm the metric handles and their tables.
     for _ in 0..512 {
         one_request(&mut edge);
     }

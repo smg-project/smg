@@ -3,7 +3,12 @@
 //! This module provides composable transforms that match HuggingFace image processor
 //! behavior, enabling pure Rust preprocessing without Python dependencies.
 
-use std::{cell::RefCell, f64::consts::PI, ops::Range};
+use std::{
+    cell::RefCell,
+    f64::consts::PI,
+    ops::Range,
+    sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard, TryLockError},
+};
 
 use fast_image_resize::{
     images::{Image as FirImage, ImageRef as FirImageRef},
@@ -379,6 +384,8 @@ fn deinterleave_contiguous(
 }
 
 /// [`deinterleave_contiguous`] through a per-channel table: one load per byte.
+// Inlined so that each band closure that calls it is the whole loop.
+#[inline(always)]
 fn deinterleave_contiguous_by_table(
     rgb: &[u8],
     r_plane: &mut [f32],
@@ -570,6 +577,56 @@ pub fn to_tensor(image: &DynamicImage) -> Array3<f32> {
 pub(crate) fn to_tensor_by_table(image: &DynamicImage, table: &[[f32; 256]; 3]) -> Array3<f32> {
     let (w, h, raw) = rgb_bytes(image);
     build_planar_tensor_by_table(&raw, w, h, table)
+}
+
+/// [`to_tensor_by_table`] of an image whose first `white_above` rows and
+/// last `white_below` rows are white (every byte 255): those rows' floats
+/// are `white[c]`, written as a fill, and the rows between go through the
+/// table. With `white[c]` the table's own `table[c][255]`, the floats are
+/// [`to_tensor_by_table`]'s, bit for bit.
+pub(crate) fn to_tensor_by_table_under_white_rows(
+    image: &DynamicImage,
+    table: &[[f32; 256]; 3],
+    white: [f32; 3],
+    white_above: usize,
+    white_below: usize,
+) -> Array3<f32> {
+    let (w, h, raw) = rgb_bytes(image);
+    debug_assert!(
+        white_above + white_below <= h,
+        "{white_above} + {white_below} white rows past an image {h} rows high"
+    );
+    let pixels = h * w;
+    let (top, bottom) = (white_above * w, (h - white_below) * w);
+    debug_assert!(
+        raw[..top * 3].iter().chain(&raw[bottom * 3..]).all(|&byte| byte == 255),
+        "a row of the {white_above} above or {white_below} below is not white: its fill differs from the table"
+    );
+    let mut data = planar_storage(&raw, pixels);
+    for (plane, white) in data.chunks_exact_mut(pixels).zip(white) {
+        plane[..top].fill(white);
+        plane[bottom..].fill(white);
+    }
+    let (r_plane, rest) = data.split_at_mut(pixels);
+    let (g_plane, b_plane) = rest.split_at_mut(pixels);
+    // The image's rows go through a band walk of this function's own: the one
+    // call `deinterleave_rgb_to_planes_by_table` makes, copied on purpose. A
+    // third caller of that function keeps the compiler from inlining it into
+    // the whole-image table walks other processors run, which then pay a call
+    // each. The two hand the kernel the same closure.
+    deinterleave_banded(
+        &raw[top * 3..bottom * 3],
+        &mut r_plane[top..bottom],
+        &mut g_plane[top..bottom],
+        &mut b_plane[top..bottom],
+        move |rgb, r, g, b| deinterleave_contiguous_by_table(rgb, r, g, b, table),
+    );
+
+    #[expect(
+        clippy::expect_used,
+        reason = "data has exactly 3*h*w elements by construction"
+    )]
+    Array3::from_shape_vec((3, h, w), data).expect("shape matches pre-allocated buffer")
 }
 
 /// Convert image to tensor [C, H, W] without normalization (keeps [0, 255]).
@@ -970,7 +1027,7 @@ const PIL_BICUBIC_SUPPORT: f64 = 2.0;
 const PIL_LANCZOS_SUPPORT: f64 = 3.0;
 const PIL_BILINEAR_SUPPORT: f64 = 1.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PilResizeFilter {
     Bicubic,
     Lanczos,
@@ -1280,6 +1337,12 @@ impl FixedKernel {
         self
     }
 
+    /// The heap bytes the kernel holds.
+    fn heap_bytes(&self) -> usize {
+        let taps = &self.taps;
+        capacity_bytes(&self.bounds) + capacity_bytes(&taps.values) + capacity_bytes(&taps.starts)
+    }
+
     /// The rounding term an accumulator starts from.
     #[inline]
     fn half(&self) -> i32 {
@@ -1401,7 +1464,7 @@ fn pil_h_outputs<const C: usize>(row: &[u8], kernel: &FixedKernel, first: usize,
     }
 }
 
-/// How [`pil_resample_horizontal`] runs its rows: the portable per-output
+/// How [`pil_resample_horizontal_into`] runs its rows: the portable per-output
 /// loop; on an x86-64 processor that reports AVX2, the 16-bit multiply-add
 /// steps of [`avx2::h_band`] over the kernel's taps split for them; on one
 /// that reports AVX-512 VNNI and VBMI, the byte dot products of
@@ -1466,34 +1529,73 @@ impl BandScratch {
     }
 }
 
-impl WidthPass {
+/// The arm [`WidthPass::new`] takes on this host, and so the layout of the
+/// taps it builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WidthArm {
+    Portable,
     #[cfg(target_arch = "x86_64")]
-    fn new<const C: usize>(kernel: &FixedKernel) -> Self {
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+}
+
+impl WidthArm {
+    #[cfg(target_arch = "x86_64")]
+    fn here() -> Self {
         if avx512::detected() {
-            return Self::Avx512(Avx512Taps::new::<C>(kernel));
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            Self::Avx2(SplitTaps::of_width::<C>(kernel))
+            Self::Avx512
+        } else if std::arch::is_x86_feature_detected!("avx2") {
+            Self::Avx2
         } else {
             Self::Portable
         }
     }
 
     #[cfg(not(target_arch = "x86_64"))]
-    fn new<const C: usize>(_kernel: &FixedKernel) -> Self {
+    fn here() -> Self {
         Self::Portable
+    }
+}
+
+impl WidthPass {
+    fn new<const C: usize>(
+        #[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables))] kernel: &FixedKernel,
+    ) -> Self {
+        match WidthArm::here() {
+            WidthArm::Portable => Self::Portable,
+            #[cfg(target_arch = "x86_64")]
+            WidthArm::Avx2 => Self::Avx2(SplitTaps::of_width::<C>(kernel)),
+            #[cfg(target_arch = "x86_64")]
+            WidthArm::Avx512 => Self::Avx512(Avx512Taps::new::<C>(kernel)),
+        }
+    }
+
+    /// The heap bytes the taps of the arm's layout hold.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Portable => 0,
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2(split) => {
+                let words = [&split.hi, &split.lo, &split.wide].map(capacity_bytes);
+                words.into_iter().sum::<usize>() + capacity_bytes(&split.fours)
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512(Avx512Taps::Groups(groups)) => {
+                capacity_bytes(&groups.table) + capacity_bytes(&groups.steps)
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512(Avx512Taps::Long(long)) => capacity_bytes(&long.table),
+        }
     }
 
     /// Whether [`Self::new`] picks the AVX2 rows on this host, for a caller
     /// that asks before it has a kernel.
     fn runs_avx2_rows() -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            !avx512::detected() && std::arch::is_x86_feature_detected!("avx2")
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
+        match WidthArm::here() {
+            #[cfg(target_arch = "x86_64")]
+            WidthArm::Avx2 => true,
+            _ => false,
         }
     }
 
@@ -3650,33 +3752,19 @@ mod avx512 {
 }
 
 /// Every row of `src` (`rows` rows of `in_w` interleaved pixels of `C`
-/// channels) resampled along the width to `out_w` pixels; rows banded across
-/// the pool (an output row depends on its own input row alone, so the banding
-/// changes nothing). The output is one of `buffers`.
-fn pil_resample_horizontal<const C: usize>(
-    src: &[u8],
-    rows: usize,
-    in_w: usize,
-    out_w: usize,
-    kernel: &FixedKernel,
-    buffers: Buffers,
-) -> Vec<u8> {
-    let mut out = buffers.output(rows * out_w * C);
-    pil_resample_horizontal_into::<C>(src, rows, in_w, out_w, kernel, &mut out);
-    out
-}
-
-/// [`pil_resample_horizontal`] written into `out`, `rows * out_w * C` bytes.
+/// channels) resampled along the width to `out_w` pixels by `pass`, the
+/// width pass of `kernel`, into `out`, `rows * out_w * C` bytes; rows banded
+/// across the pool (an output row depends on its own input row alone, so the
+/// banding changes nothing).
 fn pil_resample_horizontal_into<const C: usize>(
     src: &[u8],
     rows: usize,
     in_w: usize,
     out_w: usize,
-    kernel: &FixedKernel,
+    (kernel, pass): (&FixedKernel, &WidthPass),
     out: &mut [u8],
 ) {
     let row_out = out_w * C;
-    let pass = &WidthPass::new::<C>(kernel);
     let tasks = par_threads(out.len(), rows);
     if tasks <= 1 {
         pass.rows::<C>(
@@ -3761,7 +3849,7 @@ fn pil_resample_vertical_into<const C: usize>(
 }
 
 /// Bytes of width-pass rows a band of the height pass reads at a time when
-/// both axes change ([`pil_resample_both`]): a band's rows stay in a core's
+/// both axes change ([`pil_resample_both_into`]): a band's rows stay in a core's
 /// second-level cache between the pass that writes them and the pass that
 /// reads them, in place of an intermediate image of every source row (88 MB
 /// for an 8192x8192 image resized to 3584x3584), which was paged in fresh per
@@ -3786,7 +3874,7 @@ struct BandedPasses<'a, const C: usize> {
     out_w: usize,
     width: &'a FixedKernel,
     height: &'a FixedKernel,
-    width_pass: WidthPass,
+    width_pass: &'a WidthPass,
     height_pass: HeightPass,
     band_bytes: usize,
     buffers: Buffers,
@@ -3864,37 +3952,14 @@ impl<const C: usize> BandedPasses<'_, C> {
 
 /// `src` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled on
 /// both axes to `out_w` x `out_h` by [`BandedPasses`] in bands of about
-/// `band_bytes`; the output rows are banded across the pool, each task with a
-/// buffer of its own. The output and those buffers are `buffers`'.
-fn pil_resample_both<const C: usize>(
-    src: &[u8],
-    (in_w, in_h): (usize, usize),
-    (out_w, out_h): (usize, usize),
-    width: &FixedKernel,
-    height: &FixedKernel,
-    band_bytes: usize,
-    buffers: Buffers,
-) -> Vec<u8> {
-    let mut out = buffers.output(out_h * out_w * C);
-    pil_resample_both_into::<C>(
-        src,
-        (in_w, in_h),
-        (out_w, out_h),
-        (width, height),
-        band_bytes,
-        buffers,
-        &mut out,
-    );
-    out
-}
-
-/// [`pil_resample_both`] written into `out`, `out_h * out_w * C` bytes; the
-/// band buffers are `buffers`'.
+/// `band_bytes`, with `width_pass` the width pass of `width`, into `out`,
+/// `out_h * out_w * C` bytes; the output rows are banded across the pool,
+/// each task with a band buffer of its own, taken from `buffers`.
 fn pil_resample_both_into<const C: usize>(
     src: &[u8],
     (in_w, in_h): (usize, usize),
     (out_w, out_h): (usize, usize),
-    (width, height): (&FixedKernel, &FixedKernel),
+    (width, width_pass, height): (&FixedKernel, &WidthPass, &FixedKernel),
     band_bytes: usize,
     buffers: Buffers,
     out: &mut [u8],
@@ -3907,7 +3972,7 @@ fn pil_resample_both_into<const C: usize>(
         out_w,
         width,
         height,
-        width_pass: WidthPass::new::<C>(width),
+        width_pass,
         height_pass: HeightPass::new(),
         band_bytes,
         buffers,
@@ -4235,31 +4300,384 @@ fn resize_pil_bytes_into<const C: usize>(
             "the Pillow-exact resample takes one, three or four channels"
         );
     }
+    let key = KernelKey::of::<C>(((in_w, in_h), (out_w, out_h)), (filter, quantization));
     let (in_w, in_h, out_w, out_h) = (in_w as usize, in_h as usize, out_w as usize, out_h as usize);
     debug_assert_eq!(out.len(), out_w * out_h * C);
     if out.is_empty() {
         // A zero-sized target has no pixels to write.
     } else if in_w == out_w && in_h == out_h {
         out.copy_from_slice(data);
-    } else if in_w == out_w {
-        let kernel = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_vertical_into::<C>(data, out_h, in_w, &kernel, out);
-    } else if in_h == out_h {
-        let kernel = FixedKernel::new(in_w, out_w, filter, quantization);
-        pil_resample_horizontal_into::<C>(data, in_h, in_w, out_w, &kernel, out);
     } else {
-        let width = FixedKernel::new(in_w, out_w, filter, quantization);
-        let height = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_both_into::<C>(
-            data,
-            (in_w, in_h),
-            (out_w, out_h),
-            (&width, &height),
-            PIL_BAND_BYTES,
-            buffers,
-            out,
-        );
+        let sizes = ((in_w, in_h), (out_w, out_h));
+        KEPT_KERNELS.resample_into::<C>(&key, data, sizes, buffers, out);
     }
+}
+
+/// The sets of kernels the process keeps at most ([`KEPT_KERNELS`]), and the
+/// keys of the sets it built last and did not keep.
+const KEPT_SETS: usize = 4;
+
+/// The bytes the process's kept sets hold together at most, counted as
+/// each set's buffers' capacity and the allocation that holds the set
+/// ([`ResampleKernels::held_bytes`], 288 bytes of it the allocation on
+/// x86-64). Four sets of the largest resize a release class asks for
+/// (7680x4320 to 3584x2016) take, by filter, on the portable, AVX2 and
+/// AVX-512 layouts: Bicubic 1,310,944, 1,999,072 and 3,169,408 bytes;
+/// Lanczos 1,689,824, 2,607,328 and 4,098,944; Bilinear 926,096, 1,384,848
+/// and 2,233,904. A test holds that
+/// they fit. Were four sets of one size not to fit on an arm, keeping the
+/// fourth would push the least recently used out, and four such sizes in
+/// turn would be built again on every call: the bytes right, the gain
+/// smaller.
+const KEPT_BYTES: usize = 4 << 20;
+
+/// The heap bytes of `values`' capacity.
+fn capacity_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * size_of::<T>()
+}
+
+/// The kernels of one resample of `C`-channel pixels: the kernel of each
+/// axis that changes, and beside the width's its taps in the layout the
+/// width pass's arm reads them in.
+struct ResampleKernels {
+    width: Option<(FixedKernel, WidthPass)>,
+    height: Option<FixedKernel>,
+}
+
+impl ResampleKernels {
+    fn new<const C: usize>(key: &KernelKey) -> Self {
+        debug_assert_eq!(key.channels, C, "a width pass reads the key's channels");
+        // The sides are the key's 32-bit values, as on every other road to
+        // `FixedKernel::new`.
+        let ((in_w, in_h), (out_w, out_h)) = key.sides();
+        let (filter, quantization) = (key.filter, key.quantization);
+        let whole = key.window == (0, 0, key.target.0, key.target.1);
+        let [x, y, w, h] = <[u32; 4]>::from(key.window).map(|side| side as usize);
+        let axis = |from, to, outputs: Range<usize>| {
+            let kernel = FixedKernel::new(from, to, filter, quantization);
+            if whole {
+                kernel
+            } else {
+                kernel.window(outputs)
+            }
+        };
+        let width = (in_w != out_w).then(|| {
+            let kernel = axis(in_w, out_w, x..x + w);
+            let pass = WidthPass::new::<C>(&kernel);
+            (kernel, pass)
+        });
+        let height = (in_h != out_h).then(|| axis(in_h, out_h, y..y + h));
+        Self { width, height }
+    }
+
+    /// The heap bytes a kept set holds: its buffers' capacity and the one
+    /// allocation that holds the set, an `Arc`'s two counters and the set.
+    fn held_bytes(&self) -> usize {
+        self.heap_bytes() + size_of::<(AtomicUsize, AtomicUsize, Self)>()
+    }
+
+    /// The heap bytes the set's kernels and width taps hold: their buffers'
+    /// capacity.
+    fn heap_bytes(&self) -> usize {
+        let width = self.width.as_ref();
+        let passes = width.map_or(0, |(_, pass)| pass.heap_bytes());
+        let kernels = [width.map(|(kernel, _)| kernel), self.height.as_ref()];
+        passes
+            + kernels
+                .into_iter()
+                .flatten()
+                .map(FixedKernel::heap_bytes)
+                .sum::<usize>()
+    }
+
+    /// `data` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled
+    /// over these kernels into `out` (`out_w * out_h * C` bytes, every one of
+    /// them written): the sizes the passes read and write, the source's and
+    /// the target's for a whole resample, the window's rows or columns and
+    /// the window's size for a window; the passes' band buffers are taken
+    /// from `buffers`.
+    fn resample_into<const C: usize>(
+        &self,
+        data: &[u8],
+        (in_w, in_h): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        buffers: Buffers,
+        out: &mut [u8],
+    ) {
+        match (&self.width, &self.height) {
+            (None, None) => out.copy_from_slice(data),
+            (None, Some(height)) => pil_resample_vertical_into::<C>(data, out_h, in_w, height, out),
+            (Some((width, pass)), None) => {
+                pil_resample_horizontal_into::<C>(data, in_h, in_w, out_w, (width, pass), out);
+            }
+            (Some((width, pass)), Some(height)) => pil_resample_both_into::<C>(
+                data,
+                (in_w, in_h),
+                (out_w, out_h),
+                (width, pass, height),
+                PIL_BAND_BYTES,
+                buffers,
+                out,
+            ),
+        }
+    }
+}
+
+/// Everything a set of kernels is built from: the channel count its width
+/// pass reads, the source and target sizes, the window of the target the
+/// kernels keep (`x, y, width, height`: the whole target for a whole
+/// resample), the filter, the quantization and the arm the width pass lays
+/// its taps out for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelKey {
+    channels: usize,
+    source: (u32, u32),
+    target: (u32, u32),
+    window: (u32, u32, u32, u32),
+    filter: PilResizeFilter,
+    quantization: KernelQuantization,
+    arm: WidthArm,
+}
+
+impl KernelKey {
+    /// The key of a whole resample from `source` to `target`.
+    fn of<const C: usize>(
+        (source, target): ((u32, u32), (u32, u32)),
+        kernel: (PilResizeFilter, KernelQuantization),
+    ) -> Self {
+        Self::of_window::<C>((source, target), (0, 0, target.0, target.1), kernel)
+    }
+
+    /// The key of the `window` of a resample from `source` to `target`.
+    fn of_window<const C: usize>(
+        (source, target): ((u32, u32), (u32, u32)),
+        window: (u32, u32, u32, u32),
+        (filter, quantization): (PilResizeFilter, KernelQuantization),
+    ) -> Self {
+        Self {
+            channels: C,
+            source,
+            target,
+            window,
+            filter,
+            quantization,
+            arm: WidthArm::here(),
+        }
+    }
+
+    /// The source and target sizes, as the passes index them.
+    fn sides(&self) -> ((usize, usize), (usize, usize)) {
+        let [in_w, in_h, out_w, out_h] =
+            [self.source.0, self.source.1, self.target.0, self.target.1].map(|side| side as usize);
+        ((in_w, in_h), (out_w, out_h))
+    }
+}
+
+/// The kernels of resamples the process met more than once, kept: at most
+/// [`KEPT_SETS`] sets, the most recently used first, and `most_bytes` of
+/// heap together. A single resize ([`Self::resample_into`]) keeps a set the
+/// second time its key is met within the last [`KEPT_SETS`] keys built and
+/// not kept, so a size met once builds its own set, allocates nothing more
+/// and pushes no kept set out. A clip ([`Self::shared`]) keeps its set the
+/// first time: it runs the set over every frame in the one call, so its
+/// size is already met more than once, the same reason a single resize
+/// waits for its second meeting; a clip of a size met once can so push out
+/// the least recently used set. A kept set is the set a call would build
+/// from the same key, so the bytes are the same. The lock is only tried
+/// (`try_lock`), never waited for: a request never waits on another's
+/// kernel build or resample. It is held for compares and moves of slots
+/// alone, and a call that finds it held builds its own set. What is kept
+/// stays until a newer set takes its place; nothing frees it otherwise.
+struct KeptKernels {
+    state: Mutex<KeptState>,
+    most_bytes: usize,
+}
+
+/// The slots of [`KeptKernels`], each list the most recent first and filled
+/// from the front.
+struct KeptState {
+    sets: [Option<KeptSet>; KEPT_SETS],
+    seen: [Option<KernelKey>; KEPT_SETS],
+}
+
+/// A kept set of kernels, what it was built from and the heap bytes it holds.
+struct KeptSet {
+    key: KernelKey,
+    kernels: Arc<ResampleKernels>,
+    bytes: usize,
+}
+
+/// What [`KeptKernels::find`] found for a key.
+enum Found {
+    /// A kept set of the key.
+    Kept(Arc<ResampleKernels>),
+    /// None, and the key was met among the last built: keep the set.
+    Again,
+    /// None, or the lock was held: build the set for this call alone.
+    Not,
+}
+
+/// The process's kept kernels.
+static KEPT_KERNELS: KeptKernels = KeptKernels::new(KEPT_BYTES);
+
+impl KeptKernels {
+    const fn new(most_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(KeptState {
+                sets: [const { None }; KEPT_SETS],
+                seen: [None; KEPT_SETS],
+            }),
+            most_bytes,
+        }
+    }
+
+    /// [`ResampleKernels::resample_into`] over the kernels of `key`, the
+    /// passes reading and writing the sizes given: a kept set's, or a set
+    /// built now, kept when its key was met among the last built.
+    fn resample_into<const C: usize>(
+        &self,
+        key: &KernelKey,
+        data: &[u8],
+        (source, target): ((usize, usize), (usize, usize)),
+        buffers: Buffers,
+        out: &mut [u8],
+    ) {
+        self.with_kernels::<C, _>(key, |kernels| {
+            kernels.resample_into::<C>(data, source, target, buffers, out);
+        });
+    }
+
+    /// `run` over the kernels of `key`: a kept set's, or a set built now,
+    /// kept when its key was met among the last built. The lock is released
+    /// before `run` starts, so no call waits on another's resample.
+    fn with_kernels<const C: usize, R>(
+        &self,
+        key: &KernelKey,
+        run: impl FnOnce(&ResampleKernels) -> R,
+    ) -> R {
+        match self.find(key) {
+            Found::Kept(kernels) => run(&kernels),
+            Found::Again => {
+                let kernels = Arc::new(ResampleKernels::new::<C>(key));
+                // The sets pushed out are freed here, the lock released.
+                drop(self.keep(*key, &kernels));
+                run(&kernels)
+            }
+            Found::Not => run(&ResampleKernels::new::<C>(key)),
+        }
+    }
+
+    /// The kernels of `key` for a caller that runs them more than once (the
+    /// frames of a clip): a kept set, or one built now and kept. It looks at
+    /// the kept sets alone and never puts a key on the keys met once.
+    fn shared<const C: usize>(&self, key: KernelKey) -> Arc<ResampleKernels> {
+        let kept = self.try_state().and_then(|mut state| state.kept(&key));
+        if let Some(kernels) = kept {
+            return kernels;
+        }
+        let kernels = Arc::new(ResampleKernels::new::<C>(&key));
+        drop(self.keep(key, &kernels));
+        kernels
+    }
+
+    /// The slots, unless another call holds them: `try_lock` and never
+    /// `lock`, so a request that meets the lock held builds its own kernels
+    /// in place of waiting for another request's. Nothing that can panic
+    /// runs while they are held (compares, moves of slots, an `Arc` clone):
+    /// should a holder panic all the same, every slot is still whole, so a
+    /// poisoned lock is read as it stands. Its callers, `find`, `keep` and
+    /// `shared`, end the guard's scope before they return, and what they
+    /// return (`Found`, the pushed-out sets, a kept set's `Arc`) owns no
+    /// guard, so nothing that runs over the kernels holds the lock.
+    fn try_state(&self) -> Option<MutexGuard<'_, KeptState>> {
+        match self.state.try_lock() {
+            Ok(state) => Some(state),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// The kept set of `key`, moved to the front; else whether `key` was
+    /// met among the last built (taken off that list), or not (put on it).
+    fn find(&self, key: &KernelKey) -> Found {
+        let Some(mut state) = self.try_state() else {
+            return Found::Not;
+        };
+        if let Some(kernels) = state.kept(key) {
+            return Found::Kept(kernels);
+        }
+        if take_seen(&mut state.seen, key) {
+            Found::Again
+        } else {
+            state.seen.rotate_right(1);
+            state.seen[0] = Some(*key);
+            Found::Not
+        }
+    }
+
+    /// Keeps `kernels`, built from `key`, in front of the kept sets, in
+    /// place of the least recently used ones it needs the room of, and takes
+    /// `key` off the keys met once; a set larger than the bytes bound by
+    /// itself is not kept and pushes nothing out, nor is a set another call
+    /// kept meanwhile. Returns the sets pushed out, which the caller frees
+    /// after the lock is released.
+    fn keep(&self, key: KernelKey, kernels: &Arc<ResampleKernels>) -> [Option<KeptSet>; KEPT_SETS] {
+        let mut dropped: [Option<KeptSet>; KEPT_SETS] = [const { None }; KEPT_SETS];
+        let bytes = kernels.held_bytes();
+        if bytes > self.most_bytes {
+            return dropped;
+        }
+        if let Some(mut state) = self.try_state() {
+            take_seen(&mut state.seen, &key);
+            let sets = &mut state.sets;
+            if !sets.iter().flatten().any(|kept| kept.key == key) {
+                let mut held: usize = sets.iter().flatten().map(|kept| kept.bytes).sum();
+                // The last slot is emptied for the shift; then the least
+                // recently used sets go until the new one fits.
+                for index in (0..KEPT_SETS).rev() {
+                    let full = index == KEPT_SETS - 1 || held + bytes > self.most_bytes;
+                    if full && sets[index].is_some() {
+                        dropped[index] = sets[index].take();
+                        held -= dropped[index].as_ref().map_or(0, |kept| kept.bytes);
+                    }
+                }
+                sets.rotate_right(1);
+                sets[0] = Some(KeptSet {
+                    key,
+                    kernels: Arc::clone(kernels),
+                    bytes,
+                });
+            }
+        }
+        dropped
+    }
+}
+
+impl KeptState {
+    /// The kept set of `key`, moved to the front.
+    #[inline(always)]
+    fn kept(&mut self, key: &KernelKey) -> Option<Arc<ResampleKernels>> {
+        for index in 0..KEPT_SETS {
+            if let Some(kept) = &self.sets[index] {
+                if kept.key == *key {
+                    let kernels = Arc::clone(&kept.kernels);
+                    self.sets[..=index].rotate_right(1);
+                    return Some(kernels);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Takes `key` off the keys met once, if it is there: whether it was.
+fn take_seen(seen: &mut [Option<KernelKey>; KEPT_SETS], key: &KernelKey) -> bool {
+    let Some(index) = seen.iter().position(|seen| *seen == Some(*key)) else {
+        return false;
+    };
+    seen[index] = None;
+    seen[index..].rotate_left(1);
+    true
 }
 
 /// The `window` (`x, y, width, height` of the output) of
@@ -4277,41 +4695,26 @@ fn resize_pil_bytes_window<const C: usize>(
     quantization: KernelQuantization,
 ) -> Vec<u8> {
     debug_assert!(x + w <= out_w && y + h <= out_h);
+    let sizes = ((in_w, in_h), (out_w, out_h));
+    let key = KernelKey::of_window::<C>(sizes, (x, y, w, h), (filter, quantization));
     let (in_w, in_h, out_w, out_h) = (in_w as usize, in_h as usize, out_w as usize, out_h as usize);
     let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let width = || FixedKernel::new(in_w, out_w, filter, quantization).window(x..x + w);
-    let height = || FixedKernel::new(in_h, out_h, filter, quantization).window(y..y + h);
+    let resample = |data: &[u8], source: (usize, usize)| {
+        let mut out = Buffers::Fresh.output(w * h * C);
+        let pass = (source, (w, h));
+        KEPT_KERNELS.resample_into::<C>(&key, data, pass, Buffers::Fresh, &mut out);
+        out
+    };
     match (in_w != out_w, in_h != out_h) {
         (false, false) => crop_bytes::<C>(data, in_w, (x, y, w, h)),
         // The window's rows are the source's: their columns alone.
-        (true, false) => pil_resample_horizontal::<C>(
-            &data[y * in_w * C..(y + h) * in_w * C],
-            h,
-            in_w,
-            w,
-            &width(),
-            Buffers::Fresh,
-        ),
+        (true, false) => resample(&data[y * in_w * C..(y + h) * in_w * C], (in_w, h)),
         // The window's columns are the source's: their rows alone.
-        (false, true) => pil_resample_vertical::<C>(
-            &crop_bytes::<C>(data, in_w, (x, 0, w, in_h)),
-            h,
-            w,
-            &height(),
-            Buffers::Fresh,
-        ),
-        (true, true) => pil_resample_both::<C>(
-            data,
-            (in_w, in_h),
-            (w, h),
-            &width(),
-            &height(),
-            PIL_BAND_BYTES,
-            Buffers::Fresh,
-        ),
+        (false, true) => resample(&crop_bytes::<C>(data, in_w, (x, 0, w, in_h)), (w, in_h)),
+        (true, true) => resample(data, (in_w, in_h)),
     }
 }
 
@@ -4418,15 +4821,15 @@ pub fn resize_bicubic_torch_aa_rgb(
 }
 
 /// The kernels a BICUBIC resize of RGB bytes builds for one source and target
-/// size, kept for the frames of a clip: every frame of that size runs the
-/// passes over the one set, where the one-off call computes the taps of
-/// each axis that changes again. The same taps through the same passes, so a
-/// frame's bytes are the one-off call's.
+/// size, shared by the frames of a clip: every frame of that size runs the
+/// passes over the one set, the process's kept set of that key where it has
+/// one ([`KEPT_KERNELS`]), where the one-off call may build each axis's taps
+/// again. The same taps through the same passes, so a frame's bytes are the
+/// one-off call's.
 pub(crate) struct ClipBicubic {
     source: (usize, usize),
     target: (usize, usize),
-    width: Option<FixedKernel>,
-    height: Option<FixedKernel>,
+    kernels: Arc<ResampleKernels>,
 }
 
 impl ClipBicubic {
@@ -4455,18 +4858,13 @@ impl ClipBicubic {
         target: (u32, u32),
         quantization: KernelQuantization,
     ) -> Option<Self> {
-        let source = (source.0 as usize, source.1 as usize);
-        let target = (target.0 as usize, target.1 as usize);
+        let key = KernelKey::of::<3>((source, target), (PilResizeFilter::Bicubic, quantization));
+        let (source, target) = key.sides();
         let empty = [source.0, source.1, target.0, target.1].contains(&0);
-        let kernel = |from: usize, to: usize| {
-            let filter = PilResizeFilter::Bicubic;
-            (from != to).then(|| FixedKernel::new(from, to, filter, quantization))
-        };
         (frames > 1 && !empty && source != target).then(|| Self {
             source,
             target,
-            width: kernel(source.0, target.0),
-            height: kernel(source.1, target.1),
+            kernels: KEPT_KERNELS.shared::<3>(key),
         })
     }
 
@@ -4483,25 +4881,11 @@ impl ClipBicubic {
         if !self.takes(width, height) || data.len() != expected {
             return None;
         }
-        let (band, fresh) = (PIL_BAND_BYTES, Buffers::Fresh);
-        match (&self.width, &self.height) {
-            (Some(width), Some(height)) => Some(pil_resample_both::<3>(
-                data,
-                self.source,
-                self.target,
-                width,
-                height,
-                band,
-                fresh,
-            )),
-            (Some(width), None) => Some(pil_resample_horizontal::<3>(
-                data, in_h, in_w, out_w, width, fresh,
-            )),
-            (None, Some(height)) => {
-                Some(pil_resample_vertical::<3>(data, out_h, in_w, height, fresh))
-            }
-            (None, None) => None,
-        }
+        let mut out = Buffers::Fresh.output(out_w * out_h * 3);
+        let (source, target) = (self.source, self.target);
+        self.kernels
+            .resample_into::<3>(data, source, target, Buffers::Fresh, &mut out);
+        Some(out)
     }
 
     /// [`Self::resize`]'s bytes as an image of the target size.
@@ -4898,7 +5282,7 @@ fn torch_aa_weights(
     let mut bounds = Vec::with_capacity(out_size);
     let mut values = vec![0.0_f32; out_size * max_taps];
     for (i, row) in values.chunks_exact_mut(max_taps).enumerate() {
-        let center = (f64::from(scale) * (i as f64 + 0.5)) as f32;
+        let center = torch_aa_center(scale, i);
         let start = (f64::from(center - support) + 0.5).max(0.0) as usize;
         let end = ((f64::from(center + support) + 0.5) as usize).min(in_size);
         let count = end.saturating_sub(start).min(max_taps);
@@ -4920,6 +5304,15 @@ fn torch_aa_weights(
         stride: max_taps,
     };
     (bounds, weights)
+}
+
+/// The center of output sample `i` in source coordinates, as torch takes it:
+/// computed in `f64`, kept as `f32`. At a scale of 1 that is `i + 0.5` exactly
+/// for every `i` below `2^23`; from `2^23` an `f32` has no halves, so the
+/// center rounds to a whole number.
+#[inline(always)]
+fn torch_aa_center(scale: f32, i: usize) -> f32 {
+    (f64::from(scale) * (i as f64 + 0.5)) as f32
 }
 
 /// The taps' weights of one axis of the torch-style resize in one buffer:
@@ -4964,7 +5357,8 @@ fn torch_aa_plain_until(count: usize) -> usize {
 /// values on the byte scale out, nothing rounded. The kernel is Keys cubic
 /// `a = -0.5` widened by the downscale factor, with torch's `f32` weights and
 /// its compiled loop's order of roundings (`torch_aa_passes`), so an output is
-/// the reference's bit for bit; the width pass runs first.
+/// the reference's bit for bit; the width pass runs first, and is left out
+/// where the width does not change ([`torch_aa_width_is_kept`]).
 pub(crate) fn resize_bicubic_torch_aa_f32(
     data: &[u8],
     width: u32,
@@ -5071,7 +5465,7 @@ impl TorchAaBicubicWeights {
 }
 
 /// Refuses `data` unless it holds `width x height` interleaved RGB bytes.
-fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> {
+pub(crate) fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> {
     if data.len() != width.saturating_mul(height).saturating_mul(3) {
         return Err(TransformError::ShapeError(format!(
             "torch bicubic RGB source has {} bytes, expected {} for {width}x{height}",
@@ -5090,9 +5484,10 @@ fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> 
 /// by the downscale factor, with torch's `f32` weights and its compiled
 /// loop's order of roundings (`torch_aa_passes`), so an output is the
 /// reference's bit for bit; the width pass runs first, and reads the table
-/// instead of a normalized copy of the image. The rows go through a strip of
-/// one row, copied into their three planes as each is done, so no buffer of
-/// the whole output is taken.
+/// instead of a normalized copy of the image (where the width does not change
+/// the window reads the table instead, [`torch_aa_width_is_kept`]). The rows
+/// go through a strip of one row, copied into their three planes as each is
+/// done, so no buffer of the whole output is taken.
 pub(crate) fn resize_bilinear_torch_aa_normalized(
     data: &[u8],
     width: u32,
@@ -5166,7 +5561,9 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
 /// The passes of torch's antialiased resize over `data` (rows of `in_w`
 /// interleaved RGB bytes, each read through `sample` as the float the
 /// reference's tensor holds) on the weights of both axes, on the fused
-/// multiply-add body where the processor has the instruction.
+/// multiply-add body where the processor has the instruction and on the
+/// portable passes elsewhere; either leaves the width pass out where
+/// [`torch_aa_width_is_kept`].
 fn torch_aa_resize<F: FnMut(&[f32])>(
     data: &[u8],
     in_w: usize,
@@ -5178,7 +5575,48 @@ fn torch_aa_resize<F: FnMut(&[f32])>(
     if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
     }
-    torch_aa_passes(data, in_w, x, &mut y, sample)
+    torch_aa_passes_chosen(data, in_w, x, &mut y, sample)
+}
+
+/// Whether the width pass of the torch-style resize over rows of `in_w`
+/// pixels is left out for the weights `x`: where the width does not change,
+/// at every width. That is what the reference does: torch's separable kernel
+/// passes an axis only where its size changes, so at an unchanged width every
+/// value reaches the height pass as it is.
+///
+/// The width pass gives the same bits only in part. At a scale of 1
+/// [`torch_aa_weights`] gives each output sample its own source sample at
+/// weight exactly 1 and its other taps weight exactly 0 up to a width of
+/// `2^23`, so each sum is the value and zeros, taken exactly, and the pass
+/// hands on every value that is finite and not `-0.0` unchanged. (A zero
+/// weight times an infinite neighbor is NaN, and `-0.0` plus the `+0.0` of a
+/// zero weight times a positive neighbor is `+0.0`.) Past `2^23` a center
+/// loses its half ([`torch_aa_center`]) and the taps shift. On those values
+/// and widths the width pass parted from the reference; leaving it out does
+/// not. Today's callers give only finite values that are not `-0.0` (bytes,
+/// and step3_vl's CLIP table), on which the two agree bit for bit up to a
+/// width of `2^23`.
+fn torch_aa_width_is_kept(in_w: usize, x: &TorchAaAxis<'_>) -> bool {
+    x.bounds.len() == in_w
+}
+
+/// [`torch_aa_passes`], or the passes that leave the width pass out where
+/// [`torch_aa_width_is_kept`]: the passes of every processor without the
+/// fused multiply-add body ([`torch_aa_passes_fma`]), which chooses the same
+/// way.
+#[inline(always)]
+fn torch_aa_passes_chosen<F: FnMut(&[f32])>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    if torch_aa_width_is_kept(in_w, x) {
+        torch_aa_passes_of::<F, true>(data, in_w, x, y, sample)
+    } else {
+        torch_aa_passes(data, in_w, x, y, sample)
+    }
 }
 
 /// One axis of the torch-style resize: per output sample the first source
@@ -5219,6 +5657,25 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
+    torch_aa_passes_of::<F, false>(data, in_w, x, y, sample)
+}
+
+/// [`torch_aa_passes`], with the width pass left out where `WIDTH_KEPT`
+/// ([`torch_aa_width_is_kept`]): the window's rows are then the source's
+/// values. A constant, so the passes that run the width pass compile without
+/// the other's branch. Under test it records which body ran and checks that
+/// each band's fill writes its rows of the window and nothing else
+/// ([`torch_aa_test`]).
+#[inline(always)]
+fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    #[cfg(test)]
+    torch_aa_test::ran(WIDTH_KEPT);
     let &mut TorchAaRows {
         axis: ref y,
         strip,
@@ -5260,10 +5717,13 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
         "an output row's taps end no earlier than those of the row above"
     );
     let mut rows = plain_f32(kept * out_w * 3);
-    let mut band = plain_f32(in_w * BAND * 4);
+    // A kept width reads the source into the window and takes neither the
+    // band nor its sums.
+    let band_pixels = if WIDTH_KEPT { 0 } else { BAND * 4 };
+    let mut band = plain_f32(in_w * band_pixels);
     let (band, _) = band.as_chunks_mut::<4>();
     let (band, _) = band.as_chunks_mut::<BAND>();
-    let mut sums = plain_f32(out_w * BAND * 4);
+    let mut sums = plain_f32(out_w * band_pixels);
     let (sums, _) = sums.as_chunks_mut::<4>();
     let (sums, _) = sums.as_chunks_mut::<BAND>();
     // The first strip pushes each row by its first tap, so no fill runs
@@ -5274,78 +5734,103 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
-        let dst = &mut rows[(index * BAND % kept) * out_w * 3..][..src.len() / in_w * out_w];
-        // A whole band is filled a pixel at a time, its eight rows together:
-        // the four values of a pixel in a row are four bytes in a row of the
-        // source, so each is one load and one conversion, the eight write the
-        // pixel's two cache lines whole, and the steps of the loop are paid
-        // once for the eight. Each row is cut to its `in_w` pixels, so a
-        // pixel and the next index it without a bounds check.
-        let (all, _) = src.as_chunks::<3>();
-        if all.len() == BAND * in_w {
-            let lines: [&[[u8; 3]]; BAND] = std::array::from_fn(|row| &all[row * in_w..][..in_w]);
-            for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
-                for (values, pixels) in values.iter_mut().zip(&lines) {
-                    let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
-                    *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
-                }
+        let (at, len) = ((index * BAND % kept) * out_w * 3, src.len() / in_w * out_w);
+        #[cfg(test)]
+        let window = WIDTH_KEPT.then(|| torch_aa_test::poison(&mut rows, at..at + len));
+        let dst = &mut rows[at..][..len];
+        if WIDTH_KEPT {
+            // The window's rows are the source's values (`torch_aa_width_is_kept`),
+            // read four pixels at a time so that their conversions run side by
+            // side; the source is whole pixels, so a value's channel is its
+            // index modulo three.
+            let (quads, rest) = src.as_chunks::<12>();
+            let (outs, outs_rest) = dst.as_chunks_mut::<12>();
+            for (out, quad) in outs.iter_mut().zip(quads) {
+                *out = std::array::from_fn(|k| sample(k % 3, quad[k]));
+            }
+            for (out, (k, &byte)) in outs_rest.iter_mut().zip(rest.iter().enumerate()) {
+                *out = sample(k % 3, byte);
             }
         } else {
-            // A last band of fewer rows is filled `BAND_TILE` pixels at a time,
-            // every row of them before the next pixels. The rows of a pixel lie
-            // side by side, so a row filled across the whole width writes one
-            // value a cache line, and on a wide image the band has left the first
-            // cache level before the next row comes back to the same lines.
-            for first in (0..in_w).step_by(BAND_TILE) {
-                let tile = first..(first + BAND_TILE).min(in_w);
-                for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-                    let (pixels, _) = src.as_chunks::<3>();
-                    let nexts = pixels.get(first + 1..).unwrap_or_default();
-                    for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
-                        .iter_mut()
-                        .zip(&pixels[tile.clone()])
-                        .zip(nexts)
-                    {
-                        values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+            // A whole band is filled a pixel at a time, its eight rows together:
+            // the four values of a pixel in a row are four bytes in a row of the
+            // source, so each is one load and one conversion, the eight write the
+            // pixel's two cache lines whole, and the steps of the loop are paid
+            // once for the eight. Each row is cut to its `in_w` pixels, so a
+            // pixel and the next index it without a bounds check.
+            let (all, _) = src.as_chunks::<3>();
+            if all.len() == BAND * in_w {
+                let lines: [&[[u8; 3]]; BAND] =
+                    std::array::from_fn(|row| &all[row * in_w..][..in_w]);
+                for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
+                    for (values, pixels) in values.iter_mut().zip(&lines) {
+                        let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
+                        *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                    }
+                }
+            } else {
+                // A last band of fewer rows is filled `BAND_TILE` pixels at a time,
+                // every row of them before the next pixels. The rows of a pixel lie
+                // side by side, so a row filled across the whole width writes one
+                // value a cache line, and on a wide image the band has left the first
+                // cache level before the next row comes back to the same lines.
+                for first in (0..in_w).step_by(BAND_TILE) {
+                    let tile = first..(first + BAND_TILE).min(in_w);
+                    for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                        let (pixels, _) = src.as_chunks::<3>();
+                        let nexts = pixels.get(first + 1..).unwrap_or_default();
+                        for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
+                            .iter_mut()
+                            .zip(&pixels[tile.clone()])
+                            .zip(nexts)
+                        {
+                            values[row] =
+                                [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                        }
                     }
                 }
             }
-        }
-        for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-            let (pixels, _) = src.as_chunks::<3>();
-            if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
-                values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
-            }
-        }
-        for (sum, (&(start, count), weights)) in sums.iter_mut().zip(x.bounds.iter().zip(x.weights))
-        {
-            let mut taps = weights[..count].iter().zip(&band[start..start + count]);
-            let mut acc = [[0.0_f32; 4]; BAND];
-            if let Some((&weight, values)) = taps.next() {
-                for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                    *a = weight * v;
+            for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                let (pixels, _) = src.as_chunks::<3>();
+                if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
+                    values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
                 }
             }
-            for (&weight, values) in taps.by_ref().take(torch_aa_plain_until(count)) {
-                for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                    *a += weight * v;
+            for (sum, (&(start, count), weights)) in
+                sums.iter_mut().zip(x.bounds.iter().zip(x.weights))
+            {
+                let mut taps = weights[..count].iter().zip(&band[start..start + count]);
+                let mut acc = [[0.0_f32; 4]; BAND];
+                if let Some((&weight, values)) = taps.next() {
+                    for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
+                        *a = weight * v;
+                    }
                 }
-            }
-            for (&weight, values) in taps {
-                for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
-                    *a = weight.mul_add(v, *a);
+                for (&weight, values) in taps.by_ref().take(torch_aa_plain_until(count)) {
+                    for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
+                        *a += weight * v;
+                    }
                 }
+                for (&weight, values) in taps {
+                    for (a, &v) in acc.as_flattened_mut().iter_mut().zip(values.as_flattened()) {
+                        *a = weight.mul_add(v, *a);
+                    }
+                }
+                *sum = acc;
             }
-            *sum = acc;
-        }
-        for (dst, row) in dst.chunks_exact_mut(out_w * 3).zip(0..BAND) {
-            let (outs, _) = dst.as_chunks_mut::<3>();
-            for (out, sum) in outs.iter_mut().zip(sums.iter()) {
-                let [r, g, b, _] = sum[row];
-                *out = [r, g, b];
+            for (dst, row) in dst.chunks_exact_mut(out_w * 3).zip(0..BAND) {
+                let (outs, _) = dst.as_chunks_mut::<3>();
+                for (out, sum) in outs.iter_mut().zip(sums.iter()) {
+                    let [r, g, b, _] = sum[row];
+                    *out = [r, g, b];
+                }
             }
         }
 
+        #[cfg(test)]
+        if let Some(window) = window {
+            torch_aa_test::check_fill(&rows, window);
+        }
         // The output rows whose last tap this band holds are written now; a
         // row without taps waits for no source row.
         let row = out_w * 3;
@@ -5421,7 +5906,43 @@ fn torch_aa_passes_fma<F: FnMut(&[f32])>(
     y: &mut TorchAaRows<'_, F>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
+    if torch_aa_width_is_kept(in_w, x) {
+        return torch_aa_passes_fma_kept_width(data, in_w, x, y, sample);
+    }
+    torch_aa_passes_fma_width(data, in_w, x, y, sample)
+}
+
+/// [`torch_aa_passes_fma`] where the width changes: the passes that run the
+/// width pass, kept out of line so that they compile to the instructions of
+/// [`torch_aa_passes`] on the instruction alone.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline(never)]
+fn torch_aa_passes_fma_width<F: FnMut(&[f32])>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
     torch_aa_passes(data, in_w, x, y, sample)
+}
+
+/// [`torch_aa_passes_fma`] where [`torch_aa_width_is_kept`]: the passes that
+/// leave the width pass out, out of line. A caller cannot inline the body
+/// that chooses, so the code of a caller of [`torch_aa_resize`] does not
+/// depend on the choice.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline(never)]
+fn torch_aa_passes_fma_kept_width<F: FnMut(&[f32])>(
+    data: &[u8],
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: &mut TorchAaRows<'_, F>,
+    sample: impl Fn(usize, u8) -> f32 + Copy,
+) -> Vec<f32> {
+    torch_aa_passes_of::<F, true>(data, in_w, x, y, sample)
 }
 
 /// [`torch_aa_passes_fma`] on a processor that reports the feature, `None`
@@ -5442,6 +5963,12 @@ fn torch_aa_passes_with_fma<F: FnMut(&[f32])>(
     if !std::arch::is_x86_feature_detected!("fma") {
         return None;
     }
+    #[cfg(test)]
+    if torch_aa_test::fma_hidden() {
+        return None;
+    }
+    #[cfg(test)]
+    torch_aa_test::took_fma();
     // SAFETY: `is_x86_feature_detected!("fma")` answered true just above, the
     // only requirement of a `target_feature(enable = "fma")` function.
     Some(unsafe { torch_aa_passes_fma(data, in_w, x, y, sample) })
@@ -6533,6 +7060,111 @@ pub(crate) fn resize_bicubic_torch_f32(
     torch_cubic_passes(tensor, &x_axis, &y_axis)
 }
 
+/// What the tests of the torch-style passes see of them: which body ran, a
+/// processor without fused multiply-add on one that has it, and the window
+/// around each band's fill of a kept width.
+#[cfg(test)]
+mod torch_aa_test {
+    use std::{
+        cell::{Cell, RefCell},
+        ops::Range,
+    };
+
+    thread_local! {
+        static RAN: Cell<Option<bool>> = const { Cell::new(None) };
+        static FMA_HIDDEN: Cell<bool> = const { Cell::new(false) };
+        static TOOK_FMA: Cell<bool> = const { Cell::new(false) };
+        static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The passes ran, leaving the width pass out or not.
+    pub(super) fn ran(width_kept: bool) {
+        RAN.set(Some(width_kept));
+    }
+
+    /// Whether the last passes on this thread left the width pass out, and
+    /// none recorded after.
+    pub(super) fn take() -> Option<bool> {
+        RAN.take()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn fma_hidden() -> bool {
+        FMA_HIDDEN.get()
+    }
+
+    /// The fused multiply-add body was chosen for the passes that follow.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn took_fma() {
+        TOOK_FMA.set(true);
+    }
+
+    /// Whether the fused multiply-add body was chosen on this thread since
+    /// the last call.
+    pub(super) fn take_fma() -> bool {
+        TOOK_FMA.take()
+    }
+
+    /// `run` with the fused multiply-add body out of reach, as on a processor
+    /// without the instruction.
+    pub(super) fn without_fma<T>(run: impl FnOnce() -> T) -> T {
+        FMA_HIDDEN.set(true);
+        let out = run();
+        FMA_HIDDEN.set(false);
+        out
+    }
+
+    /// The window before a band's fill and the slot of its rows, which the
+    /// check after the fill reads.
+    pub(super) struct Window {
+        before: Vec<f32>,
+        slot: Range<usize>,
+    }
+
+    /// A NaN whose payload no test's `sample` gives, marking a value the fill
+    /// has not written.
+    const UNWRITTEN: u32 = 0x7fc0_dead;
+
+    /// The window before a band's fill, with the slot of rows the fill must
+    /// write set to [`UNWRITTEN`]; the slot is recorded on this thread
+    /// ([`slots`]).
+    pub(super) fn poison(rows: &mut [f32], slot: Range<usize>) -> Window {
+        rows[slot.clone()].fill(f32::from_bits(UNWRITTEN));
+        SLOTS.with_borrow_mut(|slots| slots.push((slot.clone(), rows.len())));
+        Window {
+            before: rows.to_vec(),
+            slot,
+        }
+    }
+
+    /// The slots [`poison`] marked on this thread since the last call, each
+    /// with the window's length, in order.
+    pub(super) fn slots() -> Vec<(Range<usize>, usize)> {
+        SLOTS.take()
+    }
+
+    /// The fill wrote every value of its slot (no [`UNWRITTEN`] is left) and
+    /// no other value of the window.
+    pub(super) fn check_fill(rows: &[f32], Window { before, slot }: Window) {
+        if let Some(i) = rows[slot.clone()]
+            .iter()
+            .position(|v| v.to_bits() == UNWRITTEN)
+        {
+            panic!(
+                "the fill left value {} of its rows unwritten",
+                slot.start + i
+            );
+        }
+        let outside = |i: &usize| !slot.contains(i);
+        if let Some(i) = (0..rows.len())
+            .filter(outside)
+            .find(|&i| rows[i].to_bits() != before[i].to_bits())
+        {
+            panic!("the fill of {slot:?} wrote value {i} of the window");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -7596,9 +8228,11 @@ mod tests {
     }
 
     /// A window of the resample computed alone equals the crop of the whole,
-    /// under both tap quantizations: the LLaVA 1.5 shapes (a 16:9 and a 9:16
-    /// source to a 336 short side, the center crop's window), small windows
-    /// at the edges, an axis kept, both axes kept.
+    /// under both tap quantizations, on each of three calls through the
+    /// process's store (which other tests use at the same time, so the test
+    /// asserts the bytes and not what the store kept): the LLaVA 1.5 shapes
+    /// (a 16:9 and a 9:16 source to a 336 short side, the center crop's
+    /// window), small windows at the edges, an axis kept, both axes kept.
     #[test]
     fn a_window_of_the_resample_equals_the_crop_of_the_whole() {
         let cases = [
@@ -7623,21 +8257,23 @@ mod tests {
                     PilResizeFilter::Bicubic,
                     quantization,
                 );
-                let actual = resize_pil_bytes_window::<3>(
-                    &data,
-                    (in_w as u32, in_h as u32),
-                    (out_w as u32, out_h as u32),
-                    (x as u32, y as u32, w as u32, h as u32),
-                    PilResizeFilter::Bicubic,
-                    quantization,
-                );
-                assert_same_bytes(
-                    &actual,
-                    &crop_bytes::<3>(&whole, out_w, (x, y, w, h)),
-                    &format!(
-                        "{quantization:?} taps, {in_w}x{in_h} -> {out_w}x{out_h}, window {x},{y} {w}x{h}"
-                    ),
-                );
+                for call in 0..3 {
+                    let actual = resize_pil_bytes_window::<3>(
+                        &data,
+                        (in_w as u32, in_h as u32),
+                        (out_w as u32, out_h as u32),
+                        (x as u32, y as u32, w as u32, h as u32),
+                        PilResizeFilter::Bicubic,
+                        quantization,
+                    );
+                    assert_same_bytes(
+                        &actual,
+                        &crop_bytes::<3>(&whole, out_w, (x, y, w, h)),
+                        &format!(
+                            "{quantization:?} taps, {in_w}x{in_h} -> {out_w}x{out_h}, window {x},{y} {w}x{h}, call {call}"
+                        ),
+                    );
+                }
             }
         }
     }
@@ -7905,6 +8541,902 @@ mod tests {
         assert!(!WidthPass::runs_avx2_rows());
     }
 
+    /// [`pil_resample_horizontal_into`] into a buffer of `buffers`, the width
+    /// pass built for the call.
+    fn pil_resample_horizontal<const C: usize>(
+        src: &[u8],
+        rows: usize,
+        in_w: usize,
+        out_w: usize,
+        kernel: &FixedKernel,
+        buffers: Buffers,
+    ) -> Vec<u8> {
+        let mut out = buffers.output(rows * out_w * C);
+        let pass = &WidthPass::new::<C>(kernel);
+        pil_resample_horizontal_into::<C>(src, rows, in_w, out_w, (kernel, pass), &mut out);
+        out
+    }
+
+    /// [`pil_resample_both_into`] into a buffer of `buffers`, the width pass
+    /// built for the call.
+    fn pil_resample_both<const C: usize>(
+        src: &[u8],
+        (in_w, in_h): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        (width, height): (&FixedKernel, &FixedKernel),
+        band_bytes: usize,
+        buffers: Buffers,
+    ) -> Vec<u8> {
+        let mut out = buffers.output(out_h * out_w * C);
+        let width = (width, &WidthPass::new::<C>(width), height);
+        pil_resample_both_into::<C>(
+            src,
+            (in_w, in_h),
+            (out_w, out_h),
+            width,
+            band_bytes,
+            buffers,
+            &mut out,
+        );
+        out
+    }
+
+    /// The kept set of a key, if the store keeps one.
+    fn kept_set(kept: &KeptKernels, key: &KernelKey) -> Option<Arc<ResampleKernels>> {
+        let state = kept
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let set = state.sets.iter().flatten().find(|set| set.key == *key);
+        set.map(|set| Arc::clone(&set.kernels))
+    }
+
+    /// The keys a store keeps, the most recent first, after checking its
+    /// bounds and that each set's bytes are the bytes it holds.
+    fn kept_keys(kept: &KeptKernels) -> Vec<KernelKey> {
+        let state = kept
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sets: Vec<&KeptSet> = state.sets.iter().flatten().collect();
+        let filled = state.sets.iter().take_while(|set| set.is_some()).count();
+        assert_eq!(
+            filled,
+            sets.len(),
+            "the kept sets fill the slots from the front"
+        );
+        assert!(sets.iter().map(|set| set.bytes).sum::<usize>() <= kept.most_bytes);
+        for set in &sets {
+            assert_eq!(set.bytes, set.kernels.held_bytes());
+        }
+        sets.iter().map(|set| set.key).collect()
+    }
+
+    /// The key of a whole resample of sizes the passes index.
+    fn key_of<const C: usize>(
+        ((in_w, in_h), (out_w, out_h)): ((usize, usize), (usize, usize)),
+        kernel: (PilResizeFilter, KernelQuantization),
+    ) -> KernelKey {
+        let [in_w, in_h, out_w, out_h] = [in_w, in_h, out_w, out_h].map(|side| side as u32);
+        KernelKey::of::<C>(((in_w, in_h), (out_w, out_h)), kernel)
+    }
+
+    /// The bytes of `key`'s resample of `data` over a set built for it alone.
+    fn fresh_resample<const C: usize>(data: &[u8], key: &KernelKey) -> Vec<u8> {
+        let (source, target) = key.sides();
+        let mut out = vec![0_u8; target.0 * target.1 * C];
+        let kernels = ResampleKernels::new::<C>(key);
+        kernels.resample_into::<C>(data, source, target, Buffers::Fresh, &mut out);
+        out
+    }
+
+    /// On a store of the test's own, the first call of a key builds a set for
+    /// itself alone, the second builds and keeps one, the third runs over the
+    /// kept set; every one of them, and three calls through the process's
+    /// store (whose state the test does not read), writes the per-sample
+    /// reference's bytes: each filter, quantization and channel
+    /// count over both axes, one axis and a long window, up and down; and one
+    /// color resample large enough to spread over the pool, which this test
+    /// holds as the pool's own tests do.
+    #[test]
+    fn a_kept_set_of_kernels_resamples_the_bytes_of_a_fresh_one() {
+        fn check<const C: usize>(
+            data: &[u8],
+            (in_w, in_h, out_w, out_h): (usize, usize, usize, usize),
+            kernel: (PilResizeFilter, KernelQuantization),
+            what: &str,
+        ) {
+            let (filter, quantization) = kernel;
+            let expected = per_sample_reference_channels::<C>(
+                data,
+                in_w,
+                in_h,
+                out_w,
+                out_h,
+                filter,
+                quantization,
+            );
+            let kept = KeptKernels::new(KEPT_BYTES);
+            let sizes = ((in_w, in_h), (out_w, out_h));
+            let key = key_of::<C>(sizes, kernel);
+            for (call, buffers) in [
+                Buffers::Fresh,
+                Buffers::Pooled,
+                Buffers::Fresh,
+                Buffers::Pooled,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    kept_set(&kept, &key).is_some(),
+                    call >= 2,
+                    "{C} channels, {what}: kept before call {call}"
+                );
+                let mut out = vec![0_u8; out_w * out_h * C];
+                kept.resample_into::<C>(
+                    &key_of::<C>(sizes, kernel),
+                    data,
+                    sizes,
+                    buffers,
+                    &mut out,
+                );
+                assert_same_bytes(
+                    &out,
+                    &expected,
+                    &format!("call {call}, {C} channels, {what}"),
+                );
+            }
+            for _ in 0..3 {
+                let (in_w, in_h, out_w, out_h) =
+                    (in_w as u32, in_h as u32, out_w as u32, out_h as u32);
+                let out =
+                    resize_pil_bytes::<C>(data, in_w, in_h, out_w, out_h, filter, quantization);
+                assert_same_bytes(&out, &expected, &format!("process, {C} channels, {what}"));
+            }
+        }
+        use crate::vision::execution::POOL_TESTS;
+        let _serial = POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Both axes up and down, the height alone and the width alone each
+        // down and up, and a window longer than a row of outputs.
+        const CASES: [(usize, usize, usize, usize); 8] = [
+            (37, 23, 64, 32),
+            (33, 17, 7, 5),
+            (31, 23, 31, 17),
+            (31, 17, 31, 23),
+            (31, 23, 19, 23),
+            (19, 23, 31, 23),
+            (64, 5, 9, 5),
+            (300, 4, 97, 4),
+        ];
+        for quantization in [KernelQuantization::Pillow, KernelQuantization::TorchUint8] {
+            for filter in [
+                PilResizeFilter::Bicubic,
+                PilResizeFilter::Lanczos,
+                PilResizeFilter::Bilinear,
+            ] {
+                for (seed, &case) in CASES.iter().enumerate() {
+                    let (in_w, in_h, out_w, out_h) = case;
+                    let what =
+                        format!("{quantization:?} {filter:?}: {in_w}x{in_h} -> {out_w}x{out_h}");
+                    let kernel = (filter, quantization);
+                    check::<3>(&gradient_rgb(in_w, in_h, seed), case, kernel, &what);
+                    check::<4>(&gradient_rgba(in_w, in_h, seed), case, kernel, &what);
+                    check::<1>(&gradient_grey(in_w, in_h, seed), case, kernel, &what);
+                }
+            }
+            // Past the bytes an operation spreads from, its bands share the set.
+            let pooled = (640, 480, 512, 384);
+            assert!(pooled.2 * pooled.3 * 3 >= 1 << 19);
+            let what = format!("{quantization:?} Bicubic: 640x480 -> 512x384");
+            let data = gradient_rgb(pooled.0, pooled.1, 7);
+            check::<3>(
+                &data,
+                pooled,
+                (PilResizeFilter::Bicubic, quantization),
+                &what,
+            );
+        }
+    }
+
+    /// A key holds everything a set is built from: after a set is kept, a
+    /// resample whose key differs from it in exactly one input (the channel
+    /// count, either side of either size, the filter, the quantization; the
+    /// windows are the next test's) gets
+    /// a set of its own, and writes the bytes of a set built for it alone,
+    /// on its first call, its second and its third. The arm is the host's:
+    /// a kept set's width taps are in the layout of its key's arm.
+    #[test]
+    fn a_key_that_differs_in_one_field_gets_the_bytes_of_its_own_kernels() {
+        fn run<const C: usize>(kept: &KeptKernels, key: &KernelKey, seed: usize) {
+            let (source, target) = key.sides();
+            let data = match C {
+                1 => gradient_grey(source.0, source.1, seed),
+                3 => gradient_rgb(source.0, source.1, seed),
+                _ => gradient_rgba(source.0, source.1, seed),
+            };
+            let expected = fresh_resample::<C>(&data, key);
+            for call in 0..3 {
+                let mut out = vec![0_u8; target.0 * target.1 * C];
+                kept.resample_into::<C>(key, &data, (source, target), Buffers::Fresh, &mut out);
+                assert_same_bytes(&out, &expected, &format!("{key:?}, call {call}"));
+            }
+        }
+        let base = KernelKey::of::<3>(
+            ((41, 29), (23, 17)),
+            (PilResizeFilter::Bicubic, KernelQuantization::Pillow),
+        );
+        let mut variants = vec![
+            (
+                KernelKey {
+                    channels: 1,
+                    ..base
+                },
+                1,
+            ),
+            (
+                KernelKey {
+                    channels: 4,
+                    ..base
+                },
+                4,
+            ),
+        ];
+        for key in [
+            KernelKey {
+                source: (42, 29),
+                ..base
+            },
+            KernelKey {
+                source: (41, 30),
+                ..base
+            },
+            // A whole resample's window is its target.
+            KernelKey {
+                target: (24, 17),
+                window: (0, 0, 24, 17),
+                ..base
+            },
+            KernelKey {
+                target: (23, 18),
+                window: (0, 0, 23, 18),
+                ..base
+            },
+            KernelKey {
+                filter: PilResizeFilter::Lanczos,
+                ..base
+            },
+            KernelKey {
+                filter: PilResizeFilter::Bilinear,
+                ..base
+            },
+            KernelKey {
+                quantization: KernelQuantization::TorchUint8,
+                ..base
+            },
+        ] {
+            variants.push((key, 3));
+        }
+        for (seed, (variant, channels)) in variants.into_iter().enumerate() {
+            assert_ne!(variant, base);
+            let kept = KeptKernels::new(KEPT_BYTES);
+            run::<3>(&kept, &base, seed);
+            let first = kept_set(&kept, &base).expect("the base set is kept");
+            match channels {
+                1 => run::<1>(&kept, &variant, seed),
+                4 => run::<4>(&kept, &variant, seed),
+                _ => run::<3>(&kept, &variant, seed),
+            }
+            let other = kept_set(&kept, &variant).expect("the variant's set is kept");
+            assert!(
+                !Arc::ptr_eq(&first, &other),
+                "{variant:?} shares the base's set"
+            );
+            assert_eq!(kept_keys(&kept), [variant, base]);
+            for key in [base, variant] {
+                let set = kept_set(&kept, &key).expect("kept");
+                let arm = match &set.width {
+                    None => key.arm,
+                    Some((_, WidthPass::Portable)) => WidthArm::Portable,
+                    #[cfg(target_arch = "x86_64")]
+                    Some((_, WidthPass::Avx2(_))) => WidthArm::Avx2,
+                    #[cfg(target_arch = "x86_64")]
+                    Some((_, WidthPass::Avx512(_))) => WidthArm::Avx512,
+                };
+                assert_eq!(arm, key.arm, "{key:?}");
+                assert_eq!(key.arm, WidthArm::here());
+            }
+        }
+    }
+
+    /// A window's key holds its four fields: windows of one resample that
+    /// differ in exactly one of them each get a set of their own and write
+    /// the crop of the whole on their first, second and third call.
+    #[test]
+    fn a_window_that_differs_in_one_field_gets_the_bytes_of_its_own_kernels() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8);
+        let sizes = ((41, 29), (23, 17));
+        let data = gradient_rgb(41, 29, 11);
+        let whole = fresh_resample::<3>(&data, &KernelKey::of::<3>(sizes, kernel));
+        let kept = KeptKernels::new(KEPT_BYTES);
+        let windows = [
+            (3, 2, 9, 7),
+            (4, 2, 9, 7),
+            (3, 3, 9, 7),
+            (3, 2, 10, 7),
+            (3, 2, 9, 8),
+        ];
+        for window in windows {
+            let key = KernelKey::of_window::<3>(sizes, window, kernel);
+            let (x, y, w, h) = <[u32; 4]>::from(window).map(|side| side as usize).into();
+            for call in 0..3 {
+                let mut out = vec![0_u8; w * h * 3];
+                kept.resample_into::<3>(&key, &data, ((41, 29), (w, h)), Buffers::Fresh, &mut out);
+                let expected = crop_bytes::<3>(&whole, 23, (x, y, w, h));
+                assert_same_bytes(&out, &expected, &format!("{window:?}, call {call}"));
+            }
+            assert_eq!(kept_keys(&kept)[0], key);
+        }
+        assert_eq!(kept_keys(&kept).len(), KEPT_SETS);
+    }
+
+    /// The kept sets stay within their bounds: sets are kept from the second
+    /// time their key is met, the most recent first, a set used again moved
+    /// to the front, keys met once pushing no kept set out; no more sets
+    /// than the slots and no more heap bytes together than the bound, the
+    /// least recently used giving way; a set past the bytes bound by itself
+    /// never kept and pushing nothing out. The process's store is made with
+    /// the bytes bound [`KEPT_BYTES`]; its state is not read, as other tests
+    /// resize through it at the same time.
+    #[test]
+    fn the_kept_kernels_hold_the_sets_met_again_within_their_bounds() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        let meet = |kept: &KeptKernels, width: usize| match kept.find(&key(width)) {
+            Found::Kept(_) => "kept",
+            Found::Again => {
+                kept.keep(
+                    key(width),
+                    &Arc::new(ResampleKernels::new::<3>(&key(width))),
+                );
+                "again"
+            }
+            Found::Not => "not",
+        };
+        let kept = KeptKernels::new(1 << 30);
+        for width in 100..106 {
+            assert_eq!(meet(&kept, width), "not");
+            assert_eq!(meet(&kept, width), "again");
+            assert_eq!(meet(&kept, width), "kept");
+        }
+        let last: Vec<_> = (102..106).rev().map(key).collect();
+        assert_eq!(kept_keys(&kept), last);
+        // The oldest kept set, used again, moves to the front.
+        assert_eq!(meet(&kept, 102), "kept");
+        assert_eq!(kept_keys(&kept)[0], key(102));
+        // Keys met once each, more of them than the slots, push nothing out;
+        // the last of them are still known a second time.
+        for width in 200..210 {
+            assert_eq!(meet(&kept, width), "not");
+        }
+        assert_eq!(kept_keys(&kept).len(), KEPT_SETS);
+        assert_eq!(kept_keys(&kept)[0], key(102));
+        assert_eq!(meet(&kept, 209), "again");
+        assert_eq!(kept_keys(&kept)[0], key(209));
+        assert_eq!(meet(&kept, 200), "not");
+
+        // Room for two sets of this size: a third pushes the oldest out.
+        let one_set = ResampleKernels::new::<3>(&key(100)).held_bytes();
+        let kept = KeptKernels::new(2 * one_set + one_set / 2);
+        for width in [100, 101, 102] {
+            meet(&kept, width);
+            meet(&kept, width);
+        }
+        assert_eq!(kept_keys(&kept), [key(102), key(101)]);
+        // A set past the bytes bound by itself is built and run, never kept,
+        // and pushes nothing out.
+        let large = KernelKey::of::<3>(((2000, 40), (32, 32)), kernel);
+        assert!(ResampleKernels::new::<3>(&large).held_bytes() > kept.most_bytes);
+        for _ in 0..3 {
+            let data = gradient_rgb(2000, 40, 1);
+            let mut out = vec![0_u8; 32 * 32 * 3];
+            kept.resample_into::<3>(&large, &data, large.sides(), Buffers::Fresh, &mut out);
+            assert_same_bytes(&out, &fresh_resample::<3>(&data, &large), "large");
+        }
+        assert_eq!(kept_keys(&kept), [key(102), key(101)]);
+
+        assert_eq!(KEPT_KERNELS.most_bytes, KEPT_BYTES);
+    }
+
+    /// The largest sets: a release class's largest resample fits the bound
+    /// four times over; a set of a 100,000- or 1,000,000-pixel-wide source is
+    /// kept in front, the least recently used sets giving way until the bytes
+    /// fit, or, past the bound by itself (how large a set is depends on the
+    /// width pass's arm), refused, pushing no kept set out.
+    #[test]
+    fn the_largest_sets_are_kept_or_refused_by_their_bytes() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let bytes = |key: &KernelKey| ResampleKernels::new::<3>(key).held_bytes();
+        // The 8k class (7680x4320) to the largest plan of a release processor:
+        // four sets of it fit on every arm, whatever the host runs.
+        let release = KernelKey::of::<3>(((7680, 4320), (3584, 2016)), kernel);
+        for filter in [
+            PilResizeFilter::Bicubic,
+            PilResizeFilter::Lanczos,
+            PilResizeFilter::Bilinear,
+        ] {
+            let release = KernelKey { filter, ..release };
+            for arm in arms() {
+                let set = set_on_arm(&release, arm).held_bytes();
+                assert!(4 * set <= KEPT_BYTES, "{filter:?} on {arm:?}: {set} bytes");
+            }
+        }
+        let widest = KernelKey::of::<3>(((1_000_000, 16), (1_000, 16)), kernel);
+        assert!(bytes(&widest) > KEPT_BYTES);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        for key in [
+            release,
+            KernelKey::of::<3>(((100_000, 16), (1_000, 16)), kernel),
+            KernelKey::of::<3>(((100_000, 16), (1_100, 16)), kernel),
+            release,
+            widest,
+            KernelKey::of::<3>(((200_000, 16), (1_000, 16)), kernel),
+        ] {
+            let before = kept_keys(&kept);
+            kept.shared::<3>(key);
+            let after = kept_keys(&kept);
+            if bytes(&key) <= KEPT_BYTES {
+                assert_eq!(after[0], key);
+                // The sets behind it are the most recent of those before it.
+                assert!(before
+                    .iter()
+                    .filter(|kept| **kept != key)
+                    .take(after.len() - 1)
+                    .eq(&after[1..]));
+            } else {
+                assert_eq!(after, before, "a set past the bound is not kept");
+            }
+        }
+    }
+
+    /// A call that panics while it holds the lock does not turn later calls
+    /// into rebuilds or panics: the poisoned lock is read as it stands and the
+    /// kept set still serves, with the same bytes.
+    #[test]
+    fn a_poisoned_lock_keeps_its_sets() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = KernelKey::of::<3>(((41, 29), (23, 17)), kernel);
+        let kept = Arc::new(KeptKernels::new(KEPT_BYTES));
+        let first = kept.shared::<3>(key);
+        let holder = Arc::clone(&kept);
+        let panicked = std::thread::spawn(move || {
+            let _state = holder.state.lock().unwrap();
+            panic!("a holder panics");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(kept.state.is_poisoned());
+        let Found::Kept(again) = kept.find(&key) else {
+            panic!("the kept set is lost to the poisoned lock");
+        };
+        assert!(Arc::ptr_eq(&first, &again));
+        let data = gradient_rgb(41, 29, 3);
+        let mut out = vec![0_u8; 23 * 17 * 3];
+        kept.resample_into::<3>(&key, &data, key.sides(), Buffers::Fresh, &mut out);
+        assert_same_bytes(&out, &fresh_resample::<3>(&data, &key), "poisoned");
+    }
+
+    /// A call that finds the lock held builds its own set, keeps nothing and
+    /// waits for nothing: while this thread holds a store's lock, another
+    /// thread's three calls of one key (a first, a second and a third
+    /// meeting) each find it held and write a fresh set's bytes, and they
+    /// end while the lock is still held. A call that waited for the lock
+    /// would not end until it is released; the bound only fails such a call
+    /// and never one that tries.
+    #[test]
+    fn a_held_lock_builds_a_set_for_the_call_alone() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = KernelKey::of::<3>(((41, 29), (23, 17)), kernel);
+        let kept = Arc::new(KeptKernels::new(KEPT_BYTES));
+        let data = gradient_rgb(41, 29, 5);
+        let expected = fresh_resample::<3>(&data, &key);
+        use std::{sync::mpsc, time::Duration};
+
+        let held = kept.state.lock().unwrap();
+        let (done, ended) = mpsc::channel();
+        let caller = {
+            let kept = Arc::clone(&kept);
+            std::thread::spawn(move || {
+                let mut found = Vec::new();
+                for _ in 0..3 {
+                    found.push(matches!(kept.find(&key), Found::Not));
+                    let mut out = vec![0_u8; 23 * 17 * 3];
+                    kept.resample_into::<3>(&key, &data, key.sides(), Buffers::Fresh, &mut out);
+                    assert_same_bytes(&out, &expected, "held");
+                }
+                done.send(found).unwrap();
+            })
+        };
+        let found = ended.recv_timeout(Duration::from_secs(60));
+        drop(held);
+        caller.join().unwrap();
+        let found = found.expect("a call waited for the held lock");
+        assert_eq!(found, [true; 3], "a call found the held lock free");
+        assert_eq!(kept_keys(&kept), []);
+    }
+
+    /// The store's lock is free when the kernels are handed over: for 1, 3
+    /// and 4 channels, over a kept set, a set met again (kept by this call)
+    /// and a set met once, the closure `with_kernels` hands the kernels to
+    /// (here the test's own) finds another thread's `try_lock` succeeding and
+    /// that thread's look-up of the kept key finding the kept set, then runs
+    /// `ResampleKernels::resample_into` itself, as the store's entry does,
+    /// and writes a fresh set's bytes.
+    #[test]
+    fn the_lock_is_free_when_the_kernels_are_handed_over() {
+        fn check<const C: usize>(seed: usize) {
+            let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+            let key_of_width = |width| KernelKey::of::<C>(((width, 29), (23, 17)), kernel);
+            let kept = KeptKernels::new(KEPT_BYTES);
+            let image = gradient_of::<C>(43, 29, seed);
+            let kept_key = key_of_width(41);
+            for _ in 0..2 {
+                kept.with_kernels::<C, _>(&kept_key, |_| ());
+            }
+            let kept_kernels = kept_set(&kept, &kept_key).expect("kept");
+            assert!(matches!(kept.find(&key_of_width(43)), Found::Not));
+            for (width, what) in [(41, "kept"), (43, "met again"), (42, "met once")] {
+                let key = key_of_width(width);
+                let data = crop_bytes::<C>(&image, 43, (0, 0, width as usize, 29));
+                let expected = fresh_resample::<C>(&data, &key);
+                let (source, target) = key.sides();
+                let mut out = vec![0_u8; target.0 * target.1 * C];
+                let other = kept.with_kernels::<C, _>(&key, |kernels| {
+                    let other = std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                let free = kept.state.try_lock().is_ok();
+                                let found = match kept.find(&kept_key) {
+                                    Found::Kept(set) => Arc::ptr_eq(&set, &kept_kernels),
+                                    Found::Again | Found::Not => false,
+                                };
+                                (free, found)
+                            })
+                            .join()
+                            .unwrap()
+                    });
+                    kernels.resample_into::<C>(&data, source, target, Buffers::Fresh, &mut out);
+                    other
+                });
+                assert_eq!(
+                    other,
+                    (true, true),
+                    "{C} channels, {what}: the lock is free, the kept set found"
+                );
+                assert_same_bytes(&out, &expected, &format!("{C} channels, {what}"));
+            }
+        }
+        check::<1>(9);
+        check::<3>(10);
+        check::<4>(11);
+    }
+
+    /// A gradient of `C` channels.
+    fn gradient_of<const C: usize>(w: usize, h: usize, seed: usize) -> Vec<u8> {
+        match C {
+            1 => gradient_grey(w, h, seed),
+            3 => gradient_rgb(w, h, seed),
+            _ => gradient_rgba(w, h, seed),
+        }
+    }
+
+    /// The arms whose width layouts a set can hold on this target: every
+    /// x86-64 arm, whatever the host runs (the builders are plain code).
+    fn arms() -> Vec<WidthArm> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            vec![WidthArm::Portable, WidthArm::Avx2, WidthArm::Avx512]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            vec![WidthArm::Portable]
+        }
+    }
+
+    /// The 3-channel set of `key` with its width taps in `arm`'s layout.
+    fn set_on_arm(key: &KernelKey, arm: WidthArm) -> ResampleKernels {
+        fn layout(
+            #[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables))] kernel: &FixedKernel,
+            arm: WidthArm,
+        ) -> WidthPass {
+            match arm {
+                WidthArm::Portable => WidthPass::Portable,
+                #[cfg(target_arch = "x86_64")]
+                WidthArm::Avx2 => WidthPass::Avx2(SplitTaps::of_width::<3>(kernel)),
+                #[cfg(target_arch = "x86_64")]
+                WidthArm::Avx512 => WidthPass::Avx512(Avx512Taps::new::<3>(kernel)),
+            }
+        }
+        let mut set = ResampleKernels::new::<3>(key);
+        if let Some((kernel, pass)) = &mut set.width {
+            *pass = layout(kernel, arm);
+        }
+        set
+    }
+
+    /// A set's bytes are the capacity its buffers hold, not their length:
+    /// room reserved past a buffer's length in either kernel's bounds and
+    /// taps, and in the width taps of every layout this target builds (on
+    /// x86-64 the portable, AVX2 and both AVX-512 layouts, whatever the host
+    /// runs), counts element for element.
+    #[test]
+    fn a_set_s_bytes_are_its_buffers_capacity() {
+        fn grow<T>(set: &mut ResampleKernels, values: fn(&mut ResampleKernels) -> &mut Vec<T>) {
+            let before = set.heap_bytes();
+            let room = values(set).capacity();
+            values(set).reserve_exact(room + 64);
+            let added = (values(set).capacity() - room) * size_of::<T>();
+            assert!(added > 0);
+            assert_eq!(
+                set.heap_bytes(),
+                before + added,
+                "{}",
+                std::any::type_name::<T>()
+            );
+        }
+        fn width(set: &mut ResampleKernels) -> &mut FixedKernel {
+            &mut set.width.as_mut().expect("the width changes").0
+        }
+        fn height(set: &mut ResampleKernels) -> &mut FixedKernel {
+            set.height.as_mut().expect("the height changes")
+        }
+        fn pass(set: &mut ResampleKernels) -> &mut WidthPass {
+            &mut set.width.as_mut().expect("the width changes").1
+        }
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        // A short window (the AVX-512 arm groups its outputs) and a long one.
+        let keys = [((41, 29), (23, 17)), ((300, 29), (7, 17))];
+        let mut layouts = Vec::new();
+        for sizes in keys {
+            for arm in arms() {
+                let mut set = set_on_arm(&KernelKey::of::<3>(sizes, kernel), arm);
+                grow(&mut set, |set| &mut width(set).bounds);
+                grow(&mut set, |set| &mut width(set).taps.values);
+                grow(&mut set, |set| &mut width(set).taps.starts);
+                grow(&mut set, |set| &mut height(set).bounds);
+                grow(&mut set, |set| &mut height(set).taps.values);
+                grow(&mut set, |set| &mut height(set).taps.starts);
+                match pass(&mut set) {
+                    WidthPass::Portable => layouts.push("portable"),
+                    #[cfg(target_arch = "x86_64")]
+                    WidthPass::Avx2(_) => {
+                        fn split(set: &mut ResampleKernels) -> &mut SplitTaps {
+                            let WidthPass::Avx2(split) = pass(set) else {
+                                panic!("the AVX2 layout");
+                            };
+                            split
+                        }
+                        grow(&mut set, |set| &mut split(set).hi);
+                        grow(&mut set, |set| &mut split(set).lo);
+                        grow(&mut set, |set| &mut split(set).wide);
+                        grow(&mut set, |set| &mut split(set).fours);
+                        layouts.push("avx2");
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    WidthPass::Avx512(Avx512Taps::Groups(_)) => {
+                        fn groups(set: &mut ResampleKernels) -> &mut GroupTaps {
+                            let WidthPass::Avx512(Avx512Taps::Groups(groups)) = pass(set) else {
+                                panic!("the grouped AVX-512 layout");
+                            };
+                            groups
+                        }
+                        grow(&mut set, |set| &mut groups(set).table);
+                        grow(&mut set, |set| &mut groups(set).steps);
+                        layouts.push("avx512 groups");
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    WidthPass::Avx512(Avx512Taps::Long(_)) => {
+                        fn long(set: &mut ResampleKernels) -> &mut LongTaps {
+                            let WidthPass::Avx512(Avx512Taps::Long(long)) = pass(set) else {
+                                panic!("the long AVX-512 layout");
+                            };
+                            long
+                        }
+                        grow(&mut set, |set| &mut long(set).table);
+                        layouts.push("avx512 long");
+                    }
+                }
+            }
+        }
+        layouts.sort_unstable();
+        layouts.dedup();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            layouts,
+            ["avx2", "avx512 groups", "avx512 long", "portable"]
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(layouts, ["portable"]);
+    }
+
+    /// A set pushed out of the store is returned to the caller of `keep`,
+    /// which frees it after the lock is released, and is found no more:
+    /// once the caller drops what `keep` returned, the pushed-out set's last
+    /// reference is the test's own. The same for a set pushed out by the
+    /// bytes bound.
+    #[test]
+    fn a_set_pushed_out_is_returned_to_the_caller_and_found_no_more() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        let set = |width| Arc::new(ResampleKernels::new::<3>(&key(width)));
+        for (most_bytes, pushing) in [(1 << 30, 104), (0, 102)] {
+            let one_set = set(100).held_bytes();
+            let most_bytes = if most_bytes == 0 {
+                2 * one_set + one_set / 2
+            } else {
+                most_bytes
+            };
+            let kept = KeptKernels::new(most_bytes);
+            let first = set(100);
+            assert!(kept.keep(key(100), &first).iter().all(Option::is_none));
+            for width in 101..pushing {
+                assert!(kept
+                    .keep(key(width), &set(width))
+                    .iter()
+                    .all(Option::is_none));
+            }
+            assert_eq!(Arc::strong_count(&first), 2);
+            let pushed = kept.keep(key(pushing), &set(pushing));
+            let out: Vec<&KeptSet> = pushed.iter().flatten().collect();
+            assert_eq!(out.len(), 1, "one set pushed out by {pushing}");
+            assert_eq!(out[0].key, key(100));
+            assert!(Arc::ptr_eq(&out[0].kernels, &first));
+            assert!(
+                !matches!(kept.find(&key(100)), Found::Kept(_)),
+                "a pushed-out set is found"
+            );
+            drop(pushed);
+            assert_eq!(Arc::strong_count(&first), 1, "a pushed-out set lives on");
+            assert!(!kept_keys(&kept).contains(&key(100)));
+        }
+    }
+
+    /// Through `with_kernels`, which receives the sets `keep` pushes out:
+    /// after a fifth key is kept, the store holds four sets within its bytes,
+    /// the pushed-out key misses, and the pushed-out set's last reference is
+    /// the test's own, so the caller dropped it and put nothing back.
+    #[test]
+    fn a_set_pushed_out_through_the_entry_is_dropped_by_it() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        let meet = |width| kept.with_kernels::<3, _>(&key(width), |_| ());
+        for width in 100..104 {
+            meet(width);
+            meet(width);
+        }
+        let first = kept_set(&kept, &key(100)).expect("kept");
+        meet(104);
+        meet(104);
+        let held = kept_keys(&kept);
+        assert_eq!(held, [104, 103, 102, 101].map(key));
+        let state = kept.state.lock().unwrap();
+        let bytes: usize = state.sets.iter().flatten().map(|kept| kept.bytes).sum();
+        drop(state);
+        assert!(bytes <= KEPT_BYTES);
+        assert!(
+            !matches!(kept.find(&key(100)), Found::Kept(_)),
+            "a pushed-out set is found"
+        );
+        assert_eq!(Arc::strong_count(&first), 1, "a pushed-out set lives on");
+    }
+
+    /// Keeping a key takes exactly that key off the keys met once: of three
+    /// keys met once, the one kept leaves the list, and each of the other two
+    /// is known at its second meeting and kept then.
+    #[test]
+    fn keeping_a_key_takes_only_that_key_off_the_keys_met_once() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        for kept_one in [100, 101, 102] {
+            let kept = KeptKernels::new(KEPT_BYTES);
+            for width in [100, 101, 102] {
+                assert!(matches!(kept.find(&key(width)), Found::Not));
+            }
+            drop(kept.keep(
+                key(kept_one),
+                &Arc::new(ResampleKernels::new::<3>(&key(kept_one))),
+            ));
+            let seen = kept.state.lock().unwrap().seen;
+            assert!(
+                !seen.contains(&Some(key(kept_one))),
+                "{kept_one} still met once"
+            );
+            for width in [100, 101, 102]
+                .into_iter()
+                .filter(|width| *width != kept_one)
+            {
+                assert!(seen.contains(&Some(key(width))), "{width} left the list");
+                assert!(
+                    matches!(kept.find(&key(width)), Found::Again),
+                    "{width} treated as new"
+                );
+            }
+        }
+    }
+
+    /// A clip looks at the kept sets alone and never touches the keys met
+    /// once: after four keys met once by single resizes, one clip, or two
+    /// clips in one request (either order), every one of the four is still
+    /// known at its second meeting; and a key met once by a single resize
+    /// and then kept by a clip leaves the keys met once.
+    #[test]
+    fn a_clip_takes_no_slot_of_the_keys_met_once() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        for clips in [&[200][..], &[200, 201], &[201, 200]] {
+            let kept = KeptKernels::new(KEPT_BYTES);
+            for width in [100, 101, 102, 103] {
+                assert!(matches!(kept.find(&key(width)), Found::Not));
+            }
+            for &clip in clips {
+                let set = kept.shared::<3>(key(clip));
+                assert!(Arc::ptr_eq(
+                    &set,
+                    &kept_set(&kept, &key(clip)).expect("kept")
+                ));
+            }
+            for width in [100, 101, 102, 103] {
+                assert!(
+                    matches!(kept.find(&key(width)), Found::Again),
+                    "clips {clips:?}: {width} pushed off the keys met once"
+                );
+            }
+        }
+        let kept = KeptKernels::new(KEPT_BYTES);
+        for width in [100, 101, 102] {
+            assert!(matches!(kept.find(&key(width)), Found::Not));
+        }
+        drop(kept.shared::<3>(key(101)));
+        let seen = kept.state.lock().unwrap().seen;
+        assert_eq!(seen, [Some(key(102)), Some(key(100)), None, None]);
+    }
+
+    /// A kept set is charged its buffers and the allocation that holds it:
+    /// a height-only set whose buffers take exactly the bound (1x1048568 to
+    /// 1x1) is refused, and a store bounded by exactly a set's charge keeps
+    /// that set.
+    #[test]
+    fn a_set_is_charged_its_buffers_and_its_own_allocation() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let block = size_of::<(AtomicUsize, AtomicUsize, ResampleKernels)>();
+        assert!(block > size_of::<ResampleKernels>());
+        let tall = key_of::<3>(((1, 1_048_568), (1, 1)), kernel);
+        let set = Arc::new(ResampleKernels::new::<3>(&tall));
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(set.heap_bytes(), KEPT_BYTES);
+        }
+        assert_eq!(set.held_bytes(), set.heap_bytes() + block);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        assert!(kept.keep(tall, &set).iter().all(Option::is_none));
+        assert_eq!(
+            kept_keys(&kept),
+            [],
+            "a set past the bound with its block is kept"
+        );
+        let small = key_of::<3>(((100, 40), (32, 32)), kernel);
+        let set = Arc::new(ResampleKernels::new::<3>(&small));
+        let exact = KeptKernels::new(set.held_bytes());
+        drop(exact.keep(small, &set));
+        assert_eq!(
+            kept_keys(&exact),
+            [small],
+            "a set of exactly the bound is refused"
+        );
+    }
+
     /// The banded passes write the per-sample reference's bytes whatever the
     /// band budget: one output row per band (every band carries most of its
     /// rows from the one before), a few rows, the shipped budget and one
@@ -7943,8 +9475,7 @@ mod tests {
                     data,
                     (in_w, in_h),
                     (out_w, out_h),
-                    &width,
-                    &height,
+                    (&width, &height),
                     band_bytes,
                     Buffers::Fresh,
                 );
@@ -7958,8 +9489,7 @@ mod tests {
                     data,
                     (in_w, in_h),
                     (out_w, out_h),
-                    &width,
-                    &height,
+                    (&width, &height),
                     band_bytes,
                     Buffers::Pooled,
                 );
@@ -9697,6 +11227,400 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The width pass is left out exactly where the width does not change:
+    /// at every width from 1 to 2048 a pixel more or less on the output takes
+    /// it, for either filter.
+    #[test]
+    fn the_torch_width_pass_is_left_out_only_at_a_kept_width() {
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            for in_w in 1..=2048_usize {
+                for out_w in [in_w - 1, in_w, in_w + 1] {
+                    if out_w == 0 {
+                        continue;
+                    }
+                    let (bounds, weights) = torch_aa_weights(in_w, out_w, filter);
+                    let x = TorchAaAxis {
+                        bounds: &bounds,
+                        weights: &weights,
+                    };
+                    assert_eq!(
+                        torch_aa_width_is_kept(in_w, &x),
+                        out_w == in_w,
+                        "{in_w} -> {out_w}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Why the width pass parts from the reference past a width of 2^23: the
+    /// center of output sample 2^23 at a scale of 1 is 2^23, not 2^23 + 0.5,
+    /// so the sample's own tap sits half a pixel off (a weight other than 1)
+    /// where below it every center holds its half.
+    #[test]
+    fn a_torch_center_loses_its_half_at_two_to_the_23() {
+        let half = |i: usize| f64::from(torch_aa_center(1.0, i)) - i as f64;
+        assert_eq!(half(0), 0.5);
+        assert_eq!(half((1 << 23) - 1), 0.5, "the last center below 2^23");
+        assert_eq!(half(1 << 23), 0.0, "the center of 2^23");
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            assert_eq!(filter.weight(0.0), 1.0);
+            assert_ne!(filter.weight(0.5), 1.0, "a tap half a pixel off");
+        }
+    }
+
+    /// Where the width is kept, the passes that leave the width pass out
+    /// write the bits of the passes that run it, through the dispatching
+    /// entry point and the generic body: both filters, a byte read as itself
+    /// and through a map of its own a channel (some values negative, one of
+    /// them zero), every byte value in every channel, every width from 1 to
+    /// 48 and every sixteenth up to 2048, heights kept, grown and shrunk over
+    /// whole and short bands, and strips of one row. Every strip handed to
+    /// `full` is compared, and the strips together are the whole output of
+    /// a run in one strip.
+    #[test]
+    fn a_kept_torch_width_reads_as_its_width_pass() {
+        // Rows whose every strip goes to one collector.
+        type StripRows<'a> = TorchAaRows<'a, &'a mut dyn FnMut(&[f32])>;
+        let mapped = |channel: usize, byte: u8| match channel {
+            0 => f32::from(byte) * 0.75 - 3.0,
+            1 => 250.0 - f32::from(byte),
+            _ => f32::from(byte) * 1.5 + 0.125,
+        };
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let widths = (1..=48_usize).chain((64..=2048).step_by(16));
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            for width in widths.clone() {
+                for (height, out_h, strip) in [
+                    (1, 1, 1),
+                    (9, 16, 16),
+                    (9, 16, 1),
+                    (17, 17, 1),
+                    (8, 3, 3),
+                    (8, 3, 1),
+                ] {
+                    let data: Vec<u8> = (0..width * height * 3)
+                        .map(|i| u8::try_from((i * 151 + i / 7) % 256).unwrap())
+                        .collect();
+                    let (x_bounds, x_weights) = torch_aa_weights(width, width, filter);
+                    let (y_bounds, y_weights) = torch_aa_weights(height, out_h, filter);
+                    let x = TorchAaAxis {
+                        bounds: &x_bounds,
+                        weights: &x_weights,
+                    };
+                    assert!(torch_aa_width_is_kept(width, &x));
+                    // Every strip `run` hands to `full`, one after another.
+                    let strips = |strip: usize, run: &mut dyn FnMut(StripRows<'_>) -> Vec<f32>| {
+                        let mut got = Vec::new();
+                        let mut push = |rows: &[f32]| {
+                            assert_eq!(rows.len(), strip * width * 3, "a strip of {strip} rows");
+                            got.extend_from_slice(rows);
+                        };
+                        let last = run(TorchAaRows {
+                            axis: TorchAaAxis {
+                                bounds: &y_bounds,
+                                weights: &y_weights,
+                            },
+                            strip,
+                            full: &mut push,
+                            out: Vec::new(),
+                        });
+                        // The buffer handed back is the last strip.
+                        assert_eq!(bits(&last), bits(&got[got.len() - strip * width * 3..]));
+                        bits(&got)
+                    };
+                    for (name, sample) in [
+                        (
+                            "bytes",
+                            &(|_: usize, byte: u8| f32::from(byte)) as &dyn Fn(usize, u8) -> f32,
+                        ),
+                        ("maps", &mapped as &dyn Fn(usize, u8) -> f32),
+                    ] {
+                        let whole = strips(out_h, &mut |mut rows| {
+                            torch_aa_passes(&data, width, &x, &mut rows, sample)
+                        });
+                        assert_eq!(whole.len(), out_h * width * 3);
+                        let want = strips(strip, &mut |mut rows| {
+                            torch_aa_passes(&data, width, &x, &mut rows, sample)
+                        });
+                        let kept = strips(strip, &mut |mut rows| {
+                            torch_aa_passes_of::<_, true>(&data, width, &x, &mut rows, sample)
+                        });
+                        let entry = strips(strip, &mut |rows| {
+                            torch_aa_resize(&data, width, &x, rows, sample)
+                        });
+                        for (body, got) in [
+                            ("the width pass in strips", want),
+                            ("the generic body", kept),
+                            ("the entry point", entry),
+                        ] {
+                            assert_eq!(
+                                got.len(),
+                                whole.len(),
+                                "{width}x{height} -> {width}x{out_h}, {name}, through {body}"
+                            );
+                            if let Some(i) = (0..whole.len()).find(|&i| got[i] != whole[i]) {
+                                panic!(
+                                    "{width}x{height} -> {width}x{out_h} in strips of {strip}, \
+                                     {name}, through {body}: value {i} is {:#010x}, the width \
+                                     pass's {:#010x}",
+                                    got[i], whole[i]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every byte value in every channel, at a kept width of 256.
+        let data: Vec<u8> = (0..256 * 2 * 3)
+            .map(|i: usize| (i / 3 % 256) as u8)
+            .collect();
+        let weights = TorchAaBicubicWeights::new(256, 2, 256, 3).unwrap();
+        let x = TorchAaAxis {
+            bounds: &weights.x.0,
+            weights: &weights.x.1,
+        };
+        let mut rows = TorchAaRows {
+            axis: TorchAaAxis {
+                bounds: &weights.y.0,
+                weights: &weights.y.1,
+            },
+            strip: 3,
+            full: |_: &[f32]| (),
+            out: Vec::new(),
+        };
+        let sample = |_: usize, byte: u8| f32::from(byte);
+        assert_eq!(
+            bits(&weights.resize(&data).unwrap()),
+            bits(&torch_aa_passes(&data, 256, &x, &mut rows, sample))
+        );
+    }
+
+    /// One resize of `width`x`height` bytes to `out_w`x`out_h` on bicubic
+    /// weights through `run`, and which body ran.
+    fn torch_aa_body_taken(
+        (width, height, out_w, out_h): (usize, usize, usize, usize),
+        run: impl FnOnce(&[u8], &TorchAaAxis<'_>, TorchAaRows<'_, fn(&[f32])>) -> Vec<f32>,
+    ) -> (Vec<f32>, Option<bool>) {
+        let data: Vec<u8> = (0..width * height * 3)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let (x_bounds, x_weights) = torch_aa_weights(width, out_w, TorchAaFilter::Bicubic);
+        let (y_bounds, y_weights) = torch_aa_weights(height, out_h, TorchAaFilter::Bicubic);
+        let x = TorchAaAxis {
+            bounds: &x_bounds,
+            weights: &x_weights,
+        };
+        let rows = TorchAaRows {
+            axis: TorchAaAxis {
+                bounds: &y_bounds,
+                weights: &y_weights,
+            },
+            strip: out_h,
+            full: (|_: &[f32]| ()) as fn(&[f32]),
+            out: Vec::new(),
+        };
+        let _ = torch_aa_test::take();
+        let out = run(&data, &x, rows);
+        (out, torch_aa_test::take())
+    }
+
+    /// Each call site of the choice takes the passes that leave the width pass
+    /// out exactly where the width is kept: through `torch_aa_resize` on the
+    /// fused multiply-add body, and with the instruction hidden, where the
+    /// portable passes choose. A site that decides for itself fails here. The
+    /// first half needs a host with the instruction: a host without it runs
+    /// only the second half, and there no test holds the FMA site.
+    #[test]
+    fn torch_aa_resize_takes_the_kept_body_where_the_width_is_kept() {
+        #[cfg(target_arch = "x86_64")]
+        let fma = std::arch::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let fma = false;
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        let resize = |shape| {
+            torch_aa_body_taken(shape, |data, x, rows| {
+                torch_aa_resize(data, shape.0, x, rows, bytes)
+            })
+        };
+        for (width, height) in [(1, 1), (5, 9), (64, 17), (333, 24)] {
+            let kept = (width, height, width, height + 3);
+            let changed = (width, height, width + 1, height + 3);
+            // Which body ran, and whether the fused multiply-add body was
+            // the one chosen: a site that always took the portable passes
+            // would keep the first and lose the second.
+            let taken = |run: &dyn Fn() -> (Vec<f32>, Option<bool>)| {
+                let _ = torch_aa_test::take_fma();
+                let (_, width_kept) = run();
+                (width_kept, torch_aa_test::take_fma())
+            };
+            if fma {
+                assert_eq!(
+                    taken(&|| resize(kept)),
+                    (Some(true), true),
+                    "{kept:?} on the FMA body"
+                );
+                assert_eq!(
+                    taken(&|| resize(changed)),
+                    (Some(false), true),
+                    "{changed:?} on the FMA body"
+                );
+            }
+            assert_eq!(
+                taken(&|| torch_aa_test::without_fma(|| resize(kept))),
+                (Some(true), false),
+                "{kept:?} without FMA"
+            );
+            assert_eq!(
+                taken(&|| torch_aa_test::without_fma(|| resize(changed))),
+                (Some(false), false),
+                "{changed:?} without FMA"
+            );
+        }
+    }
+
+    /// The portable site (`torch_aa_passes_chosen`, the passes without the
+    /// fused multiply-add body) takes the kept body exactly where the width
+    /// is kept, with the width pass's bits.
+    #[test]
+    fn the_portable_passes_take_the_kept_body_where_the_width_is_kept() {
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        for (width, height) in [(1, 1), (5, 9), (64, 17), (333, 24)] {
+            for (out_w, kept) in [(width, true), (width + 1, false)] {
+                let shape = (width, height, out_w, height + 3);
+                let (got, ran) = torch_aa_body_taken(shape, |data, x, mut rows| {
+                    torch_aa_passes_chosen(data, width, x, &mut rows, bytes)
+                });
+                assert_eq!(ran, Some(kept), "{shape:?}");
+                let (want, _) = torch_aa_body_taken(shape, |data, x, mut rows| {
+                    torch_aa_passes(data, width, x, &mut rows, bytes)
+                });
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{shape:?}");
+            }
+        }
+    }
+
+    /// A kept width's fill writes its band's rows of the window and nothing
+    /// else, checked under test at every band of every kept resize: here over
+    /// whole and short bands, a window of several bands, and the check itself
+    /// shown to refuse a fill one pixel long, one pixel short and one row
+    /// short.
+    #[test]
+    fn a_kept_width_fill_writes_its_rows_and_no_others() {
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        for shape in [
+            (24, 37, 24, 40),
+            (7, 8, 7, 3),
+            (3, 61, 3, 61),
+            (100, 9, 100, 9),
+        ] {
+            let (_, ran) = torch_aa_body_taken(shape, |data, x, mut rows| {
+                torch_aa_passes_of::<_, true>(data, shape.0, x, &mut rows, bytes)
+            });
+            assert_eq!(ran, Some(true));
+        }
+        let (width, rows_in_band) = (5, 2);
+        let len = width * 3 * rows_in_band;
+        let window = |fill: Range<usize>| {
+            let mut rows = vec![1.0_f32; 4 * len];
+            let slot = len..2 * len;
+            let window = torch_aa_test::poison(&mut rows, slot);
+            rows[fill].fill(2.0);
+            std::panic::catch_unwind(|| torch_aa_test::check_fill(&rows, window)).is_ok()
+        };
+        assert!(window(len..2 * len));
+        assert!(!window(len..2 * len + 3), "one pixel long");
+        assert!(!window(len..2 * len - 3), "one pixel short");
+        assert!(!window(len..2 * len - width * 3), "one row short");
+    }
+
+    /// The slot the fill check covers is each band's rows of the source, no
+    /// more and no less: the slots of a kept resize, band after band, are as
+    /// long as the band's rows, together as long as the source, and each
+    /// starts on a row of the window and ends inside it. A slot one pixel
+    /// short would leave the check blind to a fill one pixel short.
+    #[test]
+    fn the_fill_check_covers_each_band_s_rows() {
+        let bytes = |_: usize, byte: u8| f32::from(byte);
+        for shape in [
+            (24, 37, 24, 40),
+            (7, 8, 7, 3),
+            (3, 61, 3, 61),
+            (100, 9, 100, 9),
+            (5, 16, 5, 7),
+        ] {
+            let (width, height) = (shape.0, shape.1);
+            let _ = torch_aa_test::slots();
+            torch_aa_body_taken(shape, |data, x, mut rows| {
+                torch_aa_passes_of::<_, true>(data, width, x, &mut rows, bytes)
+            });
+            let slots = torch_aa_test::slots();
+            let row = width * 3;
+            let bands: Vec<usize> = (0..height)
+                .step_by(8)
+                .map(|first| (height - first).min(8))
+                .collect();
+            assert_eq!(slots.len(), bands.len(), "{shape:?}");
+            for ((slot, window), rows) in slots.iter().zip(&bands) {
+                assert_eq!(slot.len(), rows * row, "{shape:?}: {slot:?}");
+                assert_eq!(slot.start % row, 0, "{shape:?}: {slot:?}");
+                assert!(slot.end <= *window, "{shape:?}: {slot:?} of {window}");
+            }
+            assert_eq!(
+                slots.iter().map(|(slot, _)| slot.len()).sum::<usize>(),
+                height * row,
+                "{shape:?}"
+            );
+        }
+    }
+
+    /// At a kept width the kept body hands every value on as it is, as the
+    /// reference does (torch runs no width pass at an unchanged width): `-0.0`,
+    /// an infinity and a NaN and their neighbors. The width pass moves them:
+    /// `-0.0` beside a positive value comes out `+0.0`, and the neighbor of an
+    /// infinity or a NaN comes out NaN (a zero weight times it).
+    #[test]
+    fn a_kept_width_hands_on_a_negative_zero_an_infinity_and_a_nan() {
+        // One row: the height pass has one tap, of weight 1. Pixel 0's red is
+        // the odd value, every other value 1.
+        let data = [0, 9, 9, 7, 9, 9, 7, 9, 9];
+        for (value, at, width_pass) in [
+            (-0.0_f32, 0, 0.0_f32),
+            (f32::INFINITY, 3, f32::NAN),
+            (f32::NAN, 3, f32::NAN),
+        ] {
+            let sample = move |channel: usize, byte: u8| {
+                if channel == 0 && byte == 0 {
+                    value
+                } else {
+                    1.0
+                }
+            };
+            let shape = (3, 1, 3, 1);
+            let (out, _) = torch_aa_body_taken(shape, |_, x, mut rows| {
+                torch_aa_passes(&data, 3, x, &mut rows, sample)
+            });
+            assert!(
+                out[at].to_bits() == width_pass.to_bits()
+                    || (width_pass.is_nan() && out[at].is_nan()),
+                "{value}: the width pass gives {}",
+                out[at]
+            );
+            let (out, _) = torch_aa_body_taken(shape, |_, x, mut rows| {
+                torch_aa_passes_of::<_, true>(&data, 3, x, &mut rows, sample)
+            });
+            let want: Vec<u32> = data
+                .iter()
+                .enumerate()
+                .map(|(i, &byte)| sample(i % 3, byte).to_bits())
+                .collect();
+            let got: Vec<u32> = out.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want, "{value}: the kept body");
         }
     }
 

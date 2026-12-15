@@ -206,6 +206,7 @@ fn settings(out: &Path, base: Side, head: Side) -> Settings {
         counted_repeats: None,
         counted_jobs: None,
         cores: None,
+        failing: FailingMetrics::default(),
     }
 }
 
@@ -299,8 +300,8 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     assert!(first.warnings.is_empty() && first.instructions.is_empty());
 
     let numbers = read("numbers.md");
-    assert!(numbers.contains("| fresh | 3.00 (new) |"), "{numbers}");
-    assert!(numbers.contains("| retired | 2.00 -> - |"), "{numbers}");
+    assert!(numbers.contains("| fresh | 3.000 (new) |"), "{numbers}");
+    assert!(numbers.contains("| retired | 2.000 -> - |"), "{numbers}");
     let row = |cell: &str| numbers.find(&format!("| {cell} |")).unwrap();
     assert!(row("fresh") < row("retired"), "{numbers}");
     let gate = read("gate.md");
@@ -321,15 +322,65 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
 
     // The folder's two files give the run's pages and its code again, as `report` prints
     // them, under the run's own gate file.
-    let (again, warned) = finished(&out, Some(&gates), None).unwrap();
+    let (again, warned) = finished(&out, Some(&gates), None, &FailingMetrics::default()).unwrap();
     assert_eq!((again.code, warned), (1, 0));
     assert_eq!(again.numbers, numbers);
     assert_eq!(again.gate, gate);
     assert_eq!(again.bars, read("bars.md"));
+    assert_eq!(again.failures, read("failures.md"));
 
     // The folder holds a finished run: a second run does not write over it.
     let error = run_cells(&asked, None, None).unwrap_err();
     assert!(format!("{error:#}").contains("holds a finished run"));
+}
+
+/// A run that fails on allocation calls exits 1 on more calls, and 0 on a time over its gate.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_run_fails_on_a_count_over_its_gate_and_not_on_a_time() {
+    let cells = cell("plain", "", "");
+    let slower = stand_in("2.0000").replace("ns_per_decision=100.0", "ns_per_decision=900.0");
+    let calls = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
+    // The time is gated too, so only the run's failing metrics keep a slower one from failing.
+    let timed = "[[gate]]\npattern = \"/ns_per_decision$\"\nthreshold = 0.01\n";
+    let cases = [
+        (
+            stand_in("3.0000"),
+            calls.clone(),
+            1,
+            "- `plain/4/allocation_calls_per_decision`: 2.000 -> 3.000 (+1.000), gate 1 % **over its gate**",
+        ),
+        (
+            slower.clone(),
+            calls,
+            0,
+            "### Grand Central perf: 0 over a gate that fails the run",
+        ),
+        (slower, FailingMetrics::default(), 1, "- `plain/4/ns_per_decision`: "),
+    ];
+    for (program, failing, code, said) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let base = side(
+            "base",
+            &dir.path().join("base"),
+            &cells,
+            &stand_in("2.0000"),
+        );
+        let head = side("pr", &dir.path().join("head"), &cells, &program);
+        let gates = dir.path().join("gates.toml");
+        fs::write(&gates, format!("{}\n{timed}", report::GATES)).unwrap();
+        let out = dir.path().join("out");
+        let asked = Settings {
+            failing,
+            ..settings(&out, base, head)
+        };
+        assert_eq!(run_cells(&asked, Some(&gates), None).unwrap(), code);
+        let failures = fs::read_to_string(out.join("failures.md")).unwrap();
+        assert!(failures.contains(said), "{failures}");
+    }
 }
 
 #[test]

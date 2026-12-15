@@ -188,10 +188,7 @@ pub(crate) fn a_removal_unwinds(
         );
         assert!(registry.get(&under).is_none(), "no object in the registry");
         assert_eq!(objects.object(row.id), None, "and none in the holder");
-        let Ok(WorkerEvent::Removed {
-            worker_id, worker, ..
-        }) = told
-        else {
+        let Ok(WorkerEvent::Removed { worker_id, worker }) = told else {
             panic!("the registry told no leave");
         };
         assert_eq!(worker_id, under, "the leave of the row's object");

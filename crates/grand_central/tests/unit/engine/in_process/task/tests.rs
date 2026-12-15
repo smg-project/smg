@@ -48,7 +48,7 @@ use crate::{
     },
 };
 
-mod first_report;
+mod publication_order;
 
 pub(in crate::engine::in_process) const MODEL: &str = "model-a";
 

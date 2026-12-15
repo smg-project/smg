@@ -52,8 +52,8 @@ use crate::{
             pair_index::{PdPairIndex, PdWire},
             pd_admission::{self, PdAdmissionGuard, Tried},
             placement::{
-                self, CandidateFilter, PairFailure, PipelinePin, Placed, PlacementFailure,
-                PlacementInputs, RefusalSite,
+                self, CandidateFilter, EngineMiss, PairFailure, PipelinePin, Placed,
+                PlacementFailure, PlacementInputs, RefusalSite,
             },
             prefill_admission::{
                 acquire_prefill, PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection,
@@ -1554,24 +1554,34 @@ impl WorkerSelectionStage {
     ) -> Option<placement::AskDecode<'k>> {
         let (wait, _) = self.decode_call(request, first, |call| {
             let call = placement::DecodeCall { wire: None, ..call };
-            let stripped = self.refs_stripped_decode(
-                request.wire.requires_media_refs,
-                request.routing.language_model_reads_grids,
-            );
-            let media = MediaDemands::NONE
-                .with_wire(Some(request.wire))
-                .with_refs_stripped_decode(stripped);
-            let mut demands = media.demands(
-                request.routing.context_requirements,
-                request.routing.cache_partition,
-            );
-            demands.vision = request.routing.decode_needs_vision && vision_capable(&**first);
-            // The request's own bounds hold where the first's card states no window.
-            let first_window = first.context_length(request.model_id).unwrap_or(0);
-            demands.input_window = demands.input_window.max(first_window);
-            asking.ask_decode(call, first, demands)
+            asking.ask_decode(call, first, self.decode_demands(request, first))
         });
         wait
+    }
+
+    /// What a decode asked again of the controller must hold.
+    fn decode_demands(&self, request: &RequestAgain<'_>, first: &Placed) -> Demands {
+        let stripped = self.refs_stripped_decode(
+            request.wire.requires_media_refs,
+            request.routing.language_model_reads_grids,
+        );
+        let media = MediaDemands::NONE
+            .with_wire(Some(request.wire))
+            .with_refs_stripped_decode(stripped);
+        let mut demands = media.demands(
+            request.routing.context_requirements,
+            request.routing.cache_partition,
+        );
+        demands.vision = request.routing.decode_needs_vision && vision_capable(&**first);
+        // An encode request states no bounds at selection, and the first's
+        // card may state no window: the request's prompt and budget still bind.
+        let first_window = first.context_length(request.model_id).unwrap_or(0);
+        let prompt = u32::try_from(request.tokens.len()).unwrap_or(u32::MAX);
+        let prompt = prompt.max(request.prefill_prompt_tokens);
+        demands.input_window = demands.input_window.max(first_window).max(prompt);
+        let budget = first.stated().max_output_tokens;
+        demands.output_window = demands.output_window.max(budget);
+        demands
     }
 
     /// The second half ([`placement::Asking::decode_placed`]): places the
@@ -2121,6 +2131,8 @@ pub(crate) struct RequestAgain<'a> {
     pub headers: Option<&'a HeaderMap>,
     /// The prompt's token ids, off the request the decode is sent.
     pub tokens: &'a [u32],
+    /// The prompt's length as the prefill reported it, media expanded; zero where it reported none.
+    pub prefill_prompt_tokens: u32,
     /// The retained plan's wire: the decode's request was built for it.
     pub wire: WireConstraint,
     /// The engines the request's failed attempts were sent to.
@@ -2577,6 +2589,8 @@ fn pair_admitted_by(
     wire: Option<WireConstraint>,
     accepts: &dyn Fn(&dyn Worker) -> bool,
 ) -> bool {
+    #[cfg(test)]
+    encode_callers::PAIR_CHECKS.set(encode_callers::PAIR_CHECKS.get() + 1);
     let admitted = |worker: &Arc<dyn Worker>| {
         WireConstraint::admits(wire, worker.as_ref()) && accepts(worker.as_ref())
     };
@@ -4104,9 +4118,8 @@ impl WorkerSelectionStage {
     /// supplied spec whose encode profile is another policy the count
     /// still names the settings' one.
     ///
-    /// Four misses are the placement's own to answer
-    /// ([`placement::pair_and_encoders_by_engine`]), and one test names
-    /// them ([`placement_answers`]). Prefills all at the admission limit
+    /// Four kinds of placement failure precede membership checks on the
+    /// first attempt ([`placement_answers`]). Prefills all at the admission limit
     /// answer as a pair's do, and the route waits. A policy spec that binds
     /// the model no plan with an encode side is the
     /// engine's word on the spec and no state of the fleet: the request is
@@ -4120,11 +4133,7 @@ impl WorkerSelectionStage {
     /// spec is the spec's word: the request is refused with the 429 of
     /// that limit ([`placement::rate_limited`]). Any other miss goes to the
     /// classic lines themselves ([`Self::encode_selection_over`]). They
-    /// name the gap as they name it for a classic request. Where they name
-    /// none, they make this arm's ask once more with their own filter of
-    /// the pair in the three rules' place: a worker that filter leaves out
-    /// can stand in the way of a pair the classic lines place, and behind
-    /// it the engine places that pair.
+    /// check membership before a 503. Only a local miss may retry past a blocking worker.
     ///
     /// The miss of a request that an admission holds is the request's
     /// answer too ([`placement::RequestHold::waits`]): the stage reads the
@@ -4200,7 +4209,7 @@ impl WorkerSelectionStage {
             |rule: CandidateFilter<'_>,
              encode: placement::EncodeAsk<'_>,
              again: bool|
-             -> Result<PlacedEpdSelection, Box<PairFailure>> {
+             -> Result<PlacedEpdSelection, EngineMiss> {
                 let mut encoders = Vec::new();
                 let asked = PlacementInputs {
                     candidate_filter: Some(rule),
@@ -4239,7 +4248,9 @@ impl WorkerSelectionStage {
         // The classic lines' own filter is another rule: their ask lends
         // no cell. It is the request's second ask at this attempt, and
         // says so.
-        let ask = |rule: CandidateFilter<'_>| ask_with(rule, encode, true);
+        let ask = |rule: CandidateFilter<'_>| {
+            ask_with(rule, encode, true).map_err(|miss| miss.into_failure(model_id))
+        };
         // The three rules read what a worker holds from its construction,
         // the generation's encoders and the request's partition demand: the
         // generation keeps their word of its two lists a demand.
@@ -4253,16 +4264,13 @@ impl WorkerSelectionStage {
             false,
         ) {
             Ok(placed) => Ok(placed),
-            Err(failure) if placement_answers(&failure) => {
+            Err(EngineMiss::Pair(failure))
+                if placement_answers(&failure)
+                    || inputs.hold.is_some_and(placement::RequestHold::waits) =>
+            {
                 Err(EpdSelectionFailure::Placement(failure))
             }
-            // So is the miss of a request that an admission holds: the stage
-            // reads the hold and waits for the turn. No classic line names a
-            // gap behind it, and nobody is asked once more.
-            Err(failure) if inputs.hold.is_some_and(placement::RequestHold::waits) => {
-                Err(EpdSelectionFailure::Placement(failure))
-            }
-            Err(failure) => self.encode_selection_over(
+            Err(miss) => self.encode_selection_over(
                 Arc::clone(&snapshot),
                 model_id,
                 inputs,
@@ -4270,7 +4278,11 @@ impl WorkerSelectionStage {
                 demand,
                 prefill_capacity,
                 || stated,
-                Some(if refused { Err(failure) } else { Ok(&ask) }),
+                Some(if refused || matches!(miss, EngineMiss::Saturated) {
+                    Err(miss)
+                } else {
+                    Ok(&ask)
+                }),
                 None,
             ),
         }
@@ -4367,7 +4379,7 @@ impl WorkerSelectionStage {
         demand: EpdDemands,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> EncodeStated,
-        again: Option<Result<AskedAgain<'_>, Box<PairFailure>>>,
+        again: Option<Result<AskedAgain<'_>, EngineMiss>>,
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let needs_encode = !encode_item_hashes.is_empty();
@@ -4389,7 +4401,8 @@ impl WorkerSelectionStage {
                 );
             }
         }
-        let mut available_encode = if needs_encode {
+        let check_availability = needs_encode && !matches!(again, Some(Err(EngineMiss::Saturated)));
+        let mut available_encode = if check_availability {
             Self::available_workers(&snapshot, RoutingPool::GrpcEncode)
         } else {
             Vec::new()
@@ -4409,13 +4422,13 @@ impl WorkerSelectionStage {
                 }
         };
         let capable = |worker: &Arc<dyn Worker>| capable_for(worker, demand.encode);
-        if needs_encode {
+        if check_availability {
             available_encode.retain(capable);
         }
         let registered_encode = snapshot.pool(RoutingPool::GrpcEncode);
         let shedding = self.worker_registry.overload_shed_enabled();
         let mut encode_overload_lifted = false;
-        if needs_encode && available_encode.is_empty() && !shedding {
+        if check_availability && available_encode.is_empty() && !shedding {
             // Mirror placement.rs: without `--worker-overload-shed`, overload
             // is steering-only, so an all-overloaded capable encode pool falls
             // back to its overloaded workers instead of returning 503.
@@ -4433,8 +4446,9 @@ impl WorkerSelectionStage {
         let compatible = |encoder: &Arc<dyn Worker>, worker: &dyn Worker| {
             encoder_feeds(encoder.as_ref(), worker)
         };
-        let registered_ec = |worker: &dyn Worker| {
+        let fed = |worker: &dyn Worker| {
             !needs_encode
+                || registered_encode.is_empty()
                 || registered_encode
                     .iter()
                     .any(|e| capable(e) && compatible(e, worker))
@@ -4444,31 +4458,32 @@ impl WorkerSelectionStage {
                 || worker.worker_type() != &WorkerType::Decode
                 || vision_capable(worker)
         };
+        // Only a cache partition refusal precedes a transient encoder failure.
+        // With no encoder registered, every pair can still be judged for its fields.
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
-        let ec_pair_exists = pair_admitted_by(&pairs, demand.wire, &registered_ec);
-        // The encoders take no cache partition field; the pair takes them all.
-        // The pair must also take the encoder's output and meet the decode
-        // vision demand. A pair that lacks the fields is a fact of membership.
-        // An encoder that is down is not. So this check runs before encoder
-        // health. It waits for a pair that the EC and vision checks below pass.
-        // With no encoder registered, no pair takes an encoder's output yet.
-        // The fields are still a fact of membership, so it judges every pair.
         let partition = demand.partition;
-        let fed = |worker: &dyn Worker| registered_encode.is_empty() || registered_ec(worker);
-        let applies = |worker: &dyn Worker| fed(worker) && partition.met_by(worker);
-        if partition.any()
-            && pair_admitted_by(&pairs, demand.wire, &fed)
-            && (!demand.decode_vision
-                || pair_admitted_by(&pairs, demand.wire, &|worker| {
-                    fed(worker) && decode_vision(worker)
-                }))
+        let no_encoder = needs_encode && available_encode.is_empty();
+        let has_fed_pair =
+            (!no_encoder || partition.any()) && pair_admitted_by(&pairs, demand.wire, &fed);
+        let applies = |worker: &dyn Worker| partition.met_by(worker) && fed(worker);
+        let missing_partition = partition.any()
+            && has_fed_pair
             && !pair_admitted_by(&pairs, demand.wire, &|worker| {
-                applies(worker) && (!demand.decode_vision || decode_vision(worker))
-            })
-        {
+                (!demand.decode_vision || decode_vision(worker)) && applies(worker)
+            });
+        let missing_vision = demand.decode_vision
+            && has_fed_pair
+            && (!partition.any() || missing_partition)
+            && !pair_admitted_by(&pairs, demand.wire, &|worker| {
+                decode_vision(worker) && fed(worker)
+            });
+        if missing_partition && !missing_vision {
             return Err(EpdSelectionFailure::CachePartitionUnsupported(partition));
         }
-        if needs_encode && available_encode.is_empty() {
+        if no_encoder {
+            if let Some(Err(miss @ EngineMiss::Saturated)) = again {
+                return Err(EpdSelectionFailure::Placement(miss.into_failure(model_id)));
+            }
             // Only membership can prove a permanent configuration gap.
             return Err(if registered_encode.iter().any(capable) {
                 EpdSelectionFailure::Unavailable
@@ -4520,7 +4535,7 @@ impl WorkerSelectionStage {
                 EpdSelectionFailure::Unavailable
             });
         }
-        if !ec_pair_exists && pair_admitted_by(&pairs, demand.wire, &|_| true) {
+        if !has_fed_pair && pair_admitted_by(&pairs, demand.wire, &|_| true) {
             // A route the hint demand alone rules out is the hint's refusal:
             // an encoder that would pair takes the references but applies no
             // hints, and the connector advice would not apply.
@@ -4552,17 +4567,12 @@ impl WorkerSelectionStage {
             }
             return Err(EpdSelectionFailure::EcIncompatible);
         }
-        // The pairs are walked for this answer only where the line below reads
-        // it: the refusal, under the decode's vision demand. The preference
-        // walks the pairs that apply the request's fields itself.
-        let vision_pair_exists = demand.decode_vision
-            && pair_admitted_by(&pairs, demand.wire, &|worker| {
-                registered_ec(worker) && decode_vision(worker)
-            });
-        if demand.decode_vision && ec_pair_exists && !vision_pair_exists {
+        if missing_vision {
             return Err(EpdSelectionFailure::DecodeVisionUnsupported);
         }
-        let again = again.transpose().map_err(EpdSelectionFailure::Placement)?;
+        let again = again
+            .transpose()
+            .map_err(|miss| EpdSelectionFailure::Placement(miss.into_failure(model_id)))?;
         // Unknown reference identities may be grid-free. Prefer a vision D
         // when registered, but retain the stripped-hash path otherwise; the
         // post-encode dispatch check rejects actual grids before sending P/D.
@@ -4612,10 +4622,6 @@ impl WorkerSelectionStage {
         if let Some(ask) = again {
             match ask(&eligible) {
                 Ok(placed) => return Ok(placed),
-                // The placement's own answers are this ask's as they are
-                // the first's, but for the wait at the prefills' limit. No
-                // pool explains the other three, and the pair alone, asked
-                // below, is no encode request and would not say them again.
                 Err(failure) if placement_answers(&failure) && !failure.is_at_capacity() => {
                     return Err(EpdSelectionFailure::Placement(failure));
                 }
@@ -5013,18 +5019,14 @@ fn one_key(item_hashes: &[Vec<u8>]) -> Vec<u8> {
     hash.finalize().as_bytes().to_vec()
 }
 
-/// Whether a miss of Grand Central's ask of an encode request with items is
-/// the placement's own to answer
-/// ([`placement::pair_and_encoders_by_engine`]): the wait at the prefills'
-/// limit, and the spec's two verdicts and a decision the engine refused,
-/// which no pool explains. The arm's first ask hands on each of the four
-/// ([`WorkerSelectionStage::encode_by_engine`]). The ask made again behind
-/// a miss hands on the three that no pool explains
-/// ([`WorkerSelectionStage::encode_selection_over`]).
+/// Both encode attempts keep the placement's own answers. Retrying an
+/// overload refusal would count the shed twice. Only the second attempt
+/// leaves the prefill limit to the pair alone.
 fn placement_answers(failure: &PairFailure) -> bool {
     matches!(
         failure.verdict,
         PlacementFailure::PrefillAtCapacity
+            | PlacementFailure::AllOverloaded(_)
             | PlacementFailure::NoPlanBound(_)
             | PlacementFailure::DecisionFailed(_)
             | PlacementFailure::Refused(_)
@@ -5379,6 +5381,7 @@ mod encode_callers;
 #[cfg(test)]
 mod tests {
     mod counted_at_send;
+    mod decode_window;
     mod hints;
     mod lora;
     mod partition;
@@ -8459,6 +8462,7 @@ mod tests {
                 routing,
                 headers: None,
                 tokens: &[1, 2, 3],
+                prefill_prompt_tokens: 0,
                 wire,
                 tried: &[],
                 ledger,
@@ -9190,6 +9194,7 @@ mod tests {
                 routing: &routing,
                 headers: None,
                 tokens: &[1, 2, 3],
+                prefill_prompt_tokens: 0,
                 wire: grpc_wire(RuntimeType::Sglang),
                 tried: &[],
                 ledger: &ledger,
@@ -11305,7 +11310,7 @@ mod tests {
 
     /// One image, placed as an item, for a decode that is held to images or
     /// to none.
-    fn one_image(decode_vision: bool) -> EpdDemands {
+    pub(super) fn one_image(decode_vision: bool) -> EpdDemands {
         EpdDemands {
             wire: None,
             encode: MediaDemands {
