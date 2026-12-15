@@ -1417,8 +1417,8 @@ mod membership_rule {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
-    /// A pod's sockets are where the watch saw it, Ready or not, where its member answered
-    /// from, and where its end withdrew a member; they stand until the watch reports it gone.
+    /// A pod's sockets are where the watch saw it, Ready or not, and its member's latest
+    /// address; they stand until the watch reports it gone, and only the first claim a discovery.
     #[test]
     fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         type Row = fn() -> bool;
@@ -1532,8 +1532,60 @@ mod membership_rule {
             let held = state.read()["r1"].clone();
             held == newer
         };
+        let newer_discovery_at_withdrawn_member_stands: Row = || {
+            let (state, members, _) = watched_pod();
+            let member = NodeState {
+                version: 9,
+                ..entry("r1", ELSEWHERE, NodeStatus::Alive, None)
+            };
+            gossip(&state, "m").merge_state(vec![member]);
+            members.pod_terminating("r1", Some(POD.into()));
+            let newer = NodeState {
+                version: 11,
+                ..entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""))
+            };
+            gossip(&state, "m").merge_state(vec![newer.clone()]);
+            members.pod_deleted("r1");
+            let held = state.read()["r1"].clone();
+            held == newer
+        };
+        let socket_left_for_own_void: Row = || {
+            let (state, members, pod) = watched_pod();
+            let pending = Probe::start(&pod, &state.read(), "m");
+            members.pod_ready("r1", OWN.into());
+            members.pod_terminating("r1", None);
+            members.pod_deleted("r1");
+            let old = answer("r1", POD, NodeStatus::Alive);
+            let late = GossipController::record_in_table(&state, "m", &pending, &old);
+            let held = state.read()["r1"].clone();
+            late.is_none() && held.status() == NodeStatus::Down
+        };
+        let moved_members_left_address_counts: Row = || {
+            let (state, members, pod) = watched_pod();
+            confirm(&state, &pod, "r1", ELSEWHERE);
+            let member = state.read()["r1"].clone();
+            confirm(&state, &member, "r1", "10.1.0.4:7100");
+            let r2 = entry("r2", ELSEWHERE, NodeStatus::Alive, None);
+            gossip(&state, "m").merge_state(vec![r2.clone()]);
+            let pending = Probe::start(&r2, &state.read(), "m");
+            members.pod_deleted("r1");
+            let reply = answer("r2", ELSEWHERE, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+        };
         let wrong: Vec<&str> = [
             ("a discovery elsewhere over termination", elsewhere_stands),
+            (
+                "a newer discovery where a termination withdrew a member",
+                newer_discovery_at_withdrawn_member_stands,
+            ),
+            (
+                "a socket left for this node's own",
+                socket_left_for_own_void,
+            ),
+            (
+                "an address the pod's member moved from",
+                moved_members_left_address_counts,
+            ),
             (
                 "a discovery elsewhere over a socketless termination",
                 socketless_termination_stands,
