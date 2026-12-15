@@ -481,6 +481,30 @@ async fn a_plan_a_narrowed_window_cannot_fit_stops_waiting_at_once() {
     assert_eq!(decode.pd_waiting_rooms(), 0, "the place is given back");
 }
 
+/// A claim holds only if the window read after it is no narrower than the
+/// reading it was made against.
+#[test]
+fn a_claim_holds_only_if_the_window_after_it_is_no_narrower() {
+    for (held, window, after, holds) in [
+        (0, 2, 2, true),
+        (0, 2, 3, true),
+        (1, 2, 1, false),
+        (0, 2, 1, false),
+        (2, 2, 2, false),
+    ] {
+        let decode = decode_worker("http://d-reread:8000", None);
+        assert!(decode.try_admit_pd(held, window));
+        let place = Place::take(decode.as_ref(), 1);
+        let claimed = place.claim(1, window, || after);
+        drop(place);
+        assert_eq!(
+            (claimed, decode.pd_admitted()),
+            (holds, held + usize::from(holds)),
+            "{held} held, a window of {window} then {after}"
+        );
+    }
+}
+
 /// A window that never frees sheds at the deadline, not before it.
 #[tokio::test(start_paused = true)]
 async fn a_full_window_sheds_at_the_deadline() {

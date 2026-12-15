@@ -104,6 +104,10 @@ pub(crate) fn admission_window(worker: &dyn Worker) -> Option<u16> {
     }
 }
 
+fn window_now(worker: &dyn Worker, last: usize) -> usize {
+    admission_window(worker).map_or(last, usize::from)
+}
+
 /// Latch the admission wait. Called once at startup from the router config.
 pub fn set_pd_admission_wait_secs(secs: u64) {
     PD_ADMISSION_WAIT_SECS.store(secs, Ordering::Relaxed);
@@ -167,6 +171,19 @@ impl<'a> Place<'a> {
     /// The notifier the worker fires when this place is worth a new try.
     fn wake(&self) -> Option<Arc<Notify>> {
         self.worker.pd_wake(self.place)
+    }
+
+    /// Claim `rooms` against `window`, this try's reading. A record may narrow
+    /// it meanwhile, so the claim holds only if `reread`, after it, is no narrower.
+    fn claim(&self, rooms: usize, window: usize, reread: impl FnOnce() -> usize) -> bool {
+        if !(self.may_claim() && self.worker.try_admit_pd(rooms, window)) {
+            return false;
+        }
+        if reread() < window {
+            self.worker.release_pd(rooms);
+            return false;
+        }
+        true
     }
 }
 
@@ -272,10 +289,10 @@ pub(crate) async fn admit_decode(
         // A load record may narrow the window during the wait, so each try
         // reads it once and that reading decides the try and names the answer.
         claim_within(wait, wake.as_deref(), || {
-            window = admission_window(decode.as_ref()).map_or(window, usize::from);
+            window = window_now(decode.as_ref(), window);
             if rooms > window {
                 Try::Wider
-            } else if place.may_claim() && decode.try_admit_pd(rooms, window) {
+            } else if place.claim(rooms, window, || window_now(decode.as_ref(), window)) {
                 Try::Claimed
             } else {
                 Try::Full
@@ -360,7 +377,7 @@ pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried 
     };
     let rooms = rooms.max(1);
     let place = Place::take(decode.as_ref(), rooms);
-    let claimed = place.may_claim() && decode.try_admit_pd(rooms, window);
+    let claimed = place.claim(rooms, window, || window_now(decode.as_ref(), window));
     drop(place);
     if claimed {
         Tried::Claimed(PdAdmissionGuard {
