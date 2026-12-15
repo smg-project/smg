@@ -1,4 +1,4 @@
-shows: A closed prompt size range takes the prompts at both of its edges and refuses those one token past either edge.
+shows: A closed prompt size range takes the prompts at both of its edges and leaves those one token past either edge to the next binding.
 
 workers:
   - name: a

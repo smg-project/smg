@@ -6,7 +6,7 @@ workers:
 script:
   # 1000 tokens is the most the first binding takes.
   - send: { as: warm, count: 2, prompt_tokens: 1000 }
-  # One token over it. A repeated prompt stays whole: no index lowers it.
+  # One token over it. A text request has no cached blocks to lower it.
   - send: { as: cold, count: 3, prompt_tokens: 1001 }
 
 expect:

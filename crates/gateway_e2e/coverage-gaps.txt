@@ -16,7 +16,6 @@ admissions.{}.scheduler.queues[].preemptible = before_first_byte
 admissions.{}.scheduler.queues[].preemptible = never
 admissions.{}.scheduler.queues[].reserved_share
 admissions.{}.scheduler.size
-admissions.{}.share
 admissions.{}.share = auto
 bindings[].canary.profile.{decode}
 bindings[].canary.profile.{encode}
@@ -48,7 +47,6 @@ plugins
 plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
-profiles.{}.filter[] = has-capacity
 profiles.{}.filter[] = has-room
 profiles.{}.filter[].has-room
 profiles.{}.filter[].has-room.capacity_per_worker

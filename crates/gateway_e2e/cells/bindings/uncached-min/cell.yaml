@@ -1,11 +1,10 @@
-shows: With no index of cache events, a binding's least uncached size splits the requests by their whole prompt's size.
+shows: With no index of cache events, a binding's least uncached size splits text requests by their whole prompt's size.
 
 workers:
   - name: a
 
 script:
-  # Each send repeats one prompt. An index that held it after the first
-  # answer would put the second below the bound.
+  # Each send repeats one prompt; a text request has no cached blocks to lower it.
   # 1000 tokens is the least the first binding takes.
   - send: { as: cold, count: 2, prompt_tokens: 1000 }
   # One token short of it.
