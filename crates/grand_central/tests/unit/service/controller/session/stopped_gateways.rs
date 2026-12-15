@@ -1,9 +1,8 @@
 //! A gateway process that crashed, and the process that starts again under its name.
 
-use super::*;
-use crate::{
-    service::controller::gateways::tests::lease,
-    store::{LeaseRecord, LeaseState},
+use super::{
+    pages::{counting, paged},
+    *,
 };
 
 /// The first `Hello` of a process that starts again under the name: it states that it
@@ -22,23 +21,52 @@ fn started_again() -> proto::GatewayFrame {
     )
 }
 
-/// A crashed process, dropped with a request sent and a veto said, and the `Welcome` of
-/// the process that starts again under its name.
-async fn crashed_and_started_again(bed: &mut Bed, worker: WorkerId) -> Opened {
+/// A crashed process, dropped with a request in flight on `worker` and a veto said, and the
+/// `Welcome` of the process that starts again under its name. Both stand through the grace
+/// period, until that `Welcome`.
+async fn crashed_and_started_again(bed: &mut Bed) -> (Opened, WorkerId) {
     bed.leads(1);
-    let gateway = told(GATEWAY).gateway();
-    let mut crashed = open(bed.addr).await;
-    crashed.welcomed(1).await;
-    let sent = LeaseRecord {
-        state: LeaseState::Dispatched { at: Instant::now() },
-        target: worker,
-        ..lease(gateway, 1, Instant::now())
-    };
     bed.store.set_term(1);
-    bed.store.issue(sent).expect("the lease");
+    let objects = Arc::clone(&bed.shared.objects);
+    let worker = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let mut crashed = open(bed.addr).await;
+    crashed.send(counting(1)).await;
+    let dispatched = proto::LeaseAssertion {
+        worker_id: worker.0,
+        dispatched: true,
+        ..single(1)
+    };
+    crashed.send(paged(0, vec![dispatched], true)).await;
+    let answer = crashed.frame().await;
+    assert!(
+        matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+        "a Welcome answers the Hello: {answer:?}"
+    );
     crashed.send(veto(worker, 1, MINUTE, false)).await;
     shows(bed, worker, true).await;
     drop(crashed);
+
+    let started = Instant::now();
+    while bed.present(Instant::now() + GRACE_PERIOD) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the stream's end started no grace period in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+        booked(bed, worker),
+        (1, 1),
+        "the request stands in the grace period"
+    );
+    assert!(vetoed(bed, worker), "the veto stands in the grace period");
 
     let mut started = open(bed.addr).await;
     started.send(started_again()).await;
@@ -47,26 +75,36 @@ async fn crashed_and_started_again(bed: &mut Bed, worker: WorkerId) -> Opened {
         matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
         "a Welcome answers the Hello: {answer:?}"
     );
-    started
+    (started, worker)
 }
 
-/// what-breaks:222: the old process's request stops counting at the new one's first connection.
+/// What the worker's load and the gateway's live leases read.
+fn booked(bed: &Bed, worker: WorkerId) -> (usize, usize) {
+    let load = bed
+        .shared
+        .objects
+        .object_of(worker)
+        .expect("its object")
+        .load();
+    (load, bed.store.live(told(GATEWAY).gateway()))
+}
+
+/// `docs/what-breaks-when-a-part-fails.md`, "A gateway stops": the old process's requests stop
+/// counting at the new one's first connection.
 #[tokio::test]
 async fn a_process_started_again_under_the_name_ends_the_old_ones_requests_at_its_welcome() {
     let mut bed = bed(PATIENT).await;
-    let w = worker(&bed.store, "http://a:8000");
-    let _started = crashed_and_started_again(&mut bed, w).await;
-    assert_eq!(bed.store.live(told(GATEWAY).gateway()), 0);
+    let (_started, worker) = crashed_and_started_again(&mut bed).await;
+    assert_eq!(booked(&bed, worker), (0, 0));
 }
 
-/// what-breaks:222 and 226: the old process's breakers go with its requests.
+/// The same section: the old process's breakers go with its requests.
 #[tokio::test]
 async fn a_process_started_again_under_the_name_keeps_no_veto_of_the_old_one() {
     let mut bed = bed(PATIENT).await;
-    let w = worker(&bed.store, "http://a:8000");
-    let _started = crashed_and_started_again(&mut bed, w).await;
+    let (_started, worker) = crashed_and_started_again(&mut bed).await;
     assert!(
-        !vetoed(&bed, w),
-        "the old process's veto on {w:?} stands behind the new process's Welcome"
+        !vetoed(&bed, worker),
+        "the old process's veto on {worker:?} stands behind the new process's Welcome"
     );
 }

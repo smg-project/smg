@@ -9,7 +9,7 @@ use crate::service::controller::hello_pages::tests::counted;
 
 /// A `Hello` of the gateway on protocol 3 that counts `leases` on its
 /// pages.
-fn counting(leases: u32) -> proto::GatewayFrame {
+pub(super) fn counting(leases: u32) -> proto::GatewayFrame {
     let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
         panic!("a Hello");
     };
@@ -21,7 +21,11 @@ fn counting(leases: u32) -> proto::GatewayFrame {
 }
 
 /// One page of `leases` behind such a `Hello`, under the floor `floor`.
-fn paged(floor: u64, leases: Vec<proto::LeaseAssertion>, last: bool) -> proto::GatewayFrame {
+pub(super) fn paged(
+    floor: u64,
+    leases: Vec<proto::LeaseAssertion>,
+    last: bool,
+) -> proto::GatewayFrame {
     frame(floor, Some(Frame::HelloPage(page(leases, last))))
 }
 
