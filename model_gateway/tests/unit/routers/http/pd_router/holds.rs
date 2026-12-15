@@ -164,10 +164,10 @@ fn counted(router: &PDRouter, family: &str, last: &str) -> u64 {
     counts.sum()
 }
 
-/// Reset the run count each round. A repeat marked by `PlacementInputs::at_run` skips the
-/// hold and omits the ticket, leaving the turn pending until the host gives it up.
 #[tokio::test]
 async fn the_ask_behind_a_held_pairs_turn_states_its_ticket() {
+    // If the run count spanned rounds, `at_run` would mark the first run after a turn as a repeat.
+    // It would skip the hold and omit its ticket, leaving the turn open until the host gave it up.
     let (prefill, _) = spawn_recording_stub("{}").await;
     let (decode, _) = spawn_recording_stub("{}").await;
     let router = holding_pair_router(&prefill, &decode, 60_000);
