@@ -1532,7 +1532,9 @@ impl ByEngine {
                     None => {
                         if let Some((door, (worker, rank), _)) = target {
                             if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
-                                && !guard.has_kept::<AheadGuard>(|a| a.matches(door, worker, rank))
+                                && !guard.has_kept::<AheadGuard<InProcess>>(|a| {
+                                    a.matches(door, worker, rank)
+                                })
                             {
                                 side.recheck_in_flight_on_drop();
                             }
@@ -1546,7 +1548,7 @@ impl ByEngine {
                 if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
                     guard.keeping_with_release(Box::new(hold))
                 } else if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
-                    && !guard.has_kept::<AheadGuard>(|a| a.matches(door, worker, rank))
+                    && !guard.has_kept::<AheadGuard<InProcess>>(|a| a.matches(door, worker, rank))
                 {
                     guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
                 } else {
