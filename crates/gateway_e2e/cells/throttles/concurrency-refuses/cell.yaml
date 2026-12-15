@@ -18,7 +18,7 @@ script:
   - send: { as: after }
 
 expect:
-  # The shed carries the bucket's back-off hint of 2 seconds.
+  # Every shed of the gateway's limit carries its fixed back-off hint of 2 seconds.
   - answers:
       of: third
       status: 429

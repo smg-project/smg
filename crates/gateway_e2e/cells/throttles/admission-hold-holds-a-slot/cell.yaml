@@ -25,7 +25,7 @@ script:
       open: true
       body: { model: mock-model, max_tokens: 12, messages: [{ role: user, content: hello }] }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
   - send:
       as: behind
       open: true

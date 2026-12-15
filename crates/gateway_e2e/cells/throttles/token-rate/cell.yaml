@@ -10,25 +10,33 @@ workers:
 
 script:
   # One after another, each answered at once: no token comes back.
-  - send: { as: burst, count: 5 }
+  - send: { as: burst, count: 3 }
+  - send: { as: past-burst, count: 2 }
   - wait: { ms: 1200 }
   # A token and a fifth have come by now: one passes.
-  - send: { as: refilled, count: 2 }
+  - send: { as: refilled }
+  - send: { as: past-refill }
 
 expect:
   - answers:
       of: burst
-      status: { 200: 3, 429: 2 }
+      status: 200
       worker: { a: 3 }
+  # An empty rate budget is refused with the code of a full limit and no queue.
   - answers:
-      of: burst
-      only: 429
+      of: past-burst
       status: 429
       code: admission_queue_full
+      worker: { a: 0 }
   - answers:
       of: refilled
-      status: { 200: 1, 429: 1 }
+      status: 200
       worker: { a: 1 }
+  - answers:
+      of: past-refill
+      status: 429
+      code: admission_queue_full
+      worker: { a: 0 }
   - received: { a: 4 }
   - metric:
       name: smg_http_rate_limit_total
