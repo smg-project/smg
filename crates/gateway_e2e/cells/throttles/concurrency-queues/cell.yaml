@@ -1,0 +1,29 @@
+shows: Under a limit of two requests in flight and a queue of two, the third and fourth wait for the first two to end, then are served.
+
+gateway:
+  args: [--max-concurrent-requests, "2", --queue-size, "2", --queue-timeout-secs, "30"]
+
+workers:
+  # Each answer comes 2 seconds after its request arrives.
+  - name: a
+    args: [--gen-ms, "2000"]
+
+script:
+  - send: { as: first, count: 2, open: true }
+  - send: { as: behind, count: 2, at_once: true }
+
+expect:
+  # Each waits out what is left of the first two's 2 seconds, then takes
+  # its own 2: past 3 seconds unless it was sent a second after them.
+  # Served at once, each would take 2 seconds; refused, none.
+  - answers:
+      of: behind
+      status: 200
+      worker: { a: 2 }
+      took_ms: { min: 3000, max: 6000 }
+  - received: { a: 4 }
+  - metric:
+      name: smg_http_rate_limit_total
+      labels: { result: allowed }
+      is: 4
+  - metric: { name: smg_admission_inflight, is: 0 }
