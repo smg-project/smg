@@ -661,7 +661,7 @@ mod tests {
             }
         }
 
-        /// Only native SGLang reference workers may fetch and preprocess video here.
+        /// SGLang workers need `mm_processor=smg` to fetch and preprocess video at the destination.
         #[test]
         fn sglang_video_requires_an_advertised_native_media_processor() {
             use crate::routers::grpc::multimodal::refs::MM_PROCESSOR_LABEL;
