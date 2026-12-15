@@ -649,6 +649,7 @@ impl PodSight {
     /// carries the pod's own, does not.
     fn reaches(own: Option<&NodeState>, held: &NodeState, write: &Write<'_>) -> bool {
         let (carried, terminating) = match write {
+            Write::NamesakeEnded { sockets, .. } => return sockets.contains(&held.address),
             Write::Terminating { socket, .. } => (socket.as_deref(), true),
             Write::NotReady { socket, .. } => (socket.as_deref(), false),
             _ => (None, false),
@@ -849,6 +850,15 @@ fn note_probe_address(
                         .filter_map(|source| key.strip_prefix(source))
                         .any(|reported| ended.has_name(reported))
             });
+        }
+        // Under no name: the name is the holder's, whose probes stand.
+        Write::NamesakeEnded { sockets, .. } => {
+            let ended = PodTrace {
+                sockets: sockets.clone(),
+                names: Vec::new(),
+            };
+            note_pod_end(own, &ended);
+            SocketReports::restart_each(own, |_, address| ended.has_socket(address));
         }
         Write::Leave | Write::Peer(_) | Write::Retire { .. } | Write::Answer { .. } => {}
     }
@@ -1233,6 +1243,12 @@ pub(crate) enum Write<'a> {
     /// A watch's pod `name`, replaced by a new pod of that name: as deleted,
     /// but a confirmed member stands.
     Replaced(&'a str),
+    /// A watch's pod `name` that waited while another pod held the name, gone or
+    /// replaced: it ends at its `sockets` alone, so the pod holding the name stands.
+    NamesakeEnded {
+        name: &'a str,
+        sockets: Vec<String>,
+    },
 }
 
 impl Write<'_> {
@@ -1246,7 +1262,8 @@ impl Write<'_> {
             | Self::NotReady { name, .. }
             | Self::Terminating { name, .. }
             | Self::Deleted(name)
-            | Self::Replaced(name) => name,
+            | Self::Replaced(name)
+            | Self::NamesakeEnded { name, .. } => name,
         }
     }
 
@@ -1339,6 +1356,10 @@ fn ruled(
     }
     let entry = match write {
         Write::Terminating { .. } | Write::Deleted(_) | Write::Replaced(_) => {
+            pod_ended(own, held?, write)?
+        }
+        Write::NamesakeEnded { sockets, .. } => {
+            let held = held.filter(|held| is_discovered(held) && sockets.contains(&held.address));
             pod_ended(own, held?, write)?
         }
         Write::Leave => {
@@ -1522,6 +1543,12 @@ impl MemberTable {
     /// to a probe of the old pod counts for the new one.
     pub fn pod_replaced(&self, name: &str) -> Option<Written> {
         self.write(Write::Replaced(name))
+    }
+
+    /// Ends the pod `name` that waited while another pod held the name, at `sockets`
+    /// alone, so no answer to a probe sent there before counts.
+    pub fn namesake_ended(&self, name: &str, sockets: Vec<String>) -> Option<Written> {
+        self.write(Write::NamesakeEnded { name, sockets })
     }
 
     /// Whether `address` is this node's own. A pod there is this node's, never written.

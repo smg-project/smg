@@ -1117,7 +1117,7 @@ fn a_namesake_takes_the_name_with_each_sight_it_had_while_waiting() {
 }
 
 /// A waiting namespace takes the name with its latest pod's readiness: a pod that pod
-/// replaced is replayed only as ended, and a sight with no socket merges into the next.
+/// replaced has ended already, and a sight with no socket merges into the next.
 #[test]
 fn a_namesake_takes_the_name_with_its_latest_pods_readiness_only() {
     use Event::{Apply, Delete, Init, InitApply, InitDone};
@@ -1222,6 +1222,49 @@ fn discover_r1(state: &ClusterState, address: &str) {
         metadata: HashMap::from([("discovered".to_owned(), Vec::new())]),
     };
     state.write().insert(discovery.name.clone(), discovery);
+}
+
+/// A waiting pod ends when its replacement is seen, so the handover voids no later probe.
+#[test]
+fn a_waiting_pods_replacement_ends_it_at_once_and_the_handover_voids_nothing_more() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let mut green_before = green.clone();
+    green_before.metadata.uid = Some("uid-green-before".into());
+    let mut green_moved = green;
+    green_moved.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.5".into());
+    let state = table_with_this_gateway_at("10.9.0.9:7000");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    let report = || state.read()["this-gateway"].metadata["probe-peer:r2"].clone();
+
+    routers.apply_router_event(&Apply(blue.clone()), &config, &table, 7000);
+    routers.apply_router_event(&Apply(green_before), &config, &table, 7000);
+    discover_r1(&state, "10.1.0.2:7100");
+    state
+        .write()
+        .entry("this-gateway".into())
+        .and_modify(|own| {
+            own.metadata.insert(
+                "probe-peer:r2".to_owned(),
+                [[0].as_slice(), &[0; 16], b"10.1.0.2:7100"].concat(),
+            );
+        });
+    let before = report();
+    routers.apply_router_event(&Apply(green_moved), &config, &table, 7000);
+    let replaced = report();
+    assert_ne!(
+        replaced, before,
+        "the replacement voids probes at the old socket"
+    );
+    assert_eq!(status_of(&state.read()["r1"]), NodeStatus::Down);
+    routers.apply_router_event(&Delete(blue), &config, &table, 7000);
+    assert_eq!(
+        report(),
+        replaced,
+        "the handover voids no later probe there"
+    );
 }
 
 /// A pod that terminates before it has a socket ends at the one it is seen at next.
