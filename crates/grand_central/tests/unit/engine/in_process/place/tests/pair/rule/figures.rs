@@ -39,9 +39,9 @@ async fn loads_kept(engine: &InProcess) {
     panic!("the task keeps no load snapshot");
 }
 
-/// Compare refusing the empty queue by rule with omitting that worker altogether.
-/// `list` selects the side under `least_load` (0 for prefill, 1 for decode).
-/// Its second worker holds four requests. Neither it nor the other side reports load.
+/// Returns the worker index `least_load` picks for `list` (0 prefill, 1 decode). Worker 0 reports
+/// a long queue. Worker 2 reports an empty one and is rejected if `ruled` or omitted otherwise.
+/// Worker 1 holds four requests and, like the other side, reports no load.
 async fn silent_sent_to(list: usize, ruled: bool, names_prefill: bool) -> usize {
     let prefill = if names_prefill {
         "consistent_hashing"
