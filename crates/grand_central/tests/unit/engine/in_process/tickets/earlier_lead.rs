@@ -1,5 +1,5 @@
-//! The tickets a replica issued in an earlier lead leave its file at its
-//! next lead: one its gateway asks again keeps its place, and one nobody
+//! The tickets a replica issued in an earlier lead leave their orders at its
+//! next lead: one its gateway asks again keeps its place and its charge, and one nobody
 //! asks again stands ahead of no request that did nor fills the hold.
 
 use super::*;
@@ -27,7 +27,7 @@ fn led(term: u64) -> u64 {
 fn a_ticket_of_an_earlier_lead_asked_again_keeps_its_place() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let first = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.lead_taken(&spec, led(3)));
 
     let arrival = held(tickets.admit(&under(3, SOUTH, 2), spec.pool(), &spec, now));
     let again = Asked {
@@ -49,7 +49,7 @@ fn a_ticket_of_an_earlier_lead_asked_again_keeps_its_place() {
 fn a_ticket_of_an_earlier_lead_nobody_asks_again_takes_no_turn_ahead_of_one_that_asked() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let unasked = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.lead_taken(&spec, led(3)));
 
     let kept = (2 << LeaseId::MINTED_UNDER) | 9;
     let stated = Asked {
@@ -80,15 +80,15 @@ fn a_hold_an_earlier_lead_filled_takes_the_next_leads_arrivals() {
         matches!(fourth, Admitted::Full { .. }),
         "the hold is full before the take: {fourth:?}"
     );
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.lead_taken(&spec, led(3)));
 
     for seed in 4..=6 {
         held(tickets.admit(&under(3, SOUTH, seed), spec.pool(), &spec, now));
     }
 }
 
-/// The take drops the ticket from the file but keeps what its request was charged: asked again
-/// by its own gateway with its number, the request is charged no second time.
+/// A dropped ticket is still on file, and its request, asked again by its own gateway with its
+/// number, is charged no second time.
 #[test]
 fn a_ticket_of_an_earlier_lead_asked_again_is_not_charged_again() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -97,9 +97,8 @@ fn a_ticket_of_an_earlier_lead_asked_again_is_not_charged_again() {
         ..under(1, NORTH, 1)
     };
     let id = held(tickets.admit(&asked, spec.pool(), &spec, now));
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.lead_taken(&spec, led(3)));
 
-    assert!(tickets.waiter(id).is_none());
     assert_eq!(
         tickets.own_under(id, NORTH, ADMISSION, MODEL, 1),
         Some(spec.number())
@@ -107,13 +106,13 @@ fn a_ticket_of_an_earlier_lead_asked_again_is_not_charged_again() {
     assert_eq!(tickets.held_blocks(id, NORTH, MODEL), Some(5));
 }
 
-/// What a take kept is its own gateway's, for its model and plan: any other asker is a new
+/// A dropped ticket is its own gateway's, for its model and plan: any other asker is a new
 /// arrival, and so is a number the take did not drop.
 #[test]
 fn a_dropped_ticket_is_charged_for_its_own_gateway_only() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let id = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.lead_taken(&spec, led(3)));
 
     assert!(!tickets.own_for(id, SOUTH, ADMISSION, MODEL, 1));
     assert!(!tickets.own_for(id, NORTH, ADMISSION, "model-b", 1));
@@ -123,32 +122,31 @@ fn a_dropped_ticket_is_charged_for_its_own_gateway_only() {
     assert_eq!(tickets.held_blocks(id, SOUTH, MODEL), None);
 }
 
-/// What a take kept stays through the next take until its request's wait ends.
+/// A dropped ticket stays dropped through the next take, and ends when its wait and a lease's
+/// dispatch deadline have passed.
 #[test]
-fn what_a_take_kept_stays_through_the_next_take_until_its_wait_ends() {
+fn a_dropped_ticket_stays_through_the_next_take_until_the_sweep_ends_it() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let first = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.lead_taken(&spec, led(3)));
     let second = held(tickets.admit(&under(3, NORTH, 2), spec.pool(), &spec, now));
-    assert!(tickets.lead_taken(&spec, led(5), now));
+    assert!(tickets.lead_taken(&spec, led(5)));
 
     assert!(tickets.own_for(first, NORTH, ADMISSION, MODEL, 1));
     assert!(tickets.own_for(second, NORTH, ADMISSION, MODEL, 1));
 
-    let later = now + TERMS.queue_timeout + Duration::from_secs(1);
-    assert!(tickets.lead_taken(&spec, led(7), later));
+    tickets.sweep(&spec, now + TERMS.queue_timeout + DISPATCH_TTL);
     assert!(!tickets.own_for(first, NORTH, ADMISSION, MODEL, 1));
     assert!(!tickets.own_for(second, NORTH, ADMISSION, MODEL, 1));
 }
 
 /// A request asked again files under the spec that charged it, so its turn gives back to that
-/// spec's limits and to no other. Its record ends: once the ticket leaves, nothing is charged
-/// for its number.
+/// spec's limits and to no other.
 #[test]
 fn a_ticket_of_an_earlier_lead_asked_again_files_under_the_spec_that_charged_it() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let first = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.lead_taken(&spec, led(3)));
 
     let later = Spec::of(0).later();
     let again = Asked {
@@ -168,18 +166,63 @@ fn a_ticket_of_an_earlier_lead_asked_again_files_under_the_spec_that_charged_it(
     assert_eq!(tickets.own_under(first, NORTH, ADMISSION, MODEL, 1), None);
 }
 
-/// A gateway's release of a ticket a take dropped ends what the take kept of it.
+/// A dropped ticket ends as any ticket does: by its gateway's give-up, its gateway's release,
+/// or the sweep. A foreign asker that states its number ends nothing and hides nothing.
 #[cfg(feature = "controller")]
 #[test]
-fn a_release_of_a_dropped_ticket_ends_what_the_take_kept() {
+fn a_dropped_ticket_ends_by_every_end_a_ticket_has() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
-    let id = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    let ticket = |seed| held(tickets.admit(&under(1, NORTH, seed), spec.pool(), &spec, now));
+    let (by_give_up, by_release) = (ticket(1), ticket(2));
+    assert!(tickets.lead_taken(&spec, led(3)));
 
-    assert!(tickets.give_up_of(SOUTH, id, &spec, now));
-    assert!(tickets.own_for(id, NORTH, ADMISSION, MODEL, 1));
-    assert!(tickets.give_up_of(NORTH, id, &spec, now));
-    assert!(!tickets.own_for(id, NORTH, ADMISSION, MODEL, 1));
+    let foreign = Asked {
+        ticket: Some(by_give_up),
+        ..under(3, SOUTH, 3)
+    };
+    held(tickets.admit(&foreign, spec.pool(), &spec, now));
+    assert!(tickets.own_for(by_give_up, NORTH, ADMISSION, MODEL, 1));
+
+    assert!(tickets.give_up_of(NORTH, by_give_up, &spec, now));
+    assert!(!tickets.own_for(by_give_up, NORTH, ADMISSION, MODEL, 1));
+    assert!(tickets.own_for(by_release, NORTH, ADMISSION, MODEL, 1));
+    assert!(tickets.let_go(NORTH, &spec, now));
+    assert!(!tickets.own_for(by_release, NORTH, ADMISSION, MODEL, 1));
+}
+
+/// A request asked again with a dropped ticket's number is a new arrival that keeps its number:
+/// the file answers it, and gives it its turn, as on a replica that never led.
+#[test]
+fn a_request_asked_again_after_a_take_is_answered_as_on_a_replica_that_never_led() {
+    let rows = [
+        (-100, None),
+        (0, None),
+        (-100, Some(Duration::from_secs(2))),
+    ];
+    for (band, wait_left) in rows {
+        let (led_before, never_led, now) = (Tickets::default(), Tickets::default(), Instant::now());
+        let (before, never) = (Spec::of(0), Spec::of(0));
+        let first = held(led_before.admit(&under(1, NORTH, 1), before.pool(), &before, now));
+        assert!(led_before.lead_taken(&before, led(3)));
+        assert!(never_led.lead_taken(&never, led(3)));
+
+        let again = Asked {
+            ticket: Some(first),
+            band,
+            wait_left,
+            ..under(3, NORTH, 1)
+        };
+        let answers = [(&led_before, &before), (&never_led, &never)].map(|(tickets, spec)| {
+            let answer = tickets.admit(&again, spec.pool(), spec, now);
+            spec.pool().free.set(1);
+            wake(tickets, ADMISSION, MODEL, spec.pool(), now);
+            (answer, stands(tickets, first))
+        });
+        assert_eq!(
+            answers[0], answers[1],
+            "band {band}, wait left {wait_left:?}"
+        );
+    }
 }
 
 /// A decision still running under term 2 when the take of term 3 happens files no ticket,
@@ -187,7 +230,7 @@ fn a_release_of_a_dropped_ticket_ends_what_the_take_kept() {
 #[test]
 fn a_decision_of_an_older_term_files_no_ticket_after_a_take() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.lead_taken(&spec, led(3)));
 
     let stated = Asked {
         ticket: Some((1 << LeaseId::MINTED_UNDER) | 9),
@@ -208,7 +251,7 @@ fn a_decision_of_an_older_term_files_no_ticket_after_a_take() {
 fn a_take_of_the_lead_counts_no_end_of_the_tickets_it_drops() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
-    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.lead_taken(&spec, led(3)));
 
     assert!(ended(spec.pool()).is_empty());
 }
