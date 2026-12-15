@@ -429,7 +429,7 @@ fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
     assert_eq!(read, 1, "the one place on the list");
     assert_eq!(written[4], fresh_rows[4]);
 
-    // A new snapshot or a change in which counts are needed forces a whole write.
+    // A change in row source (snapshot or fixed rows) or required counts forces a whole write.
     // A different key still uses the same count field, so the held rows can be updated in place.
     workers[4].increment_routing_key_load("key-a");
     for (loads, key) in [
