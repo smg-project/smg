@@ -436,8 +436,7 @@ fn an_encode_request_of_a_pairs_binding_is_asked_ahead_of_its_decline() {
     assert_eq!(used, [0.0], "no part stays booked");
 }
 
-/// This item has no uncached-token estimate under the single binding. At full share `count-only`
-/// writes no sum. Below full share the decline immediately returns the amount booked.
+/// This request has no uncached-token estimate under the single binding.
 #[test]
 fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
@@ -448,6 +447,7 @@ fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
     };
     let load_limits =
         json!({ "single": [{ "limit": 6144, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
+    // At full share `count-only` writes no sum. Below it, a decline releases the booking at once.
     for share in [1.0, 0.5] {
         let single = PolicySpec::preset("round_robin").expect("a built-in preset");
         let host = admitting_over(single, load_limits.clone(), (100, share), 2);
