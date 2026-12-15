@@ -1,97 +1,26 @@
-//! A pair's cells: two lists of worker objects under a pair document.
+//! [`runs`] benchmarks `pair_` cells with `--workers` prefills and as many decodes.
+//! `conversions=` covers both lists. By default all pairs are open.
 //!
-//! A cell named `pair_...` is run here ([`runs`]), by the bench's own
-//! measuring. Its host hands the engine two lists of `--workers` workers
-//! each, the prefills and the decodes, every pair open, and a caller asks
-//! the one entry a host asks for a request ([`InProcess::decide_at`]).
-//! Where a pair's decision is leased, its guard is told both dispatches and
-//! each side's end. A request that states the later decode has it decided again
-//! behind the prefill's dispatch (`pair_round_robin_later`). The cell
-//! `pair_round_robin_three_sided` places the same pair under a document of
-//! three sides, whose encode side places nothing of a pair. A cell named
-//! `pair_..._by_size` places its pair behind a binding that asks a prompt's
-//! size, which no turn meets: each pair's binding is found by its request,
-//! at its first decision and at a decode decided again.
-//! The cell `pair_round_robin_past_least_load` gives that binding a prefill
-//! profile that reads each worker's load: the two bindings differ in
-//! whether their rows stand, and each pair rests by its own binding's word.
-//! `pair_round_robin_beside_least_load` places the same two profiles under
-//! no match: the binding of that prefill profile names another model.
-//! `pair_round_robin_beside_a_decode_ring` places the pair of
-//! `pair_round_robin_by_size` beside another model's binding whose decode
-//! side reads the hash ring: by the one call each turn lends its ring, and
-//! is stated no place on it.
+//! - For a leased `decide_at` pick, tell the guard about both dispatches and report each
+//!   completion under its side's lease. [`later`] requests a new decode after prefill dispatch.
+//! - `--entry place` takes the cell's hard demands and the plain prompt size, with no later
+//!   decode. When the host lends a tree per side, each uses the prompt entry without hashing
+//!   blocks. See [`Decodes::called`] for handoff and ring lending, [`Refused`] for both entries.
+//! - Three-sided specs leave encode idle for pairs, including returning sessions.
+//! - In `pair_..._by_size`, no prompt meets the first binding's size threshold.
+//!   Both the initial decision and any later decode must find the binding from the request.
+//! - In `pair_round_robin_past_least_load`, the skipped binding's prefill profile needs
+//!   each worker's load. The chosen binding lets the pair use rows without reading
+//!   worker objects. In `pair_round_robin_beside_least_load`, the load reader belongs to
+//!   another model, so no prompt match is needed.
 //!
-//! `pair_sessions` places a pair of a session that comes back, under the
-//! rule a gateway's routing settings write for the sticky override
-//! ([`kept`], [`returning`]), and `pair_sessions_three_sided` the same pair
-//! under a document of three sides ([`kept_three_sided`]).
+//! Every worker has a report. Prefills use positive generation rates as measured input rates,
+//! the only drain their records read. If the spec declares the `signal_cost` signal, each
+//! decode reports it. `--overloaded 1` targets only decodes for steering. See [`DEFAULT`]
+//! for overloaded prefills.
 //!
-//! `pair_sessions_later` states the later decode under a sessions rule,
-//! each turn for a session of its own ([`sessions`], [`session_later`]).
-//! Its decode is asked for once the session's key has ended: a key ends at
-//! its rule's first sweep past its idle time. So the call claims its decode
-//! anew and dates that claim by the pair's lease. The result's
-//! `call_claims=` counts the calls that claimed.
-//!
-//! A session met a second time claims nothing, and the list's first
-//! requests take the seeds of the first caller's first turns: eight a
-//! worker, and 4,096 at the least. So count the cell by two values of
-//! `--decisions` above that count. Where each counted call claims,
-//! `call_claims=` rises by their difference. The rule sweeps nothing
-//! within a run: the table keeps two keys a turn.
-//!
-//! `--entry place` asks the one call a host makes for a request instead
-//! ([`InProcess::place`]): the model, the two lists and a prompt of the
-//! plain request's size with its entry in a token tree, with both
-//! dispatches and each side's end said of the placement. Under a host
-//! that lends a tree a side each side walks its tree by that entry, and
-//! the call hashes no block of the prompt. Such a request states no later
-//! decode, and its run
-//! takes every `--refused`. Under `limit` each request is answered the
-//! wait for a prefill's room, and a turn counts that wait: where the run
-//! states a rule, the rule is asked of both lists before the call waits,
-//! and one decision more says the wait under profiles that hold no pair.
-//! `--entry place_ruled` and
-//! `--entry place_held` state a route's rule with it (the bench's `ruled`
-//! file). `--entry place_named` asks the one call with a pair that names
-//! its worker ([`NAMED`]). `--entry place_handed` asks it as a host that
-//! keeps each side with its send and lets it go on another thread (the
-//! bench's `handed` file). `--entry place_alone` states a rule that takes
-//! every prefill behind the first and no decode, over a cell whose every
-//! such prefill is over its thresholds under a binding that sheds a list
-//! wholly over them: each request is shed, and a turn counts the shed.
-//!
-//! A request by the one call states the hard demands of its cell's
-//! request. The cell `pair_consistent_hashing_bounded` bounds its
-//! completion ([`bounded`]): a demand a pair's decodes alone are held to.
-//! So does `pair_round_robin_bounded`, under pickers that take turns.
-//!
-//! Every worker has a load report, and a prefill states its rate as its
-//! measured input rate too: the one drain a prefill's record reads. Under
-//! a document that declares the signal of the `signal_cost` cells, each
-//! decode's report states a value of it (`pair_signal_cost`).
-//! `--overloaded 1` puts a pair's decodes alone over their thresholds: the
-//! rule for such a list steers a pair's decode side. A pair whose prefills
-//! are all over theirs goes to the pair's default: the cell `pair_default`
-//! puts them there ([`DEFAULT`]).
-//! `--refused` states what refuses every pair ([`Refused`]): the engine
-//! then names the refusal of each request, and a turn counts where it was
-//! refused the way the run states. A cell that leaves that path counts no
-//! turn. `--refused overload` puts every decode over its thresholds under
-//! a binding that sheds a list wholly over them: each request is shed as
-//! saturated, by the engine's entry and by the one call alike. `--refused
-//! outage` takes every decode out of service under such a binding, and
-//! `--refused partners` under the cell's own: each request is shed with no
-//! endpoint, by either entry too. `--no-room N` leaves the last `N`
-//! decodes of the cell with no room at their host's gate ([`Rooms`]): every
-//! other place stays open, and each pair goes to a decode that has one.
-//! `--live-gates 1` checks workers for prefills and decodes outside the closed range
-//! ([`Gates`]). `--refused-set 1` also tracks refusals ([`KeptGates`]).
-//! With one caller, `--flips 1` marks the first prefill refused and then open before each decision.
-//! `--classes 2` pairs each prefill with the decodes of its own parity:
-//! two partner classes a side, where every other run holds one.
-//! The result's `conversions=` counts the two lists together.
+//! `--refused-set 1` adds refusal tracking to [`Gates`]. With that set and one caller making
+//! individual decisions, `--flips 1` refuses and reopens the first prefill before each decision.
 
 use std::{
     cell::OnceCell,
@@ -131,106 +60,81 @@ use super::{
     MODEL, RING,
 };
 
-/// The word of `--entry` that asks the one call with a pair's request
-/// that names its worker: the number 0 under the header a hash ring's
-/// document reads for it. What the hold costs a request is this entry's
-/// count over the same cell's under a build that does not read the header
-/// for a pair.
+/// Name the first worker on each side via the hash ring's header. Compare the same cell
+/// against a build that skips this header for pairs to measure the cost of honoring it.
 pub(super) const NAMED: &str = "place_named";
 
-/// The header such a request carries: the first worker a side.
 const NUMBER: [(&str, &str); 1] = [("x-smg-target-worker", "0")];
 
-/// The cell whose pairs the pair's default makes. Every prefill is over its
-/// thresholds beside open decodes, so the prefill side's run sheds. A turn
-/// counts where the pair's trace names the lifted overload veto.
+/// With all prefills overloaded and decodes open, prefill selection sheds. Count the least-load
+/// default only when the trace shows that it lifted the overload veto.
 pub(super) const DEFAULT: &str = "pair_default";
 
-/// The cell whose pairs lend a ring by the one call, as a host that keeps
-/// rings lends its own under a document that reads one. No other pair's
-/// cell lends one: its turn is compiled without the lending
-/// ([`Decodes::called`]).
+/// Only this pair cell lends a ring via `place`. The ring uses prefills, but only another
+/// model's decode profile reads a ring, so this cell's requests never walk it.
 const BESIDE_A_RING: &str = "pair_round_robin_beside_a_decode_ring";
 
-/// Whether this run's pairs name their worker: what the result line's word
-/// says.
 static NAMES: AtomicBool = AtomicBool::new(false);
 
-/// The result line's word for a run whose pairs name their worker.
 pub(super) fn word() -> Option<&'static str> {
     NAMES
         .load(Ordering::Relaxed)
         .then_some(" entry=place_named")
 }
 
-/// The pair document of the preset `name` on both sides.
 pub(super) fn of(name: &str) -> PolicySpec {
     PolicySpec::pair_presets(name, name).expect("a preset's name")
 }
 
-/// A pair's request of the plain request's size, stated for the prefill
-/// phase.
 pub(super) fn request(seed: u64) -> Request<'static> {
     let mut request = plain(seed);
     request.facts.phase = Phase::Prefill;
     request
 }
 
-/// [`request`] hashed by its text, as a host states a prompt it holds as
-/// text: no side of such a pair walks a token tree, so its decision
-/// asks for none.
+/// Neither side walks a token tree for a text hash, so the decision needs no tree.
 pub(super) fn of_text(seed: u64) -> Request<'static> {
     let mut request = request(seed);
     request.facts.hash_kind = HashKind::Text;
     request
 }
 
-/// [`request`] that bounds its completion, as a host states a request's
-/// budget: a pair's decodes alone are held to it. No worker of a run
-/// states a window, so each meets the bound.
+/// Only decodes must meet the completion bound. None declares a window here, so all meet it.
 pub(super) fn bounded(seed: u64) -> Request<'static> {
     let mut request = request(seed);
     request.constraints.demands.output_window = 256;
     request
 }
 
-/// [`request`] held to a runtime, as a request pinned to a wire states
-/// it: of each of a pair's lists, only a worker that states the first
-/// runtime's number takes it. The cell's host states two runtimes, so the
-/// demand leaves half of each list out.
+/// With two alternating runtimes, pinning to the first excludes every other worker on both sides.
 pub(super) fn on_runtime(seed: u64) -> Request<'static> {
     let mut request = request(seed);
     request.constraints.demands.runtime = 1;
     request
 }
 
-/// The same pair's request, stating that its decode is decided again behind
-/// the prefill's dispatch.
 pub(super) fn later(seed: u64) -> Request<'static> {
     let mut request = request(seed);
     request.constraints.decode_later = true;
     request
 }
 
-/// The decode calls of this run that claimed their decode so far.
 static CALL_CLAIMS: AtomicU64 = AtomicU64::new(0);
 
-/// The result line's word of `pair_sessions_later`: how many of its decode
-/// calls claimed their decode.
+/// In `pair_sessions_later`, repeated sessions claim nothing. List warm-up uses the first
+/// caller's initial seeds (eight per worker, at least 4,096). Compare two `--decisions`
+/// values above that count. If each extra call claims its decode, `call_claims` grows
+/// by the difference.
 pub(super) fn call_claims() -> String {
     format!(" call_claims={}", CALL_CLAIMS.load(Ordering::Relaxed))
 }
 
-/// The round-robin pair document under the stock sessions rule
-/// ([`sessions_over`]).
 pub(super) fn sessions() -> PolicySpec {
     sessions_over("round_robin")
 }
 
-/// The pair document of the preset `name` on both sides under the stock
-/// sessions rule, a new session placed by each side's own stages. The
-/// rule's sweep waits as long as its idle time, so no key leaves the
-/// table within a run.
+/// Each side's stages place new sessions. Matching the sweep interval to the idle time
+/// keeps keys in the table during the run, two per turn in `pair_sessions_later`.
 fn sessions_over(name: &str) -> PolicySpec {
     let mut stock = preset("manual");
     let mut document = of(name);
@@ -243,23 +147,19 @@ fn sessions_over(name: &str) -> PolicySpec {
     document
 }
 
-/// The later-decode request of a session of its own: a turn's seed is its
-/// session's key.
+/// Derive the session key from the turn's seed. After expiry, the later decode claims
+/// anew using the pair's lease date. See [`call_claims`] for repeated seeds.
 pub(super) fn session_later(seed: u64) -> Request<'static> {
     let mut request = later(seed);
     request.facts.session_key = Identity::hashed(seed.max(1));
     request
 }
 
-/// [`sessions`] under the word a gateway's routing settings write for the
-/// sticky override's rule: a pair the rule places is kept from the profiles
-/// of its two sides.
 pub(super) fn kept() -> PolicySpec {
     kept_over("round_robin")
 }
 
-/// [`kept`]'s rule over the pair document of the preset `name` on both
-/// sides.
+/// Match the gateway's sticky override. When the rule places a pair, neither profile is told.
 pub(super) fn kept_over(name: &str) -> PolicySpec {
     let mut document = sessions_over(name);
     let rule = document.sessions.get_mut("manual");
@@ -267,9 +167,6 @@ pub(super) fn kept_over(name: &str) -> PolicySpec {
     document
 }
 
-/// [`kept`]'s rule on the binding of the document of three sides
-/// ([`encode::ringed`]): the rule places the pair's two sides, and the
-/// encode side places nothing of a pair.
 pub(super) fn kept_three_sided() -> PolicySpec {
     let mut pair = kept();
     let mut document = encode::ringed();
@@ -283,19 +180,15 @@ pub(super) fn kept_three_sided() -> PolicySpec {
     document
 }
 
-/// The sessions of the cells `pair_sessions` and
-/// `pair_sessions_three_sided`, which come back in turn.
 const RETURNING: u64 = 64;
 
-/// A pair's request of one of [`RETURNING`] sessions: past the first turn
-/// of each, a request finds its session's two pins.
+/// After the first turn for each session, returning requests find both pins.
 pub(super) fn returning(seed: u64) -> Request<'static> {
     let mut request = request(seed);
     request.facts.session_key = Identity::hashed(seed % RETURNING + 1);
     request
 }
 
-/// A ready worker of `worker_type` at `url`, with no health checker behind it.
 pub(super) fn typed(url: String, worker_type: WorkerType) -> Arc<dyn Worker> {
     let spec = WorkerSpec {
         worker_type,
@@ -308,9 +201,7 @@ pub(super) fn typed(url: String, worker_type: WorkerType) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// Puts every worker of `side` over its thresholds and gives each requests
-/// in flight: its place plus one, the middle worker none. The rule for
-/// such a list then has loads to steer by.
+/// Vary in-flight load so the rule can steer even when every worker is overloaded.
 fn over(side: &[Arc<dyn Worker>]) {
     for (at, worker) in side.iter().enumerate() {
         worker.set_overloaded(true);
@@ -322,9 +213,7 @@ fn over(side: &[Arc<dyn Worker>]) {
     }
 }
 
-/// A pair's host with no limit of its own: every prefill has capacity and
-/// every decode a room. It says both sides open at once, as a host that
-/// keeps no gate does, so a whole pass asks it of no place.
+/// Declaring both sides open lets a full pass skip all per-worker gate checks.
 #[derive(Debug)]
 pub(super) struct Open;
 
@@ -342,8 +231,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// A pair's host every prefill of which holds its limit: none has capacity.
-/// It keeps no gate on its decodes, and says that side open.
 #[derive(Debug)]
 struct Full;
 
@@ -361,10 +248,8 @@ impl PairAdmission for Full {
     }
 }
 
-/// A pair's host whose first decodes alone have a room: every prefill has
-/// capacity, and no decode from the stated place on has a room. It keeps
-/// no gate on its prefills, and says that side open: a whole pass asks it
-/// of each decode alone.
+/// `--no-room N` closes the last N decodes, leaving at least one open. With this gate,
+/// a full pass checks each decode and skips prefills.
 #[derive(Debug)]
 struct Rooms(usize);
 
@@ -382,13 +267,9 @@ impl PairAdmission for Rooms {
     }
 }
 
-/// A pair's host that reads each place's worker at every answer, as a
-/// gateway that keeps its gate on its workers does: a prefill has capacity
-/// by its load, and a decode ahead of the stated place has a room by its
-/// running window, its admitted requests and the rooms waited for at its
-/// gate. No decode from the stated place on has a room. A pair's draws ask
-/// the engine's host of the places they name alone, and a whole pass asks
-/// each place of the two lists once.
+/// With `--live-gates`, check prefill load and decode room on the workers as the gateway
+/// does. Skip the worker read for decodes already closed by `--no-room`. Draws query only
+/// the places drawn. A full pass queries each place on both sides once.
 #[derive(Debug)]
 struct Gates {
     prefills: Arc<[Arc<dyn Worker>]>,
@@ -450,7 +331,6 @@ impl PairAdmission for KeptGates {
     }
 }
 
-/// Which decodes of a pair's cell have no room (`--no-room`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoRoom {
     Last(usize),
@@ -459,7 +339,6 @@ pub(super) enum NoRoom {
 }
 
 impl NoRoom {
-    /// What `--no-room` names.
     pub(super) fn named(name: &str) -> Self {
         match name {
             "half" => Self::Half,
@@ -468,7 +347,6 @@ impl NoRoom {
         }
     }
 
-    /// How many of `decodes` have no room.
     fn of(self, decodes: usize) -> usize {
         match self {
             Self::Last(count) => count,
@@ -478,28 +356,24 @@ impl NoRoom {
     }
 }
 
-/// What a run states refuses every pair of its cell (`--refused`).
+/// With `--refused`, count only turns that match the requested refusal.
+/// `Overload` and `Outage` enable shedding when a whole list exceeds its thresholds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Refused {
-    /// Nothing: every pair is open.
     No,
-    /// The host's admission limit: every prefill holds it, beside open
-    /// partners.
+    /// All prefills are full and partners are open. With a route rule, `place` checks both lists
+    /// before returning the wait and decides again if the profiles do not hold the pair.
     Limit,
-    /// The decode side: no decode is ready, and no prefill has a partner
-    /// to go to.
+    /// No decode is ready under the cell's own binding. `place` requires `NoEndpoints`.
+    /// For `decide_at`, count a whole decision with no pick unless the prefills are full.
     Partners,
-    /// The overload veto, under a binding that sheds a list wholly over its
-    /// thresholds: every decode is over them, and each request is shed as
-    /// saturated.
+    /// All decodes exceed their thresholds. Both entries require `Saturated`.
     Overload,
-    /// The decode side under such a binding: no decode is ready, and each
-    /// request is shed with no endpoint.
+    /// No decode is ready. Both entries require `NoEndpoints`.
     Outage,
 }
 
 impl Refused {
-    /// What `--refused` names.
     pub(super) fn named(name: &str) -> Self {
         match name {
             "limit" => Self::Limit,
@@ -511,36 +385,22 @@ impl Refused {
     }
 }
 
-/// A pair's decodes as its host keeps them beside its prefills (the host's
-/// own list), with every worker's pair class, the host's admission and
-/// what the run states refuses every pair.
+/// The host's own list holds prefills. Keep the decode list alongside it.
 struct Decodes {
     list: PublishedList,
     classes: PartnerClasses,
     admission: &'static (dyn PairAdmission + Sync),
     refused: Refused,
-    /// The hard demands the cell's request states: a request by the one
-    /// call states them too.
     demands: Demands,
-    /// Under a sessions rule, how far behind a pair's decision its later
-    /// decode is asked for, sent and ended. It is a second more than the
-    /// rule's idle time and its sweep interval together. The pair's key has
-    /// ended by then, at the rule's first sweep past its idle time.
+    /// Under a sessions rule, the key expires at the first sweep past its idle time.
+    /// Date the later call, dispatch and end at the pair's decision plus idle time, sweep and 1 s.
     idle_out: Option<Duration>,
-    /// Whether the run's rule takes the prefills behind the first alone
-    /// ([`ruled::ALONE`]): each request is then shed behind the rule.
     alone: bool,
-    /// The cell a request by the one call lends beside its rule, where
-    /// the run's entry lends one ([`ruled::kept`]).
+    /// Optional cell lent alongside the route rule, as selected by [`ruled::kept`].
     kept: ruled::Kept,
-    /// The ring a request by the one call lends, in the one cell that
-    /// lends one ([`BESIDE_A_RING`]): the run's ring, made of the
-    /// prefills. No turn of that cell walks it.
     ring: Option<&'static dyn LentRing>,
 }
 
-/// One turn's pair request as its host states it: the request of
-/// [`Stated`], over the host's two lists.
 struct StatedPair<'a> {
     stated: Stated<'a>,
     decodes: &'a Decodes,
@@ -570,10 +430,8 @@ impl LendsLists for StatedPair<'_> {
     }
 }
 
-/// The engine as a pair's guard holds it. The type makes that guard an
-/// instance of [`DecisionGuard`] apart from a single request's, whose calls
-/// then have the one caller they have with no pair in the binary: a single
-/// request's cell counts the same with a pair's cells beside it.
+/// Give pairs a separate [`DecisionGuard`] instantiation so the single-request guard
+/// keeps its sole caller and its benchmark counts when pair cells are linked in.
 struct PairsEngine<'a>(&'a InProcess);
 
 impl Deref for PairsEngine<'_> {
@@ -585,8 +443,6 @@ impl Deref for PairsEngine<'_> {
 }
 
 impl Decodes {
-    /// The pair's two lists as `host` hands them for one request: its own
-    /// list as the prefills, and these decodes.
     fn lists<'a>(&'a self, host: &'a Host) -> WorkerLists<'a> {
         WorkerLists::Pair(PairLists::of(
             host.list.lent(),
@@ -596,18 +452,10 @@ impl Decodes {
         ))
     }
 
-    /// One pair request of `host` by the one call: the model, the two
-    /// lists, the cell's hard demands and a prompt of the plain request's
-    /// size, with both sides' dispatch and end said of the placement. With
-    /// `rule` the request states the run's rule of its route
-    /// ([`ruled::admits`]), and with `named` the worker it names
-    /// ([`NAMED`]). The call answers workers and no place of a list, so the
-    /// place this says is the first.
-    ///
-    /// Under `HANDED` the placement that owes them is moved instead, into
-    /// its two sides, and let go on another thread ([`handed::over`]).
-    /// Under `LENT` the request lends the cell's ring ([`Self::ring`]).
-    /// Every other run's turn is compiled without either.
+    /// `place` returns workers without list positions, so report zero for a counted turn.
+    /// When events are owed, report both sides' dispatch and completion. With `HANDED`,
+    /// [`handed::over`] reports both sends and hands off the sides for release on another thread.
+    /// Compile handoff and ring lending ([`BESIDE_A_RING`]) only into their respective runs.
     fn called<const HANDED: bool, const LENT: bool>(
         &self,
         host: &Host,
@@ -627,20 +475,14 @@ impl Decodes {
             request.headers = &NUMBER;
         }
         let mut answer = host.engine.place(&request);
-        // A rule that takes prefills over their thresholds alone: the turn
-        // is a shed, as saturated behind the one decision more that is held
-        // to them, and with no endpoint where no such decision is made.
+        // `place_alone` counts any shed. A second decision restricted to overloaded prefills
+        // gives `Saturated`. Without that decision the result is `NoEndpoints`.
         if self.alone {
             return matches!(answer, Err(Unplaced::Shed { .. })).then_some(0);
         }
-        // A run whose every prefill holds its limit counts the turns
-        // answered the wait for a prefill's room.
         if self.refused == Refused::Limit {
             return matches!(answer, Err(Unplaced::PrefillsFull)).then_some(0);
         }
-        // A run whose every decode is over its thresholds counts the turns
-        // shed as saturated, and one whose every decode is out of service
-        // the turns shed with no endpoint.
         let counted = match self.refused {
             Refused::Overload => Some(ShedReason::Saturated),
             Refused::Partners | Refused::Outage => Some(ShedReason::NoEndpoints),
@@ -667,11 +509,7 @@ impl Decodes {
         Some(0)
     }
 
-    /// One pair request of `host` by the engine's one entry: the prefill's
-    /// place in its list, with both dispatches and each side's end told
-    /// where the decision is leased. Under `DEFAULTED` a turn counts where
-    /// the pair's default made the pair ([`DEFAULT`]). The test is that
-    /// cell's alone: every other cell's turn is compiled without it.
+    /// Return the prefill position on placement. Compile the trace check only for [`DEFAULT`].
     fn place<const DEFAULTED: bool>(&self, host: &Host, seed: u64) -> Option<u32> {
         let stated = StatedPair {
             stated: Stated {
@@ -686,10 +524,6 @@ impl Decodes {
         let Decided::Whole(decided, later) = host.engine.decide_at(&stated, clock).ok()? else {
             return None;
         };
-        // A run that refuses every pair counts the turns refused the way it
-        // states: by full prefills under the limit, by a shed as saturated
-        // under the overload veto, by a shed with no endpoint under an
-        // outage, by any other answer where the decode side refuses.
         if self.refused != Refused::No {
             let decision = &decided.decision;
             let full = prefills_full(decision);
@@ -706,7 +540,6 @@ impl Decodes {
             return (decision.pick().is_none() && stated).then_some(0);
         }
         let pick = decided.decision.pick()?;
-        // The default's pair says the overload veto it lifted.
         if DEFAULTED && pick.trace.lifted != LiftedVeto::Overload {
             return None;
         }
@@ -716,15 +549,9 @@ impl Decodes {
             let now = *dated.get()?;
             let engine = PairsEngine(host.engine);
             let mut held = DecisionGuard::holding(engine, GatewayId::LOCAL, decided, later, now);
-            // The decode goes out with its prefill, and each side's end is
-            // told under its own lease.
             held.dispatched(now);
-            // A request that stated the later decode asks it again here. A
-            // call the engine sheds answers the first pick and leaves the
-            // decode chosen: no decode was decided again, and the turn
-            // places nothing. Under a sessions rule the call comes once the
-            // pair's key has ended, and the decode is sent and ended at the
-            // call's instant.
+            // A shed on the later call returns the original pick with the decode still chosen.
+            // That turn must not count as a new placement.
             let (decode, now) = if later {
                 let call = self.idle_out.map_or(now, |idle| now + idle);
                 let again = held.decide_decode_under(&stated, call).ok()?;
@@ -751,10 +578,7 @@ impl Decodes {
         Some(target.position)
     }
 
-    /// One turn of a conversation as a pair's request of `host`, by the
-    /// engine's one entry: the prefill's place and the decode's id, with
-    /// both dispatches and each side's end told where the decision is
-    /// leased.
+    /// Conversation continuity uses the prefill's list position and the decode's worker ID.
     fn converse(
         &self,
         host: &Host,
@@ -794,10 +618,8 @@ impl Decodes {
     }
 }
 
-/// What the host of the cell `pair_cache_aware_trees` lends the engine: a
-/// token tree for each side of the pair, of the prompts it sent to that
-/// side's workers, the prefills' first, a page the document's block. It
-/// keeps no index of cache events.
+/// `pair_cache_aware_trees` tracks sent prompts separately for prefills and decodes.
+/// Pages use the spec's block size (at least one token). There is no cache event index.
 struct LendsSides([Arc<TokenTree>; 2]);
 
 impl CacheIndexes for LendsSides {
@@ -818,8 +640,7 @@ impl CacheIndexes for LendsSides {
     }
 }
 
-/// What that cell makes behind its engine: the host's two trees, lent once,
-/// at its start.
+/// Lend both trees once at engine startup.
 pub(super) fn lends(engine: &InProcess) {
     let page = engine.spec().block_size().max(1) as usize;
     let tree = || Arc::new(TokenTree::with_config(page, Default::default()));
@@ -827,19 +648,12 @@ pub(super) fn lends(engine: &InProcess) {
     engine.affinity().set_indexes(Arc::new(trees));
 }
 
-/// The decodes of a run whose callers hold conversations, kept for those
-/// callers: a cell's caller is handed the host's own list alone.
+/// Conversation callers receive only the host's prefill list.
 static CONVERSE: OnceLock<&'static Decodes> = OnceLock::new();
 
-/// The run's timed turns that carried a conversation on, and those of them
-/// whose prefill, and whose decode, was the turn before's. Each caller adds
-/// its own at its end.
 static CARRIED: AtomicU64 = AtomicU64::new(0);
 static BACK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// What a cell of a pair's conversations asks of a run ahead of its
-/// callers: they ask the engine's entry, and their prompts fit
-/// ([`conversations::fits`]).
 pub(super) fn fits(run: &Run) {
     assert!(
         run.entry == "decide_at",
@@ -848,10 +662,7 @@ pub(super) fn fits(run: &Run) {
     conversations::fits(run);
 }
 
-/// One caller's turns of such a cell: each carries one of the caller's
-/// conversations on as a pair's request, by the engine's own entry, under
-/// the seed the runner gives that caller's turn. Timed as every caller's
-/// turns are ([`stretch`]).
+/// Use the runner's turn seeds and timing. Add each caller's conversation counts after timing.
 pub(super) fn conversing(
     host: &Host,
     start: &Barrier,
@@ -884,9 +695,7 @@ pub(super) fn conversing(
     timed
 }
 
-/// The words such a cell adds at the end of its result line: how many
-/// timed turns carried a conversation on, and each side's share of them
-/// that went back to the worker of the turn before.
+/// For each side, report the share of timed continuations that reused the previous worker.
 pub(super) fn returned() -> String {
     let carried = CARRIED.load(Ordering::Relaxed);
     let rate = |side: &AtomicU64| side.load(Ordering::Relaxed) as f64 / carried.max(1) as f64;
@@ -894,9 +703,8 @@ pub(super) fn returned() -> String {
     format!(" turns={carried} prefill_return_rate={prefill:.4} decode_return_rate={decode:.4}")
 }
 
-/// Names a copy of each side's profile of `document`'s one binding as that
-/// side's shadow: a pair's cell's, and an encode request's, whose pair is
-/// shadowed so at its first decision. The encode side takes none.
+/// Shadow prefill and decode on the first binding at the pair's first decision, even
+/// for an encode request. The encode side itself has no shadow.
 pub(super) fn shadow_each_side(document: &mut PolicySpec) {
     let sides = document.bindings[0]
         .profile
@@ -932,10 +740,8 @@ fn measure_pair(
     }
 }
 
-/// Runs the cell of `run` where it is a pair's, one named `pair_...`, and
-/// says whether it did. What the cell asks of a run is asked first, as of a
-/// single request's cell. The cell's request reads nothing the cell makes
-/// behind its engine, and none is made ahead of that.
+/// Check the cell's requirements first. Pair requests do not depend on state installed by
+/// `behind`, but the first request is made only after that setup.
 pub(super) fn runs(run: &Run) -> bool {
     let Cell {
         behind,
@@ -964,8 +770,7 @@ pub(super) fn runs(run: &Run) -> bool {
     assert!(run.other_models == 0, "a pair's cell states no other model");
     let elsewhere = run.labels_at.is_some();
     assert!(!elsewhere, "a pair's cell lists a label at its own binding");
-    // Under `--labels N` the first worker of each `N` of a side carries
-    // the label the pair's binding lists.
+    // For positive `--labels N`, label every Nth worker on each side starting at zero.
     let side = |side: &str, worker_type| -> Arc<[Arc<dyn Worker>]> {
         let url = |at: usize| format!("http://{side}-{at:04}:8000");
         let made = |at: usize| match run.labels {
@@ -978,14 +783,11 @@ pub(super) fn runs(run: &Run) -> bool {
     };
     let prefills = side("prefill", WorkerType::Prefill);
     let decodes = side("decode", WorkerType::Decode);
-    // The one cell whose pairs lend a ring: the run's ring is made of its
-    // prefills, here alone for a pair's cell.
     let ring = (name == BESIDE_A_RING).then(|| -> &'static dyn LentRing {
         lend(&prefills);
         RING.get().expect("the run's ring")
     });
-    // The rule of `place_alone` takes every prefill behind the first: the
-    // cell puts those over their thresholds beside the open first one.
+    // `place_alone` admits every prefill except the first and no decodes.
     let alone = run.entry == ruled::ALONE;
     if alone {
         let own = run.refused == Refused::No && !run.overloaded && run.workers > 1;
@@ -998,13 +800,9 @@ pub(super) fn runs(run: &Run) -> bool {
         }
     }
     if run.overloaded {
-        // A pair's prefill side is put to no rule: the cell puts its decodes
-        // over their thresholds and leaves its prefills open.
         over(&decodes);
     }
     if name == DEFAULT {
-        // The prefill side's run sheds over such prefills, and the pair's
-        // default makes the pair of the least load.
         over(&prefills);
     }
     if matches!(run.refused, Refused::Partners | Refused::Outage) {
@@ -1020,8 +818,7 @@ pub(super) fn runs(run: &Run) -> bool {
         shadow_each_side(&mut document);
     }
     if run.canary != 0 {
-        // A copy of each side's profile, as the binding's canary by side,
-        // for `--canary N` in a hundred of the cell's pairs.
+        // `--canary N` sets the share for the copied profiles to N percent of pairs.
         let mut twins = Vec::new();
         let sides = document.bindings[0]
             .profile
@@ -1043,7 +840,6 @@ pub(super) fn runs(run: &Run) -> bool {
         }
     }
     if alone || matches!(run.refused, Refused::Overload | Refused::Outage) {
-        // Each binding sheds a list wholly over its thresholds.
         for binding in &mut document.bindings {
             let mut overload = binding.overload.take().unwrap_or_default();
             overload.shed_when_all_vetoed = true;
@@ -1056,9 +852,7 @@ pub(super) fn runs(run: &Run) -> bool {
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     super::admitted::counted(run, engine);
     behind(engine);
-    // Every prefill pairs with every decode: one partner class a side.
-    // Under `--classes 2` a prefill pairs with the decodes of its own
-    // parity, and each side holds two.
+    // One class allows every pairing. Two restrict partners to matching parity.
     assert!(
         (1..=2).contains(&run.classes),
         "a side holds one class or two"
@@ -1069,7 +863,6 @@ pub(super) fn runs(run: &Run) -> bool {
             .collect()
     });
     let every = (0..prefills.len()).map(|prefill| partners[prefill % 2].as_slice());
-    // The sessions rule of the pair's binding, where its document states one.
     let rule = document.bindings.first();
     let rule = rule.and_then(|binding| document.sessions.get(binding.sessions.as_ref()?));
     assert!(
@@ -1136,7 +929,6 @@ pub(super) fn runs(run: &Run) -> bool {
         request,
         plain: request(0).plain(),
     };
-    // Conversation callers reach the decodes through CONVERSE at the engine's entry.
     if run.cell.caller.is_some() {
         let decodes: &'static Decodes = Box::leak(Box::new(decode_side));
         assert!(CONVERSE.set(decodes).is_ok(), "one run a process");
@@ -1147,8 +939,7 @@ pub(super) fn runs(run: &Run) -> bool {
     }
     let converted = Some(|| host.conversions_with(&[&decode_side.list]));
     if place::asked_with_lists(run, true) {
-        // The one call answers workers and no trace: nothing there says
-        // which pairs the default made.
+        // `place` returns no trace to identify a default pair.
         assert!(
             name != DEFAULT,
             "the default's cell asks the engine's entry"
@@ -1158,9 +949,7 @@ pub(super) fn runs(run: &Run) -> bool {
         NAMES.store(named, Ordering::Relaxed);
         let publish = || feed.publish(&loads);
         if decode_side.ring.is_some() {
-            // The ring's cell asks the one call and keeps its sides: a run
-            // that hands them to another thread would be measured without
-            // the handing.
+            // This specialization would skip the handoff and mismeasure `place_handed`.
             assert!(
                 !handed::stated(run),
                 "the cell beside a decode ring takes no handed entry"
