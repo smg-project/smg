@@ -5,7 +5,6 @@ use super::*;
 /// A `RegisterWorker` call's row is not the provider's, whatever labels the
 /// call gave it, so a pass whose source lists it no more asks no removal.
 #[tokio::test]
-#[ignore = "finding: a pass asks the removal of a RegisterWorker row that bears the provider's label"]
 async fn a_pass_asks_no_removal_of_a_register_calls_row_that_bears_the_providers_label(
 ) -> Result<(), Box<dyn Error>> {
     let mut bed = Bed::new()?;
