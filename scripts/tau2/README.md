@@ -100,7 +100,7 @@ dominated by model-load time, serialized by a host lock, so a PR run is not fast
 |---|---|---|---|---|
 | qwen3.8 | Qwen/Qwen3.8-27B | 4-gpu-h100 (2) | `qwen3_xml` / `qwen3` | `qwen3_tagged` / — |
 | gpt-oss | openai/gpt-oss-120b | 4-gpu-h100 (2) | `openai` / — | — / — (harmony auto) |
-| deepseek-v4.1 | deepseek-ai/DeepSeek-V4.1-Flash-1017 | blackwell (8, seq) | `deepseek_v41` / `deepseek_v41` | `deepseek_v4.1` / — |
+| deepseek-v4.1 | deepseek-ai/DeepSeek-V4.1-Flash-1214 | blackwell (8, seq) | `deepseek_v41` / `deepseek_v41` | `deepseek_v4.1` / — |
 | minimax-m3 | MiniMaxAI/MiniMax-M3-MXFP8 | blackwell (4) | `minimax_m3` / `minimax_m3` | `minimax_m3` / `minimax_m3` |
 | glm-5.3-flash | zai-org/GLM-5.3-Flash | blackwell (4) | `glm47` / `glm45` | `glm` / — |
 
